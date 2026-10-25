@@ -690,6 +690,12 @@ mod tests {
     use spa::sys::*;
     use spa::utils::{ChoiceEnum, Id};
 
+    // The HDR transfer functions are missing from older libspa headers
+    // (Ubuntu 24.04's PipeWire 1.0); the values are the SPA ABI
+    // (enum spa_video_transfer_function in spa/param/video/raw.h).
+    const SPA_VIDEO_TRANSFER_SMPTE2084: u32 = 14;
+    const SPA_VIDEO_TRANSFER_ARIB_STD_B67: u32 = 15;
+
     #[test]
     fn sdr_colorimetry_accepts_srgb_and_undescribed() {
         assert!(sdr_colorimetry(
