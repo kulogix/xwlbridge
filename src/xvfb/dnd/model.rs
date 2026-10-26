@@ -1,0 +1,1734 @@
+//! A model of the compositor's data-device side, as mutter 50.1 implements
+//! it (`meta-wayland-data-device.c`, `meta-wayland-data-offer.c`,
+//! `meta-wayland-data-source.c`, `meta-selection-source-wayland.c`), made
+//! stricter where wayland.xml forbids more than mutter checks, and of the X
+//! peers (an X drop target of a Wayland drag, the X source of an X drag),
+//! for the exhaustive exploration in `tests.rs`.
+//!
+//! The bridge's requests reach the model through a queue, and the model's
+//! events reach the bridge through another, so every interleaving of a
+//! request made before an event with that event is explored: a request is
+//! checked against the model's state when the model processes it, not when
+//! the bridge makes it. A request mutter would answer with a protocol error,
+//! or one wayland.xml forbids, fails the exploration with the path to it.
+//!
+//! The unit of interleaving is a flush: the requests one dispatch of the
+//! bridge's made (wayland-client sends them in one write, and mutter
+//! processes all it reads of a client's before it handles input again), and
+//! the events one reaction of the compositor's made (it flushes per main
+//! loop iteration, and the bridge dispatches what it read before it handles
+//! an X message). Between flushes, anything: the user's input, the X peers'
+//! messages, the bridge's timeouts.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
+
+use super::codec::XAction;
+use super::{
+    ALL, ASK, COPY, Cmd, Dnd, Enter, Held, MOVE, Millis, NONE, OfferId, SourceId, XTarget, XWindow,
+};
+
+/// Shown window 1, `XdndAware` 5.
+pub const W1: XWindow = 0x100;
+/// Shown window 2, `XdndAware` 4, with an `XdndProxy`.
+pub const W2: XWindow = 0x200;
+pub const W2_PROXY: XWindow = 0x201;
+/// The bridge's XDND source window.
+pub const D: XWindow = 0x900;
+/// The X source of an X drag.
+pub const XS: XWindow = 0x500;
+/// The origin window's surface, and the press' serial.
+pub const ORIGIN: u32 = 10;
+pub const SERIAL: u32 = 77;
+
+/// What is under the pointer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Surf {
+    /// A shown window's content surface.
+    Content(XWindow),
+    /// A shown window's header surface.
+    Header(XWindow),
+    /// Another client's surface.
+    Foreign,
+    /// No surface.
+    Nothing,
+}
+
+impl Surf {
+    fn ours(self) -> bool {
+        matches!(self, Surf::Content(_) | Surf::Header(_))
+    }
+}
+
+/// An event from the compositor to the bridge.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Ev {
+    DataOffer(u32),
+    Mime(u32, String),
+    SourceActions(u32, u32),
+    Action(u32, u32),
+    Enter { serial: u32, offer: u32, surf: Surf },
+    Motion,
+    Leave,
+    Drop,
+    Selection(u32),
+    Target(SourceId, Option<String>),
+    SAction(SourceId, u32),
+    Send(SourceId, String),
+    DropPerformed(SourceId),
+    Finished(SourceId),
+    Cancelled(SourceId),
+    PointerLeave,
+    ButtonRelease,
+}
+
+/// A drag's data source in the compositor (`MetaWaylandDataSource`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Src {
+    /// The bridge's source, or a foreign client's (`None`).
+    ours: Option<SourceId>,
+    mimes: Vec<String>,
+    actions: u32,
+    user: u32,
+    current: u32,
+    has_target: bool,
+    in_ask: bool,
+    drop_performed: bool,
+    current_offer: Option<u32>,
+    /// Its resource is alive (the bridge did not destroy it).
+    alive: bool,
+    /// start_drag took it (its seat is set: set_actions is refused after).
+    started: bool,
+}
+
+/// A `wl_data_offer` (`MetaWaylandDataOffer`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct COffer {
+    /// Its source (a weak pointer: `None` once the source is gone).
+    src: Option<usize>,
+    mimes: Vec<String>,
+    dnd: bool,
+    /// The bridge's (else the foreign client's).
+    ours: bool,
+    dnd_actions: u32,
+    preferred: u32,
+    accepted: bool,
+    action_sent: bool,
+    finished: bool,
+    dropped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Grab {
+    src: usize,
+    focus: Surf,
+    focus_offer: Option<u32>,
+}
+
+/// The compositor.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Comp {
+    srcs: Vec<Src>,
+    offers: BTreeMap<u32, COffer>,
+    next_offer: u32,
+    next_serial: u32,
+    /// `data_device.dnd_data_source`.
+    dnd_source: Option<usize>,
+    /// The DND selection's source.
+    dnd_selection: Option<usize>,
+    grab: Option<Grab>,
+    pub under: Surf,
+    /// The user holds the button (on the origin, before a drag).
+    pub button: bool,
+    /// The modifiers' user action.
+    pub modifier: u32,
+    /// The bridge's sources: index into `srcs`, destroyed, start asked.
+    ours: BTreeMap<SourceId, (usize, bool, bool)>,
+    pub out: VecDeque<Ev>,
+}
+
+fn lowest(a: u32) -> u32 {
+    a & a.wrapping_neg()
+}
+
+impl Comp {
+    pub fn new() -> Comp {
+        Comp {
+            srcs: Vec::new(),
+            offers: BTreeMap::new(),
+            next_offer: 0xff00_0000,
+            next_serial: 1000,
+            dnd_source: None,
+            dnd_selection: None,
+            grab: None,
+            under: Surf::Nothing,
+            button: false,
+            modifier: NONE,
+            ours: BTreeMap::new(),
+            out: VecDeque::new(),
+        }
+    }
+
+    pub fn dragging(&self) -> bool {
+        self.grab.is_some()
+    }
+
+    fn cancel(&mut self, si: usize) {
+        if let Some(id) = self.srcs[si].ours
+            && self.srcs[si].alive
+        {
+            self.out.push_back(Ev::Cancelled(id));
+        }
+    }
+
+    fn src_target(&mut self, si: usize, mime: Option<String>) {
+        if let Some(id) = self.srcs[si].ours
+            && self.srcs[si].alive
+        {
+            self.out.push_back(Ev::Target(id, mime));
+        }
+    }
+
+    /// `meta_wayland_data_source_set_current_action`.
+    fn set_current(&mut self, si: usize, a: u32) {
+        if self.srcs[si].current == a {
+            return;
+        }
+        self.srcs[si].current = a;
+        if !self.srcs[si].in_ask
+            && let Some(id) = self.srcs[si].ours
+            && self.srcs[si].alive
+        {
+            self.out.push_back(Ev::SAction(id, a));
+        }
+    }
+
+    /// `data_offer_choose_action`.
+    fn choose(&self, o: &COffer, si: usize) -> u32 {
+        let s = &self.srcs[si];
+        let available = s.actions & o.dnd_actions;
+        if available == NONE {
+            return NONE;
+        }
+        let user = if s.started { s.user } else { NONE };
+        if user & available != 0 && !(user == ASK && s.drop_performed) {
+            return user;
+        }
+        if o.preferred & available != 0 {
+            return o.preferred;
+        }
+        lowest(available)
+    }
+
+    /// `meta_wayland_data_offer_update_action`.
+    fn update_action(&mut self, id: u32) {
+        let Some(o) = self.offers.get(&id) else {
+            return;
+        };
+        let Some(si) = o.src else {
+            return;
+        };
+        let current = self.srcs[si].current;
+        let action = self.choose(o, si);
+        if o.action_sent && current == action {
+            return;
+        }
+        self.set_current(si, action);
+        if !self.srcs[si].in_ask {
+            let o = self.offers.get_mut(&id).unwrap();
+            if o.ours {
+                self.out.push_back(Ev::Action(id, action));
+            }
+            o.action_sent = true;
+        }
+    }
+
+    /// `meta_wayland_data_source_notify_finish` of a source.
+    fn notify_finish(&mut self, si: usize) {
+        if self.srcs[si].in_ask {
+            let current = self.srcs[si].current;
+            if let Some(id) = self.srcs[si].ours
+                && self.srcs[si].alive
+            {
+                self.out.push_back(Ev::SAction(id, current));
+            }
+        }
+        if let Some(id) = self.srcs[si].ours
+            && self.srcs[si].alive
+        {
+            self.out.push_back(Ev::Finished(id));
+        }
+    }
+
+    /// `meta_wayland_drag_grab_set_focus`.
+    fn set_focus(&mut self, surf: Surf, initial: bool, with_source: bool) {
+        let Some(g) = self.grab.clone() else {
+            return;
+        };
+        if !initial && g.focus == surf {
+            return;
+        }
+        if g.focus != Surf::Nothing {
+            if g.focus.ours() {
+                self.out.push_back(Ev::Leave);
+            }
+            // a foreign client destroys an offer it was left with, unless it
+            // took a drop with it (by then it is no source's current offer)
+            if g.focus == Surf::Foreign
+                && let Some(fo) = g.focus_offer
+                && self.offers.get(&fo).is_some_and(|o| !o.dropped)
+            {
+                self.offers.remove(&fo);
+            }
+            let g = self.grab.as_mut().unwrap();
+            g.focus = Surf::Nothing;
+            g.focus_offer = None;
+        }
+        let si = g.src;
+        if with_source {
+            self.srcs[si].current_offer = None;
+            self.src_target(si, None);
+        }
+        if surf == Surf::Nothing || !with_source {
+            return;
+        }
+        let id = self.next_offer;
+        self.next_offer += 1;
+        let ours = surf.ours();
+        self.offers.insert(
+            id,
+            COffer {
+                src: Some(si),
+                mimes: self.srcs[si].mimes.clone(),
+                dnd: true,
+                ours,
+                dnd_actions: NONE,
+                preferred: NONE,
+                accepted: false,
+                action_sent: false,
+                finished: false,
+                dropped: false,
+            },
+        );
+        if ours {
+            self.out.push_back(Ev::DataOffer(id));
+            for m in self.srcs[si].mimes.clone() {
+                self.out.push_back(Ev::Mime(id, m));
+            }
+        }
+        self.update_action(id);
+        self.srcs[si].current_offer = Some(id);
+        if ours {
+            self.out
+                .push_back(Ev::SourceActions(id, self.srcs[si].actions));
+            self.next_serial += 1;
+            self.out.push_back(Ev::Enter {
+                serial: self.next_serial,
+                offer: id,
+                surf,
+            });
+        }
+        let g = self.grab.as_mut().unwrap();
+        g.focus = surf;
+        g.focus_offer = Some(id);
+    }
+
+    /// `data_device_end_drag_grab`: the source is detached first, so the
+    /// focus change touches neither its current offer nor its target.
+    fn end_grab(&mut self) {
+        self.set_focus(Surf::Nothing, false, false);
+        self.grab = None;
+    }
+
+    /// A foreign client starts a drag from its own surface.
+    pub fn foreign_drag(&mut self, mimes: Vec<String>, actions: u32) {
+        let si = self.srcs.len();
+        self.srcs.push(Src {
+            ours: None,
+            mimes,
+            actions,
+            user: self.modifier,
+            current: NONE,
+            has_target: false,
+            in_ask: false,
+            drop_performed: false,
+            current_offer: None,
+            alive: true,
+            started: true,
+        });
+        self.begin(si);
+    }
+
+    fn begin(&mut self, si: usize) {
+        if let Some(prev) = self.dnd_selection.replace(si)
+            && prev != si
+        {
+            self.cancel(prev);
+        }
+        self.dnd_source = Some(si);
+        self.grab = Some(Grab {
+            src: si,
+            focus: Surf::Nothing,
+            focus_offer: None,
+        });
+        let under = self.under;
+        self.set_focus(under, true, true);
+    }
+
+    /// The pointer moves to `surf`.
+    pub fn pointer_to(&mut self, surf: Surf) {
+        self.under = surf;
+        if self.grab.is_some() {
+            self.set_focus(surf, false, true);
+        }
+    }
+
+    /// Pointer motion within the focus.
+    pub fn motion(&mut self) {
+        if let Some(g) = &self.grab
+            && g.focus.ours()
+        {
+            self.out.push_back(Ev::Motion);
+        }
+    }
+
+    /// The modifiers change (`data_source_update_user_dnd_action`).
+    pub fn modifiers(&mut self, user: u32) {
+        self.modifier = user;
+        let Some(g) = &self.grab else {
+            return;
+        };
+        let si = g.src;
+        if self.srcs[si].user == user {
+            return;
+        }
+        self.srcs[si].user = user;
+        if let Some(o) = self.srcs[si].current_offer {
+            self.update_action(o);
+        }
+    }
+
+    /// The user lets the button go (`drag_grab_release`), or, with no
+    /// drag, the bridge's pointer gets the release.
+    pub fn release(&mut self) {
+        self.button = false;
+        let Some(g) = self.grab.clone() else {
+            self.out.push_back(Ev::ButtonRelease);
+            return;
+        };
+        let si = g.src;
+        let s = &self.srcs[si];
+        if g.focus != Surf::Nothing && s.alive && s.has_target && s.current != NONE {
+            if let Some(id) = g.focus_offer
+                && let Some(o) = self.offers.get_mut(&id)
+            {
+                o.dropped = true;
+            }
+            if g.focus.ours() {
+                self.out.push_back(Ev::Drop);
+            }
+            if !self.srcs[si].drop_performed {
+                self.srcs[si].drop_performed = true;
+                if let Some(id) = self.srcs[si].ours
+                    && self.srcs[si].alive
+                {
+                    self.out.push_back(Ev::DropPerformed(id));
+                }
+            }
+            self.srcs[si].in_ask = self.srcs[si].current == ASK;
+        } else {
+            self.srcs[si].current_offer = None;
+            self.dnd_source = None;
+            if self.dnd_selection == Some(si) {
+                self.dnd_selection = None;
+                self.cancel(si);
+            }
+        }
+        self.end_grab();
+    }
+
+    /// Escape (`drag_grab_key`).
+    pub fn escape(&mut self) {
+        let Some(g) = self.grab.clone() else {
+            return;
+        };
+        let si = g.src;
+        self.dnd_source = None;
+        if self.dnd_selection == Some(si) {
+            self.dnd_selection = None;
+            self.cancel(si);
+        }
+        self.srcs[si].current_offer = None;
+        self.end_grab();
+    }
+
+    /// `wl_data_device.selection` with a new offer (another client copied).
+    pub fn selection_offer(&mut self) {
+        let id = self.next_offer;
+        self.next_offer += 1;
+        self.offers.insert(
+            id,
+            COffer {
+                src: None,
+                mimes: vec!["text/plain".into()],
+                dnd: false,
+                ours: true,
+                dnd_actions: NONE,
+                preferred: NONE,
+                accepted: false,
+                action_sent: false,
+                finished: false,
+                dropped: false,
+            },
+        );
+        self.out.push_back(Ev::DataOffer(id));
+        self.out.push_back(Ev::Mime(id, "text/plain".into()));
+        self.out.push_back(Ev::Selection(id));
+    }
+
+    /// The foreign client's offer under the pointer, if any.
+    fn foreign_offer(&self) -> Option<u32> {
+        self.grab
+            .as_ref()
+            .filter(|g| g.focus == Surf::Foreign)
+            .and_then(|g| g.focus_offer)
+    }
+
+    /// The drag is over a foreign client's surface.
+    pub fn over_foreign(&self) -> bool {
+        self.foreign_offer().is_some()
+    }
+
+    /// The foreign target accepts `mime` (or none).
+    pub fn foreign_accept(&mut self, accept: bool) -> bool {
+        let Some(id) = self.foreign_offer() else {
+            return false;
+        };
+        let o = &self.offers[&id];
+        let mime = accept.then(|| o.mimes.first().cloned()).flatten();
+        if let Some(si) = o.src {
+            self.src_target(si, mime.clone());
+            self.srcs[si].has_target = mime.is_some();
+        }
+        self.offers.get_mut(&id).unwrap().accepted = mime.is_some();
+        true
+    }
+
+    /// The foreign target sets its actions (valid ones).
+    pub fn foreign_actions(&mut self, actions: u32, preferred: u32) -> bool {
+        let Some(id) = self.foreign_offer() else {
+            return false;
+        };
+        let o = self.offers.get_mut(&id).unwrap();
+        o.dnd_actions = actions;
+        o.preferred = preferred;
+        self.update_action(id);
+        true
+    }
+
+    /// After a drop on it, the foreign target reads and finishes, or gives
+    /// up; whether it had a dropped offer.
+    pub fn foreign_end(&mut self, finish: bool) -> bool {
+        let Some(id) = self
+            .offers
+            .iter()
+            .find(|(_, o)| !o.ours && o.dropped && !o.finished)
+            .map(|(id, _)| *id)
+        else {
+            return false;
+        };
+        let o = self.offers[&id].clone();
+        if let Some(si) = o.src
+            && let Some(sid) = self.srcs[si].ours
+            && self.srcs[si].alive
+            && let Some(m) = o.mimes.first()
+        {
+            self.out.push_back(Ev::Send(sid, m.clone()));
+        }
+        let valid = o.src.is_some_and(|si| {
+            let s = &self.srcs[si];
+            s.current_offer == Some(id)
+                && o.accepted
+                && o.action_sent
+                && s.current != NONE
+                && s.current != ASK
+        });
+        if finish && valid {
+            self.offers.get_mut(&id).unwrap().finished = true;
+            self.notify_finish(o.src.unwrap());
+        }
+        self.destroy_offer(id);
+        true
+    }
+
+    /// `destroy_data_offer`.
+    fn destroy_offer(&mut self, id: u32) {
+        let Some(o) = self.offers.remove(&id) else {
+            return;
+        };
+        if let Some(si) = o.src
+            && self.srcs[si].current_offer == Some(id)
+        {
+            if self.dnd_source == Some(si) {
+                if self.srcs[si].drop_performed {
+                    self.cancel(si);
+                }
+            } else {
+                self.srcs[si].current_offer = None;
+                self.srcs[si].has_target = false;
+            }
+        }
+    }
+
+    fn ours_offer(&mut self, id: OfferId, what: &str) -> Result<&mut COffer, String> {
+        match self.offers.get_mut(&id.0) {
+            Some(o) if o.ours => {
+                if o.finished {
+                    Err(format!("{what} on offer {:#x} after finish", id.0))
+                } else {
+                    Ok(o)
+                }
+            }
+            _ => Err(format!("{what} on offer {:#x}, which is not live", id.0)),
+        }
+    }
+
+    /// The compositor processes one of the bridge's requests.
+    pub fn process(&mut self, c: &Cmd) -> Result<(), String> {
+        match c {
+            Cmd::Accept {
+                offer,
+                serial: _,
+                mime,
+            } => {
+                let o = self.ours_offer(*offer, "accept")?;
+                if let Some(m) = mime
+                    && !o.mimes.contains(m)
+                {
+                    return Err(format!("accept of {m}, not offered"));
+                }
+                o.accepted = mime.is_some();
+                if let Some(si) = o.src {
+                    self.src_target(si, mime.clone());
+                    self.srcs[si].has_target = mime.is_some();
+                }
+            }
+            Cmd::SetActions {
+                offer,
+                actions,
+                preferred,
+            } => {
+                let o = self.ours_offer(*offer, "set_actions")?;
+                if !o.dnd {
+                    return Err("set_actions on a selection offer".into());
+                }
+                if actions & !ALL != 0 {
+                    return Err(format!("invalid_action_mask {actions:#x}"));
+                }
+                if *preferred != NONE && (preferred & actions == 0 || preferred.count_ones() > 1) {
+                    return Err(format!("invalid_action {preferred:#x} for {actions:#x}"));
+                }
+                let src = o.src;
+                o.dnd_actions = *actions;
+                o.preferred = *preferred;
+                if let Some(si) = src
+                    && *preferred != NONE
+                    && self.srcs[si].actions & preferred == 0
+                {
+                    return Err(format!(
+                        "preferred {preferred:#x} not in source_actions {:#x}",
+                        self.srcs[si].actions
+                    ));
+                }
+                self.update_action(offer.0);
+            }
+            Cmd::Receive { offer, mime, .. } => {
+                let o = self.ours_offer(*offer, "receive")?;
+                if !o.dnd {
+                    return Err("receive on a selection offer (not done by the bridge)".into());
+                }
+                if !o.mimes.contains(mime) {
+                    return Err(format!("receive of {mime}, not offered"));
+                }
+                if let Some(si) = o.src
+                    && let Some(id) = self.srcs[si].ours
+                    && self.srcs[si].alive
+                {
+                    self.out.push_back(Ev::Send(id, mime.clone()));
+                }
+            }
+            Cmd::Finish { offer } => {
+                let o = self.ours_offer(*offer, "finish")?;
+                if !o.dnd {
+                    return Err("invalid_finish: finish on a selection offer".into());
+                }
+                if !o.dropped {
+                    return Err("finish before the drop".into());
+                }
+                o.finished = true;
+                let (src, accepted, action_sent) = (o.src, o.accepted, o.action_sent);
+                let Some(si) = src.filter(|&si| self.srcs[si].current_offer == Some(offer.0))
+                else {
+                    return Ok(()); // mutter ignores it
+                };
+                if !accepted || !action_sent {
+                    return Err("invalid_finish: premature finish request".into());
+                }
+                let current = self.srcs[si].current;
+                if current == NONE || current == ASK {
+                    return Err(format!("invalid_offer: finished with action {current}"));
+                }
+                self.notify_finish(si);
+            }
+            Cmd::DestroyOffer { offer } => {
+                match self.offers.get(&offer.0) {
+                    Some(o) if o.ours => {}
+                    _ => return Err(format!("destroy of offer {:#x}, not live", offer.0)),
+                }
+                self.destroy_offer(offer.0);
+            }
+            Cmd::CreateSource {
+                source,
+                mimes,
+                actions,
+            } => {
+                if self.ours.contains_key(source) {
+                    return Err(format!("source {source:?} made twice"));
+                }
+                if actions & !ALL != 0 {
+                    return Err("source invalid_action_mask".into());
+                }
+                if mimes.is_empty() || mimes.iter().any(|m| !super::tables::type_ok(m)) {
+                    return Err(format!("source types {mimes:?}"));
+                }
+                let si = self.srcs.len();
+                self.srcs.push(Src {
+                    ours: Some(*source),
+                    mimes: mimes.clone(),
+                    actions: *actions,
+                    user: NONE,
+                    current: NONE,
+                    has_target: false,
+                    in_ask: false,
+                    drop_performed: false,
+                    current_offer: None,
+                    alive: true,
+                    started: false,
+                });
+                self.ours.insert(*source, (si, false, false));
+            }
+            Cmd::StartDrag {
+                source,
+                origin,
+                serial,
+            } => {
+                let Some(&(si, destroyed, asked)) = self.ours.get(source) else {
+                    return Err(format!("start_drag of unknown source {source:?}"));
+                };
+                if destroyed {
+                    return Err("start_drag of a destroyed source".into());
+                }
+                if asked {
+                    return Err("used_source: start_drag twice".into());
+                }
+                self.ours.insert(*source, (si, false, true));
+                // meta_wayland_seat_get_grab_info: the press still held on
+                // the origin; else the request is ignored
+                if !self.button || *origin != ORIGIN || *serial != SERIAL || self.grab.is_some() {
+                    return Ok(());
+                }
+                self.srcs[si].started = true;
+                self.srcs[si].user = self.modifier;
+                self.out.push_back(Ev::PointerLeave);
+                self.begin(si);
+            }
+            Cmd::DestroySource { source } => {
+                let Some(&(si, destroyed, asked)) = self.ours.get(source) else {
+                    return Err(format!("destroy of unknown source {source:?}"));
+                };
+                if destroyed {
+                    return Err("source destroyed twice".into());
+                }
+                self.ours.insert(*source, (si, true, asked));
+                self.srcs[si].alive = false;
+                for o in self.offers.values_mut() {
+                    if o.src == Some(si) {
+                        o.src = None;
+                    }
+                }
+                if self.dnd_source == Some(si) {
+                    self.dnd_source = None;
+                }
+                if self.dnd_selection == Some(si) {
+                    self.dnd_selection = None;
+                }
+                if self.grab.as_ref().is_some_and(|g| g.src == si) {
+                    self.end_grab();
+                }
+            }
+            other => return Err(format!("not a Wayland request: {other:?}")),
+        }
+        Ok(())
+    }
+
+    /// What is left at the end: the bridge's live offers and sources.
+    pub fn leftovers(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .offers
+            .iter()
+            .filter(|(_, o)| o.ours)
+            .map(|(id, _)| format!("offer {id:#x} never destroyed"))
+            .collect();
+        for (id, (_, destroyed, _)) in &self.ours {
+            if !destroyed {
+                v.push(format!("source {id:?} never destroyed"));
+            }
+        }
+        v
+    }
+}
+
+fn is_wayland(c: &Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::Accept { .. }
+            | Cmd::SetActions { .. }
+            | Cmd::Receive { .. }
+            | Cmd::Finish { .. }
+            | Cmd::DestroyOffer { .. }
+            | Cmd::CreateSource { .. }
+            | Cmd::StartDrag { .. }
+            | Cmd::DestroySource { .. }
+    )
+}
+
+/// One step of the world.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Step {
+    /// The compositor processes the bridge's next request.
+    Process,
+    /// The bridge gets the compositor's next event.
+    Deliver,
+    /// The bridge's clock reaches its next deadline.
+    Tick,
+    // the compositor's side
+    ForeignDrag,
+    PointerTo(Surf),
+    Motion,
+    Modifiers(u32),
+    Release,
+    Escape,
+    SelectionOffer,
+    ForeignAccept(bool),
+    ForeignActions(u32, u32),
+    ForeignEnd(bool),
+    // an X drop target of a Wayland drag
+    XStatus(XWindow, bool, XAction),
+    XFinished(XWindow, bool, XAction),
+    XGone(XWindow),
+    XRequest(&'static str, bool),
+    TransferDone,
+    // the X source of an X drag
+    XOwner,
+    OwnerLost,
+    PEnter,
+    PPosition,
+    PLeave,
+    PDrop,
+    TypesFetched,
+    ObsStatus(bool, XAction),
+    ObsFinished(bool, XAction),
+}
+
+/// How often each kind of external step may happen on one path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Budget {
+    pub pointer: u8,
+    pub motion: u8,
+    pub modifiers: u8,
+    pub x_status: u8,
+    pub x_finished: u8,
+    pub x_gone: u8,
+    pub x_request: u8,
+    pub selection: u8,
+    pub foreign: u8,
+    pub p_msgs: u8,
+    pub observed: u8,
+    pub owner_lost: u8,
+    pub ticks: u8,
+}
+
+/// Which scenario the world plays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Scenario {
+    /// A Wayland app's drag over the shown windows.
+    Inbound { actions: u32 },
+    /// An X app's drag out of shown window W1.
+    Outbound,
+}
+
+/// The X side as the bridge left it.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+struct XSide {
+    /// D owns XdndSelection.
+    owned: bool,
+    /// The target the bridge's XDND session is with.
+    entered: Option<XWindow>,
+    /// Drops sent to targets and not finished by them.
+    dropped_on: Vec<XWindow>,
+    /// Conversions running (offer).
+    transfers: Vec<OfferId>,
+    /// Drop times sent.
+    drop_times: Vec<u32>,
+    // the X drag
+    /// The X buttons are down.
+    held: bool,
+    /// The X source took XdndSelection.
+    owner: bool,
+    /// The X source's session with P (entered, not left).
+    p_session: bool,
+    /// P is mapped.
+    mapped: bool,
+    /// XdndDrop messages to P not answered yet.
+    p_drops: u8,
+    /// A FetchTypes is unanswered.
+    fetch: bool,
+    /// The X source entered P once.
+    p_entered: bool,
+    /// The X source took XdndSelection once.
+    owned_once: bool,
+}
+
+/// The world: the bridge, the compositor, the X peers, and what is in
+/// flight between them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct World {
+    pub dnd: Dnd,
+    pub comp: Comp,
+    /// The bridge's requests in flight, one batch per flush (a client
+    /// flushes what one dispatch made at once, and mutter processes what
+    /// it reads of a client's in one go).
+    c2s: VecDeque<Vec<Cmd>>,
+    /// The compositor's events in flight, one batch per flush (the bridge
+    /// dispatches what it read before it handles an X message).
+    s2c: VecDeque<Vec<Ev>>,
+    /// The requests of the step being taken.
+    pending: Vec<Cmd>,
+    x: XSide,
+    pub now: Millis,
+    budget: Budget,
+    scenario: Scenario,
+    record: bool,
+    next_key: u64,
+    x_time: u32,
+}
+
+const MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
+
+impl World {
+    pub fn new(scenario: Scenario, record: bool, budget: Budget) -> World {
+        let mut comp = Comp::new();
+        if scenario == Scenario::Outbound {
+            // the button went down on W1's content
+            comp.button = true;
+            comp.under = Surf::Content(W1);
+        }
+        World {
+            dnd: Dnd::new(D, record),
+            comp,
+            c2s: VecDeque::new(),
+            s2c: VecDeque::new(),
+            pending: Vec::new(),
+            x: XSide {
+                held: scenario == Scenario::Outbound,
+                ..XSide::default()
+            },
+            now: 0,
+            budget,
+            scenario,
+            record,
+            next_key: 1,
+            x_time: 5000,
+        }
+    }
+
+    pub fn fingerprint(&self) -> u64 {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut h);
+        h.finish()
+    }
+
+    fn target_of(w: XWindow) -> Option<XTarget> {
+        match w {
+            W1 => Some(XTarget {
+                window: W1,
+                dest: W1,
+                version: 5,
+            }),
+            W2 => Some(XTarget {
+                window: W2,
+                dest: W2_PROXY,
+                version: 4,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Carries out the bridge's commands.
+    fn exec(&mut self, cmds: Vec<Cmd>) -> Result<(), String> {
+        for c in cmds {
+            if is_wayland(&c) {
+                self.pending.push(c);
+                continue;
+            }
+            match c {
+                Cmd::OwnSelection => {
+                    if self.x.owned {
+                        return Err("XdndSelection taken twice".into());
+                    }
+                    self.x.owned = true;
+                }
+                Cmd::DisownSelection => {
+                    if !self.x.owned {
+                        return Err("XdndSelection given up while not owned".into());
+                    }
+                    self.x.owned = false;
+                }
+                Cmd::SendEnter { to, types } => {
+                    if !self.x.owned {
+                        return Err("XdndEnter before XdndSelection is taken".into());
+                    }
+                    if let Some(w) = self.x.entered {
+                        return Err(format!("XdndEnter while in a session with {w:#x}"));
+                    }
+                    if types.is_empty() || Self::target_of(to.window) != Some(to) {
+                        return Err(format!("XdndEnter {to:?} {types:?}"));
+                    }
+                    self.x.entered = Some(to.window);
+                }
+                Cmd::SendPosition { to, .. } => {
+                    if self.x.entered != Some(to.window) {
+                        return Err(format!(
+                            "XdndPosition to {:#x} outside a session",
+                            to.window
+                        ));
+                    }
+                }
+                Cmd::SendLeave { to } => {
+                    if self.x.entered != Some(to.window) {
+                        return Err(format!("XdndLeave to {:#x} outside a session", to.window));
+                    }
+                    self.x.entered = None;
+                }
+                Cmd::SendDrop { to, time } => {
+                    if self.x.entered != Some(to.window) {
+                        return Err(format!("XdndDrop to {:#x} outside a session", to.window));
+                    }
+                    self.x.entered = None;
+                    self.x.dropped_on.push(to.window);
+                    self.x.drop_times.push(time);
+                }
+                Cmd::Receive { .. } => unreachable!(),
+                Cmd::MapProxy => {
+                    if self.x.mapped {
+                        return Err("P mapped twice".into());
+                    }
+                    self.x.mapped = true;
+                }
+                Cmd::UnmapProxy => {
+                    if !self.x.mapped {
+                        return Err("P unmapped while unmapped".into());
+                    }
+                    self.x.mapped = false;
+                }
+                Cmd::SendStatus { to, .. } => {
+                    if to != XS {
+                        return Err(format!("XdndStatus to {to:#x}"));
+                    }
+                }
+                Cmd::SendFinished { to, .. } => {
+                    if to != XS || self.x.p_drops == 0 {
+                        return Err("XdndFinished for no drop on P".into());
+                    }
+                    self.x.p_drops -= 1;
+                }
+                Cmd::FetchTypes { owner } => {
+                    if owner != XS || self.x.fetch {
+                        return Err("FetchTypes".into());
+                    }
+                    self.x.fetch = true;
+                }
+                Cmd::Convert { .. } | Cmd::ConvertDelete => {
+                    if !self.x.owner {
+                        return Err("conversion with no X source".into());
+                    }
+                }
+                Cmd::RaiseWindow { .. } | Cmd::MovePointer { .. } | Cmd::NudgePointer => {}
+                Cmd::ReleaseButtons => {
+                    if !self.x.held {
+                        return Err("ReleaseButtons with no button held".into());
+                    }
+                    self.x.held = false;
+                }
+                c => return Err(format!("unexpected {c:?}")),
+            }
+        }
+        Ok(())
+    }
+
+    /// The bridge gets one event.
+    fn deliver(&mut self, ev: Ev) -> Result<(), String> {
+        let now = self.now;
+        let cmds = match ev {
+            Ev::DataOffer(id) => {
+                self.dnd.data_offer(OfferId(id));
+                Vec::new()
+            }
+            Ev::Mime(id, m) => {
+                self.dnd.offer_mime(OfferId(id), m);
+                Vec::new()
+            }
+            Ev::SourceActions(id, a) => {
+                self.dnd.offer_source_actions(OfferId(id), a);
+                Vec::new()
+            }
+            Ev::Action(id, a) => {
+                self.dnd.offer_action(OfferId(id), a);
+                Vec::new()
+            }
+            Ev::Enter {
+                serial,
+                offer,
+                surf,
+            } => {
+                let window = match surf {
+                    Surf::Content(w) => Some(w),
+                    _ => None,
+                };
+                self.dnd.enter(
+                    Enter {
+                        serial,
+                        offer: Some(OfferId(offer)),
+                        window,
+                        root: (10, 10),
+                        time: 1,
+                    },
+                    now,
+                    Self::target_of,
+                )
+            }
+            Ev::Motion => self.dnd.motion((11, 12), 2, now),
+            Ev::Leave => self.dnd.leave(),
+            Ev::Drop => {
+                self.x_time += 1;
+                self.dnd.drop(self.x_time, now)
+            }
+            Ev::Selection(id) => self.dnd.selection(Some(OfferId(id))),
+            Ev::Target(s, m) => self.dnd.source_target(s, m.as_deref()),
+            Ev::SAction(s, a) => self.dnd.source_action(s, a),
+            Ev::Send(s, m) => {
+                self.next_key += 1;
+                self.dnd.source_send(s, &m, self.next_key).1
+            }
+            Ev::DropPerformed(s) => self.dnd.source_drop_performed(s),
+            Ev::Finished(s) => self.dnd.source_finished(s, now),
+            Ev::Cancelled(s) => self.dnd.source_cancelled(s, now),
+            Ev::PointerLeave => {
+                let (release, cmds) = self.dnd.pointer_left();
+                if release {
+                    // today's leave handler releases every held button
+                    self.x.held = false;
+                }
+                cmds
+            }
+            Ev::ButtonRelease => {
+                let (forward, cmds) = self.dnd.button_released();
+                if forward {
+                    self.x.held = false;
+                }
+                cmds
+            }
+        };
+        self.exec(cmds)
+    }
+
+    /// The steps possible now.
+    pub fn steps(&self) -> Vec<Step> {
+        let mut v = Vec::new();
+        if !self.c2s.is_empty() {
+            v.push(Step::Process);
+        }
+        if !self.s2c.is_empty() {
+            v.push(Step::Deliver);
+        }
+        let b = &self.budget;
+        if b.ticks > 0 && self.dnd.deadline().is_some() {
+            v.push(Step::Tick);
+        }
+        let dragging = self.comp.dragging();
+        if b.pointer > 0 && (dragging || self.scenario == Scenario::Outbound) {
+            for s in [
+                Surf::Content(W1),
+                Surf::Content(W2),
+                Surf::Header(W1),
+                Surf::Foreign,
+                Surf::Nothing,
+            ] {
+                if s != self.comp.under {
+                    v.push(Step::PointerTo(s));
+                }
+            }
+        }
+        if b.motion > 0 && dragging {
+            v.push(Step::Motion);
+        }
+        if b.modifiers > 0 && dragging {
+            for u in [NONE, COPY, MOVE, ASK] {
+                if u != self.comp.modifier {
+                    v.push(Step::Modifiers(u));
+                }
+            }
+        }
+        if b.selection > 0 {
+            v.push(Step::SelectionOffer);
+        }
+        match self.scenario {
+            Scenario::Inbound { .. } => {
+                if !dragging && self.comp.srcs.is_empty() {
+                    v.push(Step::ForeignDrag);
+                }
+                if dragging {
+                    v.push(Step::Release);
+                    v.push(Step::Escape);
+                }
+                // what an X target says, from the target the bridge's session
+                // is with (a message from another window is dropped by the
+                // machines' first check, which the unit tests cover)
+                if b.x_status > 0
+                    && let Some(w) = self.x.entered
+                {
+                    for (a, act) in [
+                        (true, XAction::Copy),
+                        (true, XAction::Move),
+                        (true, XAction::Ask),
+                        (true, XAction::Link),
+                        (false, XAction::None),
+                    ] {
+                        v.push(Step::XStatus(w, a, act));
+                    }
+                }
+                if b.x_finished > 0 {
+                    let mut ws = self.x.dropped_on.clone();
+                    ws.extend(self.x.entered);
+                    ws.dedup();
+                    for w in ws {
+                        for (a, act) in [
+                            (true, XAction::Copy),
+                            (true, XAction::Move),
+                            (false, XAction::None),
+                        ] {
+                            v.push(Step::XFinished(w, a, act));
+                        }
+                    }
+                }
+                if b.x_gone > 0 {
+                    let mut ws = self.x.dropped_on.clone();
+                    ws.extend(self.x.entered);
+                    ws.dedup();
+                    for w in ws {
+                        v.push(Step::XGone(w));
+                    }
+                }
+                if b.x_request > 0 && self.x.owned {
+                    v.push(Step::XRequest("UTF8_STRING", true));
+                    v.push(Step::XRequest("UTF8_STRING", false));
+                    v.push(Step::XRequest("image/png", false));
+                }
+                if !self.x.transfers.is_empty() {
+                    v.push(Step::TransferDone);
+                }
+            }
+            Scenario::Outbound => {
+                if !self.x.owner && !self.x.owned_once {
+                    v.push(Step::XOwner);
+                }
+                if self.x.owner && b.owner_lost > 0 {
+                    v.push(Step::OwnerLost);
+                }
+                if self.comp.button || dragging {
+                    v.push(Step::Release);
+                }
+                if dragging {
+                    v.push(Step::Escape);
+                }
+                if b.p_msgs > 0 && self.x.owner {
+                    if self.x.mapped && !self.x.p_session {
+                        v.push(Step::PEnter);
+                    }
+                    if self.x.p_session {
+                        v.push(Step::PPosition);
+                        v.push(Step::PLeave);
+                        if !self.x.held {
+                            v.push(Step::PDrop);
+                        }
+                    }
+                }
+                if self.x.fetch {
+                    v.push(Step::TypesFetched);
+                }
+                if b.foreign > 0 && self.comp.over_foreign() {
+                    v.push(Step::ForeignAccept(true));
+                    v.push(Step::ForeignAccept(false));
+                    v.push(Step::ForeignActions(COPY | MOVE, MOVE));
+                    v.push(Step::ForeignActions(ALL, ASK));
+                    v.push(Step::ForeignActions(NONE, NONE));
+                }
+                if b.foreign > 0 && !dragging {
+                    v.push(Step::ForeignEnd(true));
+                    v.push(Step::ForeignEnd(false));
+                }
+                // RECORD: the shown window under the pointer answers the X
+                // source while the drag is on it, and finishes after a drop
+                if self.record && b.observed > 0 {
+                    for (a, act) in [
+                        (true, XAction::Copy),
+                        (true, XAction::Move),
+                        (false, XAction::None),
+                    ] {
+                        if dragging && matches!(self.comp.under, Surf::Content(_)) {
+                            v.push(Step::ObsStatus(a, act));
+                        }
+                        if !dragging && self.x.owner {
+                            v.push(Step::ObsFinished(a, act));
+                        }
+                    }
+                }
+            }
+        }
+        v
+    }
+
+    fn held(&self) -> Option<Held> {
+        (self.comp.button && self.x.held).then_some(Held {
+            window: W1,
+            origin: ORIGIN,
+            serial: SERIAL,
+            touch: false,
+            self_drag: false,
+        })
+    }
+
+    /// What one step made goes on the wire, a batch each way.
+    fn flush(&mut self) {
+        if !self.pending.is_empty() {
+            self.c2s.push_back(std::mem::take(&mut self.pending));
+        }
+        if !self.comp.out.is_empty() {
+            self.s2c.push_back(self.comp.out.drain(..).collect());
+        }
+    }
+
+    /// Takes one step.
+    pub fn apply(&mut self, s: &Step) -> Result<(), String> {
+        let r = self.step(s);
+        self.flush();
+        r
+    }
+
+    fn step(&mut self, s: &Step) -> Result<(), String> {
+        let now = self.now;
+        match s {
+            Step::Process => {
+                for c in self.c2s.pop_front().unwrap() {
+                    self.comp.process(&c)?;
+                }
+            }
+            Step::Deliver => {
+                for ev in self.s2c.pop_front().unwrap() {
+                    self.deliver(ev)?;
+                }
+            }
+            Step::Tick => {
+                self.budget.ticks -= 1;
+                self.now = self.dnd.deadline().unwrap().max(self.now);
+                let cmds = self.dnd.tick(self.now);
+                self.exec(cmds)?;
+            }
+            Step::ForeignDrag => {
+                let actions = match self.scenario {
+                    Scenario::Inbound { actions } => actions,
+                    Scenario::Outbound => ALL,
+                };
+                self.comp
+                    .foreign_drag(MIMES.iter().map(|m| (*m).to_owned()).collect(), actions);
+            }
+            Step::PointerTo(surf) => {
+                self.budget.pointer -= 1;
+                self.comp.pointer_to(*surf);
+                if self.scenario == Scenario::Outbound && !self.comp.dragging() && self.x.held {
+                    // the implicit grab: the bridge sees the pointer leave
+                    // the origin window's geometry
+                    if *surf != Surf::Content(W1) && *surf != Surf::Header(W1) {
+                        let cmds = self.dnd.left_origin(now);
+                        self.exec(cmds)?;
+                    }
+                }
+            }
+            Step::Motion => {
+                self.budget.motion -= 1;
+                self.comp.motion();
+            }
+            Step::Modifiers(u) => {
+                self.budget.modifiers -= 1;
+                self.comp.modifiers(*u);
+            }
+            Step::Release => self.comp.release(),
+            Step::Escape => self.comp.escape(),
+            Step::SelectionOffer => {
+                self.budget.selection -= 1;
+                self.comp.selection_offer();
+            }
+            Step::ForeignAccept(a) => {
+                self.budget.foreign -= 1;
+                self.comp.foreign_accept(*a);
+            }
+            Step::ForeignActions(a, p) => {
+                self.budget.foreign -= 1;
+                self.comp.foreign_actions(*a, *p);
+            }
+            Step::ForeignEnd(f) => {
+                self.budget.foreign -= 1;
+                self.comp.foreign_end(*f);
+            }
+            Step::XStatus(w, a, act) => {
+                self.budget.x_status -= 1;
+                let cmds = self.dnd.status(*w, *a, *act, now);
+                self.exec(cmds)?;
+            }
+            Step::XFinished(w, a, act) => {
+                self.budget.x_finished -= 1;
+                if let Some(i) = self.x.dropped_on.iter().position(|d| d == w) {
+                    self.x.dropped_on.remove(i);
+                }
+                let cmds = self.dnd.finished(*w, *a, *act);
+                self.exec(cmds)?;
+            }
+            Step::XGone(w) => {
+                self.budget.x_gone -= 1;
+                if self.x.entered == Some(*w) {
+                    // a destroyed window's session is over
+                    self.x.entered = None;
+                }
+                self.x.dropped_on.retain(|d| d != w);
+                let cmds = self.dnd.window_gone(*w);
+                self.exec(cmds)?;
+            }
+            Step::XRequest(name, at_drop) => {
+                self.budget.x_request -= 1;
+                let time = if *at_drop {
+                    self.x.drop_times.last().copied().unwrap_or(1)
+                } else {
+                    7
+                };
+                self.next_key += 1;
+                let (serve, cmds) = self.dnd.request(time, name, self.next_key);
+                for c in &cmds {
+                    if let Cmd::Receive { offer, .. } = c {
+                        self.x.transfers.push(*offer);
+                    }
+                }
+                if matches!(serve, super::Serve::Receive(_))
+                    != cmds.iter().any(|c| matches!(c, Cmd::Receive { .. }))
+                {
+                    return Err(format!("serve {serve:?} with {cmds:?}"));
+                }
+                self.pending.extend(cmds);
+            }
+            Step::TransferDone => {
+                let offer = self.x.transfers.remove(0);
+                self.dnd.transfer_done(offer, now);
+            }
+            Step::XOwner => {
+                self.x.owner = true;
+                self.x.owned_once = true;
+                let cmds = self.dnd.selection_owner(Some(XS), self.held());
+                self.exec(cmds)?;
+            }
+            Step::OwnerLost => {
+                self.budget.owner_lost -= 1;
+                self.x.owner = false;
+                self.x.p_session = false;
+                // nothing is owed to a source that gave its selection up
+                self.x.p_drops = 0;
+                self.x.fetch = false;
+                let cmds = self.dnd.selection_owner(None, self.held());
+                self.exec(cmds)?;
+            }
+            Step::PEnter => {
+                self.budget.p_msgs -= 1;
+                self.x.p_session = true;
+                self.x.p_entered = true;
+                let cmds = self.dnd.p_enter(
+                    XS,
+                    5,
+                    vec!["UTF8_STRING".to_owned(), "text/uri-list".to_owned()],
+                );
+                self.exec(cmds)?;
+            }
+            Step::PPosition => {
+                self.budget.p_msgs -= 1;
+                let cmds = self.dnd.p_position(XS, now);
+                self.exec(cmds)?;
+            }
+            Step::PLeave => {
+                self.budget.p_msgs -= 1;
+                self.x.p_session = false;
+                let cmds = self.dnd.p_leave(XS, now);
+                self.exec(cmds)?;
+            }
+            Step::PDrop => {
+                self.budget.p_msgs -= 1;
+                self.x.p_session = false;
+                self.x.p_drops += 1;
+                let cmds = self.dnd.p_drop(XS, now);
+                self.exec(cmds)?;
+            }
+            Step::TypesFetched => {
+                self.x.fetch = false;
+                let cmds = self.dnd.types_fetched(vec!["text/uri-list".to_owned()]);
+                self.exec(cmds)?;
+            }
+            Step::ObsStatus(a, act) => {
+                self.budget.observed -= 1;
+                let b = match self.comp.under {
+                    Surf::Content(w) => w,
+                    _ => W2,
+                };
+                let cmds = self.dnd.observed_status(b, XS, *a, *act);
+                self.exec(cmds)?;
+            }
+            Step::ObsFinished(a, act) => {
+                self.budget.observed -= 1;
+                let b = match self.comp.under {
+                    Surf::Content(w) => w,
+                    _ => W2,
+                };
+                let cmds = self.dnd.observed_finished(b, XS, *a, *act, 5, now);
+                self.exec(cmds)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Lets everything settle with no more input from outside: requests
+    /// processed, events delivered, the user's button let go, a foreign
+    /// target that took a drop ending it, and the bridge's timeouts.
+    pub fn settle(&mut self) -> Result<(), String> {
+        for _ in 0..2000 {
+            if !self.c2s.is_empty() {
+                self.apply(&Step::Process)?;
+            } else if !self.s2c.is_empty() {
+                self.apply(&Step::Deliver)?;
+            } else if self.comp.dragging() || self.comp.button {
+                self.comp.release();
+                self.flush();
+            } else if self.comp.foreign_end(true) {
+                self.flush();
+            } else if self.x.fetch {
+                self.apply(&Step::TypesFetched)?;
+            } else if !self.x.transfers.is_empty() {
+                self.apply(&Step::TransferDone)?;
+            } else if let Some(t) = self.dnd.deadline() {
+                self.now = t.max(self.now);
+                let cmds = self.dnd.tick(self.now);
+                self.exec(cmds)?;
+                self.flush();
+            } else {
+                return Ok(());
+            }
+        }
+        Err("no rest after 2000 steps".into())
+    }
+
+    /// What must hold once everything settled.
+    pub fn check_rest(&self) -> Result<(), String> {
+        let left = self.comp.leftovers();
+        if !left.is_empty() {
+            return Err(left.join("; "));
+        }
+        if !self.dnd.idle() {
+            return Err(format!("the bridge is not idle: {:?}", self.dnd));
+        }
+        if self.x.owned {
+            return Err("XdndSelection still owned".into());
+        }
+        if let Some(w) = self.x.entered {
+            return Err(format!("XDND session with {w:#x} never ended"));
+        }
+        if self.x.held {
+            return Err("X buttons left down".into());
+        }
+        if self.x.mapped {
+            return Err("P left mapped".into());
+        }
+        if self.x.p_drops != 0 {
+            return Err("a drop on P never answered".into());
+        }
+        Ok(())
+    }
+}
+
+/// Which side of the world a step touches. Steps of the bridge's side
+/// (it reads an event or an X message, or its clock moves) and steps of the
+/// compositor's side (it processes a request, or the user acts on it) touch
+/// disjoint state and only append to the queues the other side pops from,
+/// so a bridge step and a compositor step commute, and enabling one never
+/// disables the other: the two orders reach the same state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Side {
+    Bridge,
+    Comp,
+    Both,
+}
+
+impl World {
+    fn side(&self, s: &Step) -> Side {
+        match s {
+            Step::Process
+            | Step::ForeignDrag
+            | Step::Motion
+            | Step::Modifiers(_)
+            | Step::Release
+            | Step::Escape
+            | Step::SelectionOffer
+            | Step::ForeignAccept(_)
+            | Step::ForeignActions(..)
+            | Step::ForeignEnd(_) => Side::Comp,
+            // before the drag the bridge sees the pointer leave the origin
+            Step::PointerTo(_) if self.scenario == Scenario::Outbound => Side::Both,
+            Step::PointerTo(_) => Side::Comp,
+            // these read the compositor's button and pointer
+            Step::XOwner | Step::OwnerLost | Step::ObsStatus(..) | Step::ObsFinished(..) => {
+                Side::Both
+            }
+            Step::Deliver
+            | Step::Tick
+            | Step::XStatus(..)
+            | Step::XFinished(..)
+            | Step::XGone(_)
+            | Step::XRequest(..)
+            | Step::TransferDone
+            | Step::PEnter
+            | Step::PPosition
+            | Step::PLeave
+            | Step::PDrop
+            | Step::TypesFetched => Side::Bridge,
+        }
+    }
+
+    fn independent(&self, a: &Step, b: &Step) -> bool {
+        matches!(
+            (self.side(a), self.side(b)),
+            (Side::Bridge, Side::Comp) | (Side::Comp, Side::Bridge)
+        )
+    }
+}
+
+/// Explores every order of `start`'s steps, depth first with sleep sets
+/// (Godefroid's partial-order reduction: of two orders of commuting steps
+/// only one is followed, which keeps every reachable state) and each state
+/// once per sleep set, checking every request when the compositor processes
+/// it and, from every state, the state the world settles in. Returns the
+/// number of states seen, or the first failure and the steps that led to
+/// it.
+pub fn explore(start: World, limit: usize) -> Result<usize, String> {
+    // a state, and the sleep set it was explored with
+    let mut seen: HashMap<u64, Vec<Step>> = HashMap::new();
+    let mut settled: HashSet<u64> = HashSet::new();
+    let mut stack: Vec<(World, Vec<Step>, Vec<Step>)> = vec![(start, Vec::new(), Vec::new())];
+    while let Some((w, path, mut sleep)) = stack.pop() {
+        let key = w.fingerprint();
+        match seen.get_mut(&key) {
+            Some(old) => {
+                if old.iter().all(|s| sleep.contains(s)) {
+                    continue;
+                }
+                // explored before with steps asleep that are awake now
+                old.retain(|s| sleep.contains(s));
+                sleep.clone_from(old);
+            }
+            None => {
+                seen.insert(key, sleep.clone());
+            }
+        }
+        if seen.len() > limit {
+            return Err(format!(
+                "more than {limit} states: raise the limit or lower the budget"
+            ));
+        }
+        if settled.insert(key) {
+            let mut rest = w.clone();
+            if let Err(e) = rest.settle().and_then(|()| rest.check_rest()) {
+                return Err(format!("{e}\n  after {path:?}, then settling"));
+            }
+        }
+        let steps: Vec<Step> = w
+            .steps()
+            .into_iter()
+            .filter(|s| !sleep.contains(s))
+            .collect();
+        let mut done: Vec<Step> = sleep.clone();
+        let mut children = Vec::new();
+        for s in steps {
+            let mut next = w.clone();
+            let mut p = path.clone();
+            p.push(s.clone());
+            if let Err(e) = next.apply(&s) {
+                return Err(format!("{e}\n  after {p:?}"));
+            }
+            let child_sleep: Vec<Step> = done
+                .iter()
+                .filter(|u| w.independent(u, &s))
+                .cloned()
+                .collect();
+            children.push((next, p, child_sleep));
+            done.push(s);
+        }
+        // the first step is explored first
+        stack.extend(children.into_iter().rev());
+    }
+    Ok(seen.len())
+}
+
+/// `walks` random paths of `start`, up to `len` steps each, chosen with a
+/// fixed seed (xorshift): deeper and with larger budgets than [`explore`]
+/// can afford, each request checked when processed and every path's
+/// settled state checked. Returns the steps taken.
+pub fn random_walks(start: &World, seed: u64, walks: usize, len: usize) -> Result<usize, String> {
+    let mut x = seed | 1;
+    let mut next = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    let mut total = 0;
+    for _ in 0..walks {
+        let mut w = start.clone();
+        let mut path = Vec::new();
+        for _ in 0..len {
+            let steps = w.steps();
+            if steps.is_empty() {
+                break;
+            }
+            let s = steps[(next() % steps.len() as u64) as usize].clone();
+            path.push(s.clone());
+            w.apply(&s).map_err(|e| format!("{e}\n  after {path:?}"))?;
+            total += 1;
+        }
+        w.settle()
+            .and_then(|()| w.check_rest())
+            .map_err(|e| format!("{e}\n  after {path:?}, then settling"))?;
+    }
+    Ok(total)
+}

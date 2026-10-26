@@ -1,0 +1,924 @@
+//! X -> Wayland: an X app's XDND drag that leaves its shown window becomes a
+//! Wayland drag of the bridge's, so it can drop on Nautilus, Firefox or
+//! another shown X window, as an X app's drag on GNOME's own Xwayland does
+//! (`meta_xwayland_dnd_handle_xfixes_selection_notify` and the
+//! `meta_x11_source_*` functions of `meta-xwayland-dnd.c`). The bridge is an
+//! ordinary Wayland client, not the compositor, so it works with what a
+//! client has:
+//!
+//! - **Armed**: an X client took `XdndSelection` while a pointer or tablet
+//!   button is held on a shown window A (mutter's candidate rule; touch is
+//!   excluded, as there). A held self-drag is not a drag-and-drop. Drags
+//!   inside A stay exactly as before, on the implicit grab.
+//! - **Probing**: the pointer left A's window. The bridge's proxy window P
+//!   (InputOnly, `XdndAware` 5) is mapped over the whole X screen and the X
+//!   pointer nudged, so the X source talks XDND to P: its `XdndEnter` gives
+//!   the types, which the Wayland drag must have before it reaches another
+//!   client (a Wayland offer's types are fixed when it is made). No enter
+//!   within [`PROBE_WAIT`]: the types are fetched (`XdndTypeList`, else
+//!   TARGETS) instead.
+//! - **Start**: a `wl_data_source` with the types (never a NULL source,
+//!   which crashes mutter 50.1), copy, move and ask set once before
+//!   `start_drag` (mutter's fixed set for X sources), from A's surface with
+//!   the press' serial. The compositor's `wl_pointer.leave` that follows
+//!   must not release the X buttons ([`Outbound::holds_buttons`]): the X
+//!   source's drag goes on until the Wayland one ends.
+//! - **Over another client's surface** (or none): P stays mapped and the X
+//!   pointer parked on it. Each `XdndPosition` to P is answered with an
+//!   `XdndStatus` saying what the Wayland target says (accept: the source
+//!   has a target and an action; that action), and a change of target or
+//!   action is sent unsolicited, exactly as mutter does
+//!   (`meta_x11_source_target`, `meta_x11_source_action`).
+//! - **Over a shown X window B** (the compositor enters one of the bridge's
+//!   surfaces with the bridge's own offer): P is unmapped, B raised in X and
+//!   the X pointer moved over it, so the X source talks XDND to B itself (X
+//!   <-> X stays X-internal, with its private types and actions, as between
+//!   two Xwayland windows). The bridge's own offer says what B says: with
+//!   RECORD, B's `XdndStatus` and `XdndFinished` as the X server saw them;
+//!   without, it accepts a copy.
+//! - **Drop on another client**: `dnd_drop_performed` releases the X
+//!   buttons at the parked point, the X source sends `XdndDrop` to P; each
+//!   `send(mime, fd)` converts `XdndSelection` into the fd; `dnd_finished`
+//!   converts `DELETE` for a move and sends `XdndFinished(1, action)`.
+//! - **Cancel** (Escape, a refused drop, a drop on nothing): the X source
+//!   ends its drag through XDND, not a synthetic Escape it may not honour:
+//!   an `XdndStatus` that refuses, then the release, so it sends
+//!   `XdndLeave` (over B the pointer first goes to P, whose next answer
+//!   refuses). A drop it made on P anyway gets `XdndFinished(0)`.
+//! - The X source losing `XdndSelection` ends everything at once.
+//!
+//! Every way out releases the X buttons exactly once, destroys the source
+//! exactly once, and answers each `XdndDrop` P received once.
+
+use super::codec::{VERSION, XAction};
+use super::offer::{Offers, final_action};
+use super::tables::{source_mimes, to_wl, to_x, x_target};
+use super::{ALL, COPY, Cmd, MOVE, Millis, NONE, OfferId, SourceId, XWindow};
+
+/// How long the X source has to answer P with an `XdndEnter` before its
+/// types are fetched.
+pub const PROBE_WAIT: Millis = 50;
+/// How long a cancel over a shown window waits for the X source's position
+/// on P (to refuse it) before it releases the buttons anyway.
+pub const CANCEL_WAIT: Millis = 100;
+/// How long after the release the X source has to drop on P before nothing
+/// is owed to it any more.
+pub const X_DROP_WAIT: Millis = 500;
+/// With RECORD: how long a drop on a shown window waits for that window's
+/// `XdndFinished`.
+pub const OWN_FINISH_TIMEOUT: Millis = 10_000;
+
+/// The button held when an X client took `XdndSelection`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Held {
+    /// The shown window it went down on.
+    pub window: XWindow,
+    /// That window's `wl_surface` (its protocol id): the drag's origin.
+    pub origin: u32,
+    /// The press' serial.
+    pub serial: u32,
+    /// A touch point's (no drag-and-drop then, as on GNOME's Xwayland).
+    pub touch: bool,
+    /// A held self-drag of a synced window is going on.
+    pub self_drag: bool,
+}
+
+/// The X source's XDND session with P.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct XSession {
+    source: XWindow,
+    version: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Outcome {
+    /// `dnd_finished`, with the source's last action.
+    Finished(u32),
+    /// `cancelled`.
+    Cancelled,
+}
+
+/// The bridge's own offer, while its drag is over one of its surfaces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Own {
+    offer: OfferId,
+    /// The shown window whose content it is, `None` for a header or shadow.
+    window: Option<XWindow>,
+    /// That window's last `XdndStatus` action, seen through RECORD.
+    status: XAction,
+    dropped: bool,
+    /// Dropped, with RECORD: given up at this time.
+    deadline: Millis,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Drag {
+    owner: XWindow,
+    source: SourceId,
+    /// The X source's type names.
+    names: Vec<String>,
+    xs: Option<XSession>,
+    /// The compositor showed the drag runs (the origin's pointer leave, an
+    /// event of the source, an enter).
+    confirmed: bool,
+    own: Option<Own>,
+    /// The source's last `target` named a type.
+    has_target: bool,
+    /// The source's last `action`.
+    action: u32,
+    source_live: bool,
+    released: bool,
+    /// Dropped: `dnd_drop_performed`, or a drop on one of the bridge's
+    /// surfaces.
+    dropped: bool,
+    /// The drop was on a shown X window: that window answers the X source.
+    on_own: bool,
+    outcome: Option<Outcome>,
+    /// The X source dropped on P after the release.
+    x_dropped: bool,
+    /// Nothing more is owed to the X source: its `XdndFinished` was sent,
+    /// or it will not drop on P.
+    x_answered: bool,
+    /// A cancel over a shown window releases at this time; after the
+    /// outcome, the wait for the X source's drop on P ends at this time.
+    wait: Option<Millis>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Phase {
+    Idle,
+    Armed {
+        owner: XWindow,
+        held: Held,
+    },
+    Probing {
+        owner: XWindow,
+        held: Held,
+        since: Millis,
+        fetching: bool,
+    },
+    /// An X drag with no type a Wayland drag could carry: it stays inside X.
+    Declined {
+        owner: XWindow,
+    },
+    Drag(Box<Drag>),
+}
+
+/// The X -> Wayland drag.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Outbound {
+    phase: Phase,
+    /// RECORD shows the X target's XDND replies to the X source.
+    record: bool,
+    /// P is mapped.
+    mapped: bool,
+    next_source: u32,
+}
+
+impl Outbound {
+    pub fn new(record: bool) -> Outbound {
+        Outbound {
+            phase: Phase::Idle,
+            record,
+            mapped: false,
+            next_source: 1,
+        }
+    }
+
+    fn map(&mut self, out: &mut Vec<Cmd>) {
+        if !self.mapped {
+            self.mapped = true;
+            out.push(Cmd::MapProxy);
+        }
+    }
+
+    fn unmap(&mut self, out: &mut Vec<Cmd>) {
+        if self.mapped {
+            self.mapped = false;
+            out.push(Cmd::UnmapProxy);
+        }
+    }
+
+    fn drag(&mut self) -> Option<&mut Drag> {
+        match &mut self.phase {
+            Phase::Drag(d) => Some(d),
+            _ => None,
+        }
+    }
+
+    /// The X buttons are held for the Wayland drag: a `wl_pointer.leave`
+    /// must not release them, the drag does when it ends.
+    pub fn holds_buttons(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d) if !d.released)
+    }
+
+    /// The X pointer is parked on P: the compositor's drag is over another
+    /// client's surface.
+    pub fn parks_pointer(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d)
+            if d.confirmed && !d.released && d.own.and_then(|o| o.window).is_none())
+    }
+
+    /// `wl_data_device` events belong to this drag (the bridge's own offer):
+    /// it runs and has not dropped.
+    pub fn routes_own(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d)
+            if d.source_live && d.outcome.is_none() && !d.dropped)
+    }
+
+    /// The bridge's own offer is entered and not dropped.
+    pub fn own_entered(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d) if d.own.is_some_and(|o| !o.dropped))
+    }
+
+    /// XFixes: `XdndSelection`'s owner is now `owner` (not the bridge's own
+    /// window), with `held` the button held on a shown window, if any.
+    pub fn owner(
+        &mut self,
+        offers: &mut Offers,
+        owner: Option<XWindow>,
+        held: Option<Held>,
+        out: &mut Vec<Cmd>,
+    ) {
+        let same = match &self.phase {
+            Phase::Idle => true,
+            Phase::Armed { owner: o, .. }
+            | Phase::Probing { owner: o, .. }
+            | Phase::Declined { owner: o } => owner == Some(*o),
+            Phase::Drag(d) => owner == Some(d.owner),
+        };
+        if !same {
+            self.abort(offers, out);
+        }
+        if matches!(self.phase, Phase::Idle)
+            && let (Some(owner), Some(held)) = (owner, held)
+            && !held.touch
+            && !held.self_drag
+        {
+            self.phase = Phase::Armed { owner, held };
+        }
+    }
+
+    /// The pointer left the origin window's geometry (content and header)
+    /// with the button still held.
+    pub fn left_origin(&mut self, now: Millis, out: &mut Vec<Cmd>) {
+        if let Phase::Armed { owner, held } = self.phase {
+            self.map(out);
+            out.push(Cmd::NudgePointer);
+            self.phase = Phase::Probing {
+                owner,
+                held,
+                since: now,
+                fetching: false,
+            };
+        }
+    }
+
+    /// `wl_pointer.button` released the last button: whether the release
+    /// goes to X now (false: the drag releases the buttons itself).
+    pub fn button_released(&mut self, out: &mut Vec<Cmd>) -> bool {
+        match &mut self.phase {
+            Phase::Idle => true,
+            Phase::Armed { .. } | Phase::Declined { .. } => {
+                self.phase = Phase::Idle;
+                true
+            }
+            Phase::Probing { .. } => {
+                self.unmap(out);
+                self.phase = Phase::Idle;
+                true
+            }
+            // the pointer still had its focus: start_drag was not taken
+            // (a stale serial), and the X source sees the release itself
+            Phase::Drag(d) if !d.confirmed => {
+                if d.source_live {
+                    out.push(Cmd::DestroySource { source: d.source });
+                }
+                self.unmap(out);
+                self.phase = Phase::Idle;
+                true
+            }
+            Phase::Drag(d) => d.released,
+        }
+    }
+
+    /// `wl_pointer.leave`: whether it may release the X buttons.
+    pub fn pointer_left(&mut self, out: &mut Vec<Cmd>) -> bool {
+        match &mut self.phase {
+            Phase::Drag(d) if !d.released => {
+                d.confirmed = true;
+                false
+            }
+            Phase::Drag(_) | Phase::Idle => true,
+            Phase::Armed { .. } | Phase::Declined { .. } => {
+                self.phase = Phase::Idle;
+                true
+            }
+            Phase::Probing { .. } => {
+                self.unmap(out);
+                self.phase = Phase::Idle;
+                true
+            }
+        }
+    }
+
+    fn start(
+        &mut self,
+        owner: XWindow,
+        held: Held,
+        names: Vec<String>,
+        xs: Option<XSession>,
+        out: &mut Vec<Cmd>,
+    ) {
+        let mimes = source_mimes(&names);
+        if mimes.is_empty() {
+            self.unmap(out);
+            self.phase = Phase::Declined { owner };
+            return;
+        }
+        let source = SourceId(self.next_source);
+        self.next_source = self.next_source.wrapping_add(1).max(1);
+        out.push(Cmd::CreateSource {
+            source,
+            mimes,
+            actions: ALL,
+        });
+        out.push(Cmd::StartDrag {
+            source,
+            origin: held.origin,
+            serial: held.serial,
+        });
+        self.phase = Phase::Drag(Box::new(Drag {
+            owner,
+            source,
+            names,
+            xs,
+            confirmed: false,
+            own: None,
+            has_target: false,
+            action: NONE,
+            source_live: true,
+            released: false,
+            dropped: false,
+            on_own: false,
+            outcome: None,
+            x_dropped: false,
+            x_answered: false,
+            wait: None,
+        }));
+    }
+
+    /// `XdndEnter` to P from `source`, its types `names` (inline or from
+    /// `XdndTypeList`), in `version`.
+    pub fn p_enter(
+        &mut self,
+        source: XWindow,
+        version: u8,
+        names: Vec<String>,
+        out: &mut Vec<Cmd>,
+    ) {
+        let xs = XSession { source, version };
+        match &mut self.phase {
+            Phase::Probing { owner, held, .. } if *owner == source => {
+                let (owner, held) = (*owner, *held);
+                self.start(owner, held, names, Some(xs), out);
+            }
+            Phase::Drag(d) if d.owner == source => d.xs = Some(xs),
+            _ => {}
+        }
+    }
+
+    /// The fetched types of the probed source (no `XdndEnter` came).
+    pub fn types_fetched(&mut self, names: Vec<String>, out: &mut Vec<Cmd>) {
+        if let Phase::Probing {
+            owner,
+            held,
+            fetching: true,
+            ..
+        } = self.phase
+        {
+            self.start(owner, held, names, None, out);
+        }
+    }
+
+    /// What P says to the X source: what the Wayland target says.
+    fn status(d: &Drag) -> (bool, XAction) {
+        let action = if d.has_target {
+            to_x(d.action)
+        } else {
+            XAction::None
+        };
+        (action != XAction::None, action)
+    }
+
+    fn send_status(d: &Drag, accept: bool, action: XAction, out: &mut Vec<Cmd>) {
+        if let Some(xs) = d.xs {
+            out.push(Cmd::SendStatus {
+                to: xs.source,
+                version: xs.version,
+                accept,
+                action,
+            });
+        }
+    }
+
+    /// Over another client's surface, before the end: P speaks for it.
+    fn foreign(d: &Drag) -> bool {
+        !d.released && d.outcome.is_none() && d.own.and_then(|o| o.window).is_none()
+    }
+
+    /// `XdndPosition` to P from `source`.
+    pub fn p_position(&mut self, source: XWindow, now: Millis, out: &mut Vec<Cmd>) {
+        match &mut self.phase {
+            Phase::Drag(d) if d.xs.is_some_and(|x| x.source == source) => {
+                if d.outcome == Some(Outcome::Cancelled) && !d.released {
+                    // the cancel over a shown window: the source is on P now
+                    Self::send_status(d, false, XAction::None, out);
+                    out.push(Cmd::ReleaseButtons);
+                    d.released = true;
+                    d.wait = None;
+                } else if Self::foreign(d) {
+                    let (accept, action) = Self::status(d);
+                    Self::send_status(d, accept, action, out);
+                } else {
+                    Self::send_status(d, false, XAction::None, out);
+                }
+                self.conclude(now, out);
+            }
+            // no XdndEnter yet: nothing to say
+            Phase::Probing { owner, .. } if *owner == source => {}
+            Phase::Drag(d) if d.owner == source => {}
+            // a source that still talks to P after its drag: P refuses
+            _ => out.push(Cmd::SendStatus {
+                to: source,
+                version: VERSION,
+                accept: false,
+                action: XAction::None,
+            }),
+        }
+    }
+
+    /// `XdndLeave` to P from `source`.
+    pub fn p_leave(&mut self, source: XWindow, now: Millis, out: &mut Vec<Cmd>) {
+        if let Phase::Drag(d) = &mut self.phase
+            && d.xs.is_some_and(|x| x.source == source)
+        {
+            d.xs = None;
+            if d.released {
+                // it ended without dropping on P: nothing owed
+                d.x_answered = true;
+            }
+            self.conclude(now, out);
+        }
+    }
+
+    /// `XdndDrop` to P from `source`.
+    pub fn p_drop(&mut self, source: XWindow, now: Millis, out: &mut Vec<Cmd>) {
+        match &mut self.phase {
+            // the drop P is owed an answer for: after the release over
+            // another client's surface (over a shown window, that window
+            // took the drop), once
+            Phase::Drag(d)
+                if d.released
+                    && !d.on_own
+                    && !d.x_dropped
+                    && !d.x_answered
+                    && d.xs.is_some_and(|x| x.source == source) =>
+            {
+                d.x_dropped = true;
+                self.conclude(now, out);
+            }
+            // a drop P did not ask for: refused at once
+            phase => {
+                let version = match phase {
+                    Phase::Drag(d) => d.xs.filter(|x| x.source == source).map(|x| x.version),
+                    _ => None,
+                };
+                out.push(Cmd::SendFinished {
+                    to: source,
+                    version: version.unwrap_or(VERSION),
+                    accepted: false,
+                    action: XAction::None,
+                });
+            }
+        }
+    }
+
+    fn live(&mut self, source: SourceId) -> Option<&mut Drag> {
+        self.drag().filter(|d| d.source == source && d.source_live)
+    }
+
+    /// `wl_data_source.target`.
+    pub fn source_target(&mut self, source: SourceId, mime: Option<&str>, out: &mut Vec<Cmd>) {
+        if let Some(d) = self.live(source) {
+            d.confirmed = true;
+            d.has_target = mime.is_some();
+            if Self::foreign(d) {
+                let (accept, action) = Self::status(d);
+                Self::send_status(d, accept, action, out);
+            }
+        }
+    }
+
+    /// `wl_data_source.action`.
+    pub fn source_action(&mut self, source: SourceId, action: u32, out: &mut Vec<Cmd>) {
+        if let Some(d) = self.live(source) {
+            d.confirmed = true;
+            d.action = action & ALL;
+            if Self::foreign(d) {
+                let (accept, action) = Self::status(d);
+                Self::send_status(d, accept, action, out);
+            }
+        }
+    }
+
+    /// `wl_data_source.send(mime, fd)`, `send` the caller's key for the fd:
+    /// whether a conversion was started (else the fd is closed).
+    pub fn source_send(
+        &mut self,
+        source: SourceId,
+        mime: &str,
+        send: u64,
+        out: &mut Vec<Cmd>,
+    ) -> bool {
+        let Some(d) = self.live(source) else {
+            return false;
+        };
+        out.push(Cmd::Convert {
+            target: x_target(&d.names, mime).to_owned(),
+            send,
+        });
+        true
+    }
+
+    /// `wl_data_source.dnd_drop_performed`.
+    pub fn source_drop_performed(&mut self, source: SourceId, out: &mut Vec<Cmd>) {
+        if let Some(d) = self.live(source) {
+            d.confirmed = true;
+            d.dropped = true;
+            if !d.released {
+                out.push(Cmd::ReleaseButtons);
+                d.released = true;
+            }
+        }
+    }
+
+    /// `wl_data_source.dnd_finished`.
+    pub fn source_finished(&mut self, source: SourceId, now: Millis, out: &mut Vec<Cmd>) {
+        let Some(d) = self.live(source) else {
+            return;
+        };
+        d.outcome = Some(Outcome::Finished(d.action));
+        d.source_live = false;
+        out.push(Cmd::DestroySource { source });
+        if !d.released {
+            // a drop the compositor took for the desktop itself
+            // (application/x-rootwindow-drop) comes without
+            // dnd_drop_performed: the X source drops on P now
+            out.push(Cmd::ReleaseButtons);
+            d.released = true;
+        }
+        self.conclude(now, out);
+    }
+
+    /// `wl_data_source.cancelled`.
+    pub fn source_cancelled(
+        &mut self,
+        offers: &mut Offers,
+        source: SourceId,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
+        let Some(d) = self.live(source) else {
+            return;
+        };
+        d.outcome = Some(Outcome::Cancelled);
+        d.source_live = false;
+        out.push(Cmd::DestroySource { source });
+        let over_own = !d.released && d.own.and_then(|o| o.window).is_some();
+        if let Some(own) = d.own.take() {
+            offers.destroy(own.offer, out);
+        }
+        if over_own {
+            // the X pointer is on a shown window that may take the drop:
+            // over to P first, which refuses the source's next position
+            d.wait = Some(now + CANCEL_WAIT);
+        } else if !d.released {
+            Self::send_status(d, false, XAction::None, out);
+            out.push(Cmd::ReleaseButtons);
+            d.released = true;
+        }
+        if over_own {
+            self.map(out);
+            out.push(Cmd::NudgePointer);
+        }
+        self.conclude(now, out);
+    }
+
+    /// `wl_data_device.enter` with the bridge's own `offer`, on the content
+    /// of shown window `window` (`None`: a header or shadow), at `root`;
+    /// `aware`: the window speaks XDND (`XdndAware` 3 or later).
+    #[allow(clippy::too_many_arguments)]
+    pub fn own_enter(
+        &mut self,
+        offers: &mut Offers,
+        offer: OfferId,
+        serial: u32,
+        window: Option<XWindow>,
+        aware: bool,
+        root: (i16, i16),
+        out: &mut Vec<Cmd>,
+    ) {
+        let record = self.record;
+        let Some(d) = self.drag() else {
+            offers.destroy(offer, out);
+            return;
+        };
+        d.confirmed = true;
+        if let Some(old) = d.own.take() {
+            offers.destroy(old.offer, out);
+        }
+        if !offers.entered(offer, serial) {
+            return;
+        }
+        d.own = Some(Own {
+            offer,
+            window,
+            status: XAction::None,
+            dropped: false,
+            deadline: 0,
+        });
+        match window {
+            Some(w) => {
+                // without RECORD the X target's answer is not seen: a window
+                // that speaks XDND is taken to accept a copy, one that does
+                // not takes nothing (as on GNOME's Xwayland, where the X
+                // source finds no target there)
+                if !record && aware {
+                    offers.accept_any(offer, out);
+                    let source = offers.get(offer).map_or(NONE, |o| o.source_actions);
+                    let preferred = if source & COPY != 0 { COPY } else { NONE };
+                    offers.set_actions(offer, source & ALL, preferred, out);
+                }
+                self.unmap(out);
+                out.push(Cmd::RaiseWindow { window: w });
+                out.push(Cmd::MovePointer { root });
+            }
+            None => {
+                self.map(out);
+                out.push(Cmd::NudgePointer);
+            }
+        }
+    }
+
+    /// `wl_data_device.motion` over one of the bridge's surfaces.
+    pub fn own_motion(&mut self, root: (i16, i16), out: &mut Vec<Cmd>) {
+        if let Some(d) = self.drag()
+            && !d.released
+            && d.own.is_some_and(|o| o.window.is_some() && !o.dropped)
+        {
+            out.push(Cmd::MovePointer { root });
+        }
+    }
+
+    /// `wl_data_device.leave` of the bridge's own offer.
+    pub fn own_leave(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(own) = d.own.filter(|o| !o.dropped) else {
+            return;
+        };
+        d.own = None;
+        let park = !d.released && d.outcome.is_none();
+        offers.destroy(own.offer, out);
+        if park {
+            self.map(out);
+            out.push(Cmd::NudgePointer);
+        }
+    }
+
+    /// `wl_data_device.drop` of the bridge's own offer.
+    pub fn own_drop(&mut self, offers: &mut Offers, now: Millis, out: &mut Vec<Cmd>) {
+        let record = self.record;
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(mut own) = d.own.filter(|o| !o.dropped) else {
+            return;
+        };
+        offers.dropped(own.offer);
+        own.dropped = true;
+        d.dropped = true;
+        d.on_own = own.window.is_some();
+        if !d.released {
+            // the X source drops on the window under the X pointer itself
+            out.push(Cmd::ReleaseButtons);
+            d.released = true;
+        }
+        if record && own.window.is_some() {
+            own.deadline = now + OWN_FINISH_TIMEOUT;
+            d.own = Some(own);
+        } else {
+            let action = offers.get(own.offer).map_or(NONE, |o| o.action);
+            let f = if action == MOVE { MOVE } else { COPY };
+            offers.finalize(own.offer, f, out);
+            d.own = None;
+        }
+        self.conclude(now, out);
+    }
+
+    /// RECORD: `XdndStatus` from shown window `from` to window `to`.
+    pub fn observed_status(
+        &mut self,
+        offers: &mut Offers,
+        from: XWindow,
+        to: XWindow,
+        accept: bool,
+        action: XAction,
+        out: &mut Vec<Cmd>,
+    ) {
+        let record = self.record;
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(own) = d.own.as_mut() else {
+            return;
+        };
+        if !record || own.dropped || own.window != Some(from) || to != d.owner {
+            return;
+        }
+        own.status = action;
+        let offer = own.offer;
+        let wl = to_wl(action);
+        if accept && wl != NONE {
+            offers.accept_any(offer, out);
+            let source = offers.get(offer).map_or(NONE, |o| o.source_actions) & ALL;
+            let preferred = if source & wl != 0 { wl } else { NONE };
+            offers.set_actions(offer, source, preferred, out);
+        } else {
+            offers.accept(offer, None, out);
+        }
+    }
+
+    /// RECORD: `XdndFinished` from shown window `from` to window `to`, in
+    /// protocol `version` (the lower of the two windows' `XdndAware`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn observed_finished(
+        &mut self,
+        offers: &mut Offers,
+        from: XWindow,
+        to: XWindow,
+        accepted: bool,
+        action: XAction,
+        version: u8,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(own) = d.own.filter(|o| o.dropped && o.window == Some(from)) else {
+            return;
+        };
+        if to != d.owner {
+            return;
+        }
+        d.own = None;
+        let succeeded = version < 5 || accepted;
+        let performed = if version >= 5 { to_wl(action) } else { NONE };
+        let source = offers.get(own.offer).map_or(NONE, |o| o.source_actions);
+        match final_action(to_wl(own.status), performed, source).filter(|_| succeeded) {
+            Some(f) => {
+                offers.finalize(own.offer, f, out);
+            }
+            None => offers.destroy(own.offer, out),
+        }
+        self.conclude(now, out);
+    }
+
+    /// What is still owed once the drag has ended, and the end itself.
+    fn conclude(&mut self, now: Millis, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        if d.released
+            && !d.x_answered
+            && let Some(outcome) = d.outcome
+        {
+            match d.xs {
+                // a shown window took the drop and answers the X source
+                // itself; with no session on P no drop on P comes
+                _ if d.on_own => d.x_answered = true,
+                None => d.x_answered = true,
+                Some(xs) if d.x_dropped => {
+                    match outcome {
+                        Outcome::Finished(a) => {
+                            if a == MOVE {
+                                out.push(Cmd::ConvertDelete);
+                            }
+                            out.push(Cmd::SendFinished {
+                                to: xs.source,
+                                version: xs.version,
+                                accepted: true,
+                                action: to_x(a),
+                            });
+                        }
+                        Outcome::Cancelled => out.push(Cmd::SendFinished {
+                            to: xs.source,
+                            version: xs.version,
+                            accepted: false,
+                            action: XAction::None,
+                        }),
+                    }
+                    d.x_answered = true;
+                }
+                Some(_) => {
+                    if d.wait.is_none() {
+                        d.wait = Some(now + X_DROP_WAIT);
+                    }
+                }
+            }
+        }
+        if !d.source_live && d.released && d.x_answered && d.own.is_none() {
+            self.unmap(out);
+            self.phase = Phase::Idle;
+        }
+    }
+
+    /// Timeouts at `now`.
+    pub fn tick(&mut self, offers: &mut Offers, now: Millis, out: &mut Vec<Cmd>) {
+        match &mut self.phase {
+            Phase::Probing {
+                owner,
+                since,
+                fetching,
+                ..
+            } if !*fetching && now >= *since + PROBE_WAIT => {
+                *fetching = true;
+                out.push(Cmd::FetchTypes { owner: *owner });
+            }
+            Phase::Drag(d) => {
+                if let Some(w) = d.wait
+                    && now >= w
+                {
+                    d.wait = None;
+                    if d.outcome == Some(Outcome::Cancelled) && !d.released {
+                        out.push(Cmd::ReleaseButtons);
+                        d.released = true;
+                    } else if d.released && d.outcome.is_some() {
+                        d.x_answered = true;
+                    }
+                }
+                if let Some(own) = d.own.filter(|o| o.dropped && now >= o.deadline) {
+                    d.own = None;
+                    offers.destroy(own.offer, out);
+                }
+                self.conclude(now, out);
+            }
+            _ => {}
+        }
+    }
+
+    /// The next time [`Outbound::tick`] has something to do.
+    pub fn deadline(&self) -> Option<Millis> {
+        match &self.phase {
+            Phase::Probing {
+                since,
+                fetching: false,
+                ..
+            } => Some(since + PROBE_WAIT),
+            Phase::Drag(d) => {
+                let own = d.own.filter(|o| o.dropped).map(|o| o.deadline);
+                d.wait.into_iter().chain(own).min()
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends the drag at once: source destroyed, buttons released, own offer
+    /// destroyed, P unmapped. Nothing is owed to an X source that lost its
+    /// selection.
+    pub fn abort(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        if let Phase::Drag(d) = &mut self.phase {
+            if d.source_live {
+                d.source_live = false;
+                out.push(Cmd::DestroySource { source: d.source });
+            }
+            if !d.released {
+                d.released = true;
+                out.push(Cmd::ReleaseButtons);
+            }
+            if let Some(own) = d.own.take() {
+                offers.destroy(own.offer, out);
+            }
+        }
+        self.unmap(out);
+        self.phase = Phase::Idle;
+    }
+
+    /// Nothing is going on.
+    pub fn idle(&self) -> bool {
+        matches!(self.phase, Phase::Idle) && !self.mapped
+    }
+}

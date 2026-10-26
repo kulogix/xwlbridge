@@ -88,6 +88,10 @@ mod clip;
 mod cursor;
 // -showwindows decorations (research/release/design_decorations.md)
 mod decor;
+// -showwindows drag and drop: XDND <-> wl_data_device, pure (dnd/mod.rs); the
+// reverse thread and the dnd thread drive it once they are wired up
+#[cfg_attr(not(test), allow(dead_code))]
+mod dnd;
 // GNOME's live settings for the decorations (settings portal, dconf fallback)
 #[cfg(feature = "gnome")]
 mod decor_settings;

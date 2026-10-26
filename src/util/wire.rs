@@ -46,10 +46,15 @@ pub const SET_APP_ID: usize = max_str(0);
 /// `xdg_toplevel_tag_manager_v1.set_toplevel_tag(toplevel, tag)`.
 #[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
 pub const SET_TOPLEVEL_TAG: usize = max_str(4);
-/// A data source's `offer(mime_type)` (ext and wlr data control).
+/// A data source's `offer(mime_type)` (`wl_data_source`, ext and wlr data
+/// control).
 pub const OFFER: usize = max_str(0);
-/// A data offer's `receive(mime_type, fd)` (ext and wlr data control).
+/// A data offer's `receive(mime_type, fd)` (`wl_data_offer`, ext and wlr data
+/// control).
 pub const RECEIVE: usize = max_str(0);
+/// `wl_data_offer.accept(serial, mime_type)`.
+#[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
+pub const ACCEPT: usize = max_str(4);
 
 /// `s` as a text argument of at most `max` bytes: up to its first NUL (where
 /// the receiver's C string ends anyway), then cut at the last character
@@ -207,8 +212,9 @@ mod tests {
         assert_eq!(SET_APP_ID, 4083);
         assert_eq!(OFFER, 4083);
         assert_eq!(RECEIVE, 4083);
-        // the toplevel's object id takes 4 more
+        // the toplevel's object id takes 4 more, as does accept's serial
         assert_eq!(SET_TOPLEVEL_TAG, 4079);
+        assert_eq!(ACCEPT, 4079);
         for others in [0, 4, 8, 12] {
             let n = max_str(others);
             let padded = |len: usize| (len + 1).div_ceil(4) * 4;
