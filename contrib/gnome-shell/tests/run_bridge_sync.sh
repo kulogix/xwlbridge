@@ -10,8 +10,9 @@
 # map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw, _NET_WM_STATE_FOCUSED
 # following the desktop's focus) and what a GTK 3 window makes of it (gtk3_state_probe.py: its restore button
 # after gtk_window_maximize() before show, and :backdrop while unfocused), a refused activation told again at each
-# refusal (GNOME flags it once the window is covered), and keep-above when the extension comes back (a client's
-# change meanwhile, the user's next change). ENGINE picks the engine (xvnc, or xvfb;
+# refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is covered),
+# and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also on a
+# window that opened while the extension was away). ENGINE picks the engine (xvnc, or xvfb;
 # nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
 # -nodecorations: the sync checks' rectangles predate 0.3.0's decorations).
 # Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state)
@@ -248,21 +249,44 @@ elif [ "$MODE" = state ]; then
   sleep 2.5  # past the raise gating's 3 s since the first request
   X activate $A2; sleep 1
   check "att2 asks again, covered: it demands attention on the desktop now" "$(desk att2 attention)" True
-  # the extension goes and comes back (as at every unlock): keep-above is told again as the window has it, and the
-  # desktop's next report is the user's change, not a first report of the window
-  X state $L 1 _NET_WM_STATE_ABOVE; sleep 1
-  check "xlogo asks ABOVE: above on the desktop" "$(desk xlogo above)" True
+  # the same for a client's own request (Qt's QApplication::alert): mutter's _NET_WM_STATE handler decides at each
+  # ADD of DEMANDS_ATTENTION, so a request repeated once the window is covered flags it, although the bridge's
+  # state did not change
+  A1=$(head -1 "$OUT/att1.id")
+  cmd raise att2; cmd move att1 40 560; sleep 0.5
+  check "att1 next to the focused att2: in full view" "$(X covered "$OUT/desk.jsonl" att1) $(desk att2 focus)" "False True"
+  X state $A1 1 _NET_WM_STATE_DEMANDS_ATTENTION; sleep 1
+  check "att1 asks DEMANDS_ATTENTION in full view: the desktop flags nothing (mutter)" "$(desk att1 attention)" False
+  cmd move att2 $(dpos att1 | tr , ' '); sleep 0.5
+  check "the desktop moves att2 over att1: att1 is covered" "$(X covered "$OUT/desk.jsonl" att1)" True
+  X state $A1 1 _NET_WM_STATE_DEMANDS_ATTENTION; sleep 1
+  check "att1 asks DEMANDS_ATTENTION again, covered: it demands attention on the desktop now" \
+    "$(desk att1 attention)" True
+  # the extension goes and comes back (as at every unlock): keep-above is told again as each window has it (two
+  # windows whose client removed ABOVE meanwhile: whichever the bridge comes to second would flap if it were told
+  # from the state before), and the desktop's next report is the user's change, not a first report of the window,
+  # also for a window that opened while the extension was away (an app's window that opens during the lock screen)
+  X state $L 1 _NET_WM_STATE_ABOVE; X state $A1 1 _NET_WM_STATE_ABOVE; sleep 1
+  check "xlogo and att1 ask ABOVE: above on the desktop" "$(desk xlogo above) $(desk att1 above)" "True True"
   ext DisableExtension; sleep 1
-  X state $L 0 _NET_WM_STATE_ABOVE; sleep 1
+  X state $L 0 _NET_WM_STATE_ABOVE; X state $A1 0 _NET_WM_STATE_ABOVE
+  X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; AW=$(head -1 "$OUT/away.id")
   ext EnableExtension; sleep 3
-  check "extension back: the ABOVE xlogo removed while it was away is gone on the desktop too" \
-    "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE)" "False 0"
-  check "... and xlogo was not told above on the way (no flap)" \
-    "$(awk -v w="$L stays above other windows" '/window state no longer follows the desktop/{n=0} index($0, w){n++} END{print n+0}' "$OUT/bridge.log")" 0
+  check "extension back: the ABOVE xlogo and att1 removed while it was away is gone on the desktop too" \
+    "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE) $(desk att1 above) $(has_state $A1 _NET_WM_STATE_ABOVE)" \
+    "False 0 False 0"
+  flaps() { awk -v w="$1 stays above other windows" '/window state no longer follows the desktop/{n=0} index($0, w){n++} END{print n+0}' "$OUT/bridge.log"; }
+  check "... and neither was told above on the way (no flap)" "$(flaps $L) $(flaps $A1)" "0 0"
   check "extension back: xeyes still above" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "True 1"
   cmd unabove xeyes; sleep 1
   check "the user turns Always on Top off after the extension came back: off, and out of the property" \
     "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "False 0"
+  check "a window that opened while the extension was away: not above" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "False 0"
+  cmd above away; sleep 1
+  check "the user's first Always on Top on it after the extension came back: above, and in its property" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways
