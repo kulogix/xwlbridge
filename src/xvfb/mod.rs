@@ -1108,7 +1108,7 @@ impl Target {
 /// and XKB reports it as a BellNotify only to the clients that selected bells
 /// on that very keyboard. A client with no window rings on the virtual core
 /// keyboard. -showwindows gives every client with a top-level the reverse
-/// master (`reverse::adopt_client`), so those clients ring on its keyboard.
+/// master (`reverse::adopt_at_create`), so those clients ring on its keyboard.
 /// On GNOME's Xwayland every client is on the core keyboard, where mutter
 /// listens: listening on both keyboards here hears the same bells. A bell
 /// rings on one master keyboard (and its slaves, which nobody selects here),
@@ -4518,7 +4518,7 @@ mod tests {
         let reverse = u8::try_from(devs.keyboard).unwrap();
         assert_eq!(bells, super::BellKeyboards(vec![core, reverse]));
         // a client with a top-level, adopted as the reverse thread does at its
-        // CreateNotify (reverse::adopt_client), and one without a window
+        // CreateNotify (reverse::adopt_at_create), and one without a window
         let shown = xvfb.connect();
         let w = shown.generate_id().unwrap();
         let s = &shown.setup().roots[0];

@@ -173,8 +173,8 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   sources (a layout group of its keymap, counted from 0 in the keymap's order: `pc+us+de:2+...` has `de` as layout
   1), and shown windows type that layout now. Like GNOME's own Xwayland, the bridge hears of a switch, and of the
   Caps Lock and Num Lock state, while a shown window has the desktop's keyboard and when one gets it. With the
-  GNOME backend, `gnome: keyboard layout 1 is active` follows: the core keyboard takes that layout too (shown GTK 3
-  windows type with it, see [no-split](no-split.md)). With `-verbose`, `the desktop's locked modifiers 0x12` gives
+  GNOME backend, `gnome: keyboard layout 1 is active` follows: the core keyboard takes that layout too (engine-side
+  tools type with it, see [no-split](no-split.md)). With `-verbose`, `the desktop's locked modifiers 0x12` gives
   the lock state that came with it (0x02 Caps Lock, 0x10 Num Lock). `can't put the desktop's layout and lock state
   onto the reverse keyboard` means shown windows keep the X server's own layout group and lock state, which follow
   only the keys typed into them.

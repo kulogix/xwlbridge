@@ -24,13 +24,17 @@
 //!
 //! x11rb's LatchLockState has no `latchMods` (xcb-proto has a pad byte there), so the request is encoded here.
 //!
+//! A client of a shown window reads this keyboard as its XkbUseCoreKbd: the bridge adopts it when it creates its
+//! first top-level window (`adopt_at_create`), before toolkits read their keymap and lock state (GDK does as its
+//! display opens, and keeps that device). So GTK 3 sees all of the keymap's layouts (its shortcuts find c and v
+//! under a non-Latin layout, as on Xwayland) and its own Caps/Num Lock state follows the desktop's.
+//!
 //! The core keyboard's lock state is left alone: it is the forward path's keyboard (VNC viewers, engine-side
 //! XTest tools). Its keymap is the active layout alone (`Agent::upload_keymap`), and the layout the desktop has
 //! active goes to the backend too (`report_group`, `Server::desktop_group`), as a session's keyboard reports it,
-//! so the core keyboard follows the switch also while no session runs. Shown GTK 3 windows need that: GTK reads
-//! its keymap through XkbUseCoreKbd once, before the bridge adopts its client onto the reverse master, and libX11
-//! then keeps reading that device (the core keyboard), so GTK types the core keyboard's layout; the group in its
-//! key events (from the reverse master) wraps to that one layout.
+//! so the core keyboard follows the switch also while no session runs: for engine-side tools, and for a client
+//! that read its keyboard before the bridge adopted it (libX11 keeps the device of its first read). Such a client
+//! types the active layout, but has that layout alone (no Latin shortcuts under a non-Latin one).
 
 use std::io::IoSlice;
 
@@ -162,7 +166,8 @@ impl State {
     /// `wl_keyboard.modifiers`: the desktop's layout group and lock state go onto the reverse keyboards, as
     /// Xwayland puts them onto its seat keyboard and that keyboard's master.
     pub(super) fn desktop_modifiers(&mut self, m: Modifiers) {
-        // the core keyboard's layout follows (GTK 3 types with it), whatever the reverse keyboards can do
+        // the core keyboard's layout follows (engine-side tools, clients adopted late), whatever the reverse
+        // keyboards can do
         if self.kbd_state.report(m.group) {
             (self.report_group)(m.group);
         }

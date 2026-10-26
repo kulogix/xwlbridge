@@ -884,6 +884,31 @@ fn send_tag(
     true
 }
 
+/// Gives the client of `w`, a top-level window just created, the reverse
+/// master `pointer` as its ClientPointer, over `x`, before the window is mapped
+/// and before the client reads its keyboard: some clients pick their XInput
+/// devices once, when their window comes up (onboard's XInput event source),
+/// and GDK (GTK 3) keeps the keyboard XkbUseCoreKbd names at its first keymap
+/// or lock-state read (libX11 keeps the device id of that reply, and the X
+/// server resolves an XKB event selection when it is made), so a client
+/// adopted only when its window maps types with the core keyboard's keymap
+/// (the active layout alone: no Latin shortcuts under a non-Latin source).
+///
+/// At every top-level, not once per client: the X server gives a new client
+/// the resource base of a client that has gone, so a base adopted before says
+/// nothing about the client that has it now. XISetClientPointer is
+/// idempotent; it is not waited for (an error, such as a window already gone,
+/// comes to the event loop), and it is flushed at once, as the client is
+/// starting up.
+fn adopt_at_create(
+    x: &RustConnection,
+    w: Window,
+    pointer: u16,
+) -> Result<(), x11rb::errors::ConnectionError> {
+    drop(x.xinput_xi_set_client_pointer(w, pointer)?);
+    x.flush()
+}
+
 /// Runs the reverse direction on its own thread (own X and Wayland
 /// connections) for the life of the process; later calls (agent restarts)
 /// do nothing. `report_group` is told the layout the desktop has active
@@ -1809,8 +1834,6 @@ struct State {
     windows: HashMap<Window, Shown>,
     /// Shown popups, oldest first (the last is the topmost).
     popups: Vec<Window>,
-    /// Clients (resource bases) given the reverse master.
-    adopted: Vec<u32>,
     /// Override-redirect windows the compositor dismissed: not shown again
     /// until they are mapped again.
     dismissed: Vec<Window>,
@@ -2092,7 +2115,6 @@ fn run(
         display,
         windows: HashMap::new(),
         popups: Vec::new(),
-        adopted: Vec::new(),
         dismissed: Vec::new(),
         canvas: None,
         pointer_on: None,
@@ -3297,25 +3319,13 @@ impl State {
 
     /// Gives `w`'s client the reverse master as its ClientPointer, so its
     /// pointer grabs, warps and queries follow the desktop's input on it.
-    fn adopt_client(&mut self, w: Window) {
+    fn adopt_client(&self, w: Window) {
         let set = self.x.xinput_xi_set_client_pointer(w, self.devs.pointer);
-        match set
+        if let Err(e) = set
             .map_err(AnyError::from)
             .and_then(|c| c.check().map_err(AnyError::from))
         {
-            Ok(()) => {
-                let client = self.client_of(w);
-                if !self.adopted.contains(&client) {
-                    self.adopted.push(client);
-                    // (resource bases are reused: forget the oldest)
-                    if self.adopted.len() > 256 {
-                        self.adopted.remove(0);
-                    }
-                }
-            }
-            Err(e) => {
-                crate::vlog!("-showwindows: can't give {w:#x}'s client the reverse pointer: {e}")
-            }
+            crate::vlog!("-showwindows: can't give {w:#x}'s client the reverse pointer: {e}")
         }
     }
 
@@ -4029,14 +4039,14 @@ impl State {
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
         match ev {
-            // A client's first top-level window: give it the reverse master
-            // now, before it is mapped, as some clients pick their XInput
-            // devices once, from their ClientPointer, when their window comes
-            // up (onboard's XInput event source)
+            // A new top-level window: give its client the reverse master now,
+            // before the window is mapped (see `adopt_at_create`)
             Event::CreateNotify(e) if e.parent == self.root && !e.override_redirect => {
-                let client = self.client_of(e.window);
-                if !self.adopted.contains(&client) {
-                    self.adopt_client(e.window);
+                if let Err(err) = adopt_at_create(&self.x, e.window, self.devs.pointer) {
+                    crate::vlog!(
+                        "-showwindows: can't give {:#x}'s client the reverse pointer: {err}",
+                        e.window
+                    );
                 }
             }
             Event::MapNotify(e) if e.event == self.root => {
@@ -9418,5 +9428,113 @@ mod tests {
         ));
         assert!(!send_tag(&w.tags, &w.toplevel, "xwlbridge:1:0x1\0"));
         assert_eq!(w.sent(), vec![]);
+    }
+
+    /// The X server gives a new client the slot (resource base) of a client that has gone, so the reverse thread
+    /// adopts at every top-level's CreateNotify (`adopt_at_create`), not once per base: a client in a departed
+    /// client's slot, like any other, has the reverse keyboard as its XkbUseCoreKbd from its first top-level on,
+    /// before its window maps (GDK reads its keymap and lock state then, and keeps that keyboard), not the core
+    /// keyboard, whose keymap is the active layout alone.
+    #[test]
+    fn a_new_client_in_a_departed_clients_slot_is_adopted_at_its_first_top_level() {
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        use x11rb::protocol::xproto::{
+            ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask, WindowClass,
+        };
+        let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb");
+            return;
+        };
+        let agent = xvfb.connect();
+        agent
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let devs = create_master(&agent).unwrap();
+        // the reverse thread's connection, which hears top-levels come
+        let reverse = xvfb.connect();
+        reverse
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let root = reverse.setup().roots[0].root;
+        reverse
+            .change_window_attributes(
+                root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        let top_level = |c: &RustConnection| {
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                w,
+                root,
+                0,
+                0,
+                10,
+                10,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            c.flush().unwrap();
+            w
+        };
+        // the reverse thread at the next top-level's CreateNotify (then a round trip: the X server has it)
+        let adopt_next = || loop {
+            if let Event::CreateNotify(e) = reverse.wait_for_event().unwrap()
+                && e.parent == root
+                && !e.override_redirect
+            {
+                adopt_at_create(&reverse, e.window, devs.pointer).unwrap();
+                reverse.get_input_focus().unwrap().reply().unwrap();
+                return e.window;
+            }
+        };
+        let core_keyboard = |c: &RustConnection| {
+            assert!(
+                c.xkb_use_extension(1, 0)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .supported
+            );
+            let id = c.xkb_get_state(xkb::ID::USE_CORE_KBD.into()).unwrap();
+            u16::from(id.reply().unwrap().device_id)
+        };
+        // a client with a window comes, is adopted, and goes (its window with it)
+        let first = xvfb.connect();
+        let base = first.setup().resource_id_base;
+        let w = top_level(&first);
+        assert_eq!(adopt_next(), w);
+        assert_eq!(core_keyboard(&first), devs.keyboard);
+        drop(first);
+        loop {
+            if let Event::DestroyNotify(e) = reverse.wait_for_event().unwrap()
+                && e.window == w
+            {
+                break;
+            }
+        }
+        // the next client gets its slot, and its first top-level the reverse keyboard
+        let second = xvfb.connect();
+        assert_eq!(
+            second.setup().resource_id_base,
+            base,
+            "a departed client's slot"
+        );
+        let w = top_level(&second);
+        assert_eq!(adopt_next(), w);
+        assert_eq!(core_keyboard(&second), devs.keyboard);
+        // (a client with no window is on the core keyboard)
+        let plain = xvfb.connect();
+        assert_ne!(core_keyboard(&plain), devs.keyboard);
     }
 }

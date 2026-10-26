@@ -1,10 +1,10 @@
 //! The desktop's keymap on the reverse keyboards: the layout shown windows type with.
 //!
-//! A client with a shown window is adopted onto the reverse master (`adopt_client`), so its core keyboard is that
-//! master's keyboard, and the desktop's keys reach it as XTest presses through the master's XTest keyboard. Each
-//! X device has a keymap of its own. The agent's upload (`Agent::upload_keymap`: xkbcomp without `-i`) reaches the
-//! core keyboard and its slaves only, so the reverse devices kept the X server's default map (`us`): on a German
-//! desktop a shown window typed `y` for the Z key and Alt_R+q for AltGr+Q.
+//! A client with a window is adopted onto the reverse master (at its first top-level, `adopt_at_create`), so its
+//! core keyboard is that master's keyboard, and the desktop's keys reach it as XTest presses through the master's
+//! XTest keyboard. Each X device has a keymap of its own. The agent's upload (`Agent::upload_keymap`: xkbcomp
+//! without `-i`) reaches the core keyboard and its slaves only, so the reverse devices kept the X server's default
+//! map (`us`): on a German desktop a shown window typed `y` for the Z key and Alt_R+q for AltGr+Q.
 //!
 //! Xwayland applies every `wl_keyboard.keymap` to its seat keyboard and to that keyboard's master
 //! (`xwayland-input.c`, `keyboard_handle_keymap`), all of the keymap's layouts included. The reverse thread does
