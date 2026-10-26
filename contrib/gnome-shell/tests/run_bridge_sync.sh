@@ -3,17 +3,17 @@
 # probe extension (reports the desktop windows, moves/raises/maximises one on request), the bridge given as $1
 # with -showwindows on an Xvnc engine, and X clients (xlogo, xeyes) driven from the X side (bridge_sync_x.py).
 # MODE (second argument): sync (default) checks the sync; off runs with XWLBRIDGE_WINDOWS_EXTENSION=off and checks
-# the 0.1.2 behaviour; nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot
-# grow: the layout no longer fits it, so the geometry sync goes off while window state (keep-above, attention,
-# activation) still follows the desktop, also on a window that opened while the extension was away; state checks that the bridge owns each window's _NET_WM_STATE as mutter
-# does on GNOME's own Xwayland (its pre-map state read once, written in mutter's order, a client's own write after
-# map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw, _NET_WM_STATE_FOCUSED
-# following the desktop's focus) and what a GTK 3 window makes of it (gtk3_state_probe.py: its restore button
-# after gtk_window_maximize() before show, and :backdrop while unfocused), a refused activation told again at each
-# refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is covered),
-# and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also on a
-# window that opened while the extension was away). ENGINE picks the engine (xvnc, or xvfb;
-# nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
+# the 0.1.2 behaviour; nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot grow:
+# the layout no longer fits it, so the geometry sync goes off while window state (keep-above, attention, activation)
+# still follows the desktop, also on a window that opened while the extension was away; state checks that the bridge
+# owns each window's _NET_WM_STATE as mutter does on GNOME's own Xwayland (its pre-map state read once, written in
+# mutter's order, a client's own write after map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property
+# deleted on withdraw, _NET_WM_STATE_FOCUSED following the desktop's focus) and what a GTK 3 window makes of it
+# (gtk3_state_probe.py: its restore button after gtk_window_maximize() before show, and :backdrop while unfocused),
+# a refused activation told again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME
+# flags them once the window is covered), and keep-above when the extension comes back (a client's change meanwhile,
+# the user's next change, also on a window that opened while the extension was away). ENGINE picks the engine (xvnc,
+# or xvfb; nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
 # -nodecorations: the sync checks' rectangles predate 0.3.0's decorations).
 # Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state)
 # python3-gi with GTK 3, never inside your own desktop session (it refuses to run where a gnome-shell already
