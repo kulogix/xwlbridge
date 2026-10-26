@@ -29,4 +29,4 @@ pub mod x11;
 pub mod xkbdesc;
 
 /// The shared state both protocol sides exchange (see [`server`]).
-pub(crate) use server::Server;
+pub(crate) use server::{DesktopGroup, Notify, Server};

@@ -104,8 +104,9 @@ use crate::util::wire;
 mod clientmsg;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
-// the desktop's keyboard and pointer on shown windows, the desktop's keymap on
-// the reverse keyboards,
+// the desktop's keyboard and pointer on shown windows, the desktop's keymap and
+// keyboard state (layout group, locks) on the reverse keyboards,
+mod kbdstate;
 mod keyboard;
 mod keymap;
 mod pointer;
@@ -885,7 +886,9 @@ fn send_tag(
 
 /// Runs the reverse direction on its own thread (own X and Wayland
 /// connections) for the life of the process; later calls (agent restarts)
-/// do nothing.
+/// do nothing. `report_group` is told the layout the desktop has active
+/// whenever the thread hears it change (`Server::desktop_group`).
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_once(
     display: u32,
     devs: Devices,
@@ -894,6 +897,7 @@ pub fn spawn_once(
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
+    report_group: Box<dyn Fn(u32) + Send>,
 ) {
     if SPAWNED.swap(true, Ordering::SeqCst) {
         return;
@@ -909,6 +913,7 @@ pub fn spawn_once(
                 decorations,
                 windowbuttons,
                 hidpi,
+                report_group,
             ) {
                 crate::warning!("-showwindows: stopped: {e}");
             }
@@ -1777,6 +1782,11 @@ struct State {
     keyboard: Option<wl_keyboard::WlKeyboard>,
     /// The desktop's keymap on the reverse keyboards (`keymap`).
     keymap: keymap::Keymaps,
+    /// The desktop's layout group and lock state on them (`kbdstate`).
+    kbd_state: kbdstate::KbdState,
+    /// Where the desktop's active layout goes when it changes (the backend,
+    /// whose core keyboard holds that layout alone).
+    report_group: Box<dyn Fn(u32) + Send>,
     constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
@@ -1965,6 +1975,7 @@ struct State {
     qh: QueueHandle<State>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     display: u32,
     devs: Devices,
@@ -1973,6 +1984,7 @@ fn run(
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
+    report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<(), AnyError> {
     let (x, screen) = super::connect(display, auth)?;
     CONNECTION_BASE.store(x.setup().resource_id_base, Ordering::Relaxed);
@@ -2065,6 +2077,8 @@ fn run(
         pointer: None,
         keyboard: None,
         keymap: keymaps,
+        kbd_state: kbdstate::KbdState::default(),
+        report_group,
         constraints: None,
         relative_manager: None,
         viewporter: None,

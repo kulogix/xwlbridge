@@ -9,8 +9,8 @@
 //! Xwayland applies every `wl_keyboard.keymap` to its seat keyboard and to that keyboard's master
 //! (`xwayland-input.c`, `keyboard_handle_keymap`), all of the keymap's layouts included. The reverse thread does
 //! the same with the keymap the compositor sends its own `wl_keyboard` (at `get_keyboard` and on every change):
-//! it loads it onto the reverse master keyboard and every keyboard attached to it. Following the layout group
-//! (`wl_keyboard.modifiers`) is a later step; until then the X server's group stays where it is (the first).
+//! it loads it onto the reverse master keyboard and every keyboard attached to it. Which of its layouts is active
+//! (the group), and the lock state, come in `wl_keyboard.modifiers` (`kbdstate`).
 //!
 //! How it loads: XkbGetKbdByName with the xkeyboard-config components the keymap names, which the X server
 //! compiles from its own data (setxkbmap's way, one request per device and no process of ours). x11rb's
@@ -18,7 +18,7 @@
 //! keymap that names no components (mutter 46 wrote "(unnamed)"), names the request can't carry, or a load the
 //! server refuses go to `xkbcomp -i <device>` instead, as the agent's upload does for the core keyboard.
 //!
-//! The core keyboard keeps the agent's map (the active layout alone): the forward path is unchanged.
+//! The core keyboard keeps the agent's map (the active layout alone, `kbdstate` tells the backend which).
 
 use std::io::IoSlice;
 use std::os::fd::OwnedFd;
@@ -188,6 +188,12 @@ impl Keymaps {
         }
     }
 
+    /// Whether XKB is initialised on the reverse thread's connection (every XKB request but XkbUseExtension is
+    /// BadAccess without it).
+    pub fn has_xkb(&self) -> bool {
+        self.xkb
+    }
+
     /// Whether `keyboards` already hold what `plan` would load (mutter sends the keymap again with every new
     /// wl_keyboard, as when the seat's last keyboard went and came back): each load makes the X server compile
     /// the keymap and every client read it again.
@@ -247,6 +253,8 @@ impl State {
         }
         let t0 = Instant::now();
         let mut ways = Vec::new();
+        // (a load may leave the X server's latches anywhere: the next state sets them again)
+        self.kbd_state.reset();
         for &kbd in &keyboards {
             match self.load_keymap(kbd, &plan) {
                 Ok(way) => ways.push(way),
@@ -305,7 +313,7 @@ impl State {
 
 /// XkbGetKbdByName on keyboard `kbd` over `x` (which has done XkbUseExtension): the X server compiles the keymap
 /// `c` names and makes it the device's. Waits for the reply, so keys sent after it are read with the new keymap.
-fn load_by_name(x: &RustConnection, kbd: u16, c: &Components) -> Result<(), AnyError> {
+pub(super) fn load_by_name(x: &RustConnection, kbd: u16, c: &Components) -> Result<(), AnyError> {
     let major = x
         .extension_information(xkb::X11_EXTENSION_NAME)?
         .ok_or("no XKB")?
@@ -323,7 +331,7 @@ fn load_by_name(x: &RustConnection, kbd: u16, c: &Components) -> Result<(), AnyE
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// A libxkbcommon keymap's header lines, as mutter 50 writes them (the top-level separators as `_`, a
@@ -529,7 +537,7 @@ mod tests {
     const XK_Q: u32 = 0x71;
     const XK_A: u32 = 0x61;
 
-    fn components(symbols: &str) -> Components {
+    pub(in crate::xvfb::reverse) fn components(symbols: &str) -> Components {
         Components {
             keycodes: "evdev+aliases(qwertz)".into(),
             types: "complete".into(),
@@ -540,20 +548,21 @@ mod tests {
 
     /// The reverse master as the agent makes it, a client adopted onto it as `adopt_client` does, and a
     /// connection like the reverse thread's (XTest through the reverse master, XKB on).
-    struct Bed {
+    pub(in crate::xvfb::reverse) struct Bed {
         _xvfb: crate::xvfb::tests::TestXvfb,
         display: u32,
-        agent: RustConnection,
-        reverse: RustConnection,
-        shown: RustConnection,
+        pub(in crate::xvfb::reverse) agent: RustConnection,
+        pub(in crate::xvfb::reverse) reverse: RustConnection,
+        pub(in crate::xvfb::reverse) shown: RustConnection,
         plain: RustConnection,
         window: u32,
-        keyboards: Vec<u16>,
-        core: u16,
+        /// The reverse master's keyboards: the attached ones, then the master.
+        pub(in crate::xvfb::reverse) keyboards: Vec<u16>,
+        pub(in crate::xvfb::reverse) core: u16,
     }
 
     impl Bed {
-        fn new() -> Option<Bed> {
+        pub(in crate::xvfb::reverse) fn new() -> Option<Bed> {
             use x11rb::connection::Connection as _;
             use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
             let xvfb = crate::xvfb::tests::TestXvfb::start()?;
@@ -650,6 +659,11 @@ mod tests {
         /// A key pressed and released the way the reverse thread types (XTest through the reverse master's XTest
         /// keyboard, the shown window focused on the reverse keyboard): the keycode the shown client's KeyPress has.
         fn type_key(&self, keycode: u8) -> u8 {
+            self.type_key_state(keycode).0
+        }
+
+        /// The same, with the KeyPress's state (the modifiers and, for a client using XKB, the group).
+        pub(in crate::xvfb::reverse) fn type_key_state(&self, keycode: u8) -> (u8, u16) {
             use x11rb::connection::Connection as _;
             use x11rb::protocol::xproto::{
                 ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
@@ -676,10 +690,10 @@ mod tests {
             }
             self.reverse.get_input_focus().unwrap().reply().unwrap();
             self.shown.get_input_focus().unwrap().reply().unwrap();
-            let mut got = 0;
+            let mut got = (0, 0);
             while let Some(ev) = self.shown.poll_for_event().unwrap() {
                 if let Event::KeyPress(e) = ev {
-                    got = e.detail;
+                    got = (e.detail, u16::from(e.state));
                 }
             }
             got

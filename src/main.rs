@@ -548,6 +548,8 @@ fn main() {
         keymap_text: Mutex::new(None),
         keymap_gen: std::sync::atomic::AtomicU64::new(0),
         keymap_group: std::sync::atomic::AtomicU32::new(0),
+        keymap_notify: bridge::Notify::default(),
+        desktop_group: bridge::DesktopGroup::default(),
         xwayland_clip,
         auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
     });

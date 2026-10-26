@@ -24,6 +24,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 };
                 crate::vlog!("-showwindows: keyboard entered {w:#x}");
                 on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
+                // mutter's modifiers follow: set and report all of them again (latches, layout)
+                state.kbd_state.reset();
                 state.focus_left = None;
                 state.set_active(Some(w));
                 state.sync_focused(w);
@@ -43,6 +45,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 fd,
                 size,
             } => state.desktop_keymap(fd, size),
+            // after enter and on every change: the layout group (GNOME's input-source switch, Super+Space) and
+            // the locked and latched modifiers, onto the reverse keyboards as Xwayland puts them onto its seat
+            // keyboard (the depressed modifiers come with the keys themselves)
+            wl_keyboard::Event::Modifiers {
+                mods_latched,
+                mods_locked,
+                group,
+                ..
+            } => state.desktop_modifiers(super::kbdstate::Modifiers {
+                latched: mods_latched,
+                locked: mods_locked,
+                group,
+            }),
             wl_keyboard::Event::Leave { .. } => {
                 state.release_keys();
                 let had = state.keyboard_on;

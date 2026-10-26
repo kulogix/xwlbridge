@@ -310,6 +310,13 @@ pub fn spawn(server: Arc<Server>) {
         .framebuffer
         .fresh
         .manage(Box::new(move || fresh_wake.wake()));
+    // the layout GNOME has active, as -showwindows' reverse thread hears it
+    // (it hears input-source switches while no session runs)
+    let group_wake = wake.clone();
+    server
+        .desktop_group
+        .notify
+        .set(Box::new(move || group_wake.wake()));
     // PipeWire's objects can't cross threads, so the backend is built on its
     // own thread; we wait for it to load the layout and keymap so the X server
     // reports them from the start.
@@ -835,6 +842,11 @@ impl Backend {
                     k.dispatch(false);
                 }
                 continue;
+            }
+            // (each pass: a report wakes the poll, and one that came while we
+            // were busy waits for nothing)
+            if let Some(group) = self.server.desktop_group.take() {
+                self.set_group(group);
             }
             if fds[0].revents != 0 {
                 self.wake.drain();
@@ -1672,7 +1684,9 @@ impl Backend {
 
     /// mutter switched layouts within its keymap (GNOME's input-source
     /// switch, Super+Space): the X keyboard becomes the new layout's, so X
-    /// clients looking up a keysym find the key that types it now.
+    /// clients looking up a keysym find the key that types it now. Reported by
+    /// the session's keyboard, and by `-showwindows`' reverse thread
+    /// (`Server::desktop_group`); both are mutter's, the last one counts.
     fn set_group(&mut self, group: u32) {
         if group == self.group {
             return;

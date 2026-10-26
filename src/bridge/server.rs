@@ -38,6 +38,13 @@ pub(crate) struct Server {
     /// Which of the keymap's layouts (xkb groups, from 0) the compositor has
     /// active; the X keyboard is that one alone. Changes bump `keymap_gen`.
     pub keymap_group: std::sync::atomic::AtomicU32,
+    /// Called after each bump of `keymap_gen` (the stock engines' agent, which
+    /// uploads the keymap, is woken at once instead of at its next round).
+    pub keymap_notify: Notify,
+    /// The layout the desktop has active, as the `-showwindows` reverse thread
+    /// hears it (for the backend, see [`DesktopGroup`]).
+    #[cfg_attr(not(any(feature = "gnome", feature = "xvfb")), allow(dead_code))]
+    pub desktop_group: DesktopGroup,
     /// The desktop's Xwayland, when the stock engine's clipboard is relayed
     /// with it (`-clipboard xwayland`) instead of going through the backend's
     /// session clipboard. Decided before anything starts, so a session never
@@ -49,6 +56,78 @@ pub(crate) struct Server {
     pub auto_repeat_noted: std::sync::atomic::AtomicBool,
 }
 
+/// A function a consumer on another thread installs to be woken (an eventfd
+/// write), replacing any; nothing while none is installed.
+#[derive(Default)]
+pub struct Notify(Mutex<Option<Box<dyn Fn() + Send>>>);
+
+impl Notify {
+    #[allow(dead_code)] // the stock engines' agent installs one
+    pub fn set(&self, f: Box<dyn Fn() + Send>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(f);
+    }
+
+    /// Removes the function (its consumer is gone); no call of it is in
+    /// progress once this returns.
+    #[allow(dead_code)]
+    pub fn clear(&self) {
+        let f = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        drop(f);
+    }
+
+    pub fn call(&self) {
+        if let Some(f) = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            f();
+        }
+    }
+}
+
+/// The layout (xkb group) the desktop has active, as the `-showwindows` reverse
+/// thread last heard it: mutter tells it in `wl_keyboard.modifiers` while a
+/// shown window has the keyboard, and when one gets it. A fact of the same
+/// kind as the one a remote-desktop session's keyboard reports, which the GNOME
+/// backend takes the same way (`take`, woken by `notify`), so the X keyboard
+/// follows GNOME's input-source switches also while no session runs. Unread by
+/// other backends.
+#[derive(Default)]
+pub struct DesktopGroup {
+    latest: Mutex<Option<u32>>,
+    pub notify: Notify,
+}
+
+impl DesktopGroup {
+    /// The desktop's layout is `group` (from 0) now.
+    #[allow(dead_code)] // the reverse thread reports (xvfb feature)
+    pub fn report(&self, group: u32) {
+        *self
+            .latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(group);
+        self.notify.call();
+    }
+
+    /// The layout reported since the last call, if any.
+    #[allow(dead_code)] // the gnome backend reads it
+    pub fn take(&self) -> Option<u32> {
+        self.latest
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    }
+}
+
 impl Server {
     /// Records a new compositor keymap text (backends call this alongside
     /// building [`keymap`](Self::keymap)).
@@ -56,6 +135,7 @@ impl Server {
         *self.keymap_text.lock().unwrap() = Some(Arc::from(text));
         self.keymap_gen
             .fetch_add(1, std::sync::atomic::Ordering::Release);
+        self.keymap_notify.call();
     }
 
     /// Records which layout of the keymap is active (see `keymap_group`).
@@ -64,6 +144,7 @@ impl Server {
         use std::sync::atomic::Ordering;
         if self.keymap_group.swap(group, Ordering::AcqRel) != group {
             self.keymap_gen.fetch_add(1, Ordering::Release);
+            self.keymap_notify.call();
         }
     }
 
@@ -139,8 +220,66 @@ impl Server {
             keymap_text: Mutex::new(None),
             keymap_gen: std::sync::atomic::AtomicU64::new(0),
             keymap_group: std::sync::atomic::AtomicU32::new(0),
+            keymap_notify: Notify::default(),
+            desktop_group: DesktopGroup::default(),
             xwayland_clip: None,
             auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+}
+
+#[cfg(test)]
+mod notify_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn counter() -> (Arc<AtomicU32>, Box<dyn Fn() + Send>) {
+        let n = Arc::new(AtomicU32::new(0));
+        let m = n.clone();
+        (
+            n,
+            Box::new(move || {
+                m.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+    }
+
+    #[test]
+    fn a_layout_the_reverse_thread_heard_wakes_the_backend_and_is_taken_once() {
+        let g = DesktopGroup::default();
+        // no backend listening: kept, nothing called
+        g.report(1);
+        assert_eq!(g.take(), Some(1));
+        assert_eq!(g.take(), None);
+        let (n, f) = counter();
+        g.notify.set(f);
+        g.report(0);
+        g.report(1);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        // the latest counts
+        assert_eq!(g.take(), Some(1));
+        assert_eq!(g.take(), None);
+        g.notify.clear();
+        g.report(0);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_keymap_or_layout_change_wakes_the_agent() {
+        let server = Server::for_test();
+        let (n, f) = counter();
+        server.keymap_notify.set(f);
+        let gen0 = server.keymap_gen.load(Ordering::Acquire);
+        server.set_keymap_text("xkb_keymap {};");
+        assert_eq!(n.load(Ordering::SeqCst), 1);
+        server.set_keymap_group(1);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        // the same layout again is no change: no upload to wake for
+        server.set_keymap_group(1);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
+        assert_eq!(server.keymap_gen.load(Ordering::Acquire), gen0 + 2);
+        server.keymap_notify.clear();
+        server.set_keymap_group(0);
+        assert_eq!(n.load(Ordering::SeqCst), 2);
     }
 }
