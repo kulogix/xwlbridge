@@ -7,6 +7,9 @@
 #              announces _NET_WM_STATE_FOCUSED (without it GTK takes every window as focused)
 #   button     the icon of the header bar's maximise button (window-restore-symbolic while GTK takes the window as
 #              maximised)
+#   history    each maximised state GDK went through, from its own at the first show on ('window-state-event',
+#              and each report), so a window that read its own maximise back as undone for a moment shows
+#              [true, false, true]
 #   gtk3_state_probe.py OUT TITLE [--maximize]     --maximize: gtk_window_maximize() before the first show
 # Needs python3-gi with GTK 3. SPDX-License-Identifier: MIT
 import json
@@ -16,7 +19,8 @@ import sys
 import gi
 
 gi.require_version('Gtk', '3.0')
-from gi.repository import GLib, Gtk  # noqa: E402
+gi.require_version('Gdk', '3.0')
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
 
 out, title = sys.argv[1], sys.argv[2]
 # a layout with a maximise button (GNOME's default has only close); the application's setting wins over XSETTINGS
@@ -28,6 +32,20 @@ win.set_default_size(320, 200)
 win.connect('destroy', Gtk.main_quit)
 if '--maximize' in sys.argv[3:]:
     win.maximize()
+history = []
+
+
+def seen(m):
+    if not history or history[-1] != m:
+        history.append(m)
+
+
+def state_event(_w, event):
+    seen(bool(event.new_window_state & Gdk.WindowState.MAXIMIZED))
+    return False
+
+
+win.connect('window-state-event', state_event)
 
 
 def maximize_icons(widget, found):
@@ -42,10 +60,11 @@ def maximize_icons(widget, found):
 
 
 def dump():
+    seen(win.is_maximized())
     icons = maximize_icons(bar, [])
     row = {'title': title, 'maximized': win.is_maximized(),
            'backdrop': bool(win.get_state_flags() & Gtk.StateFlags.BACKDROP),
-           'button': icons[0] if icons else None}
+           'button': icons[0] if icons else None, 'history': history}
     with open(out + '.tmp', 'w') as f:
         f.write(json.dumps(row) + '\n')
     os.replace(out + '.tmp', out)

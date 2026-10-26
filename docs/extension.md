@@ -205,18 +205,23 @@ this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized
 side, and from the desktop by a probe extension): placement at map, self-moves and the clamp, desktop moves,
 an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the extension going and
 coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0.1.2 behaviour with
-`XWLBRIDGE_WINDOWS_EXTENSION=off`, and that `_NET_WM_STATE_FOCUSED` follows the desktop's focus and a pre-map
-state is replaced at map without the extension (10 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+`XWLBRIDGE_WINDOWS_EXTENSION=off`, and that without the extension `_NET_WM_STATE_FOCUSED` follows the desktop's
+focus, a window maximised before map opens maximised with its pre-map state replaced at map, and shown windows
+carry ICCCM `WM_STATE` (12 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
 away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
 on GNOME's own Xwayland: FOCUSED follows the desktop's focus, a client's own write after map, HIDDEN and
 STAYS_ON_TOP requests change nothing, mutter's toggle rule and order, a pre-map state read once (keep-above kept,
-SHADED and STAYS_ON_TOP dropped), the property deleted on withdraw, and a GTK 3 window
-(`gtk3_state_probe.py`) maximised before show that keeps no restore button and goes `:backdrop` while unfocused,
-an SDL 2-style pre-map fullscreen kept for the mode emulation, a refused activation and a client's
+SHADED and STAYS_ON_TOP dropped), a window maximised before map that opens maximised (the desktop's first frame
+of it is already the maximised one) and is restored to its own size, `WM_STATE` Normal while a window is shown
+and Withdrawn with its `_NET_WM_STATE` deleted on withdraw, a client that waits for a window manager's
+`WM_STATE`, a pre-map HIDDEN window minimised before it is shown, a GTK 3 window (`gtk3_state_probe.py`) and,
+where PyQt6 is installed, a Qt window (`qt_state_probe.py`) maximised before show that open maximised and never
+read their maximise back as undone (and GTK's goes `:backdrop` while unfocused), an SDL 2-style pre-map
+fullscreen that opens fullscreen and is kept for the mode emulation, a refused activation and a client's
 `_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
 again), and after the extension went away and came back a keep-above two clients removed meanwhile (told once,
-with no flap) and the user's next Always on Top change, also on a window that opened while it was away (40
-checks on Xvnc). A held-button drag is not covered: the headless shell has no
+with no flap) and the user's next Always on Top change, also on a window that opened while it was away (52
+checks on Xvnc, 55 with PyQt6). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

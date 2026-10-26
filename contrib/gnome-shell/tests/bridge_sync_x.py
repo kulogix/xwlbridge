@@ -55,6 +55,35 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'waitwm':  # waitwm TITLE: a client that maps a window and waits for a window manager to manage it, as
+    # TeamViewer's GUI check does (ICCCM WM_STATE NormalState on its window); prints the window's id and either
+    # "managed in N ms" or "not managed in 5 s", then waits
+    import select
+    title = sys.argv[2]
+    s = d.screen()
+    w = root.create_window(60, 60, 200, 120, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel, event_mask=X.PropertyChangeMask)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    wm_state = d.intern_atom('WM_STATE')
+
+    def normal():
+        p = w.get_full_property(wm_state, X.AnyPropertyType)
+        return p is not None and p.property_type == wm_state and p.format == 32 and list(p.value) == [1, 0]
+    t0 = time.monotonic()
+    w.map()
+    d.flush()
+    ms = None
+    while time.monotonic() - t0 < 5:
+        if normal():
+            ms = (time.monotonic() - t0) * 1000
+            break
+        select.select([d.fileno()], [], [], 0.05)
+        while d.pending_events():
+            d.next_event()
+    print('%#x %s' % (w.id, 'managed in %d ms' % ms if ms is not None else 'not managed in 5 s'), flush=True)
+    while True:
+        d.next_event()
 if cmd in ('premap', 'place'):
     # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
     # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
@@ -119,6 +148,17 @@ elif cmd == 'state':  # state ACTION ATOM [ATOM2]: a _NET_WM_STATE request (0 re
 elif cmd == 'write':  # write ATOM...: the client writes its own _NET_WM_STATE (after map: the window manager's)
     w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
     d.sync()
+elif cmd == 'wmstate':  # ICCCM WM_STATE (type WM_STATE, format 32): Withdrawn, Normal or Iconic, with " icon ID" when it
+    # names an icon window; "none" when absent, "bad ..." when it is not as ICCCM 4.1.3.1 has it
+    a = d.intern_atom('WM_STATE')
+    p = w.get_full_property(a, X.AnyPropertyType)
+    if p is None:
+        print('none')
+    elif p.property_type != a or p.format != 32 or len(p.value) != 2:
+        print('bad type %s format %d %r' % (d.get_atom_name(p.property_type), p.format, list(p.value)))
+    else:
+        print({0: 'Withdrawn', 1: 'Normal', 3: 'Iconic'}.get(p.value[0], str(p.value[0])) +
+              ('' if p.value[1] == 0 else ' icon %#x' % p.value[1]))
 elif cmd == 'hasprop':  # hasprop PROP: yes when the window has property PROP (of any type, even empty)
     print('yes' if d.intern_atom(sys.argv[3]) in w.list_properties() else 'no')
 elif cmd == 'withdraw':  # ICCCM 4.1.4 withdraw (XWithdrawWindow): unmap and the synthetic UnmapNotify
