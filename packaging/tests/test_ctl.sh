@@ -484,6 +484,8 @@ case "$*" in
     n=$(cat "$FAKE_DIR/gs" 2>/dev/null || echo 0); echo $((n + 1)) >"$FAKE_DIR/gs"
     if [ "$n" -lt 3 ]; then echo activating; exit 3; else echo active; fi;;
   "--user is-active xwlbridge-realvnc.service") echo active;;
+  "is-active vncserver-x11-serviced.service")   # RealVNC's system service: active while $FAKE_DIR/serviced_active exists
+    if [ -e "$FAKE_DIR/serviced_active" ]; then echo active; else echo inactive; exit 3; fi;;
   "--user enable xwlbridge-realvnc.service") mkdir -p "$HOME/.config/systemd/user/graphical-session.target.wants"
     ln -sf ../xwlbridge-realvnc.service "$HOME/.config/systemd/user/graphical-session.target.wants/xwlbridge-realvnc.service";;
   "--user disable --now xwlbridge-realvnc.service") rm -f "$HOME/.config/systemd/user/graphical-session.target.wants/xwlbridge-realvnc.service";;
@@ -586,6 +588,35 @@ out=$(HOME=$T/home4 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin
 check "install --port realvnc" bash -c '[ $1 -eq 0 ] && grep -qx "rfb_port=realvnc" "$2"' _ $rc "$T/home4/.config/xwlbridge/xwlbridge.conf"
 out=$(HOME=$T/home5 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash -c 'mkdir -p "$HOME"; bash "$1" --bin "$2" --port bogus --no-start' _ "$T/pkg/bin/install.sh" "$T/pkg/bin/xwlbridge" 2>&1); rc=$?
 check "install --port bogus -> refused" test $rc -ne 0
+# RealVNC's port in use: install.sh says by whom when it can tell, and finishes the install. A listener of another
+# user (root's vncserver-x11-serviced, say) has no users: field in ss, and install.sh used to end right there
+# (errexit), with rc 1, no message and no manifest, so uninstall.sh could not remove what it had put.
+# portcase NAME SS-LINE: a fresh install --port realvnc while SS-LINE listens on 5900
+portcase() {
+  local h=$T/home_port_$1
+  mkdir -p "$h"; printf '%s\n' "$2" >"$T/ss/tcp"
+  out=$(HOME=$h XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$T/pkg/bin/install.sh" --bin "$T/pkg/bin/xwlbridge" --port realvnc --no-start 2>&1); rc=$?
+  rm -f "$T/ss/tcp"
+}
+L5900='LISTEN 0      5      0.0.0.0:5900      0.0.0.0:*'
+portcase other "$L5900"
+check "install --port realvnc, 5900 held by another user's process (no owner in ss) -> rc 0" test $rc -eq 0
+check "  ...warns, naming another user's process" grep -qxF "install.sh: warning: port 5900 (RealVNC's RfbPort) is in use now (another user's process): the service can serve it only once that has stopped; see xwlbridge-ctl doctor" <<<"$out"
+check "  ...rfb_port=realvnc" grep -qx "rfb_port=realvnc" "$T/home_port_other/.config/xwlbridge/xwlbridge.conf"
+check "  ...manifest written: the install is tracked" grep -qx "config $T/home_port_other/.config/xwlbridge/xwlbridge.conf" "$T/home_port_other/.local/share/xwlbridge/manifest"
+out=$(HOME=$T/home_port_other XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$T/home_port_other/.local/share/xwlbridge/uninstall.sh" 2>&1); rc=$?
+check "  ...and uninstall.sh removes it" bash -c '[ $1 -eq 0 ] && [ ! -e "$2/.local/bin/xwlbridge" ] && [ ! -e "$2/.local/share/xwlbridge" ] && [ ! -e "$2/.config/xwlbridge" ]' _ $rc "$T/home_port_other"
+: >"$T/serviced_active"
+portcase serviced "$L5900"
+rm -f "$T/serviced_active"
+check "  ...RealVNC's system service active: named as the holder of 5900" bash -c '[ $1 -eq 0 ] && grep -qF "port 5900 (RealVNC'"'"'s RfbPort) is in use now (RealVNC'"'"'s system service vncserver-x11-serviced)" <<<"$2"' _ $rc "$out"
+portcase visible "$L5900    users:((\"vncserver-x11-c\",pid=4242,fd=7))"
+check "  ...an owner ss shows: named with its pid" bash -c '[ $1 -eq 0 ] && grep -qF "port 5900 (RealVNC'"'"'s RfbPort) is in use now (vncserver-x11-c pid 4242)" <<<"$2"' _ $rc "$out"
+# without --port, 5900 in use: this desktop gets 5901
+H25=$T/home25; mkdir -p "$H25"; printf '%s\n' "$L5900" >"$T/ss/tcp"
+out=$(HOME=$H25 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$T/pkg/bin/install.sh" --bin "$T/pkg/bin/xwlbridge" --no-start 2>&1); rc=$?
+rm -f "$T/ss/tcp"
+check "install with 5900 in use -> rfb_port=5901, said so" bash -c '[ $1 -eq 0 ] && grep -qx "rfb_port=5901" "$2" && grep -qF "port 5900 is taken" <<<"$3"' _ $rc "$H25/.config/xwlbridge/xwlbridge.conf" "$out"
 
 # ---- install without RealVNC Server: the display service
 mkdir -p "$T/fakebin_norvnc"; cp "$T/fakebin/systemctl" "$T/fakegnome"/* "$T/fakebin_norvnc/"

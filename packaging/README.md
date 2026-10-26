@@ -185,7 +185,9 @@ writes in user mode; later lines win) and `/etc/vnc/config.d/common.custom`
     xwlbridge-ctl restart && xwlbridge-ctl doctor
 
 `install.sh` chooses `rfb_port=realvnc` by itself when RealVNC's settings
-already set `RfbPort`, and takes `--port realvnc`. `xwlbridge-ctl doctor` shows
+already set `RfbPort`, and takes `--port realvnc`. If that port is in use at
+install time (RealVNC's system service on 5900, say), it warns and names the
+holder, and finishes the install. `xwlbridge-ctl doctor` shows
 the effective port, the IP filter and authentication with where each comes
 from; `xwlbridge-ctl realvnc-get NAME` prints one of RealVNC's values.
 

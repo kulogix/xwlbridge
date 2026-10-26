@@ -85,7 +85,7 @@ missing=$(ldd "$BIN" 2>/dev/null | awk '/not found/ {print $1}' | tr '\n' ' ' ||
 help=$("$BIN" -help 2>&1) || true
 grep -q -- '-backend.*gnome' <<<"$help" || die "$BIN was built without the GNOME backend (cargo build --features gnome,xvfb)"
 grep -q -- 'xvnc' <<<"$help" || warn "$BIN was built without the stock engines (feature xvfb): only engine=builtin works"
-bver=$("$BIN" -version 2>&1 | head -1)
+bver=$("$BIN" -version 2>&1 | head -1) || true   # (an assignment whose pipeline fails would end install.sh without a word)
 
 # the window extension: in a bundle beside install.sh, in the source tree under contrib/
 EXT_UUID=xwlbridge-windows@xwlbridge EXT_SRC=""
@@ -179,8 +179,17 @@ port_taken() {  # port_taken N: RealVNC's system service (5900) or any listener
   { [ "$1" = 5900 ] && [ "$(systemctl is-active vncserver-x11-serviced.service 2>/dev/null)" = active ]; } || \
     ss -Hltn "sport = :$1" 2>/dev/null | grep -q .
 }
-port_user() {  # who listens on port N, if visible: "name pid N"
-  ss -Hltnp "sport = :$1" 2>/dev/null | grep -oE 'users:\(\("[^"]+",pid=[0-9]+' | head -1 | sed -E 's/users:\(\("([^"]+)",pid=/\1 pid /'
+port_user() {  # who listens on port N, if visible: "name pid N"; nothing (and status 0) when ss cannot see the owner
+  # (another user's listener, e.g. root's vncserver-x11-serviced, has no users: field), so a caller under errexit goes on
+  ss -Hltnp "sport = :$1" 2>/dev/null | grep -oE 'users:\(\("[^"]+",pid=[0-9]+' | head -1 | sed -E 's/users:\(\("([^"]+)",pid=/\1 pid /' || true
+}
+port_holder() {  # port_holder N: what to call the holder of port N in a message
+  local who
+  who=$(port_user "$1")
+  if [ -n "$who" ]; then printf '%s\n' "$who"
+  elif [ "$1" = 5900 ] && [ "$(systemctl is-active vncserver-x11-serviced.service 2>/dev/null)" = active ]; then
+    printf '%s\n' "RealVNC's system service vncserver-x11-serviced"
+  else printf '%s\n' "another user's process"; fi
 }
 CREATED_CFG=0
 if [ ! -f "$CFG" ]; then
@@ -191,8 +200,8 @@ if [ ! -f "$CFG" ]; then
   fi
   if [ "$PORT" = realvnc ]; then
     if port_taken "${RVPORT:-5900}"; then
-      who=$(port_user "${RVPORT:-5900}")
-      warn "port ${RVPORT:-5900} (RealVNC's RfbPort${RVPORT:+ setting}) is in use now${who:+ ($who)}: the service can serve it only once that has stopped; see xwlbridge-ctl doctor"
+      who=$(port_holder "${RVPORT:-5900}")
+      warn "port ${RVPORT:-5900} (RealVNC's RfbPort${RVPORT:+ setting}) is in use now ($who): the service can serve it only once that has stopped; see xwlbridge-ctl doctor"
     fi
   elif [ -z "$PORT" ]; then
     PORT=5900
