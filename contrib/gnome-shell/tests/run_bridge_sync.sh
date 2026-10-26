@@ -100,7 +100,9 @@ export DISPLAY=:20
 X() { env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" "$@"; }
 desk() { X desk "$OUT/desk.jsonl" "$@"; }
 order() { X order "$OUT/desk.jsonl" xlogo xeyes; }
-cmd() { echo "$*" >"$OUT/cmd"; sleep 1; }
+# a command for the probe, whole (renamed into place: written in place, the probe could read the file between its
+# creation and the write, take it as empty and remove it, and the command was lost)
+cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 1; }
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 xpos() { X geom $1 | cut -d, -f1,2; }
