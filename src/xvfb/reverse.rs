@@ -6668,8 +6668,44 @@ impl State {
                     self.desktop_geometry(xid, rect, flags, wire);
                 }
             }
-            // a resync's rectangles, a MoveResize's reply, the stacking
-            // order: geometry
+            E::State(list, wire) => {
+                if parts.state {
+                    self.desktop_snapshot(&list, wire);
+                }
+                if !parts.geometry {
+                    return;
+                }
+                for ws in list.iter().filter(|w| w.shown) {
+                    let f = self.frame_of(ws.xid);
+                    let Some(sync) = self.sync.as_mut() else {
+                        return;
+                    };
+                    let Some(x) = sync.geo.x_rect(ws.xid) else {
+                        continue;
+                    };
+                    // winsync is content coordinates (logical); the frame is
+                    // logical too, so only the desktop position converts.
+                    let (cx, cy, cw, ch) =
+                        f.content_rect(ws.rect.x, ws.rect.y, ws.rect.w, ws.rect.h);
+                    let rect =
+                        winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
+                    let back = sync.geo.resync(ws.xid, rect, ws.flags, wire);
+                    self.set_origin(ws.xid);
+                    if let Some(r) = back {
+                        self.apply_x(ws.xid, r);
+                    }
+                }
+                if let Some(sync) = self.sync.as_mut()
+                    && sync
+                        .order_stamp
+                        .is_none_or(|s| winsync::serial_newer(wire, s))
+                {
+                    sync.order = list.iter().filter(|w| w.shown).map(|w| w.xid).collect();
+                    sync.order_stamp = Some(wire);
+                }
+                self.restack_x();
+            }
+            // a MoveResize's reply, the stacking order: geometry
             _ if !parts.geometry => {}
             E::Applied {
                 xid,
@@ -6703,37 +6739,6 @@ impl State {
                 if pending {
                     self.sync_kick(xid);
                 }
-            }
-            E::State(list, wire) => {
-                for ws in list.iter().filter(|w| w.shown) {
-                    let f = self.frame_of(ws.xid);
-                    let Some(sync) = self.sync.as_mut() else {
-                        return;
-                    };
-                    let Some(x) = sync.geo.x_rect(ws.xid) else {
-                        continue;
-                    };
-                    // winsync is content coordinates (logical); the frame is
-                    // logical too, so only the desktop position converts.
-                    let (cx, cy, cw, ch) =
-                        f.content_rect(ws.rect.x, ws.rect.y, ws.rect.w, ws.rect.h);
-                    let rect =
-                        winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
-                    let back = sync.geo.resync(ws.xid, rect, ws.flags, wire);
-                    self.set_origin(ws.xid);
-                    if let Some(r) = back {
-                        self.apply_x(ws.xid, r);
-                    }
-                }
-                if let Some(sync) = self.sync.as_mut()
-                    && sync
-                        .order_stamp
-                        .is_none_or(|s| winsync::serial_newer(wire, s))
-                {
-                    sync.order = list.iter().filter(|w| w.shown).map(|w| w.xid).collect();
-                    sync.order_stamp = Some(wire);
-                }
-                self.restack_x();
             }
             E::Restacked(order, wire) => {
                 if let Some(sync) = self.sync.as_mut()
@@ -6771,32 +6776,7 @@ impl State {
         }
         let on = flags & winsync::st::ABOVE != 0;
         if first {
-            // the desktop's first report of the window since it is shown
-            // (not since the extension came back: `StateStamps::seen`),
-            // never the user's change: what was told before the desktop knew
-            // the window (the tag can come after the call: winstate audit
-            // C2) is told again; demands-attention is not in the report, so
-            // it is told again whenever it was told (a repeat changes
-            // nothing there)
-            let above = sync.layers.first_report(xid, on);
-            let attention = sync.attention.told(xid);
-            if attention {
-                sync.client
-                    .send(Request::SetDemandsAttention { xid, on: true });
-            }
-            if above {
-                self.sync_flags(xid);
-            }
-            if above || attention {
-                crate::vlog!(
-                    "-showwindows: {xid:#x}: the desktop's first report missed its {}: told again",
-                    match (above, attention) {
-                        (true, true) => "keep-above and attention",
-                        (true, false) => "keep-above",
-                        _ => "attention",
-                    }
-                );
-            }
+            self.desktop_first_report(xid, on);
             return;
         }
         if !sync.layers.desktop(xid, on) {
@@ -6814,6 +6794,66 @@ impl State {
                 "is no longer always on top"
             }
         );
+    }
+
+    /// The desktop's first report of shown toplevel `xid` since it is shown
+    /// (`on`: above there; not since the extension came back:
+    /// `StateStamps::seen`): its first `Changed`, or the snapshot for a
+    /// window shown while the extension was away (`desktop_snapshot`). It is
+    /// never the user's change: what was told before the desktop knew the
+    /// window (the tag can come after the call: winstate audit C2) is told
+    /// again; demands-attention is not in the report, so it is told again
+    /// whenever it was told (a repeat changes nothing there).
+    fn desktop_first_report(&mut self, xid: Window, on: bool) {
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        let above = sync.layers.first_report(xid, on);
+        let attention = sync.attention.told(xid);
+        if attention {
+            sync.client
+                .send(Request::SetDemandsAttention { xid, on: true });
+        }
+        if above {
+            self.sync_flags(xid);
+        }
+        if above || attention {
+            crate::vlog!(
+                "-showwindows: {xid:#x}: the desktop's first report missed its {}: told again",
+                match (above, attention) {
+                    (true, true) => "keep-above and attention",
+                    (true, false) => "keep-above",
+                    _ => "attention",
+                }
+            );
+        }
+    }
+
+    /// The state part of `GetState`'s snapshot (`wire`: its reply's order
+    /// stamp), asked for when window state syncs (`state_turn`) and when
+    /// geometry does (`sync_turn`): for each listed window the desktop has
+    /// not reported yet, the desktop's first report (`StateStamps::snapshot`:
+    /// a window shown while the extension was away had its first `Changed`
+    /// go to nobody, so its next one is the user's change).
+    fn desktop_snapshot(&mut self, list: &[winsync::WindowState], wire: u32) {
+        let mut first = 0;
+        for ws in list {
+            if !self.is_toplevel(ws.xid) {
+                continue;
+            }
+            let Some(sync) = self.sync.as_mut() else {
+                return;
+            };
+            if sync.stamps.snapshot(ws.xid, wire) {
+                first += 1;
+                self.desktop_first_report(ws.xid, ws.flags & winsync::st::ABOVE != 0);
+            }
+        }
+        if first > 0 {
+            crate::vlog!(
+                "-showwindows: the desktop's snapshot is its first report of {first} window(s)"
+            );
+        }
     }
 
     /// The rectangle of the desktop's `Changed` for `xid` (`wire`: its order
@@ -6891,7 +6931,10 @@ impl State {
     /// comes, keep-above and attention are told again (the desktop side may
     /// be new; keep-above also to a window no longer above whose client
     /// asked while the extension was away) and every shown toplevel's hints
-    /// are read; `_NET_SUPPORTED` and `_NET_ACTIVE_WINDOW` follow both ways.
+    /// are read, and then the desktop's snapshot is asked for (the first
+    /// report of a window shown while the extension was away:
+    /// `desktop_snapshot`); `_NET_SUPPORTED` and `_NET_ACTIVE_WINDOW` follow
+    /// both ways.
     fn state_turn(&mut self, on: bool) {
         if on && let Some(sync) = self.sync.as_mut() {
             // every window's keep-above as it is now, before the first
@@ -6926,6 +6969,13 @@ impl State {
         }
         for &w in &tops {
             self.sync_flags(w);
+        }
+        // the desktop's report of every window it has (`desktop_snapshot`),
+        // after the tellings (one thread sends them in order, so it says
+        // what they did): the extension reported each window when it was
+        // enabled, before this bridge was its caller, so that went to nobody
+        if let Some(sync) = self.sync.as_ref() {
+            sync.client.send(Request::GetState);
         }
         // a new extension may lack a feature the old one had
         for w in tops {

@@ -1119,19 +1119,21 @@ impl Reach {
     }
 
     /// The parts of the desktop's event `e` that mean something at this
-    /// reach. `Changed` has both: its state bits (window state) and its
-    /// rectangle (geometry). A resync's rectangles (`State`), a MoveResize's
-    /// reply (`Applied`) and the stacking order (`Restacked`) are geometry.
-    /// The rest (the extension coming and going, monitors, the work area, a
-    /// failed request, a window gone) decides the reach itself, or is
-    /// handled on its own terms: always taken.
+    /// reach. `Changed` and `GetState`'s snapshot (`State`) have both: their
+    /// state bits (window state: the snapshot is the desktop's first report
+    /// of a window it had not reported, `StateStamps::snapshot`) and their
+    /// rectangles (geometry: a resync). A MoveResize's reply (`Applied`) and
+    /// the stacking order (`Restacked`) are geometry. The rest (the
+    /// extension coming and going, monitors, the work area, a failed
+    /// request, a window gone) decides the reach itself, or is handled on
+    /// its own terms: always taken.
     pub fn takes(self, e: &Event) -> Parts {
         match e {
-            Event::Changed { .. } => Parts {
+            Event::Changed { .. } | Event::State(..) => Parts {
                 state: self.state,
                 geometry: self.geometry,
             },
-            Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => Parts {
+            Event::Applied { .. } | Event::Restacked(..) => Parts {
                 state: false,
                 geometry: self.geometry,
             },
@@ -1189,9 +1191,30 @@ impl StateStamps {
     /// enabled), so nothing told after that can overtake a tag, and its
     /// first report of a window it already had is often the user's own
     /// change (its reports of what did not change since went out before the
-    /// bridge was subscribed).
+    /// bridge was subscribed). A window shown while it was away gets its
+    /// first report from the snapshot asked for when window state syncs
+    /// again (`snapshot`), for the same reason.
     pub fn seen(&self, xid: Xid) -> bool {
         self.reported.contains(&xid)
+    }
+
+    /// `GetState`'s report of `xid` (`stamp`: its reply's order stamp):
+    /// true, and taken, when it is the desktop's first report of the window
+    /// (not `seen`). The extension reports each window once when it gets
+    /// it (when it is enabled, or the window's tag arrives) and then only
+    /// what changes, and a caller hears its reports only from its first call
+    /// (other than `Version` and `Features`) on. A window shown while the
+    /// extension was away (the lock screen), or before the bridge's first
+    /// call at its start, had that first report go to nobody, so its next
+    /// `Changed` is a change (the user's Always on Top, often), not a first
+    /// report; the snapshot asked for once window state syncs is the
+    /// desktop's report of it, and every `Changed` after it is newer. A
+    /// window reported already is left to its `Changed`: a snapshot can be
+    /// older than a telling queued while it was asked for (a telling counts
+    /// as told when it is queued), and taken as a report it would undo that
+    /// telling as the user's change.
+    pub fn snapshot(&mut self, xid: Xid, stamp: u32) -> bool {
+        !self.seen(xid) && self.take(xid, stamp)
     }
 
     /// The window is no longer shown.
@@ -1524,7 +1547,7 @@ pub mod bus {
 ///   scale, primary;
 /// - signals, sent only to the bus names of the process owning the window
 ///   (a caller becomes a recipient with its first call of anything but
-///   `Version` and `Features`: here the `GetMonitors` sent on `Available`):
+///   `Version` and `Features`: here the first call after `Available`):
 ///   `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags,
 ///   u serial)` (coalesced, one per window per main-loop turn, only when
 ///   something differs; the serial is one counter for all), `Restacked(as
@@ -3808,8 +3831,10 @@ mod tests {
         for e in one_of_each() {
             let (u, f, none) = (unfit.takes(&e), full.takes(&e), Reach::default().takes(&e));
             match e {
-                // the desktop's Always on Top (state) and its move (geometry)
-                Event::Changed { .. } => {
+                // the desktop's Always on Top (state) and its move (geometry);
+                // the snapshot: the first report of a window the desktop had
+                // not reported (state) and a resync (geometry)
+                Event::Changed { .. } | Event::State(..) => {
                     assert_eq!(
                         u,
                         Parts {
@@ -3828,7 +3853,7 @@ mod tests {
                     );
                 }
                 // X positions are not the desktop's: nothing to apply
-                Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => {
+                Event::Applied { .. } | Event::Restacked(..) => {
                     assert_eq!(
                         u,
                         Parts {
@@ -3876,6 +3901,40 @@ mod tests {
         assert!(!s.seen(XID));
         assert!(s.take(XID, 4));
         assert!(s.seen(XID));
+    }
+
+    #[test]
+    fn a_window_shown_while_the_extension_was_away_is_first_reported_by_the_snapshot() {
+        // the lock screen: XID was shown before it, XID + 1 while the
+        // extension was away; the extension that comes back reports both
+        // when it is enabled, before the bridge is its caller, so neither
+        // report reaches the bridge, and the GetState asked for at the
+        // return lists both
+        let mut s = StateStamps::new();
+        assert!(s.take(XID, 10));
+        s.reset();
+        assert!(
+            s.snapshot(XID + 1, 40),
+            "the desktop's first report of the window"
+        );
+        assert!(s.seen(XID + 1));
+        assert!(
+            s.take(XID + 1, 41),
+            "its next Changed (the user's Always on Top) is a report, not a first one"
+        );
+        assert!(!s.snapshot(XID + 1, 42), "a first report comes once");
+        // a window reported already is left to its Changed: the snapshot is
+        // not taken, and a Changed older than it still is
+        assert!(!s.snapshot(XID, 40));
+        assert!(s.take(XID, 39));
+        // a Changed older than a snapshot that was the first report is stale
+        // (the snapshot says what the desktop had then)
+        assert!(s.snapshot(XID + 2, 50));
+        assert!(!s.take(XID + 2, 49));
+        assert!(s.take(XID + 2, 51));
+        // hidden and shown again: a first report is to come again
+        s.forget(XID + 1);
+        assert!(s.snapshot(XID + 1, 60));
     }
 
     #[test]
