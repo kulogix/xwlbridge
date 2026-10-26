@@ -992,10 +992,48 @@ impl Target {
     }
 }
 
-/// The XTest slave devices: their raw events are injected input.
-/// Asks the engine's X server for its bells (XKB BellNotify). Without XKB
-/// (no stock engine lacks it) bells stay silent, as they were.
-fn select_bells(conn: &RustConnection) {
+/// The master keyboards whose X bells ring the desktop's bell (XKB device
+/// ids).
+///
+/// The X server rings a client's bell (a core Bell, or an XkbBell on
+/// XkbUseCoreKbd) on the keyboard paired with that client's ClientPointer,
+/// and XKB reports it as a BellNotify only to the clients that selected bells
+/// on that very keyboard. A client with no window rings on the virtual core
+/// keyboard. -showwindows gives every client with a top-level the reverse
+/// master (`reverse::adopt_client`), so those clients ring on its keyboard.
+/// On GNOME's Xwayland every client is on the core keyboard, where mutter
+/// listens: listening on both keyboards here hears the same bells. A bell
+/// rings on one master keyboard (and its slaves, which nobody selects here),
+/// so one BellNotify from a keyboard listed here is one bell. Each keyboard
+/// is listed once.
+#[derive(Debug, Default, PartialEq)]
+struct BellKeyboards(Vec<u8>);
+
+impl BellKeyboards {
+    /// The core keyboard and the reverse master's, each once.
+    fn new(core: Option<u8>, reverse: Option<u8>) -> BellKeyboards {
+        let mut keyboards: Vec<u8> = core.into_iter().collect();
+        if let Some(r) = reverse.filter(|r| !keyboards.contains(r)) {
+            keyboards.push(r);
+        }
+        BellKeyboards(keyboards)
+    }
+
+    /// Whether a BellNotify rings the desktop's bell: every one from a listed
+    /// keyboard, including bells rung for the event only (XkbBellEvent). A
+    /// client rings those so that a bell listener plays the sound instead of
+    /// the server; mutter is that listener on GNOME's Xwayland and rings
+    /// them all.
+    fn rings(&self, e: &xkb::BellNotifyEvent) -> bool {
+        self.0.contains(&e.device_id)
+    }
+}
+
+/// Asks the engine's X server for its bells (XKB BellNotify) on the core
+/// keyboard and, with -showwindows or -reverseinput, on the reverse master's
+/// `reverse` (see [`BellKeyboards`]). Returns the keyboards that were
+/// selected. Without XKB (every stock engine has it) bells stay silent.
+fn select_bells(conn: &RustConnection, reverse: Option<u16>) -> BellKeyboards {
     use x11rb::protocol::xkb::ConnectionExt as _;
     let supported = conn
         .xkb_use_extension(1, 0)
@@ -1004,26 +1042,55 @@ fn select_bells(conn: &RustConnection) {
         .is_some_and(|r| r.supported);
     if !supported {
         crate::vlog!("xvfb: no XKB on the engine display: X bells stay silent");
-        return;
+        return BellKeyboards::default();
     }
-    if let Err(e) = conn.xkb_select_events(
-        xkb::ID::USE_CORE_KBD.into(),
-        xkb::EventType::from(0u16),
-        xkb::EventType::BELL_NOTIFY,
-        xkb::MapPart::from(0u16),
-        xkb::MapPart::from(0u16),
-        &xkb::SelectEventsAux::new(),
-    ) {
-        crate::warning!("xvfb: can't select X bells: {e}");
+    // The core keyboard of this connection is the virtual core keyboard: the
+    // reverse thread adopts a client at its first non-override-redirect
+    // top-level, and this connection has made none yet.
+    let core = match conn
+        .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+        .map_err(AnyError::from)
+        .and_then(|c| c.reply().map_err(AnyError::from))
+    {
+        Ok(state) => Some(state.device_id),
+        Err(e) => {
+            crate::warning!(
+                "xvfb: can't read the core keyboard ({e}): bells of X clients without a window stay silent"
+            );
+            None
+        }
+    };
+    let reverse = reverse.and_then(|k| u8::try_from(k).ok());
+    if core.is_some() && core == reverse {
+        crate::warning!(
+            "xvfb: the agent's core keyboard is the reverse master's: bells of X clients without a window stay silent"
+        );
     }
+    let mut selected = Vec::new();
+    for &keyboard in &BellKeyboards::new(core, reverse).0 {
+        match conn
+            .xkb_select_events(
+                keyboard.into(),
+                xkb::EventType::from(0u16),
+                xkb::EventType::BELL_NOTIFY,
+                xkb::MapPart::from(0u16),
+                xkb::MapPart::from(0u16),
+                &xkb::SelectEventsAux::new(),
+            )
+            .map_err(AnyError::from)
+            .and_then(|c| c.check().map_err(AnyError::from))
+        {
+            Ok(()) => selected.push(keyboard),
+            Err(e) => crate::warning!("xvfb: can't select X bells on keyboard {keyboard}: {e}"),
+        }
+    }
+    crate::vlog!(
+        "xvfb: X bells ring the desktop's bell from keyboards {selected:?} (core {core:?}, reverse master {reverse:?})"
+    );
+    BellKeyboards(selected)
 }
 
-/// Whether an X bell makes a sound: a client may ring for the event only
-/// (XkbBell with event_only, to play its own sound), which must stay silent.
-fn bell_sounds(e: &xkb::BellNotifyEvent) -> bool {
-    !e.event_only
-}
-
+/// The XTest slave devices: their raw events are injected input.
 fn xtest_devices(conn: &RustConnection) -> Result<Vec<u16>, AnyError> {
     let infos = conn
         .xinput_xi_query_device(xinput::Device::ALL)?
@@ -1416,6 +1483,8 @@ struct Agent {
     /// focused on, so it types into no X window (the input shield's job for
     /// the keyboard).
     kfocus: Option<Window>,
+    /// The keyboards whose bells ring the desktop's bell.
+    bells: BellKeyboards,
 }
 
 // the shm mapping is only touched from the agent's own thread
@@ -1524,10 +1593,6 @@ impl Agent {
                 },
             ],
         )?;
-        // the X bell: XKB reports every bell (a core Bell or an XkbBell) as
-        // BellNotify; Xvfb and Xvnc have no speaker, so it rings the
-        // desktop's system bell instead (see `bell_sounds`)
-        select_bells(&conn);
         let mut reverse = None;
         let mut kfocus = None;
         // -showwindows shows this display's windows on the desktop, which
@@ -1574,6 +1639,12 @@ impl Agent {
                 }
             }
         }
+        // the X bell: XKB reports every bell (a core Bell or an XkbBell) as
+        // BellNotify on the keyboard it rang on; Xvfb and Xvnc have no
+        // speaker, so it rings the desktop's system bell instead. Clients
+        // with a shown window ring on the reverse master's keyboard, so it is
+        // selected too (see `BellKeyboards`).
+        let bells = select_bells(&conn, reverse.as_ref().map(|d| d.keyboard));
         // -a11ybus: where this display's apps find their accessibility bus
         if let Some(addr) = A11Y_BUS.get() {
             let atom = conn.intern_atom(false, b"AT_SPI_BUS")?.reply()?.atom;
@@ -1812,6 +1883,7 @@ impl Agent {
             reverse,
             reverse_ignored: 0,
             kfocus,
+            bells,
         })
     }
 
@@ -2324,7 +2396,13 @@ impl Agent {
                 self.target.own_focus_event(false, e.mode, e.detail)
             }
             Event::XkbBellNotify(e) => {
-                if bell_sounds(&e) {
+                if self.bells.rings(&e) {
+                    crate::vlog!(
+                        "xvfb: X bell on keyboard {} (window {:#x}{})",
+                        e.device_id,
+                        e.window,
+                        if e.event_only { ", event only" } else { "" }
+                    );
                     crate::bridge::bell::ring();
                 }
             }
@@ -4178,14 +4256,14 @@ mod tests {
         assert_eq!(primary_to_set(0, 0), 0);
     }
 
-    #[test]
-    fn a_bell_sounds_unless_the_client_asked_for_the_event_only() {
-        let bell = |event_only| super::xkb::BellNotifyEvent {
+    /// A BellNotify from keyboard `device_id`.
+    fn bell_on(device_id: u8, event_only: bool) -> super::xkb::BellNotifyEvent {
+        super::xkb::BellNotifyEvent {
             response_type: 0,
             xkb_type: 8,
             sequence: 0,
             time: 0,
-            device_id: 3,
+            device_id,
             bell_class: super::xkb::BellClassResult::KBD_FEEDBACK_CLASS,
             bell_id: 0,
             percent: 50,
@@ -4194,9 +4272,212 @@ mod tests {
             name: 0,
             window: 0,
             event_only,
+        }
+    }
+
+    #[test]
+    fn bells_of_shown_windows_ring_from_the_reverse_master_keyboard() {
+        use super::BellKeyboards;
+        // the virtual core keyboard 3, the reverse master's keyboard 12 and
+        // its XTest slave 14
+        let k = BellKeyboards::new(Some(3), Some(12));
+        assert_eq!(k, BellKeyboards(vec![3, 12]));
+        // a client without a window rings on the core keyboard
+        assert!(k.rings(&bell_on(3, false)));
+        // one with a shown window was adopted: it rings on the reverse master's
+        assert!(k.rings(&bell_on(12, false)));
+        // the server also rings a master's slaves; nobody selects those (nor
+        // does mutter), so a bell is one BellNotify and rings once
+        assert!(!k.rings(&bell_on(14, false)));
+        // each keyboard is selected once
+        assert_eq!(BellKeyboards::new(Some(3), Some(3)), BellKeyboards(vec![3]));
+        assert_eq!(BellKeyboards::new(Some(3), None), BellKeyboards(vec![3]));
+        assert_eq!(BellKeyboards::new(None, Some(12)), BellKeyboards(vec![12]));
+        assert_eq!(BellKeyboards::new(None, None), BellKeyboards(vec![]));
+    }
+
+    #[test]
+    fn an_event_only_bell_rings_as_mutter_rings_it() {
+        // XkbBellEvent: the client asks the bell listener (mutter on GNOME's
+        // Xwayland) for the sound instead of the server, and mutter rings it
+        let k = super::BellKeyboards::new(Some(3), Some(12));
+        assert!(k.rings(&bell_on(3, true)));
+        assert!(k.rings(&bell_on(12, true)));
+    }
+
+    /// A real Xvfb, for the tests that need the X server's own behaviour;
+    /// None where there is none (GitHub's runners), and the test is skipped.
+    struct TestXvfb {
+        child: std::process::Child,
+        display: String,
+    }
+
+    impl TestXvfb {
+        fn start() -> Option<TestXvfb> {
+            use std::io::BufRead;
+            let child = {
+                let _spawning = SPAWNING
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                std::process::Command::new("Xvfb")
+                    .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+                    .args(["-screen", "0", "640x480x24"])
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::null())
+                    .spawn()
+                    .ok()?
+            };
+            let mut x = TestXvfb {
+                child,
+                display: String::new(),
+            };
+            let out = x.child.stdout.take()?;
+            let mut line = String::new();
+            std::io::BufReader::new(out).read_line(&mut line).ok()?;
+            x.display = format!(":{}", line.trim().parse::<u32>().ok()?);
+            Some(x)
+        }
+
+        fn connect(&self) -> x11rb::rust_connection::RustConnection {
+            x11rb::rust_connection::RustConnection::connect(Some(&self.display))
+                .expect("connect to the test Xvfb")
+                .0
+        }
+    }
+
+    impl Drop for TestXvfb {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn a_real_x_server_reports_each_bell_once_on_the_keyboard_it_rang_on() {
+        use super::{CreateWindowAux, Event, WindowClass, xinput};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
         };
-        assert!(super::bell_sounds(&bell(false)));
-        assert!(!super::bell_sounds(&bell(true)));
+        // the agent: the reverse master (as setup_reverse makes it), then the bells
+        let agent = xvfb.connect();
+        agent
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let devs = super::reverse::create_master(&agent).unwrap();
+        let bells = super::select_bells(&agent, Some(devs.keyboard));
+        let core = agent
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .device_id;
+        let reverse = u8::try_from(devs.keyboard).unwrap();
+        assert_eq!(bells, super::BellKeyboards(vec![core, reverse]));
+        // a client with a top-level, adopted as the reverse thread does at its
+        // CreateNotify (reverse::adopt_client), and one without a window
+        let shown = xvfb.connect();
+        let w = shown.generate_id().unwrap();
+        let s = &shown.setup().roots[0];
+        shown
+            .create_window(
+                0,
+                w,
+                s.root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        shown.get_input_focus().unwrap().reply().unwrap();
+        agent
+            .xinput_xi_set_client_pointer(w, devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        let plain = xvfb.connect();
+        for c in [&shown, &plain] {
+            assert!(
+                c.xkb_use_extension(1, 0)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .supported
+            );
+        }
+        let xkb_bell = |c: &x11rb::rust_connection::RustConnection, device, event_only, window| {
+            c.xkb_bell(
+                device,
+                xkb::BellClass::DFLT_XI_CLASS.into(),
+                xkb::ID::DFLT_XI_ID.into(),
+                0,
+                false,
+                event_only,
+                0,
+                0,
+                0,
+                window,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        let core_kbd: u16 = xkb::ID::USE_CORE_KBD.into();
+        // the shown window's client: core Bell (XBell), XkbBell (xterm, GTK)
+        // and an event-only XkbBell
+        shown.bell(0).unwrap().check().unwrap();
+        xkb_bell(&shown, core_kbd, false, w);
+        xkb_bell(&shown, core_kbd, true, w);
+        // the client without a window: the same three
+        plain.bell(0).unwrap().check().unwrap();
+        xkb_bell(&plain, core_kbd, false, 0);
+        xkb_bell(&plain, core_kbd, true, 0);
+        // a bell on the reverse master's XTest keyboard, a slave: not one we
+        // (or mutter, on the core keyboard's) hear
+        let slave = agent
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos
+            .into_iter()
+            .find(|d| {
+                d.type_ == xinput::DeviceType::SLAVE_KEYBOARD && d.attachment == devs.keyboard
+            })
+            .expect("the reverse master's XTest keyboard")
+            .deviceid;
+        xkb_bell(&shown, slave, false, w);
+        // every BellNotify they caused is queued for the agent before this reply
+        agent.get_input_focus().unwrap().reply().unwrap();
+        let mut got = Vec::new();
+        while let Some(ev) = agent.poll_for_event().unwrap() {
+            if let Event::XkbBellNotify(e) = ev {
+                assert!(bells.rings(&e), "a bell from keyboard {}", e.device_id);
+                got.push((e.device_id, e.event_only));
+            }
+        }
+        assert_eq!(
+            got,
+            [
+                (reverse, false),
+                (reverse, false),
+                (reverse, true),
+                (core, false),
+                (core, false),
+                (core, true),
+            ]
+        );
     }
 
     /// Held by the tests that spawn processes while they bind sockets: a child

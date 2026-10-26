@@ -274,7 +274,6 @@ Report vulnerabilities privately through GitHub's private vulnerability reportin
 - X clients never see the local user's input (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work.
 - Stock engines do not follow GNOME's pointer position.
 - Characters outside the current keyboard layout are not typed.
-- Stock engines: X bells are lost (the builtin engine rings the desktop bell).
 - GNOME's windows are not X windows: wmctrl and `xdotool search` find nothing.
 - Xvnc gets one RandR output per monitor; Xvfb has a fixed screen and one output for the whole desktop.
 - Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock.

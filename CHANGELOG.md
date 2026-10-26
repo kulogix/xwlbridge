@@ -4,6 +4,10 @@ All notable changes to xwlbridge are listed here. The format follows Keep a Chan
 
 ## Unreleased
 
+### Changed
+
+- X bells rung for their event only (`XkbBellEvent`, `xkbbell -nobeep`) ring the desktop's system bell, on every engine. On GNOME's own Xwayland mutter rings every bell event, and an event-only bell is how a client asks that listener for the sound instead of the X server; 0.2.0 kept them silent.
+
 ### Fixed
 
 - `-recordmonitor` (setting `capture=monitor`) is refused on mutter older than 51, where disabling a monitor recorded with RecordMonitor crashes GNOME Shell and ends the user's session ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718), fixed in mutter 51 by mutter!5316). There, and when mutter's version can't be read, the bridge says once that it refused and records with RecordArea, the default, which gives the same pixels. The cursor choice follows what is actually recorded, so on mutter 46 a refused `-recordmonitor` also draws the cursor into frames as RecordArea needs there. `XWLBRIDGE_RECORDMONITOR=force` overrides the check for a distribution's mutter that has the fix. `xwlbridge-ctl doctor` now warns instead of failing for `capture=monitor` on such a mutter, and says which recording the bridge will use.
@@ -11,6 +15,8 @@ All notable changes to xwlbridge are listed here. The format follows Keep a Chan
 - `install.sh --port realvnc` (also chosen by itself when RealVNC's own settings set `RfbPort`) no longer stops halfway when that port is held by another user's process, such as RealVNC's system service `vncserver-x11-serviced` on 5900. It ended with exit status 1 and no message, after the programs and units were in place but before the install manifest was written, so `uninstall.sh` could not remove them. It now warns that the port is in use, names the holder (the process `ss` shows, RealVNC's system service, or another user's process), and finishes the install.
 - `xwlbridge-ctl run` and `doctor` describe a RealVNC control-socket listener whose process this user cannot inspect as such also when they run in a directory that holds a one-letter name (the service runs in the home directory): the `?` that stands for it was expanded as a file-name pattern and printed as `pid <name>`.
 - `packaging/tests/test_ctl.sh` no longer depends on the machine it runs on. On a desktop with the live `xwlbridge-realvnc.service`, 6 checks failed (its RealVNC Server, the running bridge and RealVNC's system service on port 5900 were seen), and its uninstall runs removed `/tmp/xwlbridge-UID` and could remove empty RealVNC runtime directories in `/tmp/.vnc-UID`. `ss`, `pgrep` and `systemctl` are now fakes that see only the test's own fixtures, the desktop session's environment, RealVNC's licence tool and the user's journal are out of its reach, and `rm`, `rmdir` and `find` leave everything outside the test's directory alone.
+- `-showwindows` (and `-showscreen`): X bells of shown windows ring the desktop's system bell (a terminal's `\a`, GTK's and Java's beeps). The bridge gives every X client with a window its own input device (the reverse master), and the X server rings a client's bell on that device's keyboard, where the bridge did not listen: only bells of clients without a window rang. Each bell rings once.
+- The README and `docs/limitations.md` no longer say that X bells are lost on the stock engines (they ring since 0.2.0).
 
 ## 0.3.0 (2026-10-25)
 

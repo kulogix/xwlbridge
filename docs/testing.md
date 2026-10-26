@@ -37,4 +37,7 @@ And try all of the following:
   - a compositor which refuses (or silently ignores) the mode, e.g. nested niri
   - without `-dynres`, and with `-outmgr none`
 
+X bells: `contrib/gnome-shell/tests/run_bells.sh BRIDGE [xvnc|xvfb|xwayland]` counts the ring requests a headless
+gnome-shell receives, for clients with and without a shown window, event-only bells and a burst.
+
 Also test the commands listed in [troubleshooting](./troubleshooting.md#ensuring-the-x-server-works-with-xlib).

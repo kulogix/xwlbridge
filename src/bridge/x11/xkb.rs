@@ -9,8 +9,8 @@
 //! would (SetMap and friends) fail with BadImplementation, as the core
 //! `ChangeKeyboardMapping` does; ones that only adjust state we don't keep
 //! (LatchLockState, SetControls, indicator changes) are accepted and
-//! ignored, as `ChangeKeyboardControl` is (Bell rings the core bell, see
-//! `crate::bridge::bell`); `GetKbdByName` loads nothing and
+//! ignored, as `ChangeKeyboardControl` is. Bell rings the core bell (see
+//! `crate::bridge::bell`), event-only bells too; `GetKbdByName` loads nothing and
 //! finds nothing, which is also what Xorg answers when asked for the current
 //! keyboard by empty names.
 //!
@@ -194,6 +194,11 @@ pub enum Request {
         n_buttons: u8,
     },
     SetDebuggingFlags,
+    /// XkbBell: rings the desktop's bell, also when the client asks for the
+    /// event only (XkbBellEvent: the bell listener plays the sound instead of
+    /// the server; on GNOME's Xwayland that is mutter, which rings every
+    /// BellNotify). No reply.
+    Bell,
     /// Changes state we don't keep: no reply, nothing done.
     Ignored(u8),
     /// Would change the keyboard: refused (BadImplementation).
@@ -310,8 +315,8 @@ pub fn parse(minor: u8, body: &[u8]) -> Option<Request> {
             n_buttons: u8_at(b, 6)?,
         },
         op::SET_DEBUGGING_FLAGS => Request::SetDebuggingFlags,
-        op::BELL
-        | op::LATCH_LOCK_STATE
+        op::BELL => Request::Bell,
+        op::LATCH_LOCK_STATE
         | op::SET_CONTROLS
         | op::SET_INDICATOR_MAP
         | op::SET_NAMED_INDICATOR => Request::Ignored(minor),
@@ -1187,6 +1192,31 @@ mod tests {
             Some(Request::Refused(op::SET_MAP))
         );
         assert_eq!(parse(77, &[]), Some(Request::Unknown(77)));
+    }
+
+    #[test]
+    fn every_xkb_bell_rings_event_only_ones_too() {
+        // mutter rings every BellNotify, with no event_only check: an
+        // XkbBellEvent (eventOnly) is a bell for the listener to play
+        for (event_only, force_sound) in [(false, false), (true, false), (false, true)] {
+            let (m, b) = body(xkb::BellRequest {
+                device_spec: 0x100,
+                bell_class: xkb::BellClass::DFLT_XI_CLASS.into(),
+                bell_id: 0x400,
+                percent: 0,
+                force_sound,
+                event_only,
+                pitch: 0,
+                duration: 0,
+                name: 0,
+                window: 0x20_0001,
+            });
+            assert_eq!(
+                parse(m, &b),
+                Some(Request::Bell),
+                "event_only {event_only}, force {force_sound}"
+            );
+        }
     }
 
     #[test]
