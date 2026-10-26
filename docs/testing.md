@@ -47,6 +47,12 @@ Also test the commands listed in [troubleshooting](./troubleshooting.md#ensuring
 `contrib/gnome-shell/tests/` holds scripts that run in a scratch headless gnome-shell (a container or VM, never
 inside your own desktop session). Besides the window extension's (see [extension.md](./extension.md#tested)):
 
+- `run_cursor_hidpi.sh BRIDGE [xvnc|xvfb|xwayland]`: X cursors of shown windows at desktop scales 1, 2 and 1.25
+  against GNOME's own Xwayland in the same session. The same X window with the same cursor (ARGB images with even
+  and odd sizes and hotspots, Adwaita's `xterm` and `hand2` at `XCURSOR_SIZE` 24 x S) is hovered on each display, and
+  mutter's cursor sprite (texture, hotspot and scale, from its cursor tracker) must be drawn identically: the same
+  scale and the same pixels at the same place; texture and hotspot must be identical too wherever the image needs no
+  padding. A scale change under a hovered window must rescale the bridge's cursor (33 checks).
 - `run_xsaver.sh BRIDGE xvfb|xvnc|xwayland [SECONDS]`: a stock engine's X screen saver against GNOME's own
   Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
