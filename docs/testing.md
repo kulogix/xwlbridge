@@ -53,6 +53,17 @@ inside your own desktop session). Besides the window extension's (see [extension
   mutter's cursor sprite (texture, hotspot and scale, from its cursor tracker) must be drawn identically: the same
   scale and the same pixels at the same place; texture and hotspot must be identical too wherever the image needs no
   padding. A scale change under a hovered window must rescale the bridge's cursor (33 checks).
+- `run_live_scale.sh BRIDGE [xvnc|xvfb|xwayland]`: a live change of the desktop scale (`STEPS`, default 1 -> 2 -> 1
+  -> 1.25 -> 1) under shown Xlib, xterm, GTK 3 (with and without client-side decorations), Qt 6 and Qt 5 windows,
+  against the same toolkits on GNOME's own Xwayland (with `gsd-xsettings`) and against windows of each kind opened
+  at each scale. A probe extension records every window's buffer and logical size on each frame the shell paints.
+  After each change every bridge window must keep its client's X size (GTK 3, which follows XSETTINGS, the size a
+  GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size plus the
+  frame a window opened at that scale gets, with the logical size the buffer / S, its surface must be at the new S
+  within one frame of Xwayland's, at a change of S every position its X window took must be one the desktop gave it
+  in the new layout at the new S (no placement at the old scale), and the desktop's pointer on it must land in its X
+  window at the X point it maps to; no protocol error, and the window sync on at the end (224 checks; `START=2
+  STEPS="1 2 1.25 2"` starts at 2x). It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has them).
 - `run_xsaver.sh BRIDGE xvfb|xvnc|xwayland [SECONDS]`: a stock engine's X screen saver against GNOME's own
   Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
