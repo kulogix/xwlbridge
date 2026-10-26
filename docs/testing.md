@@ -52,3 +52,9 @@ inside your own desktop session). Besides the window extension's (see [extension
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
   ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
   `xset s default` must restore 0/0 (13 checks).
+- `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
+  (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
+  window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
+  drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
+  `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
+  DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.
