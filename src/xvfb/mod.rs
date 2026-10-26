@@ -106,6 +106,8 @@ mod tray;
 mod wlhost;
 // -showwindows' window sync with the desktop (reverse.rs)
 mod winsync;
+// -showwindows' window-manager state of shown windows: _NET_WM_STATE (reverse.rs)
+mod wmstate;
 pub mod xrelay;
 mod xserver;
 

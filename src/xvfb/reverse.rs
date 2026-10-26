@@ -93,6 +93,7 @@ use super::decor_settings;
 use super::selfdrag;
 use super::settings;
 use super::winsync::{self, Due, Raise, Rect, Request};
+use super::wmstate;
 use super::{AnyError, Auth};
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
 
@@ -558,15 +559,30 @@ fn size_limits(v: &[u32]) -> ((i32, i32), (i32, i32)) {
     (min, max)
 }
 
-/// xdg_toplevel configure states -> (maximised, fullscreen, tiled).
-fn toplevel_states(states: &[u8]) -> (bool, bool, bool) {
-    let mut out = (false, false, false);
+/// What an xdg_toplevel configure says about the window's state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TopStates {
+    maximized: bool,
+    fullscreen: bool,
+    /// Snapped against a screen edge (TILED_LEFT/RIGHT/TOP/BOTTOM).
+    tiled: bool,
+    /// The desktop shows the window focused (`activated`): mutter sets it
+    /// exactly when the window appears focused (`meta_window_appears_focused`,
+    /// wayland/meta-wayland-xdg-shell.c:728-729), which on its own Xwayland
+    /// is `_NET_WM_STATE_FOCUSED` (x11/window-x11.c:2328).
+    activated: bool,
+}
+
+/// xdg_toplevel configure states (`xdg_toplevel_state`, as 32-bit values).
+fn toplevel_states(states: &[u8]) -> TopStates {
+    let mut out = TopStates::default();
     for c in states.chunks_exact(4) {
         match u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) {
-            1 => out.0 = true,
-            2 => out.1 = true,
+            1 => out.maximized = true,
+            2 => out.fullscreen = true,
+            4 => out.activated = true,
             // TILED_LEFT/RIGHT/TOP/BOTTOM: `xdg_toplevel_state` 5..8
-            5..=8 => out.2 = true,
+            5..=8 => out.tiled = true,
             _ => {}
         }
     }
@@ -858,6 +874,13 @@ struct Atoms {
     net_wm_state_max_horz: u32,
     net_wm_state_fullscreen: u32,
     net_wm_state_hidden: u32,
+    net_wm_state_skip_pager: u32,
+    net_wm_state_skip_taskbar: u32,
+    net_wm_state_below: u32,
+    net_wm_state_sticky: u32,
+    /// `_NET_WM_STATE_FOCUSED`: the window appears focused on the desktop
+    /// (GTK 3 shows `:backdrop` without it once it is announced).
+    net_wm_state_focused: u32,
     motif_wm_hints: u32,
     wm_change_state: u32,
     net_wm_moveresize: u32,
@@ -873,7 +896,6 @@ struct Atoms {
     gtk_frame_extents: u32,
     net_active_window: u32,
     net_wm_state_above: u32,
-    net_wm_state_stays_on_top: u32,
     net_wm_state_demands_attention: u32,
     net_workarea: u32,
     gtk_workareas: u32,
@@ -885,6 +907,26 @@ struct Atoms {
     emulated_mode: u32,
     net_frame_extents: u32,
     net_request_frame_extents: u32,
+}
+
+impl Atoms {
+    /// The `_NET_WM_STATE` atoms the window manager knows.
+    fn state(&self) -> wmstate::StateAtoms {
+        wmstate::StateAtoms {
+            modal: self.net_wm_state_modal,
+            skip_pager: self.net_wm_state_skip_pager,
+            skip_taskbar: self.net_wm_state_skip_taskbar,
+            max_horz: self.net_wm_state_max_horz,
+            max_vert: self.net_wm_state_max_vert,
+            fullscreen: self.net_wm_state_fullscreen,
+            hidden: self.net_wm_state_hidden,
+            above: self.net_wm_state_above,
+            below: self.net_wm_state_below,
+            attention: self.net_wm_state_demands_attention,
+            sticky: self.net_wm_state_sticky,
+            focused: self.net_wm_state_focused,
+        }
+    }
 }
 
 /// A shown window's pixels: a memfd holding two frames, attached to the X
@@ -1286,6 +1328,12 @@ struct Shown {
     maximized: bool,
     fullscreen: bool,
     tiled: bool,
+    /// The window manager's state of the window (`_NET_WM_STATE`'s source:
+    /// the bridge owns the property, as mutter does on its own Xwayland;
+    /// toplevels only).
+    wm: wmstate::WinState,
+    /// The property as last written (`publish_state`).
+    property: wmstate::Property,
     /// P1: a panel, toolbar, dialog or menu (or a modal window) that belongs
     /// to its client's main window, and waits for one to be shown.
     p1_grouped: bool,
@@ -1389,6 +1437,9 @@ struct Sync {
     monitors_asked: bool,
     /// The extension has `GetWorkArea` (its `work-area` feature).
     work_area: bool,
+    /// The extension's features (`Features`), as it last came; kept while
+    /// it is away (the desktop keeps what it did).
+    features: Vec<String>,
     /// The desktop's work area across its monitors, as last reported.
     work_area_value: Option<winsync::Rect>,
     /// Why the layout keeps the sync off, as last logged.
@@ -1413,6 +1464,11 @@ struct Sync {
 }
 
 impl Sync {
+    /// Whether the extension has `feature` (its `Features`).
+    fn has(&self, feature: &str) -> bool {
+        self.features.iter().any(|f| f == feature)
+    }
+
     /// The desktop's monitors: the sync follows the layout, on or off (A).
     fn got_monitors(
         &mut self,
@@ -1560,42 +1616,89 @@ enum Turn {
     AsIs,
 }
 
-/// `_NET_SUPPORTED`: what 0.1.2 carries out, plus what the window sync
-/// carries out at `reach`. Activation, keep-above and attention are window
-/// state: they are announced whenever the extension is there, whether or
-/// not the desktop's layout fits the X screen (winstate audit C1). The work
-/// area is geometry: it is announced while its properties are published
-/// (`work_area`, which `publish_work_area` keeps only while the geometry
-/// sync is on).
-fn supported(a: &Atoms, decorations: bool, reach: winsync::Reach, work_area: bool) -> Vec<u32> {
-    let mut v = vec![
-        a.net_supported,
-        a.net_supporting_wm_check,
-        a.gtk_frame_extents,
-        a.net_wm_name,
-        a.net_wm_moveresize,
-        a.net_wm_state,
-        a.net_wm_state_max_vert,
-        a.net_wm_state_max_horz,
-        a.net_wm_state_fullscreen,
-        a.net_wm_state_modal,
-    ];
-    if decorations {
-        v.extend([a.net_frame_extents, a.net_request_frame_extents]);
+/// What carrying out a hint of `_NET_SUPPORTED` takes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Needs {
+    /// The bridge alone, as the engine display's window manager: what 0.1.2
+    /// carries out, xdg-shell's maximise and fullscreen, xdg_dialog_v1's
+    /// modal, and the desktop's focus (xdg_toplevel's `activated`).
+    Bridge,
+    /// The bridge's own decorations (frames).
+    Decorations,
+    /// Window state with the desktop: the extension is there
+    /// (`Reach::state`, whether or not the layout fits: winstate audit C1)
+    /// and has this feature.
+    Extension(&'static str),
+    /// The work-area properties, while they are published (geometry:
+    /// `publish_work_area` keeps them only while the geometry sync is on).
+    WorkArea,
+}
+
+/// What the bridge carries out now, for `_NET_SUPPORTED`.
+#[derive(Clone, Copy, Debug, Default)]
+struct Carries<'a> {
+    decorations: bool,
+    reach: winsync::Reach,
+    /// The extension's features (`Features`), as it last came.
+    features: &'a [String],
+    work_area: bool,
+}
+
+impl Carries<'_> {
+    fn carries(&self, needs: Needs) -> bool {
+        match needs {
+            Needs::Bridge => true,
+            Needs::Decorations => self.decorations,
+            Needs::Extension(f) => self.reach.state && self.features.iter().any(|x| x == f),
+            Needs::WorkArea => self.work_area,
+        }
     }
-    if reach.state {
-        v.extend([
-            a.net_active_window,
-            a.net_wm_state_above,
+}
+
+/// `_NET_SUPPORTED`'s rows: every hint the bridge announces, with what
+/// carrying it out takes. This table is the one owner of the root's
+/// `_NET_SUPPORTED`: a change that carries out another hint adds its row
+/// here, in the same change as the code that does it, so the property never
+/// announces what nothing carries out (an extension feature that is absent,
+/// for a 0.4 bridge on an older extension, leaves its hints out).
+fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
+    use Needs::{Bridge, Decorations, Extension, WorkArea};
+    vec![
+        (a.net_supported, Bridge),
+        (a.net_supporting_wm_check, Bridge),
+        (a.gtk_frame_extents, Bridge),
+        (a.net_wm_name, Bridge),
+        (a.net_wm_moveresize, Bridge),
+        (a.net_wm_state, Bridge),
+        (a.net_wm_state_max_vert, Bridge),
+        (a.net_wm_state_max_horz, Bridge),
+        (a.net_wm_state_fullscreen, Bridge),
+        (a.net_wm_state_modal, Bridge),
+        (a.net_wm_state_focused, Bridge),
+        (a.net_frame_extents, Decorations),
+        (a.net_request_frame_extents, Decorations),
+        (a.net_active_window, Extension("activate")),
+        (a.net_wm_state_above, Extension("above")),
+        (
             a.net_wm_state_demands_attention,
-        ]);
-    }
-    if work_area {
-        // p2/int publishes the per-monitor D0 variant; keep the old
-        // name advertised too (both are work-area atoms).
-        v.extend([a.net_workarea, a.gtk_workareas, a.gtk_workareas_d0]);
-    }
-    v
+            Extension("demands-attention"),
+        ),
+        // p2/int publishes the per-monitor D0 variant; keep the old name
+        // advertised too (both are work-area atoms)
+        (a.net_workarea, WorkArea),
+        (a.gtk_workareas, WorkArea),
+        (a.gtk_workareas_d0, WorkArea),
+    ]
+}
+
+/// `_NET_SUPPORTED` for what the bridge carries out now (`c`): the rows of
+/// `supported_rows` whose needs are met.
+fn supported(a: &Atoms, c: Carries<'_>) -> Vec<u32> {
+    supported_rows(a)
+        .into_iter()
+        .filter(|(_, needs)| c.carries(*needs))
+        .map(|(atom, _)| atom)
+        .collect()
 }
 
 /// `XWLBRIDGE_WINDOWS_EXTENSION=off` (what `xwlbridge-ctl run` exports for
@@ -1628,6 +1731,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             scale: 1,
             monitors_asked: false,
             work_area: false,
+            features: Vec::new(),
             work_area_value: None,
             layout_why: None,
             order_stamp: None,
@@ -1762,8 +1866,8 @@ struct State {
     lock_events: Vec<bool>,
     /// Relative motion while locked.
     relative: Vec<(f64, f64)>,
-    /// Toplevel states the compositor configured: (window, maximised, fullscreen).
-    states: Vec<(Window, bool, bool, bool)>,
+    /// Toplevel states the compositor configured, by window.
+    states: Vec<(Window, TopStates)>,
     /// Serial of the last button press on a shown window (for an interactive move).
     press_serial: u32,
     /// A button the header consumed (no XTest press/release reaches X).
@@ -1937,6 +2041,11 @@ fn run(
         net_wm_state_max_horz: atom(b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
         net_wm_state_fullscreen: atom(b"_NET_WM_STATE_FULLSCREEN")?,
         net_wm_state_hidden: atom(b"_NET_WM_STATE_HIDDEN")?,
+        net_wm_state_skip_pager: atom(b"_NET_WM_STATE_SKIP_PAGER")?,
+        net_wm_state_skip_taskbar: atom(b"_NET_WM_STATE_SKIP_TASKBAR")?,
+        net_wm_state_below: atom(b"_NET_WM_STATE_BELOW")?,
+        net_wm_state_sticky: atom(b"_NET_WM_STATE_STICKY")?,
+        net_wm_state_focused: atom(b"_NET_WM_STATE_FOCUSED")?,
         motif_wm_hints: atom(b"_MOTIF_WM_HINTS")?,
         wm_change_state: atom(b"WM_CHANGE_STATE")?,
         net_wm_moveresize: atom(b"_NET_WM_MOVERESIZE")?,
@@ -1946,7 +2055,6 @@ fn run(
         gtk_frame_extents: atom(b"_GTK_FRAME_EXTENTS")?,
         net_active_window: atom(b"_NET_ACTIVE_WINDOW")?,
         net_wm_state_above: atom(b"_NET_WM_STATE_ABOVE")?,
-        net_wm_state_stays_on_top: atom(b"_NET_WM_STATE_STAYS_ON_TOP")?,
         net_wm_state_demands_attention: atom(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
         net_workarea: atom(b"_NET_WORKAREA")?,
         gtk_workareas: atom(b"_GTK_WORKAREAS")?,
@@ -3243,6 +3351,10 @@ impl State {
         }
         let (input, iconic) = self.hints(w);
         let no_input = !input && !self.protocols(w).contains(&self.atoms.wm_take_focus);
+        // the client's pre-map _NET_WM_STATE, read once as mutter reads it at
+        // manage time; from here on the property is the bridge's
+        // (`publish_state`)
+        let pre_map = wmstate::initial(&self.net_wm_state(w), &self.atoms.state());
         self.adopt_client(w);
         // the section 5.1 decision, from what the client declares; the frame
         // needs wl_subcompositor for its own header surface
@@ -3299,7 +3411,7 @@ impl State {
         // desktop, as an X window manager keeps it: above it, and hidden
         // with it
         let (mut grouped, mut waiting) = (false, false);
-        if parent.is_none() && self.p1_groups(w) {
+        if parent.is_none() && self.p1_groups(w, pre_map.modal) {
             grouped = true;
             match self.p1_pick(w) {
                 Some(main) => parent = self.p1_parent(w, main, &toplevel),
@@ -3313,7 +3425,7 @@ impl State {
         // but not one P1 chose (P1.md F7: GNOME then centres it on that
         // parent, which pulls it off its place, and no cell covers it yet)
         let dialog = match (&parent, self.dialogs.as_ref()) {
-            (Some(_), Some(d)) if self.is_modal(w) && !grouped => {
+            (Some(_), Some(d)) if self.is_modal(w, pre_map.modal) && !grouped => {
                 let x = d.get_xdg_dialog(&toplevel, qh, ());
                 x.set_modal();
                 crate::log!("-showwindows: {w:#x} is a modal dialog of its parent");
@@ -3442,6 +3554,9 @@ impl State {
             maximized: false,
             fullscreen: false,
             tiled: false,
+            // what the client declared stands (`wmstate::mapped`)
+            wm: wmstate::mapped(pre_map),
+            property: wmstate::Property::default(),
             p1_grouped: grouped,
             p1_waiting: waiting,
             p2_moves: 0,
@@ -3479,16 +3594,21 @@ impl State {
         }
         self.p1_shown(w);
         self.sync_flags(w);
+        // the property is the window manager's from the map on: written now
+        // (over the client's pre-map atoms) even when sync_flags had nothing
+        // to tell
+        self.publish_state(w);
         Ok(())
     }
 
     /// P1: whether `w` is a panel, toolbar, dialog or menu, or asks to be
-    /// modal: a window that belongs to a main window (`p1_groups`).
-    fn p1_groups(&self, w: Window) -> bool {
+    /// modal (`modal`: its `_NET_WM_STATE_MODAL`): a window that belongs to
+    /// a main window (`p1_groups`).
+    fn p1_groups(&self, w: Window, modal: bool) -> bool {
         p1_groups(
             &self.window_types(w),
             &self.atoms.group_types,
-            self.is_modal(w),
+            self.is_modal(w, modal),
         )
     }
 
@@ -3782,6 +3902,8 @@ impl State {
                 maximized: false,
                 fullscreen: false,
                 tiled: false,
+                wm: wmstate::WinState::default(),
+                property: wmstate::Property::default(),
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -3939,7 +4061,21 @@ impl State {
                 self.dismissed.retain(|d| *d != e.window);
                 self.consider(e.window, qh)
             }
-            Event::UnmapNotify(e) if e.event == self.root => self.hide(e.window, qh),
+            Event::UnmapNotify(e) if e.event == self.root => {
+                // the client withdrew its window: the window manager's state
+                // goes with it, so the next map starts from what the client
+                // writes then, as mutter cleans it off at withdraw
+                // (x11/window-x11.c:605-617)
+                let withdrawn = self.wm_announced
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
+                self.hide(e.window, qh);
+                if withdrawn {
+                    let _ = self.x.delete_property(e.window, self.atoms.net_wm_state);
+                }
+            }
             Event::DestroyNotify(e) => {
                 self.dismissed.retain(|d| *d != e.window);
                 self.hide(e.window, qh)
@@ -4161,7 +4297,7 @@ impl State {
                     .states
                     .iter()
                     .find(|(x, ..)| *x == w)
-                    .map(|(_, m, f, _)| (*m, *f));
+                    .map(|(_, t)| (t.maximized, t.fullscreen));
                 let (max, full) = pending.unwrap_or((s.maximized, s.fullscreen));
                 // The restore configure of an unmaximised toplevel carries the
                 // *surface* size (the pre-maximise window geometry), not the
@@ -4225,7 +4361,19 @@ impl State {
                 }
             }
         }
-        for (w, maximized, fullscreen, tiled) in std::mem::take(&mut self.states) {
+        for (w, st) in std::mem::take(&mut self.states) {
+            let TopStates {
+                maximized,
+                fullscreen,
+                tiled,
+                activated,
+            } = st;
+            // every configure carries the desktop's focus afresh:
+            // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
+            let focus_changed = self
+                .windows
+                .get_mut(&w)
+                .is_some_and(|s| std::mem::replace(&mut s.wm.focused, activated) != activated);
             // The deliberate unset before a presentation re-enters fullscreen
             // produces a `fullscreen false` configure; it is not the client
             // leaving its mode (the emulated-mode property is still there).
@@ -4234,6 +4382,9 @@ impl State {
                     .present_entering
                     .is_some_and(|(pw, at)| pw == w && at.elapsed() < Duration::from_millis(250))
             {
+                if focus_changed {
+                    self.publish_state(w);
+                }
                 continue;
             }
             // While maximised/fullscreen the header is detached and the
@@ -4299,6 +4450,14 @@ impl State {
                     sync.geo.settle(w, expected, Instant::now());
                 }
             }
+            if changed && let Some(s) = self.windows.get_mut(&w) {
+                // xdg-shell maximises both axes
+                (s.wm.max_horz, s.wm.max_vert) = (maximized, maximized);
+                s.wm.fullscreen = fullscreen;
+            }
+            if changed || focus_changed {
+                self.publish_state(w);
+            }
             if changed {
                 crate::log!(
                     "-showwindows: {w:#x} is {}{}",
@@ -4309,7 +4468,6 @@ impl State {
                     },
                     if fullscreen { ", fullscreen" } else { "" }
                 );
-                self.set_net_wm_state(w, maximized, fullscreen);
                 self.publish_frame_extents(w);
                 self.update_header(w);
             }
@@ -5499,7 +5657,7 @@ impl State {
         }
         self.wm_announced = true;
         crate::log!(
-            "-showwindows: announced _NET_WM_MOVERESIZE, _NET_WM_STATE (maximise, fullscreen), _GTK_FRAME_EXTENTS{} to clients",
+            "-showwindows: announced _NET_WM_MOVERESIZE, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS{} to clients",
             if self.decorations {
                 " and _NET_FRAME_EXTENTS/_NET_REQUEST_FRAME_EXTENTS (decorations)"
             } else {
@@ -5511,9 +5669,20 @@ impl State {
 
     /// `_NET_SUPPORTED` at `reach` (see the function `supported`).
     fn supported(&self, reach: winsync::Reach) -> Vec<u32> {
-        supported(&self.atoms, self.decorations, reach, self.work_area)
+        let features = self.sync.as_ref().map_or(&[][..], |s| &s.features[..]);
+        supported(
+            &self.atoms,
+            Carries {
+                decorations: self.decorations,
+                reach,
+                features,
+                work_area: self.work_area,
+            },
+        )
     }
 
+    /// `w`'s `_NET_WM_STATE` as it is on the X server: read only at map,
+    /// for the client's pre-map state (after that the property is ours).
     fn net_wm_state(&self, w: Window) -> Vec<u32> {
         self.x
             .get_property(false, w, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 64)
@@ -5523,13 +5692,11 @@ impl State {
             .unwrap_or_default()
     }
 
-    /// Whether `w` asks to be modal: `_NET_WM_STATE_MODAL`, or Motif's
-    /// `_MOTIF_WM_HINTS` with a modal input mode.
-    fn is_modal(&self, w: Window) -> bool {
-        if self
-            .net_wm_state(w)
-            .contains(&self.atoms.net_wm_state_modal)
-        {
+    /// Whether `w` asks to be modal: `_NET_WM_STATE_MODAL` (`state_modal`,
+    /// from the client's pre-map property), or Motif's `_MOTIF_WM_HINTS` with
+    /// a modal input mode.
+    fn is_modal(&self, w: Window, state_modal: bool) -> bool {
+        if state_modal {
             return true;
         }
         let v: Vec<u32> = self
@@ -5576,28 +5743,49 @@ impl State {
         }
     }
 
-    /// The compositor's maximised / fullscreen state in `_NET_WM_STATE`, so
-    /// the client knows (the rest of the property is the client's own).
-    fn set_net_wm_state(&self, w: Window, maximized: bool, fullscreen: bool) {
-        let a = &self.atoms;
-        let mut v = self.net_wm_state(w);
-        v.retain(|x| {
-            ![
-                a.net_wm_state_max_vert,
-                a.net_wm_state_max_horz,
-                a.net_wm_state_fullscreen,
-            ]
-            .contains(x)
-        });
-        if maximized {
-            v.extend([a.net_wm_state_max_vert, a.net_wm_state_max_horz]);
+    /// Writes shown toplevel `w`'s `_NET_WM_STATE` from the window
+    /// manager's state (`Shown::wm`, mutter's order: `wmstate`) when it
+    /// differs from what was written last. The first write, at map, replaces
+    /// the client's pre-map property even when nothing is set; after that a
+    /// client's own write is not read, as mutter does not read it. Only while
+    /// the bridge is the display's window manager: with another one running,
+    /// the property is that one's.
+    fn publish_state(&mut self, w: Window) {
+        if !self.wm_announced {
+            return;
         }
-        if fullscreen {
-            v.push(a.net_wm_state_fullscreen);
+        let carried = self.carried(w);
+        let atoms = self.atoms.state();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
         }
-        let _ = self
-            .x
-            .change_property32(PropMode::REPLACE, w, a.net_wm_state, AtomEnum::ATOM, &v);
+        let v = wmstate::net_wm_state(&s.wm.published(carried), &atoms);
+        if let Some(v) = s.property.write(v) {
+            let _ = self.x.change_property32(
+                PropMode::REPLACE,
+                w,
+                self.atoms.net_wm_state,
+                AtomEnum::ATOM,
+                &v,
+            );
+        }
+    }
+
+    /// What the desktop carries out of shown window `w`'s state now:
+    /// keep-above and attention once the desktop was told them (by an
+    /// extension with those features). The desktop keeps a window's state
+    /// while the extension is away (the lock screen), so that changes
+    /// nothing here.
+    fn carried(&self, w: Window) -> wmstate::Carried {
+        self.sync
+            .as_ref()
+            .map_or_else(wmstate::Carried::default, |s| wmstate::Carried {
+                above: s.has("above") && s.layers.told_above(w),
+                attention: s.has("demands-attention") && s.attention.told(w),
+            })
     }
 
     fn query_pointer(&self) -> Option<(i16, i16)> {
@@ -6415,6 +6603,7 @@ impl State {
             E::Available { features, .. } => {
                 if let Some(sync) = self.sync.as_mut() {
                     sync.work_area = features.iter().any(|f| f == "work-area");
+                    sync.features = features;
                 }
                 self.sync_available(true);
             }
@@ -6568,15 +6757,45 @@ impl State {
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
+        let first = !sync.stamps.seen(xid);
         if !sync.stamps.take(xid, wire) {
             return; // stale, or a repeat
         }
         let on = flags & winsync::st::ABOVE != 0;
+        if first {
+            // the desktop's first report of the window, never the user's
+            // change: what was told before the desktop knew the window (the
+            // tag can come after the call: winstate audit C2) is told again;
+            // demands-attention is not in the report, so it is told again
+            // whenever it was told (a repeat changes nothing there)
+            let above = sync.layers.first_report(xid, on);
+            let attention = sync.attention.told(xid);
+            if attention {
+                sync.client
+                    .send(Request::SetDemandsAttention { xid, on: true });
+            }
+            if above {
+                self.sync_flags(xid);
+            }
+            if above || attention {
+                crate::vlog!(
+                    "-showwindows: {xid:#x}: the desktop's first report missed its {}: told again",
+                    match (above, attention) {
+                        (true, true) => "keep-above and attention",
+                        (true, false) => "keep-above",
+                        _ => "attention",
+                    }
+                );
+            }
+            return;
+        }
         if !sync.layers.desktop(xid, on) {
             return;
         }
-        let atom = self.atoms.net_wm_state_above;
-        self.set_state_atom(xid, atom, on);
+        if let Some(s) = self.windows.get_mut(&xid) {
+            s.wm.above = on;
+        }
+        self.publish_state(xid);
         crate::vlog!(
             "-showwindows: {xid:#x} {} on the desktop",
             if on {
@@ -6670,18 +6889,27 @@ impl State {
             }
         }
         self.announce_sync();
-        if !on {
-            crate::vlog!("-showwindows: window state no longer follows the desktop");
-            return;
-        }
         let tops: Vec<Window> = self
             .windows
             .iter()
             .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
             .map(|(w, _)| *w)
             .collect();
-        for w in tops {
+        if !on {
+            // what the desktop was told it keeps (the extension's features
+            // too): normally nothing to rewrite
+            for w in tops {
+                self.publish_state(w);
+            }
+            crate::vlog!("-showwindows: window state no longer follows the desktop");
+            return;
+        }
+        for &w in &tops {
             self.sync_flags(w);
+        }
+        // a new extension may lack a feature the old one had
+        for w in tops {
+            self.publish_state(w);
         }
         crate::vlog!(
             "-showwindows: window state follows the desktop (keep-above, attention, activation)"
@@ -6786,37 +7014,16 @@ impl State {
         }
     }
 
-    /// Adds or removes `atom` in `w`'s `_NET_WM_STATE` (the bridge keeps
-    /// the property, as the window manager).
-    fn set_state_atom(&self, w: Window, atom: u32, on: bool) {
-        let mut v = self.net_wm_state(w);
-        if v.contains(&atom) == on {
-            return;
-        }
-        if on {
-            v.push(atom);
-        } else {
-            v.retain(|a| *a != atom);
-        }
-        let _ = self.x.change_property32(
-            PropMode::REPLACE,
-            w,
-            self.atoms.net_wm_state,
-            AtomEnum::ATOM,
-            &v,
-        );
-    }
-
     /// The desktop's keyboard went to shown window `w`: it has the user's
-    /// attention, so its demands-attention state ends (EWMH makes removing
+    /// attention, so its demands-attention state ends, as mutter ends it when
+    /// a window gets the focus (core/window.c:5054-5055; EWMH makes removing
     /// it the window manager's job; the desktop clears its own flag).
     fn sync_focused(&mut self, w: Window) {
-        if !self.state_synced_toplevel(w) {
-            return;
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.wm.attention = false;
         }
-        let atom = self.atoms.net_wm_state_demands_attention;
-        self.set_state_atom(w, atom, false);
         self.sync_flags(w);
+        self.publish_state(w);
     }
 
     /// `_NET_SUPPORTED` with what the sync carries out now (`reach`), and
@@ -7016,39 +7223,50 @@ impl State {
                 sync.client.send(Request::Activate { xid: w, timestamp });
                 crate::vlog!("-showwindows: {w:#x} {why} after input in its app: activated");
             }
-            Raise::DemandAttention => {
-                sync.client
-                    .send(Request::SetDemandsAttention { xid: w, on: true });
-                crate::vlog!(
-                    "-showwindows: {w:#x} {why} with no recent input in its app: it demands attention instead"
-                );
-            }
+            Raise::DemandAttention => crate::vlog!(
+                "-showwindows: {w:#x} {why} with no recent input in its app: it demands attention instead"
+            ),
             Raise::Ignore => crate::vlog!("-showwindows: {w:#x} {why} again: ignored"),
+        }
+        if r == Raise::DemandAttention {
+            // the window manager's own demands-attention, as mutter sets it
+            // for an activation it refuses (core/window.c:3850): told to the
+            // desktop and published by sync_flags
+            if let Some(s) = self.windows.get_mut(&w) {
+                s.wm.attention = true;
+            }
+            self.sync_flags(w);
         }
         r
     }
 
-    /// Keep-above and attention of shown toplevel `w` from its hints, told
-    /// to the desktop on change (a transient child of an above window is
-    /// above too: `winsync::Layers`).
+    /// Keep-above and attention of shown toplevel `w`, from the window
+    /// manager's state (`Shown::wm`: what the client asked, the desktop's
+    /// Always on Top) and WM_HINTS urgency, told to the desktop on change (a
+    /// transient child of an above window is above too: `winsync::Layers`);
+    /// what the desktop then carries out is published in `_NET_WM_STATE`.
     fn sync_flags(&mut self, w: Window) {
         if !self.state_synced_toplevel(w) {
             return;
         }
-        let parent = self.windows.get(&w).and_then(|s| s.parent);
-        let state = self.net_wm_state(w);
-        let a = &self.atoms;
-        let above =
-            state.contains(&a.net_wm_state_above) || state.contains(&a.net_wm_state_stays_on_top);
-        // a window with the desktop's keyboard has the user's attention
-        let attention = self.keyboard_on != Some(w)
-            && (state.contains(&a.net_wm_state_demands_attention)
-                || winsync::urgent(&self.wm_hints(w)));
+        let focused = self.keyboard_on == Some(w);
+        let urgent = winsync::urgent(&self.wm_hints(w));
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        // a window with the desktop's keyboard has the user's attention: its
+        // demands-attention ends, as mutter's does at focus
+        if focused {
+            s.wm.attention = false;
+        }
+        let (parent, above) = (s.parent, s.wm.above);
+        let attention = !focused && (s.wm.attention || urgent);
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
         sync.layers.set(w, above, parent);
-        for (x, on) in sync.layers.changes() {
+        let told = sync.layers.changes();
+        for &(x, on) in &told {
             sync.client.send(Request::SetAbove { xid: x, on });
             crate::log!(
                 "-showwindows: {x:#x} {}",
@@ -7059,7 +7277,8 @@ impl State {
                 }
             );
         }
-        if let Some(on) = sync.attention.hint(w, attention) {
+        let attention = sync.attention.hint(w, attention);
+        if let Some(on) = attention {
             sync.client
                 .send(Request::SetDemandsAttention { xid: w, on });
             crate::log!(
@@ -7071,6 +7290,12 @@ impl State {
                 }
             );
         }
+        for (x, _) in told {
+            if x != w {
+                self.publish_state(x);
+            }
+        }
+        self.publish_state(w);
     }
 
     /// Shown window `w` went away.
@@ -7201,6 +7426,8 @@ impl State {
                 maximized: false,
                 fullscreen: false,
                 tiled: false,
+                wm: wmstate::WinState::default(),
+                property: wmstate::Property::default(),
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -7775,8 +8002,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                     winsync::Space::new(state.scale()).configure_size(width, height);
                 state.resize.push((*w, width, height));
                 if *w != state.root {
-                    let (m, f, t) = toplevel_states(&states);
-                    state.states.push((*w, m, f, t));
+                    state.states.push((*w, toplevel_states(&states)));
                 }
             }
             _ => {}
@@ -8480,21 +8706,110 @@ mod tests {
         let area = [20, 21, 22];
         let has = |v: &[u32], atoms: &[u32]| atoms.iter().all(|x| v.contains(x));
         let none = |v: &[u32], atoms: &[u32]| !atoms.iter().any(|x| v.contains(x));
+        let features = features_030();
+        let at = |decorations, reach, work_area| super::Carries {
+            decorations,
+            reach,
+            features: &features,
+            work_area,
+        };
         // no extension: what 0.1.2 carries out
-        let v = super::supported(&a, false, winsync::Reach::default(), false);
+        let v = super::supported(&a, at(false, winsync::Reach::default(), false));
         assert!(has(&v, &[1, 2]) && none(&v, &state) && none(&v, &area) && none(&v, &[30, 31]));
         // the extension, the layout does not fit (C1): activation, keep-above
         // and attention are carried out, so they are announced; no work area
-        let v = super::supported(&a, false, winsync::Reach::new(true, false), false);
+        let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
         assert!(has(&v, &state) && none(&v, &area), "{v:?}");
         // the layout fits too: the work area once it is published
-        let v = super::supported(&a, true, winsync::Reach::new(true, true), false);
+        let v = super::supported(&a, at(true, winsync::Reach::new(true, true), false));
         assert!(has(&v, &state) && none(&v, &area) && has(&v, &[30, 31]));
-        let v = super::supported(&a, false, winsync::Reach::new(true, true), true);
+        let v = super::supported(&a, at(false, winsync::Reach::new(true, true), true));
         assert!(has(&v, &state) && has(&v, &area));
         // the extension went (the lock screen) while the layout still fits
-        let v = super::supported(&a, false, winsync::Reach::new(false, true), false);
+        let v = super::supported(&a, at(false, winsync::Reach::new(false, true), false));
         assert!(none(&v, &state));
+    }
+
+    /// The 0.3.0 extension's `Features`.
+    fn features_030() -> Vec<String> {
+        [
+            "move-resize",
+            "clamp-work-area",
+            "initial-position",
+            "activate",
+            "raise",
+            "above",
+            "demands-attention",
+            "stick",
+            "workspace",
+            "minimize",
+            "state",
+            "monitors",
+            "restacked",
+            "work-area",
+            "pointer",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn net_supported_is_one_table_of_what_is_carried_out() {
+        let a = super::Atoms {
+            net_supported: 1,
+            net_wm_state: 2,
+            net_wm_state_modal: 3,
+            net_wm_state_max_vert: 4,
+            net_wm_state_max_horz: 5,
+            net_wm_state_fullscreen: 6,
+            net_wm_state_focused: 7,
+            net_wm_state_hidden: 8,
+            net_wm_state_skip_taskbar: 9,
+            net_wm_state_below: 13,
+            net_wm_state_sticky: 14,
+            net_wm_state_skip_pager: 15,
+            net_active_window: 10,
+            net_wm_state_above: 11,
+            net_wm_state_demands_attention: 12,
+            ..Default::default()
+        };
+        let all = features_030();
+        let at = |reach, features: &[String]| {
+            super::supported(
+                &a,
+                super::Carries {
+                    decorations: false,
+                    reach,
+                    features,
+                    work_area: false,
+                },
+            )
+        };
+        let state = winsync::Reach::new(true, false);
+        // _NET_WM_STATE_FOCUSED is the desktop's focus (xdg_toplevel's
+        // activated): announced with or without the extension (W14)
+        for v in [at(winsync::Reach::default(), &[]), at(state, &all)] {
+            assert!([1, 2, 3, 4, 5, 6, 7].iter().all(|x| v.contains(x)), "{v:?}");
+            // nothing carries out HIDDEN, SKIP_*, BELOW or STICKY: never
+            // announced (a HIDDEN request is ignored, as mutter does)
+            assert!(![8, 9, 13, 14, 15].iter().any(|x| v.contains(x)), "{v:?}");
+        }
+        // each window-state hint by its own extension feature: an extension
+        // without one leaves that hint out
+        assert!([10, 11, 12].iter().all(|x| at(state, &all).contains(x)));
+        for (feature, atom) in [("activate", 10), ("above", 11), ("demands-attention", 12)] {
+            let less: Vec<String> = all.iter().filter(|f| *f != feature).cloned().collect();
+            let v = at(state, &less);
+            assert!(!v.contains(&atom), "{feature}: {v:?}");
+            assert_eq!(v.len(), at(state, &all).len() - 1, "{feature}");
+        }
+        assert!(![10, 11, 12].iter().any(|x| at(state, &[]).contains(x)));
+        // no atom twice (the atoms left 0 here aside)
+        let v: Vec<u32> = at(state, &all).into_iter().filter(|x| *x != 0).collect();
+        let mut u = v.clone();
+        u.sort_unstable();
+        u.dedup();
+        assert_eq!(u.len(), v.len());
     }
 
     #[test]
@@ -8547,12 +8862,23 @@ mod tests {
 
     #[test]
     fn configure_states_are_read() {
-        use super::toplevel_states;
+        use super::{TopStates, toplevel_states};
         let b = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-        assert_eq!(toplevel_states(&b(&[4, 1])), (true, false, false));
-        assert_eq!(toplevel_states(&b(&[2, 4])), (false, true, false));
-        assert_eq!(toplevel_states(&b(&[5])), (false, false, true));
-        assert_eq!(toplevel_states(&b(&[])), (false, false, false));
+        let t = |maximized, fullscreen, tiled, activated| TopStates {
+            maximized,
+            fullscreen,
+            tiled,
+            activated,
+        };
+        // xdg_toplevel_state: 1 maximized, 2 fullscreen, 3 resizing,
+        // 4 activated, 5..8 tiled
+        assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, false, true));
+        assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, false, true));
+        assert_eq!(toplevel_states(&b(&[5])), t(false, false, true, false));
+        assert_eq!(toplevel_states(&b(&[3, 9])), t(false, false, false, false));
+        assert_eq!(toplevel_states(&b(&[])), t(false, false, false, false));
+        // the desktop's focus alone (an unfocused window has no 4)
+        assert_eq!(toplevel_states(&b(&[4])), t(false, false, false, true));
     }
 
     #[test]

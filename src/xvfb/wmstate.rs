@@ -1,0 +1,680 @@
+//! `-showwindows`: the window manager's state of a shown toplevel and its
+//! `_NET_WM_STATE`, kept the way mutter keeps them for an X window on GNOME's
+//! own Xwayland (winstate audit C3, W0 and W14). Pure: no X and no Wayland,
+//! so every rule is a table test against mutter 50.1's source.
+//!
+//! The bridge is the engine display's window manager
+//! (`_NET_SUPPORTING_WM_CHECK`), so the property is the bridge's, as it is
+//! mutter's natively:
+//! - at map, the client's pre-map property is read once ([`initial`]), as
+//!   mutter's `reload_net_wm_state` reads it at manage time;
+//! - the bridge then writes the whole property from its own state, in
+//!   mutter's order ([`net_wm_state`]), and again whenever that state
+//!   changes;
+//! - after map a client changes the state only by asking ([`request`], the
+//!   `_NET_WM_STATE` client message). A client's own write of the property
+//!   is ignored, as mutter ignores it ("we should be the one who set the
+//!   property in the first place"), until the next rewrite;
+//! - when the client withdraws the window the property is deleted, so its
+//!   next map starts afresh.
+//!
+//! What the desktop does not carry out for a window is not published
+//! ([`Carried`]): the property says what the desktop does with the window,
+//! never only what the client wished. A client that wrote
+//! `_NET_WM_STATE_MAXIMIZED_*` before map no longer reads "maximised" back
+//! while its window is shown normal-sized (GTK 3's restore button), and
+//! `_NET_WM_STATE_FOCUSED` follows the desktop's keyboard focus (GTK 3's
+//! `:backdrop`).
+//!
+//! Decisions (fidelity first: GNOME's own Xwayland is the reference):
+//! - `_NET_WM_STATE_STAYS_ON_TOP` alone is not keep-above: mutter has no such
+//!   atom (winstate audit D11, settled native). Qt writes it together with
+//!   `_NET_WM_STATE_ABOVE`, which is.
+//! - `_NET_WM_STATE_HIDDEN` requests are ignored, as mutter and EWMH ignore
+//!   them (D12). A pre-map HIDDEN is read (mutter minimises after placement).
+//! - `_NET_WM_STATE_SHADED` is dropped: mutter 50.1 has no shading (D13).
+//! - A TOGGLE of ABOVE tests demands-attention, as mutter's does (D8,
+//!   settled native).
+
+/// The atoms of `_NET_WM_STATE` the window manager knows (mutter's
+/// `atomnames.h` has these twelve, and neither `_STAYS_ON_TOP` nor
+/// `_SHADED`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateAtoms {
+    pub modal: u32,
+    pub skip_pager: u32,
+    pub skip_taskbar: u32,
+    pub max_horz: u32,
+    pub max_vert: u32,
+    pub fullscreen: u32,
+    pub hidden: u32,
+    pub above: u32,
+    pub below: u32,
+    pub attention: u32,
+    pub sticky: u32,
+    pub focused: u32,
+}
+
+/// The window manager's state of a window, field by field as mutter keeps it
+/// for an X window.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WinState {
+    /// The client asks to be modal (`priv->wm_state_modal`).
+    pub modal: bool,
+    /// The client asks to stay out of pagers and taskbars
+    /// (`priv->wm_state_skip_pager`, `_skip_taskbar`).
+    pub skip_pager: bool,
+    pub skip_taskbar: bool,
+    /// Maximised on each axis, and fullscreen (the compositor's state).
+    pub max_horz: bool,
+    pub max_vert: bool,
+    pub fullscreen: bool,
+    /// Not showing on its workspace (minimised). In [`initial`]: the client
+    /// asks to start minimised (mutter's `minimize_after_placement`).
+    pub hidden: bool,
+    /// Keep-above and keep-below (`wm_state_above`, `wm_state_below`): the
+    /// client's request, or the user's Always on Top on the desktop.
+    pub above: bool,
+    pub below: bool,
+    /// Demands attention (`wm_state_demands_attention`): asked by the
+    /// client, or set by the window manager for a refused activation; ends
+    /// when the window gets the keyboard.
+    pub attention: bool,
+    /// On all workspaces by request (`on_all_workspaces_requested`).
+    pub sticky: bool,
+    /// Appears focused (`meta_window_appears_focused`): the compositor's
+    /// xdg_toplevel `activated` state, which mutter sets from the same
+    /// predicate for a Wayland window.
+    pub focused: bool,
+}
+
+/// `_NET_WM_STATE` for `s`, in the order mutter writes it
+/// (`meta_window_x11_set_net_wm_state`, x11/window-x11.c:2264-2333).
+pub fn net_wm_state(s: &WinState, a: &StateAtoms) -> Vec<u32> {
+    [
+        (s.modal, a.modal),
+        (s.skip_pager, a.skip_pager),
+        (s.skip_taskbar, a.skip_taskbar),
+        (s.max_horz, a.max_horz),
+        (s.max_vert, a.max_vert),
+        (s.fullscreen, a.fullscreen),
+        (s.hidden, a.hidden),
+        (s.above, a.above),
+        (s.below, a.below),
+        (s.attention, a.attention),
+        (s.sticky, a.sticky),
+        (s.focused, a.focused),
+    ]
+    .into_iter()
+    .filter_map(|(on, atom)| on.then_some(atom))
+    .collect()
+}
+
+/// A client's pre-map `_NET_WM_STATE`, read once when the window is mapped,
+/// as mutter reads it at manage time (`reload_net_wm_state` with `initial`,
+/// x11/window-props.c:787-856): every atom it knows sets its flag, HIDDEN
+/// asks to start minimised, and anything else (STAYS_ON_TOP, SHADED,
+/// FOCUSED, unknown atoms) is dropped. The bridge then applies what it
+/// carries out at map and publishes its own state in place of the property.
+pub fn initial(atoms: &[u32], a: &StateAtoms) -> WinState {
+    let mut s = WinState::default();
+    for &atom in atoms {
+        match atom {
+            x if x == a.max_horz => s.max_horz = true,
+            x if x == a.max_vert => s.max_vert = true,
+            x if x == a.hidden => s.hidden = true,
+            x if x == a.modal => s.modal = true,
+            x if x == a.skip_taskbar => s.skip_taskbar = true,
+            x if x == a.skip_pager => s.skip_pager = true,
+            x if x == a.fullscreen => s.fullscreen = true,
+            x if x == a.above => s.above = true,
+            x if x == a.below => s.below = true,
+            x if x == a.attention => s.attention = true,
+            x if x == a.sticky => s.sticky = true,
+            _ => {}
+        }
+    }
+    s
+}
+
+/// The window manager's state when the window is mapped, from the client's
+/// pre-map state ([`initial`]). What the client declared stands: modal,
+/// keep-above, attention, and the requests nothing carries out yet. A
+/// pre-map fullscreen is taken as accepted, as a fullscreen request is
+/// ([`request`]'s callers set it at once): SDL 2 maps a fullscreen window
+/// with the atom, changes the X mode, and only then asks, and the bridge's
+/// mode emulation looks for the atom when the mode changes. Maximised and
+/// minimised are what the compositor reports: the window opens
+/// normal-sized and shown (mutter applies both at manage; the bridge does
+/// not apply them at map yet), and unfocused until the desktop focuses it.
+pub fn mapped(pre_map: WinState) -> WinState {
+    WinState {
+        max_horz: false,
+        max_vert: false,
+        hidden: false,
+        focused: false,
+        ..pre_map
+    }
+}
+
+/// What a `_NET_WM_STATE` client message asks for that the compositor
+/// carries out (xdg_toplevel requests), besides the state the window
+/// manager sets itself.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Asks {
+    /// Fullscreen on or off.
+    pub fullscreen: Option<bool>,
+    /// Maximise or restore.
+    pub maximize: Option<Maximize>,
+}
+
+/// A maximise request: on or off, on the axes it names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Maximize {
+    pub on: bool,
+    pub horz: bool,
+    pub vert: bool,
+}
+
+/// EWMH's `_NET_WM_STATE` actions (mutter's core/display-private.h:57-59);
+/// `_NET_WM_STATE_REMOVE` is 0, and mutter removes for any action but these.
+pub const ADD: u32 = 1;
+pub const TOGGLE: u32 = 2;
+
+/// A client's `_NET_WM_STATE` message after map (`action`, then the one or
+/// two atoms it names), applied to `s` as mutter's client-message handler
+/// does (x11/window-x11.c:3271-3430), in its order. Each "make" is
+/// `action == ADD || (action == TOGGLE && !current)`, so an unknown action
+/// removes. A request for an atom mutter does not handle changes nothing:
+/// HIDDEN (no branch: EWMH leaves minimising to `WM_CHANGE_STATE`), FOCUSED
+/// (the window manager's own), STAYS_ON_TOP and SHADED (not mutter's atoms).
+///
+/// Fullscreen and maximise are the compositor's to carry out, so they come
+/// back as [`Asks`]; `s` then follows the compositor's configure. The rest
+/// is set in `s` at once. The fullscreen and maximise functions mutter
+/// checks first (`has_fullscreen_func`, `has_maximize_func`) are not
+/// applied here: every request is forwarded.
+pub fn request(s: &mut WinState, action: u32, first: u32, second: u32, a: &StateAtoms) -> Asks {
+    let names = |atom: u32| atom != 0 && (first == atom || second == atom);
+    let make = |current: bool| action == ADD || (action == TOGGLE && !current);
+    let mut asks = Asks::default();
+    if names(a.fullscreen) {
+        asks.fullscreen = Some(make(s.fullscreen));
+    }
+    if names(a.max_horz) || names(a.max_vert) {
+        // the toggle tests the horizontal axis (window-x11.c:3328-3331)
+        asks.maximize = Some(Maximize {
+            on: make(s.max_horz),
+            horz: names(a.max_horz),
+            vert: names(a.max_vert),
+        });
+    }
+    if names(a.modal) {
+        s.modal = make(s.modal);
+    }
+    if names(a.skip_pager) {
+        s.skip_pager = make(s.skip_pager);
+    }
+    if names(a.skip_taskbar) {
+        s.skip_taskbar = make(s.skip_taskbar);
+    }
+    if names(a.above) {
+        // mutter's toggle tests demands-attention, not above
+        // (window-x11.c:3391-3392): a toggle makes a window above unless it
+        // demands attention
+        s.above = make(s.attention);
+    }
+    if names(a.below) {
+        s.below = make(s.below);
+    }
+    if names(a.attention) {
+        s.attention = make(s.attention);
+    }
+    if names(a.sticky) {
+        s.sticky = make(s.sticky);
+    }
+    asks
+}
+
+/// Which flags the desktop carries out for a window now. A flag outside it
+/// is kept in [`WinState`] (the client's request stands) but not published:
+/// a window manager without that feature does not set it. A task that
+/// carries out another flag adds it here, together with its
+/// `_NET_SUPPORTED` row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Carried {
+    /// Keep-above was told to the desktop (the extension's `SetAbove`).
+    pub above: bool,
+    /// Demands-attention was told to the desktop (`SetDemandsAttention`).
+    pub attention: bool,
+}
+
+impl WinState {
+    /// The state as published, for what the desktop carries out (`c`):
+    /// modal, maximised, fullscreen and focused always (xdg-shell and
+    /// xdg_dialog_v1 carry them, or the compositor reports them); keep-above
+    /// and attention as told; skip-pager, skip-taskbar, hidden, keep-below
+    /// and sticky not yet (nothing on the desktop does them for the bridge's
+    /// windows).
+    pub fn published(&self, c: Carried) -> WinState {
+        WinState {
+            skip_pager: false,
+            skip_taskbar: false,
+            hidden: false,
+            below: false,
+            sticky: false,
+            above: self.above && c.above,
+            attention: self.attention && c.attention,
+            ..*self
+        }
+    }
+}
+
+/// The property as the bridge last wrote it on one window.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Property {
+    last: Option<Vec<u32>>,
+}
+
+impl Property {
+    /// What to write for the state's atoms `v`, if anything: always the
+    /// first time, even with no atom, because that write replaces the
+    /// client's pre-map value (mutter writes the property at manage time,
+    /// core/window.c:1447-1448); then only when it changes. A client's own
+    /// write in between is not a change: the window manager's state is.
+    pub fn write(&mut self, v: Vec<u32>) -> Option<Vec<u32>> {
+        if self.last.as_ref() == Some(&v) {
+            return None;
+        }
+        self.last = Some(v.clone());
+        Some(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Distinct atoms, numbered as mutter writes them (1 = MODAL .. 12 =
+    /// FOCUSED); 13 and 14 stand for STAYS_ON_TOP and SHADED.
+    const A: StateAtoms = StateAtoms {
+        modal: 1,
+        skip_pager: 2,
+        skip_taskbar: 3,
+        max_horz: 4,
+        max_vert: 5,
+        fullscreen: 6,
+        hidden: 7,
+        above: 8,
+        below: 9,
+        attention: 10,
+        sticky: 11,
+        focused: 12,
+    };
+    const STAYS_ON_TOP: u32 = 13;
+    const SHADED: u32 = 14;
+    /// `_NET_WM_STATE_REMOVE`
+    const REMOVE: u32 = 0;
+
+    /// Bit i of `bits` sets the i-th flag in mutter's order.
+    fn state(bits: u16) -> WinState {
+        let b = |i: u16| bits & (1 << i) != 0;
+        WinState {
+            modal: b(0),
+            skip_pager: b(1),
+            skip_taskbar: b(2),
+            max_horz: b(3),
+            max_vert: b(4),
+            fullscreen: b(5),
+            hidden: b(6),
+            above: b(7),
+            below: b(8),
+            attention: b(9),
+            sticky: b(10),
+            focused: b(11),
+        }
+    }
+
+    #[test]
+    fn net_wm_state_is_written_in_mutters_order() {
+        // meta_window_x11_set_net_wm_state, x11/window-x11.c (mutter 50.1):
+        // MODAL :2273, SKIP_PAGER :2278, SKIP_TASKBAR :2283,
+        // MAXIMIZED_HORZ :2288, MAXIMIZED_VERT :2293, FULLSCREEN :2298,
+        // HIDDEN :2303, ABOVE :2308, BELOW :2313, DEMANDS_ATTENTION :2318,
+        // STICKY :2323, FOCUSED :2328 -- one atom per set flag, in this
+        // order, for every one of the 4096 combinations
+        let order = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        for bits in 0u16..(1 << 12) {
+            let want: Vec<u32> = (0..12)
+                .filter(|i| bits & (1 << i) != 0)
+                .map(|i| order[i])
+                .collect();
+            assert_eq!(net_wm_state(&state(bits), &A), want, "{bits:#b}");
+        }
+        assert!(net_wm_state(&WinState::default(), &A).is_empty());
+    }
+
+    #[test]
+    fn the_pre_map_property_is_read_as_mutter_reads_it_at_manage() {
+        // reload_net_wm_state, x11/window-props.c (mutter 50.1), initial:
+        // MAXIMIZED_HORZ :822, MAXIMIZED_VERT :824, HIDDEN :826
+        // (minimize_after_placement), MODAL :828, SKIP_TASKBAR :830,
+        // SKIP_PAGER :832, FULLSCREEN :834, ABOVE :839, BELOW :841,
+        // DEMANDS_ATTENTION :843, STICKY :845; anything else is dropped
+        let one = |atom: u32| initial(&[atom], &A);
+        assert_eq!(
+            one(4),
+            WinState {
+                max_horz: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(5),
+            WinState {
+                max_vert: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(7),
+            WinState {
+                hidden: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(1),
+            WinState {
+                modal: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(3),
+            WinState {
+                skip_taskbar: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(2),
+            WinState {
+                skip_pager: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(6),
+            WinState {
+                fullscreen: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(8),
+            WinState {
+                above: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(9),
+            WinState {
+                below: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(10),
+            WinState {
+                attention: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(
+            one(11),
+            WinState {
+                sticky: true,
+                ..Default::default()
+            }
+        );
+        // FOCUSED is the window manager's (mutter reads no FOCUSED),
+        // STAYS_ON_TOP and SHADED are not mutter's atoms (atomnames.h),
+        // 0 and unknown atoms mean nothing
+        for atom in [12, STAYS_ON_TOP, SHADED, 0, 999] {
+            assert_eq!(one(atom), WinState::default(), "atom {atom}");
+        }
+        // Qt's keep-above writes both: ABOVE is what counts
+        assert_eq!(
+            initial(&[STAYS_ON_TOP, 8], &A),
+            WinState {
+                above: true,
+                ..Default::default()
+            }
+        );
+        // GTK 3's gtk_window_maximize() before show, with a repeat
+        assert_eq!(
+            initial(&[5, 4, 5], &A),
+            WinState {
+                max_horz: true,
+                max_vert: true,
+                ..Default::default()
+            }
+        );
+        assert_eq!(initial(&[], &A), WinState::default());
+    }
+
+    #[test]
+    fn client_messages_after_map_are_applied_as_mutters_handler() {
+        // the x11/window-x11.c client-message handler (mutter 50.1)
+        let no = |s: WinState, action, first, second| {
+            let mut t = s;
+            let asks = request(&mut t, action, first, second, &A);
+            (t, asks)
+        };
+        let base = WinState::default();
+        // MODAL :3355-3360, SKIP_PAGER :3366-3371, SKIP_TASKBAR :3377-3382,
+        // BELOW :3398-3403, DEMANDS_ATTENTION :3409-3413, STICKY :3419-3423:
+        // add, remove and toggle on the flag itself
+        type Field = fn(&mut WinState) -> &mut bool;
+        let fields: [(u32, Field); 6] = [
+            (1, |s| &mut s.modal),
+            (2, |s| &mut s.skip_pager),
+            (3, |s| &mut s.skip_taskbar),
+            (9, |s| &mut s.below),
+            (10, |s| &mut s.attention),
+            (11, |s| &mut s.sticky),
+        ];
+        for (atom, field) in fields {
+            for start in [false, true] {
+                let mut s = base;
+                *field(&mut s) = start;
+                for (action, want) in [(ADD, true), (REMOVE, false), (TOGGLE, !start), (7, false)] {
+                    let (mut t, asks) = no(s, action, atom, 0);
+                    assert_eq!(
+                        *field(&mut t),
+                        want,
+                        "atom {atom} from {start} action {action}"
+                    );
+                    assert_eq!(asks, Asks::default());
+                    // nothing else changed
+                    *field(&mut t) = start;
+                    assert_eq!(t, s, "atom {atom} action {action}");
+                }
+            }
+        }
+        // ABOVE :3388-3395: a toggle tests demands-attention, not above
+        for (above, attention, want) in [
+            (false, false, true),
+            (true, false, true),
+            (false, true, false),
+            (true, true, false),
+        ] {
+            let s = WinState {
+                above,
+                attention,
+                ..base
+            };
+            assert_eq!(
+                no(s, TOGGLE, 8, 0).0.above,
+                want,
+                "above {above} attention {attention}"
+            );
+            assert!(no(s, ADD, 8, 0).0.above);
+            assert!(!no(s, REMOVE, 8, 0).0.above);
+        }
+        // the atom may be the second one; ABOVE reads attention before the
+        // same message's DEMANDS_ATTENTION part applies (:3388 before :3409)
+        let (t, _) = no(base, TOGGLE, 10, 8);
+        assert!(t.above && t.attention);
+        // FULLSCREEN :3306-3318: the compositor's; the toggle tests it
+        assert_eq!(no(base, ADD, 6, 0).1.fullscreen, Some(true));
+        assert_eq!(no(base, TOGGLE, 0, 6).1.fullscreen, Some(true));
+        let fs = WinState {
+            fullscreen: true,
+            ..base
+        };
+        assert_eq!(no(fs, TOGGLE, 6, 0).1.fullscreen, Some(false));
+        assert_eq!(
+            no(fs, REMOVE, 6, 0),
+            (
+                fs,
+                Asks {
+                    fullscreen: Some(false),
+                    maximize: None
+                }
+            )
+        );
+        // MAXIMIZED_* :3320-3353: the axes named; a toggle tests the
+        // horizontal axis only
+        let max = |on, horz, vert| Some(Maximize { on, horz, vert });
+        assert_eq!(no(base, ADD, 5, 4).1.maximize, max(true, true, true));
+        assert_eq!(no(base, ADD, 5, 0).1.maximize, max(true, false, true));
+        let vert = WinState {
+            max_vert: true,
+            ..base
+        };
+        assert_eq!(no(vert, TOGGLE, 4, 5).1.maximize, max(true, true, true));
+        let horz = WinState {
+            max_horz: true,
+            ..base
+        };
+        assert_eq!(no(horz, TOGGLE, 5, 0).1.maximize, max(false, false, true));
+        assert_eq!(no(horz, REMOVE, 4, 5).1.maximize, max(false, true, true));
+        // HIDDEN has no branch (EWMH: minimising is WM_CHANGE_STATE's);
+        // FOCUSED is the window manager's; STAYS_ON_TOP and SHADED are not
+        // mutter's atoms; 0 names nothing
+        let all = state(0xfff);
+        for atom in [7, 12, STAYS_ON_TOP, SHADED, 0] {
+            for action in [ADD, REMOVE, TOGGLE] {
+                assert_eq!(
+                    no(base, action, atom, 0),
+                    (base, Asks::default()),
+                    "{atom} {action}"
+                );
+                assert_eq!(
+                    no(all, action, atom, 0),
+                    (all, Asks::default()),
+                    "{atom} {action}"
+                );
+            }
+        }
+        // two atoms in one message: both apply
+        let (t, _) = no(base, ADD, 3, 2);
+        assert!(t.skip_taskbar && t.skip_pager);
+    }
+
+    #[test]
+    fn the_property_is_replaced_at_map_and_rewritten_only_on_change() {
+        let mut p = Property::default();
+        // at map: written even when nothing is set, over the client's
+        // pre-map atoms
+        assert_eq!(p.write(vec![]), Some(vec![]));
+        // the same state again (a client's own write of the property in
+        // between is no reason): nothing to write
+        assert_eq!(p.write(vec![]), None);
+        // the state changes: the whole property, in order
+        assert_eq!(p.write(vec![8, 12]), Some(vec![8, 12]));
+        assert_eq!(p.write(vec![8, 12]), None);
+        assert_eq!(p.write(vec![12]), Some(vec![12]));
+        assert_eq!(p.write(vec![]), Some(vec![]));
+    }
+
+    #[test]
+    fn only_what_the_desktop_carries_out_is_published() {
+        let all = state(0xfff);
+        // nothing told: modal, maximised, fullscreen and focused only
+        assert_eq!(
+            net_wm_state(&all.published(Carried::default()), &A),
+            vec![1, 4, 5, 6, 12]
+        );
+        assert_eq!(
+            net_wm_state(
+                &all.published(Carried {
+                    above: true,
+                    attention: true
+                }),
+                &A
+            ),
+            vec![1, 4, 5, 6, 8, 10, 12]
+        );
+        assert_eq!(
+            net_wm_state(
+                &all.published(Carried {
+                    above: true,
+                    attention: false
+                }),
+                &A
+            ),
+            vec![1, 4, 5, 6, 8, 12]
+        );
+        // told but not wished: not published
+        let none = WinState::default();
+        assert!(
+            net_wm_state(
+                &none.published(Carried {
+                    above: true,
+                    attention: true
+                }),
+                &A
+            )
+            .is_empty()
+        );
+        // the requests stay in the state, for when they are carried out
+        let p = all.published(Carried::default());
+        assert!(all.skip_taskbar && all.below && all.sticky && !p.skip_taskbar && !p.below);
+    }
+
+    #[test]
+    fn a_maximised_before_show_window_shown_normal_sized_says_so() {
+        // GTK 3's gtk_window_maximize() and Qt's showMaximized() write both
+        // MAXIMIZED atoms before map. Until the bridge honours them at map,
+        // the window is shown normal-sized, and the published property must
+        // say so (the client's restore button, CSD shadows and resize
+        // edges follow it): the first write replaces them with nothing
+        let shown = mapped(initial(&[4, 5], &A));
+        assert!(!shown.max_horz && !shown.max_vert);
+        let mut p = Property::default();
+        assert_eq!(
+            p.write(net_wm_state(&shown.published(Carried::default()), &A)),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn the_state_at_map_keeps_what_the_client_declared() {
+        // every pre-map atom mutter reads, plus FOCUSED (the client's guess)
+        let all = initial(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], &A);
+        let m = mapped(all);
+        // declared, kept: modal, skip-*, keep-above/below, attention, sticky
+        assert!(m.modal && m.skip_pager && m.skip_taskbar && m.above && m.below);
+        assert!(m.attention && m.sticky);
+        // a fullscreen request is accepted at once, as after map (SDL 2's
+        // fullscreen games change the X mode before they ask)
+        assert!(m.fullscreen);
+        // the compositor's to report: normal-sized, shown, not focused
+        assert!(!m.max_horz && !m.max_vert && !m.hidden && !m.focused);
+        assert_eq!(mapped(WinState::default()), WinState::default());
+    }
+}

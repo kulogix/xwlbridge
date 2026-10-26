@@ -65,13 +65,20 @@ While the extension is there:
   little later over D-Bus. An app's raise (XRaiseWindow, seen as its window going over windows the desktop has above it) or
   `_NET_ACTIVE_WINDOW` request activates the window when the app had input (a key or button press on one of its
   windows) in the last 2 s; otherwise the window demands attention instead, at most once per 3 s per window, and
-  X goes back to the desktop's order. `_NET_WM_STATE_ABOVE` and `_NET_WM_STATE_STAYS_ON_TOP` keep a window above
-  (`SetAbove`), and its transient children with it, so a dialog never opens behind its own above parent.
+  X goes back to the desktop's order. `_NET_WM_STATE_ABOVE` keeps a window above (`SetAbove`), and its transient
+  children with it, so a dialog never opens behind its own above parent; as on GNOME's own Xwayland,
+  `_NET_WM_STATE_STAYS_ON_TOP` alone does not (mutter has no such atom; Qt writes both), and a TOGGLE of ABOVE
+  makes a window above unless it demands attention (mutter's rule). A keep-above or attention the desktop missed
+  because it was told before the window reached the desktop (a client that asks for it before its window is
+  mapped) is told again when the desktop first reports the window.
 - **Attention.** WM_HINTS UrgencyHint or `_NET_WM_STATE_DEMANDS_ATTENTION` -> `SetDemandsAttention`. When
   the window gets the keyboard, the bridge removes `_NET_WM_STATE_DEMANDS_ATTENTION` (EWMH makes that the
-  window manager's job).
+  window manager's job). An activation the raise gating turns into attention sets it too, as mutter's refusal
+  does; an urgency hint alone does not (mutter keeps urgency apart from the property).
 - **Always on Top.** The desktop's "Always on Top" on a shown window becomes its `_NET_WM_STATE_ABOVE`, so the
-  user's choice also survives the lock screen.
+  user's choice also survives the lock screen. `_NET_WM_STATE` is the bridge's, as it is mutter's on GNOME's own
+  Xwayland ([no-split.md](no-split.md#limits-of--showwindows)): keep-above and attention are in it once the
+  desktop was told them, and stay there while the extension is away (the desktop keeps them).
 - **Resync.** At start, on `MonitorsChanged` and whenever the extension comes back (the lock screen turns it
   off and on again, as does a shell restart), the bridge reads `GetMonitors` and `GetState` and puts every X
   window where the desktop has it. Replies and signals are put in the desktop's order by their D-Bus message

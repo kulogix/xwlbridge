@@ -965,10 +965,10 @@ pub fn raised_over_desktop(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
 }
 
 /// Keep-above of the shown toplevels (design_x_capability_gaps.md A3, A4):
-/// a window is above when it asks (_NET_WM_STATE_ABOVE, or KDE's
-/// _NET_WM_STATE_STAYS_ON_TOP), or when its transient parent is (a dialog of
-/// an above window must not open behind it: no invisible modal); and what
-/// the desktop was last told.
+/// a window is above when it asks (its window-manager state's keep-above:
+/// `_NET_WM_STATE_ABOVE`, or the desktop's Always on Top), or when its
+/// transient parent is (a dialog of an above window must not open behind
+/// it: no invisible modal); and what the desktop was last told.
 #[derive(Debug, Default)]
 pub struct Layers {
     own: HashMap<Xid, bool>,
@@ -1032,6 +1032,25 @@ impl Layers {
     /// The desktop side came back: tell it again (the next `changes`).
     pub fn retell(&mut self) {
         self.told.clear();
+    }
+
+    /// Whether the desktop was last told that `xid` is above.
+    pub fn told_above(&self, xid: Xid) -> bool {
+        self.told.get(&xid).copied().unwrap_or(false)
+    }
+
+    /// The desktop's first report of `xid` (`on`: above there). It is never
+    /// the user's change, since the user has not seen the window yet, so it
+    /// does not become the window's wish. When it contradicts what the
+    /// desktop was told, the telling did not reach it (a call can overtake
+    /// the window's tag, before the desktop knows the window: winstate audit
+    /// C2): true, and the next `changes` tells it again.
+    pub fn first_report(&mut self, xid: Xid, on: bool) -> bool {
+        if self.told_above(xid) && !on {
+            self.told.remove(&xid);
+            return true;
+        }
+        false
     }
 
     /// The desktop reports `xid` above (`on`) or not. When that is not what
@@ -1142,6 +1161,12 @@ impl StateStamps {
         }
     }
 
+    /// Whether a state report about `xid` was taken since it is shown (or
+    /// since the extension came): the next one is the desktop's first.
+    pub fn seen(&self, xid: Xid) -> bool {
+        self.newest.contains_key(&xid)
+    }
+
     /// The window is no longer shown.
     pub fn forget(&mut self, xid: Xid) {
         self.newest.remove(&xid);
@@ -1241,6 +1266,11 @@ impl Attention {
 
     pub fn forget(&mut self, xid: Xid) {
         self.told.remove(&xid);
+    }
+
+    /// Whether the desktop was last told that `xid` demands attention.
+    pub fn told(&self, xid: Xid) -> bool {
+        self.told.get(&xid).copied().unwrap_or(false)
     }
 
     /// The desktop side came back: the windows to tell again.
@@ -3039,6 +3069,38 @@ mod tests {
     }
 
     #[test]
+    fn the_desktops_first_report_of_a_window_is_never_the_users_change() {
+        // a keep-above told at map that overtook the window's tag (winstate
+        // audit C2): the desktop's first report says "not above"
+        let mut l = Layers::new();
+        l.set(1, true, None);
+        assert_eq!(l.changes(), vec![(1, true)]);
+        assert!(l.told_above(1));
+        assert!(l.first_report(1, false), "the telling was lost");
+        assert!(l.above(1), "still the window's wish");
+        assert_eq!(l.changes(), vec![(1, true)], "told again");
+        // the next report is the desktop's state: a user's change again
+        assert!(!l.desktop(1, true));
+        assert!(l.desktop(1, false), "the user turned it off");
+        // a first report that agrees, or a window never told above: nothing
+        let mut l = Layers::new();
+        l.set(2, true, None);
+        l.changes();
+        assert!(!l.first_report(2, true));
+        assert_eq!(l.changes(), vec![]);
+        l.set(3, false, None);
+        assert!(!l.first_report(3, false));
+        assert!(!l.first_report(3, true), "not told: not a lost telling");
+        assert!(!l.above(3), "and not the window's wish either");
+        // without the guard, the first report became the wish
+        let mut l = Layers::new();
+        l.set(4, true, None);
+        l.changes();
+        assert!(l.desktop(4, false));
+        assert!(!l.above(4));
+    }
+
+    #[test]
     fn a_reset_forgets_what_was_in_flight() {
         let mut g = synced(R0);
         g.x_configured(XID, r(1, 1), 1, t0());
@@ -3704,7 +3766,9 @@ mod tests {
     #[test]
     fn state_reports_are_ordered_among_themselves() {
         let mut s = StateStamps::new();
+        assert!(!s.seen(XID));
         assert!(s.take(XID, 10), "the first report");
+        assert!(s.seen(XID));
         assert!(!s.take(XID, 10), "a repeat");
         assert!(!s.take(XID, 9), "an older one (a signal overtaken)");
         assert!(s.take(XID, 11));
