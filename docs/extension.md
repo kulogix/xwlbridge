@@ -189,7 +189,13 @@ and tag checks from other processes, unicast signals, stacking, window removal, 
 lock screen, including a window minimized across it (50 checks). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
-are gone). `packaging/tests/test_ctl.sh` covers the installer's and the service's choices with fakes (opt-out,
+are gone). `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable
+container only: it installs the package and adds users) installs the Debian package and runs the service's start
+(`xwlbridge-ctl run`, with `-showwindows`) for fresh users, each in a scratch session with a real headless GNOME
+Shell: enabled at the first start and running without a new login, the bridge started right after finds it, a
+later disable kept across starts and logins, `extension=off` and back, the RealVNC service's start, a user of
+`install.sh` left to `install.sh`, and the package installed during a session (enabled for the next login; 36
+checks). `packaging/tests/test_ctl.sh` covers the installer's and the service's choices with fakes (opt-out,
 upgrades, a user who turned the extension off, GNOME versions, no running shell, settings that cannot be read or
 written, a shell that does not answer).
 Not covered here: a real user drag (the `user` flag), several workspaces.
