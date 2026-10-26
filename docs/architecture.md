@@ -107,7 +107,7 @@ Two systemd user units, both PartOf, After and Requisite of `graphical-session.t
 | Path | Content |
 |---|---|
 | `src/bridge` | X protocol server, input, keymap/XKB, capture, clipboard, backends (`wayland/`, `gnome/`) |
-| `src/xvfb` | Stock engines and agent: `record.rs` input attribution, `reverse.rs` -showwindows/-reverseinput, `decor.rs`/`decor_settings.rs` window decorations, `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
+| `src/xvfb` | Stock engines and agent: `record.rs` input attribution, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `decor.rs`/`decor_settings.rs` window decorations, `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
 | `src/uidisplay.rs`, `uihook/` | `-uidisplay` |
 | `src/childenv.rs` | `run` and the environment |
 | `dynres/` | Upstream's RealVNC dynamic-resolution hook |

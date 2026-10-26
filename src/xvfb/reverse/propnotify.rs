@@ -1,0 +1,84 @@
+//! Property changes of shown windows (PropertyNotify): the title, size
+//! hints, a CSD window's shadow margins, an emulated mode and, with the
+//! window sync, keep-above and attention.
+
+use std::time::Instant;
+
+use wayland_client::QueueHandle;
+use x11rb::protocol::Event;
+use x11rb::protocol::xproto::AtomEnum;
+
+use super::{Role, Shown, State};
+
+impl State {
+    /// `x_event`'s PropertyNotify arms, in their order; any other
+    /// property is ignored, as it was there.
+    pub(super) fn property_notify(&mut self, ev: Event, qh: &QueueHandle<State>) {
+        match ev {
+            Event::PropertyNotify(e)
+                if (e.atom == u32::from(AtomEnum::WM_NAME) || e.atom == self.atoms.net_wm_name)
+                    && self.windows.contains_key(&e.window) =>
+            {
+                let title = self.title(e.window);
+                if let Some(s) = self.windows.get_mut(&e.window) {
+                    if let Role::Toplevel(t) = &s.role {
+                        t.set_title(title.clone());
+                    }
+                    // the header's title is its own surface: relayout it, no
+                    // client pixels are copied
+                    if let Some(c) = &mut s.chrome
+                        && c.state.title != title
+                    {
+                        c.state.title = title;
+                        c.dirty = true;
+                        self.title_changed_at = Some(Instant::now());
+                    }
+                }
+                self.paint_header(e.window);
+            }
+            Event::PropertyNotify(e)
+                if e.atom == u32::from(AtomEnum::WM_NORMAL_HINTS)
+                    && self.windows.contains_key(&e.window) =>
+            {
+                if let Some(Shown {
+                    role: Role::Toplevel(t),
+                    ..
+                }) = self.windows.get(&e.window)
+                {
+                    self.apply_size_hints(e.window, t, self.frame_of(e.window));
+                }
+                if let Some(s) = self.windows.get_mut(&e.window) {
+                    s.dirty = true;
+                }
+                self.paint(e.window);
+            }
+            // a CSD window's shadow margins changed: refresh the cached
+            // resize border (no X round-trip on every pointer motion)
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.gtk_frame_extents
+                    && self.windows.contains_key(&e.window) =>
+            {
+                let ext = self.gtk_frame_extents(e.window);
+                if let Some(s) = self.windows.get_mut(&e.window) {
+                    s.csd = if s.frame.is_framed() { None } else { ext };
+                }
+            }
+            // a mode emulated for this fullscreen window (the agent set the
+            // property): present it scaled on its monitor
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.emulated_mode && self.windows.contains_key(&e.window) =>
+            {
+                self.refresh_presentation(e.window, qh)
+            }
+            // with the window sync: keep-above and attention hints
+            Event::PropertyNotify(e)
+                if (e.atom == self.atoms.net_wm_state
+                    || e.atom == u32::from(AtomEnum::WM_HINTS))
+                    && self.synced_toplevel(e.window) =>
+            {
+                self.sync_flags(e.window)
+            }
+            _ => {}
+        }
+    }
+}

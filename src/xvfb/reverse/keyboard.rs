@@ -1,0 +1,75 @@
+//! The desktop's keyboard on shown windows (`wl_keyboard`).
+
+use std::time::Instant;
+
+use wayland_client::protocol::wl_keyboard;
+use wayland_client::{Connection as WlConnection, Dispatch, QueueHandle, WEnum};
+use x11rb::protocol::xproto::ConnectionExt as _;
+
+use super::{State, on_keyboard_enter, on_keyboard_leave};
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_keyboard::Event::Enter { surface, .. } => {
+                let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {
+                    return;
+                };
+                crate::vlog!("-showwindows: keyboard entered {w:#x}");
+                on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
+                state.focus_left = None;
+                state.set_active(Some(w));
+                state.sync_focused(w);
+                if w == state.root {
+                    if let Some(f) = state.canvas.as_ref().and_then(|c| c.focus) {
+                        state.focus_x(f);
+                    }
+                } else {
+                    state.focus_x(w);
+                }
+            }
+            wl_keyboard::Event::Leave { .. } => {
+                state.release_keys();
+                let had = state.keyboard_on;
+                // leave case (Alt+Tab, another desktop window taking the
+                // keyboard): the emulated mode is restored through the agent
+                if let Some(w) = had
+                    && state.windows.get(&w).is_some_and(|s| s.present.is_some())
+                {
+                    let _ = state.x.delete_property(w, state.atoms.emulated_mode);
+                }
+                state.focus_left = had.map(|w| (w, Instant::now()));
+                on_keyboard_leave(&mut state.keyboard_left, &mut state.keyboard_on);
+                // its client's earlier input no longer vouches for a raise
+                if let Some(w) = had {
+                    let client = state.windows.get(&w).map(|s| s.client);
+                    if let (Some(sync), Some(c)) = (state.sync.as_mut(), client) {
+                        sync.gate.left(c);
+                    }
+                }
+                state.dismiss_menus();
+            }
+            wl_keyboard::Event::Key {
+                key,
+                time,
+                state: WEnum::Value(ks),
+                ..
+            } if state.keyboard_on.is_some() => {
+                let pressed = ks == wl_keyboard::KeyState::Pressed;
+                if pressed {
+                    state.input_time = time;
+                    state.input_on(state.keyboard_on);
+                }
+                state.key(key, pressed);
+            }
+            _ => {}
+        }
+    }
+}

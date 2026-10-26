@@ -1,0 +1,80 @@
+//! The compositor's globals the reverse path binds (`wl_registry`).
+
+use wayland_client::protocol::wl_registry;
+use wayland_client::{Connection as WlConnection, Dispatch, QueueHandle};
+use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1;
+
+use super::{Output, State};
+
+impl Dispatch<wl_registry::WlRegistry, ()> for State {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &WlConnection,
+        qh: &QueueHandle<Self>,
+    ) {
+        if let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        {
+            match interface.as_str() {
+                "wl_compositor" => {
+                    state.compositor = Some(registry.bind(name, version.min(4), qh, ()))
+                }
+                "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
+                "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "xdg_wm_base" => {
+                    state.wm_base = Some(registry.bind(name, version.min(2), &state.ping_qh, ()))
+                }
+                "wl_seat" if state.seat.is_none() => {
+                    state.seat = Some(registry.bind(name, version.min(5), qh, ()))
+                }
+                "zwp_pointer_constraints_v1" => {
+                    state.constraints = Some(registry.bind(name, 1, qh, ()))
+                }
+                "zwp_relative_pointer_manager_v1" => {
+                    state.relative_manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
+                "wl_output" => {
+                    let idx = state.outputs.len();
+                    let proxy = registry.bind(name, version.min(4), qh, idx);
+                    state.outputs.push(Output {
+                        proxy: Some(proxy),
+                        ..Output::default()
+                    });
+                }
+                "wp_presentation" => {
+                    state.presentation = Some(registry.bind(name, version.min(2), qh, ()))
+                }
+                "wp_cursor_shape_manager_v1" => {
+                    let m: wp_cursor_shape_manager_v1::WpCursorShapeManagerV1 =
+                        registry.bind(name, 1, qh, ());
+                    state.cursor_shape = state.pointer.as_ref().map(|p| m.get_pointer(p, qh, ()));
+                    state.cursor_shape_manager = Some(m);
+                }
+                "wp_fractional_scale_manager_v1" => {
+                    state.fractional_manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                "xdg_wm_dialog_v1" => state.dialogs = Some(registry.bind(name, 1, qh, ())),
+                "xdg_toplevel_tag_manager_v1" => state.tags = Some(registry.bind(name, 1, qh, ())),
+                "zwp_tablet_manager_v2" => {
+                    state.tablet_manager = Some(registry.bind(name, 1, qh, ()))
+                }
+                _ => {}
+            }
+            // tablets: a tool's events come only to a client that has a
+            // tablet seat (mutter leaves wl_pointer when a tool comes near),
+            // and the seat and the manager may arrive in either order
+            if state.tablet_seat.is_none()
+                && let (Some(m), Some(seat)) = (state.tablet_manager.as_ref(), state.seat.as_ref())
+            {
+                state.tablet_seat = Some(m.get_tablet_seat(seat, qh, ()));
+            }
+        }
+    }
+}
