@@ -1353,7 +1353,7 @@ mod tests {
         assert!(m.modal && m.skip_pager && m.skip_taskbar && m.above && m.below);
         assert!(m.attention && m.sticky);
         // asked of the compositor before the first commit, and taken as
-        // accepted until its first configure: maximised (both axes) and
+        // accepted until the compositor answers: maximised (both axes) and
         // fullscreen (SDL 2's fullscreen games change the X mode before they
         // ask)
         assert!(m.max_horz && m.max_vert && m.fullscreen);

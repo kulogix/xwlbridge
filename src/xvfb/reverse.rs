@@ -3677,7 +3677,8 @@ impl State {
             xdg_surface.set_window_geometry(0, 0, lw, lh);
         }
         // maximised under fullscreen when both were asked, as mutter keeps
-        // both; the compositor's first configure answers (the states loop)
+        // both. The compositor answers each request with its own configure,
+        // in this order, which `wmstate::Answers` relies on
         if asks.maximize {
             toplevel.set_maximized();
         }
