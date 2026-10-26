@@ -42,6 +42,19 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'premap':  # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
+    title = sys.argv[2]
+    s = d.screen()
+    w = root.create_window(80, 80, 220, 140, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
 xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
@@ -74,6 +87,22 @@ elif cmd == 'activate':
 elif cmd == 'stack':  # the root's children (bottom to top) that are these xids
     ids = [int(v, 0) for v in sys.argv[2:]]
     print(' '.join('%#x' % c.id for c in root.query_tree().children if c.id in ids))
-elif cmd == 'netstate':
+elif cmd == 'netstate':  # the names in _NET_WM_STATE, in the property's order
     p = w.get_full_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM)
     print(' '.join(d.get_atom_name(a) for a in (p.value if p else [])))
+elif cmd == 'state':  # state ACTION ATOM [ATOM2]: a _NET_WM_STATE request (0 remove, 1 add, 2 toggle)
+    atoms = [d.intern_atom(a) for a in sys.argv[4:6]] + [0]
+    ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_WM_STATE'),
+                                      data=(32, [int(sys.argv[3]), atoms[0], atoms[1], 1, 0]))
+    root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask); d.sync()
+elif cmd == 'write':  # write ATOM...: the client writes its own _NET_WM_STATE (after map: the window manager's)
+    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
+    d.sync()
+elif cmd == 'hasprop':  # hasprop PROP: yes when the window has property PROP (of any type, even empty)
+    print('yes' if d.intern_atom(sys.argv[3]) in w.list_properties() else 'no')
+elif cmd == 'withdraw':  # ICCCM 4.1.4 withdraw (XWithdrawWindow): unmap and the synthetic UnmapNotify
+    w.unmap()
+    ev = protocol.event.UnmapNotify(event=root, window=w, from_configure=False)
+    root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask); d.sync()
+elif cmd == 'map':
+    w.map(); d.sync()
