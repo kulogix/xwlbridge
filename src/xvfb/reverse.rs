@@ -408,15 +408,16 @@ fn content_logical(w: i32, h: i32, scale: u32) -> (u16, u16) {
 }
 
 /// The X size for a restore configure (`configure`, X pixels, of a window
-/// whose X size is `current`) of a window that opened maximised or
-/// fullscreen and was never shown otherwise (`own`: its client's own size,
-/// None for any other window or restore). The bridge asked for the state
-/// before the window's first commit, so the desktop never had a size of its
-/// own for it: mutter's restore repeats the maximised size, and a
-/// compositor may say 0x0 ("the client decides"). Natively mutter restores
-/// such an X window to the client's own size (its saved rectangle is the one
-/// the client mapped with), so that is the size; a configure with another
-/// size is the compositor's own choice and is followed (None).
+/// whose X size is `current`, as last told to the X server) of a window
+/// that opened maximised or fullscreen and was never shown otherwise
+/// (`own`: its client's own size, None for any other window or restore).
+/// The bridge asked for the state before the window's first commit, so the
+/// desktop never had a size of its own for it: mutter 50.1's restore
+/// configure is 0x0 ("the client decides"), and a compositor could as well
+/// repeat the maximised size. Natively mutter restores such an X window to
+/// the client's own size (its saved rectangle is the one the client mapped
+/// with), so that is the size; a configure with another size is the
+/// compositor's own choice and is followed (None).
 fn restore_size(
     own: Option<(u16, u16)>,
     configure: (i32, i32),
@@ -427,6 +428,77 @@ fn restore_size(
         || configure.1 <= 0
         || configure == (i32::from(current.0), i32::from(current.1));
     (unknown && own != current && frame_bytes(own.0, own.1).is_some()).then_some(own)
+}
+
+/// An X window's size, border included.
+type XSize = (u16, u16);
+
+/// What one configure (`now`: its states; `configure`: its size, X pixels)
+/// does with the client's own size of a window that opened maximised or
+/// fullscreen (`own`, `Shown::own_size`; `current`: the X size as last told
+/// to the X server): the X size to give the window instead of the
+/// configure's (`restore_size`), and the own size kept after it. `was`: the
+/// window was maximised, fullscreen or tiled before this configure. The own
+/// size lasts while the window is in a state the compositor sizes itself,
+/// tiling included (mutter tiles a maximised window and restores it from
+/// there to its saved rectangle), and goes once a configure in none of
+/// them was worked: from then on the desktop has a size of its own.
+fn first_restore(
+    own: Option<XSize>,
+    was: bool,
+    now: TopStates,
+    configure: (i32, i32),
+    current: XSize,
+) -> (Option<XSize>, Option<XSize>) {
+    let sized = now.maximized || now.fullscreen || now.tiled;
+    let size = if was && !sized {
+        restore_size(own, configure, current)
+    } else {
+        None
+    };
+    (size, own.filter(|_| sized))
+}
+
+/// The compositor's last configure size for the maximised and the
+/// fullscreen state of a toplevel (X pixels, and the S they are in).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct StateSizes {
+    maximized: Option<(i32, i32, u32)>,
+    fullscreen: Option<(i32, i32, u32)>,
+}
+
+impl StateSizes {
+    /// The size to work for a configure of `size` (X pixels at S `scale`)
+    /// in the states `st`. A maximised or fullscreen configure's own size is
+    /// kept as that state's; a dimension it leaves 0 ("the client decides")
+    /// is the compositor's last size for that state. xdg-shell makes a
+    /// maximised or fullscreen size the compositor's, and mutter 50.1 sends
+    /// a maximised 0x0 when a window that opened maximised and fullscreen
+    /// leaves fullscreen (its saved rectangle predates any size): the
+    /// window goes back to the maximised size, as natively. Any other
+    /// configure is worked as it came.
+    fn work(&mut self, st: TopStates, size: (i32, i32), scale: u32) -> (i32, i32) {
+        let slot = if st.fullscreen {
+            &mut self.fullscreen
+        } else if st.maximized {
+            &mut self.maximized
+        } else {
+            return size;
+        };
+        if size.0 > 0 && size.1 > 0 {
+            *slot = Some((size.0, size.1, scale));
+            return size;
+        }
+        let Some((w, h, at)) = *slot else {
+            return size;
+        };
+        // X pixels are logical x S: in the S of now
+        let to_now = |v: i32| v / at.max(1) as i32 * scale.max(1) as i32;
+        (
+            if size.0 > 0 { size.0 } else { to_now(w) },
+            if size.1 > 0 { size.1 } else { to_now(h) },
+        )
+    }
 }
 
 /// The X content rectangle of an X-pixel surface configure: `w`/`h` are the
@@ -1402,10 +1474,10 @@ struct Shown {
     wm: wmstate::WinState,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
-    /// What was asked of the compositor at map (`wmstate::at_map`), until
-    /// its first configure answers it (`wmstate::configured`); None after
-    /// that, or once the client asked for fullscreen or a maximise itself.
-    at_map: Option<wmstate::AtMap>,
+    /// What was asked of the compositor at map (`wmstate::at_map`) and is
+    /// still to be answered, each request by its own configure
+    /// (`wmstate::configured`).
+    answers: wmstate::Answers,
     /// The first frame waits for the X window to have the size the
     /// compositor's first configure gave it (a window that opens maximised
     /// or fullscreen), so the desktop never shows the client's own size
@@ -1414,9 +1486,19 @@ struct Shown {
     /// cleared once the X events are worked (`first_frames_sized`).
     first_size: bool,
     /// The client's own X size (border included) of a window that opened
-    /// maximised or fullscreen, until the window is first neither: what its
-    /// first restore gives it back (`restore_size`).
+    /// maximised or fullscreen, until a configure in none of the states the
+    /// compositor sizes itself (maximised, fullscreen, tiled) was worked:
+    /// what its first restore gives it back (`first_restore`).
     own_size: Option<(u16, u16)>,
+    /// The X size (border included) the bridge last configured the window
+    /// to for a configure of the compositor's, and that request's sequence
+    /// number, until the X server's ConfigureNotify for it (or a later one)
+    /// is worked: `width`/`height` lag until then, and the next configure
+    /// (of the same batch, typically) is compared with what X was told.
+    resized: Option<((u16, u16), u64)>,
+    /// The compositor's last size for the maximised and the fullscreen
+    /// state (`StateSizes`).
+    state_sizes: StateSizes,
     /// P1: a panel, toolbar, dialog or menu (or a modal window) that belongs
     /// to its client's main window, and waits for one to be shown.
     p1_grouped: bool,
@@ -1439,6 +1521,16 @@ struct Shown {
     chrome: Option<Chrome>,
     /// The window geometry last set (`content` at the surface offset).
     window_geometry: (i32, i32, i32, i32),
+}
+
+impl Shown {
+    /// The window's X size (border included) as the bridge last told the
+    /// X server, where its ConfigureNotify has not been worked yet
+    /// (`resized`), else as the X server has it.
+    fn x_size(&self) -> (u16, u16) {
+        self.resized
+            .map_or((self.width, self.height), |(size, _)| size)
+    }
 }
 
 /// `-showscreen`: a window of the X screen, composited onto the canvas.
@@ -1945,16 +2037,16 @@ struct State {
     throttle: bool,
     /// Toplevels the compositor asked to close.
     close: Vec<Window>,
-    /// Sizes the compositor asked for.
-    resize: Vec<(Window, i32, i32)>,
+    /// The compositor's xdg_toplevel configures, in the order they came:
+    /// (window, size in X pixels, states). The root's (`-showscreen`) is the
+    /// size the screen is shown at; its states mean nothing.
+    configures: Vec<(Window, i32, i32, TopStates)>,
     /// Popups the compositor dismissed.
     popup_done: Vec<Window>,
     /// Pointer-lock state changes: (window, locked).
     lock_events: Vec<bool>,
     /// Relative motion while locked.
     relative: Vec<(f64, f64)>,
-    /// Toplevel states the compositor configured, by window.
-    states: Vec<(Window, TopStates)>,
     /// Serial of the last button press on a shown window (for an interactive move).
     press_serial: u32,
     /// A button the header consumed (no XTest press/release reaches X).
@@ -2209,11 +2301,10 @@ fn run(
         frame_done: Vec::new(),
         throttle: std::env::var_os("XWLBRIDGE_SHOW_NOTHROTTLE").is_none_or(|v| v.is_empty()),
         close: Vec::new(),
-        resize: Vec::new(),
+        configures: Vec::new(),
         popup_done: Vec::new(),
         lock_events: Vec::new(),
         relative: Vec::new(),
-        states: Vec::new(),
         press_serial: 0,
         header_button: None,
         last_title_click: None,
@@ -3675,9 +3766,11 @@ impl State {
             // taken as accepted until the compositor answers (`wmstate::mapped`)
             wm: wmstate::mapped(pre_map),
             property: wmstate::Property::default(),
-            at_map: Some(asks),
+            answers: wmstate::Answers::new(asks),
             first_size: false,
             own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
+            resized: None,
+            state_sizes: StateSizes::default(),
             p1_grouped: grouped,
             p1_waiting: waiting,
             p2_moves: 0,
@@ -4033,9 +4126,11 @@ impl State {
                 tiled: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
-                at_map: None,
+                answers: wmstate::Answers::default(),
                 first_size: false,
                 own_size: None,
+                resized: None,
+                state_sizes: StateSizes::default(),
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -4306,6 +4401,11 @@ impl State {
                     s.at = pos;
                     s.border = e.border_width;
                     s.above = Some(e.above_sibling);
+                    // the X server did the size the bridge last configured
+                    // (or a later one): its own size counts from here
+                    if s.resized.is_some_and(|(_, sent)| seq >= sent) {
+                        s.resized = None;
+                    }
                     if synced {
                         // the pointer maps from where the desktop has it
                         (s.x, s.y) = winsync::pointer_origin(desk, pos);
@@ -4407,275 +4507,17 @@ impl State {
         for w in std::mem::take(&mut self.close) {
             self.close_window(w);
         }
-        for (w, width, height) in std::mem::take(&mut self.resize) {
+        // Each configure is worked whole and in the order it came: its size
+        // with its own states, then those states. One batch can hold a
+        // maximise and the restore right after it (a client that asked for
+        // both at once), and a size means something only in its own state.
+        for (w, width, height, st) in std::mem::take(&mut self.configures) {
             if w == self.root {
                 self.rescale(width, height);
                 continue;
             }
-            if self.windows.get(&w).is_some_and(|s| s.present.is_some()) {
-                continue;
-            }
-            // the first restore of a window that opened maximised or
-            // fullscreen: the client's own size (`restore_size`)
-            let own = self.windows.get(&w).and_then(|s| {
-                let (max, full) = self
-                    .states
-                    .iter()
-                    .find(|(x, ..)| *x == w)
-                    .map(|(_, t)| (t.maximized, t.fullscreen))?;
-                let restoring = (s.maximized || s.fullscreen) && !max && !full;
-                restore_size(
-                    s.own_size.filter(|_| restoring),
-                    (width, height),
-                    (s.width, s.height),
-                )
-            });
-            if let Some(s) = self.windows.get(&w)
-                && (own.is_some()
-                    || (width > 0
-                        && height > 0
-                        && (width as u16, height as u16) != (s.width, s.height)
-                        && frame_bytes(width as u16, height as u16).is_some()))
-            {
-                let synced = self.synced_toplevel(w);
-                // the configure is a window-geometry size; a normally framed
-                // window's geometry is the whole surface, a maximised one's
-                // is the content (the header is detached)
-                let pending = self
-                    .states
-                    .iter()
-                    .find(|(x, ..)| *x == w)
-                    .map(|(_, t)| (t.maximized, t.fullscreen));
-                let (max, full) = pending.unwrap_or((s.maximized, s.fullscreen));
-                // The restore configure of an unmaximised toplevel carries the
-                // *surface* size (the pre-maximise window geometry), not the
-                // content size, even though `s.frame` is NONE while maximised.
-                // A configure smaller than the screen while the window still
-                // says maximised is that restore; add the chrome's frame back
-                // (without this the content came back 12x52 too large).
-                let chrome_frame = s
-                    .chrome
-                    .as_ref()
-                    .map(|c| c.frame)
-                    .unwrap_or(decor::FrameGeom::NONE);
-                let restoring = (s.maximized || s.fullscreen)
-                    && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
-                let use_frame = if !max && !full {
-                    // a restore configure arrives while `s.frame` is still
-                    // NONE (the maximised state was cleared just before):
-                    // the chrome's frame is the one to subtract
-                    if restoring || !s.frame.is_framed() {
-                        chrome_frame
-                    } else {
-                        s.frame
-                    }
-                } else {
-                    decor::FrameGeom::NONE
-                };
-                // `width`/`height` are the surface box in X pixels; the
-                // frame is logical, so subtract its X size (once)
-                let (gw, gh) = if use_frame.is_framed() {
-                    configure_content(use_frame, width, height, self.scale())
-                } else {
-                    (width, height)
-                };
-                let (gw, gh) = own.map_or((gw, gh), |(ow, oh)| {
-                    crate::log!(
-                        "-showwindows: {w:#x} is restored for the first time since it opened maximised or fullscreen: its own size, {ow}x{oh}"
-                    );
-                    (i32::from(ow), i32::from(oh))
-                });
-                crate::vlog!(
-                    "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
-                    s.frame
-                );
-                // with the sync the size is the window geometry's, border
-                // included (0.1.2 sets it as the size inside the border)
-                let (iw, ih) = if synced || s.frame.is_framed() {
-                    winsync::inner_size(gw, gh, s.border)
-                } else {
-                    (gw as u32, gh as u32)
-                };
-                let at = s.at;
-                let first_frame = s.frames == 0 && matches!(s.role, Role::Toplevel(_));
-                let cookie = self
-                    .x
-                    .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih));
-                // the first configure gave the window its size (it opens
-                // maximised or fullscreen): its first frame waits for the X
-                // window to have it. The geometry's reply comes after the
-                // server did the configure, so the ConfigureNotify (if the
-                // size changed) is in the event queue by then
-                if first_frame
-                    && let Ok(g) = self.x.get_geometry(w).map(|c| c.reply())
-                    && let Ok(g) = g
-                {
-                    crate::vlog!(
-                        "-showwindows: {w:#x}'s first frame waits for its configured size ({}x{} now)",
-                        g.width,
-                        g.height
-                    );
-                    if let Some(s) = self.windows.get_mut(&w) {
-                        s.first_size = true;
-                    }
-                }
-                // the desktop's resize: its notification is not the client's
-                // (unless a move of the client's waits to go out: then the
-                // notification carries that move to the desktop, size and all)
-                if synced
-                    && let Ok(c) = cookie
-                    && let Some(sync) = self.sync.as_mut()
-                    && !sync.geo.pending(w)
-                {
-                    // winsync keeps content coordinates: what X was just
-                    // configured to, not the window geometry
-                    let r = Rect::new(i32::from(at.0), i32::from(at.1), gw, gh);
-                    sync.geo.x_sent(w, r, c.sequence_number());
-                }
-            }
-        }
-        for (w, st) in std::mem::take(&mut self.states) {
-            let TopStates {
-                maximized,
-                fullscreen,
-                tiled,
-                activated,
-            } = st;
-            // every configure carries the desktop's focus afresh:
-            // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
-            let focus_changed = self
-                .windows
-                .get_mut(&w)
-                .is_some_and(|s| std::mem::replace(&mut s.wm.focused, activated) != activated);
-            // The deliberate unset before a presentation re-enters fullscreen
-            // produces a `fullscreen false` configure; it is not the client
-            // leaving its mode (the emulated-mode property is still there).
-            if !fullscreen
-                && self
-                    .present_entering
-                    .is_some_and(|(pw, at)| pw == w && at.elapsed() < Duration::from_millis(250))
-            {
-                if focus_changed {
-                    self.publish_state(w);
-                }
-                continue;
-            }
-            // While maximised/fullscreen the header is detached and the
-            // surface must be the content itself: the X client fills the work
-            // area, so its surface origin is the work-area origin.  Keeping
-            // the 6 px margin + 46 px header inside the surface shifted the
-            // content by (6,46) on the desktop (measured: LibreOffice
-            // maximised, X [6,78] instead of [0,25]).  Remember the chrome's
-            // frame and go back to it on restore.
-            let chrome_frame = self
-                .windows
-                .get(&w)
-                .and_then(|s| s.chrome.as_ref().map(|c| c.frame))
-                .unwrap_or(decor::FrameGeom::NONE);
-            let want_frame = if maximized || fullscreen {
-                decor::FrameGeom::NONE
-            } else {
-                chrome_frame
-            };
-            // The sync keeps the desktop's rectangle in content coordinates.
-            // Detaching or re-attaching the header changes that conversion
-            // while the desktop surface stays the same: re-express the
-            // rectangle in the new frame, or the first `Changed` after a
-            // restore (still the maximised surface, now read as content)
-            // looks like a move and re-sends the maximised rectangle.
-            let old_frame = self
-                .windows
-                .get(&w)
-                .map_or(decor::FrameGeom::NONE, |s| s.frame);
-            let old_desk = self.sync.as_ref().and_then(|s| s.geo.desk(w));
-            let old_state = self
-                .windows
-                .get(&w)
-                .map(|s| (s.maximized, s.fullscreen, s.tiled));
-            let changed = self.windows.get_mut(&w).is_some_and(|s| {
-                let c = (s.maximized, s.fullscreen, s.tiled) != (maximized, fullscreen, tiled);
-                (s.maximized, s.fullscreen) = (maximized, fullscreen);
-                s.tiled = tiled;
-                if let Some(chrome) = s.chrome.as_mut() {
-                    chrome.shadow_dirty = true;
-                }
-                if s.frame != want_frame {
-                    s.frame = want_frame;
-                    s.dirty = true;
-                }
-                c
-            });
-            if old_frame != want_frame
-                && let (Some(desk), Some(sync)) = (old_desk, self.sync.as_mut())
-            {
-                let (sx, sy, sw, sh) = old_frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
-                let (cx, cy, cw, ch) = want_frame.content_rect(sx, sy, sw, sh);
-                sync.geo.reframe_desk(w, Rect::new(cx, cy, cw, ch));
-            }
-            // A maximise/restore (or fullscreen) transition: the compositor
-            // has just configured X to its new rectangle, so for a moment the
-            // desktop may still report the old state's surface. Do not follow
-            // that as a move (it re-sent the maximised rectangle over an
-            // unmaximise); settle until the desktop reports a new position.
-            if old_state != Some((maximized, fullscreen, tiled)) {
-                let expected = self.sync.as_ref().and_then(|s| s.geo.x_rect(w));
-                if let (Some(expected), Some(sync)) = (expected, self.sync.as_mut()) {
-                    sync.geo.settle(w, expected, Instant::now());
-                }
-            }
-            // the window manager's state follows the compositor's; its first
-            // configure answers what was asked at map, either way
-            let answered = self.windows.get_mut(&w).and_then(|s| s.at_map.take());
-            // once the window is neither maximised nor fullscreen the
-            // desktop knows a size of its own (`restore_size`)
-            if !maximized
-                && !fullscreen
-                && let Some(s) = self.windows.get_mut(&w)
-            {
-                s.own_size = None;
-            }
-            if let Some(s) = self.windows.get_mut(&w) {
-                wmstate::configured(
-                    &mut s.wm,
-                    answered.is_some(),
-                    changed,
-                    maximized,
-                    fullscreen,
-                );
-            }
-            if let Some(asked) = answered
-                && ((asked.maximize && !maximized) || (asked.fullscreen && !fullscreen))
-            {
-                crate::log!(
-                    "-showwindows: {w:#x} asked before its map to be{}{}: the desktop did not carry it out",
-                    if asked.maximize && !maximized {
-                        " maximised"
-                    } else {
-                        ""
-                    },
-                    if asked.fullscreen && !fullscreen {
-                        " fullscreen"
-                    } else {
-                        ""
-                    }
-                );
-            }
-            if changed || focus_changed || answered.is_some() {
-                self.publish_state(w);
-            }
-            if changed {
-                crate::log!(
-                    "-showwindows: {w:#x} is {}{}",
-                    if maximized {
-                        "maximised"
-                    } else {
-                        "not maximised"
-                    },
-                    if fullscreen { ", fullscreen" } else { "" }
-                );
-                self.publish_frame_extents(w);
-                self.update_header(w);
-            }
+            self.configure_size(w, width, height, st);
+            self.configure_states(w, st);
         }
         for w in std::mem::take(&mut self.popup_done) {
             crate::log!("-showwindows: the desktop dismissed popup {w:#x}");
@@ -4736,6 +4578,272 @@ impl State {
             .collect();
         for w in dirty {
             self.paint(w);
+        }
+    }
+
+    /// The X size for one xdg_toplevel configure of shown toplevel `w`:
+    /// `width`/`height` are its surface box in X pixels, `st` its states.
+    /// Worked before its states (`configure_states`), so the window's
+    /// recorded state is still the one before this configure.
+    fn configure_size(&mut self, w: Window, width: i32, height: i32, st: TopStates) {
+        let scale = self.scale();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.present.is_some() {
+            return;
+        }
+        let (max, full) = (st.maximized, st.fullscreen);
+        // a dimension the compositor leaves to the client in a state it
+        // sizes itself: its last size for that state (`StateSizes`)
+        let (width, height) = s.state_sizes.work(st, (width, height), scale);
+        // what X was last told: a configure earlier in this batch may have
+        // resized it already, and `width`/`height` lag until its
+        // ConfigureNotify is worked
+        let current = s.x_size();
+        // the first restore of a window that opened maximised or
+        // fullscreen: the client's own size (`first_restore`)
+        let (own, keep) = first_restore(
+            s.own_size,
+            s.maximized || s.fullscreen || s.tiled,
+            st,
+            (width, height),
+            current,
+        );
+        s.own_size = keep;
+        if !(own.is_some()
+            || (width > 0
+                && height > 0
+                && (width as u16, height as u16) != current
+                && frame_bytes(width as u16, height as u16).is_some()))
+        {
+            return;
+        }
+        let synced = self.synced_toplevel(w);
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        // the configure is a window-geometry size; a normally framed
+        // window's geometry is the whole surface, a maximised one's is the
+        // content (the header is detached)
+        //
+        // The restore configure of an unmaximised toplevel carries the
+        // *surface* size (the pre-maximise window geometry), not the content
+        // size, even though `s.frame` is NONE while maximised. A configure
+        // smaller than the screen while the window still says maximised is
+        // that restore; add the chrome's frame back (without this the
+        // content came back 12x52 too large).
+        let chrome_frame = s
+            .chrome
+            .as_ref()
+            .map(|c| c.frame)
+            .unwrap_or(decor::FrameGeom::NONE);
+        let restoring = (s.maximized || s.fullscreen)
+            && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
+        let use_frame = if !max && !full {
+            // a restore configure arrives while `s.frame` is still NONE (the
+            // window's state is still the maximised one): the chrome's
+            // frame is the one to subtract
+            if restoring || !s.frame.is_framed() {
+                chrome_frame
+            } else {
+                s.frame
+            }
+        } else {
+            decor::FrameGeom::NONE
+        };
+        // `width`/`height` are the surface box in X pixels; the frame is
+        // logical, so subtract its X size (once)
+        let (gw, gh) = if use_frame.is_framed() {
+            configure_content(use_frame, width, height, scale)
+        } else {
+            (width, height)
+        };
+        let (gw, gh) = own.map_or((gw, gh), |(ow, oh)| {
+            crate::log!(
+                "-showwindows: {w:#x} is restored for the first time since it opened maximised or fullscreen: its own size, {ow}x{oh}"
+            );
+            (i32::from(ow), i32::from(oh))
+        });
+        crate::vlog!(
+            "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
+            s.frame
+        );
+        // with the sync the size is the window geometry's, border included
+        // (0.1.2 sets it as the size inside the border); the client's own
+        // size is the outer one too
+        let (iw, ih) = if synced || s.frame.is_framed() || own.is_some() {
+            winsync::inner_size(gw, gh, s.border)
+        } else {
+            (gw as u32, gh as u32)
+        };
+        let outer = |v: u32| u16::try_from(v + 2 * u32::from(s.border)).unwrap_or(u16::MAX);
+        let outer = (outer(iw), outer(ih));
+        let at = s.at;
+        let first_frame = s.frames == 0 && matches!(s.role, Role::Toplevel(_));
+        let cookie = self
+            .x
+            .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih));
+        if let (Ok(c), Some(s)) = (&cookie, self.windows.get_mut(&w)) {
+            s.resized = Some((outer, c.sequence_number()));
+        }
+        // the first configure gave the window its size (it opens maximised
+        // or fullscreen): its first frame waits for the X window to have it.
+        // The geometry's reply comes after the server did the configure, so
+        // the ConfigureNotify (if the size changed) is in the event queue by
+        // then
+        if first_frame
+            && let Ok(g) = self.x.get_geometry(w).map(|c| c.reply())
+            && let Ok(g) = g
+        {
+            crate::vlog!(
+                "-showwindows: {w:#x}'s first frame waits for its configured size ({}x{} now)",
+                g.width,
+                g.height
+            );
+            if let Some(s) = self.windows.get_mut(&w) {
+                s.first_size = true;
+            }
+        }
+        // the desktop's resize: its notification is not the client's (unless
+        // a move of the client's waits to go out: then the notification
+        // carries that move to the desktop, size and all)
+        if synced
+            && let Ok(c) = cookie
+            && let Some(sync) = self.sync.as_mut()
+            && !sync.geo.pending(w)
+        {
+            // winsync keeps content coordinates: what X was just configured
+            // to, not the window geometry
+            let r = Rect::new(i32::from(at.0), i32::from(at.1), gw, gh);
+            sync.geo.x_sent(w, r, c.sequence_number());
+        }
+    }
+
+    /// The states of one xdg_toplevel configure of shown toplevel `w`, after
+    /// its size (`configure_size`).
+    fn configure_states(&mut self, w: Window, st: TopStates) {
+        let TopStates {
+            maximized,
+            fullscreen,
+            tiled,
+            activated,
+        } = st;
+        let Some(wm_before) = self.windows.get(&w).map(|s| s.wm) else {
+            return;
+        };
+        // every configure carries the desktop's focus afresh:
+        // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.wm.focused = activated;
+        }
+        // The deliberate unset before a presentation re-enters fullscreen
+        // produces a `fullscreen false` configure; it is not the client
+        // leaving its mode (the emulated-mode property is still there).
+        if !fullscreen
+            && self
+                .present_entering
+                .is_some_and(|(pw, at)| pw == w && at.elapsed() < Duration::from_millis(250))
+        {
+            if self.windows.get(&w).is_some_and(|s| s.wm != wm_before) {
+                self.publish_state(w);
+            }
+            return;
+        }
+        // While maximised/fullscreen the header is detached and the surface
+        // must be the content itself: the X client fills the work area, so
+        // its surface origin is the work-area origin.  Keeping the 6 px
+        // margin + 46 px header inside the surface shifted the content by
+        // (6,46) on the desktop (measured: LibreOffice maximised, X [6,78]
+        // instead of [0,25]).  Remember the chrome's frame and go back to it
+        // on restore.
+        let chrome_frame = self
+            .windows
+            .get(&w)
+            .and_then(|s| s.chrome.as_ref().map(|c| c.frame))
+            .unwrap_or(decor::FrameGeom::NONE);
+        let want_frame = if maximized || fullscreen {
+            decor::FrameGeom::NONE
+        } else {
+            chrome_frame
+        };
+        // The sync keeps the desktop's rectangle in content coordinates.
+        // Detaching or re-attaching the header changes that conversion while
+        // the desktop surface stays the same: re-express the rectangle in
+        // the new frame, or the first `Changed` after a restore (still the
+        // maximised surface, now read as content) looks like a move and
+        // re-sends the maximised rectangle.
+        let old_frame = self
+            .windows
+            .get(&w)
+            .map_or(decor::FrameGeom::NONE, |s| s.frame);
+        let old_desk = self.sync.as_ref().and_then(|s| s.geo.desk(w));
+        let old_state = self
+            .windows
+            .get(&w)
+            .map(|s| (s.maximized, s.fullscreen, s.tiled));
+        let changed = self.windows.get_mut(&w).is_some_and(|s| {
+            let c = (s.maximized, s.fullscreen, s.tiled) != (maximized, fullscreen, tiled);
+            (s.maximized, s.fullscreen) = (maximized, fullscreen);
+            s.tiled = tiled;
+            if let Some(chrome) = s.chrome.as_mut() {
+                chrome.shadow_dirty = true;
+            }
+            if s.frame != want_frame {
+                s.frame = want_frame;
+                s.dirty = true;
+            }
+            c
+        });
+        if old_frame != want_frame
+            && let (Some(desk), Some(sync)) = (old_desk, self.sync.as_mut())
+        {
+            let (sx, sy, sw, sh) = old_frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
+            let (cx, cy, cw, ch) = want_frame.content_rect(sx, sy, sw, sh);
+            sync.geo.reframe_desk(w, Rect::new(cx, cy, cw, ch));
+        }
+        // A maximise/restore (or fullscreen) transition: the compositor has
+        // just configured X to its new rectangle, so for a moment the
+        // desktop may still report the old state's surface. Do not follow
+        // that as a move (it re-sent the maximised rectangle over an
+        // unmaximise); settle until the desktop reports a new position.
+        if old_state != Some((maximized, fullscreen, tiled)) {
+            let expected = self.sync.as_ref().and_then(|s| s.geo.x_rect(w));
+            if let (Some(expected), Some(sync)) = (expected, self.sync.as_mut()) {
+                sync.geo.settle(w, expected, Instant::now());
+            }
+        }
+        // the window manager's state follows the compositor's; each request
+        // asked at map is answered by its own configure
+        let refused = self.windows.get_mut(&w).map_or_else(Default::default, |s| {
+            wmstate::configured(&mut s.wm, &mut s.answers, changed, maximized, fullscreen)
+        });
+        if refused.maximize || refused.fullscreen {
+            crate::log!(
+                "-showwindows: {w:#x} asked before its map to be{}{}: the desktop did not carry it out",
+                if refused.maximize { " maximised" } else { "" },
+                match (refused.maximize, refused.fullscreen) {
+                    (true, true) => " and fullscreen",
+                    (false, true) => " fullscreen",
+                    _ => "",
+                }
+            );
+        }
+        if self.windows.get(&w).is_some_and(|s| s.wm != wm_before) {
+            self.publish_state(w);
+        }
+        if changed {
+            crate::log!(
+                "-showwindows: {w:#x} is {}{}",
+                if maximized {
+                    "maximised"
+                } else {
+                    "not maximised"
+                },
+                if fullscreen { ", fullscreen" } else { "" }
+            );
+            self.publish_frame_extents(w);
+            self.update_header(w);
         }
     }
 
@@ -5997,8 +6105,13 @@ impl State {
         if !matches!(s.role, Role::Toplevel(_)) {
             return;
         }
-        let v = wmstate::net_wm_state(&s.wm.published(carried), &atoms);
+        let published = s.wm.published(carried);
+        let v = wmstate::net_wm_state(&published, &atoms);
         if let Some(v) = s.property.write(v) {
+            crate::vlog!(
+                "-showwindows: {w:#x}'s _NET_WM_STATE: [{}]",
+                wmstate::names(&published).join(" ")
+            );
             let _ = self.x.change_property32(
                 PropMode::REPLACE,
                 w,
@@ -7742,9 +7855,11 @@ impl State {
                 tiled: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
-                at_map: None,
+                answers: wmstate::Answers::default(),
                 first_size: false,
                 own_size: None,
+                resized: None,
+                state_sizes: StateSizes::default(),
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -8317,10 +8432,9 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                 // keeps an X window from shrinking by S each time.
                 let (width, height) =
                     winsync::Space::new(state.scale()).configure_size(width, height);
-                state.resize.push((*w, width, height));
-                if *w != state.root {
-                    state.states.push((*w, toplevel_states(&states)));
-                }
+                state
+                    .configures
+                    .push((*w, width, height, toplevel_states(&states)));
             }
             _ => {}
         }
@@ -9142,11 +9256,11 @@ mod tests {
     fn a_window_that_opened_maximised_is_restored_to_its_clients_own_size() {
         use super::restore_size;
         let own = Some((220, 140));
-        // mutter 50.1: the restore configure repeats the maximised size (the
+        // mutter 50.1's restore configure: 0x0, "the client decides" (the
         // desktop never had another size for the window)
-        assert_eq!(restore_size(own, (1280, 688), (1280, 688)), own);
-        // "the client decides"
         assert_eq!(restore_size(own, (0, 0), (1280, 688)), own);
+        // a compositor that repeats the maximised size instead
+        assert_eq!(restore_size(own, (1280, 688), (1280, 688)), own);
         assert_eq!(restore_size(own, (0, 688), (1280, 688)), own);
         // a size of the compositor's own choice is followed
         assert_eq!(restore_size(own, (640, 480), (1280, 688)), None);
@@ -9161,6 +9275,97 @@ mod tests {
             restore_size(Some((u16::MAX, u16::MAX)), (0, 0), (1280, 688)),
             None
         );
+    }
+
+    #[test]
+    fn the_own_size_lasts_until_a_configure_the_compositor_does_not_size() {
+        use super::{TopStates, first_restore};
+        let own = Some((220, 140));
+        let st = |maximized, fullscreen, tiled| TopStates {
+            maximized,
+            fullscreen,
+            tiled,
+            activated: false,
+        };
+        // Wine's SW_SHOWMAXIMIZED, then SetWindowPlacement right after the
+        // map: mutter answers both in one batch, (1280x688, maximized) then
+        // (0x0, none). The maximised configure keeps the own size; the
+        // restore, compared with what X was just told (1280x688, not the
+        // 220x140 X still reports), gives it back
+        assert_eq!(
+            first_restore(own, false, st(true, false, true), (1280, 688), (220, 140)),
+            (None, own)
+        );
+        assert_eq!(
+            first_restore(own, true, st(false, false, false), (0, 0), (1280, 688)),
+            (own, None)
+        );
+        // a restore of the compositor's own size is followed, and the own
+        // size goes
+        assert_eq!(
+            first_restore(own, true, st(false, false, false), (640, 480), (1280, 688)),
+            (None, None)
+        );
+        // a compositor that did not maximise the window: its first configure
+        // is a normal one, and the own size goes unused
+        assert_eq!(
+            first_restore(own, false, st(false, false, false), (0, 0), (220, 140)),
+            (None, None)
+        );
+        // fullscreen to maximised (mutter keeps both) is no restore
+        assert_eq!(
+            first_restore(own, true, st(true, false, true), (0, 0), (1280, 720)),
+            (None, own)
+        );
+        // tiled from maximised (Super+Left): the compositor's size, and the
+        // own size stays for the restore from there
+        assert_eq!(
+            first_restore(own, true, st(false, false, true), (640, 688), (1280, 688)),
+            (None, own)
+        );
+        assert_eq!(
+            first_restore(own, true, st(false, false, false), (0, 0), (640, 688)),
+            (own, None)
+        );
+        // any other window
+        assert_eq!(
+            first_restore(None, true, st(false, false, false), (0, 0), (1280, 688)),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn a_state_the_compositor_sizes_keeps_its_size_over_a_0x0_configure() {
+        use super::{StateSizes, TopStates};
+        let st = |maximized, fullscreen| TopStates {
+            maximized,
+            fullscreen,
+            tiled: false,
+            activated: false,
+        };
+        // a window that opened maximised and fullscreen: mutter 50.1 sizes
+        // both, then answers the client leaving fullscreen with a maximised
+        // 0x0 (its saved rectangle predates any size)
+        let mut z = StateSizes::default();
+        assert_eq!(z.work(st(true, false), (1280, 688), 1), (1280, 688));
+        assert_eq!(z.work(st(true, true), (1280, 720), 1), (1280, 720));
+        assert_eq!(z.work(st(true, false), (0, 0), 1), (1280, 688));
+        assert_eq!(z.work(st(true, true), (0, 0), 1), (1280, 720));
+        // one dimension left to the client
+        assert_eq!(z.work(st(true, false), (1000, 0), 1), (1000, 688));
+        // the last size counts
+        assert_eq!(z.work(st(true, false), (1024, 600), 1), (1024, 600));
+        assert_eq!(z.work(st(true, false), (0, 0), 1), (1024, 600));
+        // in the S of now (X pixels are logical x S)
+        assert_eq!(z.work(st(true, false), (0, 0), 2), (2048, 1200));
+        // no size known for the state: as it came
+        let mut z = StateSizes::default();
+        assert_eq!(z.work(st(true, false), (0, 0), 1), (0, 0));
+        // a normal configure is the client's to size: as it came, kept for
+        // nothing
+        assert_eq!(z.work(st(false, false), (0, 0), 1), (0, 0));
+        assert_eq!(z.work(st(false, false), (300, 200), 1), (300, 200));
+        assert_eq!(z, StateSizes::default());
     }
 
     #[test]
