@@ -604,6 +604,17 @@ bus_prop() { t5 busctl --user get-property "$1" "$2" "$3" "$4" 2>/dev/null | sed
 
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 
+# Whether the service's bridge gets XWLBRIDGE_RECORDMONITOR=force (the bridge's override of its mutter < 51 guard
+# for -recordmonitor): from the unit's own Environment= or the user manager's environment (session_env).
+recordmonitor_forced() {
+  local v
+  v=$(t5 systemctl --user show -p Environment --value "$UNIT" 2>/dev/null | grep -oE '(^| )XWLBRIDGE_RECORDMONITOR=[^ ]*' | tail -1)
+  v=${v#*=}
+  [ -n "$v" ] || v=$(session_env XWLBRIDGE_RECORDMONITOR)
+  v=$(printf '%s' "$v" | tr -d '[:space:]')
+  [ "${v,,}" = force ]
+}
+
 mutter_version() {
   local v=""
   if command -v mutter >/dev/null 2>&1; then v=$(t5 mutter --version 2>/dev/null | grep -oE '[0-9]+(\.[0-9]+)+' | head -1); fi
@@ -778,9 +789,21 @@ cmd_doctor() {
       "The bridge follows GNOME's live settings through the settings portal (dconf fallback)."
   fi
 
+  # capture=monitor: the bridge itself refuses RecordMonitor before mutter 51 (disabling a recorded monitor crashes
+  # GNOME there, mutter#2718) and records with RecordArea, unless XWLBRIDGE_RECORDMONITOR=force says this mutter has
+  # the fix; run passes -recordmonitor either way
   if [ "${CFG[capture]}" = monitor ]; then
     if [ -n "$mv" ] && version_ge "$mv" 51; then report ok session.capture "capture=monitor (RecordMonitor) on mutter $mv"
-    else report fail session.capture "capture=monitor on mutter ${mv:-unknown}: crashes GNOME when a recorded monitor is disabled (mutter#2718)" "Use: $PROG config set capture area"; fi
+    elif recordmonitor_forced; then
+      report warn session.capture "capture=monitor on mutter ${mv:-of unknown version} with XWLBRIDGE_RECORDMONITOR=force: the bridge records with RecordMonitor; disabling a recorded monitor crashes GNOME unless this mutter has the fix (mutter#2718, mutter!5316)" \
+        "Keep it only if your distribution's mutter has mutter!5316; otherwise remove XWLBRIDGE_RECORDMONITOR from the service's environment."
+    elif [ -n "$mv" ]; then
+      report warn session.capture "capture=monitor on mutter $mv: the bridge records with RecordArea instead (mutter#2718: disabling a recorded monitor crashes GNOME before mutter 51)" \
+        "The picture is the same. To silence this: $PROG config set capture area"
+    else
+      report warn session.capture "capture=monitor on a mutter of unknown version: the bridge records with RecordMonitor only on mutter 51 or later, else with RecordArea (mutter#2718)" \
+        "The picture is the same. To silence this: $PROG config set capture area"
+    fi
   fi
 
   local pwsock

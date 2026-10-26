@@ -569,6 +569,37 @@ if command -v python3 >/dev/null; then
   rm -rf "$HOME/.local/share/gnome-shell"
 fi
 
+# ---- capture=monitor: the bridge refuses RecordMonitor before mutter 51 (mutter#2718) and records with RecordArea;
+# the doctor says so (warn, not fail), and run still passes -recordmonitor (the bridge decides). A fake mutter
+# --version, and a systemctl with no user manager (the host's own services must not answer)
+if command -v python3 >/dev/null; then
+  mkdir -p "$T/fakemutter"
+  printf '#!/bin/sh\necho "mutter ${FAKE_MUTTER_VERSION:-50.1}"\n' >"$T/fakemutter/mutter"
+  printf '#!/bin/sh\nexit 1\n' >"$T/fakemutter/systemctl"
+  chmod 755 "$T/fakemutter"/*
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "capture=monitor"
+  # cdoc MUTTER_VERSION [XWLBRIDGE_RECORDMONITOR]: the doctor's session.capture check
+  cdoc() {
+    ( unset XWLBRIDGE_RECORDMONITOR; [ $# -gt 1 ] && export XWLBRIDGE_RECORDMONITOR=$2
+      FAKE_MUTTER_VERSION=$1 PATH="$T/fakemutter:$T/empty:$SYS" "$C" doctor --json 2>/dev/null ) | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="session.capture"]; print(c[0]["status"] + " " + c[0]["summary"] if c else "missing")'
+  }
+  out=$(cdoc 50.1)
+  check "doctor: capture=monitor on mutter 50.1 -> warn, RecordArea instead" grep -q "^warn capture=monitor on mutter 50.1: the bridge records with RecordArea instead (mutter#2718" <<<"$out"
+  out=$(cdoc 51.0)
+  check "doctor: capture=monitor on mutter 51.0 -> ok" grep -q "^ok capture=monitor (RecordMonitor) on mutter 51.0" <<<"$out"
+  out=$(cdoc 50.1 force)
+  check "doctor: XWLBRIDGE_RECORDMONITOR=force on mutter 50.1 -> warn, RecordMonitor used" grep -q "^warn capture=monitor on mutter 50.1 with XWLBRIDGE_RECORDMONITOR=force: the bridge records with RecordMonitor" <<<"$out"
+  out=$(cdoc 50.1 " FORCE")
+  check "  ...in any case" grep -q "^warn .*with XWLBRIDGE_RECORDMONITOR=force" <<<"$out"
+  out=$(cdoc 50.1 1)
+  check "  ...a value other than force forces nothing" grep -q "^warn capture=monitor on mutter 50.1: the bridge records with RecordArea instead" <<<"$out"
+  out=$(PATH="$T/fakemutter:$T/empty:$SYS" "$C" run 2>/dev/null)
+  check "capture=monitor: run still gives the bridge -recordmonitor" grep -qx -- "ARG=-recordmonitor" <<<"$out"
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
+  out=$(cdoc 50.1)
+  check "capture=area: no capture check" test "$out" = missing
+fi
+
 # ---- migrate: an xwlrvnc install (unit enabled and running, settings) is taken over
 mkdir -p "$T/fakemig"
 cat >"$T/fakemig/systemctl" <<'EOS'
