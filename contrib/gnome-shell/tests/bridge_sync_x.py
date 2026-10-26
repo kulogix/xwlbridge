@@ -34,6 +34,19 @@ if cmd == 'order':  # order FILE TITLE...: those titles bottom to top as the des
     rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
     print(' '.join(r['title'] for r in rows if r['title'] in sys.argv[3:]))
     sys.exit(0)
+if cmd == 'covered':  # covered FILE TITLE: whether a desktop window above TITLE overlaps it (mutter's test in
+    # meta_window_set_demands_attention: True or False)
+    import json
+    rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+    i = next((n for n, r in enumerate(rows) if r['title'] == sys.argv[3]), None)
+    if i is None:
+        print('none')
+        sys.exit(0)
+    a = rows[i]
+    over = lambda b: a['x'] < b['x'] + b['w'] and b['x'] < a['x'] + a['w'] and a['y'] < b['y'] + b['h'] and \
+        b['y'] < a['y'] + a['h']
+    print(any(over(b) for b in rows[i + 1:]))
+    sys.exit(0)
 if cmd == 'rootatoms':  # rootatoms PROP: the names in the root's ATOM property PROP
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.ATOM)
     print(' '.join(sorted(d.get_atom_name(a) for a in (p.value if p else []))))
@@ -42,14 +55,22 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
-if cmd == 'premap':  # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
+if cmd in ('premap', 'place'):
+    # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
+    # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
+    from Xlib import Xutil
     title = sys.argv[2]
+    geo, atoms = ((80, 80, 220, 140), sys.argv[3:]) if cmd == 'premap' else \
+        (tuple(int(v) for v in sys.argv[3:7]), sys.argv[7:])
     s = d.screen()
-    w = root.create_window(80, 80, 220, 140, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+    w = root.create_window(*geo, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=s.white_pixel)
     w.set_wm_name(title)
     w.set_wm_class(title, title)
-    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
+    if cmd == 'place':
+        w.set_wm_normal_hints(flags=Xutil.USPosition | Xutil.USSize, x=geo[0], y=geo[1], width=geo[2],
+                              height=geo[3])
+    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in atoms])
     w.map()
     d.sync()
     print('%#x' % w.id, flush=True)

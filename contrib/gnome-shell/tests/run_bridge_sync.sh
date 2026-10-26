@@ -9,7 +9,9 @@
 # does on GNOME's own Xwayland (its pre-map state read once, written in mutter's order, a client's own write after
 # map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw, _NET_WM_STATE_FOCUSED
 # following the desktop's focus) and what a GTK 3 window makes of it (gtk3_state_probe.py: its restore button
-# after gtk_window_maximize() before show, and :backdrop while unfocused). ENGINE picks the engine (xvnc, or xvfb;
+# after gtk_window_maximize() before show, and :backdrop while unfocused), a refused activation told again at each
+# refusal (GNOME flags it once the window is covered), and keep-above when the extension comes back (a client's
+# change meanwhile, the user's next change). ENGINE picks the engine (xvnc, or xvfb;
 # nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
 # -nodecorations: the sync checks' rectangles predate 0.3.0's decorations).
 # Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state)
@@ -231,6 +233,34 @@ elif [ "$MODE" = state ]; then
       "$(grep -c "$F switched CRTC .* emulating the mode" "$OUT/bridge.log")" 1
   fi
   kill $FS 2>/dev/null; sleep 1
+  # a refused activation: mutter decides at every refusal whether the window demands attention, and sets it only
+  # for a covered window (meta_window_set_demands_attention: "in full view, there's no point setting the flag")
+  X place att1 40 560 200 100 >"$OUT/att1.id" 2>&1 & PIDS="$PIDS $!"
+  X place att2 320 560 200 100 >"$OUT/att2.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; A2=$(head -1 "$OUT/att2.id")
+  cmd raise att2; cmd raise att1
+  check "att2 next to the focused att1: in full view" "$(X covered "$OUT/desk.jsonl" att2) $(desk att1 focus)" "False True"
+  X activate $A2; sleep 1
+  check "att2 asks to be activated without input, in full view: the desktop flags nothing (mutter)" \
+    "$(desk att2 attention)" False
+  cmd move att1 $(dpos att2 | tr , ' '); sleep 0.5
+  check "the desktop moves att1 over att2: att2 is covered" "$(X covered "$OUT/desk.jsonl" att2)" True
+  sleep 2.5  # past the raise gating's 3 s since the first request
+  X activate $A2; sleep 1
+  check "att2 asks again, covered: it demands attention on the desktop now" "$(desk att2 attention)" True
+  # the extension goes and comes back (as at every unlock): keep-above is told again as the window has it, and the
+  # desktop's next report is the user's change, not a first report of the window
+  X state $L 1 _NET_WM_STATE_ABOVE; sleep 1
+  check "xlogo asks ABOVE: above on the desktop" "$(desk xlogo above)" True
+  ext DisableExtension; sleep 1
+  X state $L 0 _NET_WM_STATE_ABOVE; sleep 1
+  ext EnableExtension; sleep 3
+  check "extension back: the ABOVE xlogo removed while it was away is gone on the desktop too" \
+    "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE)" "False 0"
+  check "extension back: xeyes still above" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "True 1"
+  cmd unabove xeyes; sleep 1
+  check "the user turns Always on Top off after the extension came back: off, and out of the property" \
+    "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "False 0"
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways
