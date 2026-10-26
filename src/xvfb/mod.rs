@@ -59,6 +59,7 @@
 //! otherwise keep serving nothing.
 
 use std::collections::{HashMap, VecDeque};
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
@@ -499,6 +500,93 @@ fn mkdtemp(template: &Path) -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsStr::from_bytes(&buf)))
 }
 
+/// The X screen saver as GNOME's own (rootless) Xwayland has it: never on by
+/// itself (timeout 0) and no cycle, and these are also the defaults that
+/// `xset s default` restores (xwayland-screen.c sets ScreenSaverTime,
+/// ScreenSaverInterval and both defaults to 0). The stock servers' default is
+/// 600 s for both, and X idle on an engine counts only X input, so the saver
+/// went On ten minutes after the last X input while the person worked in
+/// native apps (ScreenSaverNotify, `XScreenSaverQueryInfo` state On), which
+/// never happens natively. A client's own `xset s N` still sets it, as on any
+/// X server. Both are minutes (os/utils.c), in every dix-based server.
+const SAVER_ARGS: [&str; 4] = ["-s", "0", "-p", "0"];
+
+/// The screen size [`start`] gives Xwayland for a desktop of `w`x`h`: at
+/// least 320x200.
+fn xwayland_size(w: u16, h: u16) -> (u16, u16) {
+    (w.max(320), h.max(200))
+}
+
+/// The command line (after the program) [`start`] runs `engine`'s X server
+/// with: on display `:display` (or a free one, written to `displayfd`), no
+/// TCP, never reset, the cookie in `auth`, the screen saver off
+/// ([`SAVER_ARGS`]), at `w`x`h`; Xvnc's RFB listener on `rfb_socket`.
+fn server_args(
+    engine: EngineType,
+    display: Option<u32>,
+    displayfd: RawFd,
+    auth: &Path,
+    rfb_socket: &Path,
+    (w, h): (u16, u16),
+) -> Vec<OsString> {
+    let strs = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+    let mut args = Vec::new();
+    if let Some(n) = display {
+        args.push(format!(":{n}").into());
+    }
+    args.extend(strs(&[
+        "-displayfd",
+        &displayfd.to_string(),
+        "-nolisten",
+        "tcp",
+        "-noreset",
+        "-auth",
+    ]));
+    args.push(auth.into());
+    args.extend(strs(&SAVER_ARGS));
+    match engine {
+        EngineType::Xwayland => {
+            // Rootful (no -rootless), software rendering into shared memory
+            // (-shm: no GPU, and our compositor offers no dmabuf anyway)
+            let (w, h) = xwayland_size(w, h);
+            args.extend(strs(&["-geometry", &format!("{w}x{h}"), "-shm"]));
+        }
+        EngineType::Xvnc => {
+            // Xvnc insists on an RFB listener: give it a socket only this user
+            // can reach (in our private directory), which accepts no input,
+            // clipboard or resize requests either
+            args.extend(strs(&[
+                "-geometry",
+                &format!("{w}x{h}"),
+                "-depth",
+                "24",
+                "-rfbport",
+                "-1",
+                "-rfbunixpath",
+            ]));
+            args.push(rfb_socket.into());
+            args.extend(strs(&[
+                "-rfbunixmode",
+                "0600",
+                "-SecurityTypes",
+                "None",
+                "-AcceptKeyEvents=0",
+                "-AcceptPointerEvents=0",
+                "-AcceptCutText=0",
+                "-SendCutText=0",
+                // We are Xvnc's only RFB client and use SetDesktopSize to
+                // give X one RandR output per desktop monitor (rfb.rs); its
+                // socket is private to us.
+                "-AcceptSetDesktopSize=1",
+            ]));
+        }
+        EngineType::Xvfb | EngineType::Builtin => {
+            args.extend(strs(&["-screen", "0", &format!("{w}x{h}x24")]));
+        }
+    }
+    args
+}
+
 /// Starts the X server `program` (Xvfb, TigerVNC's Xvnc or Xwayland; see
 /// `resolve_server`) at the current screen size, on `-display` or a free
 /// display, and returns once it serves; [`stop`] stops it.
@@ -528,34 +616,26 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
     let wr_fd = wr.as_raw_fd();
     let (w, h) = (geom.width.max(64), geom.height.max(64));
     let engine = server.config.engine;
-    let xvnc = engine == EngineType::Xvnc;
     let mut host = None;
     // Xwayland's end of its compositor connection, open until it has it
     let mut wl_sock: Option<OwnedFd> = None;
     let mut cmd = Command::new(program);
     crate::childenv::pin_x11(&mut cmd);
-    if let Some(n) = server.config.display {
-        cmd.arg(format!(":{n}"));
-    }
-    cmd.args([
-        "-displayfd",
-        &wr_fd.to_string(),
-        "-nolisten",
-        "tcp",
-        "-noreset",
-        "-auth",
-    ])
-    .arg(&auth.file);
+    cmd.args(server_args(
+        engine,
+        server.config.display,
+        wr_fd,
+        &auth.file,
+        &sock,
+        (w, h),
+    ));
     if engine == EngineType::Xwayland {
-        // Rootful (no -rootless), software rendering into shared memory
-        // (-shm: no GPU, and our compositor offers no dmabuf anyway), on our
-        // compositor only: WAYLAND_SOCKET wins over WAYLAND_DISPLAY in
+        // On our compositor only: WAYLAND_SOCKET wins over WAYLAND_DISPLAY in
         // libwayland, and both of the user's are dropped so nothing can reach
         // the desktop's compositor; no libei socket either (rootful Xwayland
         // handles XTest itself).
-        let (w, h) = (w.max(320), h.max(200));
-        cmd.args(["-geometry", &format!("{w}x{h}"), "-shm"])
-            .env_remove("LIBEI_SOCKET");
+        let (w, h) = xwayland_size(w, h);
+        cmd.env_remove("LIBEI_SOCKET");
         match std::env::var("XWLBRIDGE_XWAYLAND_COMPOSITOR") {
             // For measurements only: an existing private compositor (e.g. a
             // weston --backend=headless) instead of ours; fixed size then
@@ -574,36 +654,6 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
                 wl_sock = Some(sock);
             }
         }
-    } else if xvnc {
-        // Xvnc insists on an RFB listener: give it a socket only this user can
-        // reach (in our private directory), which accepts no input, clipboard
-        // or resize requests either
-        cmd.args([
-            "-geometry",
-            &format!("{w}x{h}"),
-            "-depth",
-            "24",
-            "-rfbport",
-            "-1",
-        ])
-        .arg("-rfbunixpath")
-        .arg(&sock)
-        .args([
-            "-rfbunixmode",
-            "0600",
-            "-SecurityTypes",
-            "None",
-            "-AcceptKeyEvents=0",
-            "-AcceptPointerEvents=0",
-            "-AcceptCutText=0",
-            "-SendCutText=0",
-            // We are Xvnc's only RFB client and use SetDesktopSize to give
-            // X one RandR output per desktop monitor (rfb.rs); its socket is
-            // private to us.
-            "-AcceptSetDesktopSize=1",
-        ]);
-    } else {
-        cmd.args(["-screen", "0", &format!("{w}x{h}x24")]);
     }
     let sock_fd = wl_sock.as_ref().map(|s| s.as_raw_fd());
     unsafe {
@@ -4752,6 +4802,133 @@ mod tests {
     #[test]
     fn missing_sections_give_up() {
         assert!(include_keymap("xkb_keymap { xkb_keycodes \"evdev\" {}; };", 0).is_none());
+    }
+}
+
+#[cfg(test)]
+mod server_args_tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::server_args;
+    use crate::config::EngineType;
+
+    const STOCK: [EngineType; 3] = [EngineType::Xvfb, EngineType::Xvnc, EngineType::Xwayland];
+
+    fn args(engine: EngineType, display: Option<u32>, size: (u16, u16)) -> Vec<String> {
+        server_args(
+            engine,
+            display,
+            7,
+            Path::new("/run/user/1000/xwlbridge-1-abcdef/Xauthority"),
+            Path::new("/run/user/1000/xwlbridge-1-abcdef/rfb.sock"),
+            size,
+        )
+        .into_iter()
+        .map(|a: OsString| a.into_string().unwrap())
+        .collect()
+    }
+
+    /// The value an X server takes for the dix option `flag`: os/utils.c
+    /// reads the command line in order, so the last one wins.
+    fn dix_value(args: &[String], flag: &str) -> Option<String> {
+        let mut value = None;
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == flag {
+                value = args.get(i + 1).cloned();
+                i += 1;
+            }
+            i += 1;
+        }
+        value
+    }
+
+    #[test]
+    fn every_stock_engine_starts_with_the_screen_saver_off() {
+        // inhibit I7(a): GNOME's Xwayland has timeout 0 and cycle 0 (and those
+        // as the defaults); the stock servers' 600 s made the saver go On while
+        // the person worked in native apps, which X input never reaches
+        for engine in STOCK {
+            for display in [None, Some(20)] {
+                let a = args(engine, display, (1920, 1080));
+                assert_eq!(
+                    dix_value(&a, "-s").as_deref(),
+                    Some("0"),
+                    "{engine:?}: {a:?}"
+                );
+                assert_eq!(
+                    dix_value(&a, "-p").as_deref(),
+                    Some("0"),
+                    "{engine:?}: {a:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_engine_command_lines_are_the_stock_ones_plus_the_saver() {
+        let common = [
+            ":20",
+            "-displayfd",
+            "7",
+            "-nolisten",
+            "tcp",
+            "-noreset",
+            "-auth",
+            "/run/user/1000/xwlbridge-1-abcdef/Xauthority",
+            "-s",
+            "0",
+            "-p",
+            "0",
+        ];
+        let with = |rest: &[&str]| -> Vec<String> {
+            common.iter().chain(rest).map(|s| s.to_string()).collect()
+        };
+        assert_eq!(
+            args(EngineType::Xvfb, Some(20), (1920, 1080)),
+            with(&["-screen", "0", "1920x1080x24"])
+        );
+        assert_eq!(
+            args(EngineType::Xvnc, Some(20), (1920, 1080)),
+            with(&[
+                "-geometry",
+                "1920x1080",
+                "-depth",
+                "24",
+                "-rfbport",
+                "-1",
+                "-rfbunixpath",
+                "/run/user/1000/xwlbridge-1-abcdef/rfb.sock",
+                "-rfbunixmode",
+                "0600",
+                "-SecurityTypes",
+                "None",
+                "-AcceptKeyEvents=0",
+                "-AcceptPointerEvents=0",
+                "-AcceptCutText=0",
+                "-SendCutText=0",
+                "-AcceptSetDesktopSize=1",
+            ])
+        );
+        assert_eq!(
+            args(EngineType::Xwayland, Some(20), (1920, 1080)),
+            with(&["-geometry", "1920x1080", "-shm"])
+        );
+        // Xwayland's smallest screen; the others take the size as it is
+        assert_eq!(
+            args(EngineType::Xwayland, Some(20), (64, 64)),
+            with(&["-geometry", "320x200", "-shm"])
+        );
+        assert_eq!(
+            args(EngineType::Xvfb, Some(20), (64, 64)),
+            with(&["-screen", "0", "64x64x24"])
+        );
+        // no -display: the server picks one (-displayfd), no ":N" argument
+        assert_eq!(
+            args(EngineType::Xvfb, None, (1920, 1080))[..],
+            with(&["-screen", "0", "1920x1080x24"])[1..]
+        );
     }
 }
 

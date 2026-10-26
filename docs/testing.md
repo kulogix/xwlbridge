@@ -41,3 +41,14 @@ X bells: `contrib/gnome-shell/tests/run_bells.sh BRIDGE [xvnc|xvfb|xwayland]` co
 gnome-shell receives, for clients with and without a shown window, event-only bells and a burst.
 
 Also test the commands listed in [troubleshooting](./troubleshooting.md#ensuring-the-x-server-works-with-xlib).
+
+## Container checks against a headless GNOME Shell
+
+`contrib/gnome-shell/tests/` holds scripts that run in a scratch headless gnome-shell (a container or VM, never
+inside your own desktop session). Besides the window extension's (see [extension.md](./extension.md#tested)):
+
+- `run_xsaver.sh BRIDGE xvfb|xvnc|xwayland [SECONDS]`: a stock engine's X screen saver against GNOME's own
+  Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
+  X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
+  ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
+  `xset s default` must restore 0/0 (13 checks).
