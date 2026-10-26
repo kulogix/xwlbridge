@@ -2527,55 +2527,20 @@ mod close_tests {
 }
 
 /// The real backend (`Backend::new` and its run loop's steps) on a private
-/// session bus (`dbus-daemon`; skipped without one), with no gnome-shell
-/// unless a test plays a part of it.
+/// session bus (`util::testbus`: skipped without `dbus-daemon`) on which
+/// nothing is activated: no gnome-shell, and none of its services, unless a
+/// test plays a part of it.
 #[cfg(test)]
 mod backend_tests {
     use super::{Backend, CLOSE_CLASSIFY, MONITORS_DEBOUNCE, RECORDMONITOR_ENV, Signal, Wake};
     use crate::bridge::Server;
     use crate::bridge::placeholder::Kind;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
+    use crate::util::testbus::{TestBus, bus};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
-    }
-
-    /// A private session bus (`dbus-daemon --session --print-address`).
-    struct TestBus {
-        child: Child,
-        address: String,
-    }
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    fn bus() -> Option<TestBus> {
-        let spawned = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn();
-        let mut child = match spawned {
-            Ok(c) => c,
-            Err(e) => {
-                eprintln!("no dbus-daemon ({e}): skipped");
-                return None;
-            }
-        };
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?)
-            .read_line(&mut line)
-            .ok()?;
-        let address = line.trim().to_string();
-        assert!(!address.is_empty(), "dbus-daemon gave no address");
-        Some(TestBus { child, address })
     }
 
     fn connect(bus: &TestBus) -> zbus::blocking::Connection {

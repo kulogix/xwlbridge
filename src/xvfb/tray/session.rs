@@ -308,48 +308,16 @@ fn session_watcher(conn: &Connection) -> Option<String> {
     watcher(conn)
 }
 
-/// The tray's icons on a private bus, for the tests: a `dbus-daemon` with a watcher and the icon of one
-/// tray.
+/// The tray's icons on a private bus, for the tests (`util::testbus`, on which nothing is activated): a
+/// watcher and the icon of one tray.
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-    use std::io::{BufRead, BufReader};
-    use std::process::{Child, Command, Stdio};
-
-    /// A private session bus (`dbus-daemon --session --print-address`).
-    pub struct TestBus {
-        child: Child,
-        pub address: String,
-    }
-
-    impl Drop for TestBus {
-        fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
-    }
-
-    pub fn bus() -> Option<TestBus> {
-        let mut child = Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?)
-            .read_line(&mut line)
-            .ok()?;
-        let address = line.trim().to_string();
-        (!address.is_empty()).then_some(TestBus { child, address })
-    }
+    use crate::util::testbus::bus;
 
     #[test]
     fn the_watcher_is_found_when_it_is_there() {
-        let Some(bus) = bus() else {
-            eprintln!("no dbus-daemon: skipped");
-            return;
-        };
+        let Some(bus) = bus() else { return };
         let conn = connect(Some(&bus.address)).unwrap();
         assert_eq!(watcher(&conn), None);
     }
@@ -383,10 +351,7 @@ pub(crate) mod tests {
 
     #[test]
     fn an_icon_is_registered_from_its_own_connection_that_ends_with_it() {
-        let Some(bus) = bus() else {
-            eprintln!("no dbus-daemon: skipped");
-            return;
-        };
+        let Some(bus) = bus() else { return };
         let watcher_conn = connect(Some(&bus.address)).unwrap();
         let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
         serve_watcher(&watcher_conn, calls.clone());

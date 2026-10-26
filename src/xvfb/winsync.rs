@@ -3551,6 +3551,7 @@ mod live_tests {
 
     use super::bus::*;
     use super::*;
+    use crate::util::testbus::{self, TestBus};
 
     const DISPLAY: u32 = 5;
     const WAIT: Duration = Duration::from_secs(5);
@@ -3682,42 +3683,30 @@ else
 new GLib.MainLoop(null, false).run();
 "#;
 
+    /// The private bus (`util::testbus`, on which nothing is activated) and
+    /// the stand-in's script.
     struct Bus {
-        child: Child,
         address: String,
         dir: std::path::PathBuf,
+        _bus: TestBus,
     }
 
     impl Drop for Bus {
         fn drop(&mut self) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
             let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
     fn private_bus() -> Option<Bus> {
+        Command::new("gjs").arg("--version").output().ok()?;
         let dir = std::env::temp_dir().join(format!("xwlbridge-winsync-{}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(dir.join("fake.js"), FAKE).ok()?;
-        Command::new("gjs").arg("--version").output().ok()?;
-        let mut child = Command::new("dbus-daemon")
-            .arg("--session")
-            .arg("--nofork")
-            .arg("--print-address=1")
-            .arg(format!("--address=unix:path={}", dir.join("bus").display()))
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        let mut line = String::new();
-        BufReader::new(child.stdout.take()?)
-            .read_line(&mut line)
-            .ok()?;
+        let bus = testbus::bus()?;
         Some(Bus {
-            child,
-            address: line.trim().to_string(),
+            address: bus.address.clone(),
             dir,
+            _bus: bus,
         })
     }
 
