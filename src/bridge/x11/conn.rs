@@ -1857,15 +1857,13 @@ impl Connection {
                 n_buttons,
             } => xkb::get_device_info(first_button, n_buttons),
             xkb::Request::SetDebuggingFlags => xkb::set_debugging_flags(),
-            xkb::Request::Ignored(m) => {
-                // XkbBell (GTK's gdk_display_beep, xkbbell) rings like the
-                // core Bell, unless it asks for the event only (eventOnly,
-                // request byte 12)
-                if m == xkb::op::BELL && body.get(8) == Some(&0) {
-                    crate::bridge::bell::ring();
-                }
+            // XkbBell (GTK's gdk_display_beep, xterm, xkbbell) rings like the
+            // core Bell, event-only ones too (see xkb::Request::Bell)
+            xkb::Request::Bell => {
+                crate::bridge::bell::ring();
                 return Ok(());
             }
+            xkb::Request::Ignored(_) => return Ok(()),
             xkb::Request::Refused(m) => {
                 if self.xkb_warn_once(m) {
                     crate::warning!(

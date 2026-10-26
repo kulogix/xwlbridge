@@ -141,6 +141,12 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   is a lock (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and viewers see
   a padlock meanwhile), a monitor change just before is that change (`the session closed with a monitor change;
   recreating it`), and anything else is the user's Stop.
+- X bells (a terminal's `\a`, `xkbbell`, scrot's shutter bell) ring the desktop's system bell through
+  `xdg_system_bell_v1`, so GNOME's alert sound and visual-bell settings apply. Every X client's bells ring, with or
+  without a shown window, event-only ones (`XkbBellEvent`) included, as on GNOME's own Xwayland; bells closer
+  together than 100 ms ring once. With `-verbose` the bridge logs `xvfb: X bell on keyboard N` for each bell and
+  `bell: rang the compositor's system bell` for each ring; `bell: the compositor has no system bell` means the
+  compositor lacks the protocol.
 - `xvfb: can't upload the compositor keymap ... (retrying)`: `xkbcomp` failed or is missing (package
   `x11-xkb-utils`); until it succeeds, X clients see a US keyboard and type wrong characters on other layouts.
 
@@ -320,7 +326,7 @@ The X server does not implement stuff needed for displaying real windows, so som
 
 The built-in server answers what screenshot, recording, automation and hotkey tools ask at start-up, but some of it only so that they keep running:
 
-- `Bell` (scrot rings one per screenshot) rings the compositor's system bell, through `xdg_system_bell_v1` on a Wayland connection of its own, made by the first bell. On a compositor without that global, a bell does nothing. Bells closer together than 100 ms ring once.
+- `Bell` and `XkbBell` (scrot rings one per screenshot; xterm and GTK ring with XkbBell) ring the compositor's system bell, event-only XkbBells too (mutter rings those), through `xdg_system_bell_v1` on a Wayland connection of its own, made by the first bell. On a compositor without that global, a bell does nothing. Bells closer together than 100 ms ring once.
 - Passive grabs (`GrabKey`, `GrabButton`: xbindkeys, sxhkd, push-to-talk) are accepted and **never fire**: the keys and buttons you press go to the compositor, not through this server.
 - `SetScreenSaver` is kept so that `xset q` shows what was set, and `ForceScreenSaver` does nothing; the desktop blanks and locks the screen. There is no MIT-SCREEN-SAVER extension (no idle time for X clients).
 - `RRSetCrtcGamma` (redshift, xgamma) is kept and read back, and never applied: use the desktop's night light.

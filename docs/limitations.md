@@ -9,7 +9,6 @@ These are the known limits of xwlbridge 0.3.0.
 | Stock engines do not follow GNOME's pointer position. | Colour pickers, magnifiers, getmouselocation | None. |
 | Characters outside the current keyboard layout are not typed (`xdotool type 'é€'`). AltGr (level-3) characters that a client types with an XKB latch (TeamViewer does) arrive as the base key. | Typing tools, remote-access apps | None. |
 | An X client can resize the xvnc engine away from the desktop size (`xrandr -s`). | `xvnc` engine | None. |
-| Bells are lost. | Stock engines | The builtin engine rings the desktop bell. |
 | The built-in engine (and `-clipboard session`) bridges text only, CLIPBOARD only, and only while a remote-desktop session runs. | Built-in engine | Stock engines relay every type, CLIPBOARD and PRIMARY, through the desktop's Xwayland (`-clipboard auto`, when xwlbridge runs in the session). |
 | GNOME's windows are not X windows. | wmctrl, xdotool search/getactivewindow, window pickers | None. |
 | Xvnc follows the desktop monitor layout with one RandR output per monitor; Xvfb keeps a fixed screen with one output for the whole desktop. | Stock engines | Use `xvnc` for per-monitor RandR; `xvfb` is fixed-size by design. |

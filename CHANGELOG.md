@@ -2,6 +2,17 @@
 
 All notable changes to xwlbridge are listed here. The format follows Keep a Changelog.
 
+## Unreleased
+
+### Changed
+
+- X bells rung for their event only (`XkbBellEvent`, `xkbbell -nobeep`) ring the desktop's system bell, on every engine. On GNOME's own Xwayland mutter rings every bell event, and an event-only bell is how a client asks that listener for the sound instead of the X server; 0.2.0 kept them silent.
+
+### Fixed
+
+- `-showwindows` (and `-showscreen`): X bells of shown windows ring the desktop's system bell (a terminal's `\a`, GTK's and Java's beeps). The bridge gives every X client with a window its own input device (the reverse master), and the X server rings a client's bell on that device's keyboard, where the bridge did not listen: only bells of clients without a window rang. Each bell rings once.
+- The README and `docs/limitations.md` no longer say that X bells are lost on the stock engines (they ring since 0.2.0).
+
 ## 0.3.0 (2026-10-25)
 
 ### Added
