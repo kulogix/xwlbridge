@@ -28,9 +28,36 @@ To go without it:
 works as in 0.1.2. `uninstall.sh` disables and removes it.
 
 `xwlbridge-ctl doctor` reports whether it is installed, enabled and running, and its version. On a GNOME older
-than 49, `install.sh` leaves it out. The Debian package installs it system-wide
-(`/usr/share/gnome-shell/extensions/`); each user enables it with `gnome-extensions enable
-xwlbridge-windows@xwlbridge` and logs in again.
+than 49, `install.sh` leaves it out.
+
+The Debian package installs it system-wide (`/usr/share/gnome-shell/extensions/`), and GNOME runs an extension
+only for a user who enabled it. So the service enables it for each user once, at its first start in a GNOME
+session (`xwlbridge-ctl run`, which both `xwlbridge-realvnc.service` and `xwlbridge.service` run), and says so in
+its log:
+
+- It uses the running shell's own `gnome-extensions enable`, and then reads `org.gnome.shell enabled-extensions`
+  back (GNOME answers yes even when its settings did not keep the change). GNOME runs the extension at once when
+  it found it at login (the package was installed before this login); otherwise the extension is added to
+  `enabled-extensions`, and it runs from the next login.
+- It does this only when `extension=auto`, when the GNOME Shell that runs is one the extension is for (by GNOME's
+  own `shell-version` rule; on another one, such as Ubuntu 24.04's GNOME 46, the doctor says that GNOME does not
+  load it), and when there is no copy of `install.sh`'s in `~/.local/share/gnome-shell/extensions/` (`install.sh`
+  enables that one itself).
+- It writes a marker, `~/.local/state/xwlbridge/extension-enabled`. From then on the extension is yours to turn on
+  and off: turn it off in the Extensions app or with `gnome-extensions disable xwlbridge-windows@xwlbridge`, and it
+  stays off. An extension you had turned off before the first start (in `disabled-extensions`) stays off too.
+- With `extension=off` the service leaves GNOME's settings alone; set it back to `auto`, and the next start enables
+  the extension.
+- When GNOME's settings can't be read or written, or did not keep the change (no `gsettings` or dconf), the
+  service says so, writes no marker and starts anyway, and the next start tries again. When an administrator has
+  locked `enabled-extensions` (a dconf lock: `gsettings writable org.gnome.shell enabled-extensions` says
+  `false`), neither the service nor the Extensions app can enable it: each start says so, and so does the doctor.
+- A start that is stopped while it enables the extension (a logout, `systemctl --user stop` or `restart`) gives
+  the marker back, and one killed outright leaves a marker that says `enabling`; two minutes later that settles
+  nothing, so the next start finishes the job, and the doctor reports it as an interrupted first start, not as
+  your choice.
+- Each call to GNOME is bounded to 5 s, and none of this keeps the bridge from starting. After the first start the
+  service only checks the marker.
 
 If remote unlock or this extension stopped working after a gnome-shell crash, GNOME may have turned off all
 user extensions: `gsettings get org.gnome.shell disable-user-extensions` shows `true`; set it back to `false`.
@@ -177,8 +204,18 @@ and tag checks from other processes, unicast signals, stacking, window removal, 
 lock screen, including a window minimized across it (50 checks). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
-are gone). `packaging/tests/test_ctl.sh` covers the installer's choices with fakes (opt-out, upgrades, a user
-who turned the extension off, GNOME older than 49, settings that cannot be written).
+are gone). `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable
+container only: it installs the package and adds users) installs the Debian package and runs the service's start
+(`xwlbridge-ctl run`, with `-showwindows`) for fresh users, each in a scratch session with a real headless GNOME
+Shell: enabled at the first start and running without a new login, the bridge started right after finds it, a
+later disable kept across starts and logins, `extension=off` and back, the RealVNC service's start, a user of
+`install.sh` left to `install.sh`, an administrator's dconf lock on `enabled-extensions` (said at the start and by
+the doctor, nothing settled; lifted during the session, the next start enables it at once), and the package
+installed during a session (enabled for the next login). `packaging/tests/test_ctl.sh` covers the installer's
+and the service's choices with fakes (opt-out, upgrades, a user who turned the extension off, GNOME versions and
+the doctor on a GNOME Shell the extension is not for, no running shell, settings that cannot be read or written
+or do not keep the change, a lock, a shell that does not answer or writes late, a start stopped or killed while
+it enables it, two starts at once, GNOME's `$XDG_DATA_DIRS` search path).
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and

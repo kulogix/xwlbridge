@@ -449,6 +449,207 @@ prepare_engine_path() {
 
 shell_quote() { local a out=(); for a in "$@"; do out+=("$(printf '%q' "$a")"); done; printf '%s\n' "${out[*]}"; }
 
+# ---------------------------------------------------------------- the window extension of a system-wide install
+
+# Where GNOME Shell finds the window extension (extensionSystem.js, FileUtils.collectFromDatadirs): the user's
+# copy first, then the system data directories in order, $XDG_DATA_DIRS or GLib's default /usr/local/share:/usr/share.
+# XWLBRIDGE_SYSTEM_EXTENSIONS_DIR (extension directories, colon-separated) replaces the system ones, for tests only.
+ext_user_dir() { printf '%s\n' "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$WINDOWS_EXT"; }
+ext_system_dirs() {
+  local d dirs=()
+  if [ -n "${XWLBRIDGE_SYSTEM_EXTENSIONS_DIR:-}" ]; then
+    IFS=: read -r -a dirs <<<"$XWLBRIDGE_SYSTEM_EXTENSIONS_DIR"
+    for d in "${dirs[@]}"; do [ -n "$d" ] && printf '%s\n' "${d%/}/$WINDOWS_EXT"; done
+    return 0
+  fi
+  IFS=: read -r -a dirs <<<"${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+  for d in "${dirs[@]}"; do [ -n "$d" ] && printf '%s\n' "${d%/}/gnome-shell/extensions/$WINDOWS_EXT"; done
+}
+# The system-wide copy GNOME Shell loads (the first with a metadata.json), or nothing.
+ext_system_copy() {
+  local d
+  while IFS= read -r d; do [ -f "$d/metadata.json" ] && { printf '%s\n' "$d"; return 0; }; done < <(ext_system_dirs)
+  return 1
+}
+
+# Records that this user's window extension was settled by `run` once (enabled by it, or found enabled or turned
+# off): from then on its state is the user's choice. Its first word says which; the doctor reads it. "enabling" is
+# a start that is enabling it now.
+ext_marker() { printf '%s\n' "${XDG_STATE_HOME:-$HOME/.local/state}/xwlbridge/extension-enabled"; }
+ext_mark() {  # ext_mark STATE DETAIL...: (over)writes the marker
+  local m; m=$(ext_marker)
+  ( umask 077; mkdir -p -- "${m%/*}" && printf '%s %s %s\n' "$1" "$(date -u +%FT%TZ)" "${*:2}" >"$m" ) 2>/dev/null
+}
+# A marker that still says "enabling" (or nothing) two minutes after it was taken: that start was killed before
+# it settled (SIGKILL, a crash, a power cut; a TERM gives the marker back, ext_abandon). A start holds it for
+# moments, and for about 40 s when every call to GNOME runs into its 5 s bound. Such a marker settles nothing:
+# GNOME's lists say what happened.
+EXT_ENABLING_MAX=120
+ext_interrupted() {  # ext_interrupted MARKER
+  local s="" mt
+  read -r s _ <"$1" 2>/dev/null
+  case $s in enabling|"") ;; *) return 1;; esac
+  mt=$(stat -c %Y -- "$1" 2>/dev/null) || return 1
+  [ $(( $(date +%s) - mt )) -ge $EXT_ENABLING_MAX ]
+}
+# A TERM, INT or HUP while this start holds the "enabling" marker (a stop or restart of the service, a logout):
+# give the marker back, so the next start enables it, then die of the signal as without this trap.
+EXT_TAKEN=""
+ext_abandon() {  # ext_abandon SIGNAL
+  local s=""
+  read -r s _ <"$EXT_TAKEN" 2>/dev/null
+  [ "$s" = enabling ] && rm -f -- "$EXT_TAKEN"
+  trap - "$1"; kill -s "$1" $$
+}
+
+# GNOME Shell's own rule (extensionSystem.js _isOutOfDate): an entry of the extension's "shell-version" starts
+# with the running shell's major version.
+ext_shell_versions() {  # the strings of "shell-version" in a metadata.json, one per line
+  tr '\n' ' ' <"$1" | sed -n 's/.*"shell-version"[[:space:]]*:[[:space:]]*\[\([^]]*\)\].*/\1/p' | grep -oE '"[^"]*"' | tr -d '"'
+}
+ext_supports_shell() {  # ext_supports_shell METADATA SHELL_VERSION
+  local major=${2%%.*} v
+  [ -n "$major" ] || return 1
+  while IFS= read -r v; do [[ $v == "$major"* ]] && return 0; done < <(ext_shell_versions "$1")
+  return 1
+}
+# Whether that GNOME Shell loads it: its version is listed, or the shell skips the check (loadExtension)
+ext_loadable() {  # ext_loadable METADATA SHELL_VERSION
+  ext_supports_shell "$1" "$2" || \
+    [ "$(t5 gsettings get org.gnome.shell disable-extension-version-validation 2>/dev/null)" = true ]
+}
+
+# org.gnome.shell's string lists, as install.sh reads and writes them.
+gs_has() {  # gs_has KEY: 0 when the list KEY holds the window extension, 1 when not, 2 when it can't be read
+  local v
+  v=$(t5 gsettings get org.gnome.shell "$1" 2>/dev/null) || return 2
+  case $v in *"'$WINDOWS_EXT'"*) return 0;; esac
+  return 1
+}
+gs_list() {  # gs_list KEY: the list KEY, one item per line (fails without gsettings/dconf, or for an item with quotes)
+  local v it items=()
+  v=$(t5 gsettings get org.gnome.shell "$1" 2>/dev/null) || return 1
+  case $v in *'"'*|*'\'*) return 1;; esac   # an item with quotes: leave the list to the user
+  v=${v#@as }; v=${v#[}; v=${v%]}
+  IFS=, read -r -a items <<<"$v"
+  for it in "${items[@]}"; do
+    it=$(trim "$it"); it=${it#\'}; it=${it%\'}
+    [ -n "$it" ] && printf '%s\n' "$it"
+  done
+  return 0
+}
+gs_set_list() {  # gs_set_list KEY ITEM...: writes the list and checks that it was stored (dconf reachable)
+  local key=$1 out="" it want=""; shift
+  for it in "$@"; do out+="${out:+, }'$it'"; done
+  t5 gsettings set org.gnome.shell "$key" "[$out]" 2>/dev/null || return 1
+  [ $# -eq 0 ] || want=$(printf '%s\n' "$@")
+  [ "$(gs_list "$key")" = "$want" ]
+}
+# The administrator's lockdown (a dconf lock, /etc/dconf/db/*.d/locks): the user's own value of KEY is not used
+# and can't be written, by the Extensions app, gnome-extensions or this script
+gs_locked() { [ "$(t5 gsettings writable org.gnome.shell "$1" 2>/dev/null)" = false ]; }
+# GNOME's EnableExtension answers true without checking that its settings kept the change (extensionSystem.js
+# enableExtension: set_strv, then true), so read it back. The shell's write reaches dconf a moment after the answer.
+ext_shell_kept() {
+  local i r
+  for i in 1 2 3 4 5 6 7 8 9 10; do
+    gs_has enabled-extensions; r=$?
+    [ $r = 0 ] && return 0
+    [ $r = 2 ] && return 1
+    [ $i = 10 ] || sleep 0.1
+  done
+  return 1
+}
+# What gnome-extensions enable does when the shell can't (enable_extension_gsettings): the UUID joins
+# enabled-extensions and leaves disabled-extensions. GNOME Shell starts it at the next login.
+ext_list_enable() {
+  local en dis rest=() items=()
+  en=$(gs_list enabled-extensions) || return 1
+  if dis=$(gs_list disabled-extensions) && grep -qxF "$WINDOWS_EXT" <<<"$dis"; then
+    mapfile -t rest < <(grep -vxF "$WINDOWS_EXT" <<<"$dis")
+    gs_set_list disabled-extensions "${rest[@]}" || return 1
+  fi
+  grep -qxF "$WINDOWS_EXT" <<<"$en" && return 0
+  mapfile -t items < <(grep -v '^$' <<<"$en")
+  gs_set_list enabled-extensions "${items[@]}" "$WINDOWS_EXT"
+}
+
+# The Debian package installs the window extension system-wide, and GNOME runs an extension only when the user
+# enabled it. So `run` (the service's start) enables it for this user once: the first start in a GNOME session
+# where a system-wide copy (and no copy of install.sh's in the user's own directory) suits the running shell.
+# The marker records it; a later disable (the Extensions app, gnome-extensions disable) is the user's choice and
+# stays, as does one made before (the UUID in disabled-extensions). extension=off (or the bridge's
+# XWLBRIDGE_WINDOWS_EXTENSION=off) settles nothing: back on auto, the next start enables it. Nor does a failure,
+# GNOME's settings that did not keep the change, or an administrator's lock on enabled-extensions: each is a
+# warning, and the next start tries again. Never holds the start up: each call is bounded (t5). Once settled, a
+# start costs one test of the marker and a read of its first word.
+ext_ensure() {
+  [ "${CFG[extension]}" = auto ] || return 0
+  local envoff; envoff=$(trim "${XWLBRIDGE_WINDOWS_EXTENSION:-}")
+  [ "${envoff,,}" = off ] && return 0
+  local marker; marker=$(ext_marker)
+  if [ -e "$marker" ]; then
+    ext_interrupted "$marker" || return 0   # settled, or another start is enabling it now
+    rm -f -- "$marker"
+  fi
+  [ -f "$(ext_user_dir)/metadata.json" ] && return 0   # install.sh's copy: install.sh enables it, and keeps a disable
+  local sys shellv user; sys=$(ext_system_copy) || return 0
+  shellv=$(bus_prop org.gnome.Shell /org/gnome/Shell org.gnome.Shell ShellVersion)
+  [ -n "$shellv" ] || return 0   # no GNOME Shell answers: a start inside the session does it
+  # GNOME Shell would not load it (OUT_OF_DATE); after an upgrade to a version it is for, it is enabled
+  ext_loadable "$sys/metadata.json" "$shellv" || return 0
+  user=$(id -un)
+  local en dis; gs_has enabled-extensions; en=$?
+  if [ $en = 2 ]; then
+    say "warning: cannot read GNOME's extension settings (gsettings get org.gnome.shell enabled-extensions): the window extension $WINDOWS_EXT is left as it is; enable it with: gnome-extensions enable $WINDOWS_EXT"
+    return 0
+  fi
+  if [ $en = 0 ]; then ext_mark found-enabled "$sys"; return 0; fi
+  gs_has disabled-extensions; dis=$?
+  if [ $dis = 0 ]; then
+    ext_mark found-disabled "$sys" && \
+      say "the GNOME Shell extension $WINDOWS_EXT stays off for $user: it was turned off (turn it on in Extensions, or: gnome-extensions enable $WINDOWS_EXT)"
+    return 0
+  fi
+  if gs_locked enabled-extensions; then
+    say "warning: the window extension $WINDOWS_EXT is not enabled for $user: an administrator locked GNOME's list of enabled extensions (gsettings writable org.gnome.shell enabled-extensions: false), so neither this service nor the Extensions app can change it; the administrator can add $WINDOWS_EXT to the locked list"
+    return 0
+  fi
+  # the marker first (exclusively: one of two services starting together does it), so that whenever this enabled
+  # the extension the marker exists; it goes again when nothing could be enabled, and the next start retries
+  if ! ( umask 077; mkdir -p -- "${marker%/*}" && set -C && printf 'enabling %s\n' "$(date -u +%FT%TZ)" >"$marker" ) 2>/dev/null; then
+    [ -e "$marker" ] && return 0
+    say "warning: cannot write $marker: the window extension $WINDOWS_EXT is not enabled (enable it with: gnome-extensions enable $WINDOWS_EXT)"
+    return 0
+  fi
+  EXT_TAKEN=$marker
+  trap 'ext_abandon TERM' TERM; trap 'ext_abandon INT' INT; trap 'ext_abandon HUP' HUP
+  local when="" how="" ge=0
+  # the running shell's EnableExtension: 0 when it found the extension at login (it starts it now, once its
+  # settings kept the change), 2 when it answered that it does not know it (the package came during this session)
+  t5 gnome-extensions enable "$WINDOWS_EXT" >/dev/null 2>&1 || ge=$?
+  if [ $ge = 0 ] && ext_shell_kept; then
+    when="GNOME runs it now"; how=shell
+  elif ext_list_enable; then
+    # a shell that knows the extension starts it on this change too, when it reads the same settings
+    case $ge in
+      0) when="GNOME runs it now if this session's shell took the change, else from the next login (log out and in once)";;
+      2) when="GNOME runs it from the next login (log out and in once)";;
+      *) when="GNOME runs it now if it found it at login, else from the next login (log out and in once)";;
+    esac
+    how=settings
+  fi
+  if [ -n "$how" ]; then ext_mark enabled "$sys" "$how"; else rm -f -- "$marker"; fi
+  trap - TERM INT HUP; EXT_TAKEN=""
+  if [ -z "$how" ]; then
+    say "warning: could not enable the GNOME Shell extension $WINDOWS_EXT for $user: GNOME's list of enabled extensions (org.gnome.shell enabled-extensions) could not be edited, or did not keep the change; the next start tries again, or enable it with: gnome-extensions enable $WINDOWS_EXT"
+    return 0
+  fi
+  [ "$(t5 gsettings get org.gnome.shell disable-user-extensions 2>/dev/null)" = true ] && \
+    when="GNOME has turned off all user extensions, so it runs once they are back on (gsettings set org.gnome.shell disable-user-extensions false)"
+  say "enabled the GNOME Shell extension $WINDOWS_EXT ($sys) for $user, the window integration of -showwindows (it also tells the bridge GNOME's primary monitor on mutter 50.1): $when. To turn it off: Extensions, or gnome-extensions disable $WINDOWS_EXT (it then stays off; extension=off also keeps the bridge from using it)"
+}
+
 cmd_run() {
   cfg_load
   build_command; local rc=$?
@@ -466,6 +667,7 @@ cmd_run() {
   prepare_engine_path || die 1 "cannot prepare $(runtime_dir)/bin"
   say "config ${CFG_FILE:-(built-in defaults)}; engine $ENGINE${ENGINE_BIN:+ ($ENGINE_BIN)}"
   [ ${#CMD_ENV[@]} -eq 0 ] || { export "${CMD_ENV[@]}"; say "environment: ${CMD_ENV[*]}"; }
+  ext_ensure
   say "starting: $(shell_quote "${CMD[@]}")"
   exec "${CMD[@]}"
 }
@@ -682,10 +884,13 @@ rvnc_has_password() {
 # free while the screen is locked, so another process may hold it) and Features must list move-resize.
 doctor_windows_extension() {
   local shell_run=$1 d dir="" ver="" st="" info api enabled="" el due feats="" owner="" shell="" pid=""
-  for d in "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$WINDOWS_EXT" \
-           "/usr/local/share/gnome-shell/extensions/$WINDOWS_EXT" "/usr/share/gnome-shell/extensions/$WINDOWS_EXT"; do
-    [ -f "$d/metadata.json" ] && { dir=$d; break; }
-  done
+  local sysdir="" mst="" mdate="" locked="" unfit=""
+  d=$(ext_user_dir)
+  if [ -f "$d/metadata.json" ]; then dir=$d; elif sysdir=$(ext_system_copy); then dir=$sysdir; fi
+  if [ -f "$(ext_marker)" ]; then
+    read -r mst mdate _ <"$(ext_marker)" 2>/dev/null
+    ext_interrupted "$(ext_marker)" && mst=interrupted
+  fi
   [ -n "$dir" ] && ver=$(sed -n 's/.*"version-name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/metadata.json" | head -1)
   if [ -n "$shell_run" ] && command -v gnome-extensions >/dev/null 2>&1; then
     info=$(t5 gnome-extensions info "$WINDOWS_EXT" 2>/dev/null) && st=$(sed -n 's/^ *State: *//p' <<<"$info" | head -1)
@@ -701,11 +906,31 @@ doctor_windows_extension() {
     case $el in *"'$WINDOWS_EXT'"*) enabled=yes;; *) enabled=no;; esac
   fi
   due=$(t5 gsettings get org.gnome.shell disable-user-extensions 2>/dev/null)
+  if [ "$enabled" = no ]; then
+    gs_locked enabled-extensions && locked=1
+    # a GNOME Shell the extension is not for (and that checks): it does not load it, and the service leaves it off
+    if [ -n "$dir" ] && [ -n "$shell_run" ] && ! ext_loadable "$dir/metadata.json" "$shell_run"; then
+      unfit="is for GNOME Shell $(ext_shell_versions "$dir/metadata.json" | paste -sd, - | sed 's/,/, /g'); GNOME Shell $shell_run does not load it"
+    fi
+  fi
   local what="window extension $WINDOWS_EXT${ver:+ $ver}"
   local without="Without it -showwindows works as before: an X window that moves itself moves only inside X, and new windows open where GNOME puts them."
+  # a system-wide copy (the Debian package): the service enables it at its first start (ext_ensure), and the marker
+  # says whether that happened, so a copy that is off since is off by the user's choice
+  local system=0; [ -n "$sysdir" ] && [ "$dir" = "$sysdir" ] && system=1
+  # a marker that settles it: the user's choice since (not a start that is enabling it, or one that was interrupted)
+  local kept=""; [ -n "$mst" ] && [ "$mst" != enabling ] && [ "$mst" != interrupted ] && kept=1
+  local lockmsg="an administrator locked GNOME's list of enabled extensions (gsettings writable org.gnome.shell enabled-extensions: false)"
   if [ "${CFG[extension]}" = off ]; then
-    report info gnome.windows_extension "$what: turned off (extension=off)${dir:+; still installed in $dir}" "$without" \
-      "To use it: $PROG config set extension auto, run install.sh again, then log out and in once."
+    local use="To use it: $PROG config set extension auto, run install.sh again, then log out and in once."
+    if [ $system = 1 ]; then
+      if [ "$enabled" = yes ]; then use="To use it: $PROG config set extension auto, then $CTL restart."
+      elif [ -n "$unfit" ]; then use="It $unfit, so the service leaves it off."
+      elif [ -n "$locked" ]; then use="It can't be enabled here: $lockmsg."
+      elif [ -n "$kept" ]; then use="To use it: $PROG config set extension auto, then turn it on: gnome-extensions enable $WINDOWS_EXT"
+      else use="To use it: $PROG config set extension auto, then $CTL restart: the service's next start enables it."; fi
+    fi
+    report info gnome.windows_extension "$what: turned off (extension=off)${dir:+; still installed in $dir}" "$without" "$use"
   elif [ -n "$api" ] && { [ -z "$owner" ] || [ "$owner" != "$shell" ]; }; then
     report warn gnome.windows_extension "org.xwlbridge.Windows is held by ${owner:-an unknown name} (pid ${pid:-unknown}), which is not gnome-shell: the bridge refuses it" \
       "Another process took the extension's name (it is free while the screen is locked). Find it: ps -p ${pid:-PID}; then log out and in."
@@ -719,6 +944,24 @@ doctor_windows_extension() {
   elif [ "$due" = true ]; then
     report warn gnome.windows_extension "$what is installed, but GNOME has turned off all user extensions" \
       "GNOME does this after gnome-shell crashed right after starting. Turn them back on: gsettings set org.gnome.shell disable-user-extensions false"
+  elif [ "$enabled" = no ] && [ -n "$locked" ]; then
+    report warn gnome.windows_extension "$what is installed ($dir) but not enabled, and can't be: $lockmsg" \
+      "Only the administrator can enable it for $(id -un) now: add $WINDOWS_EXT to the locked list (dconf, /etc/dconf/db/*.d/), or lift the lock." "$without"
+  elif [ "$enabled" = no ] && [ $system = 1 ] && [ -n "$kept" ]; then
+    local why="turned off after it was enabled${mdate:+ on $mdate}"
+    [ "$mst" = found-disabled ] && why="it was off when the service first ran${mdate:+ ($mdate)}"
+    report info gnome.windows_extension "$what is installed ($dir) and turned off for $(id -un), which the service keeps ($why)" \
+      "$without" "To turn it on: the Extensions app, or gnome-extensions enable $WINDOWS_EXT"
+  elif [ "$enabled" = no ] && [ $system = 1 ] && [ -n "$unfit" ]; then
+    report info gnome.windows_extension "$what is installed ($dir) and $unfit, so the service leaves it off" "$without"
+  elif [ "$enabled" = no ] && [ $system = 1 ] && [ "$mst" = enabling ]; then
+    report info gnome.windows_extension "$what is installed ($dir): the service is enabling it for $(id -un) (since ${mdate:-now})"
+  elif [ "$enabled" = no ] && [ $system = 1 ] && [ "$mst" = interrupted ]; then
+    report warn gnome.windows_extension "$what is installed ($dir) but not enabled: the service's first enable${mdate:+ on $mdate} was interrupted" \
+      "The service enables it for $(id -un) at its next start ($CTL restart), or now: gnome-extensions enable $WINDOWS_EXT"
+  elif [ "$enabled" = no ] && [ $system = 1 ]; then
+    report warn gnome.windows_extension "$what is installed ($dir) but not enabled" \
+      "The service enables it for $(id -un) at its next start ($CTL restart), or now: gnome-extensions enable $WINDOWS_EXT"
   elif [ "$enabled" = no ]; then
     report warn gnome.windows_extension "$what is installed ($dir) but not enabled" \
       "gnome-extensions enable $WINDOWS_EXT   (GNOME on Wayland loads a newly installed extension at the next login: log out and in once)"
