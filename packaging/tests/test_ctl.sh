@@ -469,6 +469,14 @@ sock=/tmp/.vnc-$(id -u)/vncserver-x11.CtrlComms hl=${HOSTLIKE##* }
 printf 'u_str LISTEN 0      5      %s 4711            * 0    users:(("vncserver-x11-c",pid=%s,fd=3))\n' "$sock" "$hl" >"$T/ss/unix"
 out=$(PATH="$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
 check "a server on the control socket -> run exits 75, names it" bash -c '[ $1 -eq 75 ] && [ -z "$2" ] && grep -q "pid $3:" "$4"' _ $rc "$out" "$hl" "$T/err"
+# a listener whose process ss cannot show is reported as "?", which must stay literal: run from a directory with
+# a one-letter name in it (the service runs in HOME), an unquoted ? expands to that name
+printf 'u_str LISTEN 0      5      %s 4711            * 0\n' "$sock" >"$T/ss/unix"
+mkdir -p "$T/cwd1"; : >"$T/cwd1/w"
+out=$(cd "$T/cwd1" && PATH="$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
+check "  ...a listener this user cannot inspect -> 75, said so" bash -c '[ $1 -eq 75 ] && [ -z "$2" ] && grep -qF "a process this user cannot inspect listens on $3" "$4" && ! grep -q "pid w" "$4"' _ $rc "$out" "$sock" "$T/err"
+(cd "$T/cwd1" && PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_q.json" 2>/dev/null)
+check "  ...doctor fails realvnc.other_server, saying so" python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["checks"] if c["id"]=="realvnc.other_server"]; assert len(c)==1 and c[0]["status"]=="fail" and c[0]["detail"].startswith("a process this user cannot inspect listens on " + sys.argv[2]), c' "$T/doctor_q.json" "$sock"
 rm -f "$T/ss/unix"
 unhostlike
 
