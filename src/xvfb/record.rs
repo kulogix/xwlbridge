@@ -630,31 +630,29 @@ pub fn run(
                 // look it up while it is surely still there: `xdotool click 1`
                 // is gone a few milliseconds after it connects
                 let who = classifier.who(r.xid_base);
-                // the bridge's own connections (the agent's, the tray's, the
-                // reverse path's) start nothing: none reads the screen
-                if reads.prefetch
-                    && who.class != Class::Agent
-                    && !reads.ours_running.load(Ordering::Acquire)
-                    && reads.framebuffer.fresh.would_wait()
-                {
-                    if who.class == Class::Helper {
-                        // its input never reaches the desktop, and it isn't
-                        // reading yet: nothing to start the session for
-                        crate::vlog!(
-                            "xvfb: engine helper {:#x} ({}) connected; not starting capture for it",
-                            r.xid_base,
-                            who.name
-                        );
-                    } else if idle.idle(&who.program, std::time::Instant::now()) {
-                        crate::vlog!(
-                            "xvfb: client {:#x} ({}) connected while capture is stopped; not starting it: \
-                             that program started it {} times within {} s and neither read the screen nor injected input",
-                            r.xid_base,
-                            who.name,
-                            IdlePrograms::IDLE_AFTER,
-                            IdlePrograms::WINDOW.as_secs()
-                        );
-                    } else {
+                let cold = || {
+                    reads.prefetch
+                        && !reads.ours_running.load(Ordering::Acquire)
+                        && reads.framebuffer.fresh.would_wait()
+                };
+                match on_connect(who.class, cold, || {
+                    idle.idle(&who.program, std::time::Instant::now())
+                }) {
+                    OnConnect::Nothing => {}
+                    OnConnect::Helper => crate::vlog!(
+                        "xvfb: engine helper {:#x} ({}) connected; not starting capture for it",
+                        r.xid_base,
+                        who.name
+                    ),
+                    OnConnect::Idle => crate::vlog!(
+                        "xvfb: client {:#x} ({}) connected while capture is stopped; not starting it: \
+                         that program started it {} times within {} s and neither read the screen nor injected input",
+                        r.xid_base,
+                        who.name,
+                        IdlePrograms::IDLE_AFTER,
+                        IdlePrograms::WINDOW.as_secs()
+                    ),
+                    OnConnect::Start => {
                         crate::vlog!(
                             "xvfb: client {:#x} connected while capture is stopped; starting it",
                             r.xid_base
@@ -698,6 +696,40 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// What a client's connecting (RECORD's CLIENT_STARTED) does to a stopped
+/// capture session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnConnect {
+    /// Nothing: no connection starts it now, or this one is the bridge's own.
+    Nothing,
+    /// An engine helper: its input never reaches the desktop, and it is not
+    /// reading yet, so there is nothing to start the session for.
+    Helper,
+    /// A program that keeps starting it for nothing ([`IdlePrograms`]).
+    Idle,
+    /// Start it: the client may be about to read the screen.
+    Start,
+}
+
+/// What a client of `class` connecting does to the capture session. `cold`:
+/// whether a connection starts it now (`-coldconnect start`, the bridge's own
+/// session not running, the frame not fresh). The bridge's own connections
+/// (the agent's, the tray's, the reverse path's: [`Class::Agent`]) start
+/// nothing, as none reads the screen. `idle` asks [`IdlePrograms`], which
+/// counts the connection as one more idle run when it says so: it is asked
+/// only for a connection that would otherwise start the session.
+fn on_connect(class: Class, cold: impl FnOnce() -> bool, idle: impl FnOnce() -> bool) -> OnConnect {
+    if class == Class::Agent || !cold() {
+        OnConnect::Nothing
+    } else if class == Class::Helper {
+        OnConnect::Helper
+    } else if idle() {
+        OnConnect::Idle
+    } else {
+        OnConnect::Start
+    }
 }
 
 /// Programs that start the session by connecting (`-coldconnect start`) for
@@ -1475,10 +1507,64 @@ mod tests {
         assert_eq!(c.who(0x80_0000).class, Class::Other);
         set_connection_base(0x80_0000);
         assert_eq!(c.who(0x80_0000).class, Class::Agent);
+        // and, the bridge's own, it starts no capture session
+        assert_eq!(on_cold_connect(c.who(0x80_0000).class), OnConnect::Nothing);
         // another client's verdict stays what it was
         assert_eq!(c.who(0xa0_0000).class, Class::Other);
+        assert_eq!(on_cold_connect(c.who(0xa0_0000).class), OnConnect::Start);
         set_connection_base(0);
         assert_eq!(c.who(AGENT).class, Class::Agent);
+        assert_eq!(on_cold_connect(c.who(AGENT).class), OnConnect::Nothing);
+    }
+
+    /// What a connection of `class` does to a stopped session that
+    /// connections start (`-coldconnect start`), for a program that is not
+    /// idle.
+    fn on_cold_connect(class: Class) -> OnConnect {
+        on_connect(class, || true, || false)
+    }
+
+    /// CLIENT_STARTED while capture is stopped: the bridge's own connections
+    /// (the agent's, the tray's, the reverse path's) start nothing (0.3.0
+    /// excepted only the agent's own); an engine helper starts nothing; any
+    /// other client starts it unless its program keeps doing so for nothing.
+    /// `IdlePrograms` counts the connection when asked, so it is asked only
+    /// for a connection that would start the session.
+    #[test]
+    fn the_bridges_own_connections_start_no_capture() {
+        use std::cell::Cell;
+        let asked = Cell::new(0);
+        let idle = |v: bool| {
+            let asked = &asked;
+            move || {
+                asked.set(asked.get() + 1);
+                v
+            }
+        };
+        for class in [Class::Agent, Class::Helper, Class::Driver, Class::Other] {
+            // no connection starts it now: nothing, and nothing counted
+            assert_eq!(on_connect(class, || false, idle(true)), OnConnect::Nothing);
+            assert_eq!(asked.get(), 0, "{class:?}");
+        }
+        // the bridge's own: not even whether a connection would start it
+        assert_eq!(
+            on_connect(Class::Agent, || panic!("asked"), idle(false)),
+            OnConnect::Nothing
+        );
+        assert_eq!(
+            on_connect(Class::Agent, || true, idle(false)),
+            OnConnect::Nothing
+        );
+        assert_eq!(
+            on_connect(Class::Helper, || true, idle(false)),
+            OnConnect::Helper
+        );
+        assert_eq!(asked.get(), 0);
+        for class in [Class::Driver, Class::Other] {
+            assert_eq!(on_connect(class, || true, idle(false)), OnConnect::Start);
+            assert_eq!(on_connect(class, || true, idle(true)), OnConnect::Idle);
+        }
+        assert_eq!(asked.get(), 4);
     }
 
     /// The bridge's own connections (the tray's, the reverse path's) are
@@ -1494,6 +1580,7 @@ mod tests {
         let ours = xvfb.connect();
         let w = c.who(ours.setup().resource_id_base);
         assert_eq!((w.class, w.name.as_str()), (Class::Agent, "xwlbridge"));
+        assert_eq!(on_cold_connect(w.class), OnConnect::Nothing);
         // another process: a minimal X client in python3 (skipped without it)
         let n = xvfb.display.trim_start_matches(':');
         let child = std::process::Command::new("python3")
@@ -1514,6 +1601,7 @@ mod tests {
             .unwrap_or_else(|_| panic!("the other client said {line:?}"));
         let w = c.who(base);
         assert_eq!((w.class, w.pid), (Class::Other, Some(child.id())));
+        assert_eq!(on_cold_connect(w.class), OnConnect::Start);
         drop(child.stdin.take());
         let _ = child.wait();
     }
