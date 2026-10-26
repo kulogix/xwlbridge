@@ -21,7 +21,7 @@ python3 -m unittest discover -s tools/x11-a11y-proxy/tests -p test_unit.py
 
 - The first command runs 374 unit tests. They need no display and no RealVNC.
 - `cargo test` runs 236 tests with default features.
-- `test_ctl.sh` checks `xwlbridge-ctl`, `install.sh`, `uninstall.sh` and migrate. It uses fakes only: the machine's own processes, listeners and services (a live `xwlbridge-realvnc.service`, RealVNC's system service) do not change its results, and it changes nothing outside its temporary directory, so it also runs on a desktop with the live service. CI cannot see a dependence on the machine, so run it once on such a desktop before a release.
+- `test_ctl.sh` checks `xwlbridge-ctl`, `install.sh`, `uninstall.sh` and migrate. It uses fakes only: the machine's own processes, listeners and services (a live `xwlbridge-realvnc.service`, RealVNC's system service) and system-wide installed files (this project's .deb) do not change its results, and it changes nothing outside its temporary directory, so it also runs on a desktop with the live service. System-wide settings files (`/etc/xwlbridge`, RealVNC's `/etc/vnc`) still reach the scripts; the test prints a `note` line for each it finds. CI cannot see a dependence on the machine, so run it once on such a desktop before a release.
 - The proxy unit tests need PyGObject with GTK 4 and Atspi typelibs.
 - Container tests in `tools/x11-a11y-proxy/tests/*.sh` need a GNOME test-bed image (see `tools/x11-a11y-proxy/tests/bed/README.md`).
 

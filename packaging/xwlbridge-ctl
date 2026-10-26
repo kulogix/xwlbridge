@@ -531,10 +531,11 @@ cmd_config() {
   esac
 }
 
-# The commented default settings file shipped with the package.
+# The commented default settings file shipped with the package: this script's own (its installation's share
+# directory, or beside it in the source tree and the bundle), else the system's.
 config_template() {
   local t
-  for t in "$SELF_DIR/../share/xwlbridge/xwlbridge.conf" /usr/share/xwlbridge/xwlbridge.conf "$SELF_DIR/xwlbridge.conf"; do
+  for t in "$SELF_DIR/../share/xwlbridge/xwlbridge.conf" "$SELF_DIR/xwlbridge.conf" /usr/share/xwlbridge/xwlbridge.conf; do
     [ -f "$t" ] && { printf '%s\n' "$t"; return 0; }
   done
   return 1
@@ -605,15 +606,37 @@ bus_prop() { t5 busctl --user get-property "$1" "$2" "$3" "$4" 2>/dev/null | sed
 
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1)" = "$2" ]; }
 
-# Whether the service's bridge gets XWLBRIDGE_RECORDMONITOR=force (the bridge's override of its mutter < 51 guard
-# for -recordmonitor): from the unit's own Environment= or the user manager's environment (session_env).
-recordmonitor_forced() {
-  local v
-  v=$(t5 systemctl --user show -p Environment --value "$UNIT" 2>/dev/null | grep -oE '(^| )XWLBRIDGE_RECORDMONITOR=[^ ]*' | tail -1)
-  v=${v#*=}
-  [ -n "$v" ] || v=$(session_env XWLBRIDGE_RECORDMONITOR)
-  v=$(printf '%s' "$v" | tr -d '[:space:]')
-  [ "${v,,}" = force ]
+# NAME's value in the environment of the service's bridge: "VALUE<TAB>WHERE FROM", nothing when it gets none (or an
+# empty one). Declared facts only: while the service runs, its main process's own environment (run execs into the
+# bridge); otherwise what systemd gives the next start: the user manager's environment, overridden by the unit's
+# Environment=, then by its EnvironmentFile=s in order, less its UnsetEnvironment=. Never this command's own
+# environment: the service does not get it.
+service_env() {
+  local name=$1 pid v="" src="" w f m
+  pid=$(t5 systemctl --user show -p MainPID --value "$UNIT" 2>/dev/null)
+  if [[ $pid =~ ^[1-9][0-9]*$ ]] && [ -r "/proc/$pid/environ" ]; then
+    v=$(sed -z -n "s/^$name=//p" "/proc/$pid/environ" 2>/dev/null | tail -z -n 1 | tr -d '\0')
+    [ -n "$(trim "$v")" ] && printf '%s\t%s\n' "$v" "the running service's environment (pid $pid)"
+    return 0
+  fi
+  if m=$(t5 systemctl --user show-environment 2>/dev/null | grep -m1 "^$name="); then
+    v=${m#*=}; src="the user manager's environment (systemctl --user show-environment)"
+  fi
+  # the unit's Environment= words, as systemctl quotes them
+  while IFS= read -r w; do
+    [[ $w == "$name="* ]] && { v=${w#*=}; src="$UNIT's Environment="; }
+  done < <(t5 systemctl --user show -p Environment --value "$UNIT" 2>/dev/null | xargs -n 1 printf '%s\n' 2>/dev/null)
+  while IFS= read -r f; do
+    f=${f% (ignore_errors=*)}
+    [ -r "$f" ] || continue
+    m=$(grep -E "^[[:space:]]*$name[[:space:]]*=" "$f" 2>/dev/null | tail -1) || continue
+    v=$(unquote "$(trim "${m#*=}")"); src="$f ($UNIT's EnvironmentFile=)"
+  done < <(t5 systemctl --user show -p EnvironmentFiles --value "$UNIT" 2>/dev/null)
+  while IFS= read -r w; do
+    if [ "$w" = "$name" ] || [ "$w" = "$name=$v" ]; then v=""; fi
+  done < <(t5 systemctl --user show -p UnsetEnvironment --value "$UNIT" 2>/dev/null | xargs -n 1 printf '%s\n' 2>/dev/null)
+  [ -n "$(trim "$v")" ] && printf '%s\t%s\n' "$v" "$src"
+  return 0
 }
 
 mutter_version() {
@@ -680,12 +703,25 @@ rvnc_has_password() {
 # Read-only: gnome-extensions info, gsettings get, and Version(), Features() and two GetNameOwner calls on the
 # session bus. Judged as the bridge judges it: the name's owner must be gnome-shell's connection (the name is
 # free while the screen is locked, so another process may hold it) and Features must list move-resize.
+# Where GNOME Shell looks for extension UUID, in its order (it loads the first copy it finds): the user's data
+# directory, then each system data directory (XDG_DATA_DIRS; GLib's default /usr/local/share:/usr/share), as the
+# graphical session has them.
+extension_dirs() {
+  local uuid=$1 home dirs d
+  local -a parts=()
+  home=$(session_env XDG_DATA_HOME); home=${home:-$HOME/.local/share}
+  dirs=$(session_env XDG_DATA_DIRS); dirs=${dirs:-/usr/local/share:/usr/share}
+  printf '%s\n' "${home%/}/gnome-shell/extensions/$uuid"
+  IFS=: read -r -a parts <<<"$dirs"
+  for d in "${parts[@]}"; do [ -n "$d" ] && printf '%s\n' "${d%/}/gnome-shell/extensions/$uuid"; done
+  return 0
+}
+
 doctor_windows_extension() {
   local shell_run=$1 d dir="" ver="" st="" info api enabled="" el due feats="" owner="" shell="" pid=""
-  for d in "${XDG_DATA_HOME:-$HOME/.local/share}/gnome-shell/extensions/$WINDOWS_EXT" \
-           "/usr/local/share/gnome-shell/extensions/$WINDOWS_EXT" "/usr/share/gnome-shell/extensions/$WINDOWS_EXT"; do
+  while IFS= read -r d; do
     [ -f "$d/metadata.json" ] && { dir=$d; break; }
-  done
+  done < <(extension_dirs "$WINDOWS_EXT")
   [ -n "$dir" ] && ver=$(sed -n 's/.*"version-name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/metadata.json" | head -1)
   if [ -n "$shell_run" ] && command -v gnome-extensions >/dev/null 2>&1; then
     info=$(t5 gnome-extensions info "$WINDOWS_EXT" 2>/dev/null) && st=$(sed -n 's/^ *State: *//p' <<<"$info" | head -1)
@@ -794,13 +830,17 @@ cmd_doctor() {
   # GNOME there, mutter#2718) and records with RecordArea, unless XWLBRIDGE_RECORDMONITOR=force says this mutter has
   # the fix; run passes -recordmonitor either way
   if [ "${CFG[capture]}" = monitor ]; then
+    local rmf rmsrc
+    rmf=$(service_env XWLBRIDGE_RECORDMONITOR); rmsrc=${rmf#*$'\t'}; rmf=$(trim "${rmf%%$'\t'*}")
     if [ -n "$mv" ] && version_ge "$mv" 51; then report ok session.capture "capture=monitor (RecordMonitor) on mutter $mv"
-    elif recordmonitor_forced; then
+    elif [ "${rmf,,}" = force ]; then
       report warn session.capture "capture=monitor on mutter ${mv:-of unknown version} with XWLBRIDGE_RECORDMONITOR=force: the bridge records with RecordMonitor; disabling a recorded monitor crashes GNOME unless this mutter has the fix (mutter#2718, mutter!5316)" \
-        "Keep it only if your distribution's mutter has mutter!5316; otherwise remove XWLBRIDGE_RECORDMONITOR from the service's environment."
+        "XWLBRIDGE_RECORDMONITOR=$rmf comes from $rmsrc." \
+        "Keep it only if your distribution's mutter has mutter!5316; otherwise remove it there, then: $PROG restart"
     elif [ -n "$mv" ]; then
       report warn session.capture "capture=monitor on mutter $mv: the bridge records with RecordArea instead (mutter#2718: disabling a recorded monitor crashes GNOME before mutter 51)" \
-        "The picture is the same. To silence this: $PROG config set capture area"
+        "The picture is the same. To silence this: $PROG config set capture area" \
+        "($mv is the installed mutter; the bridge goes by the running GNOME Shell's, and its log says once which recording it uses.)"
     else
       report warn session.capture "capture=monitor on a mutter of unknown version: the bridge records with RecordMonitor only on mutter 51 or later, else with RecordArea (mutter#2718)" \
         "The picture is the same. To silence this: $PROG config set capture area"
