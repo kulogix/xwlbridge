@@ -99,7 +99,7 @@ Upstream xwlrvnc (`cargo install xwlrvnc`) needs no migration: run `xwlbridge` w
 
 Where GNOME on Xorg still exists (Ubuntu 24.04, Debian 13, RHEL 9), X11 tools work natively and do not need this.
 
-`-recordmonitor` is only safe on mutter 51 or newer ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718)). The default, RecordArea, is safe everywhere.
+`-recordmonitor` (setting `capture=monitor`) is honoured on mutter 51 or newer only. Before 51, disabling a monitor recorded with RecordMonitor crashes GNOME Shell, and with it the whole session ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718), fixed in 51 by mutter!5316 and not backported to 50.x). So there, and when the bridge can't read mutter's version, it refuses RecordMonitor, says so once in its log, and records with RecordArea, the default: the same pixels, with damage found by comparing tiles instead of from mutter's damage hints. `XWLBRIDGE_RECORDMONITOR=force` in the bridge's environment overrides the version check; set it only for a distribution's mutter that has mutter!5316. The regression test is `contrib/gnome-shell/tests/run_recordmonitor_guard.sh` (a headless gnome-shell with two virtual monitors, 10 rounds of disabling and enabling the second one).
 
 ## Distributions at a glance
 

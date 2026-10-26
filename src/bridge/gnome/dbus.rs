@@ -546,7 +546,17 @@ impl Session {
             // damage metadata, but its cursor tracking dereferences the
             // monitor's mode on every frame: disabling a recorded monitor
             // crashes mutter up to 50.x (mutter#2718, fixed in 51 by !5316),
-            // which is the user's whole session.
+            // which is the user's whole session; `record_monitor` is only set
+            // where that can't happen (the backend's `record_choice`).
+            crate::vlog!(
+                "gnome: recording {} with {}",
+                m.connector,
+                if record_monitor {
+                    "RecordMonitor"
+                } else {
+                    "RecordArea"
+                }
+            );
             let res = if record_monitor {
                 scs.call::<_, _, OwnedObjectPath>("RecordMonitor", &(m.connector.as_str(), rec))
             } else {
