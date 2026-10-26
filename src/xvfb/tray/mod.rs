@@ -49,6 +49,10 @@ pub fn is_tray_client(xid_base: u32) -> bool {
     xid_base != 0 && CONNECTION_BASE.load(std::sync::atomic::Ordering::Relaxed) == xid_base
 }
 
+/// Held by the tests that set the tray's connection base (it is process-wide).
+#[cfg(test)]
+pub static TEST_BASE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Records the tray's connection base (called by the tray thread once it is connected).
 pub fn set_connection_base(xid_base: u32) {
     CONNECTION_BASE.store(xid_base, std::sync::atomic::Ordering::Relaxed);
@@ -160,6 +164,9 @@ mod tests {
 
     #[test]
     fn the_trays_connection_is_known_by_its_base() {
+        let _one = TEST_BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // no connection yet: no base is the tray's
         set_connection_base(0);
         assert!(!is_tray_client(0));

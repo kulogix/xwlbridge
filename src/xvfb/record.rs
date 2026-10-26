@@ -351,11 +351,25 @@ impl Classifier {
     }
 
     fn who(&mut self, base: u32) -> Arc<Who> {
-        if let Some(w) = self.known.get(&base) {
+        // The tray's base is known once its thread has connected, which can
+        // be after RECORD reported that connection (CLIENT_STARTED): a verdict
+        // made before it is not kept.
+        let tray = crate::xvfb::tray::is_tray_client(base);
+        if let Some(w) = self.known.get(&base)
+            && (w.class == Class::Agent || !tray)
+        {
             return w.clone();
         }
-        // the tray's connection is the agent's too: its clicks are the bridge's own input (never the desktop's)
-        let who = if base == self.agent_base || crate::xvfb::tray::is_tray_client(base) {
+        let pid = if base == self.agent_base || tray {
+            None
+        } else {
+            self.conn.as_ref().and_then(|c| attrib::client_pid(c, base))
+        };
+        // The bridge's own connections are the agent's too: the tray's (its
+        // clicks are the bridge's own input, never the desktop's), the
+        // reverse path's, any of this process (by the pid the X server has
+        // for it, known from the moment it connected).
+        let who = if base == self.agent_base || tray || pid == Some(std::process::id()) {
             Who {
                 base,
                 class: Class::Agent,
@@ -364,7 +378,6 @@ impl Classifier {
                 pid: None,
             }
         } else {
-            let pid = self.conn.as_ref().and_then(|c| attrib::client_pid(c, base));
             let names = pid
                 .map(crate::bridge::injectors::process_names)
                 .unwrap_or_default();
@@ -617,8 +630,10 @@ pub fn run(
                 // look it up while it is surely still there: `xdotool click 1`
                 // is gone a few milliseconds after it connects
                 let who = classifier.who(r.xid_base);
+                // the bridge's own connections (the agent's, the tray's, the
+                // reverse path's) start nothing: none reads the screen
                 if reads.prefetch
-                    && r.xid_base != reads.agent_base
+                    && who.class != Class::Agent
                     && !reads.ours_running.load(Ordering::Acquire)
                     && reads.framebuffer.fresh.would_wait()
                 {
@@ -1437,4 +1452,85 @@ mod tests {
         short.resize(16, 0);
         assert!(motions_in(&short, true).is_empty());
     }
+
+    fn classifier(conn: Option<RustConnection>, agent_base: u32) -> Classifier {
+        Classifier {
+            conn,
+            rules: Rules::default(),
+            agent_base,
+            known: HashMap::new(),
+        }
+    }
+
+    /// RECORD can report the tray's connection (CLIENT_STARTED) before the
+    /// tray thread has recorded its base: that first verdict is not kept, so
+    /// the tray's clicks stay the bridge's own input (0.3.0 kept "Other" for
+    /// good, about one start in six under load).
+    #[test]
+    fn a_verdict_made_before_the_trays_base_was_known_is_not_kept() {
+        use crate::xvfb::tray::{TEST_BASE, set_connection_base};
+        let _one = TEST_BASE.lock().unwrap_or_else(PoisonError::into_inner);
+        set_connection_base(0);
+        let mut c = classifier(None, AGENT);
+        assert_eq!(c.who(0x80_0000).class, Class::Other);
+        set_connection_base(0x80_0000);
+        assert_eq!(c.who(0x80_0000).class, Class::Agent);
+        // another client's verdict stays what it was
+        assert_eq!(c.who(0xa0_0000).class, Class::Other);
+        set_connection_base(0);
+        assert_eq!(c.who(AGENT).class, Class::Agent);
+    }
+
+    /// The bridge's own connections (the tray's, the reverse path's) are
+    /// known by the pid the X server reports, from the moment they connect;
+    /// another process's are not. A real Xvfb (skipped without one).
+    #[test]
+    fn a_connection_of_this_process_is_the_bridges_own() {
+        let Some(xvfb) = super::super::tests::TestXvfb::start() else {
+            return;
+        };
+        // no agent here (a base no client has): only the pid can tell
+        let mut c = classifier(Some(xvfb.connect()), 1);
+        let ours = xvfb.connect();
+        let w = c.who(ours.setup().resource_id_base);
+        assert_eq!((w.class, w.name.as_str()), (Class::Agent, "xwlbridge"));
+        // another process: a minimal X client in python3 (skipped without it)
+        let n = xvfb.display.trim_start_matches(':');
+        let child = std::process::Command::new("python3")
+            .args(["-c", OTHER_CLIENT, n])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn();
+        let Ok(mut child) = child else {
+            eprintln!("no python3: the other process's half skipped");
+            return;
+        };
+        let mut line = String::new();
+        use std::io::BufRead;
+        std::io::BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let base = u32::from_str_radix(line.trim().trim_start_matches("0x"), 16)
+            .unwrap_or_else(|_| panic!("the other client said {line:?}"));
+        let w = c.who(base);
+        assert_eq!((w.class, w.pid), (Class::Other, Some(child.id())));
+        drop(child.stdin.take());
+        let _ = child.wait();
+    }
+
+    /// An X client of its own process: connects to display argv[1], prints
+    /// its resource base, and stays until its stdin closes.
+    const OTHER_CLIENT: &str = "\
+import socket, struct, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect('/tmp/.X11-unix/X' + sys.argv[1])
+s.sendall(struct.pack('<BxHHHHxx', ord('l'), 11, 0, 0, 0))
+head = b''
+while len(head) < 8: head += s.recv(8 - len(head))
+n = struct.unpack('<H', head[6:8])[0] * 4
+body = b''
+while len(body) < n: body += s.recv(n - len(body))
+print(hex(struct.unpack('<I', body[4:8])[0]), flush=True)
+sys.stdin.read()
+";
 }
