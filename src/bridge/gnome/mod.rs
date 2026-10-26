@@ -636,6 +636,43 @@ fn record_choice(requested: bool, major: Option<u32>, env: Option<&str>) -> Reco
     RecordChoice { monitor, warnings }
 }
 
+/// How the monitors are recorded and how the cursor reaches the frames,
+/// decided once at startup ([`capture_choice`]; `Backend::new` takes both
+/// from it, which `backend_tests` checks on the backend it makes).
+#[derive(Debug)]
+struct CaptureChoice {
+    /// [`record_choice`]: `RecordMonitor` or `RecordArea`, and what to log.
+    record: RecordChoice,
+    /// The cursor is drawn into frames instead of described in metadata:
+    /// `-cursor none`, or metadata is unsafe for what is actually recorded
+    /// ([`cursor_metadata_unsafe`]).
+    baked_cursor: bool,
+    /// The cursor choice was mutter's version's to make (not `-cursor
+    /// none`), so it is logged ([`log_cursor_choice`]).
+    cursor_by_version: bool,
+}
+
+/// `-recordmonitor` (`requested`) and `-cursor` against mutter's major
+/// version and [`RECORDMONITOR_ENV`] (`env`): the recording first, then the
+/// cursor for that recording, so a refused `-recordmonitor` gets the area
+/// stream's cursor (drawn into frames before mutter 47), not the monitor
+/// stream's that was asked for.
+fn capture_choice(
+    requested: bool,
+    cursor: CursorType,
+    major: Option<u32>,
+    env: Option<&str>,
+) -> CaptureChoice {
+    let record = record_choice(requested, major, env);
+    let cursor_by_version = cursor != CursorType::Baked;
+    let baked_cursor = !cursor_by_version || cursor_metadata_unsafe(major, record.monitor);
+    CaptureChoice {
+        record,
+        baked_cursor,
+        cursor_by_version,
+    }
+}
+
 impl Backend {
     fn new(
         server: Arc<Server>,
@@ -674,15 +711,13 @@ impl Backend {
         // for what is actually recorded
         let major = dbus::mutter_major(&conn);
         let env = std::env::var_os(RECORDMONITOR_ENV).map(|v| v.to_string_lossy().into_owned());
-        let record = record_choice(config.recordmonitor, major, env.as_deref());
-        for w in &record.warnings {
+        let capture = capture_choice(config.recordmonitor, config.cursor, major, env.as_deref());
+        for w in &capture.record.warnings {
             crate::warning!("{w}");
         }
-        let baked_cursor = config.cursor == CursorType::Baked || {
-            let unsafe_ = cursor_metadata_unsafe(major, record.monitor);
-            log_cursor_choice(major, unsafe_);
-            unsafe_
-        };
+        if capture.cursor_by_version {
+            log_cursor_choice(major, capture.baked_cursor);
+        }
         Backend {
             dynres,
             dynres_keep: config.dynreskeep,
@@ -696,8 +731,8 @@ impl Backend {
             x_outputs_checked: Instant::now(),
             exiting: false,
             fps: server.config.fps,
-            baked_cursor,
-            record_monitor: record.monitor,
+            baked_cursor: capture.baked_cursor,
+            record_monitor: capture.record.monitor,
             server,
             conn,
             signals,
@@ -1346,17 +1381,7 @@ impl Backend {
                     && a.session.rd_path == path
                 {
                     a.session.mark_closed();
-                    // whichever it is, input waiting for this session must
-                    // not be typed into the desktop later
-                    self.server.input.drop_pending();
-                    // gnome-shell closes sessions when the screen locks (we
-                    // wait for unlock and resume) and when the local user
-                    // clicks "stop" on the sharing indicator (which we honour);
-                    // which of the two is only clear a moment later
-                    self.stop_session("closed by gnome-shell");
-                    self.closed_pending = Some(Instant::now());
-                    self.last_lock_poll = None;
-                    self.classify_close();
+                    self.closed_by_shell();
                 }
                 if self.idle_clip_path.as_deref() == Some(path.as_str()) {
                     crate::vlog!(
@@ -1715,6 +1740,22 @@ impl Backend {
         if let Some((fd, size)) = self.keymap_text.as_deref().and_then(keymap::keymap_fd) {
             self.server.input.set_keymap(1, fd.as_fd(), size);
         }
+    }
+
+    /// gnome-shell closed the running session (its `Closed`, already marked
+    /// on the session).
+    fn closed_by_shell(&mut self) {
+        // whichever it is, input waiting for this session must not be typed
+        // into the desktop later
+        self.server.input.drop_pending();
+        // gnome-shell closes sessions when the screen locks (we wait for
+        // unlock and resume) and when the local user clicks "stop" on the
+        // sharing indicator (which we honour); which of the two is only clear
+        // a moment later
+        self.stop_session("closed by gnome-shell");
+        self.closed_pending = Some(Instant::now());
+        self.last_lock_poll = None;
+        self.classify_close();
     }
 
     /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`] and
@@ -2474,42 +2515,283 @@ mod close_tests {
         assert_eq!(close_verdict(CLOSE_CLASSIFY, true, false), Locked);
     }
 
-    /// F9 / SE8: a monitor change is no input to what a close meant, so a
-    /// Stop just after one (F9: 0.3.0 recreated the session for a close up
-    /// to 2 s after any `MonitorsChanged`) or just before one (SE8: and for
-    /// a `MonitorsChanged` up to 3 s after the close) stays a Stop.
+    /// F9 / SE8: what a close meant is decided from the time since it, the
+    /// shield and `-reclaim` alone. This pins `close_verdict`'s inputs (a
+    /// monitor change, or its time, as an input again does not compile); the
+    /// whole path, `classify_close` included, is `backend_tests`'.
     #[test]
-    fn a_monitor_change_never_overrides_a_stop() {
-        // The verdict's whole input. Were a monitor change (or its time) an
-        // input again, this would not compile.
+    fn close_verdict_takes_no_monitor_input() {
         let verdict: fn(Duration, bool, bool) -> CloseVerdict = close_verdict;
-        // every point of 0.3.0's window [close - 2 s, close + 3 s] gives
-        // what the clock and the shield give, never "recreate"
-        for t in (0..=5000).step_by(50) {
-            let since = ms(t);
-            for (locked, reclaim) in [(false, false), (false, true), (true, false), (true, true)] {
-                let want = if locked {
-                    Locked
-                } else if since < CLOSE_CLASSIFY {
-                    Wait
-                } else if reclaim {
-                    Reclaim
-                } else {
-                    Stopped
-                };
-                assert_eq!(
-                    verdict(since, locked, reclaim),
-                    want,
-                    "{t} ms {locked} {reclaim}"
-                );
+        assert_eq!(verdict(CLOSE_CLASSIFY, false, false), Stopped);
+    }
+}
+
+/// The real backend (`Backend::new` and its run loop's steps) on a private
+/// session bus (`dbus-daemon`; skipped without one), with no gnome-shell
+/// unless a test plays a part of it.
+#[cfg(test)]
+mod backend_tests {
+    use super::{Backend, CLOSE_CLASSIFY, MONITORS_DEBOUNCE, RECORDMONITOR_ENV, Signal, Wake};
+    use crate::bridge::Server;
+    use crate::bridge::placeholder::Kind;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// A private session bus (`dbus-daemon --session --print-address`).
+    struct TestBus {
+        child: Child,
+        address: String,
+    }
+
+    impl Drop for TestBus {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    fn bus() -> Option<TestBus> {
+        let spawned = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("no dbus-daemon ({e}): skipped");
+                return None;
+            }
+        };
+        let mut line = String::new();
+        BufReader::new(child.stdout.take()?)
+            .read_line(&mut line)
+            .ok()?;
+        let address = line.trim().to_string();
+        assert!(!address.is_empty(), "dbus-daemon gave no address");
+        Some(TestBus { child, address })
+    }
+
+    fn connect(bus: &TestBus) -> zbus::blocking::Connection {
+        zbus::blocking::connection::Builder::address(bus.address.as_str())
+            .unwrap()
+            .method_timeout(Duration::from_secs(5))
+            .build()
+            .unwrap()
+    }
+
+    /// A backend as `spawn` makes it (`Backend::new`) for these options, with
+    /// no session.
+    fn backend(bus: &TestBus, args: &[&str]) -> Backend {
+        let (_signals, rx) = std::sync::mpsc::channel();
+        Backend::new(
+            Arc::new(Server::for_test(args)),
+            connect(bus),
+            rx,
+            Arc::new(Wake::new().unwrap()),
+        )
+    }
+
+    // ---- what a close of the session meant (`on_signal`, `monitors_changed`,
+    // `closed_by_shell` for gnome-shell's `Closed`, `classify_close`): a
+    // monitor change right before or right after the user's Stop leaves it a
+    // Stop (F9, SE8). 0.3.0 took such a close for the change's doing and
+    // recreated the session at once.
+
+    /// The run loop's steps for a pending close, until it is classified
+    /// (at most twice `CLOSE_CLASSIFY`): how long that took.
+    fn classify(b: &mut Backend) -> Duration {
+        let t0 = Instant::now();
+        while b.closed_pending.is_some() && t0.elapsed() < 2 * CLOSE_CLASSIFY {
+            b.monitors_changed();
+            b.classify_close();
+            std::thread::sleep(ms(20));
+        }
+        t0.elapsed()
+    }
+
+    /// Classified as the user's Stop, once the shield had its time to come up.
+    fn assert_stopped(b: &Backend, since_close: Duration) {
+        assert!(b.closed_pending.is_none(), "still unclassified");
+        assert!(b.stopped_by_user, "not taken for the user's Stop");
+        assert!(b.placeholder == Some(Kind::Stopped));
+        assert!(
+            since_close + ms(100) >= CLOSE_CLASSIFY,
+            "classified {since_close:?} after the close"
+        );
+    }
+
+    /// F9: a Stop 0.3 s after a monitor change (a no-op apply, a colour
+    /// flip, or GNOME's indicator coming back for a restarted session).
+    #[test]
+    fn a_stop_right_after_a_monitor_change_holds() {
+        let Some(bus) = bus() else { return };
+        let mut b = backend(&bus, &[]);
+        b.on_signal(Signal::MonitorsChanged);
+        std::thread::sleep(MONITORS_DEBOUNCE + ms(50));
+        // that burst is over and acted on; another change, then the Stop
+        b.monitors_changed();
+        b.on_signal(Signal::MonitorsChanged);
+        std::thread::sleep(ms(300));
+        b.closed_by_shell();
+        let took = classify(&mut b);
+        assert_stopped(&b, took);
+    }
+
+    /// SE8: a monitor change 1 s after the Stop.
+    #[test]
+    fn a_stop_right_before_a_monitor_change_holds() {
+        let Some(bus) = bus() else { return };
+        let mut b = backend(&bus, &[]);
+        b.closed_by_shell();
+        let t0 = Instant::now();
+        std::thread::sleep(ms(1000));
+        b.on_signal(Signal::MonitorsChanged);
+        classify(&mut b);
+        assert_stopped(&b, t0.elapsed());
+    }
+
+    /// gnome-shell's screen shield, up.
+    struct Shield;
+
+    #[zbus::interface(name = "org.gnome.ScreenSaver")]
+    impl Shield {
+        fn get_active(&self) -> bool {
+            true
+        }
+    }
+
+    /// The lock screen next to a monitor change (a lid closed): a lock, which
+    /// resumes after unlock, not a Stop.
+    #[test]
+    fn a_lock_right_after_a_monitor_change_is_a_lock() {
+        let Some(bus) = bus() else { return };
+        let shell = connect(&bus);
+        shell
+            .object_server()
+            .at("/org/gnome/ScreenSaver", Shield)
+            .unwrap();
+        shell.request_name("org.gnome.ScreenSaver").unwrap();
+        let mut b = backend(&bus, &[]);
+        b.on_signal(Signal::MonitorsChanged);
+        std::thread::sleep(ms(300));
+        b.closed_by_shell();
+        classify(&mut b);
+        assert!(b.closed_pending.is_none());
+        assert!(!b.stopped_by_user);
+        assert!(b.placeholder == Some(Kind::Locked));
+    }
+
+    // ---- what `Backend::new` records and how it gets the cursor, with
+    // mutter's version read as from gnome-shell (`dbus::mutter_major`)
+
+    /// One test at a time maps a fake mutter library into this process.
+    static SHELL: Mutex<()> = Mutex::new(());
+
+    /// mutter's screencast service on the bus, owned by this process while
+    /// it has a file named as mutter `major`'s library
+    /// (`libmutter-<major - 32>.so.0`) mapped: `dbus::mutter_major` reads the
+    /// version from the owner's `/proc/PID/maps`, as from gnome-shell's.
+    struct FakeShell {
+        _conn: zbus::blocking::Connection,
+        map: *mut libc::c_void,
+        dir: std::path::PathBuf,
+    }
+
+    impl FakeShell {
+        fn new(bus: &TestBus, major: u32) -> FakeShell {
+            use std::os::fd::AsRawFd;
+            let dir = std::env::temp_dir().join(format!(
+                "xwlbridge-test-mutter-{}-{major}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let lib = dir.join(format!("libmutter-{}.so.0", major - 32));
+            std::fs::write(&lib, [0u8; 4096]).unwrap();
+            let f = std::fs::File::open(&lib).unwrap();
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    libc::PROT_READ,
+                    libc::MAP_PRIVATE,
+                    f.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(map, libc::MAP_FAILED);
+            let conn = connect(bus);
+            conn.request_name(super::dbus::SC).unwrap();
+            FakeShell {
+                _conn: conn,
+                map,
+                dir,
             }
         }
-        // and once a Stop is known it stays known as time goes on
-        let first = (0..10_000)
-            .step_by(10)
-            .find(|&t| verdict(ms(t), false, false) == Stopped);
-        assert_eq!(first, Some(CLOSE_CLASSIFY.as_millis() as u64));
-        assert!((first.unwrap()..20_000).all(|t| verdict(ms(t), false, false) == Stopped));
+    }
+
+    impl Drop for FakeShell {
+        fn drop(&mut self) {
+            unsafe { libc::munmap(self.map, 4096) };
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// (RecordMonitor, cursor drawn into frames) of `Backend::new` for these
+    /// options, with mutter `major` (`None`: no gnome-shell to ask).
+    fn capture(args: &[&str], major: Option<u32>) -> Option<(bool, bool)> {
+        if std::env::var_os(RECORDMONITOR_ENV).is_some() {
+            eprintln!("{RECORDMONITOR_ENV} is set here: skipped");
+            return None;
+        }
+        let bus = bus()?;
+        let _one = SHELL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _shell = major.map(|m| FakeShell::new(&bus, m));
+        let b = backend(&bus, args);
+        Some((b.record_monitor, b.baked_cursor))
+    }
+
+    /// mutter 46: -recordmonitor is refused, and the area streams it records
+    /// instead get the cursor drawn in (their metadata crashes 46.2); 0.3.0
+    /// chose the cursor by the option, and gave them metadata.
+    #[test]
+    fn recordmonitor_on_mutter_46_records_areas_with_the_cursor_drawn_in() {
+        if let Some(c) = capture(&["-recordmonitor"], Some(46)) {
+            assert_eq!(c, (false, true));
+        }
+        if let Some(c) = capture(&[], Some(46)) {
+            assert_eq!(c, (false, true));
+        }
+    }
+
+    #[test]
+    fn recordmonitor_on_mutter_51_records_monitors_with_cursor_metadata() {
+        if let Some(c) = capture(&["-recordmonitor"], Some(51)) {
+            assert_eq!(c, (true, false));
+        }
+        // -cursor none draws it in whatever is recorded
+        if let Some(c) = capture(&["-recordmonitor", "-cursor", "none"], Some(51)) {
+            assert_eq!(c, (true, true));
+        }
+        // mutter 50: refused, but area metadata is safe there
+        if let Some(c) = capture(&["-recordmonitor"], Some(50)) {
+            assert_eq!(c, (false, false));
+        }
+    }
+
+    #[test]
+    fn recordmonitor_with_mutter_unknown_records_areas_with_the_cursor_drawn_in() {
+        if let Some(c) = capture(&["-recordmonitor"], None) {
+            assert_eq!(c, (false, true));
+        }
     }
 }
 
@@ -2608,7 +2890,7 @@ mod dynres_tests {
 #[cfg(test)]
 mod record_tests {
     use super::{
-        RECORDMONITOR_ENV, RecordChoice, cursor_metadata_unsafe, record_choice,
+        RECORDMONITOR_ENV, RecordChoice, capture_choice, cursor_metadata_unsafe, record_choice,
         recordmonitor_allowed,
     };
 
@@ -2628,25 +2910,58 @@ mod record_tests {
         assert!(!recordmonitor_allowed(false, Some(50), true));
     }
 
-    /// The cursor choice follows what is recorded, not what was asked for:
-    /// an area stream's cursor metadata is unsafe before mutter 47.
+    /// An area stream's cursor metadata is unsafe before mutter 47; a
+    /// monitor stream's is not.
     #[test]
-    fn cursor_metadata_follows_the_effective_recording() {
+    fn cursor_metadata_is_unsafe_on_area_streams_before_mutter_47() {
         assert!(cursor_metadata_unsafe(Some(46), false));
         assert!(!cursor_metadata_unsafe(Some(46), true));
         assert!(!cursor_metadata_unsafe(Some(47), false));
         assert!(!cursor_metadata_unsafe(Some(50), false));
         assert!(cursor_metadata_unsafe(None, false));
-        // -recordmonitor on mutter 46 is refused: its area streams must not
-        // get cursor metadata (0.3.0 judged by the option: metadata on area)
-        let refused = record_choice(true, Some(46), None);
-        assert!(!refused.monitor);
-        assert!(cursor_metadata_unsafe(Some(46), refused.monitor));
-        // and on 51 a monitor stream's metadata is fine
-        assert!(!cursor_metadata_unsafe(
-            Some(51),
-            record_choice(true, Some(51), None).monitor
-        ));
+    }
+
+    /// The cursor choice follows what is recorded, not what was asked for,
+    /// through [`capture_choice`], the one place `Backend::new` takes both
+    /// from (0.3.0 judged by the option, and gave a refused -recordmonitor's
+    /// area streams cursor metadata on mutter 46: the 46.2 crash class).
+    #[test]
+    fn the_cursor_follows_what_is_recorded() {
+        use crate::config::CursorType::{Auto, Baked};
+        // (requested, cursor, mutter, env) -> (RecordMonitor, baked cursor)
+        let cases = [
+            // mutter 46: -recordmonitor refused, area streams: drawn in
+            ((true, Auto, Some(46), None), (false, true)),
+            // ...forced: monitor streams, whose metadata is safe
+            ((true, Auto, Some(46), Some("force")), (true, false)),
+            // 47-50: refused, but area metadata is safe there
+            ((true, Auto, Some(47), None), (false, false)),
+            ((true, Auto, Some(50), None), (false, false)),
+            // 51: monitor streams with metadata
+            ((true, Auto, Some(51), None), (true, false)),
+            // an unknown mutter: refused, and the safe cursor
+            ((true, Auto, None, None), (false, true)),
+            ((true, Auto, None, Some("force")), (true, false)),
+            // without -recordmonitor: area streams as before
+            ((false, Auto, Some(46), None), (false, true)),
+            ((false, Auto, Some(51), None), (false, false)),
+            // -cursor none: drawn in, whatever is recorded
+            ((true, Baked, Some(51), None), (true, true)),
+            ((true, Baked, Some(46), None), (false, true)),
+            ((false, Baked, Some(50), None), (false, true)),
+        ];
+        for ((requested, cursor, major, env), want) in cases {
+            let c = capture_choice(requested, cursor, major, env);
+            assert_eq!(
+                (c.record.monitor, c.baked_cursor),
+                want,
+                "{requested} {cursor:?} {major:?} {env:?}"
+            );
+            // the cursor is logged when mutter's version chose it
+            assert_eq!(c.cursor_by_version, cursor == Auto);
+            // and the recording's own lines are record_choice's
+            assert_eq!(c.record, record_choice(requested, major, env));
+        }
     }
 
     /// mutter 50 (Ubuntu 26.04's 50.1): refused, said once, with the reason,

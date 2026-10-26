@@ -47,6 +47,45 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    /// The server for `config`, its screen and input at the configured
+    /// geometry, before any connection or backend.
+    pub fn new(
+        config: Config,
+        input: Arc<Input>,
+        xwayland_clip: Option<crate::uidisplay::UiDisplay>,
+    ) -> Server {
+        let geom = config.geometry.unwrap_or_default();
+        let atoms = Atoms::new(config.xkb());
+        Server {
+            config,
+            atoms: Mutex::new(atoms),
+            screen: Mutex::new(Screen::new(geom.width, geom.height)),
+            input,
+            events: EventSink::default(),
+            clipboard: Clipboard::default(),
+            framebuffer: Arc::new(Framebuffer::default()),
+            damage: DamageSink::default(),
+            cursor: CursorState::default(),
+            dynres: DynRes::default(),
+            keymap: Mutex::new(None),
+            keymap_text: Mutex::new(None),
+            keymap_gen: std::sync::atomic::AtomicU64::new(0),
+            keymap_group: std::sync::atomic::AtomicU32::new(0),
+            xwayland_clip,
+        }
+    }
+
+    /// A server for the tests: these command-line options, its own input,
+    /// no desktop Xwayland (the gnome backend's tests make one).
+    #[cfg(all(test, feature = "gnome"))]
+    pub fn for_test(args: &[&str]) -> Server {
+        let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let (config, _) = Config::parse_args("xwlbridge", &argv).expect("test options");
+        let geom = config.geometry.unwrap_or_default();
+        let input = Arc::new(Input::new(geom.width, geom.height, config.input_policy()));
+        Server::new(config, input, None)
+    }
+
     /// Records a new compositor keymap text (backends call this alongside
     /// building [`keymap`](Self::keymap)).
     pub fn set_keymap_text(&self, text: &str) {

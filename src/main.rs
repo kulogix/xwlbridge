@@ -61,14 +61,13 @@ use std::os::linux::net::SocketAddrExt;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::process::Command;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
-use std::sync::{Arc, Mutex};
 use std::{fs, io, process, ptr, thread};
 
 use crate::bridge::Server;
 use crate::bridge::input::Input;
 use crate::bridge::x11::conn::Connection;
-use crate::bridge::x11::randr::Screen;
 use crate::config::Config;
 
 /// The wrapped child, for forwarding signals: 0 before it is spawned, `SPAWNING`
@@ -511,24 +510,7 @@ fn main() {
         // the stock engines' agent keeps their X server's lingering keys
         input.spawn_linger();
     }
-    let atoms = bridge::x11::atom::Atoms::new(config.xkb());
-    let server = Arc::new(Server {
-        config,
-        atoms: Mutex::new(atoms),
-        screen: Mutex::new(Screen::new(geom.width, geom.height)),
-        input,
-        events: bridge::event::EventSink::default(),
-        clipboard: bridge::clipboard::Clipboard::default(),
-        framebuffer: Arc::new(bridge::capture::Framebuffer::default()),
-        damage: bridge::damage::DamageSink::default(),
-        cursor: bridge::cursor::CursorState::default(),
-        dynres: bridge::dynres::DynRes::default(),
-        keymap: Mutex::new(None),
-        keymap_text: Mutex::new(None),
-        keymap_gen: std::sync::atomic::AtomicU64::new(0),
-        keymap_group: std::sync::atomic::AtomicU32::new(0),
-        xwayland_clip,
-    });
+    let server = Arc::new(Server::new(config, input, xwayland_clip));
 
     bridge::backend::spawn(server.clone());
 

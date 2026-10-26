@@ -136,12 +136,13 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   about 4 s after 2000 moves, up to about 33 s at the 65536-event cap. Taps dropped at the cap are logged (`... key/
   button taps dropped`) whether or not mutter stalled.
 - `screen sharing was stopped from GNOME`: the local user clicked Stop on the sharing indicator; sharing
-  resumes once every viewer has been gone for 10 s (`-warm`), or for 30 s after an X client that read the screen
-  disconnected (`-linger`), and the bridge then logs `viewers gone; sharing will resume for the next one`
-  (`-reclaim` takes it back at once). When gnome-shell closes the session (`closed by gnome-shell`), the bridge
+  resumes once every viewer has been gone for 10 s (`-warm`) and, if an X client that read the screen disconnected,
+  30 s have passed since then (`-linger`), whichever is later; the bridge then logs `viewers gone; sharing will
+  resume for the next one` (`-reclaim` takes it back at once; with `-warm always` it resumes only when the bridge
+  restarts). When gnome-shell closes the session (`closed by gnome-shell`), the bridge
   decides within 3 s what it meant: the screen shield coming up is a lock (`the screen locked and GNOME closed
   remote access ...`; sharing resumes after unlock, and viewers see a padlock meanwhile), and anything else is the
-  user's Stop. A Stop is final also right after or right before a monitor change: GNOME never closes a
+  user's Stop. A Stop also holds right after or right before a monitor change: GNOME never closes a
   remote-desktop session for a monitor change (the bridge restarts its own session when the layout it serves
   changes, which is logged as `the monitor layout changed ...; restarting the session`).
 - X bells (a terminal's `\a`, `xkbbell`, scrot's shutter bell) ring the desktop's system bell through
