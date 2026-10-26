@@ -339,6 +339,9 @@ struct Backend {
     /// `-fps`: cap mutter's frame rate (default: the monitor's refresh rate).
     fps: Option<u32>,
     baked_cursor: bool,
+    /// `-recordmonitor` where it is safe ([`record_choice`]): record each
+    /// monitor with `RecordMonitor` instead of `RecordArea`.
+    record_monitor: bool,
     monitors: Vec<Monitor>,
     /// Which monitor GNOME's primary one is, from mutter's (stale) flags.
     primary: primary::PrimaryModel,
@@ -491,12 +494,16 @@ struct DynresWait {
 /// Whether to have mutter draw the cursor into frames instead of describing
 /// it in metadata. Before mutter 47 an area stream's cursor metadata can crash
 /// mutter (46.2: `set_cursor_sprite_metadata` with a zero scale when the
-/// sprite has no texture yet; 47.1 tested fine in a real session); monitor streams don't have that bug, but have
-/// mutter#2718 (see `dbus::Session::start`). An unknown version gets the safe
-/// choice.
-fn cursor_metadata_unsafe(conn: &Connection, record_monitor: bool) -> bool {
-    let major = dbus::mutter_major(conn);
-    let unsafe_ = !record_monitor && major.is_none_or(|m| m < 47);
+/// sprite has no texture yet; 47.1 tested fine in a real session); monitor
+/// streams don't have that bug, but have mutter#2718 (see
+/// [`record_choice`]). `record_monitor` is what is actually recorded, after
+/// that guard. An unknown version gets the safe choice.
+fn cursor_metadata_unsafe(major: Option<u32>, record_monitor: bool) -> bool {
+    !record_monitor && major.is_none_or(|m| m < 47)
+}
+
+/// [`cursor_metadata_unsafe`], said once.
+fn log_cursor_choice(major: Option<u32>, unsafe_: bool) {
     match (major, unsafe_) {
         (Some(m), true) => crate::log!(
             "gnome: mutter {m}: drawing the cursor into frames (its cursor metadata is unsafe here)"
@@ -507,7 +514,85 @@ fn cursor_metadata_unsafe(conn: &Connection, record_monitor: bool) -> bool {
         (Some(m), false) => crate::vlog!("gnome: mutter {m}"),
         (None, false) => {}
     }
-    unsafe_
+}
+
+/// The first mutter whose monitor streams survive their monitor being
+/// disabled: up to 50.x, disabling a monitor recorded with `RecordMonitor`
+/// crashes gnome-shell, which is the user's whole session (mutter#2718; the
+/// fix, mutter!5316, is in 51 and was not backported to 50.x).
+const RECORDMONITOR_SAFE_MUTTER: u32 = 51;
+
+/// The environment variable that overrides the [`RECORDMONITOR_SAFE_MUTTER`]
+/// guard, for a distribution's mutter that has the fix: `force`.
+const RECORDMONITOR_ENV: &str = "XWLBRIDGE_RECORDMONITOR";
+
+/// Whether `-recordmonitor` (`requested`) is honoured: on mutter 51 or later,
+/// or when [`RECORDMONITOR_ENV`] forces it. A mutter whose version can't be
+/// read is refused: `RecordArea` records the same pixels on every mutter.
+fn recordmonitor_allowed(requested: bool, major: Option<u32>, force: bool) -> bool {
+    requested && (force || major.is_some_and(|m| m >= RECORDMONITOR_SAFE_MUTTER))
+}
+
+/// How the monitors are recorded, decided once at startup.
+#[derive(Debug, PartialEq)]
+struct RecordChoice {
+    /// `RecordMonitor`; otherwise `RecordArea` over each monitor's rectangle.
+    monitor: bool,
+    /// Lines to log once: a refusal of `-recordmonitor`, the guard
+    /// overridden, or a [`RECORDMONITOR_ENV`] that does nothing.
+    warnings: Vec<String>,
+}
+
+/// `-recordmonitor` (`requested`) against mutter's major version and
+/// [`RECORDMONITOR_ENV`] (`env`, its value if set).
+fn record_choice(requested: bool, major: Option<u32>, env: Option<&str>) -> RecordChoice {
+    let mut warnings = Vec::new();
+    let env = env.map(str::trim).filter(|v| !v.is_empty());
+    if !requested {
+        if let Some(v) = env {
+            warnings.push(format!(
+                "gnome: {RECORDMONITOR_ENV}={v:?} does nothing without -recordmonitor: recording with RecordArea"
+            ));
+        }
+        return RecordChoice {
+            monitor: false,
+            warnings,
+        };
+    }
+    let force = match env {
+        None => false,
+        Some(v) if v.eq_ignore_ascii_case("force") => true,
+        Some(v) => {
+            warnings.push(format!(
+                "gnome: {RECORDMONITOR_ENV}={v:?} is not \"force\": ignored"
+            ));
+            false
+        }
+    };
+    let monitor = recordmonitor_allowed(requested, major, force);
+    let guarded = major.is_some_and(|m| m >= RECORDMONITOR_SAFE_MUTTER);
+    if !monitor {
+        let on = match major {
+            Some(m) => format!(" on mutter {m}"),
+            None => ": can't tell mutter's version".into(),
+        };
+        warnings.push(format!(
+            "gnome: -recordmonitor refused{on} (disabling a recorded monitor crashes GNOME before \
+             {RECORDMONITOR_SAFE_MUTTER}, mutter#2718): recording with RecordArea \
+             ({RECORDMONITOR_ENV}=force overrides this for a mutter with the fix, mutter!5316)"
+        ));
+    } else if !guarded {
+        let on = match major {
+            Some(m) => format!("mutter {m}"),
+            None => "a mutter of unknown version".into(),
+        };
+        warnings.push(format!(
+            "gnome: {RECORDMONITOR_ENV}=force: recording with RecordMonitor on {on}; disabling a \
+             recorded monitor crashes GNOME before {RECORDMONITOR_SAFE_MUTTER} (mutter#2718) unless \
+             this mutter has the fix (mutter!5316)"
+        ));
+    }
+    RecordChoice { monitor, warnings }
 }
 
 impl Backend {
@@ -543,6 +628,20 @@ impl Backend {
             server.dynres.set_available(true);
         }
         let pwrmgr = config.pwrmgr.wants_gnome();
+        // mutter's version decides two things once: whether -recordmonitor is
+        // safe here, and then whether the cursor can be described in metadata
+        // for what is actually recorded
+        let major = dbus::mutter_major(&conn);
+        let env = std::env::var_os(RECORDMONITOR_ENV).map(|v| v.to_string_lossy().into_owned());
+        let record = record_choice(config.recordmonitor, major, env.as_deref());
+        for w in &record.warnings {
+            crate::warning!("{w}");
+        }
+        let baked_cursor = config.cursor == CursorType::Baked || {
+            let unsafe_ = cursor_metadata_unsafe(major, record.monitor);
+            log_cursor_choice(major, unsafe_);
+            unsafe_
+        };
         Backend {
             dynres,
             dynres_keep: config.dynreskeep,
@@ -556,8 +655,8 @@ impl Backend {
             x_outputs_checked: Instant::now(),
             exiting: false,
             fps: server.config.fps,
-            baked_cursor: server.config.cursor == CursorType::Baked
-                || cursor_metadata_unsafe(&conn, server.config.recordmonitor),
+            baked_cursor,
+            record_monitor: record.monitor,
             server,
             conn,
             signals,
@@ -1067,7 +1166,7 @@ impl Backend {
             &self.monitors,
             self.baked_cursor,
             true,
-            self.server.config.recordmonitor,
+            self.record_monitor,
         ) {
             Ok(mut session) => {
                 // the bus answers: whatever failed before, it isn't gone
@@ -2397,5 +2496,167 @@ mod dynres_tests {
         s.note_user_layout(&layout(1.0), t0 + Duration::from_secs(80));
         assert_eq!(s.original, layout(1.0));
         assert_eq!(s.applied, layout(1.0));
+    }
+}
+
+#[cfg(test)]
+mod record_tests {
+    use super::{
+        RECORDMONITOR_ENV, RecordChoice, cursor_metadata_unsafe, record_choice,
+        recordmonitor_allowed,
+    };
+
+    /// F11: `-recordmonitor` is honoured on mutter 51 and later only, or
+    /// when forced; a mutter whose version can't be read is refused.
+    #[test]
+    fn recordmonitor_is_allowed_from_mutter_51_or_when_forced() {
+        assert!(!recordmonitor_allowed(true, Some(50), false));
+        assert!(!recordmonitor_allowed(true, Some(46), false));
+        assert!(recordmonitor_allowed(true, Some(51), false));
+        assert!(recordmonitor_allowed(true, Some(52), false));
+        assert!(!recordmonitor_allowed(true, None, false));
+        assert!(recordmonitor_allowed(true, Some(50), true));
+        assert!(recordmonitor_allowed(true, None, true));
+        // never without the option, forced or not
+        assert!(!recordmonitor_allowed(false, Some(51), false));
+        assert!(!recordmonitor_allowed(false, Some(50), true));
+    }
+
+    /// The cursor choice follows what is recorded, not what was asked for:
+    /// an area stream's cursor metadata is unsafe before mutter 47.
+    #[test]
+    fn cursor_metadata_follows_the_effective_recording() {
+        assert!(cursor_metadata_unsafe(Some(46), false));
+        assert!(!cursor_metadata_unsafe(Some(46), true));
+        assert!(!cursor_metadata_unsafe(Some(47), false));
+        assert!(!cursor_metadata_unsafe(Some(50), false));
+        assert!(cursor_metadata_unsafe(None, false));
+        // -recordmonitor on mutter 46 is refused: its area streams must not
+        // get cursor metadata (0.3.0 judged by the option: metadata on area)
+        let refused = record_choice(true, Some(46), None);
+        assert!(!refused.monitor);
+        assert!(cursor_metadata_unsafe(Some(46), refused.monitor));
+        // and on 51 a monitor stream's metadata is fine
+        assert!(!cursor_metadata_unsafe(
+            Some(51),
+            record_choice(true, Some(51), None).monitor
+        ));
+    }
+
+    /// mutter 50 (Ubuntu 26.04's 50.1): refused, said once, with the reason,
+    /// the fallback and the override.
+    #[test]
+    fn recordmonitor_on_mutter_50_falls_back_to_record_area_and_says_so() {
+        let c = record_choice(true, Some(50), None);
+        assert!(!c.monitor);
+        assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        let w = &c.warnings[0];
+        assert!(
+            w.starts_with("gnome: -recordmonitor refused on mutter 50 (disabling a recorded monitor crashes GNOME before 51, mutter#2718): recording with RecordArea"),
+            "{w}"
+        );
+        assert!(w.contains("XWLBRIDGE_RECORDMONITOR=force"), "{w}");
+        assert_eq!(RECORDMONITOR_ENV, "XWLBRIDGE_RECORDMONITOR");
+    }
+
+    #[test]
+    fn recordmonitor_with_an_unknown_mutter_is_refused() {
+        let c = record_choice(true, None, None);
+        assert!(!c.monitor);
+        assert_eq!(c.warnings.len(), 1);
+        assert!(
+            c.warnings[0].starts_with(
+                "gnome: -recordmonitor refused: can't tell mutter's version (disabling"
+            ),
+            "{}",
+            c.warnings[0]
+        );
+        assert!(c.warnings[0].contains("recording with RecordArea"));
+    }
+
+    #[test]
+    fn recordmonitor_on_mutter_51_is_used_silently() {
+        for m in [51, 52, 60] {
+            assert_eq!(
+                record_choice(true, Some(m), None),
+                RecordChoice {
+                    monitor: true,
+                    warnings: Vec::new()
+                }
+            );
+            // forcing what is allowed anyway says nothing either
+            assert_eq!(
+                record_choice(true, Some(m), Some("force")),
+                RecordChoice {
+                    monitor: true,
+                    warnings: Vec::new()
+                }
+            );
+        }
+    }
+
+    /// The escape hatch for a distribution's mutter with the fix: used, and
+    /// the risk said once.
+    #[test]
+    fn force_overrides_the_guard_and_warns() {
+        for v in ["force", "FORCE", " Force\n"] {
+            let c = record_choice(true, Some(50), Some(v));
+            assert!(c.monitor, "{v:?}");
+            assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+            assert!(
+                c.warnings[0].starts_with(
+                    "gnome: XWLBRIDGE_RECORDMONITOR=force: recording with RecordMonitor on mutter 50; disabling a recorded monitor crashes GNOME before 51 (mutter#2718) unless this mutter has the fix (mutter!5316)"
+                ),
+                "{}",
+                c.warnings[0]
+            );
+        }
+        let c = record_choice(true, None, Some("force"));
+        assert!(c.monitor);
+        assert!(c.warnings[0].contains("on a mutter of unknown version"));
+    }
+
+    /// Only "force" forces: another value is named and ignored, so the guard
+    /// stays (and an empty value is as good as unset).
+    #[test]
+    fn other_values_do_not_force() {
+        for v in ["1", "yes", "on", "forced", "true"] {
+            let c = record_choice(true, Some(50), Some(v));
+            assert!(!c.monitor, "{v:?}");
+            assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+            assert_eq!(
+                c.warnings[0],
+                format!("gnome: XWLBRIDGE_RECORDMONITOR={v:?} is not \"force\": ignored")
+            );
+            assert!(c.warnings[1].starts_with("gnome: -recordmonitor refused on mutter 50"));
+        }
+        for v in ["", "  "] {
+            let c = record_choice(true, Some(50), Some(v));
+            assert!(!c.monitor);
+            assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+        }
+    }
+
+    /// Without -recordmonitor nothing changes: RecordArea, and a forcing
+    /// variable that does nothing is named.
+    #[test]
+    fn without_the_option_record_area_and_the_variable_does_nothing() {
+        assert_eq!(
+            record_choice(false, Some(51), None),
+            RecordChoice {
+                monitor: false,
+                warnings: Vec::new()
+            }
+        );
+        assert_eq!(record_choice(false, Some(50), Some("")).warnings.len(), 0);
+        let c = record_choice(false, Some(50), Some("force"));
+        assert!(!c.monitor);
+        assert_eq!(
+            c.warnings,
+            vec![
+                "gnome: XWLBRIDGE_RECORDMONITOR=\"force\" does nothing without -recordmonitor: recording with RecordArea"
+                    .to_string()
+            ]
+        );
     }
 }

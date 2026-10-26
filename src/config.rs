@@ -83,7 +83,7 @@ define_config! {
         coldwait: Option<u32> = value("ms"),
         /// GNOME backend, xvfb/xvnc engines: the desktop's Xwayland display that -clipboard xwayland relays selections through ("auto": the DISPLAY xwlbridge was started with)
         xwayland: Option<String> = value("display|auto"),
-        /// capture GNOME monitors with RecordMonitor (damage metadata) instead of RecordArea; only safe on mutter >= 51, where disabling a recorded monitor no longer crashes the session (mutter#2718)
+        /// capture GNOME monitors with RecordMonitor (damage metadata) instead of RecordArea; honoured on mutter >= 51 only: before 51 disabling a recorded monitor crashes the session (mutter#2718), so there (and when mutter's version can't be read) it is refused and RecordArea is used (XWLBRIDGE_RECORDMONITOR=force overrides that, for a mutter with the fix, mutter!5316)
         recordmonitor: bool = flag,
         /// don't bridge the PRIMARY selection (middle-click paste of selected text)
         noprimary: bool = flag,

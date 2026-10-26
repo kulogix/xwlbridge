@@ -110,7 +110,8 @@ RealVNC's system service holds 5900).
   connection notices, chat, file transfer) and its clipboard work on the GNOME
   desktop. Without it, RealVNC's clipboard does not work on the built-in engine.
 - **capture=area**: mutter older than 51 crashes when a monitor recorded with
-  RecordMonitor is disabled.
+  RecordMonitor is disabled. With `capture=monitor` on such a mutter the bridge
+  refuses RecordMonitor and records with RecordArea anyway (`doctor` warns).
 
 ## One RealVNC user-mode server per user
 
@@ -138,7 +139,7 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 | key | default | meaning |
 |---|---|---|
 | `engine` | `auto` | X server: `builtin` (no extra packages), `xvnc` (TigerVNC's Xvnc: every X extension, follows monitor changes), `xvfb`, `xwayland` (a rootful Xwayland on a private compositor: every X extension; the complete engine on RHEL 10); `auto` = xvnc if TigerVNC is installed, else builtin |
-| `capture` | `area` | `area` (RecordArea, safe everywhere) or `monitor` (RecordMonitor; mutter >= 51 only, older mutter crashes when a recorded monitor is disabled: [mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718)) |
+| `capture` | `area` | `area` (RecordArea, safe everywhere) or `monitor` (RecordMonitor, damage hints from mutter; mutter >= 51 only: older mutter crashes when a recorded monitor is disabled ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718)), so there the bridge refuses it and falls back to RecordArea. `XWLBRIDGE_RECORDMONITOR=force` in the service's environment overrides that, for a distribution's mutter with the fix, mutter!5316) |
 | `uidisplay` | `auto` | where RealVNC's windows appear: `auto` = the GNOME desktop (Xwayland), `none` = hidden (engine `xvnc`/`xvfb` only), or an X display |
 | `rfb_port` | `5900` | TCP port (`-RfbPort`); `realvnc` or empty = RealVNC's own `RfbPort` setting |
 | `server` | `vncserver-x11` | the RealVNC Server program |
