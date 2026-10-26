@@ -114,7 +114,9 @@ if [ "$MODE" != off ]; then
     check "-nodecorations: no _NET_FRAME_EXTENTS" "$(X extents $L)" none
   fi
   check "the same frame around xeyes" "$(frame_of xeyes $E)" "$FM,$FH"
-  # where the client asked (USPosition) is where its content opens: the frame goes around it
+  # The bridge's rule today: where the client asks (USPosition here, its own moves below) is where its content
+  # goes, and the frame goes around it. GNOME's own Xwayland puts the frame there instead (ICCCM win_gravity,
+  # NorthWest; mutter's adjust_for_gravity in window-x11.c): a fix for that changes these expectations (fr, ct).
   check "USPosition: xlogo opens at 50,100" "$(xpos $L) $(dpos xlogo)" "50,100 $(fr 50 100)"
   check "xeyes: X follows GNOME's placement" "$(xpos $E)" "$(dct xeyes)"
   X animate $L 300 200 0 0 10; sleep 1
