@@ -52,3 +52,10 @@ inside your own desktop session). Besides the window extension's (see [extension
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
   ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
   `xset s default` must restore 0/0 (13 checks).
+- `run_reverse_keymap.sh BRIDGE [xvnc|xvfb|xwayland] [de|fr]`: non-US layouts in shown windows against GNOME's own
+  Xwayland in the same session. A person's keys (a RemoteDesktop session of the test's own, so mutter's keymap
+  applies) go to `xev` and to a GTK 3 entry on Xwayland and then on the bridge's display: every KeyPress (state,
+  keycode, keysym, composed text) and the entry's text must equal Xwayland's, for the y/z or a/q swap, AltGr,
+  umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
+  keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
+  reaches a running `xev` and GTK entry (20 checks).
