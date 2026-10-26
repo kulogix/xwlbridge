@@ -111,8 +111,10 @@ mod keymap;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
-// and the compositor's globals.
+// the compositor's globals,
 mod registry;
+// and the rules of mutter's that the shown windows' surfaces keep.
+mod surfaces;
 
 /// The master device the desktop's input on shown windows (or a proxy's)
 /// goes through.
@@ -437,6 +439,20 @@ fn popup_anchor(dx: i32, dy: i32, pw: u16, ph: u16) -> ((i32, i32), (i32, i32)) 
     let ax = dx.clamp(0, (pw as i32 - 1).max(0));
     let ay = dy.clamp(0, (ph as i32 - 1).max(0));
     ((ax, ay), (dx - ax, dy - ay))
+}
+
+/// Where a popup whose X outer corner is at `at` lands on its parent's
+/// surface (logical pixels), for a parent whose content's X origin is
+/// `origin` and whose content begins at `content` in its surface: the
+/// positioner `show_popup` makes asks for `popup_anchor`'s anchor plus its
+/// offset from the content origin, which is this point. mutter's popup
+/// check (`surfaces::popup_touches_parent`) is made on it.
+fn popup_rel(content: (i32, i32), origin: (i32, i32), at: (i32, i32), scale: i32) -> (i32, i32) {
+    let s = scale.max(1);
+    (
+        content.0 + (at.0 - origin.0) / s,
+        content.1 + (at.1 - origin.1) / s,
+    )
 }
 
 /// Named X pixmaps include the border: their shown origin is one border
@@ -1188,6 +1204,9 @@ enum Role {
     Popup {
         popup: xdg_popup::XdgPopup,
         parent: Window,
+        /// Where it is on the parent's surface (logical): as asked, then as
+        /// the compositor's configure places it (`surfaces::popup_touches_parent`).
+        at: (i32, i32),
     },
     /// `-showscreen`: the whole X screen.
     Screen {
@@ -1767,6 +1786,10 @@ struct State {
     atoms: Atoms,
     resource_mask: u32,
     compositor: Option<wl_compositor::WlCompositor>,
+    /// The compositor announces `gtk_shell1`: it is mutter (or a fork).
+    gtk_shell: bool,
+    /// Every wl_surface of ours is numbered at least this (`surfaces`; 0: any).
+    surface_floor: u32,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -1804,6 +1827,10 @@ struct State {
     /// Override-redirect windows the compositor dismissed: not shown again
     /// until they are mapped again.
     dismissed: Vec<Window>,
+    /// The popups that `hide`s under way took (a window's popups go with
+    /// it), whose X windows may still be up: shown again, on another parent,
+    /// once the outermost one is done.
+    rehome: surfaces::Rehome,
     /// `-showscreen`'s canvas (the screen itself is `windows[root]`).
     canvas: Option<Canvas>,
     /// The shown window under the desktop's pointer / with keyboard focus.
@@ -2057,6 +2084,8 @@ fn run(
         atoms,
         resource_mask,
         compositor: None,
+        gtk_shell: false,
+        surface_floor: 0,
         subcompositor: None,
         shm: None,
         wm_base: None,
@@ -2080,6 +2109,7 @@ fn run(
         popups: Vec::new(),
         adopted: Vec::new(),
         dismissed: Vec::new(),
+        rehome: surfaces::Rehome::default(),
         canvas: None,
         pointer_on: None,
         keyboard_on: None,
@@ -2163,6 +2193,17 @@ fn run(
             "the compositor lacks wl_compositor, wl_subcompositor, wl_shm or xdg_wm_base".into(),
         );
     }
+    // mutter may hand a new surface of ours to its own Xwayland (`surfaces`)
+    state.surface_floor = surfaces::surface_floor(
+        state.gtk_shell,
+        std::env::var("XWLBRIDGE_SURFACE_ID_FLOOR").ok().as_deref(),
+    );
+    if state.surface_floor > 0 {
+        crate::vlog!(
+            "-showwindows: our surfaces are numbered from {} (mutter's Xwayland surface association)",
+            state.surface_floor
+        );
+    }
     crate::log!(
         "-showwindows: showing the engine display's {} on the desktop (reverse master {:?}; pointer lock {}, viewporter {}, fractional scale {}, toplevel tags {})",
         if screen_mode {
@@ -2200,7 +2241,9 @@ fn run(
         Err(e) => crate::warning!("-showwindows: can't publish HiDPI settings: {e}"),
     }
     if let Some(c) = state.compositor.as_ref() {
-        let surface = c.create_surface(&qh, 0);
+        // user data 0: no window's (the pointer ignores it)
+        let none: Window = 0;
+        let surface = surfaces::create_surface(c, &qh, none, state.surface_floor);
         state.cursor = Some(CursorImage {
             surface,
             buffer: None,
@@ -2416,7 +2459,8 @@ impl State {
     ) -> Option<Chrome> {
         let sub = self.subcompositor.as_ref()?;
         let compositor = self.compositor.as_ref()?;
-        let surface = compositor.create_surface(qh, Target::Header(w));
+        let surface =
+            surfaces::create_surface(compositor, qh, Target::Header(w), self.surface_floor);
         let subsurface = sub.get_subsurface(&surface, parent, qh, ());
         subsurface.set_position(0, 0);
         // the header repaints on its own (title, focus, settings), so its
@@ -2449,7 +2493,8 @@ impl State {
         // SHADOW_PAD px outside the window geometry, which is visual only
         // (empty input region), exactly where GNOME clips pointer input.  It
         // is painted once per size/focus/scheme change, never per frame.
-        let shadow_surface = compositor.create_surface(qh, Target::Shadow(w));
+        let shadow_surface =
+            surfaces::create_surface(compositor, qh, Target::Shadow(w), self.surface_floor);
         let shadow_subsurface = sub.get_subsurface(&shadow_surface, parent, qh, ());
         shadow_subsurface.set_position(-decor::SHADOW_PAD, -decor::SHADOW_PAD);
         shadow_subsurface.set_desync();
@@ -3353,7 +3398,7 @@ impl State {
         }
         let compositor = self.compositor.clone().expect("checked at start");
         let wm_base = self.wm_base.clone().expect("checked at start");
-        let surface = compositor.create_surface(qh, w);
+        let surface = surfaces::create_surface(&compositor, qh, w, self.surface_floor);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
         let toplevel = xdg_surface.get_toplevel(qh, w);
         let viewport = self
@@ -3706,10 +3751,93 @@ impl State {
         }
     }
 
+    /// The logical size of `s`'s main surface: content and frame, or the
+    /// content alone (unframed, maximised, fullscreen), as `try_paint` sets
+    /// its viewport destination.
+    fn surface_logical(&self, s: &Shown) -> (i32, i32) {
+        if s.frame.is_framed() {
+            let (sx, sy) = self.surface_x(s.frame, (s.width, s.height));
+            self.logical_size(i32::from(sx), i32::from(sy))
+        } else {
+            self.logical_size(i32::from(s.width), i32::from(s.height))
+        }
+    }
+
+    /// Where an override-redirect window at `at` (X, outer corner) of outer
+    /// size `size` would be on `parent`'s surface (logical) as a popup of it
+    /// whose content origin is `origin` (X), if mutter keeps it there
+    /// (`surfaces::popup_touches_parent`); None if mutter would dismiss it.
+    fn popup_on(
+        &self,
+        parent: Window,
+        origin: (i32, i32),
+        at: (i32, i32),
+        size: (u16, u16),
+    ) -> Option<(i32, i32)> {
+        let p = self.windows.get(&parent)?;
+        let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+        // as `show_popup` gives it to the positioner: from the content
+        // origin, which is the frame's offset into the surface
+        let rel = popup_rel(p.frame.content_origin(), origin, at, scale);
+        // a fullscreen game's presentation is the monitor: no rule to keep
+        if p.present.is_some() {
+            return Some(rel);
+        }
+        let (lw, lh) = self.logical_size(i32::from(size.0), i32::from(size.1));
+        surfaces::popup_touches_parent((rel.0, rel.1, lw, lh), self.surface_logical(p))
+            .then_some(rel)
+    }
+
+    /// The shown popups that `w`'s new size (a popup's own, or its parent's)
+    /// leaves touching no part of their parent go before their next commit,
+    /// which mutter would answer by dismissing them (fatal for a popup with
+    /// popups of its own, `surfaces`); each is shown again on a window of its
+    /// client that it touches, if there is one.
+    fn keep_popups_on(&mut self, w: Window, qh: &QueueHandle<State>) {
+        let gone: Vec<Window> = self
+            .popups
+            .iter()
+            .copied()
+            .filter(|p| {
+                let Some(s) = self.windows.get(p) else {
+                    return false;
+                };
+                let Role::Popup { parent, at, .. } = s.role else {
+                    return false;
+                };
+                if *p != w && parent != w {
+                    return false;
+                }
+                let Some(ps) = self.windows.get(&parent) else {
+                    return false;
+                };
+                if ps.present.is_some() {
+                    return false;
+                }
+                let (lw, lh) = self.logical_size(i32::from(s.width), i32::from(s.height));
+                !surfaces::popup_touches_parent((at.0, at.1, lw, lh), self.surface_logical(ps))
+            })
+            .collect();
+        for p in gone {
+            if !self.windows.contains_key(&p) {
+                continue; // went with a popup it was on
+            }
+            crate::vlog!(
+                "-showwindows: popup {p:#x} touches no part of its parent any more: shown again where it fits"
+            );
+            // shown again before the popups that were on it
+            self.rehome.begin();
+            self.hide(p, qh);
+            let again = self.rehome.end([p]);
+            self.show_again(again, qh);
+        }
+    }
+
     /// An override-redirect window (menu, tooltip, combo list) as an
     /// xdg_popup on a shown window of the same client: the last popup it has
     /// up (a submenu), else its window under the pointer or with the
-    /// keyboard, else its transient parent, else any of its windows.
+    /// keyboard, else its transient parent, else its other popups or any of
+    /// its windows; the first of them it touches, where mutter keeps it.
     fn show_popup(&mut self, w: Window, qh: &QueueHandle<State>) -> Result<(), AnyError> {
         // toolkits' invisible helpers (GTK's drag-and-drop IPC window: 1x1 at
         // -99,-99) are not popups: the compositor dismisses such a popup, and
@@ -3735,37 +3863,75 @@ impl State {
             return Ok(());
         }
         let client = self.client_of(w);
-        let mine = |s: &&Window, windows: &HashMap<Window, Shown>| {
+        let mine = |s: &Window, windows: &HashMap<Window, Shown>| {
             windows
-                .get(*s)
+                .get(s)
                 .is_some_and(|sh| sh.client == client && sh.frames > 0)
         };
-        let parent = self
+        // in this order: the last popup it has up (a submenu), its window
+        // under the pointer or with the keyboard, its transient parent, its
+        // other popups (newest first) and its windows
+        let mut toplevels: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
+            .map(|(w, _)| *w)
+            .collect();
+        toplevels.sort_unstable();
+        let own_popups: Vec<Window> = self
             .popups
             .iter()
             .rev()
-            .find(|p| mine(p, &self.windows))
+            .filter(|p| mine(p, &self.windows))
             .copied()
-            .or_else(|| self.pointer_on.filter(|p| mine(&p, &self.windows)))
-            .or_else(|| self.keyboard_on.filter(|p| mine(&p, &self.windows)))
-            .or_else(|| self.transient_for(w).filter(|p| mine(&p, &self.windows)))
-            .or_else(|| {
-                self.windows
-                    .iter()
-                    .filter(|(_, s)| {
-                        s.client == client && s.frames > 0 && matches!(s.role, Role::Toplevel(_))
-                    })
-                    .map(|(w, _)| *w)
-                    .min()
-            });
-        let Some(parent) = parent else {
+            .collect();
+        let mut candidates: Vec<Window> = Vec::new();
+        for c in own_popups
+            .first()
+            .copied()
+            .into_iter()
+            .chain(self.pointer_on)
+            .chain(self.keyboard_on)
+            .chain(self.transient_for(w))
+            .chain(own_popups.iter().skip(1).copied())
+            .chain(toplevels)
+        {
+            if c != w && mine(&c, &self.windows) && !candidates.contains(&c) {
+                candidates.push(c);
+            }
+        }
+        if candidates.is_empty() {
             crate::vlog!(
                 "-showwindows: {w:#x} is override-redirect with no shown window of its client: not shown"
             );
             return Ok(());
+        }
+        // mutter dismisses a popup that touches no part of its parent, and
+        // a popup made on a dismissed one ends the connection
+        // (`surfaces::popup_touches_parent`): only a window it touches is
+        // its parent
+        let at = (i32::from(g.x), i32::from(g.y));
+        let size = (g.width + 2 * g.border_width, g.height + 2 * g.border_width);
+        let mut parent = None;
+        for c in candidates {
+            // (a candidate whose X window is already gone is no parent)
+            let Ok(origin) = self.shown_origin(c) else {
+                continue;
+            };
+            if let Some(rel) = self.popup_on(c, origin, at, size) {
+                parent = Some((c, origin, rel));
+                break;
+            }
+        }
+        let Some((parent, origin, rel)) = parent else {
+            crate::vlog!(
+                "-showwindows: {w:#x} (override-redirect, {gw}x{gh}+{}+{}) touches no shown window of its client: not shown",
+                g.x,
+                g.y
+            );
+            return Ok(());
         };
         let (x, y, width, height, depth, dmg, border) = self.watch(w)?;
-        let origin = self.shown_origin(parent)?;
         let p = self.windows.get(&parent).expect("found above");
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
@@ -3813,7 +3979,7 @@ impl State {
         // the desktop is clipped instead of misplaced.
         positioner.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::empty());
         let compositor = self.compositor.as_ref().expect("checked at start");
-        let surface = compositor.create_surface(qh, w);
+        let surface = surfaces::create_surface(compositor, qh, w, self.surface_floor);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
         let popup = xdg_surface.get_popup(Some(&p.xdg_surface), &positioner, qh, w);
         positioner.destroy();
@@ -3858,7 +4024,11 @@ impl State {
                 xdg_surface,
                 viewport,
                 fractional,
-                role: Role::Popup { popup, parent },
+                role: Role::Popup {
+                    popup,
+                    parent,
+                    at: rel,
+                },
                 configured: false,
                 buffers: None,
                 dirty: true,
@@ -3922,13 +4092,35 @@ impl State {
             .unwrap_or_else(|| "untyped".into())
     }
 
+    /// `w` is no longer shown, nor are the popups on it. Those whose X
+    /// windows are still up come back on another parent, but only once
+    /// every window this hide takes is gone: a popup shown again while its
+    /// old parent's own parent is still going would be put on that window,
+    /// whose destruction then leaves a popup under it ("destroyed popup not
+    /// top most popup", which ends the connection).
     fn hide(&mut self, w: Window, qh: &QueueHandle<State>) {
+        self.rehome.begin();
+        let back = self.hide_one(w, qh);
+        let again = self.rehome.end(back);
+        self.show_again(again, qh);
+    }
+
+    /// Shows the popups `hide`s took again (`surfaces::Rehome::end`: none
+    /// while a hide is under way), each where it fits.
+    fn show_again(&mut self, popups: Vec<Window>, qh: &QueueHandle<State>) {
+        for c in popups {
+            self.consider(c, qh);
+        }
+    }
+
+    /// `hide`'s work for `w` and the popups on it; the popups to show again.
+    fn hide_one(&mut self, w: Window, qh: &QueueHandle<State>) -> Vec<Window> {
         if self.screen_mode() {
             self.remove_member(w);
-            return;
+            return Vec::new();
         }
         if !self.windows.contains_key(&w) {
-            return;
+            return Vec::new();
         }
         // popups on it go first (xdg-shell: children before parents), and
         // come back on another parent if their X windows are still up
@@ -3943,7 +4135,7 @@ impl State {
             self.hide(*c, qh);
         }
         let Some(mut s) = self.windows.remove(&w) else {
-            return;
+            return children;
         };
         if let Some(p) = s.present.take() {
             destroy_present(p);
@@ -4008,9 +4200,7 @@ impl State {
                 "-showwindows: {w:#x} had the keyboard and went away: focus back to its parent {p:#x}"
             );
         }
-        for c in children {
-            self.consider(c, qh);
-        }
+        children
     }
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
@@ -4154,6 +4344,9 @@ impl State {
                             let _ = self.x.free_pixmap(p);
                         }
                         s.dirty = true;
+                        // before the commit of the new size (a popup's, or
+                        // its parent's) that mutter would check
+                        self.keep_popups_on(e.window, qh);
                         self.paint(e.window);
                     }
                 }
@@ -4402,6 +4595,8 @@ impl State {
                 self.set_net_wm_state(w, maximized, fullscreen);
                 self.publish_frame_extents(w);
                 self.update_header(w);
+                // the frame came or went: its popups' parent surface changed
+                self.keep_popups_on(w, qh);
             }
         }
         for w in std::mem::take(&mut self.popup_done) {
@@ -4468,6 +4663,26 @@ impl State {
 
     /// Apply a popup configure before any later pointer event in this batch.
     fn place_popup(&mut self, w: Window, px: i32, py: i32) {
+        // where the compositor put it on the parent's surface: the
+        // configure is relative to the parent's window geometry
+        let geometry = self
+            .windows
+            .get(&w)
+            .and_then(|s| match s.role {
+                Role::Popup { parent, .. } => self.windows.get(&parent),
+                _ => None,
+            })
+            .map(|p| (p.window_geometry.0, p.window_geometry.1));
+        if let (
+            Some((gx, gy)),
+            Some(Shown {
+                role: Role::Popup { at, .. },
+                ..
+            }),
+        ) = (geometry, self.windows.get_mut(&w))
+        {
+            *at = (gx + px, gy + py);
+        }
         if let Some(s) = self.windows.get(&w)
             && let Role::Popup { parent, .. } = s.role
             && let Ok(origin) = self.shown_origin(parent)
@@ -5086,7 +5301,7 @@ impl State {
             let Some(subcompositor) = self.subcompositor.as_ref() else {
                 return;
             };
-            let child = compositor.create_surface(qh, w);
+            let child = surfaces::create_surface(compositor, qh, w, self.surface_floor);
             let subsurface = subcompositor.get_subsurface(&child, &parent, qh, ());
             if sync {
                 subsurface.set_sync();
@@ -7274,7 +7489,7 @@ impl State {
         });
         let compositor = self.compositor.as_ref().expect("checked at start");
         let wm_base = self.wm_base.as_ref().expect("checked at start");
-        let surface = compositor.create_surface(qh, self.root);
+        let surface = surfaces::create_surface(compositor, qh, self.root, self.surface_floor);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, self.root);
         let toplevel = xdg_surface.get_toplevel(qh, self.root);
         self.tag(&toplevel, self.root);
@@ -8922,6 +9137,40 @@ mod tests {
         assert_eq!(focus_actions(true, &[], take), (true, false));
         // A No Input window must not steal focus from its typing target.
         assert_eq!(focus_actions(false, &[], take), (false, false));
+    }
+
+    #[test]
+    fn a_popup_is_checked_where_its_positioner_puts_it() {
+        // show_popup's positioner: anchor rect at (ax + fx - gx, ay + fy -
+        // gy) of the parent's window geometry, which the compositor places
+        // at (gx, gy) of its surface, plus the offset; popup_on checks
+        // mutter's rule at popup_rel, so both must be the same point
+        let origin = (100, 80);
+        for scale in [1, 2, 3] {
+            for (fx, fy) in [(0, 0), (6, 46), (12, 92)] {
+                for at in [
+                    (-300, -50),
+                    (5, 7),
+                    (99, 79),
+                    (100, 80),
+                    (1000, 2000),
+                    (-1, 3),
+                ] {
+                    let (dx, dy) = ((at.0 - origin.0) / scale, (at.1 - origin.1) / scale);
+                    let ((ax, ay), (ox, oy)) = popup_anchor(dx, dy, 200, 100);
+                    for (gx, gy) in [(0, 0), (fx, fy)] {
+                        let placed = ((ax + fx - gx) + ox + gx, (ay + fy - gy) + oy + gy);
+                        assert_eq!(
+                            popup_rel((fx, fy), origin, at, scale),
+                            placed,
+                            "scale {scale}, content at {fx},{fy}, popup at {at:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // a nonsensical scale is 1, as everywhere else
+        assert_eq!(popup_rel((6, 46), (0, 0), (10, 10), 0), (16, 56));
     }
 
     #[test]

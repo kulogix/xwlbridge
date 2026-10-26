@@ -77,3 +77,14 @@ inside your own desktop session). Besides the window extension's (see [extension
   drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
   `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
   DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.
+- `run_role_cycles.sh BRIDGE [xwayland|xvnc|xvfb]`: the surface roles of shown windows. `CYCLES` (default 500)
+  maps and unmaps, after random delays (`SEED`), of new clients' top-levels (which reuse the last one's XID), framed
+  and unframed ones, a top-level unmapped and mapped again, its decorations flipped while unmapped, dialogs,
+  override-redirect menus and submenus (also placed where the window was before the desktop placed it), a menu and
+  submenu that the window shrinks away from, and map/unmap/map bursts.
+  `REF=n` runs the same cycles at the same time in n clients on the shell's own Xwayland, whose windows' surfaces are
+  then made while the bridge's are (mutter's Xwayland surface association). No Wayland protocol error, no stop of the
+  window thread, the main window and a window mapped after all cycles on the desktop, and the shell still running
+  (8 checks). `XWLBRIDGE_SURFACE_ID_FLOOR=0` turns the bridge's surface numbering off, to see the error it prevents.
+  The shell runs under gdb where gdb is installed (`GDB=0` turns it off): a crash of the shell leaves a backtrace in
+  its log instead of a core dump on the host.
