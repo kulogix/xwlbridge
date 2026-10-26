@@ -214,20 +214,6 @@ impl fmt::Display for WmClass {
     }
 }
 
-/// Which active keyboard grabs are granted: mutter's policy (the default,
-/// native), or every one the deny rules do not exclude (the opt-in for apps
-/// that would announce themselves on GNOME's Xwayland but cannot on Xvfb or
-/// Xvnc, and for VM viewers mutter does not list).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Mode {
-    #[default]
-    Mutter,
-    // (no option sets it yet: the grab lifecycle that carries grants out
-    // comes with it)
-    #[cfg_attr(not(test), allow(dead_code))]
-    All,
-}
-
 /// What mutter decides for an active keyboard grab, and why.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
@@ -237,8 +223,6 @@ pub enum Verdict {
     MayGrab,
     /// res_name or res_class matches this allow rule.
     Allowed(String),
-    /// [`Mode::All`], for a grab mutter would not grant.
-    All,
     /// None of these: the grab stays inside X, and the desktop keeps its
     /// shortcuts.
     NotGranted,
@@ -256,15 +240,14 @@ impl fmt::Display for Verdict {
             Verdict::Denied(p) => write!(f, "denied by the rule '!{p}'"),
             Verdict::MayGrab => write!(f, "granted: the window announced it"),
             Verdict::Allowed(p) => write!(f, "granted by the rule '{p}'"),
-            Verdict::All => write!(f, "granted: every grab is"),
             Verdict::NotGranted => write!(f, "not granted: no rule allows it"),
         }
     }
 }
 
 /// `meta_xwayland_grab_is_granted`: deny rules first, then the window's
-/// announcement, then allow rules ([`Mode::All`] grants what is left).
-pub fn verdict(rules: &Rules, class: &WmClass, may_grab: bool, mode: Mode) -> Verdict {
+/// announcement, then allow rules.
+pub fn verdict(rules: &Rules, class: &WmClass, may_grab: bool) -> Verdict {
     if let Some(p) = Rules::find(&rules.deny, class) {
         return Verdict::Denied(p.as_str().to_owned());
     }
@@ -274,23 +257,23 @@ pub fn verdict(rules: &Rules, class: &WmClass, may_grab: bool, mode: Mode) -> Ve
     if let Some(p) = Rules::find(&rules.allow, class) {
         return Verdict::Allowed(p.as_str().to_owned());
     }
-    match mode {
-        Mode::All => Verdict::All,
-        Mode::Mutter => Verdict::NotGranted,
-    }
+    Verdict::NotGranted
 }
+
+/// The size of Xlib's `long`, the type of `XClientMessageEvent`'s `data.l`,
+/// on this host, which is mutter's (8 bytes on 64-bit hosts, 4 on 32-bit).
+const XLIB_LONG: usize = std::mem::size_of::<std::ffi::c_long>();
 
 /// What a `_XWAYLAND_MAY_GRAB_KEYBOARD` ClientMessage says, as mutter reads
 /// it (`src/x11/events.c`: `data.l[0] != 0`, through Xlib's
-/// `XClientMessageEvent` on a 64-bit host, where `long` is 8 bytes):
-/// format 32: its first value; format 8 or 16: its first 8 bytes, which
-/// `l[0]` overlays; any other format: nothing (Xlib leaves the data unset,
-/// so the message is ignored). mutter checks neither the format nor the
-/// rest of the data.
+/// `XClientMessageEvent`): format 32: its first value; format 8 or 16: its
+/// first `sizeof(long)` bytes (8 on a 64-bit host), which `l[0]` overlays;
+/// any other format: nothing (Xlib leaves the data unset, so the message is
+/// ignored). mutter checks neither the format nor the rest of the data.
 pub fn may_grab_value(format: u8, data: &[u8; 20]) -> Option<bool> {
     match format {
         32 => Some(data[..4].iter().any(|&b| b != 0)),
-        8 | 16 => Some(data[..8].iter().any(|&b| b != 0)),
+        8 | 16 => Some(data[..XLIB_LONG].iter().any(|&b| b != 0)),
         _ => None,
     }
 }
@@ -526,17 +509,12 @@ mod tests {
         assert_eq!(r.denied().count(), 0);
         // remote-viewer's WM_CLASS is "remote-viewer", "Remote-viewer": the
         // instance matches
-        let v = verdict(
-            &r,
-            &class("remote-viewer", "Remote-viewer"),
-            false,
-            Mode::Mutter,
-        );
+        let v = verdict(&r, &class("remote-viewer", "Remote-viewer"), false);
         assert_eq!(v, Verdict::Allowed("remote-viewer".into()));
         assert!(v.granted());
         // Xephyr's class is "Xephyr"; its instance is the program's name
         assert_eq!(
-            verdict(&r, &class("xephyr-1", "Xephyr"), false, Mode::Mutter),
+            verdict(&r, &class("xephyr-1", "Xephyr"), false),
             Verdict::Allowed("Xephyr".into())
         );
         // case-sensitive, whole string
@@ -547,7 +525,7 @@ mod tests {
             class("my-remote-viewer", "x"),
             class("", ""),
         ] {
-            let v = verdict(&r, &c, false, Mode::Mutter);
+            let v = verdict(&r, &c, false);
             assert_eq!(v, Verdict::NotGranted, "{c}");
             assert!(!v.granted());
         }
@@ -568,7 +546,6 @@ mod tests {
                 "granted by the rule 'vm?are'",
                 true,
             ),
-            (Verdict::All, "granted: every grab is", true),
             (Verdict::NotGranted, "not granted: no rule allows it", false),
         ] {
             assert_eq!((v.to_string().as_str(), v.granted()), (text, granted));
@@ -580,24 +557,21 @@ mod tests {
         let r = rules(&["!remote-viewer", "!Wine*"]);
         let viewer = class("remote-viewer", "Remote-viewer");
         assert_eq!(
-            verdict(&r, &viewer, false, Mode::Mutter),
+            verdict(&r, &viewer, false),
             Verdict::Denied("remote-viewer".into())
         );
         assert_eq!(
-            verdict(&r, &viewer, true, Mode::Mutter),
+            verdict(&r, &viewer, true),
             Verdict::Denied("remote-viewer".into())
         );
         // a deny rule on the class denies the instance too
         let game = class("game.exe", "Wine-game");
-        assert_eq!(
-            verdict(&r, &game, true, Mode::All),
-            Verdict::Denied("Wine*".into())
-        );
-        assert!(!verdict(&r, &game, true, Mode::All).granted());
+        assert_eq!(verdict(&r, &game, true), Verdict::Denied("Wine*".into()));
+        assert!(!verdict(&r, &game, true).granted());
         // and the other way round
         let r = rules(&["!steam_app_*"]);
         assert_eq!(
-            verdict(&r, &class("steam_app_570", "dota2"), true, Mode::Mutter),
+            verdict(&r, &class("steam_app_570", "dota2"), true),
             Verdict::Denied("steam_app_*".into())
         );
     }
@@ -606,12 +580,12 @@ mod tests {
     fn an_announcing_window_is_granted_without_any_rule() {
         let r = rules(&[]);
         let sdl = class("game", "Game");
-        assert_eq!(verdict(&r, &sdl, true, Mode::Mutter), Verdict::MayGrab);
-        assert!(verdict(&r, &sdl, true, Mode::Mutter).granted());
-        assert_eq!(verdict(&r, &sdl, false, Mode::Mutter), Verdict::NotGranted);
+        assert_eq!(verdict(&r, &sdl, true), Verdict::MayGrab);
+        assert!(verdict(&r, &sdl, true).granted());
+        assert_eq!(verdict(&r, &sdl, false), Verdict::NotGranted);
         // the announcement comes before the allow list
         assert_eq!(
-            verdict(&r, &class("vncviewer", "Vncviewer"), true, Mode::Mutter),
+            verdict(&r, &class("vncviewer", "Vncviewer"), true),
             Verdict::MayGrab
         );
     }
@@ -620,26 +594,21 @@ mod tests {
     fn user_rules_add_to_the_system_list_with_wildcards() {
         let r = rules(&["VirtualBox*", "vm?are", "*"]);
         assert_eq!(
-            verdict(
-                &r,
-                &class("VirtualBoxVM", "VirtualBox Machine"),
-                false,
-                Mode::Mutter
-            ),
+            verdict(&r, &class("VirtualBoxVM", "VirtualBox Machine"), false,),
             Verdict::Allowed("VirtualBox*".into())
         );
         assert_eq!(
-            verdict(&r, &class("vmware", "Vmware"), false, Mode::Mutter),
+            verdict(&r, &class("vmware", "Vmware"), false),
             Verdict::Allowed("vm?are".into())
         );
         // the system list's rules come first; '*' allows everything, a
         // window without WM_CLASS too
         assert_eq!(
-            verdict(&r, &class("xterm", "XTerm"), false, Mode::Mutter),
+            verdict(&r, &class("xterm", "XTerm"), false),
             Verdict::Allowed("*".into())
         );
         assert_eq!(
-            verdict(&r, &WmClass::default(), false, Mode::Mutter),
+            verdict(&r, &WmClass::default(), false),
             Verdict::Allowed("*".into())
         );
     }
@@ -652,31 +621,25 @@ mod tests {
         assert_eq!(r.denied().collect::<Vec<_>>(), ["!x"]);
         assert_eq!(r.allowed().skip(7).collect::<Vec<_>>(), ["", " sp ", "a,b"]);
         assert_eq!(
-            verdict(&r, &WmClass::default(), false, Mode::Mutter),
+            verdict(&r, &WmClass::default(), false),
             Verdict::Allowed(String::new())
         );
         assert_eq!(
-            verdict(&r, &class("!x", "X"), true, Mode::Mutter),
+            verdict(&r, &class("!x", "X"), true),
             Verdict::Denied("!x".into())
         );
+        assert_eq!(verdict(&r, &class("sp", "Sp"), false), Verdict::NotGranted);
         assert_eq!(
-            verdict(&r, &class("sp", "Sp"), false, Mode::Mutter),
-            Verdict::NotGranted
-        );
-        assert_eq!(
-            verdict(&r, &class(" sp ", "Sp"), false, Mode::Mutter),
+            verdict(&r, &class(" sp ", "Sp"), false),
             Verdict::Allowed(" sp ".into())
         );
         // a user entry with a comma is one pattern (only the system list is
         // split)
         assert_eq!(
-            verdict(&r, &class("a,b", "AB"), false, Mode::Mutter),
+            verdict(&r, &class("a,b", "AB"), false),
             Verdict::Allowed("a,b".into())
         );
-        assert_eq!(
-            verdict(&r, &class("a", "b"), false, Mode::Mutter),
-            Verdict::NotGranted
-        );
+        assert_eq!(verdict(&r, &class("a", "b"), false), Verdict::NotGranted);
     }
 
     #[test]
@@ -684,43 +647,15 @@ mod tests {
         // g_strsplit("", ",", -1) is an empty vector: no rule at all
         let r = Rules::new("", "test", vec![], "test");
         assert_eq!(r.allowed().count(), 0);
-        assert_eq!(
-            verdict(&r, &WmClass::default(), false, Mode::Mutter),
-            Verdict::NotGranted
-        );
+        assert_eq!(verdict(&r, &WmClass::default(), false), Verdict::NotGranted);
         // "a,,!b" has an empty entry (allowing a window without WM_CLASS)
         let r = Rules::new("a,,!b", "test", vec![], "test");
         assert_eq!(r.allowed().collect::<Vec<_>>(), ["a", ""]);
         assert_eq!(r.denied().collect::<Vec<_>>(), ["b"]);
         assert_eq!(
-            verdict(&r, &WmClass::default(), false, Mode::Mutter),
+            verdict(&r, &WmClass::default(), false),
             Verdict::Allowed(String::new())
         );
-    }
-
-    #[test]
-    fn mode_all_grants_what_mutter_would_not_but_keeps_deny_rules() {
-        let r = rules(&["!qemu-system-*"]);
-        let vbox = class("VirtualBoxVM", "VirtualBox Machine");
-        assert_eq!(verdict(&r, &vbox, false, Mode::Mutter), Verdict::NotGranted);
-        assert_eq!(verdict(&r, &vbox, false, Mode::All), Verdict::All);
-        assert!(verdict(&r, &vbox, false, Mode::All).granted());
-        // what mutter grants keeps its reason
-        assert_eq!(verdict(&r, &vbox, true, Mode::All), Verdict::MayGrab);
-        assert_eq!(
-            verdict(&r, &class("vncviewer", "Vncviewer"), false, Mode::All),
-            Verdict::Allowed("vncviewer".into())
-        );
-        assert_eq!(
-            verdict(
-                &r,
-                &class("qemu-system-x86_64", "Qemu-system-x86_64"),
-                false,
-                Mode::All
-            ),
-            Verdict::Denied("qemu-system-*".into())
-        );
-        assert_eq!(Mode::default(), Mode::Mutter);
     }
 
     #[test]
@@ -762,11 +697,11 @@ mod tests {
         // '?' is one character of the converted string
         let r = rules(&["caf?"]);
         assert_eq!(
-            verdict(&r, &p(b"caf\xe9\0X\0"), false, Mode::Mutter),
+            verdict(&r, &p(b"caf\xe9\0X\0"), false),
             Verdict::Allowed("caf?".into())
         );
         assert_eq!(
-            verdict(&r, &p("café\0X\0".as_bytes()), false, Mode::Mutter),
+            verdict(&r, &p("café\0X\0".as_bytes()), false),
             Verdict::NotGranted
         );
     }
@@ -787,11 +722,22 @@ mod tests {
         // only l[0]: the other values do not count
         assert_eq!(may_grab_value(32, &data(&[(4, 1), (19, 9)])), Some(false));
         assert_eq!(may_grab_value(32, &[0xff; 20]), Some(true));
-        // format 8 and 16: Xlib's 8-byte l[0] overlays the first 8 bytes
-        assert_eq!(may_grab_value(8, &data(&[(7, 1)])), Some(true));
-        assert_eq!(may_grab_value(8, &data(&[(8, 1)])), Some(false));
-        assert_eq!(may_grab_value(16, &data(&[(6, 2)])), Some(true));
+        // format 8 and 16: Xlib's l[0] overlays the first sizeof(long) bytes
+        // (8 on a 64-bit host, where run_grab_policy.sh measured mutter)
+        let long = std::mem::size_of::<std::ffi::c_long>();
+        assert!(long == 4 || long == 8);
+        assert_eq!(may_grab_value(8, &data(&[(long - 1, 1)])), Some(true));
+        assert_eq!(may_grab_value(8, &data(&[(long, 1)])), Some(false));
+        assert_eq!(may_grab_value(16, &data(&[(long - 2, 2)])), Some(true));
+        assert_eq!(may_grab_value(16, &data(&[(long, 2)])), Some(false));
+        assert_eq!(may_grab_value(8, &data(&[(3, 1)])), Some(true));
         assert_eq!(may_grab_value(16, &data(&[(9, 2)])), Some(false));
+        #[cfg(target_pointer_width = "64")]
+        {
+            assert_eq!(may_grab_value(8, &data(&[(7, 1)])), Some(true));
+            assert_eq!(may_grab_value(8, &data(&[(8, 1)])), Some(false));
+            assert_eq!(may_grab_value(16, &data(&[(6, 2)])), Some(true));
+        }
         // anything else: Xlib fills nothing in, the message is ignored
         assert_eq!(may_grab_value(0, &data(&[(0, 1)])), None);
         assert_eq!(may_grab_value(24, &data(&[(0, 1)])), None);

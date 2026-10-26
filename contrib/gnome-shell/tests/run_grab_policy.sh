@@ -132,8 +132,10 @@ case_ format8-byte9 N "not granted" --class-hex "$(hex 'game\0Game\0')" --announ
 case_ format16-byte7 G "granted: the window announced it" --class-hex "$(hex 'game\0Game\0')" --announce 16:7
 # where it is sent, and how long it lasts
 case_ before-map N "not granted" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --announce-before-map
-# (mutter sets a managed window's _NET_WM_USER_TIME_WINDOW aside for everything but its property changes)
+# (mutter sets a managed window's _NET_WM_USER_TIME_WINDOW aside for everything but its property changes: a child
+# here, the window itself at the end; a window mapped before another names it keeps its own messages)
 case_ user-time-window N "not granted" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --to-user-time-window
+case_ named-by-other G "granted: the window announced it" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --named-by-other
 case_ remapped N "not granted" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --remap
 # WM_CLASS as mutter reads it
 case_ no-wm-class N "not granted"
@@ -157,6 +159,9 @@ case_ deny-all N "denied by the rule '!*'" --class-hex "$(hex 'game\0Game\0')" -
 case_ deny-all-system N "denied by the rule '!*'" --class-hex "$H_VIEWER"
 rules "@as []"
 case_ back-to-system G "granted by the rule 'remote-viewer'" --class-hex "$H_VIEWER"
+# last, and at an XID of its own: after a window that is its own _NET_WM_USER_TIME_WINDOW, mutter grants nothing to a
+# later window with the same XID (measured)
+case_ self-user-time-window N "not granted" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --self-user-time-window --id-offset 32
 check "the bridge's window thread is still running" "$(grep -c -- '-showwindows: stopped\|panicked' "$OUT/bridge.log")" 0
 echo "run_grab_policy.sh ($ENGINE): $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ] || { echo "--- bridge log (grabs)"; grep -i 'grab' "$OUT/bridge.log" | cut -c1-300 | tail -30; }

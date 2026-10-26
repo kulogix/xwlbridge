@@ -34,17 +34,63 @@ impl State {
         self.set_may_grab(e.window, value);
     }
 
-    /// Records the announcement for the shown window `w`. Like mutter's
-    /// `xwayland-may-grab-keyboard` property it lives as long as the window
-    /// is shown (mutter's MetaWindow is managed), so it is gone once the
-    /// client unmaps the window. mutter takes it for the window the message
-    /// names (`handle_other_xevent`, `src/x11/events.c`) and nothing else:
-    /// not for a window it does not manage (one not mapped yet), not for a
-    /// managed window's `_NET_WM_USER_TIME_WINDOW` (set aside there for all
-    /// but its property changes; measured on GNOME 50.1: no grant), not for
-    /// the root. Neither does the bridge.
+    /// Records the announcement for the shown window `w`, as mutter takes it
+    /// (`handle_other_xevent`, `src/x11/events.c`): as the
+    /// `xwayland-may-grab-keyboard` property of the managed window the
+    /// message names, which lives as long as that window is managed (here:
+    /// shown; an unmap loses it). mutter drops the message
+    /// - for a window it does not manage (one not mapped yet, the root);
+    /// - for a managed window's `_NET_WM_USER_TIME_WINDOW`, which it sets
+    ///   aside for everything but its property changes: a child of the
+    ///   window, as GTK 3 and Qt have it (not a shown window here either),
+    ///   or the window itself (read here when the message comes; measured
+    ///   on GNOME 50.1: no grant).
+    ///
+    /// A shown window that another one names as its user-time window keeps
+    /// its own messages, as on GNOME's Xwayland when it was mapped first
+    /// (measured: granted); one named before it was mapped is not mapped
+    /// there at all.
     pub(super) fn set_may_grab(&mut self, w: Window, value: bool) {
-        let flag = if w == self.root {
+        let v = u8::from(value);
+        if self.may_grab_flag(w).is_none() {
+            crate::vlog!(
+                "-showwindows: {w:#x} _XWAYLAND_MAY_GRAB_KEYBOARD {v}: not a shown window, ignored"
+            );
+            return;
+        }
+        if read_user_time_window(&self.x, self.atoms.net_wm_user_time_window, w) == Some(w) {
+            crate::vlog!(
+                "-showwindows: {w:#x} _XWAYLAND_MAY_GRAB_KEYBOARD {v}: the window is its own _NET_WM_USER_TIME_WINDOW, which mutter sets aside, ignored"
+            );
+            return;
+        }
+        let Some(flag) = self.may_grab_flag(w) else {
+            return;
+        };
+        let was = flag.replace(value);
+        let Some((class, verdict)) = self.grab_verdict(w) else {
+            return;
+        };
+        let effect = effect(&verdict);
+        match was {
+            // the same again
+            Some(old) if old == value => crate::vlog!(
+                "-showwindows: {w:#x} ({class}) sets _XWAYLAND_MAY_GRAB_KEYBOARD {v} again; {effect} ({verdict})"
+            ),
+            // the first one, and the default it was
+            None if !value => crate::vlog!(
+                "-showwindows: {w:#x} ({class}) sets _XWAYLAND_MAY_GRAB_KEYBOARD {v}; {effect} ({verdict})"
+            ),
+            _ => crate::log!(
+                "-showwindows: {w:#x} ({class}) sets _XWAYLAND_MAY_GRAB_KEYBOARD {v}; {effect} ({verdict})"
+            ),
+        }
+    }
+
+    /// The announcement last recorded for the shown window `w` (None in it:
+    /// none yet); None: `w` is not shown.
+    fn may_grab_flag(&mut self, w: Window) -> Option<&mut Option<bool>> {
+        if w == self.root {
             None
         } else if let Some(s) = self.windows.get_mut(&w) {
             Some(&mut s.may_grab_keyboard)
@@ -53,29 +99,6 @@ impl State {
                 .as_mut()
                 .and_then(|c| c.members.get_mut(&w))
                 .map(|m| &mut m.may_grab_keyboard)
-        };
-        let Some(flag) = flag else {
-            crate::vlog!(
-                "-showwindows: {w:#x} _XWAYLAND_MAY_GRAB_KEYBOARD {}: not a shown window, ignored",
-                u8::from(value)
-            );
-            return;
-        };
-        let was = std::mem::replace(flag, value);
-        let Some((class, verdict)) = self.grab_verdict(w) else {
-            return;
-        };
-        let effect = effect(&verdict);
-        if was != value {
-            crate::log!(
-                "-showwindows: {w:#x} ({class}) announces keyboard grabs: _XWAYLAND_MAY_GRAB_KEYBOARD {}; {effect} ({verdict})",
-                u8::from(value)
-            );
-        } else {
-            crate::vlog!(
-                "-showwindows: {w:#x} announces keyboard grabs again: _XWAYLAND_MAY_GRAB_KEYBOARD {}; {effect} ({verdict})",
-                u8::from(value)
-            );
         }
     }
 
@@ -98,16 +121,9 @@ impl State {
     /// announcement, the rules in force), and the WM_CLASS it was decided
     /// on. None: `w` is not shown.
     pub(super) fn grab_verdict(&mut self, w: Window) -> Option<(WmClass, Verdict)> {
-        let may_grab = if w == self.root {
-            return None;
-        } else if let Some(s) = self.windows.get(&w) {
-            s.may_grab_keyboard
-        } else {
-            self.canvas.as_ref()?.members.get(&w)?.may_grab_keyboard
-        };
+        let may_grab = *self.may_grab_flag(w)? == Some(true);
         let class = read_wm_class(&self.x, w);
-        let mode = self.grab_mode;
-        let verdict = grabpolicy::verdict(self.grab_rules(), &class, may_grab, mode);
+        let verdict = grabpolicy::verdict(self.grab_rules(), &class, may_grab);
         Some((class, verdict))
     }
 
@@ -179,6 +195,21 @@ fn effect(v: &Verdict) -> &'static str {
     } else {
         "on GNOME's own Xwayland a keyboard grab of it would leave the desktop its shortcuts"
     }
+}
+
+/// `w`'s `_NET_WM_USER_TIME_WINDOW` (`atom`) as mutter reads it
+/// (`window_from_results`: type WINDOW, format 32, at least one value; the
+/// first). None: none, or not such a value.
+pub(super) fn read_user_time_window(x: &RustConnection, atom: u32, w: Window) -> Option<Window> {
+    let r = x
+        .get_property(false, w, atom, AtomEnum::WINDOW, 0, 1)
+        .ok()?
+        .reply()
+        .ok()?;
+    if r.type_ != u32::from(AtomEnum::WINDOW) || r.format != 32 {
+        return None;
+    }
+    r.value32()?.next()
 }
 
 /// `w`'s WM_CLASS as mutter reads it ([`WmClass::from_property`]).
@@ -293,6 +324,73 @@ mod tests {
         assert_eq!(read_wm_class(&us, w), class(&long, "C"));
         // a window that is gone
         assert_eq!(read_wm_class(&us, 0x7fff_fff0), WmClass::default());
+    }
+
+    #[test]
+    fn the_user_time_window_is_read_from_a_real_x_server_as_mutter_reads_it() {
+        let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let app = xvfb.connect();
+        let us = xvfb.connect();
+        let w = window(&app);
+        let utw = atom(&app, "_NET_WM_USER_TIME_WINDOW");
+        let set32 = |ty: u32, v: &[u32]| {
+            app.change_property32(PropMode::REPLACE, w, utw, ty, v)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        // none yet
+        assert_eq!(read_user_time_window(&us, utw, w), None);
+        // GTK 3's: a child
+        let child = app.generate_id().unwrap();
+        app.create_window(
+            0,
+            child,
+            w,
+            -1,
+            -1,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        set32(AtomEnum::WINDOW.into(), &[child]);
+        assert_eq!(read_user_time_window(&us, utw, w), Some(child));
+        // the window itself (what set_may_grab ignores)
+        set32(AtomEnum::WINDOW.into(), &[w]);
+        assert_eq!(read_user_time_window(&us, utw, w), Some(w));
+        // the first of several
+        set32(AtomEnum::WINDOW.into(), &[child, w]);
+        assert_eq!(read_user_time_window(&us, utw, w), Some(child));
+        // None is a value: no user-time window
+        set32(AtomEnum::WINDOW.into(), &[0]);
+        assert_eq!(read_user_time_window(&us, utw, w), Some(0));
+        // empty, a wrong type, a wrong format: not a value
+        set32(AtomEnum::WINDOW.into(), &[]);
+        assert_eq!(read_user_time_window(&us, utw, w), None);
+        set32(AtomEnum::CARDINAL.into(), &[w]);
+        assert_eq!(read_user_time_window(&us, utw, w), None);
+        app.change_property8(
+            PropMode::REPLACE,
+            w,
+            utw,
+            AtomEnum::WINDOW,
+            &w.to_ne_bytes(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        assert_eq!(read_user_time_window(&us, utw, w), None);
+        // a window that is gone
+        assert_eq!(read_user_time_window(&us, utw, 0x7fff_fff0), None);
     }
 
     #[test]

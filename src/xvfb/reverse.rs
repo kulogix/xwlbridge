@@ -966,6 +966,9 @@ struct Atoms {
     /// A client's announcement that its keyboard grabs may take the
     /// desktop's shortcuts (mutter's, SDL 3 sends it; `grabs`).
     xwayland_may_grab_keyboard: u32,
+    /// A window's user-time window, which mutter takes no announcement for
+    /// (`grabs`).
+    net_wm_user_time_window: u32,
 }
 
 /// A shown window's pixels: a memfd holding two frames, attached to the X
@@ -1389,10 +1392,11 @@ struct Shown {
     chrome: Option<Chrome>,
     /// The window geometry last set (`content` at the surface offset).
     window_geometry: (i32, i32, i32, i32),
-    /// The client announced that its keyboard grabs may take the desktop's
-    /// shortcuts (`_XWAYLAND_MAY_GRAB_KEYBOARD`; mutter's
-    /// `xwayland-may-grab-keyboard`, for as long as the window is shown).
-    may_grab_keyboard: bool,
+    /// The client's last `_XWAYLAND_MAY_GRAB_KEYBOARD` (true: its keyboard
+    /// grabs may take the desktop's shortcuts; mutter's
+    /// `xwayland-may-grab-keyboard`, for as long as the window is shown),
+    /// None before the first.
+    may_grab_keyboard: Option<bool>,
 }
 
 /// `-showscreen`: a window of the X screen, composited onto the canvas.
@@ -1409,7 +1413,7 @@ struct Member {
     override_redirect: bool,
     no_input: bool,
     /// As [`Shown::may_grab_keyboard`].
-    may_grab_keyboard: bool,
+    may_grab_keyboard: Option<bool>,
 }
 
 struct Canvas {
@@ -1975,10 +1979,9 @@ struct State {
     #[cfg(feature = "gnome")]
     settings_rx: Option<std::sync::mpsc::Receiver<decor_settings::Settings>>,
     /// mutter's rules for keyboard grabs (`grabpolicy`): the latest the
-    /// watcher sent, the watcher, and the policy.
+    /// watcher sent, and the watcher.
     grab_rules: Option<grabpolicy::Rules>,
     grab_rules_rx: Option<std::sync::mpsc::Receiver<grabpolicy::Rules>>,
-    grab_mode: grabpolicy::Mode,
     qh: QueueHandle<State>,
 }
 
@@ -2055,6 +2058,7 @@ fn run(
         net_frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
         net_request_frame_extents: atom(b"_NET_REQUEST_FRAME_EXTENTS")?,
         xwayland_may_grab_keyboard: atom(b"_XWAYLAND_MAY_GRAB_KEYBOARD")?,
+        net_wm_user_time_window: atom(b"_NET_WM_USER_TIME_WINDOW")?,
     };
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
@@ -2174,7 +2178,6 @@ fn run(
         settings_rx: None,
         grab_rules: None,
         grab_rules_rx: None,
-        grab_mode: grabpolicy::Mode::default(),
         qh: qh.clone(),
     };
     queue.roundtrip(&mut state)?;
@@ -3576,7 +3579,7 @@ impl State {
                 let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
                 (0, 0, lw, lh)
             },
-            may_grab_keyboard: false,
+            may_grab_keyboard: None,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -3919,7 +3922,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(width), i32::from(height)),
-                may_grab_keyboard: false,
+                may_grab_keyboard: None,
             },
         );
         self.popups.push(w);
@@ -7375,7 +7378,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(sw), i32::from(sh)),
-                may_grab_keyboard: false,
+                may_grab_keyboard: None,
             },
         );
         Ok(())
@@ -7493,7 +7496,7 @@ impl State {
                 picture: None,
                 override_redirect,
                 no_input,
-                may_grab_keyboard: false,
+                may_grab_keyboard: None,
             },
         );
         c.restacked = true;

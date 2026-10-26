@@ -4,10 +4,15 @@ keyboard grabs may take the desktop's shortcuts (the _XWAYLAND_MAY_GRAB_KEYBOARD
 root before XGrabKeyboard), then an active keyboard grab held for a second.
 
   grab_probe.py --title T --stop FILE [--class-hex HEX] [--class-type STRING|UTF8_STRING]
-                [--announce FORMAT:BYTE ...] [--announce-before-map] [--to-user-time-window] [--remap] [--grab]
+                [--announce FORMAT:BYTE ...] [--announce-before-map] [--to-user-time-window]
+                [--self-user-time-window] [--named-by-other] [--remap] [--grab] [--id-offset N]
 
 --announce 32:0 sends format 32 with byte 0 of the data set to 1 (l[0] = 1, as SDL does); 32:none sends all zero;
 8:5 sends format 8 with byte 5 set; 16:7 format 16 with byte 7 set. Several are sent in order.
+--to-user-time-window sends them to the window's _NET_WM_USER_TIME_WINDOW (an unmapped child, as GTK 3 has it);
+--self-user-time-window names the window itself as its _NET_WM_USER_TIME_WINDOW; --named-by-other maps a second
+toplevel, once the window is mapped, that names the window as its _NET_WM_USER_TIME_WINDOW. --id-offset N takes N
+resource ids first, so that the window's XID is the client's base + N.
 Prints "window 0x..." once mapped and "grab N" (the GrabKeyboard status) after the grab.
 SPDX-License-Identifier: MIT
 """
@@ -41,12 +46,17 @@ def main():
     ap.add_argument('--announce', action='append', default=[])
     ap.add_argument('--announce-before-map', action='store_true')
     ap.add_argument('--to-user-time-window', action='store_true')
+    ap.add_argument('--self-user-time-window', action='store_true')
+    ap.add_argument('--named-by-other', action='store_true')
     ap.add_argument('--remap', action='store_true')
     ap.add_argument('--grab', action='store_true')
+    ap.add_argument('--id-offset', type=int, default=0)
     a = ap.parse_args()
 
     d = display.Display()
     root = d.screen().root
+    for _ in range(a.id_offset):
+        root.create_pixmap(1, 1, d.screen().root_depth)
     w = root.create_window(40, 40, 320, 200, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask)
     w.set_wm_name(a.title)
@@ -59,6 +69,8 @@ def main():
         utw = w.create_window(-1, -1, 1, 1, 0, X.CopyFromParent, X.InputOutput, X.CopyFromParent)
         w.change_property(d.intern_atom('_NET_WM_USER_TIME_WINDOW'), Xatom.WINDOW, 32, [utw.id])
         target = utw
+    if a.self_user_time_window:
+        w.change_property(d.intern_atom('_NET_WM_USER_TIME_WINDOW'), Xatom.WINDOW, 32, [w.id])
     may = d.intern_atom('_XWAYLAND_MAY_GRAB_KEYBOARD')
 
     def announce(spec):
@@ -89,6 +101,19 @@ def main():
         return 1
     print(f'window {hex(w.id)}', flush=True)
     time.sleep(0.5)
+    if a.named_by_other:
+        other = root.create_window(400, 40, 200, 100, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
+                                   background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask)
+        other.set_wm_name(a.title + '-other')
+        other.change_property(Xatom.WM_CLASS, Xatom.STRING, 8, b'other\0Other\0')
+        other.change_property(d.intern_atom('_NET_WM_USER_TIME_WINDOW'), Xatom.WINDOW, 32, [w.id])
+        other.map()
+        d.sync()
+        if not wait_event(d, X.MapNotify, other):
+            print('other not mapped', flush=True)
+            return 1
+        print(f'other {hex(other.id)} names it as its user-time window', flush=True)
+        time.sleep(0.5)
     if not a.announce_before_map:
         for spec in a.announce:
             announce(spec)

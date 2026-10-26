@@ -17,56 +17,70 @@ const GET_TIMEOUT: Duration = Duration::from_secs(5);
 /// `gsettings get SCHEMA KEY`: the value in GVariant text form, or why
 /// there is none (no `gsettings`, no such schema, no answer in time).
 pub fn get(schema: &str, key: &str) -> Result<String, String> {
-    let mut child = Command::new("gsettings")
-        .args(["get", schema, key])
+    run("gsettings", &["get", schema, key], GET_TIMEOUT)
+}
+
+/// `program args`: what it printed (trimmed) when it succeeds in time;
+/// else what it printed on stderr, or how it ended.
+fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+    let what = || format!("{program} {}", args.join(" "));
+    let mut child = Command::new(program)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("can't run gsettings: {e}"))?;
-    // read while it runs: a value larger than the pipe would otherwise
-    // block it
-    let mut out = child.stdout.take().ok_or("no gsettings output")?;
-    let reader = std::thread::spawn(move || {
-        let mut v = Vec::new();
-        let _ = out.read_to_end(&mut v);
-        v
-    });
+        .map_err(|e| format!("can't run {program}: {e}"))?;
+    // read both while it runs: more than a pipe's worth on either would
+    // otherwise block it
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut v = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut v);
+            }
+            v
+        })
+    };
+    let out = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let err = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let start = Instant::now();
-    let status = loop {
+    let waited = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if start.elapsed() < GET_TIMEOUT => {
+            Ok(Some(status)) => break Ok(status),
+            Ok(None) if start.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(2));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = reader.join();
-                return Err(format!(
-                    "gsettings get {schema} {key} did not answer in {} s",
-                    GET_TIMEOUT.as_secs()
+                break Err(format!(
+                    "{} did not answer in {} ms",
+                    what(),
+                    timeout.as_millis()
                 ));
             }
-            Err(e) => return Err(format!("gsettings: {e}")),
+            Err(e) => break Err(format!("{}: {e}", what())),
         }
     };
-    let out = reader.join().unwrap_or_default();
+    if waited.is_err() {
+        // (no zombie, and the pipes close so the readers end)
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+    let status = waited?;
     if !status.success() {
-        let mut err = String::new();
-        if let Some(mut e) = child.stderr.take() {
-            let _ = e.read_to_string(&mut err);
-        }
+        let err = String::from_utf8_lossy(&err);
         let err = err.trim();
         return Err(if err.is_empty() {
-            format!("gsettings get {schema} {key}: {status}")
+            format!("{}: {status}", what())
         } else {
             err.to_owned()
         });
     }
     String::from_utf8(out)
         .map(|s| s.trim().to_owned())
-        .map_err(|_| "gsettings printed invalid UTF-8".to_owned())
+        .map_err(|_| format!("{program} printed invalid UTF-8"))
 }
 
 /// An `as` value as `g_variant_print` writes it (what `gsettings get`
@@ -176,44 +190,92 @@ fn schema_dirs_in(var: impl Fn(&str) -> Option<String>) -> Vec<PathBuf> {
 
 /// Calls `read` once, then again after every dconf change that covers the
 /// key at `path`, for as long as the session bus lasts and `read` returns
-/// true. The subscription comes first, so no change between it and the first
-/// read is missed. Without the session bus (or the gnome build, which has
-/// the D-Bus client): `read` once.
-pub fn follow(path: &str, mut read: impl FnMut() -> bool) {
+/// true. The first read comes before anything that may wait on the session
+/// bus; once subscribed, `read` runs again, so no change between the two is
+/// missed. Without the session bus, or in a build without the `gnome`
+/// feature (no D-Bus client): that first read alone.
+pub fn follow(path: &str, read: impl FnMut() -> bool) {
     #[cfg(feature = "gnome")]
-    if let Some(changes) = dconf_changes() {
-        if !read() {
-            return;
-        }
-        for (prefix, keys) in changes {
-            if notify_touches(&prefix, &keys, path) && !read() {
-                return;
-            }
-        }
-        return;
-    }
-    let _ = path;
-    read();
+    follow_with(path, read, dconf_changes);
+    #[cfg(not(feature = "gnome"))]
+    follow_with(path, read, |_| {
+        None::<std::iter::Empty<(String, Vec<String>)>>
+    });
 }
 
-/// dconf's `Notify` signals on the session bus (any database: GSettings
-/// subscribes to each writable one of its profile), as (prefix, changes).
+/// [`follow`] with `subscribe(dir)` for dconf's `Notify` signals (prefix,
+/// changes) of the key's directory, None when there are none to have.
+fn follow_with<I: Iterator<Item = (String, Vec<String>)>>(
+    path: &str,
+    mut read: impl FnMut() -> bool,
+    subscribe: impl FnOnce(&str) -> Option<I>,
+) {
+    if !read() {
+        return;
+    }
+    let Some(changes) = notify_dir(path).and_then(subscribe) else {
+        return;
+    };
+    if !read() {
+        return;
+    }
+    for (prefix, keys) in changes {
+        if notify_touches(&prefix, &keys, path) && !read() {
+            return;
+        }
+    }
+}
+
+/// The dconf directory holding the key at `path` (with its trailing `/`),
+/// the `arg0path` GSettings watches a schema's keys with; None for a path
+/// that a match rule could not quote.
+fn notify_dir(path: &str) -> Option<&str> {
+    let dir = &path[..=path.rfind('/')?];
+    (dir.starts_with('/') && !dir.contains(['\'', '\\', ','])).then_some(dir)
+}
+
+/// The match rule for dconf's `Notify` signals that may cover the keys in
+/// `dir`: any database (GSettings subscribes to each writable one of its
+/// profile), and an `arg0path` that the bus matches both ways, so a change
+/// of a key in `dir`, of `dir` itself or of a directory above it (`dconf
+/// reset -f`) is sent, and nothing else.
+#[cfg_attr(not(feature = "gnome"), allow(dead_code))]
+fn notify_rule(dir: &str) -> String {
+    format!("type='signal',interface='ca.desrt.dconf.Writer',member='Notify',arg0path='{dir}'")
+}
+
+/// dconf's `Notify` signals on the session bus that [`notify_rule`] lets
+/// through, as (prefix, changes).
 #[cfg(feature = "gnome")]
-fn dconf_changes() -> Option<impl Iterator<Item = (String, Vec<String>)>> {
+fn dconf_changes(dir: &str) -> Option<impl Iterator<Item = (String, Vec<String>)> + use<>> {
     use zbus::blocking::{Connection, MessageIterator};
     let conn = Connection::session().ok()?;
-    let rule = zbus::MatchRule::builder()
-        .msg_type(zbus::message::Type::Signal)
-        .interface("ca.desrt.dconf.Writer")
-        .ok()?
-        .member("Notify")
-        .ok()?
-        .build();
-    let iter = MessageIterator::for_match_rule(rule, &conn, None).ok()?;
+    // everything the bus sends this connection, from before the match is
+    // added on, so no Notify after it is missed (the rule is the only one,
+    // so the bus sends little else)
+    let iter = MessageIterator::from(&conn);
+    // the rule as text: zbus's MatchRule takes an arg0path only as an object
+    // path (no trailing '/') and compares it with the argument as one, while
+    // dconf's prefix is a string
+    conn.call_method(
+        Some("org.freedesktop.DBus"),
+        "/org/freedesktop/DBus",
+        Some("org.freedesktop.DBus"),
+        "AddMatch",
+        &(notify_rule(dir).as_str(),),
+    )
+    .ok()?;
     Some(iter.filter_map(move |m| {
         // (the connection lives as long as the iterator)
         let _ = &conn;
         let m = m.ok()?;
+        let h = m.header();
+        if h.message_type() != zbus::message::Type::Signal
+            || h.interface()?.as_str() != "ca.desrt.dconf.Writer"
+            || h.member()?.as_str() != "Notify"
+        {
+            return None;
+        }
         let (prefix, changes, _tag): (String, Vec<String>, String) = m.body().deserialize().ok()?;
         Some((prefix, changes))
     }))
@@ -344,6 +406,149 @@ mod tests {
         ));
         // no changes listed: the prefix itself
         assert!(notify_touches(key, &[], key));
+    }
+
+    #[test]
+    fn a_child_is_read_whole_and_never_left_behind() {
+        let sh = |script: &str, timeout_ms: u64| {
+            let t = Instant::now();
+            let r = run("sh", &["-c", script], Duration::from_millis(timeout_ms));
+            (r, t.elapsed())
+        };
+        // more than a pipe holds on each stream, then success or failure:
+        // read while it runs, so no wait for the timeout
+        let (r, took) = sh(
+            "head -c 300000 /dev/zero | tr '\\0' e >&2; printf \"['a']\\n\"",
+            20_000,
+        );
+        assert_eq!(r.as_deref(), Ok("['a']"));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let (r, took) = sh(
+            "head -c 300000 /dev/zero | tr '\\0' o; echo No such schema >&2; exit 1",
+            20_000,
+        );
+        assert_eq!(r, Err("No such schema".to_owned()));
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        let (r, _) = sh("head -c 300000 /dev/zero | tr '\\0' e >&2; exit 1", 20_000);
+        assert_eq!(r.map_err(|e| e.len()), Err(300_000));
+        // failure without a word
+        let (r, _) = sh("exit 3", 20_000);
+        let e = r.unwrap_err();
+        assert!(e.starts_with("sh -c exit 3: ") && e.contains('3'), "{e}");
+        // no answer in time: killed and reaped, the readers end with it
+        let (r, took) = sh("exec sleep 30", 300);
+        assert_eq!(
+            r,
+            Err("sh -c exec sleep 30 did not answer in 300 ms".to_owned())
+        );
+        assert!(took < Duration::from_secs(10), "{took:?}");
+        // not there at all
+        let r = run("/nonexistent/gsettings", &[], Duration::from_secs(1));
+        assert!(
+            r.unwrap_err()
+                .starts_with("can't run /nonexistent/gsettings: ")
+        );
+        // not UTF-8
+        let (r, _) = sh("printf '\\377'", 20_000);
+        assert_eq!(r, Err("sh printed invalid UTF-8".to_owned()));
+    }
+
+    #[test]
+    fn the_value_is_read_first_then_once_subscribed_then_at_each_change() {
+        let key = "/org/gnome/mutter/wayland/xwayland-grab-access-rules";
+        let log = std::cell::RefCell::new(Vec::<String>::new());
+        let note = |what: &str| log.borrow_mut().push(what.to_owned());
+        let notifies = |v: &[(&str, &[&str])]| {
+            v.iter()
+                .map(|(p, c)| (p.to_string(), c.iter().map(|s| s.to_string()).collect()))
+                .collect::<Vec<(String, Vec<String>)>>()
+                .into_iter()
+        };
+        let none = || None::<std::vec::IntoIter<(String, Vec<String>)>>;
+        // no session bus: the first read alone, and it comes first
+        follow_with(
+            key,
+            || {
+                note("read");
+                true
+            },
+            |dir| {
+                note(&format!("subscribe {dir}"));
+                none()
+            },
+        );
+        assert_eq!(
+            *log.borrow(),
+            ["read", "subscribe /org/gnome/mutter/wayland/"]
+        );
+        // subscribed: read again, then once per Notify that covers the key
+        log.borrow_mut().clear();
+        follow_with(
+            key,
+            || {
+                note("read");
+                true
+            },
+            |dir| {
+                note(&format!("subscribe {dir}"));
+                Some(notifies(&[
+                    (key, &[""]),
+                    ("/org/gnome/mutter/wayland/xwayland-allow-grabs", &[""]),
+                    ("/org/gnome/mutter/", &["wayland/"]),
+                ]))
+            },
+        );
+        assert_eq!(
+            *log.borrow(),
+            [
+                "read",
+                "subscribe /org/gnome/mutter/wayland/",
+                "read",
+                "read",
+                "read"
+            ]
+        );
+        // the reader gone: no subscription after a first read that says so,
+        // nothing after the second
+        log.borrow_mut().clear();
+        follow_with(
+            key,
+            || {
+                note("read");
+                false
+            },
+            |_| {
+                note("subscribe");
+                none()
+            },
+        );
+        assert_eq!(*log.borrow(), ["read"]);
+        let mut n = 0;
+        follow_with(
+            key,
+            || {
+                n += 1;
+                n < 2
+            },
+            |_| Some(notifies(&[(key, &[""]), (key, &[""])])),
+        );
+        assert_eq!(n, 2);
+    }
+
+    #[test]
+    fn the_match_rule_watches_the_keys_directory_as_gsettings_does() {
+        let key = "/org/gnome/mutter/wayland/xwayland-grab-access-rules";
+        assert_eq!(notify_dir(key), Some("/org/gnome/mutter/wayland/"));
+        assert_eq!(
+            notify_rule("/org/gnome/mutter/wayland/"),
+            "type='signal',interface='ca.desrt.dconf.Writer',member='Notify',\
+             arg0path='/org/gnome/mutter/wayland/'"
+        );
+        assert_eq!(notify_dir("/top"), Some("/"));
+        // nothing a rule could not quote, nothing relative
+        for bad in ["no-slash", "rel/key", "/it's/key", "/a,b/key", "/a\\b/key"] {
+            assert_eq!(notify_dir(bad), None, "{bad:?}");
+        }
     }
 
     #[test]
