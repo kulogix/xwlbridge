@@ -382,12 +382,6 @@ impl Geometry {
         self.wins.get(&xid).map(|w| w.x)
     }
 
-    /// Whether a desktop report about `xid` stamped `stamp` is newer than
-    /// every one taken so far.
-    pub fn is_fresh(&self, xid: Xid, stamp: u32) -> bool {
-        self.wins.get(&xid).is_some_and(|w| fresh(w, Some(stamp)))
-    }
-
     /// The bridge configured the X window to `rect` with the request of
     /// sequence number `seq` (for any desktop-originated reason: a `Some`
     /// from this type, or the toplevel's own configure): the ConfigureNotify
@@ -1051,6 +1045,111 @@ impl Layers {
         self.told.insert(xid, on);
         self.own.insert(xid, on);
         true
+    }
+}
+
+/// What the window sync carries out (research/release/p6/audit_winstate.md
+/// C1). Window state (keep-above, attention, activation, which window has
+/// the keyboard) is told by window tag and needs no coordinates: it syncs
+/// whenever the extension is there and compatible. Geometry (positions and
+/// sizes both ways, the initial position, X's stacking order, the work
+/// area) puts X windows where the desktop has them, so it also needs the
+/// desktop's monitors to fit the X screen ([`layout_fits`]). Before, both
+/// waited for the layout: with HiDPI off on a scaled desktop, or an X
+/// screen smaller than the monitors, keep-above and attention did nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reach {
+    /// Window state syncs (`State::state_synced`).
+    pub state: bool,
+    /// Geometry syncs too (`State::synced`).
+    pub geometry: bool,
+}
+
+/// Which parts of a desktop event the sync takes ([`Reach::takes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Parts {
+    pub state: bool,
+    pub geometry: bool,
+}
+
+impl Reach {
+    /// `available`: the extension is there and compatible; `layout`: the
+    /// desktop's monitors fit the X screen. Geometry never syncs without
+    /// the extension.
+    pub fn new(available: bool, layout: bool) -> Reach {
+        Reach {
+            state: available,
+            geometry: available && layout,
+        }
+    }
+
+    /// The parts of the desktop's event `e` that mean something at this
+    /// reach. `Changed` has both: its state bits (window state) and its
+    /// rectangle (geometry). A resync's rectangles (`State`), a MoveResize's
+    /// reply (`Applied`) and the stacking order (`Restacked`) are geometry.
+    /// The rest (the extension coming and going, monitors, the work area, a
+    /// failed request, a window gone) decides the reach itself, or is
+    /// handled on its own terms: always taken.
+    pub fn takes(self, e: &Event) -> Parts {
+        match e {
+            Event::Changed { .. } => Parts {
+                state: self.state,
+                geometry: self.geometry,
+            },
+            Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => Parts {
+                state: false,
+                geometry: self.geometry,
+            },
+            Event::Available { .. }
+            | Event::Unavailable
+            | Event::Failed { .. }
+            | Event::MonitorsChanged
+            | Event::WindowGone(_)
+            | Event::Monitors(_)
+            | Event::WorkArea(_) => Parts {
+                state: true,
+                geometry: true,
+            },
+        }
+    }
+}
+
+/// The newest desktop report of each window's state taken so far (the
+/// order stamp of its `Changed`): an older or repeated one is stale. State
+/// reports are ordered among themselves, not with geometry's (`Geometry`
+/// keeps its own stamps, which only advance while geometry syncs): a
+/// MoveResize reply carries no state, so a `Changed` it overtook still has
+/// the newest state bits.
+#[derive(Debug, Default)]
+pub struct StateStamps {
+    newest: HashMap<Xid, u32>,
+}
+
+impl StateStamps {
+    pub fn new() -> StateStamps {
+        StateStamps::default()
+    }
+
+    /// A state report about `xid` stamped `stamp`: true (and it is the
+    /// newest now) when it is newer than every one taken for `xid`.
+    pub fn take(&mut self, xid: Xid, stamp: u32) -> bool {
+        match self.newest.get(&xid) {
+            Some(&cur) if !serial_newer(stamp, cur) => false,
+            _ => {
+                self.newest.insert(xid, stamp);
+                true
+            }
+        }
+    }
+
+    /// The window is no longer shown.
+    pub fn forget(&mut self, xid: Xid) {
+        self.newest.remove(&xid);
+    }
+
+    /// The extension went away: a new one numbers its messages afresh.
+    pub fn reset(&mut self) {
+        self.newest.clear();
     }
 }
 
@@ -3486,6 +3585,150 @@ mod tests {
         a.forget(2);
         assert!(a.retell().is_empty());
         assert_eq!(a.hint(2, true), Some(true), "forgotten: told afresh");
+    }
+
+    /// One of each event, for the reach table.
+    fn one_of_each() -> Vec<Event> {
+        vec![
+            Event::Available {
+                version: 1,
+                features: vec!["move-resize".into()],
+            },
+            Event::Unavailable,
+            Event::Applied {
+                xid: XID,
+                requested: R0,
+                applied: R0,
+                wire: 7,
+            },
+            Event::Failed {
+                xid: XID,
+                method: "SetAbove",
+                error: "NoSuchWindow".into(),
+                answered: true,
+            },
+            Event::Changed {
+                xid: XID,
+                rect: R0,
+                monitor: 0,
+                workspace: 0,
+                flags: st::ABOVE,
+                serial: 3,
+                wire: 8,
+            },
+            Event::Restacked(vec![XID], 9),
+            Event::MonitorsChanged,
+            Event::WindowGone(XID),
+            Event::State(Vec::new(), 10),
+            Event::Monitors(Vec::new()),
+            Event::WorkArea(R0),
+        ]
+    }
+
+    #[test]
+    fn window_state_syncs_whether_or_not_the_layout_fits() {
+        // winstate audit C1: an X screen smaller than the monitors (Xvfb
+        // after a monitor is plugged in), or a scaled desktop with HiDPI
+        // off, keeps the geometry sync off; keep-above and attention need
+        // no coordinates and still go both ways
+        let unfit = Reach::new(true, false);
+        assert_eq!(
+            unfit,
+            Reach {
+                state: true,
+                geometry: false
+            }
+        );
+        let full = Reach::new(true, true);
+        assert_eq!(
+            full,
+            Reach {
+                state: true,
+                geometry: true
+            }
+        );
+        // no extension (or the lock screen): nothing, even if the layout fits
+        assert_eq!(Reach::new(false, true), Reach::default());
+        assert_eq!(Reach::new(false, false), Reach::default());
+        let both = Parts {
+            state: true,
+            geometry: true,
+        };
+        for e in one_of_each() {
+            let (u, f, none) = (unfit.takes(&e), full.takes(&e), Reach::default().takes(&e));
+            match e {
+                // the desktop's Always on Top (state) and its move (geometry)
+                Event::Changed { .. } => {
+                    assert_eq!(
+                        u,
+                        Parts {
+                            state: true,
+                            geometry: false
+                        },
+                        "{e:?}"
+                    );
+                    assert_eq!(f, both, "{e:?}");
+                    assert_eq!(
+                        none,
+                        Parts {
+                            state: false,
+                            geometry: false
+                        }
+                    );
+                }
+                // X positions are not the desktop's: nothing to apply
+                Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => {
+                    assert_eq!(
+                        u,
+                        Parts {
+                            state: false,
+                            geometry: false
+                        },
+                        "{e:?}"
+                    );
+                    assert_eq!(
+                        f,
+                        Parts {
+                            state: false,
+                            geometry: true
+                        },
+                        "{e:?}"
+                    );
+                }
+                // the reach's own inputs, and what is handled on its own terms
+                _ => assert!(u == both && f == both && none == both, "{e:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn state_reports_are_ordered_among_themselves() {
+        let mut s = StateStamps::new();
+        assert!(s.take(XID, 10), "the first report");
+        assert!(!s.take(XID, 10), "a repeat");
+        assert!(!s.take(XID, 9), "an older one (a signal overtaken)");
+        assert!(s.take(XID, 11));
+        assert!(s.take(XID + 1, 5), "per window");
+        // the extension's message serial wraps
+        for stamp in [0x6000_0000, 0xc000_0000, u32::MAX] {
+            assert!(s.take(XID, stamp), "{stamp:#x}");
+        }
+        assert!(s.take(XID, 2), "after the wrap");
+        assert!(!s.take(XID, u32::MAX - 1), "before the wrap");
+        // a MoveResize reply carries no state: geometry's stamps (which only
+        // advance while the layout fits) never make a state report stale
+        let mut g = Geometry::new();
+        g.track(XID + 2, R0);
+        assert_eq!(g.resync(XID + 2, R0, 0, 40), None);
+        assert!(
+            s.take(XID + 2, 30),
+            "older than geometry's newest, still state's newest"
+        );
+        // gone, or a new extension (it numbers afresh)
+        s.forget(XID);
+        assert!(s.take(XID, 1));
+        s.reset();
+        assert!(s.take(XID + 1, 1) && s.take(XID + 2, 1));
     }
 }
 

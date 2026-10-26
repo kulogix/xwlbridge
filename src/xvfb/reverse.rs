@@ -842,6 +842,7 @@ pub fn spawn_once(
         });
 }
 
+#[cfg_attr(test, derive(Default))]
 struct Atoms {
     wm_protocols: u32,
     wm_delete_window: u32,
@@ -1366,13 +1367,17 @@ struct CursorImage {
 /// design_x_capability_gaps.md sections A and B). Everything it changes
 /// happens only while the extension is `available`; otherwise (no
 /// extension, an old one, the lock screen, a build without `gnome`, or
-/// `XWLBRIDGE_WINDOWS_EXTENSION=off`) the bridge behaves as 0.1.2.
+/// `XWLBRIDGE_WINDOWS_EXTENSION=off`) the bridge behaves as 0.1.2. Window
+/// state syncs whenever it is available; geometry only while the layout
+/// fits too (`on`; `winsync::Reach`).
 struct Sync {
     client: winsync::bus::Client,
-    /// The extension is there and compatible.
+    /// The extension is there and compatible: window state (keep-above,
+    /// attention, activation) syncs (`State::state_synced`).
     available: bool,
-    /// The sync is on: `available`, and the X screen holds the desktop's
-    /// monitor layout one to one (`winsync::layout_fits`).
+    /// The geometry sync is on: `available`, and the X screen holds the
+    /// desktop's monitor layout one to one (`winsync::layout_fits`;
+    /// `State::synced`).
     on: bool,
     /// The desktop's monitors as last reported (None: not yet).
     monitors: Option<Vec<winsync::MonitorInfo>>,
@@ -1394,6 +1399,8 @@ struct Sync {
     gate: winsync::RaiseGate,
     layers: winsync::Layers,
     attention: winsync::Attention,
+    /// The newest state report (`Changed`) taken per window.
+    stamps: winsync::StateStamps,
     /// The desktop's stacking order of our shown windows, bottom to top.
     order: Vec<Window>,
     /// Our restacks of X windows not seen back yet: (window -> the request's
@@ -1488,7 +1495,7 @@ impl Sync {
             Err(why) => {
                 if self.layout_why.as_ref() != Some(why) {
                     crate::log!(
-                        "-showwindows: no window sync with the desktop ({why}): windows keep the 0.1.2 behaviour"
+                        "-showwindows: no geometry sync with the desktop ({why}): window positions and sizes keep the 0.1.2 behaviour; window state still follows the desktop"
                     );
                     self.layout_why = Some(why.clone());
                 }
@@ -1553,6 +1560,44 @@ enum Turn {
     AsIs,
 }
 
+/// `_NET_SUPPORTED`: what 0.1.2 carries out, plus what the window sync
+/// carries out at `reach`. Activation, keep-above and attention are window
+/// state: they are announced whenever the extension is there, whether or
+/// not the desktop's layout fits the X screen (winstate audit C1). The work
+/// area is geometry: it is announced while its properties are published
+/// (`work_area`, which `publish_work_area` keeps only while the geometry
+/// sync is on).
+fn supported(a: &Atoms, decorations: bool, reach: winsync::Reach, work_area: bool) -> Vec<u32> {
+    let mut v = vec![
+        a.net_supported,
+        a.net_supporting_wm_check,
+        a.gtk_frame_extents,
+        a.net_wm_name,
+        a.net_wm_moveresize,
+        a.net_wm_state,
+        a.net_wm_state_max_vert,
+        a.net_wm_state_max_horz,
+        a.net_wm_state_fullscreen,
+        a.net_wm_state_modal,
+    ];
+    if decorations {
+        v.extend([a.net_frame_extents, a.net_request_frame_extents]);
+    }
+    if reach.state {
+        v.extend([
+            a.net_active_window,
+            a.net_wm_state_above,
+            a.net_wm_state_demands_attention,
+        ]);
+    }
+    if work_area {
+        // p2/int publishes the per-monitor D0 variant; keep the old
+        // name advertised too (both are work-area atoms).
+        v.extend([a.net_workarea, a.gtk_workareas, a.gtk_workareas_d0]);
+    }
+    v
+}
+
 /// `XWLBRIDGE_WINDOWS_EXTENSION=off` (what `xwlbridge-ctl run` exports for
 /// the setting `extension=off`) turns the window sync off.
 fn sync_turned_off(v: Option<&str>) -> bool {
@@ -1590,6 +1635,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             gate: winsync::RaiseGate::new(),
             layers: winsync::Layers::new(),
             attention: winsync::Attention::new(),
+            stamps: winsync::StateStamps::new(),
             order: Vec::new(),
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
@@ -3861,7 +3907,7 @@ impl State {
             self.keyboard_on = None;
         }
         if let Some(p) = revert
-            && self.synced_toplevel(p)
+            && self.state_synced_toplevel(p)
             && let Some(sync) = self.sync.as_mut()
         {
             sync.client.send(Request::Activate {
@@ -5415,7 +5461,7 @@ impl State {
             a.utf8_string,
             b"xwlbridge",
         )?;
-        let supported = self.supported(false);
+        let supported = self.supported(winsync::Reach::default());
         self.x.change_property32(
             PropMode::REPLACE,
             self.root,
@@ -5463,38 +5509,9 @@ impl State {
         Ok(())
     }
 
-    /// `_NET_SUPPORTED`: what 0.1.2 carries out, plus (`sync`: while the
-    /// window sync is available) activation, keep-above and attention.
-    fn supported(&self, sync: bool) -> Vec<u32> {
-        let a = &self.atoms;
-        let mut v = vec![
-            a.net_supported,
-            a.net_supporting_wm_check,
-            a.gtk_frame_extents,
-            a.net_wm_name,
-            a.net_wm_moveresize,
-            a.net_wm_state,
-            a.net_wm_state_max_vert,
-            a.net_wm_state_max_horz,
-            a.net_wm_state_fullscreen,
-            a.net_wm_state_modal,
-        ];
-        if self.decorations {
-            v.extend([a.net_frame_extents, a.net_request_frame_extents]);
-        }
-        if sync {
-            v.extend([
-                a.net_active_window,
-                a.net_wm_state_above,
-                a.net_wm_state_demands_attention,
-            ]);
-            if self.work_area {
-                // p2/int publishes the per-monitor D0 variant; keep the old
-                // name advertised too (both are work-area atoms).
-                v.extend([a.net_workarea, a.gtk_workareas, a.gtk_workareas_d0]);
-            }
-        }
-        v
+    /// `_NET_SUPPORTED` at `reach` (see the function `supported`).
+    fn supported(&self, reach: winsync::Reach) -> Vec<u32> {
+        supported(&self.atoms, self.decorations, reach, self.work_area)
     }
 
     fn net_wm_state(&self, w: Window) -> Vec<u32> {
@@ -6001,19 +6018,43 @@ impl State {
         }
     }
 
-    /// The window sync is on: the extension is there and compatible, and
-    /// the X screen holds the desktop's layout (`Sync::on`).
-    fn synced(&self) -> bool {
-        self.sync.as_ref().is_some_and(|s| s.on)
+    /// What the window sync carries out now (`winsync::Reach`).
+    fn reach(&self) -> winsync::Reach {
+        self.sync.as_ref().map_or(winsync::Reach::default(), |s| {
+            winsync::Reach::new(s.available, s.on)
+        })
     }
 
-    /// The window sync is on and `w` is a shown toplevel.
+    /// Window state syncs: the extension is there and compatible
+    /// (`Sync::available`). Keep-above, attention, activation and the
+    /// keyboard's window are told by tag and need no coordinates, so they do
+    /// not wait for the layout to fit (winstate audit C1).
+    fn state_synced(&self) -> bool {
+        self.reach().state
+    }
+
+    /// Window state syncs and `w` is a shown toplevel.
+    fn state_synced_toplevel(&self, w: Window) -> bool {
+        self.state_synced() && self.is_toplevel(w)
+    }
+
+    /// The geometry sync is on: the extension is there and compatible, and
+    /// the X screen holds the desktop's layout (`Sync::on`), so X positions
+    /// are the desktop's.
+    fn synced(&self) -> bool {
+        self.reach().geometry
+    }
+
+    /// The geometry sync is on and `w` is a shown toplevel.
     fn synced_toplevel(&self, w: Window) -> bool {
-        self.synced()
-            && self
-                .windows
-                .get(&w)
-                .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+        self.synced() && self.is_toplevel(w)
+    }
+
+    /// `w` is a shown toplevel.
+    fn is_toplevel(&self, w: Window) -> bool {
+        self.windows
+            .get(&w)
+            .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
     }
 
     /// `w`'s frame (`NONE` when unframed).
@@ -6363,8 +6404,13 @@ impl State {
         }
     }
 
+    /// One event of the extension's, after the layout's (`sync_event_from`):
+    /// each part of it is taken only at a reach where it means something
+    /// (`winsync::Reach::takes`): window state whenever the extension is
+    /// there, geometry only while the layout fits too.
     fn sync_event(&mut self, e: winsync::Event) {
         use winsync::Event as E;
+        let parts = self.reach().takes(&e);
         match e {
             E::Available { features, .. } => {
                 if let Some(sync) = self.sync.as_mut() {
@@ -6411,7 +6457,23 @@ impl State {
                     self.sync_kick(xid);
                 }
             }
-            _ if !self.synced() => {}
+            E::Changed {
+                xid,
+                rect,
+                flags,
+                wire,
+                ..
+            } => {
+                if parts.state {
+                    self.desktop_state(xid, flags, wire);
+                }
+                if parts.geometry {
+                    self.desktop_geometry(xid, rect, flags, wire);
+                }
+            }
+            // a resync's rectangles, a MoveResize's reply, the stacking
+            // order: geometry
+            _ if !parts.geometry => {}
             E::Applied {
                 xid,
                 requested,
@@ -6443,75 +6505,6 @@ impl State {
                 }
                 if pending {
                     self.sync_kick(xid);
-                }
-            }
-            E::Changed {
-                xid,
-                rect,
-                flags,
-                wire,
-                ..
-            } => {
-                let f = self
-                    .windows
-                    .get(&xid)
-                    .map_or(decor::FrameGeom::NONE, |s| s.frame);
-                let Some(sync) = self.sync.as_mut() else {
-                    return;
-                };
-                let Some(x) = sync.geo.x_rect(xid) else {
-                    return;
-                };
-                let fresh = sync.geo.is_fresh(xid, wire);
-                if flags & winsync::st::USER != 0
-                    && let Some(t) = self.header_press_at.take()
-                {
-                    crate::vlog!(
-                        "-showwindows: {xid:#x} mutter's grab started {} ms after the header press",
-                        t.elapsed().as_millis()
-                    );
-                }
-                // winsync is content coordinates (logical); the frame is
-                // logical too, so the content rectangle stays logical and
-                // only the desktop position is converted through Space.
-                let (cx, cy, cw, ch) = f.content_rect(rect.x, rect.y, rect.w, rect.h);
-                crate::vlog!(
-                    "-showwindows: sync changed {xid:#x} {f:?}: desk {}x{}+{}+{} -> content {}x{}+{}+{} (x {}x{}+{}+{})",
-                    rect.w,
-                    rect.h,
-                    rect.x,
-                    rect.y,
-                    cw,
-                    ch,
-                    cx,
-                    cy,
-                    x.w,
-                    x.h,
-                    x.x,
-                    x.y
-                );
-                let rect =
-                    winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
-                let back = sync.geo.changed(xid, rect, flags, wire, Instant::now());
-                // the user's Always on Top on the desktop is the window's
-                // keep-above (_NET_WM_STATE_ABOVE), so a retell repeats it
-                let above = fresh && sync.layers.desktop(xid, flags & winsync::st::ABOVE != 0);
-                self.set_origin(xid);
-                if let Some(r) = back {
-                    self.apply_x(xid, r);
-                }
-                if above {
-                    let on = flags & winsync::st::ABOVE != 0;
-                    let atom = self.atoms.net_wm_state_above;
-                    self.set_state_atom(xid, atom, on);
-                    crate::vlog!(
-                        "-showwindows: {xid:#x} {} on the desktop",
-                        if on {
-                            "was made always on top"
-                        } else {
-                            "is no longer always on top"
-                        }
-                    );
                 }
             }
             E::State(list, wire) => {
@@ -6564,10 +6557,86 @@ impl State {
         }
     }
 
+    /// The state bits of the desktop's `Changed` for `xid` (`wire`: its
+    /// order stamp). Window state needs no coordinates, so this runs whether
+    /// or not the layout fits: the user's Always on Top on the desktop is the
+    /// window's keep-above (`_NET_WM_STATE_ABOVE`), so a retell repeats it.
+    fn desktop_state(&mut self, xid: Window, flags: u32, wire: u32) {
+        if !self.is_toplevel(xid) {
+            return;
+        }
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if !sync.stamps.take(xid, wire) {
+            return; // stale, or a repeat
+        }
+        let on = flags & winsync::st::ABOVE != 0;
+        if !sync.layers.desktop(xid, on) {
+            return;
+        }
+        let atom = self.atoms.net_wm_state_above;
+        self.set_state_atom(xid, atom, on);
+        crate::vlog!(
+            "-showwindows: {xid:#x} {} on the desktop",
+            if on {
+                "was made always on top"
+            } else {
+                "is no longer always on top"
+            }
+        );
+    }
+
+    /// The rectangle of the desktop's `Changed` for `xid` (`wire`: its order
+    /// stamp; `flags`: whether the user has a grab on it), while the
+    /// geometry sync is on: X follows the desktop's move or resize.
+    fn desktop_geometry(&mut self, xid: Window, rect: Rect, flags: u32, wire: u32) {
+        let f = self.frame_of(xid);
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        let Some(x) = sync.geo.x_rect(xid) else {
+            return;
+        };
+        if flags & winsync::st::USER != 0
+            && let Some(t) = self.header_press_at.take()
+        {
+            crate::vlog!(
+                "-showwindows: {xid:#x} mutter's grab started {} ms after the header press",
+                t.elapsed().as_millis()
+            );
+        }
+        // winsync is content coordinates (logical); the frame is logical
+        // too, so the content rectangle stays logical and only the desktop
+        // position is converted through Space.
+        let (cx, cy, cw, ch) = f.content_rect(rect.x, rect.y, rect.w, rect.h);
+        crate::vlog!(
+            "-showwindows: sync changed {xid:#x} {f:?}: desk {}x{}+{}+{} -> content {}x{}+{}+{} (x {}x{}+{}+{})",
+            rect.w,
+            rect.h,
+            rect.x,
+            rect.y,
+            cw,
+            ch,
+            cx,
+            cy,
+            x.w,
+            x.h,
+            x.x,
+            x.y
+        );
+        let rect = winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
+        let back = sync.geo.changed(xid, rect, flags, wire, Instant::now());
+        self.set_origin(xid);
+        if let Some(r) = back {
+            self.apply_x(xid, r);
+        }
+    }
+
     /// The extension came (`on`; at start, or back after the lock screen or
-    /// a shell restart) or went. When it comes, the desktop's monitors are
-    /// asked for: the sync goes on once they fit the X screen
-    /// (`sync_layout`).
+    /// a shell restart) or went. When it comes, window state syncs at once
+    /// (`state_turn`), and the desktop's monitors are asked for: the
+    /// geometry sync goes on once they fit the X screen (`sync_layout`).
     fn sync_available(&mut self, on: bool) {
         let Some(sync) = self.sync.as_mut() else {
             return;
@@ -6575,11 +6644,48 @@ impl State {
         sync.available = on;
         sync.monitors = None;
         sync.monitors_asked = false;
-        if on {
-            sync.ask_monitors();
-        } else {
+        // the extension that comes may be a new one (a shell restart): it
+        // numbers its messages afresh
+        sync.stamps.reset();
+        if !on {
             self.sync_turn(false);
         }
+        self.state_turn(on);
+        if on && let Some(sync) = self.sync.as_mut() {
+            sync.ask_monitors();
+        }
+    }
+
+    /// Window state syncs (`on`: the extension came) or no longer does (it
+    /// went), whether or not the desktop's layout fits the X screen: when it
+    /// comes, keep-above and attention are told again (the desktop side may
+    /// be new) and every shown toplevel's hints are read; `_NET_SUPPORTED`
+    /// and `_NET_ACTIVE_WINDOW` follow both ways.
+    fn state_turn(&mut self, on: bool) {
+        if on && let Some(sync) = self.sync.as_mut() {
+            sync.layers.retell();
+            for w in sync.attention.retell() {
+                sync.client
+                    .send(Request::SetDemandsAttention { xid: w, on: true });
+            }
+        }
+        self.announce_sync();
+        if !on {
+            crate::vlog!("-showwindows: window state no longer follows the desktop");
+            return;
+        }
+        let tops: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
+            .map(|(w, _)| *w)
+            .collect();
+        for w in tops {
+            self.sync_flags(w);
+        }
+        crate::vlog!(
+            "-showwindows: window state follows the desktop (keep-above, attention, activation)"
+        );
     }
 
     /// The X screen changed size: the desktop's monitors are asked for
@@ -6644,30 +6750,18 @@ impl State {
         }
     }
 
-    /// The sync goes on (a full resync) or off (back to 0.1.2).
+    /// The geometry sync goes on (a full resync) or off (positions and sizes
+    /// back to 0.1.2). Window state is not its business (`state_turn`): it
+    /// keeps syncing while the extension is there.
     fn sync_turn(&mut self, on: bool) {
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
         let was = std::mem::replace(&mut sync.on, on);
         if on {
-            sync.layers.retell();
-            for w in sync.attention.retell() {
-                sync.client
-                    .send(Request::SetDemandsAttention { xid: w, on: true });
-            }
             sync.client.send(Request::GetState);
-            self.announce_sync(true);
+            // (the work area's atoms come and go with its properties)
             self.publish_work_area();
-            let tops: Vec<Window> = self
-                .windows
-                .iter()
-                .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
-                .map(|(w, _)| *w)
-                .collect();
-            for w in tops {
-                self.sync_flags(w);
-            }
             crate::vlog!("-showwindows: window sync on: windows and the desktop follow each other");
         } else {
             sync.geo.reset();
@@ -6679,7 +6773,6 @@ impl State {
             if !was {
                 return;
             }
-            self.announce_sync(false);
             self.publish_work_area();
             // back to 0.1.2: the pointer maps from X's positions
             for s in self.windows.values_mut() {
@@ -6687,7 +6780,9 @@ impl State {
                     (s.x, s.y) = s.at;
                 }
             }
-            crate::vlog!("-showwindows: window sync off: the 0.1.2 behaviour until it is back");
+            crate::vlog!(
+                "-showwindows: window sync off: positions and sizes keep the 0.1.2 behaviour until it is back"
+            );
         }
     }
 
@@ -6716,7 +6811,7 @@ impl State {
     /// attention, so its demands-attention state ends (EWMH makes removing
     /// it the window manager's job; the desktop clears its own flag).
     fn sync_focused(&mut self, w: Window) {
-        if !self.synced_toplevel(w) {
+        if !self.state_synced_toplevel(w) {
             return;
         }
         let atom = self.atoms.net_wm_state_demands_attention;
@@ -6724,13 +6819,14 @@ impl State {
         self.sync_flags(w);
     }
 
-    /// `_NET_SUPPORTED` with or without what the sync carries out, and
-    /// `_NET_ACTIVE_WINDOW` (kept while it is announced).
-    fn announce_sync(&self, on: bool) {
+    /// `_NET_SUPPORTED` with what the sync carries out now (`reach`), and
+    /// `_NET_ACTIVE_WINDOW` (kept while it is announced: while window state
+    /// syncs).
+    fn announce_sync(&self) {
         if !self.wm_announced {
             return;
         }
-        let v = self.supported(on);
+        let v = self.supported(self.reach());
         let _ = self.x.change_property32(
             PropMode::REPLACE,
             self.root,
@@ -6738,7 +6834,7 @@ impl State {
             AtomEnum::ATOM,
             &v,
         );
-        if on {
+        if self.state_synced() {
             self.set_active(self.keyboard_on);
         } else {
             let _ = self
@@ -6757,19 +6853,24 @@ impl State {
     /// before the first answer.
     fn publish_work_area(&mut self) {
         let screen = self.screen;
-        let areas = self.sync.as_ref().filter(|s| s.on).and_then(|s| {
-            let monitors = s.monitors.as_deref()?;
-            let area = s.work_area(screen)?;
-            let mut per_monitor = Vec::with_capacity(monitors.len() * 4);
-            let space = s.geo.space();
-            for m in monitors {
-                let w = space.to_x(m.work_area);
-                per_monitor.extend_from_slice(&[w.x as u32, w.y as u32, w.w as u32, w.h as u32]);
-            }
-            let area = space.to_x(area);
-            let area = [area.x as u32, area.y as u32, area.w as u32, area.h as u32];
-            Some((area, per_monitor))
-        });
+        let areas = self
+            .sync
+            .as_ref()
+            .filter(|s| s.available && s.on)
+            .and_then(|s| {
+                let monitors = s.monitors.as_deref()?;
+                let area = s.work_area(screen)?;
+                let mut per_monitor = Vec::with_capacity(monitors.len() * 4);
+                let space = s.geo.space();
+                for m in monitors {
+                    let w = space.to_x(m.work_area);
+                    per_monitor
+                        .extend_from_slice(&[w.x as u32, w.y as u32, w.w as u32, w.h as u32]);
+                }
+                let area = space.to_x(area);
+                let area = [area.x as u32, area.y as u32, area.w as u32, area.h as u32];
+                Some((area, per_monitor))
+            });
         let (name, gtk) = (self.atoms.net_workarea, self.atoms.gtk_workareas_d0);
         match &areas {
             Some((area, per_monitor)) => {
@@ -6792,7 +6893,7 @@ impl State {
         }
         if areas.is_some() != self.work_area {
             self.work_area = areas.is_some();
-            let v = self.supported(self.synced());
+            let v = self.supported(self.reach());
             let _ = self.x.change_property32(
                 PropMode::REPLACE,
                 self.root,
@@ -6803,15 +6904,15 @@ impl State {
         }
     }
 
-    /// With the sync, the root's `_NET_ACTIVE_WINDOW` is the shown toplevel
-    /// with the desktop's keyboard (None while it is elsewhere), as EWMH asks
-    /// of a window manager that announces it.
+    /// With window state synced, the root's `_NET_ACTIVE_WINDOW` is the
+    /// shown toplevel with the desktop's keyboard (None while it is
+    /// elsewhere), as EWMH asks of a window manager that announces it.
     fn set_active(&self, w: Option<Window>) {
-        if !self.wm_announced || !self.synced() {
+        if !self.wm_announced || !self.state_synced() {
             return;
         }
         let w = w
-            .filter(|w| self.synced_toplevel(*w))
+            .filter(|w| self.state_synced_toplevel(*w))
             .unwrap_or(x11rb::NONE);
         let _ = self.x.change_property32(
             PropMode::REPLACE,
@@ -6931,7 +7032,7 @@ impl State {
     /// to the desktop on change (a transient child of an above window is
     /// above too: `winsync::Layers`).
     fn sync_flags(&mut self, w: Window) {
-        if !self.synced_toplevel(w) {
+        if !self.state_synced_toplevel(w) {
             return;
         }
         let parent = self.windows.get(&w).and_then(|s| s.parent);
@@ -6977,7 +7078,7 @@ impl State {
         if self.held_on == Some(w) {
             self.held_on = None;
         }
-        let synced = self.synced();
+        let state = self.state_synced();
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
@@ -6985,11 +7086,12 @@ impl State {
         sync.gate.forget_window(w);
         sync.attention.forget(w);
         sync.layers.forget(w);
+        sync.stamps.forget(w);
         sync.stack_echo.remove(&w);
         sync.sent_at.remove(&w);
         sync.due.remove(&w);
         sync.order.retain(|x| *x != w);
-        if synced {
+        if state {
             // its transient children no longer inherit its keep-above
             for (x, on) in sync.layers.changes() {
                 sync.client.send(Request::SetAbove { xid: x, on });
@@ -8357,6 +8459,42 @@ mod tests {
             work_area(&[], None, (2304, 800)),
             winsync::Rect::new(0, 0, 0, 0)
         );
+    }
+
+    #[test]
+    fn net_supported_names_window_state_whether_or_not_the_layout_fits() {
+        let a = super::Atoms {
+            net_supported: 1,
+            net_wm_state: 2,
+            net_active_window: 10,
+            net_wm_state_above: 11,
+            net_wm_state_demands_attention: 12,
+            net_workarea: 20,
+            gtk_workareas: 21,
+            gtk_workareas_d0: 22,
+            net_frame_extents: 30,
+            net_request_frame_extents: 31,
+            ..Default::default()
+        };
+        let state = [10, 11, 12];
+        let area = [20, 21, 22];
+        let has = |v: &[u32], atoms: &[u32]| atoms.iter().all(|x| v.contains(x));
+        let none = |v: &[u32], atoms: &[u32]| !atoms.iter().any(|x| v.contains(x));
+        // no extension: what 0.1.2 carries out
+        let v = super::supported(&a, false, winsync::Reach::default(), false);
+        assert!(has(&v, &[1, 2]) && none(&v, &state) && none(&v, &area) && none(&v, &[30, 31]));
+        // the extension, the layout does not fit (C1): activation, keep-above
+        // and attention are carried out, so they are announced; no work area
+        let v = super::supported(&a, false, winsync::Reach::new(true, false), false);
+        assert!(has(&v, &state) && none(&v, &area), "{v:?}");
+        // the layout fits too: the work area once it is published
+        let v = super::supported(&a, true, winsync::Reach::new(true, true), false);
+        assert!(has(&v, &state) && none(&v, &area) && has(&v, &[30, 31]));
+        let v = super::supported(&a, false, winsync::Reach::new(true, true), true);
+        assert!(has(&v, &state) && has(&v, &area));
+        // the extension went (the lock screen) while the layout still fits
+        let v = super::supported(&a, false, winsync::Reach::new(false, true), false);
+        assert!(none(&v, &state));
     }
 
     #[test]
