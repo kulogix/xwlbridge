@@ -134,8 +134,13 @@ back, or to 125 %, which is S = 2 as well):
   300x200 logical, exactly as a GTK window opened at 2x). Toolkits that do
   not follow them live keep their X size and are shown at 1 / S: an xterm with
   its bitmap font, a plain Xlib window and a Qt 5 window are half as large at
-  2x as at 1x, as when they are opened at 2x; Qt 6 takes the new device pixel
-  ratio but keeps its window size.
+  2x as at 1x, as when they are opened at 2x. Qt 6 takes the new device pixel
+  ratio but keeps its window size, so it is the exception: after 1 -> 2 it
+  lays its 2x content out in its 1x X size and is shown at half the logical
+  size of a Qt 6 window opened at 2x (162x152 against 312x252 with the
+  bridge's frame), cramped until it is resized; after a start at 2x, a change
+  to 1x shows it at about twice that size (612x452). GNOME's own Xwayland
+  resizes it to keep its logical size (and 0.3.0 ended 1 -> 2 there too).
 - **Positions follow at the new S.** The desktop keeps each window's place in
   its monitor, and the X window goes there in the new X space. The window
   extension sends `MonitorsChanged` before the reports of the windows the
@@ -143,12 +148,18 @@ back, or to 125 %, which is S = 2 as well):
   `GetMonitors` has told the new S (0.3.0 applied them at the old S, and at
   2 -> 1 an X window landed outside the X screen until the next change).
 - Until GNOME has the new surface, what it says about the old one is read in
-  the old terms: a configure that repeats the window's previous size resizes
+  the old terms: a configure that repeats a size the bridge committed resizes
   nothing, and positions on the surface map through the previous S (one
   `wl_display.sync` after the commit tells when; `src/xvfb/reverse/livescale.rs`).
+  A configure that comes after GNOME asked for another size is GNOME's
+  request, also when it asks for a size the window had (a restore right after
+  a maximise), at any S.
 - The window sync stays on through the change (a full resync); at 125 % the
   X screen grows first (3072x1920 for a 1920x1200 monitor), and the sync comes
-  back on as soon as it holds the new layout.
+  back on as soon as it holds the new layout. Meanwhile a window that grew
+  past the old X screen's edge (GTK rescales itself at once) is fitted into
+  it, as at any layout change, and goes where the desktop has it when the sync
+  is back on (about half a second).
 
 Measured on GNOME 50.1 (headless, `contrib/gnome-shell/tests/run_live_scale.sh`,
 xvnc, xvfb and xwayland engines), 1 -> 2 -> 1 -> 1.25 -> 1, against windows

@@ -1202,6 +1202,8 @@ pub struct LayoutGate<T> {
     /// A `MonitorsChanged` came while a `GetMonitors` was already on its way:
     /// that answer may predate the change, so the next one decides.
     again: bool,
+    /// A `GetMonitors` failed since the last answer, and was asked again.
+    retried: bool,
     held: std::collections::VecDeque<T>,
 }
 
@@ -1210,6 +1212,7 @@ impl<T> Default for LayoutGate<T> {
         LayoutGate {
             pending: None,
             again: false,
+            retried: false,
             held: std::collections::VecDeque::new(),
         }
     }
@@ -1255,6 +1258,7 @@ impl<T> LayoutGate<T> {
 
     /// `GetMonitors` answered and the answer is taken (S is the layout's).
     pub fn answered(&mut self) -> Answered<T> {
+        self.retried = false;
         if self.pending.is_some() && std::mem::take(&mut self.again) {
             return Answered::AskAgain;
         }
@@ -1263,11 +1267,29 @@ impl<T> LayoutGate<T> {
         Answered::Release(self.held.drain(..).collect())
     }
 
-    /// The extension came or went, or `GetMonitors` failed: what waited is
-    /// dropped (the next answer and its resync carry the desktop's state).
+    /// `GetMonitors` failed (no answer is coming for it). The first failure
+    /// since the last answer says to ask once more (`true`), and what waits
+    /// waits on for that answer: the windows a layout change moved get their
+    /// place in it. A second one drops what waited (`false`, as `reset`): the
+    /// next monitor change asks again, and its answer's resync carries the
+    /// desktop's state. (0.3.0 never asked again after a failure.)
+    pub fn failed(&mut self) -> bool {
+        if self.retried {
+            self.reset();
+            false
+        } else {
+            self.retried = true;
+            true
+        }
+    }
+
+    /// The extension came or went, or `GetMonitors` failed twice: what
+    /// waited is dropped (the next answer and its resync carry the
+    /// desktop's state).
     pub fn reset(&mut self) {
         self.pending = None;
         self.again = false;
+        self.retried = false;
         self.held.clear();
     }
 
@@ -3299,6 +3321,31 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_get_monitors_is_asked_once_more_then_what_waited_goes() {
+        let mut gate: LayoutGate<u32> = LayoutGate::new();
+        gate.changed(10, false);
+        gate.hold(11);
+        assert!(gate.failed(), "the first failure: ask once more");
+        assert!(gate.holds(12), "the reports wait on for that answer");
+        gate.hold(12);
+        assert_eq!(
+            gate.answered(),
+            Answered::Release(vec![11, 12]),
+            "the retry's answer takes them at its S"
+        );
+        // an answer ends the retry: the next failure is asked again too
+        gate.changed(20, false);
+        gate.hold(21);
+        assert!(gate.failed());
+        assert!(!gate.failed(), "failed again: no more asking");
+        assert_eq!(gate.waiting(), 0, "what waited is dropped");
+        assert!(!gate.holds(22), "the next reports are taken at once");
+        // the next change starts afresh
+        gate.changed(30, false);
+        assert!(gate.failed());
+    }
+
+    #[test]
     fn always_on_top_from_the_desktop_becomes_the_windows_own() {
         let mut l = Layers::new();
         l.set(1, true, None);
@@ -4085,7 +4132,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import System from 'system';
 
-const [address, version, features, squat] = System.programArgs;
+const [address, version, features, squat, monitors] = System.programArgs;
 const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="Version"><arg type="u" direction="out"/></method>
  <method name="Features"><arg type="as" direction="out"/></method>
@@ -4169,6 +4216,10 @@ const windows = {
         ]]));
     },
     GetMonitorsAsync(_, inv) {
+        if (monitors === 'fail') {
+            inv.return_dbus_error('org.xwlbridge.Windows1.Error.Failed', 'no monitor layout');
+            return;
+        }
         inv.return_value(new GLib.Variant('(a(i(iiii)(iiii)db))', [[
             [0, [0, 0, 1920, 1080], [0, 32, 1920, 1048], 1.0, true],
             [1, [1920, 0, 2560, 1440], [1920, 0, 2560, 1440], 2.0, false],
@@ -4218,7 +4269,11 @@ new GLib.MainLoop(null, false).run();
     }
 
     fn private_bus() -> Option<Bus> {
-        let dir = std::env::temp_dir().join(format!("xwlbridge-winsync-{}", std::process::id()));
+        // one directory (and bus socket) per bus: tests run in parallel
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("xwlbridge-winsync-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).ok()?;
         std::fs::write(dir.join("fake.js"), FAKE).ok()?;
         Command::new("gjs").arg("--version").output().ok()?;
@@ -4258,10 +4313,21 @@ new GLib.MainLoop(null, false).run();
 
     /// `who`: "shell" (it is gnome-shell's connection) or "squat" (not).
     fn serve_as(bus: &Bus, version: u32, features: &str, who: &str) -> Fake {
+        serve_with(bus, version, features, who, "ok")
+    }
+
+    /// `monitors`: "ok", or "fail" (GetMonitors answers with an error).
+    fn serve_with(bus: &Bus, version: u32, features: &str, who: &str, monitors: &str) -> Fake {
         let mut child = Command::new("gjs")
             .arg("-m")
             .arg(bus.dir.join("fake.js"))
-            .args([bus.address.as_str(), &version.to_string(), features, who])
+            .args([
+                bus.address.as_str(),
+                &version.to_string(),
+                features,
+                who,
+                monitors,
+            ])
             .stdout(Stdio::piped())
             .spawn()
             .expect("gjs");
@@ -4349,6 +4415,34 @@ new GLib.MainLoop(null, false).run();
             Event::MonitorsChanged(_) => Event::MonitorsChanged(0),
             e => e,
         }
+    }
+
+    #[test]
+    fn a_failing_get_monitors_says_that_no_answer_comes() {
+        let Some(bus) = private_bus() else {
+            eprintln!("no dbus-daemon or gjs: skipped");
+            return;
+        };
+        let c = Client::spawn_at(DISPLAY, Some(bus.address.clone())).unwrap();
+        let mut seen = Vec::new();
+        let _ext = serve_with(&bus, 1, "move-resize,monitors", "shell", "fail");
+        assert!(
+            wait_for(&c, &mut seen, |e| matches!(e, Event::Available { .. })).is_some(),
+            "{seen:?}"
+        );
+        // the bridge asks once at a time: without this event it would wait
+        // for the answer for good (and never ask again)
+        c.send(Request::GetMonitors);
+        let e = wait_for(&c, &mut seen, |e| {
+            matches!(e, Event::MonitorsFailed | Event::Monitors(_))
+        });
+        assert_eq!(e, Some(Event::MonitorsFailed), "{seen:?}");
+        // and once more (the bridge's retry): the same
+        c.send(Request::GetMonitors);
+        let e = wait_for(&c, &mut seen, |e| {
+            matches!(e, Event::MonitorsFailed | Event::Monitors(_))
+        });
+        assert_eq!(e, Some(Event::MonitorsFailed), "{seen:?}");
     }
 
     #[test]

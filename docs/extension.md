@@ -82,7 +82,10 @@ While the extension is there:
   where it is.
 - **The desktop window moves the X window.** A user's move, tiling, maximising, a monitor change: the X window
   is configured to the same position (the size follows the desktop's configure, as before), with the synthetic
-  ConfigureNotify.
+  ConfigureNotify. For a move that keeps the size, the bridge reads the X window's size under a server grab
+  between the move and the event, so the event carries the size the window has (no window manager redirects a
+  client's own resize here, and GTK resizes itself at a scale change while the desktop moves it): one X round
+  trip per desktop move, about 60 a second during a drag, and the grab is released at once.
 - **Placement at map.** A window with USPosition, or PPosition other than 0,0, in WM_NORMAL_HINTS opens at that
   position (`SetInitialPosition`); other windows are placed by GNOME and the X window follows.
 - **Stacking.** GNOME is the only stacking authority: X's stacking order of the shown windows follows
@@ -206,7 +209,8 @@ Wayland client that tags its toplevels and calls the API from the same process: 
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
 lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (58 checks). `contrib/gnome-shell/tests/run_install_flow.sh`
+`MonitorsChanged` must come before the `Changed` of the window it moved (58 checks; only the scale-up row tells
+the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
 are gone). `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable

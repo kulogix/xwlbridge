@@ -1615,6 +1615,19 @@ fn scale_for(list: &[winsync::MonitorInfo], hidpi: bool) -> u32 {
     if hidpi { winsync::hidpi_scale(list) } else { 1 }
 }
 
+/// Whether configure `i` of `resize` (window, size, in the order the
+/// compositor sent them in one dispatch) is followed by a newer one of the
+/// same window: only the newest counts, as a client answers the last
+/// configure. Taking each in turn resized X to the first of a maximise and
+/// its restore within a frame, and the restore was then compared with X's
+/// size from before the maximise (its ConfigureNotify not read yet), so the
+/// X window stayed maximised in size while the desktop restored it.
+fn superseded(resize: &[(Window, i32, i32)], i: usize) -> bool {
+    resize
+        .get(i)
+        .is_some_and(|&(w, ..)| resize[i + 1..].iter().any(|&(x, ..)| x == w))
+}
+
 /// `_NET_WORKAREA`: the desktop's work area `area` (what the desktop
 /// says, or the primary monitor's), as far as the X screen.
 ///
@@ -1992,6 +2005,8 @@ struct State {
     qh: QueueHandle<State>,
     /// The connection's wl_display (`wl_display.sync` fences, `livescale`).
     wl_display: wl_display::WlDisplay,
+    /// The last showing number given to a shown surface (`next_scales`).
+    showings: u32,
 }
 
 fn run(
@@ -2185,6 +2200,7 @@ fn run(
         settings_rx: None,
         qh: qh.clone(),
         wl_display: wl.display(),
+        showings: 0,
     };
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
@@ -3547,6 +3563,7 @@ impl State {
         } else {
             self.gtk_frame_extents(w)
         };
+        let scales = self.next_scales();
         let shown = Shown {
             x,
             y,
@@ -3592,7 +3609,7 @@ impl State {
                 let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
                 (0, 0, lw, lh)
             },
-            scales: livescale::SurfaceScale::default(),
+            scales,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -3886,6 +3903,7 @@ impl State {
             width,
             height
         );
+        let scales = self.next_scales();
         self.windows.insert(
             w,
             Shown {
@@ -3934,7 +3952,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(width), i32::from(height)),
-                scales: livescale::SurfaceScale::default(),
+                scales,
             },
         );
         self.popups.push(w);
@@ -4275,9 +4293,13 @@ impl State {
         for w in std::mem::take(&mut self.close) {
             self.close_window(w);
         }
-        for (w, width, height) in std::mem::take(&mut self.resize) {
+        let resize = std::mem::take(&mut self.resize);
+        for (i, &(w, width, height)) in resize.iter().enumerate() {
             if w == self.root {
                 self.rescale(width, height);
+                continue;
+            }
+            if superseded(&resize, i) {
                 continue;
             }
             if self.windows.get(&w).is_some_and(|s| s.present.is_some()) {
@@ -4292,10 +4314,13 @@ impl State {
                 let synced = self.synced_toplevel(w);
                 // the configure is a window-geometry size; a normally framed
                 // window's geometry is the whole surface, a maximised one's
-                // is the content (the header is detached)
+                // is the content (the header is detached). Its states are
+                // this configure's: the window's newest (`superseded`), and
+                // each configure queues one entry of states.
                 let pending = self
                     .states
                     .iter()
+                    .rev()
                     .find(|(x, ..)| *x == w)
                     .map(|(_, m, f, _)| (*m, *f));
                 let (max, full) = pending.unwrap_or((s.maximized, s.fullscreen));
@@ -4930,7 +4955,15 @@ impl State {
         let was = s.scales.committed();
         let geometry = (s.window_geometry.2, s.window_geometry.3);
         if let Some(fence) = s.scales.commit(scale as u32, geometry) {
-            self.wl_display.sync(&self.qh, Fence { window: w, fence });
+            let showing = s.scales.generation();
+            self.wl_display.sync(
+                &self.qh,
+                Fence {
+                    window: w,
+                    showing,
+                    fence,
+                },
+            );
             if was != scale as u32 {
                 let (lw, lh) = (
                     (i32::from(b.width) + scale / 2) / scale,
@@ -5367,11 +5400,10 @@ impl State {
         // change of S the compositor may still measure it on the surface
         // from before (livescale.rs): its X offset is local x that S.
         if s.viewport.is_some() {
-            let k = f64::from(s.scales.input_scale(self.scale())) / scale;
-            Some((
-                f64::from(s.x) / scale + sx * k,
-                f64::from(s.y) / scale + sy * k,
-            ))
+            Some(
+                s.scales
+                    .local_to_logical((s.x, s.y), (sx, sy), self.scale()),
+            )
         } else {
             Some(((f64::from(s.x) + sx) / scale, (f64::from(s.y) + sy) / scale))
         }
@@ -6191,6 +6223,14 @@ impl State {
         self.sync.as_ref().map_or(1, |s| s.scale)
     }
 
+    /// The scale state of a surface shown now (`livescale`): each showing
+    /// has its own number, so a fence sent for a window's earlier showing
+    /// (unmapped and shown again within a round trip) retires nothing of it.
+    fn next_scales(&mut self) -> livescale::SurfaceScale {
+        self.showings = self.showings.wrapping_add(1);
+        livescale::SurfaceScale::new(self.showings)
+    }
+
     /// Publishes S through XSETTINGS/Xft.dpi and mirrors GNOME's live
     /// settings (theme, fonts, cursor, ...) as they change (M3/M4).
     fn update_settings(&mut self) {
@@ -6430,6 +6470,7 @@ impl State {
             Err(e) => {
                 if grabbed {
                     let _ = self.x.ungrab_server();
+                    let _ = self.x.flush();
                 }
                 crate::vlog!("-showwindows: can't configure {w:#x}: {e}");
                 return;
@@ -6448,6 +6489,11 @@ impl State {
         let _ = self.x.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev);
         if grabbed {
             let _ = self.x.ungrab_server();
+            // out now: the grab holds every other X client until the server
+            // reads the ungrab, and buffered it waited for the next reply or
+            // the end of the main-loop turn (header painting, the Wayland
+            // dispatch)
+            let _ = self.x.flush();
         }
         // what X has now (outer size: the border included)
         let b = 2 * i32::from(border);
@@ -6621,11 +6667,22 @@ impl State {
                 }
             }
             E::MonitorsFailed => {
-                // no answer is coming: ask again on the next change, and
-                // what waited goes (the next answer's resync has it)
+                // no answer is coming for that ask: ask once more, and what
+                // waited for the layout waits on for that answer; a second
+                // failure drops it, and the next change asks again
+                // (`winsync::LayoutGate::failed`)
                 if let Some(sync) = self.sync.as_mut() {
                     sync.monitors_asked = false;
-                    sync.layout.reset();
+                    if sync.layout.failed() {
+                        crate::log!(
+                            "-showwindows: the desktop's monitors could not be read: asking once more"
+                        );
+                        sync.ask_monitors();
+                    } else {
+                        crate::log!(
+                            "-showwindows: the desktop's monitors could not be read again: the next monitor change asks again"
+                        );
+                    }
                 }
             }
             E::WorkArea(_) => {
@@ -7539,6 +7596,7 @@ impl State {
         }
         surface.commit();
         crate::log!("-showscreen: showing the {sw}x{sh} X screen as one window");
+        let scales = self.next_scales();
         self.windows.insert(
             self.root,
             Shown {
@@ -7587,7 +7645,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(sw), i32::from(sh)),
-                scales: livescale::SurfaceScale::default(),
+                scales,
             },
         );
         Ok(())
@@ -8141,17 +8199,28 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                 // surface-local (logical) pixels; X is logical x S. The
                 // compositor repeats the current logical size on every
                 // configure (including a move), so converting here is what
-                // keeps an X window from shrinking by S each time. Right
-                // after a change of S it may still repeat the size from
-                // before it: that is no size it asks for (livescale.rs).
+                // keeps an X window from shrinking by S each time. A
+                // configure of a geometry the bridge committed (the last
+                // one, or one from before an S change or resize that the
+                // compositor may still have) only repeats it, unless a
+                // configure was taken as a request since: that is no size it
+                // asks for (livescale.rs).
                 let repeats = state
                     .windows
                     .get(w)
                     .is_some_and(|s| s.scales.repeats(width, height));
                 if repeats {
                     crate::vlog!(
-                        "-showwindows: configure {w:#x}: {width}x{height} repeats the geometry from before the S change"
+                        "-showwindows: configure {w:#x}: {width}x{height} repeats the committed geometry: X keeps its size"
                     );
+                } else if width > 0
+                    && height > 0
+                    && let Some(s) = state.windows.get_mut(w)
+                {
+                    // the compositor asked for a size: a later configure of
+                    // a geometry committed before it is a request too (a
+                    // restore right after a maximise)
+                    s.scales.requested(width, height);
                 }
                 let (width, height) = if repeats {
                     (0, 0)
@@ -8293,11 +8362,14 @@ impl Dispatch<wl_callback::WlCallback, Window> for State {
     }
 }
 
-/// A `wl_display.sync` sent right after a shown surface's commit at a new S
-/// (its user data): when it comes back, the compositor has that commit
-/// (`livescale::SurfaceScale::fenced`).
+/// A `wl_display.sync` sent right after a shown surface's commit of a new S
+/// or window geometry (its user data): when it comes back, the compositor
+/// has that commit (`livescale::SurfaceScale::fenced`). `showing` tells the
+/// window's showings apart: one unmapped and shown again within a round trip
+/// numbers its fences afresh.
 struct Fence {
     window: Window,
+    showing: u32,
     fence: u32,
 }
 
@@ -8313,7 +8385,7 @@ impl Dispatch<wl_callback::WlCallback, Fence> for State {
         if let wl_callback::Event::Done { .. } = event
             && let Some(s) = state.windows.get_mut(&data.window)
         {
-            s.scales.fenced(data.fence);
+            s.scales.fenced(data.showing, data.fence);
         }
     }
 }
@@ -9487,6 +9559,17 @@ mod tests {
             p1_main(&[(0x20, false, false, 500), (0x10, false, false, 50)]),
             Some(0x20)
         );
+    }
+    #[test]
+    fn only_a_windows_newest_configure_of_a_dispatch_counts() {
+        // a maximise and its restore within a frame, between another
+        // window's configure: X goes straight to the restored size
+        let r = [(1, 1280, 688), (2, 300, 200), (1, 400, 300)];
+        assert!(superseded(&r, 0), "the maximise: a newer one follows");
+        assert!(!superseded(&r, 1));
+        assert!(!superseded(&r, 2), "the restore counts");
+        assert!(!superseded(&r, 3), "out of range");
+        assert!(!superseded(&[], 0));
     }
     #[test]
     fn header_hit_testing_uses_logical_content_at_1x_and_2x() {
