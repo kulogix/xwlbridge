@@ -1,8 +1,6 @@
 //! `-showwindows` window sync with the desktop: the bridge side of the
 //! bundled GNOME Shell extension `xwlbridge-windows@xwlbridge`, which serves
-//! `org.xwlbridge.Windows1` on the session bus (research/release/
-//! design_desktop_integration.md section 2, design_x_capability_gaps.md
-//! sections A and B).
+//! `org.xwlbridge.Windows1` on the session bus (docs/extension.md).
 //!
 //! A Wayland client cannot place its own toplevel, so a shown X window's
 //! position reaches the desktop only through the extension, which finds the
@@ -1048,9 +1046,9 @@ impl Layers {
     }
 }
 
-/// What the window sync carries out (research/release/p6/audit_winstate.md
-/// C1). Window state (keep-above, attention, activation, which window has
-/// the keyboard) is told by window tag and needs no coordinates: it syncs
+/// What the window sync carries out (winstate audit C1). Window state
+/// (keep-above, attention, activation, which window has the keyboard) is
+/// told by window tag and needs no coordinates: it syncs
 /// whenever the extension is there and compatible. Geometry (positions and
 /// sizes both ways, the initial position, X's stacking order, the work
 /// area) puts X windows where the desktop has them, so it also needs the
@@ -1156,10 +1154,12 @@ impl StateStamps {
 /// Whether the desktop's monitors fit the X screen of size `screen` one to
 /// one **in X space**: every monitor's logical rectangle times `scale` lies
 /// on the X screen and the screen is exactly their bounds, which the window
-/// sync needs (it puts X windows where the desktop has them, and pointer
-/// input reaches only the X screen). `scale` is S from [`hidpi_scale`]; 1
-/// is the old behaviour (a scaled monitor keeps the sync off, because X and
-/// the desktop would be in different spaces). Otherwise why not.
+/// geometry sync needs (it puts X windows where the desktop has them, and
+/// pointer input reaches only the X screen). `scale` is S from
+/// [`hidpi_scale`]; 1 is the old behaviour (a scaled monitor keeps the
+/// geometry sync off, because X and the desktop would be in different
+/// spaces; window state needs no coordinates, see [`Reach`]). Otherwise why
+/// not.
 pub fn layout_fits(monitors: &[MonitorInfo], screen: (u16, u16), scale: u32) -> Result<(), String> {
     let scale = scale.max(1);
     if monitors.is_empty() {
@@ -1173,7 +1173,7 @@ pub fn layout_fits(monitors: &[MonitorInfo], screen: (u16, u16), scale: u32) -> 
         for m in monitors {
             if (m.scale - 1.0).abs() > 1e-6 {
                 return Err(format!(
-                    "monitor {} is scaled {}x: the sync needs unscaled monitors with HiDPI off",
+                    "monitor {} is scaled {}x: the geometry sync needs unscaled monitors with HiDPI off",
                     m.index, m.scale
                 ));
             }
@@ -2611,7 +2611,7 @@ mod tests {
         assert_eq!(g.frame(XID).map(|m| m.rect), Some(r(9, 9)));
     }
 
-    // ---- review fixes (research/release/p1/p1-fix.md) ----
+    // ---- review fixes (0.3.0) ----
 
     /// The desktop restores the rectangle our last MoveResize got (an
     /// unmaximise, an untile): X follows it (B1).
@@ -4311,8 +4311,9 @@ new GLib.MainLoop(null, false).run();
 /// windows of the calling process), and drives the extension through
 /// `bus::Client`, feeding what comes back into `Geometry`. Needs
 /// gnome-shell with xwlbridge-windows@xwlbridge enabled on this session bus
-/// and WAYLAND_DISPLAY (research/release/p1/p1-client.md has a container
-/// recipe): `cargo test --features gnome,xvfb e2e -- --ignored`.
+/// and WAYLAND_DISPLAY (the headless-shell scripts in contrib/gnome-shell/tests
+/// start such a session in a container): `cargo test --features gnome,xvfb
+/// e2e -- --ignored`.
 #[cfg(all(test, feature = "gnome"))]
 mod e2e_tests {
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};

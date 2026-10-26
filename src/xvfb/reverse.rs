@@ -105,9 +105,9 @@ mod clientmsg;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap on
-// the reverse keyboards,
+// the reverse keyboards (also the agent's, under -reverseinput),
 mod keyboard;
-mod keymap;
+pub(super) mod keymap;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
@@ -1442,9 +1442,8 @@ struct CursorImage {
 }
 
 /// `-showwindows`' window sync with the desktop, through the bundled GNOME
-/// Shell extension `xwlbridge-windows@xwlbridge` (`winsync`; design:
-/// research/release/design_desktop_integration.md section 2,
-/// design_x_capability_gaps.md sections A and B). Everything it changes
+/// Shell extension `xwlbridge-windows@xwlbridge` (`winsync`;
+/// docs/extension.md). Everything it changes
 /// happens only while the extension is `available`; otherwise (no
 /// extension, an old one, the lock screen, a build without `gnome`, or
 /// `XWLBRIDGE_WINDOWS_EXTENSION=off`) the bridge behaves as 0.1.2. Window

@@ -163,7 +163,7 @@ unhostlike() { kill $HOSTLIKE 2>/dev/null; wait $HOSTLIKE 2>/dev/null; HOSTLIKE=
 # fake GNOME tools with state in $FAKE_DIR, each call logged in $FAKE_DIR/gnome.log: gsettings (org.gnome.shell's
 # extension keys; $FAKE_DIR/gs_memory_backend: writes accepted and never stored; $FAKE_DIR/gs_locked: the keys it
 # lists are locked by the administrator, as a dconf lock: not writable, and a write fails; $FAKE_DIR/gs_slow:
-# `writable` takes 0.5 s), gnome-extensions (the running shell knows the window extension while
+# `writable` answers once two callers are in it, or after 5 s), gnome-extensions (the running shell knows the window extension while
 # $FAKE_DIR/shell_knows_ext exists: enable/disable then edit the lists as the shell's EnableExtension/
 # DisableExtension do, and answer true even when the settings did not keep it, as GNOME does;
 # $FAKE_DIR/ext_write_delay: the edit lands 0.3 s after the answer; $FAKE_DIR/shell_own_settings: the shell's
@@ -181,7 +181,10 @@ case "$1 ${2:-}" in
       disable-user-extensions|disable-extension-version-validation) cat "$d/$3" 2>/dev/null || echo false;;
       *) exit 1;;
     esac;;
-  "writable org.gnome.shell") [ -e "$FAKE_DIR/gs_slow" ] && sleep 0.5
+  "writable org.gnome.shell") if [ -e "$FAKE_DIR/gs_slow" ]; then
+      : >"$FAKE_DIR/gs_slow.$$"
+      for _ in $(seq 100); do [ "$(ls "$FAKE_DIR" | grep -c '^gs_slow\.')" -ge 2 ] && break; sleep 0.05; done
+    fi
     grep -qxF -- "${3:-}" "$FAKE_DIR/gs_locked" 2>/dev/null && echo false || echo true;;
   "set org.gnome.shell") grep -qxF -- "$3" "$FAKE_DIR/gs_locked" 2>/dev/null && { echo "The key is not writable" >&2; exit 1; }
     [ -e "$FAKE_DIR/gs_memory_backend" ] && exit 0   # accepted, never stored
@@ -917,12 +920,19 @@ check "deb, TERM while the first start enables it: the start dies of TERM, the b
 check "  ...the marker it held is given back" bash -c '[ "$1" = yes ] && [ ! -e "$2" ]' _ "$held" "$MK"
 erun
 check "  ...the next start enables it" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && marker_is enabled && echo yes)"
-# two starts at once (both services enabled; \`writable\` slowed down so both pass the marker test first): the
-# exclusive marker lets one enable it, with one line
+# the same for a HUP (the session's hangup at a logout); INT can't be sent this way: a background job ignores it
+efresh; : >"$FE/ext_hang"; held=no
+( FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" exec "$C" run >"$T/out_term" 2>"$T/err" ) & cp=$!
+for _ in $(seq 50); do grep -q "^gnome-extensions enable" "$FE/gnome.log" && break; sleep 0.1; done
+marker_is enabling && held=yes
+kill -HUP $cp; wait $cp; rc=$?; rm -f "$FE/ext_hang"
+check "deb, HUP while the first start enables it: the start dies of HUP, the marker is given back" bash -c '[ "$1" = 129 ] && [ "$2" = yes ] && [ ! -e "$3" ] && ! grep -q "^ARG=" "$4"' _ "$rc" "$held" "$MK" "$T/out_term"
+# two starts at once (both services enabled; \`writable\` holds each until both are in it, so both pass the marker
+# test first): the exclusive marker lets one enable it, with one line
 efresh; : >"$FE/gs_slow"
 ( FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" exec "$C" run >/dev/null 2>"$T/err1" ) & p1=$!
 ( FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" exec "$C" --display run >/dev/null 2>"$T/err2" ) & p2=$!
-wait $p1 $p2; rm -f "$FE/gs_slow"
+wait $p1 $p2; rm -f "$FE"/gs_slow*
 check "deb, two starts at once: both asked GNOME's settings, one enable, one line" bash -c '[ "$1" = 2 ] && [ "$2" = 1 ] && [ "$3" = 1 ]' _ \
   "$(grep -c "^gsettings writable org.gnome.shell enabled-extensions" "$FE/gnome.log")" "$(grep -c "^gnome-extensions enable" "$FE/gnome.log")" "$(cat "$T/err1" "$T/err2" | grep -c "enabled the GNOME Shell extension")"
 # GNOME Shell's own search path, $XDG_DATA_DIRS (the user manager's), when the test override is unset: the first
@@ -982,6 +992,24 @@ if command -v python3 >/dev/null; then
   check "doctor, deb after an interrupted first enable: warn, interrupted (not the user's choice), the next start enables it" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled: the service's first enable on 2026-10-01T10:00:00Z was interrupted | The service enables it for $ME at its next start" <<<"$d"
   touch "$MK"; d=$(edoc)
   check "doctor, deb while a start is enabling it: info" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX): the service is enabling it for $ME (since 2026-10-01T10:00:00Z)" <<<"$d"
+  # turned off before the first start (in disabled-extensions, no marker yet): the next start keeps it off, so the
+  # doctor promises no enable
+  KEPT_PRE="and turned off for $ME, which the service keeps (it is in GNOME's list of disabled extensions, so the service's first start leaves it off)"
+  efresh; printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"; d=$(edoc)
+  check "doctor, deb turned off before the first start: info, kept off, how to turn it on (no promise of an enable)" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) $KEPT_PRE | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
+  erun; d2=$(edoc)
+  check "  ...and the start does keep it off; the doctor then says so too" bash -c '[ "$1" = yes ] && grep -q "^info .* and turned off for .*, which the service keeps (it was off when the service first ran" <<<"$2"' _ "$(kept_off && echo yes)" "$d2"
+  # an interrupted first enable, and the user turned it off since: kept off as well
+  efresh; mkdir -p "${MK%/*}"; echo "enabling 2026-10-01T10:00:00Z" >"$MK"; touch -d '3 minutes ago' "$MK"
+  printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"; d=$(edoc)
+  check "doctor, deb after an interrupted first enable, turned off since: info, kept off" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) $KEPT_PRE" <<<"$d"
+  erun
+  check "  ...and the start keeps it off" kept_off
+  # extension=off and turned off before: the way back is auto plus turning it on, not a restart
+  efresh; printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"; d=$(edoc)
+  check "doctor, deb with extension=off, turned off before: info, auto and then turning it on" grep -q "^info .*turned off (extension=off); still installed in $SX | .*To use it: xwlbridge-ctl config set extension auto, then turn it on: gnome-extensions enable $EXT_UUID" <<<"$d"
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
 fi
 rm -rf "$FE" "$HOME/.local/state" "$T/sysext"
 

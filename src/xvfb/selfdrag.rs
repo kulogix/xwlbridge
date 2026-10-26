@@ -67,8 +67,8 @@
 //! busy), random latencies on both connections, the X client moving its
 //! window with the pointer, the bridge pacing its MoveResize requests. The
 //! simulation reproduces what was measured with both earlier rules
-//! (research/release/p1/p1-validate.md) and the review of the first version
-//! of this one (p1-absdrag-review.md: a drag the desktop holds at an edge,
+//! (the 0.3.0 validation runs) and the review of the first version of this
+//! one (a drag the desktop holds at an edge,
 //! repeated and uneven absolute positions); `sweep` compares the rules over
 //! event rates, slowing drags and irregular event times.
 

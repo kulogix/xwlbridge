@@ -1,6 +1,9 @@
 # Every Wayland request that carries a string goes through a guarded sender (src/util/wire.rs): a request over
-# 4096 bytes ends the whole connection (wayland-backend's MAX_BYTES_OUT; under -showwindows, every shown window),
-# and a NUL in a string panics the sending thread. The senders carry #[allow(clippy::disallowed_methods)].
+# 4096 bytes ends the whole connection (the compositor's limit, libwayland-server's; under -showwindows, every shown
+# window), and a NUL in a string panics the sending thread. The senders carry #[allow(clippy::disallowed_methods)].
+# A path below that names nothing only makes clippy print a warning line (it still exits 0) and turns its lint off,
+# so util::wire's test every_request_clippy_forbids_is_a_path_that_exists names each one again as a path that must
+# compile: add a request to both lists.
 disallowed-methods = [
     # wayland.xml
     { path = "wayland_client::protocol::wl_data_source::WlDataSource::offer", reason = "send strings through util::wire" },

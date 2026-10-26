@@ -1,9 +1,8 @@
 //! `-showwindows` decorations: a bridge-drawn Adwaita-like header for X
 //! windows shown on the desktop, in its own `wl_subsurface`.
 //!
-//! Design: `research/release/design_decorations.md` (section 10 decisions
-//! override the earlier text). This module holds the parts that do not know
-//! about X or Wayland:
+//! What it does for the user: docs/no-split.md, "Window decorations". This
+//! module holds the parts that do not know about X or Wayland:
 //!
 //! - [`FrameGeom`]: the one conversion between the *content* rectangle (the X
 //!   window and its border, which is the `xdg_surface` window geometry and the

@@ -2,8 +2,7 @@
 //!
 //! mutter 50.1's `GetCurrentState` keeps a stale `primary` flag after any
 //! primary change: both logical monitors read `primary = true` from then on
-//! (research/release/p2/dynamic/README.md, "GetCurrentState keeps a stale
-//! primary"), so neither "the one with the flag" nor "the first one with the
+//! (measured in the 0.3.0 live-display tests), so neither "the one with the flag" nor "the first one with the
 //! flag" is the desktop's primary. This decides it from what is known:
 //!
 //! 1. one flag: that monitor (no ambiguity to resolve);

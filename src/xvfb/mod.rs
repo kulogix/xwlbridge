@@ -86,7 +86,7 @@ mod a11ybus;
 mod attrib;
 mod clip;
 mod cursor;
-// -showwindows decorations (research/release/design_decorations.md)
+// -showwindows decorations (docs/no-split.md, "Window decorations")
 mod decor;
 // GNOME's live settings for the decorations (settings portal, dconf fallback)
 #[cfg(feature = "gnome")]
@@ -4168,14 +4168,15 @@ impl Agent {
                      can't be picked out; X clients see its first"
                 );
             }
-            text.to_string()
+            // (GNOME 46's): with as many key types as the core keyboards hold, or the X server may refuse it
+            reverse::keymap::pad_types(&text, self.core_keyboard_types()).into_owned()
         });
         let ran = run_xkbcomp(&keymap, self.display, &self.auth.file, None);
         match ran {
             Ok(()) => {
                 crate::log!("xvfb: uploaded the compositor keymap");
                 self.publish_rules_names();
-                true
+                self.reverse_input_keymap(&text, group, loud)
             }
             Err(e) => {
                 if loud {
@@ -4193,6 +4194,82 @@ impl Agent {
 }
 
 impl Agent {
+    /// The most key types the core keyboard or a keyboard attached to it holds (an upload without a device reaches
+    /// them all, and the X server checks each: `reverse::keymap::pad_types`); 0 if unknown.
+    fn core_keyboard_types(&self) -> usize {
+        use x11rb::protocol::xkb::ConnectionExt as _;
+        let core = self
+            .conn
+            .xkb_get_state(xkb::ID::USE_CORE_KBD.into())
+            .map_err(AnyError::from)
+            .and_then(|c| c.reply().map_err(AnyError::from));
+        let keyboards = core
+            .and_then(|s| reverse::keymap::keyboards_of(&self.conn, u16::from(s.device_id)))
+            .unwrap_or_default();
+        keyboards
+            .iter()
+            .map(|&k| reverse::keymap::keyboard_types(&self.conn, k))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// `-reverseinput` without `-showwindows`: the reverse master's keyboards get the core keyboard's keymap too
+    /// (the active layout). The desktop-side proxy (tools/x11-a11y-proxy) makes the reverse master the ClientPointer
+    /// of every client it types into, so that client reads its keys with the reverse master's keymap, and it gets the
+    /// person's keys as the keycodes GNOME read them with; on the X server's default map a non-US layout typed wrong
+    /// characters (AltGr was Alt, `ü` was `[`). With `-showwindows` the reverse thread loads the desktop's whole
+    /// keymap there instead (`reverse::keymap`). Returns whether the reverse keyboards have it (or need nothing).
+    fn reverse_input_keymap(&self, text: &str, group: u32, loud: bool) -> bool {
+        let Some(devs) = self.reverse.as_ref() else {
+            return true;
+        };
+        if self.server.config.showwindows {
+            return true;
+        }
+        let plan = reverse::keymap::Plan::active_layout(text, group);
+        let t0 = Instant::now();
+        let loaded =
+            reverse::keymap::keyboards_of(&self.conn, devs.keyboard).and_then(|keyboards| {
+                let mut ways = Vec::new();
+                for &k in &keyboards {
+                    ways.push(reverse::keymap::load(
+                        &self.conn,
+                        self.display,
+                        &self.auth.file,
+                        k,
+                        &plan,
+                        "-reverseinput",
+                    )?);
+                }
+                ways.dedup();
+                Ok((keyboards, ways))
+            });
+        match loaded {
+            Ok((keyboards, ways)) => {
+                crate::log!(
+                    "xvfb: -reverseinput: loaded the core keyboard's keymap ({}) into the reverse keyboards \
+                     {keyboards:?} ({}, {} ms)",
+                    plan.describe(),
+                    ways.join(", "),
+                    t0.elapsed().as_millis()
+                );
+                true
+            }
+            Err(e) => {
+                if loud {
+                    crate::warning!(
+                        "xvfb: -reverseinput: can't load the core keyboard's keymap ({}) onto the reverse \
+                         keyboards, so what the proxy types may come out in another layout (retrying): {e}",
+                        plan.describe()
+                    );
+                } else {
+                    crate::vlog!("xvfb: -reverseinput: keymap load failed again: {e}");
+                }
+                false
+            }
+        }
+    }
+
     /// `_XKB_RULES_NAMES` on the root, as setxkbmap leaves it: xkbcomp loads a
     /// keymap without touching it, so `setxkbmap -query` (and whatever else
     /// reads it) would go on naming the X server's default layout ("us") for
@@ -4286,17 +4363,36 @@ fn run_xkbcomp(
         .unwrap_or_else(|_| Err(io::Error::other("keymap writer panicked")));
     if !out.status.success() {
         // (a write error then is just xkbcomp having quit early)
-        let why = String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .take(4)
-            .collect::<Vec<_>>()
-            .join(" | ");
+        let why = xkbcomp_failure(&String::from_utf8_lossy(&out.stderr));
         return Err(io::Error::other(format!(
             "xkbcomp failed ({}): {why}",
             out.status
         )));
     }
     wrote
+}
+
+/// What xkbcomp's `stderr` says went wrong: its first four lines that are not warnings (a warning is a line
+/// beginning with "Warning" and the indented lines after it; a libxkbcommon keymap text gets several before the
+/// X server's error), or its first four lines if all are.
+fn xkbcomp_failure(stderr: &str) -> String {
+    let mut warning = false;
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter(|l| {
+            if !l.starts_with(char::is_whitespace) {
+                warning = l.starts_with("Warning");
+            }
+            !warning && !l.trim().is_empty()
+        })
+        .take(4)
+        .map(str::trim)
+        .collect();
+    if errors.is_empty() {
+        stderr.lines().take(4).collect::<Vec<_>>().join(" | ")
+    } else {
+        errors.join(" | ")
+    }
 }
 
 /// xkbcomp's arguments: the source on stdin, uploaded to `:display`'s core
@@ -5031,6 +5127,32 @@ mod tests {
             super::xkbcomp_args(20, Some(11)),
             ["-w", "0", "-i", "11", "-", ":20"]
         );
+    }
+
+    #[test]
+    fn an_xkbcomp_failure_is_told_by_its_error_not_its_warnings() {
+        // what xkbcomp printed for GNOME 50's fr keymap text after its de one (libxkbcommon 1.13)
+        let stderr = "Warning:          Unsupported maximum keycode 708, clipping.\n\
+                      \x20                 X11 cannot support keycodes above 255.\n\
+                      Warning:          Virtual modifier Hyper multiply defined\n\
+                      \x20                 Using 0, ignoring 0\n\
+                      X Error of failed request:  BadValue (integer parameter out of range for operation)\n\
+                      \x20 Major opcode of failed request:  135 (XKEYBOARD)\n\
+                      \x20 Minor opcode of failed request:  9 (XkbSetMap)\n\
+                      \x20 Value in failed request:  0x1314000b\n\
+                      \x20 Serial number of failed request:  54\n";
+        assert_eq!(
+            super::xkbcomp_failure(stderr),
+            "X Error of failed request:  BadValue (integer parameter out of range for operation) | \
+             Major opcode of failed request:  135 (XKEYBOARD) | Minor opcode of failed request:  9 (XkbSetMap) | \
+             Value in failed request:  0x1314000b"
+        );
+        // nothing but warnings: those
+        assert_eq!(
+            super::xkbcomp_failure("Warning: a\n  b\n"),
+            "Warning: a |   b"
+        );
+        assert_eq!(super::xkbcomp_failure(""), "");
     }
 
     #[test]

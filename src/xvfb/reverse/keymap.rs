@@ -12,17 +12,23 @@
 //! it loads it onto the reverse master keyboard and every keyboard attached to it. Following the layout group
 //! (`wl_keyboard.modifiers`) is a later step; until then the X server's group stays where it is (the first).
 //!
-//! How it loads: XkbGetKbdByName with the xkeyboard-config components the keymap names, which the X server
-//! compiles from its own data (setxkbmap's way, one request per device and no process of ours). x11rb's
-//! GetKbdByName lacks the component names (xcb-proto has no field for them), so the request is encoded here. A
-//! keymap that names no components (mutter 46 wrote "(unnamed)"), names the request can't carry, or a load the
-//! server refuses go to `xkbcomp -i <device>` instead, as the agent's upload does for the core keyboard.
+//! How it loads ([`Plan`], [`load`]): XkbGetKbdByName with the xkeyboard-config components the keymap names,
+//! which the X server compiles from its own data (setxkbmap's way, one request per device and no process of
+//! ours). x11rb's GetKbdByName lacks the component names (xcb-proto has no field for them), so the request is
+//! encoded here. Names the request can't carry, or a load the server refuses, go to `xkbcomp -i <device>` with the
+//! components' include form, and then with the keymap's own text, which is what GNOME's own Xwayland compiles: it
+//! has everything resolved, so it also loads a layout the X server's data lacks (one only libxkbcommon finds, in
+//! `~/.config/xkb`). A keymap that names no components (GNOME 46's libxkbcommon 1.6 writes "(unnamed)") goes
+//! from its text alone. A text gets as many key types as the device holds ([`pad_types`]).
 //!
-//! The core keyboard keeps the agent's map (the active layout alone): the forward path is unchanged.
+//! The core keyboard keeps the agent's map (the active layout alone): the forward path is unchanged. Under
+//! `-reverseinput` without `-showwindows` there is no reverse thread, and the agent loads the core keyboard's
+//! keymap onto the reverse keyboards with [`load`] too (`Agent::upload_keymap`).
 
+use std::borrow::Cow;
 use std::io::IoSlice;
 use std::os::fd::OwnedFd;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use x11rb::connection::RequestConnection as _;
@@ -31,7 +37,7 @@ use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use super::State;
-use crate::bridge::xkbdesc::component_name;
+use crate::bridge::xkbdesc::{component_name, one_layout};
 use crate::xvfb::AnyError;
 
 /// The longest keymap the compositor may hand us (libxkbcommon's are about 60 KB; more than this is not a keymap).
@@ -84,31 +90,214 @@ fn legal(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b"()*-/:?_+%|".contains(&b)
 }
 
-/// How a compositor keymap goes onto a device.
+/// How a compositor keymap goes onto a device: the ways [`load`] tries, in order, until one works.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Plan {
-    /// XkbGetKbdByName with these components.
-    ByName(Components),
-    /// `xkbcomp -i <device>` with this keymap source.
-    Source(String),
+pub(crate) struct Plan {
+    /// The symbols it names (for the log), if it names its components.
+    symbols: Option<String>,
+    /// XkbGetKbdByName with these components, when the request can carry them.
+    by_name: Option<Components>,
+    /// Then `xkbcomp -i <device>` with each of these.
+    sources: Vec<Source>,
+}
+
+/// What xkbcomp compiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Source {
+    /// A keymap that includes the components by name, from the xkb data xkbcomp finds (the X server's).
+    Include(String),
+    /// A keymap text as the compositor wrote it.
+    Text(String),
 }
 
 impl Plan {
+    /// The desktop's keymap `text`, every layout of it (the reverse thread's).
     pub fn of(text: &str) -> Plan {
+        let c = Components::of(text);
+        Plan {
+            symbols: c.as_ref().map(|c| c.symbols.clone()),
+            by_name: c.clone().filter(Components::by_name),
+            sources: c
+                .map(|c| Source::Include(c.source()))
+                .into_iter()
+                .chain([Source::Text(text.to_owned())])
+                .collect(),
+        }
+    }
+
+    /// The keymap the agent uploads to the core keyboard (`Agent::upload_keymap`): only the compositor's active
+    /// layout `group` (from 0) when `text` names its components, else the text as it is, every layout in it.
+    pub fn active_layout(text: &str, group: u32) -> Plan {
         match Components::of(text) {
-            Some(c) if c.by_name() => Plan::ByName(c),
-            Some(c) => Plan::Source(c.source()),
-            None => Plan::Source(text.to_owned()),
+            Some(c) => {
+                let c = Components {
+                    symbols: one_layout(&c.symbols, group),
+                    ..c
+                };
+                Plan {
+                    symbols: Some(c.symbols.clone()),
+                    by_name: Some(c.clone()).filter(Components::by_name),
+                    sources: vec![Source::Include(c.source())],
+                }
+            }
+            None => Plan {
+                symbols: None,
+                by_name: None,
+                sources: vec![Source::Text(text.to_owned())],
+            },
         }
     }
 
     /// What the log calls it.
-    fn describe(&self) -> &str {
+    pub fn describe(&self) -> &str {
+        self.symbols
+            .as_deref()
+            .unwrap_or("a keymap without component names")
+    }
+}
+
+impl Source {
+    fn describe(&self) -> &'static str {
         match self {
-            Plan::ByName(c) => &c.symbols,
-            Plan::Source(_) => "a keymap without component names",
+            Source::Include(_) => "its components' include form",
+            Source::Text(_) => "its text",
         }
     }
+}
+
+/// Loads `plan` onto keyboard `kbd` of X display `display`: by name over `x` (which has done XkbUseExtension), else
+/// with xkbcomp (connecting with the engine's authority file `xauthority`), one way after the other until one
+/// works. Says which did; `flag` names the mode in the log.
+pub(crate) fn load(
+    x: &RustConnection,
+    display: u32,
+    xauthority: &Path,
+    kbd: u16,
+    plan: &Plan,
+    flag: &str,
+) -> Result<&'static str, AnyError> {
+    let mut failed = Vec::new();
+    if let Some(c) = &plan.by_name {
+        match load_by_name(x, kbd, c) {
+            Ok(()) => return Ok("by component names"),
+            Err(e) => failed.push(format!("XkbGetKbdByName: {e}")),
+        }
+    }
+    for source in &plan.sources {
+        let (keymap, way) = match source {
+            Source::Include(s) => (Cow::Borrowed(s.as_str()), "with xkbcomp"),
+            Source::Text(t) => (
+                pad_types(t, keyboard_types(x, kbd)),
+                "from its text with xkbcomp",
+            ),
+        };
+        match crate::xvfb::run_xkbcomp(&keymap, display, xauthority, Some(kbd)) {
+            Ok(()) => {
+                if !failed.is_empty() {
+                    crate::vlog!(
+                        "{flag}: keyboard {kbd}: {} failed, so the keymap went {way}",
+                        failed.join("; ")
+                    );
+                }
+                return Ok(way);
+            }
+            Err(e) => failed.push(format!("xkbcomp of {}: {e}", source.describe())),
+        }
+    }
+    Err(failed.join("; ").into())
+}
+
+/// How many key types keyboard `kbd` (or `xkb::ID::USE_CORE_KBD`) holds now, or 0 if that can't be read.
+pub(crate) fn keyboard_types(x: &RustConnection, kbd: u16) -> usize {
+    x.xkb_get_map(
+        kbd,
+        0u16.into(),
+        0u16.into(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0u16.into(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+    .ok()
+    .and_then(|c| c.reply().ok())
+    .map_or(0, |r| usize::from(r.total_types))
+}
+
+/// Keymap `text` with unused one-level key types added at the end of its `xkb_types` section, until it has
+/// `at_least`; as it is if it has as many, or names its types by an include.
+///
+/// XkbSetMap checks the keys a device has now against the new keymap's number of types, before it replaces those
+/// keys (the X server refuses with BadValue, error value 0x13: a key, a group and the type it uses). So a keymap
+/// with fewer types than the highest one the device's keys use is refused. libxkbcommon 1.13 (GNOME 50) writes
+/// only the types its keys use: 12 for `de,us` and 11 for `fr,us`, where the X server compiles 26 from its own data
+/// and libxkbcommon 1.6 (GNOME 46) writes 24. So a switch from de to fr through the text was refused, and so was
+/// any text after a keymap the X server compiled. The X server keeps the types past a smaller keymap's anyway, so
+/// the padded keymap leaves the device with as many types as before, and no key uses the added ones.
+pub(crate) fn pad_types(text: &str, at_least: usize) -> Cow<'_, str> {
+    let Some((close, have)) = types_section(text) else {
+        return Cow::Borrowed(text);
+    };
+    if have >= at_least {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + (at_least - have) * 80);
+    out.push_str(&text[..close]);
+    for n in have..at_least {
+        out.push_str(&format!(
+            "\ttype \"XWLBRIDGE_UNUSED_{n}\" {{\n\t\tmodifiers= none;\n\t\tlevel_name[1]= \"Any\";\n\t}};\n"
+        ));
+    }
+    out.push_str(&text[close..]);
+    Cow::Owned(out)
+}
+
+/// In keymap `text`: where its `xkb_types` section ends (the index of its closing brace) and how many types it
+/// defines, or `None` without such a section or with an `include` in it.
+fn types_section(text: &str) -> Option<(usize, usize)> {
+    let start = text.match_indices("xkb_types").map(|(i, _)| i).find(|&i| {
+        text[..i]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|l| l.trim().is_empty())
+    })?;
+    let open = start + text[start..].find('{')?;
+    let b = text.as_bytes();
+    let word = |i: usize, w: &str| {
+        text[i..].starts_with(w)
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_'))
+            && text[i + w.len()..].starts_with(|c: char| c.is_whitespace() || c == '"')
+    };
+    let (mut depth, mut types, mut quoted, mut i) = (0usize, 0usize, false, open);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some((i, types));
+                }
+            }
+            b'i' if depth == 1 && word(i, "include") => return None,
+            b't' if depth == 1 && word(i, "type") => types += 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    None
 }
 
 /// XkbGetKbdByName's request for `device`: load (replace the device's keymap with) the keymap compiled from `c`,
@@ -155,6 +344,18 @@ pub(super) fn reverse_keyboards(infos: &[(u16, xinput::DeviceType, u16)], master
     out.sort_unstable();
     out.push(master);
     out
+}
+
+/// The keyboards of master keyboard `master` ([`reverse_keyboards`]), as the X server lists them now.
+pub(crate) fn keyboards_of(x: &RustConnection, master: u16) -> Result<Vec<u16>, AnyError> {
+    let infos = x
+        .xinput_xi_query_device(xinput::Device::ALL)?
+        .reply()?
+        .infos
+        .into_iter()
+        .map(|i| (i.deviceid, i.type_, i.attachment))
+        .collect::<Vec<_>>();
+    Ok(reverse_keyboards(&infos, master))
 }
 
 /// What the reverse thread knows about the reverse keyboards' keymap.
@@ -238,22 +439,31 @@ impl State {
             );
             return;
         }
-        match &plan {
-            Plan::ByName(c) => crate::vlog!("-showwindows: the desktop's keymap names {c:?}"),
-            Plan::Source(s) => crate::vlog!(
-                "-showwindows: the desktop's keymap names no components it can be loaded by ({} bytes)",
-                s.len()
+        match &plan.by_name {
+            Some(c) => crate::vlog!("-showwindows: the desktop's keymap names {c:?}"),
+            None => crate::vlog!(
+                "-showwindows: the desktop's keymap names no components it can be loaded by ({} bytes, {})",
+                text.len(),
+                plan.describe()
             ),
         }
         let t0 = Instant::now();
         let mut ways = Vec::new();
         for &kbd in &keyboards {
-            match self.load_keymap(kbd, &plan) {
+            match load(
+                &self.x,
+                self.display,
+                &self.keymap.xauthority,
+                kbd,
+                &plan,
+                "-showwindows",
+            ) {
                 Ok(way) => ways.push(way),
                 Err(e) => {
                     crate::warning!(
                         "-showwindows: can't load the desktop's keymap ({}) onto reverse keyboard {kbd}, so shown \
-                         windows may type the X server's default layout: {e}",
+                         windows keep typing the layout they had (the X server's default, US, until a keymap \
+                         loaded): {e}",
                         plan.describe()
                     );
                     self.keymap.loaded = None;
@@ -273,33 +483,7 @@ impl State {
 
     /// The reverse master keyboard and the keyboards attached to it, as the X server lists them now.
     fn reverse_keyboards(&self) -> Result<Vec<u16>, AnyError> {
-        let infos = self
-            .x
-            .xinput_xi_query_device(xinput::Device::ALL)?
-            .reply()?
-            .infos
-            .into_iter()
-            .map(|i| (i.deviceid, i.type_, i.attachment))
-            .collect::<Vec<_>>();
-        Ok(reverse_keyboards(&infos, self.devs.keyboard))
-    }
-
-    /// Loads `plan` onto keyboard `kbd`; says how it went on.
-    fn load_keymap(&self, kbd: u16, plan: &Plan) -> Result<&'static str, AnyError> {
-        let source = match plan {
-            Plan::ByName(c) => match load_by_name(&self.x, kbd, c) {
-                Ok(()) => return Ok("by component names"),
-                Err(e) => {
-                    crate::vlog!(
-                        "-showwindows: XkbGetKbdByName on keyboard {kbd} failed ({e}); compiling it with xkbcomp"
-                    );
-                    c.source()
-                }
-            },
-            Plan::Source(s) => s.clone(),
-        };
-        super::super::run_xkbcomp(&source, self.display, &self.keymap.xauthority, Some(kbd))?;
-        Ok("with xkbcomp")
+        keyboards_of(&self.x, self.devs.keyboard)
     }
 }
 
@@ -345,11 +529,17 @@ mod tests {
             ("complete", "complete")
         );
         // GNOME's one input source plus the locale's layout
-        let c = Components::of(&keymap("pc_de_us_2_inet(evdev)")).unwrap();
+        let text = keymap("pc_de_us_2_inet(evdev)");
+        let c = Components::of(&text).unwrap();
         assert_eq!(c.symbols, "pc+de+us:2+inet(evdev)");
+        // by name, then xkbcomp with the include form, then with the text itself
         assert_eq!(
-            Plan::of(&keymap("pc_de_us_2_inet(evdev)")),
-            Plan::ByName(c.clone())
+            Plan::of(&text),
+            Plan {
+                symbols: Some(c.symbols.clone()),
+                by_name: Some(c.clone()),
+                sources: vec![Source::Include(c.source()), Source::Text(text.clone())],
+            }
         );
         let s = c.source();
         assert!(
@@ -367,7 +557,36 @@ mod tests {
         let text = "xkb_keymap {\nxkb_keycodes \"(unnamed)\" {\n};\nxkb_types \"(unnamed)\" {\n};\n\
                     xkb_compatibility \"(unnamed)\" {\n};\nxkb_symbols \"(unnamed)\" {\n};\n};";
         assert_eq!(Components::of(text), None);
-        assert_eq!(Plan::of(text), Plan::Source(text.to_owned()));
+        let plan = Plan::of(text);
+        assert_eq!(plan.by_name, None);
+        assert_eq!(plan.sources, [Source::Text(text.to_owned())]);
+        assert_eq!(plan.describe(), "a keymap without component names");
+        // the agent's (-reverseinput): the same, every layout in it (none can be picked out)
+        assert_eq!(Plan::active_layout(text, 1), plan);
+    }
+
+    #[test]
+    fn the_agents_keymap_for_the_reverse_keyboards_is_the_core_keyboards() {
+        // -reverseinput: the active layout alone, as `Agent::upload_keymap` puts on the core keyboard
+        let text = keymap("pc_us_de_2_inet(evdev)");
+        let plan = Plan::active_layout(&text, 1);
+        let c = Components {
+            symbols: "pc+de+inet(evdev)".into(),
+            ..Components::of(&text).unwrap()
+        };
+        assert_eq!(plan.by_name, Some(c.clone()));
+        assert_eq!(plan.sources, [Source::Include(c.source())]);
+        assert_eq!(
+            plan.sources,
+            [Source::Include(
+                crate::xvfb::include_keymap(&text, 1).unwrap()
+            )]
+        );
+        assert_eq!(plan.describe(), "pc+de+inet(evdev)");
+        assert_eq!(
+            Plan::active_layout(&text, 0).describe(),
+            "pc+us+inet(evdev)"
+        );
     }
 
     #[test]
@@ -381,7 +600,13 @@ mod tests {
             let text = keymap(symbols);
             let c = Components::of(&text).unwrap();
             assert!(!c.by_name(), "{symbols}");
-            assert_eq!(Plan::of(&text), Plan::Source(c.source()), "{symbols}");
+            let plan = Plan::of(&text);
+            assert_eq!(plan.by_name, None, "{symbols}");
+            assert_eq!(
+                plan.sources,
+                [Source::Include(c.source()), Source::Text(text.clone())],
+                "{symbols}"
+            );
             assert_eq!(get_kbd_by_name(135, 9, &c), None);
         }
         // a name past its one-byte length
@@ -493,9 +718,9 @@ mod tests {
         // another layout, or a keyboard attached since
         assert!(!k.holds(&fr, &[11, 9]));
         assert!(!k.holds(&de, &[11, 13, 9]));
-        // the same components through xkbcomp are another load
-        let Plan::ByName(c) = &de else { unreachable!() };
-        assert!(!k.holds(&Plan::Source(c.source()), &[11, 9]));
+        // the same components from another text (a file of a layout changed) are another load
+        let other = Plan::of(&keymap("pc_de_us_2_inet(evdev)").replace("};\n};", "};\n};\n"));
+        assert!(!k.holds(&other, &[11, 9]));
     }
 
     /// What the X server says keyboard `kbd`'s keymap was compiled from (its symbols name).
@@ -524,10 +749,237 @@ mod tests {
 
     const KEY_Y: u8 = 21 + 8;
     const KEY_Q: u8 = 16 + 8;
+    const KEY_MINUS: u8 = 12 + 8;
+    const KEY_ALTGR: u8 = 100 + 8;
     const XK_Y: u32 = 0x79;
     const XK_Z: u32 = 0x7a;
     const XK_Q: u32 = 0x71;
     const XK_A: u32 = 0x61;
+    const XK_MINUS: u32 = 0x2d;
+    const XK_SSHARP: u32 = 0xdf;
+
+    /// GNOME 46's keymap for the input source de (plus its locale's us): libxkbcommon 1.6.0 (Ubuntu 24.04,
+    /// xkb-data 2.41), rules evdev, model pc105+inet, layouts "de,us", as mutter makes it and sends it to every
+    /// wl_keyboard (`xkb_keymap_new_from_names`, `xkb_keymap_get_as_string`). Every section is "(unnamed)", and it
+    /// writes all 24 key types.
+    const XKBCOMMON_1_6_DE: &str = include_str!("testdata/xkbcommon-1.6-de-us.xkb");
+    /// GNOME 50's for the same: libxkbcommon 1.13.1 (xkb-data 2.46). It names its components, and writes only the
+    /// 12 key types its keys use.
+    const XKBCOMMON_1_13_DE: &str = include_str!("testdata/xkbcommon-1.13-de-us.xkb");
+
+    /// The number of `type` statements in a keymap text's `xkb_types` section.
+    fn types_in(text: &str) -> usize {
+        types_section(text).unwrap().1
+    }
+
+    #[test]
+    fn a_keymap_text_gets_as_many_key_types_as_the_keyboard_holds() {
+        assert_eq!(types_in(XKBCOMMON_1_6_DE), 24);
+        assert_eq!(types_in(XKBCOMMON_1_13_DE), 12);
+        // the X server's own compile holds 26: the text gets two (1.6) or 14 (1.13) more, at the section's end
+        for text in [XKBCOMMON_1_6_DE, XKBCOMMON_1_13_DE] {
+            let padded = pad_types(text, 26);
+            assert_eq!(types_in(&padded), 26);
+            let (close, _) = types_section(text).unwrap();
+            assert_eq!(&padded[..close], &text[..close]);
+            assert!(padded.ends_with(&text[close..]));
+            assert!(
+                padded[close..].starts_with("\ttype \"XWLBRIDGE_UNUSED_"),
+                "{}",
+                &padded[close..close + 40]
+            );
+            // as it is when it has enough
+            assert!(matches!(pad_types(text, types_in(text)), Cow::Borrowed(_)));
+            assert!(matches!(pad_types(text, 0), Cow::Borrowed(_)));
+        }
+        // a text whose types come from an include (the include form), or one without types: as it is
+        let include = Components::of(XKBCOMMON_1_13_DE).unwrap().source();
+        assert_eq!(types_section(&include), None);
+        assert!(matches!(pad_types(&include, 26), Cow::Borrowed(_)));
+        assert!(matches!(
+            pad_types("xkb_keymap {\n};", 26),
+            Cow::Borrowed(_)
+        ));
+        // braces and the word type inside strings, and a nested type's own statements, are not counted
+        let text = "xkb_keymap {\nxkb_types \"t\" {\n\ttype \"A{\" {\n\t\tlevel_name[1]= \"type }\";\n\t};\n\
+                    \ttype \"B\" { modifiers= none; };\n};\nxkb_symbols \"s\" {\n\ttype \"x\";\n};\n};";
+        assert_eq!(types_in(text), 2);
+        let padded = pad_types(text, 3);
+        assert_eq!(types_in(&padded), 3);
+        assert!(padded.contains("XWLBRIDGE_UNUSED_2\" {\n\t\tmodifiers= none;\n\t\tlevel_name[1]= \"Any\";\n\t};\n};\nxkb_symbols"));
+    }
+
+    /// `load`, skipping the test where there is no xkbcomp.
+    fn load_or_skip(bed: &Bed, kbd: u16, plan: &Plan) -> Option<&'static str> {
+        match load(
+            &bed.reverse,
+            bed.display,
+            Path::new("/nonexistent/Xauthority"),
+            kbd,
+            plan,
+            "test",
+        ) {
+            Ok(way) => Some(way),
+            Err(e) if e.to_string().contains("can't run xkbcomp") => {
+                eprintln!("skipped: {e}");
+                None
+            }
+            Err(e) => panic!("keyboard {kbd}: {e}"),
+        }
+    }
+
+    /// The keysym of `keycode` at `index` in a client's core keyboard mapping.
+    fn keysym_at(c: &RustConnection, keycode: u8, index: usize) -> u32 {
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let m = c.get_keyboard_mapping(keycode, 1).unwrap().reply().unwrap();
+        m.keysyms.get(index).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn a_real_x_server_loads_gnome_46s_keymap_onto_the_reverse_keyboards_from_its_text() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let _turn = crate::xvfb::XKBCOMP_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // no names: the text is all there is
+        let plan = Plan::of(XKBCOMMON_1_6_DE);
+        assert_eq!(plan.by_name, None);
+        assert_eq!(plan.sources, [Source::Text(XKBCOMMON_1_6_DE.into())]);
+        for &k in &bed.keyboards {
+            let t0 = Instant::now();
+            let Some(way) = load_or_skip(&bed, k, &plan) else {
+                return;
+            };
+            assert_eq!(way, "from its text with xkbcomp");
+            eprintln!("keyboard {k}: {way} in {} ms", t0.elapsed().as_millis());
+            assert_eq!(symbols_of(&bed.agent, k), "(unnamed)");
+        }
+        // the shown client types German: Z and Y swapped, sharp s on the minus key
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        assert_eq!(keysym(&bed.shown, KEY_MINUS), XK_SSHARP);
+        assert_eq!(keysym(&bed.shown, KEY_Q), XK_Q);
+        // and still after a key through the XTest keyboard (the master takes its slave's keymap)
+        assert_eq!(bed.type_key(KEY_Y), KEY_Y);
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        // the core keyboard is untouched
+        assert_eq!(keysym(&bed.plain, KEY_Y), XK_Y);
+        assert_eq!(keysym(&bed.plain, KEY_MINUS), XK_MINUS);
+    }
+
+    #[test]
+    fn a_real_x_server_takes_a_keymap_text_with_fewer_key_types_than_the_keyboard_holds() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let _turn = crate::xvfb::XKBCOMP_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let kbd = bed.keyboards[0];
+        let text = |t: &str| Plan {
+            symbols: None,
+            by_name: None,
+            sources: vec![Source::Text(t.into())],
+        };
+        // GNOME 46's text first: its keys use types up to the 17th (FOUR_LEVEL_PLUS_LOCK for sharp s)
+        let Some(_) = load_or_skip(&bed, kbd, &text(XKBCOMMON_1_6_DE)) else {
+            return;
+        };
+        assert_eq!(symbols_of(&bed.agent, kbd), "(unnamed)");
+        let held = keyboard_types(&bed.reverse, kbd);
+        assert!(held >= 24, "{held}");
+        // a 12-type text as it is: the X server checks the keys the device has now against 12 types
+        let missing = Path::new("/nonexistent/Xauthority");
+        match crate::xvfb::run_xkbcomp(XKBCOMMON_1_13_DE, bed.display, missing, Some(kbd)) {
+            Err(e) => assert!(e.to_string().contains("BadValue"), "{e}"),
+            Ok(()) => eprintln!("(this X server takes a keymap with fewer types: nothing to pad)"),
+        }
+        assert_eq!(symbols_of(&bed.agent, kbd), "(unnamed)");
+        // padded to the types the device holds, it loads
+        assert_eq!(
+            load_or_skip(&bed, kbd, &text(XKBCOMMON_1_13_DE)),
+            Some("from its text with xkbcomp")
+        );
+        assert_eq!(symbols_of(&bed.agent, kbd), "pc_de_us_2_inet(evdev)");
+        assert_eq!(keyboard_types(&bed.reverse, kbd), held);
+        assert_eq!(bed.type_key(KEY_MINUS), KEY_MINUS);
+        assert_eq!(keysym(&bed.shown, KEY_MINUS), XK_SSHARP);
+    }
+
+    #[test]
+    fn a_real_x_server_loads_a_layout_its_xkb_data_lacks_from_the_keymap_text() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let _turn = crate::xvfb::XKBCOMP_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // a layout only the compositor's libxkbcommon finds (in ~/.config/xkb): GNOME 50's de keymap under a symbols
+        // name the X server's data does not have, so neither the server nor xkbcomp can compile it by name
+        let text = XKBCOMMON_1_13_DE.replace(
+            "xkb_symbols \"pc_de_us_2_inet(evdev)\"",
+            "xkb_symbols \"pc_xwlbtest_us_2_inet(evdev)\"",
+        );
+        assert_ne!(text, XKBCOMMON_1_13_DE);
+        let plan = Plan::of(&text);
+        assert_eq!(plan.describe(), "pc+xwlbtest+us:2+inet(evdev)");
+        assert!(plan.by_name.is_some());
+        for &k in &bed.keyboards {
+            assert_eq!(
+                load_or_skip(&bed, k, &plan),
+                Some("from its text with xkbcomp"),
+                "keyboard {k}"
+            );
+        }
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        assert_eq!(bed.type_key(KEY_Y), KEY_Y);
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        assert_eq!(keysym(&bed.plain, KEY_Y), XK_Y);
+    }
+
+    #[test]
+    fn a_real_x_server_gives_the_reverse_keyboards_the_core_keyboards_keymap_for_reverseinput() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let _turn = crate::xvfb::XKBCOMP_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // the agent's upload to the core keyboard: GNOME 50's de keymap, its active layout (de) alone
+        let missing = Path::new("/nonexistent/Xauthority");
+        let core = crate::xvfb::include_keymap(XKBCOMMON_1_13_DE, 0).unwrap();
+        match crate::xvfb::run_xkbcomp(&core, bed.display, missing, None) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("skipped: {e}");
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        }
+        assert_eq!(symbols_of(&bed.agent, bed.core), "pc+de+inet(evdev)");
+        // before: the reverse keyboards keep the X server's default, so AltGr is Alt there (Mod1, not Mod5)
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Y);
+        // the agent's load under -reverseinput: the same keymap, by name
+        let plan = Plan::active_layout(XKBCOMMON_1_13_DE, 0);
+        let keyboards = keyboards_of(&bed.agent, *bed.keyboards.last().unwrap()).unwrap();
+        assert_eq!(keyboards, bed.keyboards);
+        for &k in &keyboards {
+            let way = load(&bed.agent, bed.display, missing, k, &plan, "-reverseinput").unwrap();
+            assert_eq!(way, "by component names");
+            assert_eq!(symbols_of(&bed.agent, k), "pc+de+inet(evdev)");
+        }
+        // a client the proxy types into (on the reverse master) reads German keys, AltGr+Q is @ (level 3: Mod5)
+        assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        assert_eq!(keysym_at(&bed.shown, KEY_Q, 4), 0x40);
+        let pressed = bed.type_keys(&[KEY_ALTGR, KEY_Q]);
+        assert_eq!(pressed, [(KEY_ALTGR, 0), (KEY_Q, 0x80)]);
+        assert_eq!(keysym(&bed.plain, KEY_Y), XK_Z);
+    }
 
     fn components(symbols: &str) -> Components {
         Components {
@@ -645,6 +1097,48 @@ mod tests {
                 keyboards,
                 core,
             })
+        }
+
+        /// Keys pressed in order and released in reverse, the way the reverse thread (and the -reverseinput proxy)
+        /// types: the shown client's KeyPress events, as (keycode, state).
+        fn type_keys(&self, keycodes: &[u8]) -> Vec<(u8, u16)> {
+            use x11rb::protocol::xproto::{
+                ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
+            };
+            use x11rb::protocol::{Event, xtest};
+            let master = *self.keyboards.last().unwrap();
+            self.shown
+                .change_window_attributes(
+                    self.window,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+                )
+                .unwrap();
+            self.shown.get_input_focus().unwrap().reply().unwrap();
+            self.reverse
+                .xinput_xi_set_focus(self.window, x11rb::CURRENT_TIME, master)
+                .unwrap()
+                .check()
+                .unwrap();
+            let keys = keycodes
+                .iter()
+                .map(|&k| (crate::bridge::input::KEY_PRESS, k));
+            let ups = keycodes
+                .iter()
+                .rev()
+                .map(|&k| (crate::bridge::input::KEY_RELEASE, k));
+            for (ty, k) in keys.chain(ups) {
+                xtest::fake_input(&self.reverse, ty, k, 0, x11rb::NONE, 0, 0, 0).unwrap();
+            }
+            self.reverse.get_input_focus().unwrap().reply().unwrap();
+            self.shown.get_input_focus().unwrap().reply().unwrap();
+            let mut got = Vec::new();
+            while let Some(ev) = x11rb::connection::Connection::poll_for_event(&self.shown).unwrap()
+            {
+                if let Event::KeyPress(e) = ev {
+                    got.push((e.detail, u16::from(e.state)));
+                }
+            }
+            got
         }
 
         /// A key pressed and released the way the reverse thread types (XTest through the reverse master's XTest

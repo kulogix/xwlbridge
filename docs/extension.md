@@ -45,9 +45,10 @@ its log:
   enables that one itself).
 - It writes a marker, `~/.local/state/xwlbridge/extension-enabled`. From then on the extension is yours to turn on
   and off: turn it off in the Extensions app or with `gnome-extensions disable xwlbridge-windows@xwlbridge`, and it
-  stays off. An extension you had turned off before the first start (in `disabled-extensions`) stays off too.
+  stays off. An extension you had turned off before the first start (in `disabled-extensions`) stays off too,
+  and the doctor says so already before that start.
 - With `extension=off` the service leaves GNOME's settings alone; set it back to `auto`, and the next start enables
-  the extension.
+  the extension, unless you had turned it off (then it stays off, and the doctor says how to turn it on).
 - When GNOME's settings can't be read or written, or did not keep the change (no `gsettings` or dconf), the
   service says so, writes no marker and starts anyway, and the next start tries again. When an administrator has
   locked `enabled-extensions` (a dconf lock: `gsettings writable org.gnome.shell enabled-extensions` says

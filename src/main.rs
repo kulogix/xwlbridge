@@ -1191,4 +1191,47 @@ mod tests {
         assert_eq!(decide_exit(false, 70, exited(3).as_ref()), 70);
         assert_eq!(decide_exit(false, 69, None), 69);
     }
+
+    /// Comments, docs and scripts point at files a reader of this repository has. The author's working notes
+    /// (a `research` tree next to the repository) and home directory are not part of it.
+    #[test]
+    fn the_repository_names_no_paths_outside_it() {
+        use std::path::{Path, PathBuf};
+        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // build output, git's own files and Python's caches are not the repository's text
+                if name.starts_with("target") || name == ".git" || name == "__pycache__" {
+                    continue;
+                }
+                match e.file_type() {
+                    Ok(t) if t.is_dir() => walk(&e.path(), out),
+                    Ok(t) if t.is_file() => out.push(e.path()),
+                    _ => {}
+                }
+            }
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut files = Vec::new();
+        walk(root, &mut files);
+        assert!(
+            files.iter().any(|f| f.ends_with("src/main.rs")),
+            "the walk found the sources"
+        );
+        // (spelt in two parts, so that this file does not name them itself)
+        let private = [concat!("research", "/"), concat!("/home", "/user")];
+        let mut found = Vec::new();
+        for f in &files {
+            let Ok(text) = std::fs::read_to_string(f) else {
+                continue; // not text
+            };
+            for (n, line) in text.lines().enumerate() {
+                if private.iter().any(|p| line.contains(p)) {
+                    let at = f.strip_prefix(root).unwrap_or(f).display();
+                    found.push(format!("{at}:{}: {line}", n + 1));
+                }
+            }
+        }
+        assert!(found.is_empty(), "{}", found.join("\n"));
+    }
 }
