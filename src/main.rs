@@ -8,6 +8,7 @@ pub(crate) static LOG_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::At
 
 /// Emits one `xwlbridge:`-prefixed line to stderr if the current level is at least
 /// `$min`. Same args as `format!`.
+#[cfg(not(test))]
 macro_rules! logat {
     ($min:expr, $($arg:tt)*) => {
         if $crate::LOG_LEVEL.load(::std::sync::atomic::Ordering::Relaxed) >= $min {
@@ -15,15 +16,33 @@ macro_rules! logat {
         }
     };
 }
+/// Test builds: as above, and a test thread that asked for its lines
+/// (`logcap::capture`) also gets each one with its `$min`, whatever the level.
+#[cfg(test)]
+macro_rules! logat {
+    ($min:expr, $($arg:tt)*) => {{
+        let min: u8 = $min;
+        let shown = $crate::LOG_LEVEL.load(::std::sync::atomic::Ordering::Relaxed) >= min;
+        if shown || $crate::logcap::capturing() {
+            let line = format!($($arg)*);
+            $crate::logcap::keep(min, &line);
+            if shown {
+                eprintln!("xwlbridge: {line}");
+            }
+        }
+    }};
+}
 /// Informational log (shown unless `-quiet`).
 macro_rules! log { ($($arg:tt)*) => { $crate::logat!(1, $($arg)*) }; }
 /// Warning/error log (always shown).
 macro_rules! warning {
     ($($arg:tt)*) => { eprintln!("xwlbridge: {}", format_args!($($arg)*)) };
 }
-/// Unimplemented (and not explicitly stubbed) request/feature (always shown).
+/// Unimplemented (and not explicitly stubbed) request/feature, shown unless
+/// `-quiet` like [`log!`]. Each call site logs a case once per client (or once),
+/// so that a client cannot grow the log at its request rate.
 macro_rules! fixme {
-    ($($arg:tt)*) => { eprintln!("xwlbridge: fixme: {}", format_args!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::logat!(1, "fixme: {}", format_args!($($arg)*)) };
 }
 /// Verbose log (shown only with `-verbose`).
 macro_rules! vlog { ($($arg:tt)*) => { $crate::logat!(2, $($arg)*) }; }
@@ -52,6 +71,8 @@ mod util;
 mod bridge;
 mod childenv;
 mod config;
+#[cfg(test)]
+mod logcap;
 mod uidisplay;
 #[cfg(feature = "xvfb")]
 mod xvfb;
@@ -528,6 +549,7 @@ fn main() {
         keymap_gen: std::sync::atomic::AtomicU64::new(0),
         keymap_group: std::sync::atomic::AtomicU32::new(0),
         xwayland_clip,
+        auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
     });
 
     bridge::backend::spawn(server.clone());

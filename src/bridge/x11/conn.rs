@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::io::{self, BufReader, Read};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
@@ -98,6 +99,9 @@ pub struct Connection {
     /// (refused, unknown or malformed requests, keymap loads): one line per
     /// client and request, so a client can't grow the log at request rate.
     xkb_warned: [u64; 4],
+    /// The requests this client has had a `fixme:` line logged for (see
+    /// [`fixme_key`]): one line per client and request, for the same reason.
+    fixme_logged: HashSet<u16>,
     /// Spare keycodes this client put keysyms on and is holding down, and
     /// the compositor keys pressed for them (shared with the stock engines'
     /// agent: [`keymap::Synth`](crate::bridge::keymap::Synth)).
@@ -115,6 +119,15 @@ pub struct Connection {
     /// When the client connected: one gone within a second is a one-shot
     /// injector, whose held keys linger (see `Input::client_gone`).
     since: std::time::Instant,
+}
+
+/// The request a `fixme:` line is about, as the X server tells requests apart:
+/// a core request (major opcode below 128) by its major opcode alone, since
+/// its second byte is data (CreateColormap's `alloc`, SetClipRectangles'
+/// ordering); an extension's by its major and minor opcode.
+fn fixme_key(major: u8, minor: u8) -> u16 {
+    let minor = if major < 128 { 0 } else { minor };
+    u16::from(major) << 8 | u16::from(minor)
 }
 
 /// The pid of the process at the other end of a unix socket.
@@ -166,6 +179,7 @@ impl Connection {
             windows: Windows::default(),
             xkb_flags: 0,
             xkb_warned: [0; 4],
+            fixme_logged: HashSet::new(),
             synth: Default::default(),
             active: false,
             mapping_refusal_logged: false,
@@ -1465,12 +1479,25 @@ impl Connection {
             }
 
             Request::ChangeKeyboardControl(r) => {
-                if let Some(m) = r.value_list.auto_repeat_mode
-                    && m == AutoRepeatMode::OFF
+                // VNC servers (x11vnc, RealVNC) turn auto-repeat off while a
+                // viewer types. That cannot reach the desktop: Wayland apps
+                // repeat a held key themselves, at the compositor's rate
+                // (wl_keyboard.repeat_info), and neither the compositor's
+                // remote-desktop input nor a virtual keyboard has a repeat
+                // control. It is a fact about the desktop, said once (with
+                // -verbose), not a defect to log for every client that asks.
+                if r.value_list.auto_repeat_mode == Some(AutoRepeatMode::OFF)
+                    && !self
+                        .server
+                        .auto_repeat_noted
+                        .swap(true, std::sync::atomic::Ordering::Relaxed)
                 {
-                    crate::fixme!(
-                        "keyboard auto-repeat cannot be disabled with current wayland interfaces"
-                    )
+                    crate::vlog!(
+                        "[c{}] X clients' auto-repeat setting does not reach the desktop: Wayland \
+                         apps repeat held keys themselves (this client turned it off; not logged \
+                         again)",
+                        self.id
+                    );
                 }
                 // we don't care about bells or lights
             }
@@ -1516,14 +1543,20 @@ impl Connection {
                 // reply (so libxcb doesn't hang).
                 let replied = other.reply_parser().is_some();
                 self.send_error(xproto::IMPLEMENTATION_ERROR, major, u16::from(minor))?;
-                crate::fixme!(
-                    "request {major}.{minor} ({other:?}) is unhandled and needs a stub or implementation, sent error{}",
-                    if replied {
-                        " (instead of a reply)"
-                    } else {
-                        " (no reply expected)"
-                    },
-                );
+                // once per client and request: an app that keeps sending one
+                // (663 ListFonts from one client in a stored log) adds no lines
+                if self.fixme_logged.insert(fixme_key(major, minor)) {
+                    crate::fixme!(
+                        "[c{}] request {major}.{minor} ({other:?}) is unhandled and needs a stub or \
+                         implementation, sent error{} (not logged again for this client)",
+                        self.id,
+                        if replied {
+                            " (instead of a reply)"
+                        } else {
+                            " (no reply expected)"
+                        },
+                    );
+                }
             }
         }
         Ok(())
@@ -2976,6 +3009,127 @@ mod tests {
         peer.read_exact(&mut buf).expect("no event was sent");
         let (notify, _) = xproto::SelectionNotifyEvent::try_parse(&buf[..]).unwrap();
         notify
+    }
+
+    /// A connection of the built-in engine with no options, and the client's
+    /// end of its socket.
+    fn connection(server: &Arc<Server>) -> (Connection, UnixStream) {
+        let (peer, ours) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        (Connection::new(ours, server.clone()).unwrap(), peer)
+    }
+
+    /// A request as the client sends it (x11rb's serialized pieces), read back
+    /// as the connection reads it.
+    fn raw(pieces: &[std::borrow::Cow<'_, [u8]>]) -> RawRequest {
+        let bytes: Vec<u8> = pieces.concat();
+        read_request(&mut &bytes[..]).unwrap().unwrap()
+    }
+
+    fn list_fonts() -> RawRequest {
+        let request = xproto::ListFontsRequest {
+            max_names: 100,
+            pattern: std::borrow::Cow::Borrowed(b"*"),
+        };
+        raw(&request.serialize().0)
+    }
+
+    /// The error the client was sent next: (code, major opcode).
+    fn refused(peer: &mut UnixStream) -> (u8, u8) {
+        let mut buf = [0u8; 32];
+        peer.read_exact(&mut buf).expect("no error was sent");
+        assert_eq!(buf[0], 0, "an error, not a reply or event");
+        (buf[1], buf[10])
+    }
+
+    /// The captured lines that contain `text`.
+    fn lines_with(lines: &[(u8, String)], text: &str) -> Vec<(u8, String)> {
+        lines
+            .iter()
+            .filter(|(_, l)| l.contains(text))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn an_unhandled_request_is_refused_every_time_and_logged_once_per_client() {
+        // ListFonts (49) is what an Xlib/Tk app on the built-in engine sends;
+        // one client sent it 663 times in a stored log, each with a line
+        let server = Server::for_test();
+        let (mut one, mut one_peer) = connection(&server);
+        let (mut two, mut two_peer) = connection(&server);
+        let ((), lines) = crate::logcap::capture(|| {
+            for _ in 0..3 {
+                one.dispatch(list_fonts()).unwrap();
+            }
+            two.dispatch(list_fonts()).unwrap();
+        });
+        for _ in 0..3 {
+            assert_eq!(
+                refused(&mut one_peer),
+                (xproto::IMPLEMENTATION_ERROR, xproto::LIST_FONTS_REQUEST),
+                "every request gets its error"
+            );
+        }
+        assert_eq!(
+            refused(&mut two_peer),
+            (xproto::IMPLEMENTATION_ERROR, xproto::LIST_FONTS_REQUEST)
+        );
+        let fixme = lines_with(&lines, "fixme: ");
+        assert_eq!(fixme.len(), 2, "one line per client: {fixme:?}");
+        for (min, line) in &fixme {
+            assert_eq!(*min, 1, "shown unless -quiet: {line}");
+            assert!(line.contains("request 49.0"), "{line}");
+            assert!(
+                line.ends_with("(not logged again for this client)"),
+                "{line}"
+            );
+        }
+        assert!(fixme[0].1.starts_with(&format!("fixme: [c{}] ", one.id)));
+        assert!(fixme[1].1.starts_with(&format!("fixme: [c{}] ", two.id)));
+    }
+
+    #[test]
+    fn a_fixme_line_is_per_request_as_the_server_tells_them_apart() {
+        // a core request's second byte is data, not an opcode
+        assert_eq!(super::fixme_key(78, 0), super::fixme_key(78, 1)); // CreateColormap's alloc
+        assert_ne!(super::fixme_key(78, 0), super::fixme_key(79, 0));
+        // an extension's requests are its minor opcodes
+        assert_ne!(super::fixme_key(130, 3), super::fixme_key(130, 4));
+        assert_ne!(super::fixme_key(130, 3), super::fixme_key(131, 3));
+        assert_ne!(super::fixme_key(127, 0), super::fixme_key(128, 0));
+    }
+
+    #[test]
+    fn auto_repeat_off_is_said_once_per_bridge_and_only_with_verbose() {
+        // x11vnc and RealVNC turn it off while a viewer types: one VNC server
+        // does it many times, and a second one connecting changes nothing
+        let off = || {
+            let request = xproto::ChangeKeyboardControlRequest {
+                value_list: std::borrow::Cow::Owned(
+                    xproto::ChangeKeyboardControlAux::new().auto_repeat_mode(AutoRepeatMode::OFF),
+                ),
+            };
+            raw(&request.serialize().0)
+        };
+        let server = Server::for_test();
+        let (mut one, _one_peer) = connection(&server);
+        let (mut two, _two_peer) = connection(&server);
+        let ((), lines) = crate::logcap::capture(|| {
+            one.dispatch(off()).unwrap();
+            one.dispatch(off()).unwrap();
+            two.dispatch(off()).unwrap();
+        });
+        let said = lines_with(&lines, "auto-repeat");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, 2, "-verbose only");
+        assert!(
+            said[0]
+                .1
+                .contains("does not reach the desktop: Wayland apps repeat held keys themselves")
+        );
+        assert!(lines_with(&lines, "fixme").is_empty(), "{lines:?}");
     }
 
     #[test]

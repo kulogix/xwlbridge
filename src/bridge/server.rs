@@ -44,6 +44,9 @@ pub(crate) struct Server {
     /// enables the other.
     #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // only the gnome backend reads it
     pub xwayland_clip: Option<crate::uidisplay::UiDisplay>,
+    /// Whether an X client turning keyboard auto-repeat off has been logged:
+    /// once per bridge, it is a fact about the desktop, not about the client.
+    pub auto_repeat_noted: std::sync::atomic::AtomicBool,
 }
 
 impl Server {
@@ -109,5 +112,35 @@ impl Server {
                 .screen_changed(geom.width, geom.height, timestamp, config_timestamp);
         }
         geom
+    }
+}
+
+#[cfg(test)]
+impl Server {
+    /// The server `main` builds for the built-in engine with no options, for
+    /// tests that drive a [`Connection`](crate::bridge::x11::conn::Connection).
+    pub fn for_test() -> Arc<Self> {
+        let (config, _) = Config::parse_args("xwlbridge", &[]).expect("no options");
+        let geom = config.geometry.unwrap_or_default();
+        let input = Arc::new(Input::new(geom.width, geom.height, config.input_policy()));
+        let atoms = Atoms::new(config.xkb());
+        Arc::new(Server {
+            config,
+            atoms: Mutex::new(atoms),
+            screen: Mutex::new(Screen::new(geom.width, geom.height)),
+            input,
+            events: EventSink::default(),
+            clipboard: Clipboard::default(),
+            framebuffer: Arc::new(Framebuffer::default()),
+            damage: DamageSink::default(),
+            cursor: CursorState::default(),
+            dynres: DynRes::default(),
+            keymap: Mutex::new(None),
+            keymap_text: Mutex::new(None),
+            keymap_gen: std::sync::atomic::AtomicU64::new(0),
+            keymap_group: std::sync::atomic::AtomicU32::new(0),
+            xwayland_clip: None,
+            auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
+        })
     }
 }

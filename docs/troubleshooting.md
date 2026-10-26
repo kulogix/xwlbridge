@@ -96,7 +96,15 @@ If you're using `ext_image_copy_capture_v1` and see a mesage like `ext capture f
 
 If you see a warning about `client selected events we don't deliver`, it's usually harmless unless your problem is directly related to a listed event.
 
-If you see a message like `unhandled request`, it needs to either be stubbed or implemented in [x11/conn.rs](../src/bridge/x11/conn.rs).
+`fixme: [cN] request M.m (...) is unhandled and needs a stub or implementation` (built-in engine): client N sent a
+request the built-in engine does not implement (it has no windows or fonts; `ListFonts` is the usual one), and got
+a BadImplementation error for it. It is logged once per client and request, however often the client sends it, and
+`-quiet` hides it. If an app you need sends it, use a stock engine (`-engine xvnc`, `xvfb` or `xwayland`), or the
+request needs to either be stubbed or implemented in [x11/conn.rs](../src/bridge/x11/conn.rs).
+
+`X clients' auto-repeat setting does not reach the desktop` (built-in engine, `-verbose`, once): an X client (a VNC
+server, while a viewer types) turned keyboard auto-repeat off. Wayland apps repeat held keys themselves, at the
+desktop's rate, so nothing changes; see [limitations](./limitations.md).
 
 `released N key(s)/button(s) a disconnected X client was holding` (every engine): an X client disconnected or
 crashed with keys or mouse buttons down, and the bridge let them go, so that nothing stays stuck on the desktop
