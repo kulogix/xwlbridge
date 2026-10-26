@@ -5,7 +5,7 @@
 # MODE (second argument): sync (default) checks the sync; off runs with XWLBRIDGE_WINDOWS_EXTENSION=off and checks
 # the 0.1.2 behaviour; nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot
 # grow: the layout no longer fits it, so the geometry sync goes off while window state (keep-above, attention,
-# activation) still follows the desktop; state checks that the bridge owns each window's _NET_WM_STATE as mutter
+# activation) still follows the desktop, also on a window that opened while the extension was away; state checks that the bridge owns each window's _NET_WM_STATE as mutter
 # does on GNOME's own Xwayland (its pre-map state read once, written in mutter's order, a client's own write after
 # map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw, _NET_WM_STATE_FOCUSED
 # following the desktop's focus) and what a GTK 3 window makes of it (gtk3_state_probe.py: its restore button
@@ -326,9 +326,16 @@ elif [ "$MODE" = nofit ]; then
   ext DisableExtension; sleep 1
   check "extension away: _NET_SUPPORTED is 0.1.2's" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 0
   check "extension away: no _NET_ACTIVE_WINDOW" "$(X rootwin _NET_ACTIVE_WINDOW)" none
+  # a window that opens while the extension is away (the lock screen); with geometry off, no resync asks for the
+  # desktop's state when it comes back: window state asks for it itself
+  X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; AW=$(head -1 "$OUT/away.id")
   ext EnableExtension; sleep 2
   check "extension back: _NET_SUPPORTED again" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 2
   check "extension back: above kept" "$(desk xeyes above)" True
+  cmd above away
+  check "the user's first Always on Top on a window that opened while it was away: in its _NET_WM_STATE" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
   check "geometry off throughout: no MoveResize" "$(sends)" 0
 else
   check "extension=off: no sync" "$(grep -c 'window sync with the desktop is off' "$OUT/bridge.log")" 1

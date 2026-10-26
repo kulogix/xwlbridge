@@ -207,7 +207,7 @@ coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0
 state is replaced at map without the extension (10 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
-away and came back (23 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
+away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
 on GNOME's own Xwayland: FOCUSED follows the desktop's focus, a client's own write after map, HIDDEN and
 STAYS_ON_TOP requests change nothing, mutter's toggle rule and order, a pre-map state read once (keep-above kept,
 SHADED and STAYS_ON_TOP dropped), the property deleted on withdraw, and a GTK 3 window
