@@ -490,7 +490,10 @@ def main():
     check('  ...signals flow again after the resync', ok, ext.signals[-3:])
 
     # -- a scale change: MonitorsChanged comes before the Changed of the windows it moved, so a caller that converts
-    # with the layout's scale (the bridge: X = logical x S) knows which reports are in the new layout
+    # with the layout's scale (the bridge: X = logical x S) knows which reports are in the new layout. Only the
+    # scale-up row tells the orders apart: there mutter moves A in the turn of the change, while at the scale-down
+    # its Changed comes in a later turn, after MonitorsChanged whichever order a flush has (the 0.3.0 extension
+    # passes that row too)
     for scale_up in (True, False):
         ext.signals.clear()
         what = set_scale(ext.bus, 0, scale_up)

@@ -12,7 +12,10 @@ window of that kind opened on the bridge at this scale:
   - B's toolkit scale is R's (the same XSETTINGS and Xft.dpi);
   - B's buffer is its X size plus the frame the bridge draws (F's), and its logical size is the buffer / S;
   - B's logical size on the desktop is F's when they have the same X size, and R's for xlib (no frame on either
-    side, no toolkit that rescales);
+    side, no toolkit that rescales); a window whose X size is not F's is printed as a "note" line: Qt 6 takes the
+    new device pixel ratio in its old X size, so after 1 -> 2 it is shown at about half F's logical size (cramped)
+    and after 2 -> 1 at about twice it;
+  - the desktop picks the bridge's header at its right end (where the close button is), for the framed kinds;
   - B's surface was at the new S within one frame of R's (timeline.N-SCALE.json: frames the shell painted after
     its monitors changed);
   - the desktop's pointer on B's content is in B's X window, at the X point it maps to;
@@ -22,17 +25,20 @@ window of that kind opened on the bridge at this scale:
     in the new layout at its old logical place for a moment): it went straight to its place in the new X space, and
     followed the desktop if the desktop moved it again (to keep a window that grew on the screen). With a 0.3.0
     window extension, which sends MonitorsChanged after the desktop's reports, it is first placed at the old scale.
+    A move the bridge's X-screen fit made (its log says so) while the X screen had not grown to the new layout yet
+    (125 %) is printed as a "note" line instead.
     Checked where S changes; a layout change at the same S (2 -> 1.25) keeps 0.3.0's way through the X screen's
     resize (the sync waits for the X screen, and a window outside the old X screen is fitted into it meanwhile).
 R's X size is printed, not checked: mutter 50.1 resizes an X window it frames (and a GTK one) to keep its logical
 size when the scale changes, while the window's surface stays the old buffer at 1/S until the client draws again,
 and GTK 3 then scales itself once more (docs/hidpi.md).
-Prints one "ok ..."/"FAIL ..." line per check and a table of what was measured.
+Prints one "ok ..."/"FAIL ..." line per check, "note ..." lines, and a table of what was measured.
 SPDX-License-Identifier: MIT
 """
 import json
 import math
 import os
+import re
 import sys
 
 out, start, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -115,18 +121,42 @@ def positions(path, title, t0, t1):
 
 
 def desk_positions(timeline, title, offset):
-    """The content positions (logical) the desktop gave `title` after the last monitors change (every
-    position-changed and every painted frame): its frame rectangle's origin plus `offset` (the bridge's frame around
-    the content)."""
-    pos = []
+    """The content positions (logical) the desktop gave `title` in the layout of the last monitors change: where it
+    was before the change, which the desktop keeps in the new layout until it moves the window (mutter emits no
+    position-changed for it, and may move the window before it paints one at the new scale: a GetState in between
+    reports it there), then every position-changed and every painted frame; each is its frame rectangle's origin
+    plus `offset` (the bridge's frame around the content)."""
+    pos, last = [], None
     for e in timeline:
         if e.get('event') == 'monitors':
-            pos = []
+            pos = [last] if last else []
         elif e.get('title') == title and e.get('frame'):
-            pos.append((e['frame'][0] + offset[0], e['frame'][1] + offset[1]))
+            last = (e['frame'][0] + offset[0], e['frame'][1] + offset[1])
+            pos.append(last)
     return pos
 
 
+def screen_fits(path):
+    """(title, (x, y)) of every move the bridge's X-screen fit made (bridge.log: "0x... at X,Y WxH reaches past the
+    WxH X screen: moved to X,Y"). While the X screen has not grown to hold a new layout yet (125 %: the window sync
+    is off until it has), a window that grew past the old screen's edge (GTK rescales itself at once) is fitted into
+    it, and follows the desktop once the sync is back on (docs/hidpi.md)."""
+    titles, fits = {}, set()
+    try:
+        for line in open(path, errors='replace'):
+            m = re.search(r'showing (0x[0-9a-f]+) "([^"]*)"', line)
+            if m:
+                titles[m.group(1)] = m.group(2)
+            m = re.search(r'(0x[0-9a-f]+) at -?\d+,-?\d+ \d+x\d+ reaches past the \d+x\d+ X screen: moved to (-?\d+),(-?\d+)',
+                          line)
+            if m and m.group(1) in titles:
+                fits.add((titles[m.group(1)], (int(m.group(2)), int(m.group(3)))))
+    except OSError:
+        pass
+    return fits
+
+
+fitted = screen_fits(f'{out}/bridge.log')
 try:
     step_times = [float(line.split()[1]) for line in open(f'{out}/steps.log')]
 except (OSError, ValueError, IndexError):
@@ -180,6 +210,11 @@ for n, s in enumerate(steps, 1):
         if gf and sf and sf['dst'] and gb[2:] == gf[2:]:
             check(f'{tag}: B\'s logical size on the desktop is that of a window of its X size opened at this scale',
                   sb['dst'], sf['dst'])
+        elif gf and sf and sf['dst']:
+            # not checked: a toolkit that takes the new scale without resizing its X window (Qt 6 with the new
+            # device pixel ratio) is shown at the old X size / S, smaller (1 -> 2) or larger (2 -> 1) than F
+            print(f'note {tag}: B is shown at {sb["dst"]} logical (X {gb[2:]}), a window opened at this scale at '
+                  f'{sf["dst"]} (X {gf[2:]}): it kept its X size (docs/hidpi.md)')
         if k in UNFRAMED and sr and sr['dst']:
             check(f'{tag}: B\'s logical size on the desktop is R\'s', sb['dst'], sr['dst'])
         if timeline:
@@ -202,10 +237,25 @@ for n, s in enumerate(steps, 1):
             desk = desk_positions(timeline, b, offset)
             stray = [p for p in (pb or []) if not any(abs(p[0] - d[0] * S) <= S and abs(p[1] - d[1] * S) <= S
                                                      for d in desk)]
+            fit = [p for p in stray if (b, p) in fitted]
+            stray = [p for p in stray if (b, p) not in fitted]
+            if fit:
+                print(f'note {tag}: B\'s X window was fitted into the X screen before it grew, at {fit} (the '
+                      f'bridge\'s X-screen fit, while the window sync waits for the new X screen)')
             print(f'     {tag}: X moves for the change: R {pr and len(pr)}, B {pb and len(pb)} {pb}'
                   + ('' if prev_s != S else ' (same S: not checked)'))
             if pb is not None and prev_s != S:
                 check(f'{tag}: B\'s X window went only where the desktop had it, at the new S', stray, [])
+        h = snap['x'].get(b, {}).get('header')
+        if h:
+            # the surface the desktop picks at the right end of the bridge's header (the close button): the header
+            # sub-surface across the window's whole width, not the window's surface below it (the header's input
+            # region follows its width at each S)
+            check(f'{tag}: the desktop picks B\'s header at its right end',
+                  h['pick'] == b and h['box'] is not None and h['box'][3] < h['frame'][3]
+                  and h['box'][2] >= h['frame'][2] - 1, True)
+            if not (h['box'] and h['box'][3] < h['frame'][3]):
+                print(f'     {tag}: header pick {h}')
         p = snap['x'].get(b, {}).get('pointer')
         if not p:
             print(f'     {tag}: no point of B\'s content is uncovered on the desktop: pointer not checked')

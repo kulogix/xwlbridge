@@ -61,9 +61,19 @@ inside your own desktop session). Besides the window extension's (see [extension
   GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size plus the
   frame a window opened at that scale gets, with the logical size the buffer / S, its surface must be at the new S
   within one frame of Xwayland's, at a change of S every position its X window took must be one the desktop gave it
-  in the new layout at the new S (no placement at the old scale), and the desktop's pointer on it must land in its X
-  window at the X point it maps to; no protocol error, and the window sync on at the end (224 checks; `START=2
-  STEPS="1 2 1.25 2"` starts at 2x). It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has them).
+  in the new layout at the new S (no placement at the old scale; the X windows' geometry comes from their
+  ConfigureNotify events, so a move held for less than a frame counts too), the desktop's pointer on it must land in
+  its X window at the X point it maps to, and the desktop must pick the bridge's header at its right end (the close
+  button); at the end a framed window widened by another X client must take input across its whole header; no
+  protocol error, and the window sync on at the end (241 checks; `START=2 STEPS="1 2 1.25 2"` starts at 2x: 230).
+  Qt 6, which keeps its X size with the new device pixel ratio, is printed as a `note` line with its logical size
+  against a window opened at that scale. It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has
+  them).
+- `run_max_toggle.sh BRIDGE [xvnc|xvfb|xwayland]`: a size the desktop asks for right after another one. For gaps of
+  0 to 50 ms, a plain 400x300 X window asks to be maximised and then restored (`_NET_WM_STATE`), and the desktop
+  resizes it and then back (`move_resize_frame`); 2 s later the X window must have its size from before, and the
+  desktop's window must not be maximised and have its size from before (77 checks; `SCALE=2` at 2x,
+  `BRIDGE_ARGS=-nodecorations`).
 - `run_xsaver.sh BRIDGE xvfb|xvnc|xwayland [SECONDS]`: a stock engine's X screen saver against GNOME's own
   Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no

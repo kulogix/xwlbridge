@@ -7,15 +7,22 @@
 # the engine given as $2 (xvnc by default). The same toolkits are opened on GNOME's Xwayland (R, with GNOME's
 # gsd-xsettings) and on the bridge's display (B): a plain undecorated X window (xlib), xterm, GTK 3, Qt 6 and Qt 5
 # (scale_probe.py logs each one's X size and its toolkit's own scale). Then the desktop scale changes live, through
-# STEPS (default "2 1 1.25 1"), and after each change (live_scale_check.py):
-#   - every B window has R's X size (the same toolkit does the same: xterm and xlib keep their X size, GTK 3 and
-#     Qt 6 follow XSETTINGS/Xft.dpi) and its toolkit scale;
-#   - its buffer is X pixels and its logical size on the desktop is the buffer / S (pixel-exact at the new S), the
-#     same as a window of that kind opened fresh at that scale (the frame the bridge draws around it included);
-#   - an undecorated or client-side-decorated window (xlib, GTK 3) has R's logical size on the desktop exactly;
-#   - it reached that size within one frame of R's (the frames the shell painted after its monitors changed);
-#   - the desktop's pointer at the middle of each B window is in that X window on the engine display;
-#   - no protocol error, the window sync is on afterwards.
+# STEPS (default "2 1 1.25 1"), and after each change (live_scale_check.py; F is a window of the same kind opened
+# on the bridge at the new scale):
+#   - no B window is resized by the change: xlib, xterm, Qt 5 and Qt 6 keep their X size (as when the bridge starts
+#     at that scale with the window up; Qt 6 takes the new device pixel ratio in its old X size, so it is shown at
+#     half F's logical size after 1 -> 2), and GTK 3, which follows XSETTINGS' scale, resizes itself to F's X size;
+#     every B window has R's toolkit scale;
+#   - its buffer is its X size plus the frame of F, and its logical size on the desktop is the buffer / S
+#     (pixel-exact at the new S): F's when the X sizes are the same, and R's for xlib; R's other X and logical sizes
+#     are printed, not checked (mutter 50.1 resizes the X windows it frames, docs/hidpi.md);
+#   - it reached the new S within one frame of R's surfaces (the frames the shell painted after its monitors
+#     changed);
+#   - where S changes, its X window went only where the desktop had it in the new layout, at the new S;
+#   - the desktop's pointer on each B window's content is in that X window on the engine display, at the X point it
+#     maps to, and the desktop picks the bridge's header at its right end (the close button);
+# and at the end a framed window widened by another X client takes input across its whole header, there is no
+# protocol error, and the window sync is on.
 # Run it in a container or VM with gnome-shell, gsd-xsettings, the engine, xterm, xdotool, python3 with python-xlib,
 # dbus, GTK 3 (gi), PyQt6 and PyQt5, never inside your own desktop session (it refuses to run where a gnome-shell
 # already owns org.gnome.Shell):
@@ -124,12 +131,18 @@ export default class Probe extends Extension {
             }, this);
         }
         const [pt] = global.backend.get_cursor_tracker().get_pointer();
-        // the window the desktop shows under its pointer
+        // the window the desktop shows under its pointer, and the surface of it that takes the pointer there (a
+        // surface's input region decides: the bridge's header is a sub-surface of its own)
         let pick = global.stage.get_actor_at_pos(Clutter.PickMode.REACTIVE, pt.x, pt.y);
+        let box = null;
+        if (pick) {
+            const [x, y] = pick.get_transformed_position(), [w, h] = pick.get_transformed_size();
+            box = [x, y, w, h].map(Math.round);
+        }
         while (pick && !(pick instanceof Meta.WindowActor))
             pick = pick.get_parent();
         const st = {wins: global.get_window_actors().map(surface), ptr: [pt.x, pt.y],
-            pick: pick ? pick.meta_window.get_title() : null,
+            pick: pick ? pick.meta_window.get_title() : null, pick_box: box,
             monitor_scale: global.display.get_monitor_scale(0), started: this._started,
             overview: Main.overview.visible};
         GLib.file_set_contents('$OUT/state.json', JSON.stringify(st));
@@ -271,6 +284,19 @@ P
   done <<<"$pts"
   echo null
 }
+# The surface the desktop picks at the right end of B window $1's header (where the close button is), with the
+# window raised: a JSON object with the window's frame rectangle, the point, the window under it and the picked
+# surface's box (the header's: its whole width takes input; the window's whole surface below it: the header's input
+# region ends short of its right end); null when the window is not shown.
+header_pick() {
+  local t=$1 pt
+  pt=$(st "next(' '.join(str(round(v)) for v in (w['frame'][0] + w['frame'][2] - 8, w['frame'][1] + 20)) for w in s['wins'] if w['title'] == '$t')")
+  [ -n "$pt" ] || { echo null; return; }
+  cmd raise "$t"; sleep 0.3
+  # shellcheck disable=SC2086 # pt is "x y"
+  cmd ptr $pt; sleep 0.4
+  st "__import__('json').dumps({'frame': next(w['frame'] for w in s['wins'] if w['title'] == '$t'), 'at': s['ptr'], 'pick': s['pick'], 'box': s['pick_box']})"
+}
 # a snapshot: the desktop's surfaces, the X geometry and toolkit scale of every probe, the bridge's S, and where
 # the desktop's pointer on each B window lands on the engine display
 snap() {
@@ -284,12 +310,14 @@ snap() {
       local who=B; [[ $t == *-R || $t == *-RF* ]] && who=R
       local g; g=$(xgeom $who "$t")
       local tk; tk=$(tail -1 "$OUT/$t.log.jsonl" 2>/dev/null | python3 -c 'import json,sys; print(json.load(sys.stdin)["scale"])' 2>/dev/null || echo null)
-      local p="null"
+      local p="null" hp="null"
       if [ "$who" = B ] && [ -n "$g" ]; then
         # shellcheck disable=SC2086 # g is "x y w h"
         p=$(probe_pointer "$t" "$S" $g)
+        # the bridge's header (xterm, GTK 3, Qt 5 and Qt 6 are framed)
+        case $t in ls-xterm-B|ls-gtk3-B|ls-qt5-B|ls-qt6-B) hp=$(header_pick "$t") ;; esac
       fi
-      echo "$sep\"$t\": {\"geom\": \"$g\", \"toolkit_scale\": $tk, \"pointer\": $p}"; sep=","
+      echo "$sep\"$t\": {\"geom\": \"$g\", \"toolkit_scale\": $tk, \"pointer\": $p, \"header\": $hp}"; sep=","
     done
     echo "}, \"surfaces\": $(python3 -c "import json; print(json.dumps([w for w in json.load(open('$OUT/state.json'))['wins'] if (w['title'] or '').startswith('ls-')]))")}"
   } >"$f"
@@ -320,6 +348,19 @@ for s in $STEPS; do
   for k in $KINDS; do touch "$OUT/stop.ls-$k-RF$n" "$OUT/stop.ls-$k-F$n"; done
   for i in $(seq 50); do [ -z "$(st "[w for w in s['wins'] if (w['title'] or '').endswith('F$n')]" | tr -d '[]')" ] && break; sleep 0.1; done
 done
+# a framed window that grows (another X client resizes it here, as xdotool or the app itself may): its header takes
+# input across its new width, the close button at its right end included
+if [[ " $KINDS " == *" xterm "* ]] && read -r _ _ gw gh < <(xgeom B ls-xterm-B) && [ -n "${gh:-}" ]; then
+  env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 xdotool search --name '^ls-xterm-B$' windowsize %@ $((gw + 300)) "$gh"
+  settle 100 || echo "  (the widened xterm did not settle)"
+  hp=$(header_pick ls-xterm-B); echo "     xterm widened by 300 X px: $hp"
+  check "a framed window that grew takes input across its header (picked at its right end)" "$(python3 -c "
+import json, sys
+h = json.loads(sys.argv[1])
+print(h is not None and h['pick'] == 'ls-xterm-B' and h['box'] is not None and h['box'][3] < h['frame'][3]
+      and h['box'][2] >= h['frame'][2] - 1)" "$hp")" True
+  cmd ptr 5 5
+fi
 python3 "$HERE/live_scale_check.py" "$OUT" $START $STEPS >"$OUT/check.txt" 2>&1; sed 's/^/  /' "$OUT/check.txt"
 PASS=$((PASS + $(grep -c '^ok' "$OUT/check.txt"))); FAIL=$((FAIL + $(grep -c '^FAIL' "$OUT/check.txt")))
 check "no protocol error or lost connection in the bridge's log" \
