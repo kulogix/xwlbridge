@@ -58,3 +58,10 @@ inside your own desktop session). Besides the window extension's (see [extension
   the shell's own Xwayland. Each shown window's title must be GNOME's own, as far as one Wayland request carries it
   (4083 bytes), and every shown window must stay shown (78 checks). `SHELL_EXTERNAL=1` runs it against a
   gnome-shell of another GNOME version in another container (no own Xwayland there, so no R comparison).
+- `run_reverse_keymap.sh BRIDGE [xvnc|xvfb|xwayland] [de|fr]`: non-US layouts in shown windows against GNOME's own
+  Xwayland in the same session. A person's keys (a RemoteDesktop session of the test's own, so mutter's keymap
+  applies) go to `xev` and to a GTK 3 entry on Xwayland and then on the bridge's display: every KeyPress (state,
+  keycode, keysym, composed text) and the entry's text must equal Xwayland's, for the y/z or a/q swap, AltGr,
+  umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
+  keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
+  reaches a running `xev` and GTK entry (20 checks).

@@ -35,6 +35,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     state.focus_x(w);
                 }
             }
+            // at get_keyboard and on every change of the desktop's keymap
+            // (input sources, options): onto the reverse keyboards, as
+            // Xwayland applies it to its seat keyboard and that one's master
+            wl_keyboard::Event::Keymap {
+                format: WEnum::Value(wl_keyboard::KeymapFormat::XkbV1),
+                fd,
+                size,
+            } => state.desktop_keymap(fd, size),
             wl_keyboard::Event::Leave { .. } => {
                 state.release_keys();
                 let had = state.keyboard_on;

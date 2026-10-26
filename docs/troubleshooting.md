@@ -42,6 +42,8 @@ xwlbridge xte 'sleep 1' 'str test' 'sleep 1'
 xwlbridge setxkbmap -query
 xwlbridge setxkbmap -print
 xwlbridge sh -c 'xkbcomp -xkb "$DISPLAY" - | head'
+# with -showwindows: the keymap shown windows type with (the reverse master's keyboard: all of the desktop's layouts)
+xwlbridge sh -c 'xkbcomp -xkb -i "$(xinput list --id-only "xwlbridge-reverse keyboard")" "$DISPLAY" - | head'
 
 # test typing through XKB (xdotool needs it)
 xwlbridge xdotool sleep 1 type 'Hello World!'
@@ -152,6 +154,13 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   compositor lacks the protocol.
 - `xvfb: can't upload the compositor keymap ... (retrying)`: `xkbcomp` failed or is missing (package
   `x11-xkb-utils`); until it succeeds, X clients see a US keyboard and type wrong characters on other layouts.
+- `-showwindows: loaded the desktop's keymap (pc+de+us:2+inet(evdev)) into the reverse keyboards [11, 9]`: the
+  keymap GNOME sent is on the keyboards shown windows type with (the reverse master keyboard and its XTest
+  keyboard), at the start and after each change of input sources. The X server compiles it from the components
+  the keymap names (XkbGetKbdByName); one without component names, or one the server refuses, is compiled with
+  `xkbcomp -i` instead (`with xkbcomp`). `can't load the desktop's keymap ...` means shown windows may type with
+  the X server's default (US) layout: check that the engine's X server finds its keyboard data
+  (`/usr/share/X11/xkb`) and `xkbcomp`.
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
 what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped

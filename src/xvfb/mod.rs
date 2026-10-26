@@ -370,9 +370,42 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 /// agent stopping with it is no failure (nor a reason to change our exit
 /// status).
 static STOPPING: AtomicBool = AtomicBool::new(false);
-/// While the agent runs xkbcomp, whose connection is ours and starts nothing
+/// While an xkbcomp of ours runs, whose connection is ours and starts nothing
 /// (see record.rs, `-coldconnect start`).
 static XKBCOMP_RUNNING: AtomicBool = AtomicBool::new(false);
+/// How many xkbcomps of ours run (the agent's for the core keyboard, the
+/// reverse thread's for its keyboards): `XKBCOMP_RUNNING` while any does.
+static XKBCOMPS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+
+/// Tests that run xkbcomp or watch `XKBCOMP_RUNNING` take turns.
+#[cfg(test)]
+static XKBCOMP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// One xkbcomp of ours running, for as long as this lives.
+struct OwnXkbcomp;
+
+impl OwnXkbcomp {
+    fn start() -> OwnXkbcomp {
+        let mut n = XKBCOMPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n += 1;
+        XKBCOMP_RUNNING.store(true, Ordering::Release);
+        OwnXkbcomp
+    }
+}
+
+impl Drop for OwnXkbcomp {
+    fn drop(&mut self) {
+        let mut n = XKBCOMPS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            XKBCOMP_RUNNING.store(false, Ordering::Release);
+        }
+    }
+}
 
 struct Engine {
     child: Child,
@@ -4114,9 +4147,7 @@ impl Agent {
             }
             text.to_string()
         });
-        XKBCOMP_RUNNING.store(true, Ordering::Release);
-        let ran = run_xkbcomp(&keymap, self.display, &self.auth.file);
-        XKBCOMP_RUNNING.store(false, Ordering::Release);
+        let ran = run_xkbcomp(&keymap, self.display, &self.auth.file, None);
         match ran {
             Ok(()) => {
                 crate::log!("xvfb: uploaded the compositor keymap");
@@ -4195,11 +4226,17 @@ impl Agent {
 /// the engine's cookie in `xauthority`), the source fed on stdin: no temp
 /// file, so a full or hostile temp dir can't make it fail or block it (another
 /// local user could take a predictable name first) and nothing is left behind.
-fn run_xkbcomp(keymap: &str, display: u32, xauthority: &Path) -> io::Result<()> {
+/// Onto the core keyboard and its slaves (`device` None), or that one device.
+fn run_xkbcomp(
+    keymap: &str,
+    display: u32,
+    xauthority: &Path,
+    device: Option<u16>,
+) -> io::Result<()> {
     use std::process::Stdio;
+    let _ours = OwnXkbcomp::start();
     let mut child = crate::childenv::pin_x11(&mut Command::new("xkbcomp"))
-        .args(["-w", "0", "-"])
-        .arg(format!(":{display}"))
+        .args(xkbcomp_args(display, device))
         .env("XAUTHORITY", xauthority)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -4237,6 +4274,18 @@ fn run_xkbcomp(keymap: &str, display: u32, xauthority: &Path) -> io::Result<()> 
         )));
     }
     wrote
+}
+
+/// xkbcomp's arguments: the source on stdin, uploaded to `:display`'s core
+/// keyboard, or to `device` (`-i`: that device alone, as XkbSetMap with a
+/// device id touches no other).
+fn xkbcomp_args(display: u32, device: Option<u16>) -> Vec<String> {
+    let mut args = vec!["-w".to_owned(), "0".to_owned()];
+    if let Some(d) = device {
+        args.extend(["-i".to_owned(), d.to_string()]);
+    }
+    args.extend(["-".to_owned(), format!(":{display}")]);
+    args
 }
 
 /// An X-compatible keymap that includes the components `text` (a libxkbcommon
@@ -4359,13 +4408,13 @@ mod tests {
 
     /// A real Xvfb, for the tests that need the X server's own behaviour;
     /// None where there is none (GitHub's runners), and the test is skipped.
-    struct TestXvfb {
+    pub(super) struct TestXvfb {
         child: std::process::Child,
-        display: String,
+        pub(super) display: String,
     }
 
     impl TestXvfb {
-        fn start() -> Option<TestXvfb> {
+        pub(super) fn start() -> Option<TestXvfb> {
             use std::io::BufRead;
             let child = {
                 let _spawning = SPAWNING
@@ -4390,7 +4439,7 @@ mod tests {
             Some(x)
         }
 
-        fn connect(&self) -> x11rb::rust_connection::RustConnection {
+        pub(super) fn connect(&self) -> x11rb::rust_connection::RustConnection {
             x11rb::rust_connection::RustConnection::connect(Some(&self.display))
                 .expect("connect to the test Xvfb")
                 .0
@@ -4868,6 +4917,33 @@ mod tests {
         let text = "xkb_keymap {\nxkb_keycodes \"(unnamed)\" {\n};\nxkb_types \"(unnamed)\" {\n};\n\
                     xkb_compatibility \"(unnamed)\" {\n};\nxkb_symbols \"(unnamed)\" {\n};\n};";
         assert!(include_keymap(text, 0).is_none());
+    }
+
+    #[test]
+    fn xkbcomp_uploads_to_the_core_keyboard_unless_given_a_device() {
+        // the agent's upload (the forward path): exactly as before
+        assert_eq!(super::xkbcomp_args(20, None), ["-w", "0", "-", ":20"]);
+        // the reverse thread's fallback: that one device
+        assert_eq!(
+            super::xkbcomp_args(20, Some(11)),
+            ["-w", "0", "-i", "11", "-", ":20"]
+        );
+    }
+
+    #[test]
+    fn our_xkbcomps_are_ours_while_any_runs() {
+        let _held = super::XKBCOMP_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let ours = || super::XKBCOMP_RUNNING.load(std::sync::atomic::Ordering::Acquire);
+        assert!(!ours());
+        let agent = super::OwnXkbcomp::start();
+        let reverse = super::OwnXkbcomp::start();
+        drop(agent);
+        // the reverse thread's still runs
+        assert!(ours());
+        drop(reverse);
+        assert!(!ours());
     }
 
     #[test]

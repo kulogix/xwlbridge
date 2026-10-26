@@ -1,0 +1,174 @@
+#!/bin/bash
+# Non-US layouts in shown windows, end to end, against GNOME's own Xwayland in the same session: a headless
+# gnome-shell (GNOME 49/50) with the input source LAYOUT (de or fr), the bridge given as $1 with -showwindows on the
+# engine given as $2 (xvnc by default), and a person's keys sent through a RemoteDesktop session of the test's own
+# (keymap_probe.py inject), so they reach the focused window through mutter's keymap as a real keyboard's would.
+# The same keys go to `xev` and to a GTK 3 entry, first on mutter's Xwayland (the reference, R), then on the
+# bridge's display (B), each window focused on the desktop. A case passes when B's KeyPress events (state, keycode,
+# keysym, XmbLookupString) and the entry's text equal R's and the expected characters: y/z (de) and a/q (fr) swaps,
+# AltGr (level 3), umlauts and accented letters, and dead keys composed. The reverse keyboards' keymaps are dumped
+# with xkbcomp -i; the core keyboard keeps the active layout alone (the forward path). Then: the seat's keyboard
+# goes and comes back (the same keymap: not loaded again), and the input source changes while xev runs (shown
+# windows follow). Run it in a container or VM with gnome-shell, the engine, xev, xkbcomp, xinput, python3-dbus
+# and python3-gi with GTK 3, never inside your own desktop session (it refuses to run where a gnome-shell already
+# owns org.gnome.Shell):
+#
+#   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
+#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_reverse_keymap.sh /xwlbridge xvnc de
+#
+# OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
+set -u
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr]}
+ENGINE=${2:-xvnc} LAYOUT=${3:-de}
+case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_reverse_keymap.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
+case $LAYOUT in de) OTHER=fr ;; fr) OTHER=de ;; *) echo "run_reverse_keymap.sh: unknown layout $LAYOUT (de or fr)" >&2; exit 2 ;; esac
+for t in gnome-shell $ENGBIN xev xkbcomp xinput python3; do
+  command -v $t >/dev/null || { echo "run_reverse_keymap.sh: $t is not installed here" >&2; exit 2; }
+done
+[ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { echo "run_reverse_keymap.sh: no session bus: run it under dbus-run-session" >&2; exit 2; }
+if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+     --method org.freedesktop.DBus.NameHasOwner org.gnome.Shell 2>/dev/null | grep -q true; then
+  echo "run_reverse_keymap.sh: a gnome-shell already runs on this session bus: refusing (use a scratch session)" >&2; exit 2
+fi
+export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d) LANG=C.UTF-8 LC_ALL=C.UTF-8; chmod 700 "$XDG_RUNTIME_DIR"
+OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; unset WAYLAND_DISPLAY DISPLAY XMODIFIERS GTK_IM_MODULE
+PIDS=""; FIFO=$XDG_RUNTIME_DIR/keys
+trap 'exec 7>&- 2>/dev/null; kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
+EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
+cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
+echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
+cat >"$EX/probe@test/extension.js" <<J
+import GLib from 'gi://GLib';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+// the person clicks each test window once it is up (a headless shell gives a new window no focus while its
+// overview has the keyboard), and the desktop's windows are written to desk.jsonl
+export default class Probe extends Extension {
+    enable() {
+        this._clicked = new Set();
+        this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            const windows = global.get_window_actors().map(a => a.meta_window);
+            for (const w of windows) {
+                const t = w.get_title() ?? '';
+                if (t.startsWith('k1-') && !this._clicked.has(w)) {
+                    this._clicked.add(w);
+                    Main.overview.hide();
+                    Main.activateWindow(w);
+                }
+            }
+            GLib.file_set_contents('$OUT/desk.jsonl', windows
+                .map(w => JSON.stringify({title: w.get_title(), focus: w.has_focus()})).join('\n') + '\n');
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+    disable() { GLib.source_remove(this._id); }
+}
+J
+DBUS_SYSTEM_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address | head -1); export DBUS_SYSTEM_BUS_ADDRESS
+dbus-update-activation-environment HOME XDG_RUNTIME_DIR LANG LC_ALL
+gsettings set org.gnome.shell disable-user-extensions false
+gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
+gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
+gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$LAYOUT')]"
+gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
+export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
+for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+  -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
+# the person's keyboard: the seat has one from here on
+mkfifo "$FIFO"
+python3 "$HERE/keymap_probe.py" inject "$FIFO" "$OUT/inject.ready" >"$OUT/inject.log" 2>&1 & PIDS="$PIDS $!"
+exec 7>"$FIFO"
+for i in $(seq 100); do [ -e "$OUT/inject.ready" ] && break; sleep 0.1; done
+"$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+for i in $(seq 100); do grep -q 'uploaded the compositor keymap' "$OUT/bridge.log" && break; sleep 0.1; done; sleep 2
+RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+on() { local d=$1; shift; if [ "$d" = R ]; then env -u WAYLAND_DISPLAY DISPLAY=:0 XAUTHORITY="$RAUTH" GDK_BACKEND=x11 "$@"; else env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 GDK_BACKEND=x11 "$@"; fi; }
+PASS=0 FAIL=0
+check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
+focused() { grep -c "\"title\":\"$1\",\"focus\":true" "$OUT/desk.jsonl" 2>/dev/null; }
+gone() { grep -c "\"title\":\"$1\"" "$OUT/desk.jsonl" 2>/dev/null; }
+# a Shift tap first (the first key right after a focus change can be lost, on R as on B), then the keys
+send() { local m=$OUT/mark.$RANDOM; echo "key 42" >&7; echo "sleep 0.5" >&7
+  for k in "$@"; do echo "key $k" >&7; done; echo "mark $m" >&7
+  for i in $(seq 200); do [ -e "$m" ] && break; sleep 0.05; done; sleep 0.5; }
+# $1 R|B, $2 window title, $3 its output file, the rest: the command (its window must get the desktop's keyboard)
+window() { local d=$1 t=$2 o=$3; shift 3
+  # (not through on(): $! must be the program itself, so close() can stop it)
+  if [ "$d" = R ]; then env -u WAYLAND_DISPLAY DISPLAY=:0 XAUTHORITY="$RAUTH" GDK_BACKEND=x11 "$@" >"$o" 2>&1 &
+  else env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 GDK_BACKEND=x11 "$@" >"$o" 2>&1 & fi
+  WPID=$!
+  for i in $(seq 150); do [ "$(focused "$t")" = 1 ] && break; sleep 0.1; done
+  check "$t: the window is shown and has the desktop's keyboard" "$(focused "$t")" 1
+  sleep 0.3; }
+close() { kill $WPID 2>/dev/null; wait $WPID 2>/dev/null; for i in $(seq 50); do [ "$(gone "$1")" = 0 ] && break; sleep 0.1; done; }
+# xev's KeyPress events, the warm-up Shift tap left out (keycode 0: a dead key's composed character, from the IM)
+presses() { python3 "$HERE/keymap_probe.py" xev "$1" | awk 'NR == 1 && $4 == "Shift_L" { next } { print }'; }
+syms() { presses "$1" | awk '{print $4}' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+text() { cat "$1" 2>/dev/null; }
+# the cases: evdev keys (a+b pressed together), the keysyms their presses give, and what the entry shows
+if [ $LAYOUT = de ]; then
+  KEYS=(21 44 100+16 26 39 12 42+3 13 18 41 30 100+18)
+  SYMS="EuroSign ISO_Level3_Shift Shift_L a acircumflex at dead_acute dead_circumflex e eacute odiaeresis quotedbl ssharp udiaeresis y z"
+  AGAIN=(21 26) AGAIN_SYMS="udiaeresis z" AGAIN_TEXT="zü"
+  TEXT='zy@üöß"éâ€'
+  NOTE="y/z swapped, AltGr+Q = @, ü ö ß, Shift+2 = \", dead acute + e = é, dead circumflex + a = â, AltGr+E = €"
+  LATER=(16 30 3) LATER_SYMS="a eacute q"
+else
+  KEYS=(16 30 17 44 39 3 8 10 11 100+11 26 18 42+26 18)
+  SYMS="ISO_Level3_Shift Shift_L a agrave at ccedilla dead_circumflex dead_diaeresis e eacute ecircumflex ediaeresis egrave m q w z"
+  AGAIN=(16 3) AGAIN_SYMS="a eacute" AGAIN_TEXT="aé"
+  TEXT='aqzwméèçà@êë'
+  NOTE="a/q and z/w swapped, m, é è ç à, AltGr+à = @, dead circumflex + e = ê, dead diaeresis + e = ë"
+  LATER=(21 44 26) LATER_SYMS="udiaeresis y z"
+fi
+echo "layout $LAYOUT ($ENGINE): $NOTE"
+for d in R B; do
+  window $d "k1-xev-$d" "$OUT/xev.$d" xev -name "k1-xev-$d" -event keyboard
+  send "${KEYS[@]}"; close "k1-xev-$d"
+  presses "$OUT/xev.$d" >"$OUT/presses.$d"
+  window $d "k1-gtk-$d" "$OUT/gtk.$d.log" python3 "$HERE/keymap_probe.py" gtk "k1-gtk-$d" "$OUT/entry.$d"
+  send "${KEYS[@]}"; close "k1-gtk-$d"
+done
+check "R (GNOME's Xwayland) gives the layout's keysyms (the harness's own check)" "$(syms "$OUT/xev.R")" "$SYMS"
+check "R's GTK 3 entry shows the layout's text" "$(text "$OUT/entry.R")" "$TEXT"
+check "B: shown xev gets the layout's keysyms" "$(syms "$OUT/xev.B")" "$SYMS"
+check "B: every KeyPress equals R's (state, keycode, keysym, XmbLookupString)" \
+  "$(diff "$OUT/presses.R" "$OUT/presses.B" >/dev/null && echo same || echo different)" same
+check "B: the shown GTK 3 entry shows R's text" "$(text "$OUT/entry.B")" "$(text "$OUT/entry.R")"
+# the keymaps the X server holds: the reverse master keyboard and its XTest keyboard (what shown windows use), and
+# the core keyboard (the forward path: the active layout alone)
+RK=$(on B xinput list --id-only 'xwlbridge-reverse keyboard' 2>/dev/null)
+RX=$(on B xinput list --id-only 'xwlbridge-reverse XTEST keyboard' 2>/dev/null)
+names() { on B xkbcomp -w 0 "$@" :20 - 2>&1 | grep -oE '^xkb_symbols "[^"]*"' | cut -d'"' -f2; }
+echo "reverse keyboard $RK: $(names -i "$RK"); its XTest keyboard $RX: $(names -i "$RX"); core keyboard: $(names)"
+check "B: the reverse master keyboard holds the desktop's keymap" "$(names -i "$RK" | grep -c "+$LAYOUT+")" 1
+check "B: its XTest keyboard too" "$(names -i "$RX" | grep -c "+$LAYOUT+")" 1
+check "B: the core keyboard keeps the active layout alone (forward path)" "$(names)" "pc+$LAYOUT+inet(evdev)"
+on B xkbcomp -w 0 :20 "$OUT/core.xkb" 2>/dev/null
+# the seat's keyboard goes and comes back: the same keymap again, so nothing is loaded again
+loads() { grep -c "loaded the desktop's keymap" "$OUT/bridge.log"; }
+n0=$(loads); echo restart >&7; sleep 3
+window B "k1-xev-B2" "$OUT/xev.B2" xev -name "k1-xev-B2" -event keyboard
+send "${AGAIN[@]}"; close "k1-xev-B2"
+check "B: after the seat's keyboard came back, keys still follow the layout" "$(syms "$OUT/xev.B2")" "$AGAIN_SYMS"
+check "B: the same keymap is not loaded again" "$(( $(loads) - n0 ))" 0
+# the input source changes while a shown xev runs: shown windows follow, as on GNOME's Xwayland
+window B "k1-xev-B3" "$OUT/xev.B3" xev -name "k1-xev-B3" -event keyboard
+n0=$(loads); gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$OTHER')]"
+for i in $(seq 100); do [ "$(loads)" -gt "$n0" ] && break; sleep 0.1; done; sleep 1
+send "${LATER[@]}"; close "k1-xev-B3"
+check "B: after a switch to $OTHER, the running xev types $OTHER" "$(syms "$OUT/xev.B3")" "$LATER_SYMS"
+check "B: the new keymap was loaded once" "$(( $(loads) - n0 ))" 1
+# and back, while a shown GTK 3 entry runs (GTK reads its keymap again when the X server says it changed)
+window B "k1-gtk-B4" "$OUT/gtk.B4.log" python3 "$HERE/keymap_probe.py" gtk "k1-gtk-B4" "$OUT/entry.B4"
+n0=$(loads); gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$LAYOUT')]"
+for i in $(seq 100); do [ "$(loads)" -gt "$n0" ] && break; sleep 0.1; done; sleep 1
+send "${AGAIN[@]}"; close "k1-gtk-B4"
+check "B: after the switch back to $LAYOUT, the running GTK 3 entry types $LAYOUT" "$(text "$OUT/entry.B4")" "$AGAIN_TEXT"
+echo quit >&7
+grep -E 'keymap|reverse keyboard' "$OUT/bridge.log" | tail -12
+echo "run_reverse_keymap.sh ($ENGINE, $LAYOUT): $PASS passed, $FAIL failed"
+[ $FAIL -eq 0 ]

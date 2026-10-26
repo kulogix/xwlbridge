@@ -102,8 +102,10 @@ use crate::util::wire;
 // Parts of this module that most changes touch, in files of their own:
 // the X client's requests to the window manager (ClientMessage),
 mod clientmsg;
-// the desktop's keyboard and pointer on shown windows,
+// the desktop's keyboard and pointer on shown windows, the desktop's keymap on
+// the reverse keyboards,
 mod keyboard;
+mod keymap;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
@@ -1766,6 +1768,8 @@ struct State {
     seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    /// The desktop's keymap on the reverse keyboards (`keymap`).
+    keymap: keymap::Keymaps,
     constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
@@ -2028,6 +2032,9 @@ fn run(
         net_request_frame_extents: atom(b"_NET_REQUEST_FRAME_EXTENTS")?,
     };
 
+    // XKB on our connection, for the desktop's keymap on the reverse keyboards
+    let keymaps = keymap::Keymaps::new(&x, auth.file.clone());
+
     let wl = WlConnection::connect_to_env()
         .map_err(|e| format!("no Wayland display to show windows on: {e}"))?;
     let mut queue: EventQueue<State> = wl.new_event_queue();
@@ -2050,6 +2057,7 @@ fn run(
         seat: None,
         pointer: None,
         keyboard: None,
+        keymap: keymaps,
         constraints: None,
         relative_manager: None,
         viewporter: None,
