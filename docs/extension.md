@@ -182,10 +182,13 @@ who turned the extension off, GNOME older than 49, settings that cannot be writt
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
-`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|off]` runs a bridge binary with `-showwindows` against
+`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|off|nofit]` runs a bridge binary with `-showwindows` against
 this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized, raised and flagged from the X
 side, and from the desktop by a probe extension): placement at map, self-moves and the clamp, desktop moves,
 an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the extension going and
 coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0.1.2 behaviour with
-`XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks). A held-button drag is not covered: the headless shell has no
+`XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
+`_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
+away and came back (23 checks). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.
