@@ -5,39 +5,50 @@
 //! requests itself, or Xwayland tells it about them. On the bridge's display
 //! the bridge stands in for it, and needs the same facts: keyboard grabs (for
 //! shortcut inhibition), pointer grabs, warps and cursor hiding (for pointer
-//! confinement and warp emulation), client messages that clients send each
-//! other (XDND routing), and screen-saver suspension. They come from the
-//! agent's one RECORD context, whose ranges (record.rs) carry:
+//! confinement and warp emulation), the drag-and-drop messages that clients
+//! send each other (XDND routing), and screen-saver suspension. They come
+//! from the agent's one RECORD context, whose ranges (record.rs) carry:
 //! - the core requests SendEvent through UngrabKey (25-34), WarpPointer (41)
 //!   and ForceScreenSaver (115);
 //! - XInput's XIWarpPointer (41), XIGrabDevice and XIUngrabDevice (51-52),
 //!   XIPassiveGrabDevice and XIPassiveUngrabDevice (54-55);
 //! - XFIXES' HideCursor and ShowCursor (29-30), and MIT-SCREEN-SAVER's
 //!   Suspend (5);
-//! - the replies to GrabPointer, GrabKeyboard and XIGrabDevice: a grab is a
-//!   fact once the server has answered it, with the answer's status (a grab
-//!   the server refused with an X error gets no reply, and is no fact);
+//! - the replies to GrabPointer, GrabKeyboard and XIGrabDevice: an active
+//!   grab is a fact once the server has answered it, with the answer's status
+//!   (a grab the server refused with an X error gets no reply, and is no
+//!   fact). Passive grabs (GrabButton, GrabKey, XIPassiveGrabDevice) are facts
+//!   as they are made, without their outcome;
 //! - the end of each client that had a fact.
 //!
-//! Never input events: RECORD is asked for no delivered or device events,
-//! and a SendEvent is a fact only when it sends a ClientMessage. A synthetic
-//! key or button event that a client sends is not read. A request is a fact
-//! only at the length the server accepts (`REQUEST_SIZE_MATCH`,
-//! `REQUEST_FIXED_SIZE`), and only with the values the server accepts where
-//! the request names them (a SendEvent's event type, format and mask,
-//! ForceScreenSaver's mode). Errors are not recorded. A request without a
-//! reply that the server refuses for another reason (a bad window, say) is
-//! still a fact.
+//! Never input events, and never what is typed: RECORD is asked for no
+//! delivered or device events, and a SendEvent is a fact only when it sends
+//! a ClientMessage of a [`Message`] type, the ones a consumer reads (XDND's
+//! and Motif's drag and drop). A synthetic key or button event that a client
+//! sends is not read, and neither is any other client message: XIM's
+//! `_XIM_PROTOCOL` and `_XIM_MOREDATA`, for one, carry the keys typed into an
+//! input method and the text it commits. A request is a fact only at the
+//! length the server accepts (`REQUEST_SIZE_MATCH`, `REQUEST_FIXED_SIZE`),
+//! and only with the values the server accepts where the request names them
+//! (a SendEvent's event type, format and mask, ForceScreenSaver's mode).
+//! Errors are not recorded. A request without a reply that the server
+//! refuses for another reason (a bad window, say) is still a fact.
 //!
 //! The RECORD thread reads the facts ([`Reader`]) and queues them
-//! ([`deliver`]). The -showwindows thread polls the queue's eventfd
+//! ([`Live::deliver`]). The -showwindows thread polls the queue's eventfd
 //! ([`subscribe`]) and takes the facts ([`drain`]) in the order the server
-//! handled the requests.
+//! handled the requests. Xorg sends RECORD's data when it next sends output
+//! to any client: an active grab arrives at once (its reply is output), a
+//! request that makes no output (an ungrab without crossing events, a
+//! Suspend, HideCursor, a client's end) when the server next answers some
+//! client, which on an idle display was up to about half a second. A
+//! consumer that must see such a request sooner makes a round trip of its
+//! own while it waits for one.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use x11rb::protocol::record::{EnableContextReply, HType};
@@ -97,6 +108,67 @@ pub struct Majors {
     pub xinput: Option<u8>,
     pub xfixes: Option<u8>,
     pub saver: Option<u8>,
+}
+
+/// The client message types that are facts: each is one a consumer reads.
+/// A client message of any other type that one client sends another is not
+/// read at all (no fact, no data, no log line), as with a synthetic key
+/// event: XIM's `_XIM_PROTOCOL` and `_XIM_MOREDATA` carry the keys typed into
+/// an input method and the text it commits, and the window manager needs
+/// none of the others. A task that needs another type adds it here, with its
+/// consumer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Message {
+    XdndEnter,
+    XdndPosition,
+    XdndStatus,
+    XdndLeave,
+    XdndDrop,
+    XdndFinished,
+    /// Motif's drag and drop (`_MOTIF_DRAG_AND_DROP_MESSAGE`).
+    MotifDragAndDrop,
+}
+
+impl Message {
+    pub const ALL: [Message; 7] = [
+        Message::XdndEnter,
+        Message::XdndPosition,
+        Message::XdndStatus,
+        Message::XdndLeave,
+        Message::XdndDrop,
+        Message::XdndFinished,
+        Message::MotifDragAndDrop,
+    ];
+
+    /// Its atom's name.
+    pub fn atom_name(self) -> &'static str {
+        match self {
+            Message::XdndEnter => "XdndEnter",
+            Message::XdndPosition => "XdndPosition",
+            Message::XdndStatus => "XdndStatus",
+            Message::XdndLeave => "XdndLeave",
+            Message::XdndDrop => "XdndDrop",
+            Message::XdndFinished => "XdndFinished",
+            Message::MotifDragAndDrop => "_MOTIF_DRAG_AND_DROP_MESSAGE",
+        }
+    }
+}
+
+/// The atoms of the [`Message`] types on the engine display, in
+/// [`Message::ALL`]'s order (the RECORD thread interns them before it
+/// enables its context). The default has none: no client message is a fact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Messages(pub [u32; Message::ALL.len()]);
+
+impl Messages {
+    /// The type a client message of type `atom` is, if it is a fact.
+    pub fn of(&self, atom: u32) -> Option<Message> {
+        if atom == 0 {
+            return None;
+        }
+        let at = self.0.iter().position(|&a| a == atom)?;
+        Some(Message::ALL[at])
+    }
 }
 
 /// One client's request to the window manager, as the server handled it.
@@ -191,13 +263,15 @@ pub enum What {
     ForceScreenSaver {
         activate: bool,
     },
-    /// A SendEvent of a ClientMessage. `data` is in our byte order for its
-    /// format (16- and 32-bit items swapped from the client's if need be).
+    /// A SendEvent of a ClientMessage of a [`Message`] type (`message`, whose
+    /// atom is `message_type`). `data` is in our byte order for its format
+    /// (16- and 32-bit items swapped from the client's if need be).
     ClientMessage {
         destination: u32,
         propagate: bool,
         event_mask: u32,
         window: u32,
+        message: Message,
         message_type: u32,
         format: u8,
         data: [u8; 20],
@@ -426,13 +500,15 @@ impl fmt::Display for Fact {
                 propagate,
                 event_mask,
                 window,
+                message,
                 message_type,
                 format,
                 data: _,
             } => write!(
                 f,
                 ": to {destination:#x} propagate {propagate} mask {event_mask:#x}: window {window:#x} \
-                 type {message_type} format {format}"
+                 type {} (atom {message_type}) format {format}",
+                message.atom_name()
             ),
             What::XiWarpPointer {
                 deviceid,
@@ -549,6 +625,7 @@ struct Pending {
 /// RECORD thread run (a new context knows nothing of an old one's grabs).
 pub struct Reader {
     majors: Majors,
+    messages: Messages,
     /// The agent's resource base: its own requests are no client's.
     agent: u32,
     /// Grabs waiting for their replies, per client, oldest first.
@@ -559,9 +636,10 @@ pub struct Reader {
 }
 
 impl Reader {
-    pub fn new(majors: Majors, agent: u32) -> Reader {
+    pub fn new(majors: Majors, messages: Messages, agent: u32) -> Reader {
         Reader {
             majors,
+            messages,
             agent,
             pending: HashMap::new(),
             seen: HashSet::new(),
@@ -603,7 +681,10 @@ impl Reader {
                 );
             }
             super::record::FROM_SERVER => {
-                self.replies(r.xid_base, &r.data, little, r.rec_sequence_num);
+                // (the context asks for no server time, but should it, the
+                // word comes before each reply)
+                let timed = r.element_header & u8::from(HType::FROM_SERVER_TIME) != 0;
+                self.replies(r.xid_base, &r.data, little, timed, r.rec_sequence_num);
             }
             super::record::CLIENT_DIED => self.client_died(r.xid_base),
             _ => {}
@@ -624,7 +705,8 @@ impl Reader {
         time: u32,
         seq: Option<u32>,
     ) {
-        let Some((what, reply)) = parse(&self.majors, op, minor, body, little) else {
+        let Some((what, reply)) = parse(&self.majors, &self.messages, op, minor, body, little)
+        else {
             return;
         };
         if !reply {
@@ -642,12 +724,13 @@ impl Reader {
     }
 
     /// The replies RECORD reported for `client` in one element block: `data`
-    /// is whole replies in the client's byte order, the first of them to the
+    /// is whole replies in the client's byte order, each after RECORD's
+    /// server time word if `timed` (FromServerTime), the first of them to the
     /// request with sequence number `first_seq` (RECORD's
     /// recordedSequenceNumber: the client's sequence number when the block
     /// was begun).
-    pub fn replies(&mut self, client: u32, data: &[u8], little: bool, first_seq: u32) {
-        for_each_reply(data, little, |seq16, reply| {
+    pub fn replies(&mut self, client: u32, data: &[u8], little: bool, timed: bool, first_seq: u32) {
+        for_each_reply(data, little, timed, |seq16, reply| {
             self.reply(client, full_seq(first_seq, seq16), reply);
         });
     }
@@ -723,10 +806,19 @@ pub fn full_seq(first: u32, seq16: u16) -> u32 {
 }
 
 /// Calls `f(sequence number, reply)` for each whole reply in `data` (in the
-/// client's byte order). An event or error (none are recorded) would be 32
-/// bytes.
-fn for_each_reply(mut data: &[u8], little: bool, mut f: impl FnMut(u16, &[u8])) {
-    while data.len() >= 32 {
+/// client's byte order), each after a 4-byte server time if `timed`. An
+/// event or error (none are recorded) would be 32 bytes.
+fn for_each_reply(mut data: &[u8], little: bool, timed: bool, mut f: impl FnMut(u16, &[u8])) {
+    loop {
+        if timed {
+            let Some(rest) = data.get(4..) else {
+                return;
+            };
+            data = rest;
+        }
+        if data.len() < 32 {
+            return;
+        }
         let len = if data[0] == X_REPLY {
             32 + 4 * u32_at(&data[4..8], little) as usize
         } else {
@@ -760,9 +852,17 @@ fn u32_at(b: &[u8], little: bool) -> u32 {
 /// The fact a request is, and whether it is one only once its reply came
 /// (a grab): `op` and `minor` are the request header's first two bytes,
 /// `body` what follows the header (whole, as its length says), in the
-/// client's byte order. None for any other request, and for one the server
-/// refuses for its length or for a value it names.
-pub fn parse(m: &Majors, op: u8, minor: u8, body: &[u8], little: bool) -> Option<(What, bool)> {
+/// client's byte order. None for any other request, for a client message
+/// whose type is none of `messages`, and for a request the server refuses
+/// for its length or for a value it names.
+pub fn parse(
+    m: &Majors,
+    messages: &Messages,
+    op: u8,
+    minor: u8,
+    body: &[u8],
+    little: bool,
+) -> Option<(What, bool)> {
     let w16 = |at: usize| u16_at(&body[at..], little);
     let w32 = |at: usize| u32_at(&body[at..], little);
     let i16_ = |at: usize| w16(at) as i16;
@@ -781,12 +881,17 @@ pub fn parse(m: &Majors, op: u8, minor: u8, body: &[u8], little: bool) -> Option
             {
                 return None;
             }
+            // only the types a consumer reads: never XIM's, which carry
+            // what is typed (their data is not even copied)
+            let message_type = w32(16);
+            let message = messages.of(message_type)?;
             What::ClientMessage {
                 destination: w32(0),
                 propagate: minor != 0,
                 event_mask,
                 window: w32(12),
-                message_type: w32(16),
+                message,
+                message_type,
                 format,
                 data: native_data(&ev[12..32], format, little),
             }
@@ -980,16 +1085,6 @@ fn native_data(data: &[u8], format: u8, little: bool) -> [u8; 20] {
     out
 }
 
-/// A format-32 ClientMessage's five items (`data` from [`What::ClientMessage`]).
-#[cfg_attr(not(test), allow(dead_code))] // the XDND consumer reads them (dnd tasks)
-pub fn data32(data: &[u8; 20]) -> [u32; 5] {
-    let mut v = [0u32; 5];
-    for (i, c) in data.chunks_exact(4).enumerate() {
-        v[i] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
-    }
-    v
-}
-
 /// The notices waiting for the -showwindows thread, and how many facts did
 /// not fit since the last one queued.
 #[derive(Default)]
@@ -1030,8 +1125,11 @@ impl Queue {
 static QUEUE: Mutex<Option<Queue>> = Mutex::new(None);
 /// Whether someone subscribed (so the RECORD thread reads facts at all).
 static SUBSCRIBED: AtomicBool = AtomicBool::new(false);
-/// Whether a RECORD thread follows the clients now.
-static LIVE: AtomicBool = AtomicBool::new(false);
+/// The [`Live`] generation of the RECORD thread that follows the clients
+/// now, 0 for none (changed under the queue's lock).
+static LIVE: AtomicU64 = AtomicU64::new(0);
+/// The last [`Live`] generation handed out.
+static GENERATIONS: AtomicU64 = AtomicU64::new(0);
 /// The eventfd that wakes the -showwindows thread (None: none could be made).
 static WAKE: OnceLock<Option<OwnedFd>> = OnceLock::new();
 
@@ -1072,11 +1170,11 @@ pub fn subscribe() -> Option<RawFd> {
     let mut q = queue();
     if q.is_none() {
         let mut fresh = Queue::default();
-        // LIVE changes under the queue's lock too (see `control`): the RECORD
+        // LIVE changes under the queue's lock too (see `Live`): the RECORD
         // thread's own Started came either before, when nobody kept it (this
-        // one stands for it), or comes after, when LIVE was still false here;
+        // one stands for it), or comes after, when LIVE was still 0 here;
         // never both. Every fact queued from here on comes after this.
-        if LIVE.load(Ordering::SeqCst) {
+        if LIVE.load(Ordering::SeqCst) != 0 {
             fresh.put(Notice::Started);
         }
         *q = Some(fresh);
@@ -1099,33 +1197,6 @@ pub fn subscribed() -> bool {
     SUBSCRIBED.load(Ordering::Relaxed)
 }
 
-/// Queues `facts` for the -showwindows thread and wakes it.
-pub fn deliver(facts: Vec<Fact>) {
-    if facts.is_empty() {
-        return;
-    }
-    let mut q = queue();
-    let Some(q) = q.as_mut() else {
-        return;
-    };
-    for f in facts {
-        q.put(Notice::Fact(f));
-    }
-    signal();
-}
-
-/// Sets whether a RECORD thread follows the clients, and queues `n` (under
-/// the queue's lock, so that [`subscribe`] sees the one with the other).
-fn control(live: bool, n: Notice) {
-    let mut q = queue();
-    LIVE.store(live, Ordering::SeqCst);
-    if let Some(q) = q.as_mut() {
-        q.put(n);
-    }
-    drop(q);
-    signal();
-}
-
 /// Everything waiting for the -showwindows thread, in order; its eventfd is
 /// read empty first (a notice queued meanwhile wakes it again).
 pub fn drain() -> Vec<Notice> {
@@ -1138,18 +1209,60 @@ pub fn drain() -> Vec<Notice> {
 
 /// A RECORD thread following the clients: [`Notice::Started`] when it
 /// begins (RECORD's StartOfData), [`Notice::Stopped`] when it is dropped.
-pub struct Live(());
+/// Each has its own generation: when the agent restarts, the old RECORD
+/// thread is not waited for, so it may end after the new one began. Then
+/// its end is no [`Notice::Stopped`] (the new one follows the clients) and
+/// its last facts are not delivered (the new one's Started said that what
+/// came before it is unknown).
+pub struct Live {
+    generation: u64,
+}
 
 impl Live {
     pub fn start() -> Live {
-        control(true, Notice::Started);
-        Live(())
+        let generation = GENERATIONS.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut q = queue();
+        LIVE.store(generation, Ordering::SeqCst);
+        if let Some(q) = q.as_mut() {
+            q.put(Notice::Started);
+        }
+        drop(q);
+        signal();
+        Live { generation }
+    }
+
+    /// Queues `facts` for the -showwindows thread and wakes it, while this
+    /// is the RECORD thread that follows the clients.
+    pub fn deliver(&self, facts: Vec<Fact>) {
+        if facts.is_empty() {
+            return;
+        }
+        let mut q = queue();
+        if LIVE.load(Ordering::SeqCst) != self.generation {
+            return;
+        }
+        let Some(q) = q.as_mut() else {
+            return;
+        };
+        for f in facts {
+            q.put(Notice::Fact(f));
+        }
+        signal();
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        control(false, Notice::Stopped);
+        let mut q = queue();
+        if LIVE.load(Ordering::SeqCst) != self.generation {
+            return;
+        }
+        LIVE.store(0, Ordering::SeqCst);
+        if let Some(q) = q.as_mut() {
+            q.put(Notice::Stopped);
+        }
+        drop(q);
+        signal();
     }
 }
 
@@ -1165,6 +1278,21 @@ mod tests {
         xfixes: Some(XFIXES),
         saver: Some(SAVER),
     };
+    /// The [`Message`] types' atoms, in [`Message::ALL`]'s order.
+    const MESSAGES: Messages = Messages([0x1a3, 0x1a4, XDND_STATUS, 0x1a6, 0x1a7, 0x1a8, 0x1b0]);
+    const XDND_STATUS: u32 = 0x1a5;
+    /// Atoms of client message types that are no facts.
+    const XIM_PROTOCOL: u32 = 0x1c0;
+    const XIM_MOREDATA: u32 = 0x1c1;
+
+    /// A format-32 ClientMessage's five items (`data` from [`What::ClientMessage`]).
+    fn data32(data: &[u8; 20]) -> [u32; 5] {
+        let mut v = [0u32; 5];
+        for (i, c) in data.chunks_exact(4).enumerate() {
+            v[i] = u32::from_ne_bytes([c[0], c[1], c[2], c[3]]);
+        }
+        v
+    }
 
     /// Builds a request in either byte order: `op`, the header's second byte,
     /// then the fields (u8, u16 or u32 each), the length filled in.
@@ -1207,7 +1335,7 @@ mod tests {
 
     /// What `parse` makes of a whole request.
     fn parsed(r: &[u8], little: bool) -> Option<(What, bool)> {
-        parse(&MAJORS, r[0], r[1], &r[4..], little)
+        parse(&MAJORS, &MESSAGES, r[0], r[1], &r[4..], little)
     }
 
     fn grab_keyboard(little: bool, window: u32) -> Vec<u8> {
@@ -1567,7 +1695,7 @@ mod tests {
                 if r.len() > 4 {
                     let short = &r[4..r.len() - 1];
                     assert_eq!(
-                        parse(&MAJORS, r[0], r[1], short, little),
+                        parse(&MAJORS, &MESSAGES, r[0], r[1], short, little),
                         None,
                         "{}",
                         want.name()
@@ -1576,7 +1704,7 @@ mod tests {
                 let mut long = r[4..].to_vec();
                 long.extend([0; 4]);
                 assert_eq!(
-                    parse(&MAJORS, r[0], r[1], &long, little),
+                    parse(&MAJORS, &MESSAGES, r[0], r[1], &long, little),
                     None,
                     "{}",
                     want.name()
@@ -1593,13 +1721,18 @@ mod tests {
                 f.extend(event);
                 req(little, SEND_EVENT, propagate, &f)
             };
-            let cm = send(1, 0, client_message(CLIENT_MESSAGE, 32, 0x40_0009, 0x1a5));
+            let cm = send(
+                1,
+                0,
+                client_message(CLIENT_MESSAGE, 32, 0x40_0009, XDND_STATUS),
+            );
             let Some((
                 What::ClientMessage {
                     destination,
                     propagate,
                     event_mask,
                     window,
+                    message,
                     message_type,
                     format,
                     data,
@@ -1607,7 +1740,7 @@ mod tests {
                 false,
             )) = parsed(&cm, little)
             else {
-                panic!("a ClientMessage is a fact");
+                panic!("an XdndStatus is a fact");
             };
             assert_eq!(
                 (
@@ -1615,10 +1748,19 @@ mod tests {
                     propagate,
                     event_mask,
                     window,
+                    message,
                     message_type,
                     format
                 ),
-                (0x40_0009, true, 0, 0x40_0009, 0x1a5, 32)
+                (
+                    0x40_0009,
+                    true,
+                    0,
+                    0x40_0009,
+                    Message::XdndStatus,
+                    XDND_STATUS,
+                    32
+                )
             );
             // the items in our byte order, whichever the client's
             assert_eq!(
@@ -1632,22 +1774,33 @@ mod tests {
                 ]
             );
             // the SendEvent bit set by the client is cleared by the server too
-            let marked = send(0, 0, client_message(CLIENT_MESSAGE | 0x80, 32, 1, 2));
+            let marked = send(
+                0,
+                0,
+                client_message(CLIENT_MESSAGE | 0x80, 32, 1, XDND_STATUS),
+            );
             assert!(parsed(&marked, little).is_some());
             // a synthetic key press (2), button press (4) or any other event is
             // not read: never input
             for t in [2u8, 3, 4, 5, 6, 31] {
-                let ev = send(1, 1, client_message(t, 32, 1, 2));
+                let ev = send(1, 1, client_message(t, 32, 1, XDND_STATUS));
                 assert_eq!(parsed(&ev, little), None, "event type {t}");
             }
             // a format other than 8, 16 or 32, or a mask bit no event has, is a BadValue
             assert_eq!(
-                parsed(&send(0, 0, client_message(CLIENT_MESSAGE, 7, 1, 2)), little),
+                parsed(
+                    &send(0, 0, client_message(CLIENT_MESSAGE, 7, 1, XDND_STATUS)),
+                    little
+                ),
                 None
             );
             assert_eq!(
                 parsed(
-                    &send(0, 0x0200_0000, client_message(CLIENT_MESSAGE, 32, 1, 2)),
+                    &send(
+                        0,
+                        0x0200_0000,
+                        client_message(CLIENT_MESSAGE, 32, 1, XDND_STATUS)
+                    ),
                     little
                 ),
                 None
@@ -1670,6 +1823,88 @@ mod tests {
         );
     }
 
+    /// XIM's X transport (IMdkit's in ibus-x11 and fcitx, libX11's): a
+    /// protocol message of up to 20 bytes is one format-8 `_XIM_PROTOCOL`
+    /// client message, a longer one a property and a format-32
+    /// `_XIM_PROTOCOL` notification, and divided ones `_XIM_MOREDATA`. They
+    /// carry the keys typed and the text committed: no fact, whatever their
+    /// format; every [`Message`] type is one.
+    #[test]
+    fn only_the_client_message_types_a_consumer_reads_are_facts() {
+        for little in [true, false] {
+            let send = |format: u8, atom: u32, data: Vec<F>| {
+                let mut f = vec![L(0x40_0009), L(0), B(CLIENT_MESSAGE), B(format), W(0)];
+                f.extend([L(0x40_0009), L(atom)]);
+                f.extend(data);
+                req(little, SEND_EVENT, 0, &f)
+            };
+            // XIM_COMMIT (63) of the string "pw" (XLookupChars), as a short
+            // message is sent
+            let commit: Vec<F> = [63u8, 0, 3, 0, 1, 0, 1, 0, 2, 0, 2, 0, b'p', b'w']
+                .into_iter()
+                .chain([0; 6])
+                .map(B)
+                .collect();
+            let words = |n: usize| (0..n as u32).map(L).collect::<Vec<F>>();
+            for (format, atom, data) in [
+                (8, XIM_PROTOCOL, commit.clone()),
+                (32, XIM_PROTOCOL, words(5)),
+                (8, XIM_MOREDATA, commit.clone()),
+                // an atom no client message type has, and None
+                (32, 0x7777, words(5)),
+                (32, 0, words(5)),
+            ] {
+                assert_eq!(
+                    parsed(&send(format, atom, data), little),
+                    None,
+                    "type {atom:#x} format {format}"
+                );
+            }
+            for (i, m) in Message::ALL.into_iter().enumerate() {
+                let Some((What::ClientMessage { message, .. }, false)) =
+                    parsed(&send(32, MESSAGES.0[i], words(5)), little)
+                else {
+                    panic!("{m:?} is a fact");
+                };
+                assert_eq!(message, m);
+            }
+            // a format-8 one of a fact's type keeps its bytes as sent
+            let Some((What::ClientMessage { data, format, .. }, _)) =
+                parsed(&send(8, XDND_STATUS, commit.clone()), little)
+            else {
+                panic!("an XdndStatus is a fact");
+            };
+            assert_eq!((format, &data[12..14]), (8, &b"pw"[..]));
+        }
+        // a server whose atoms are not known reads none
+        let r = req(
+            true,
+            SEND_EVENT,
+            0,
+            &client_message(CLIENT_MESSAGE, 32, 1, XDND_STATUS),
+        );
+        assert_eq!(
+            parse(&MAJORS, &Messages::default(), r[0], r[1], &r[4..], true),
+            None
+        );
+        // a Reader keeps no fact, and so no ClientGone, for a client that
+        // only sent XIM messages
+        let mut reader = Reader::new(MAJORS, MESSAGES, 0x20_0000);
+        let xim = req(
+            true,
+            SEND_EVENT,
+            0,
+            &client_message(CLIENT_MESSAGE, 8, 1, XIM_PROTOCOL),
+        );
+        reader.request(0x40_0000, xim[0], xim[1], &xim[4..], true, 1, Some(1));
+        reader.client_died(0x40_0000);
+        assert!(reader.take().is_empty());
+        assert_eq!(
+            Message::MotifDragAndDrop.atom_name(),
+            "_MOTIF_DRAG_AND_DROP_MESSAGE"
+        );
+    }
+
     #[test]
     fn values_the_server_refuses_and_other_requests_are_no_facts() {
         // ForceScreenSaver's mode 2 is a BadValue
@@ -1685,12 +1920,19 @@ mod tests {
         assert_eq!(parsed(&req(true, SAVER, 4, &[L(1)]), true), None);
         // core requests next to the ones read
         for op in [24u8, 35, 40, 42, 114, 116] {
-            assert_eq!(parse(&MAJORS, op, 0, &[0; 20], true), None, "op {op}");
+            assert_eq!(
+                parse(&MAJORS, &MESSAGES, op, 0, &[0; 20], true),
+                None,
+                "op {op}"
+            );
         }
         // an engine without the extensions has none of their facts
         let none = Majors::default();
         let hide = req(true, XFIXES, XFIXES_HIDE_CURSOR, &[L(1)]);
-        assert_eq!(parse(&none, hide[0], hide[1], &hide[4..], true), None);
+        assert_eq!(
+            parse(&none, &MESSAGES, hide[0], hide[1], &hide[4..], true),
+            None
+        );
         // XIGrabDevice whose mask length runs past the request
         let mut bad = req(
             true,
@@ -1782,12 +2024,12 @@ mod tests {
     #[test]
     fn a_grab_is_a_fact_with_its_replys_status() {
         for little in [true, false] {
-            let mut r = Reader::new(MAJORS, 0x20_0000);
+            let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
             let gk = grab_keyboard(little, 0x40_0001);
             r.request(0x40_0000, gk[0], gk[1], &gk[4..], little, 50, Some(7));
             assert!(r.take().is_empty(), "nothing before the reply");
             // the reply to request 7: AlreadyGrabbed
-            r.replies(0x40_0000, &reply(little, 7, 1, 0), little, 7);
+            r.replies(0x40_0000, &reply(little, 7, 1, 0), little, false, 7);
             let f = r.take();
             assert_eq!(f.len(), 1);
             assert_eq!((f[0].client, f[0].time), (0x40_0000, 50));
@@ -1800,7 +2042,13 @@ mod tests {
                 &[L(1), L(0), L(0), W(3), B(1), B(1), B(0), B(0), W(0)],
             );
             r.request(0x40_0000, xg[0], xg[1], &xg[4..], little, 60, Some(9));
-            r.replies(0x40_0000, &reply(little, 9, XI_GRAB_DEVICE, 0), little, 9);
+            r.replies(
+                0x40_0000,
+                &reply(little, 9, XI_GRAB_DEVICE, 0),
+                little,
+                false,
+                9,
+            );
             assert!(matches!(
                 whats(&mut r)[..],
                 [What::XiGrabDevice { status: 0, .. }]
@@ -1810,7 +2058,7 @@ mod tests {
 
     #[test]
     fn a_grab_that_got_an_error_is_no_fact_and_replies_pair_by_sequence() {
-        let mut r = Reader::new(MAJORS, 0x20_0000);
+        let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
         let c = 0x40_0000;
         let gk = grab_keyboard(true, 1);
         let gp = req(
@@ -1826,7 +2074,7 @@ mod tests {
         // one block with the replies to 11 and 12 (the block began at 11)
         let mut block = reply(true, 11, 0, 0);
         block.extend(reply(true, 12, 3, 0));
-        r.replies(c, &block, true, 11);
+        r.replies(c, &block, true, false, 11);
         let f = r.take();
         assert_eq!(f.len(), 2);
         assert!(matches!(f[0].what, What::GrabPointer { status: 0, .. }));
@@ -1834,13 +2082,13 @@ mod tests {
         assert!(matches!(f[1].what, What::GrabKeyboard { status: 3, .. }));
         assert!(r.pending.is_empty(), "nothing waits");
         // a reply nobody waits for (a grab from before RECORD started) is passed over
-        r.replies(c, &reply(true, 99, 0, 0), true, 99);
+        r.replies(c, &reply(true, 99, 0, 0), true, false, 99);
         assert!(r.take().is_empty());
         // another client's reply does not answer this client's grab
         r.request(c, gk[0], gk[1], &gk[4..], true, 4, Some(13));
-        r.replies(0x60_0000, &reply(true, 13, 0, 0), true, 13);
+        r.replies(0x60_0000, &reply(true, 13, 0, 0), true, false, 13);
         assert!(r.take().is_empty());
-        r.replies(c, &reply(true, 13, 0, 0), true, 13);
+        r.replies(c, &reply(true, 13, 0, 0), true, false, 13);
         assert_eq!(r.take().len(), 1);
     }
 
@@ -1850,14 +2098,14 @@ mod tests {
         assert_eq!(full_seq(0x1_fff0, 0xffff), 0x1_ffff);
         assert_eq!(full_seq(0x1_fff0, 0x0003), 0x2_0003);
         assert_eq!(full_seq(u32::MAX, 0x0001), 1);
-        let mut r = Reader::new(MAJORS, 0x20_0000);
+        let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
         let c = 0x40_0000;
         let gk = grab_keyboard(true, 1);
         r.request(c, gk[0], gk[1], &gk[4..], true, 1, Some(0x1_fffe));
         r.request(c, gk[0], gk[1], &gk[4..], true, 2, Some(0x2_0001));
         let mut block = reply(true, 0xfffe, 0, 0);
         block.extend(reply(true, 0x0001, 4, 0));
-        r.replies(c, &block, true, 0x1_fffe);
+        r.replies(c, &block, true, false, 0x1_fffe);
         let f = r.take();
         assert_eq!(f.len(), 2);
         assert!(matches!(f[1].what, What::GrabKeyboard { status: 4, .. }));
@@ -1866,13 +2114,62 @@ mod tests {
         r.request(c, gk[0], gk[1], &gk[4..], true, 4, Some(0));
         let mut block = reply(true, 0xffff, 0, 0);
         block.extend(reply(true, 0, 0, 0));
-        r.replies(c, &block, true, u32::MAX);
+        r.replies(c, &block, true, false, u32::MAX);
         assert_eq!(r.take().len(), 2);
+    }
+
+    /// With FromServerTime in the element header, RECORD puts the server
+    /// time (in our byte order) before each reply: the replies pair the
+    /// same.
+    #[test]
+    fn replies_after_a_server_time_word_pair_the_same() {
+        for little in [true, false] {
+            let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
+            let c = 0x40_0000;
+            let gk = grab_keyboard(little, 1);
+            r.request(c, gk[0], gk[1], &gk[4..], little, 1, Some(20));
+            r.request(c, gk[0], gk[1], &gk[4..], little, 2, Some(21));
+            let mut block = Vec::new();
+            for (seq, status) in [(20, 0), (21, 3)] {
+                block.extend(0xdead_beef_u32.to_ne_bytes());
+                block.extend(reply(little, seq, status, 0));
+            }
+            r.replies(c, &block, little, true, 20);
+            assert!(matches!(
+                whats(&mut r)[..],
+                [
+                    What::GrabKeyboard { status: 0, .. },
+                    What::GrabKeyboard { status: 3, .. }
+                ]
+            ));
+            // the same block read without the time words pairs nothing
+            r.request(c, gk[0], gk[1], &gk[4..], little, 3, Some(20));
+            r.replies(c, &block, little, false, 20);
+            assert!(r.take().is_empty());
+            // and a time word with no reply after it ends the block
+            r.request(c, gk[0], gk[1], &gk[4..], little, 4, Some(20));
+            r.replies(c, &block[..36 + 4], little, true, 20);
+            assert_eq!(r.take().len(), 1);
+        }
+        // as the Reader takes it from RECORD's element header
+        use super::super::record::FROM_SERVER;
+        let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
+        let little = cfg!(target_endian = "little");
+        let gk = grab_keyboard(little, 1);
+        r.request(0x40_0000, gk[0], gk[1], &gk[4..], little, 1, Some(5));
+        let mut data = 7u32.to_ne_bytes().to_vec();
+        data.extend(reply(little, 5, 1, 0));
+        let header = u8::from(HType::FROM_SERVER_TIME) | u8::from(HType::FROM_CLIENT_SEQUENCE);
+        r.record(&record_reply(FROM_SERVER, 0x40_0000, data, header, 5));
+        assert!(matches!(
+            whats(&mut r)[..],
+            [What::GrabKeyboard { status: 1, .. }]
+        ));
     }
 
     #[test]
     fn waiting_grabs_are_bounded_and_go_with_their_client() {
-        let mut r = Reader::new(MAJORS, 0x20_0000);
+        let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000);
         let c = 0x40_0000;
         let gk = grab_keyboard(true, 1);
         for seq in 0..100 {
@@ -1880,7 +2177,7 @@ mod tests {
         }
         assert_eq!(r.pending[&c].len(), MAX_PENDING);
         // the oldest went: 99's reply still pairs
-        r.replies(c, &reply(true, 99, 0, 0), true, 99);
+        r.replies(c, &reply(true, 99, 0, 0), true, false, 99);
         assert_eq!(r.take().len(), 1);
         r.request(c, gk[0], gk[1], &gk[4..], true, 0, Some(100));
         r.client_died(c);
@@ -1945,7 +2242,7 @@ mod tests {
                 req(little, XFIXES, XFIXES_SHOW_CURSOR, &[L(0x40_0001)]),
             ),
         ]);
-        let mut r = Reader::new(MAJORS, agent);
+        let mut r = Reader::new(MAJORS, MESSAGES, agent);
         // as the server records them: the grab, its reply (a block of its
         // own: another category), then the next requests
         for (who, category, data, first) in [
@@ -1987,7 +2284,8 @@ mod tests {
                 propagate: false,
                 event_mask: 0,
                 window: 0x40_0009,
-                message_type: 0x1a5,
+                message: Message::XdndStatus,
+                message_type: XDND_STATUS,
                 format: 32,
                 data: [0xab; 20],
             },
@@ -1995,7 +2293,8 @@ mod tests {
         let s = f.to_string();
         assert_eq!(
             s,
-            "SendEvent(ClientMessage) client 0x400000 time 9: to 0x400009 propagate false mask 0x0: window 0x400009 type 421 format 32"
+            "SendEvent(ClientMessage) client 0x400000 time 9: to 0x400009 propagate false mask 0x0: \
+             window 0x400009 type XdndStatus (atom 421) format 32"
         );
         let g = Fact {
             client: 1,
@@ -2083,7 +2382,7 @@ mod tests {
         };
         // (this test alone uses the statics)
         let live = Live::start();
-        deliver(vec![fact(1)]);
+        live.deliver(vec![fact(1)]);
         assert!(!subscribed());
         assert!(queue().is_none(), "nobody takes facts: none are kept");
         let fd = subscribe().expect("an eventfd");
@@ -2091,7 +2390,7 @@ mod tests {
         assert!(poll(fd));
         assert_eq!(drain(), vec![Notice::Started]);
         assert!(!poll(fd), "read empty");
-        deliver(vec![fact(2), fact(3)]);
+        live.deliver(vec![fact(2), fact(3)]);
         assert!(poll(fd));
         assert_eq!(drain(), vec![Notice::Fact(fact(2)), Notice::Fact(fact(3))]);
         drop(live);
@@ -2101,10 +2400,33 @@ mod tests {
         // a RECORD thread starting while subscribed: one Started
         let live = Live::start();
         assert_eq!(drain(), vec![Notice::Started]);
+        // the agent restarted: a new RECORD thread began before the old one
+        // ended. The old one's last facts and its end are passed over, and
+        // the new one's facts and end are the ones that count
+        let new = Live::start();
+        assert_eq!(drain(), vec![Notice::Started]);
+        live.deliver(vec![fact(5)]);
+        drop(live);
+        assert!(
+            drain().is_empty(),
+            "the old thread's facts and end are none"
+        );
+        assert_ne!(
+            LIVE.load(Ordering::SeqCst),
+            0,
+            "the new one follows the clients"
+        );
+        new.deliver(vec![fact(6)]);
+        assert_eq!(drain(), vec![Notice::Fact(fact(6))]);
+        drop(new);
+        assert_eq!(drain(), vec![Notice::Stopped]);
+        assert_eq!(LIVE.load(Ordering::SeqCst), 0);
+        let live = Live::start();
+        assert_eq!(drain(), vec![Notice::Started]);
         // the -showwindows thread gone: nothing is read or kept
         unsubscribe();
         assert!(!subscribed());
-        deliver(vec![fact(4)]);
+        live.deliver(vec![fact(4)]);
         assert!(queue().is_none());
         // subscribing while one runs announces it, once
         assert_eq!(subscribe(), Some(fd));

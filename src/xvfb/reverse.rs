@@ -1801,8 +1801,6 @@ struct State {
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
-    /// Atom names for the log of RECORD's client-message facts (`facts`).
-    fact_atoms: HashMap<u32, String>,
     /// Shown popups, oldest first (the last is the topmost).
     popups: Vec<Window>,
     /// Clients (resource bases) given the reverse master.
@@ -2083,7 +2081,6 @@ fn run(
         tags: None,
         display,
         windows: HashMap::new(),
-        fact_atoms: HashMap::new(),
         popups: Vec::new(),
         adopted: Vec::new(),
         dismissed: Vec::new(),

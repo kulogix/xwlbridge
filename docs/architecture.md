@@ -88,20 +88,30 @@ This is an accident filter, not a security boundary.
 ## -showwindows, -reverseinput, -a11ybus
 
 - `-showwindows` (stock engines, experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. `-showscreen` shows the whole X screen as one window. Per-window decorations (`src/xvfb/decor.rs`, `-nodecorations` to opt out): a header `wl_subsurface` painted with cairo/pango `dlopen`, a content-vs-surface `FrameGeom` conversion so winsync keeps working in client coordinates (the window geometry is the surface box, because mutter clips pointer input to it), `_NET_FRAME_EXTENTS`, and presses on the header handed to mutter's `xdg_toplevel.move`/`resize`. `decor_settings.rs` follows GNOME's live settings (settings portal, dconf fallback).
-- The window manager's facts (`-showwindows`, stock engines). On GNOME's own Xwayland, mutter is the X window
-  manager and sees the requests it acts on. On the bridge's display the bridge stands in for it, so the agent's one
-  RECORD context (`src/xvfb/record.rs`; the same context that attributes XTest input) also records the requests a
-  window manager must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, the
-  core pointer, button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer
-  and its active and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. They
-  reach the `-showwindows` thread through an eventfd it polls, in the order the X server handled them. A grab is
-  a fact only once its reply says whether it succeeded, and a request only at a length the server accepts. RECORD
-  is never asked for key or pointer events, and a SendEvent is read only when it carries a ClientMessage (XDND,
-  for instance): a synthetic key event a client sends is not read. Requests from the bridge's own connections
-  are left out. Nothing acts on these facts yet; with `-verbose` each is logged as a `record fact:` line. Xorg
-  sizes RECORD's interval lists from the context's ranges and aborts on an overflow, so every range of the context
-  carries core requests, and the bridge checks the ranges against a model of Xorg's lists before it creates the
-  context.
+- The window manager's facts (stock engines). On GNOME's own Xwayland, mutter is the X window manager and sees the
+  requests it acts on. On the bridge's display the bridge stands in for it, so the agent's one RECORD context
+  (`src/xvfb/record.rs`; the same context that attributes XTest input) also records the requests a window manager
+  must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, the core pointer,
+  button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer and its active
+  and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. The context is the
+  same in every mode; only the `-showwindows` (and `-showscreen`) thread reads these requests, through an eventfd
+  it polls, in the order the X server handled them. An active grab (GrabPointer, GrabKeyboard, XIGrabDevice) is a
+  fact only once its reply says whether it succeeded; a passive grab (GrabButton, GrabKey, XIPassiveGrabDevice) is
+  one as it is made, without its outcome; and a request is one only at a length the server accepts. RECORD is never
+  asked for key or pointer events. The X server reports every SendEvent, but the bridge reads a SendEvent only when
+  it carries a ClientMessage of a type a consumer names: XDND's `XdndEnter`, `XdndPosition`, `XdndStatus`,
+  `XdndLeave`, `XdndDrop` and `XdndFinished`, and Motif's `_MOTIF_DRAG_AND_DROP_MESSAGE` (the bridge interns them
+  before it enables the context). Any other client message is not read (no fact, no data, no log line), and
+  neither is a synthetic key or button event: XIM's `_XIM_PROTOCOL` and `_XIM_MOREDATA`, for one, carry the keys
+  typed into an input method and the text it commits. Requests from the bridge's own connections are left out.
+  Xorg sends RECORD's data when it next sends output to any client: an active grab arrives at once (its reply is
+  output), while a request that makes no output (an ungrab without crossing events, a Suspend, HideCursor or
+  ShowCursor, a client's end) waits for the server's next output to some client, up to about half a second
+  measured on an idle display. A consumer that must see one sooner (the end of a keyboard grab, of a suspend, of a
+  hidden cursor) makes a round trip of its own while it waits for it. Nothing acts on these facts yet; with
+  `-verbose` each is logged as a `record fact:` line. Xorg sizes RECORD's interval lists from the context's ranges
+  and aborts on an overflow, so every range of the context carries core requests, and the bridge checks the ranges
+  against a model of Xorg's lists before it creates the context.
 - `-a11ybus` (stock engines): a private AT-SPI bus for the display.
 - `-reverseinput`: a second XInput2 master, `xwlbridge-reverse`. A desktop-side proxy types and clicks through it into windows on the display without echoing to the desktop.
 

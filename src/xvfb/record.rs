@@ -39,11 +39,12 @@
 //! (SDL2's relative mouse mode; GTK 4's XI2 grabs have no confine-to and do
 //! not count), see [`confining_grab`].
 //!
-//! And what the clients ask of the window manager (grabs, warps, client
-//! messages, cursor hiding, screen-saver suspension), with the replies to
-//! their grabs, as facts for the -showwindows thread: see
-//! [`wmfacts`](super::wmfacts). It is all one context ([`ranges`]), whose
-//! shape Xorg's limits decide ([`xorg_intervals`]).
+//! And what the clients ask of the window manager (grabs, warps, the
+//! drag-and-drop messages they send each other, cursor hiding, screen-saver
+//! suspension), with the replies to their grabs, as facts for the
+//! -showwindows thread: see [`wmfacts`](super::wmfacts). It is all one
+//! context ([`ranges`]), whose shape Xorg's limits decide
+//! ([`xorg_intervals`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -53,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::record::{self, ConnectionExt as _, ExtRange, Range, Range8, Range16};
+use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
 use super::attrib::{self, Class, Fake, Ledger, Rules, Who};
@@ -429,6 +431,8 @@ pub fn run(
     conn.extension_information(record::X11_EXTENSION_NAME)?
         .ok_or("no RECORD extension")?;
     record::query_version(&conn, 1, 13)?.reply()?;
+    // (before the context is enabled: the connection makes no requests after)
+    let messages = message_types(&conn)?;
     let ctx = create_context(&conn, &ext)?;
     let agent_base = attrib.agent_base;
     let ledger = attrib.ledger.clone();
@@ -442,7 +446,7 @@ pub fn run(
     let mut idle = IdlePrograms::default();
     // what the clients ask of the window manager, for the -showwindows
     // thread (read only while it takes them)
-    let mut facts = wmfacts::Reader::new(ext.wm, agent_base);
+    let mut facts = wmfacts::Reader::new(ext.wm, messages, agent_base);
     let mut live: Option<wmfacts::Live> = None;
     for reply in conn.record_enable_context(ctx)? {
         let r = match reply {
@@ -452,7 +456,11 @@ pub fn run(
         };
         if wmfacts::subscribed() {
             facts.record(&r);
-            wmfacts::deliver(facts.take());
+            // (none come before StartOfData)
+            let read = facts.take();
+            if let Some(live) = &live {
+                live.deliver(read);
+            }
         }
         match r.category {
             // from here on every request is recorded
@@ -648,6 +656,22 @@ impl Extensions {
     }
 }
 
+/// The atoms of the client message types that are facts
+/// ([`wmfacts::Message`]) on `conn`'s display. Interned as mutter interns its
+/// own (`only_if_exists` false): one that no client has interned yet is
+/// made now, so that a client that interns it later gets the same atom.
+pub(super) fn message_types(conn: &RustConnection) -> Result<wmfacts::Messages, super::AnyError> {
+    let cookies = wmfacts::Message::ALL
+        .iter()
+        .map(|m| conn.intern_atom(false, m.atom_name().as_bytes()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut atoms = wmfacts::Messages::default();
+    for (atom, cookie) in atoms.0.iter_mut().zip(cookies) {
+        *atom = cookie.reply()?.atom;
+    }
+    Ok(atoms)
+}
+
 /// Creates the one RECORD context on `conn` (which then enables it): every
 /// client's requests in [`ranges`], each with the server time it was
 /// handled at and its sequence number (which pairs a grab with its reply).
@@ -798,7 +822,8 @@ pub(super) fn xorg_intervals(ranges: &[Range]) -> Result<Vec<(String, usize, usi
             self.used += 1;
             if self.used > size {
                 return Err(format!(
-                    "RECORD's {name} interval list would overflow ({} intervals, room for {size}):                      the X server would abort",
+                    "RECORD's {name} interval list would overflow ({} intervals, room for {size}): \
+                     the X server would abort",
                     self.used
                 ));
             }
@@ -1838,8 +1863,9 @@ mod tests {
         use x11rb::protocol::xfixes::ConnectionExt as _;
         use x11rb::protocol::xinput::{self, ConnectionExt as _};
         use x11rb::protocol::xproto::{
-            ButtonIndex, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask,
-            GrabMode, GrabStatus, KeyPressEvent, ModMask, ScreenSaver, WindowClass,
+            ButtonIndex, ClientMessageData, ClientMessageEvent, ConnectionExt as _,
+            CreateWindowAux, EventMask, GrabMode, GrabStatus, KeyPressEvent, ModMask, ScreenSaver,
+            WindowClass,
         };
         let rec = server.connect();
         let ext = Extensions::of(&rec).unwrap();
@@ -1851,11 +1877,12 @@ mod tests {
             .unwrap()
             .expect("RECORD");
         record::query_version(&rec, 1, 13).unwrap().reply().unwrap();
+        let messages = message_types(&rec).unwrap();
         let ctx = create_context(&rec, &ext).expect("the context is created");
         let (tx, rx) = std::sync::mpsc::channel();
         let wm = ext.wm;
         let reader = std::thread::spawn(move || {
-            let mut facts = wmfacts::Reader::new(wm, 1);
+            let mut facts = wmfacts::Reader::new(wm, messages, 1);
             let Ok(replies) = rec.record_enable_context(ctx) else {
                 return;
             };
@@ -1907,12 +1934,9 @@ mod tests {
         };
         let (w, unmapped) = (window(&c), window(&c));
         c.map_window(w).unwrap();
-        let xdnd_status = c
-            .intern_atom(false, b"XdndStatus")
-            .unwrap()
-            .reply()
-            .unwrap()
-            .atom;
+        let atom = |name: &[u8]| c.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let xdnd_status = atom(b"XdndStatus");
+        let (xim_protocol, xim_moredata) = (atom(b"_XIM_PROTOCOL"), atom(b"_XIM_MOREDATA"));
         let a = GrabMode::ASYNC;
         let status = |s: GrabStatus| u8::from(s);
         // each request below is one fact
@@ -1966,9 +1990,22 @@ mod tests {
         c.grab_key(true, root, ModMask::M4, 75u8, a, a).unwrap();
         c.ungrab_key(75u8, root, ModMask::M4).unwrap();
         c.warp_pointer(NONE, root, 0, 0, 0, 0, 10, 20).unwrap();
-        // an XdndStatus, and a synthetic key press, which is no fact
+        // an XdndStatus; then XIM's messages, as an input method sends a
+        // commit of "pw" (format 8), a longer message's notification (32)
+        // and a divided one: no facts, as a synthetic key press is none
         let cm = ClientMessageEvent::new(32, w, xdnd_status, [w, 1, 0, 0, 0]);
         c.send_event(false, w, EventMask::NO_EVENT, cm).unwrap();
+        let mut commit = [0u8; 20];
+        commit[..14].copy_from_slice(&[63, 0, 3, 0, 1, 0, 1, 0, 2, 0, 2, 0, b'p', b'w']);
+        for (format, type_) in [(8, xim_protocol), (32, xim_protocol), (8, xim_moredata)] {
+            let data: ClientMessageData = if format == 8 {
+                commit.into()
+            } else {
+                [2u32, 32, xim_protocol, 0, 0].into()
+            };
+            let cm = ClientMessageEvent::new(format, w, type_, data);
+            c.send_event(false, w, EventMask::NO_EVENT, cm).unwrap();
+        }
         let key = KeyPressEvent {
             response_type: x11rb::protocol::xproto::KEY_PRESS_EVENT,
             detail: 38,
@@ -2110,9 +2147,14 @@ mod tests {
         assert!(
             matches!(got[10].what, What::WarpPointer { dst, dst_x: 10, dst_y: 20, .. } if dst == root)
         );
+        let items: Vec<u8> = [w, 1, 0, 0, 0]
+            .iter()
+            .flat_map(|v| v.to_ne_bytes())
+            .collect();
         assert!(
-            matches!(got[11].what, What::ClientMessage { window, message_type, format: 32, data, .. }
-                if window == w && message_type == xdnd_status && wmfacts::data32(&data) == [w, 1, 0, 0, 0]),
+            matches!(got[11].what, What::ClientMessage { window, message: wmfacts::Message::XdndStatus,
+                message_type, format: 32, data, .. }
+                if window == w && message_type == xdnd_status && data[..] == items[..]),
             "{:?}",
             got[11]
         );

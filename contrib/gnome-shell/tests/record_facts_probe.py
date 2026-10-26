@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: MIT
 #
 #   record_facts_probe.py [TRIGGER_FILE]
+#   record_facts_probe.py wake BRIDGE_LOG
 #
 # Maps a top-level titled "factprobe" (-showwindows shows it and adopts this client onto the reverse master), waits
 # until its core keyboard is the reverse master's and for TRIGGER_FILE (if given) to exist, then makes these
@@ -10,13 +11,21 @@
 #   GrabKeyboard (on its window; the reply status is printed), UngrabKeyboard, GrabKeyboard on an unmapped window
 #   (NotViewable), GrabPointer confined to its window, ChangeActivePointerGrab, UngrabPointer, GrabButton,
 #   UngrabButton, GrabKey F9 on the root, UngrabKey, WarpPointer, SendEvent of an XdndStatus ClientMessage,
-#   SendEvent of a synthetic KeyPress (which must be no fact: never input events), ForceScreenSaver Reset,
+#   SendEvents of XIM's client messages as an input method sends them (an _XIM_PROTOCOL XIM_COMMIT of "pw" in
+#   format 8, an _XIM_PROTOCOL notification in format 32, an _XIM_MOREDATA part: no facts, they carry what is
+#   typed), SendEvent of a synthetic KeyPress (no fact: never input events), ForceScreenSaver Reset,
 #   XIWarpPointer of its pointer, XIGrabDevice on its keyboard (status printed), XIUngrabDevice, XIPassiveGrabDevice F9 on the root,
 #   XIPassiveUngrabDevice, XFixesHideCursor, XFixesShowCursor, ScreenSaverSuspend on and off, and one Suspend of the
 #   wrong length (a BadLength: no fact).
 # Prints "base 0x..." (its resource base: the facts' client), "keyboard <id> <name>", "pointer <id>",
-# "xdndstatus <atom>", one
-# "sent <request>" line per request and "done".
+# "xdndstatus <atom>", "xim <_XIM_PROTOCOL atom> <_XIM_MOREDATA atom>", one "sent <request>" line per request and
+# "done".
+#
+# "wake": the facts' eventfd, end to end. A client with no shown window (so the -showwindows thread gets no X events
+# for it) makes GrabKeyboard on an unmapped window ten times, 200-700 ms apart; its NotViewable reply is output, so
+# RECORD reports the grab at once, and only the eventfd can wake the -showwindows thread for it (else it waits for
+# its poll timeout, 1 s). Prints "wake <ms> ..." (the time from each grab's reply until its "record fact:" line is in
+# BRIDGE_LOG) and "done".
 import os
 import sys
 import time
@@ -57,7 +66,39 @@ class SuspendTooLong(rq.Request):
     _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(5), rq.RequestLength(), rq.Card32('suspend'), rq.Pad(4))
 
 
+def wake(log):
+    d = display.Display()
+    base = d.display.info.resource_id_base
+    s = d.screen()
+    w = s.root.create_window(0, 0, 10, 10, 0, s.root_depth)
+    d.sync()
+    time.sleep(1)
+    line = f'record fact: GrabKeyboard client {base:#x} '
+
+    def logged():
+        with open(log, errors='replace') as f:
+            return sum(1 for l in f if line in l and l.rstrip().endswith(': NotViewable'))
+
+    took = []
+    for i in range(10):
+        n = logged()
+        # (no grab, no focus change: nobody gets an event for it)
+        r = w.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+        t0 = time.monotonic()
+        if r != X.GrabNotViewable:
+            sys.exit(f'record_facts_probe: GrabKeyboard on an unmapped window: status {r}')
+        while logged() == n and time.monotonic() - t0 < 3:
+            time.sleep(0.001)
+        took.append((time.monotonic() - t0) * 1000)
+        time.sleep(0.2 + (i % 6) * 0.1)
+    print('wake ' + ' '.join(f'{t:.1f}' for t in took), flush=True)
+    d.close()
+    print('done', flush=True)
+
+
 def main():
+    if len(sys.argv) > 2 and sys.argv[1] == 'wake':
+        return wake(sys.argv[2])
     trigger = sys.argv[1] if len(sys.argv) > 1 else None
     d = display.Display()
     xkb = d.query_extension('XKEYBOARD').major_opcode
@@ -97,6 +138,8 @@ def main():
     f9 = d.keysym_to_keycode(0xffc6)
     xdnd_status = d.intern_atom('XdndStatus')
     print(f'xdndstatus {xdnd_status}', flush=True)
+    xim, xim_more = d.intern_atom('_XIM_PROTOCOL'), d.intern_atom('_XIM_MOREDATA')
+    print(f'xim {xim} {xim_more}', flush=True)
 
     def sent(what, extra=''):
         d.sync()
@@ -128,6 +171,12 @@ def main():
     cm = protocol.event.ClientMessage(window=w, client_type=xdnd_status, data=(32, [w.id, 1, 0, 0, 0]))
     w.send_event(cm, event_mask=0, propagate=False)
     sent('SendEvent(ClientMessage)')
+    # XIM_COMMIT (major 63; imid 1, icid 1, XLookupChars, 2 bytes) of "pw", as IMdkit sends a short message
+    commit = bytes([63, 0, 3, 0, 1, 0, 1, 0, 2, 0, 2, 0]) + b'pw' + bytes(6)
+    for what, atom, data in [('_XIM_PROTOCOL', xim, (8, commit)), ('_XIM_PROTOCOL', xim, (32, [2, 32, xim, 0, 0])),
+                             ('_XIM_MOREDATA', xim_more, (8, commit))]:
+        w.send_event(protocol.event.ClientMessage(window=w, client_type=atom, data=data), event_mask=0, propagate=False)
+        sent(f'SendEvent(ClientMessage {what} format {data[0]})')
     kp = protocol.event.KeyPress(time=X.CurrentTime, root=root, window=w, same_screen=1, child=X.NONE,
                                  root_x=1, root_y=1, event_x=1, event_y=1, state=0, detail=38)
     w.send_event(kp, event_mask=X.KeyPressMask, propagate=True)

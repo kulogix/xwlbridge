@@ -4,8 +4,10 @@
 # with a shown window that makes every request the bridge reads as a window-manager fact through its one RECORD
 # context (grabs with their reply statuses, warps, an XdndStatus client message, cursor hiding, screen-saver
 # requests). Each must arrive in the bridge's -showwindows thread exactly once and in order (its "record fact:"
-# log line), the probe's synthetic key press and its Suspend of the wrong length must not, and the probe's end must
-# follow. The engine must keep running with the context (Xorg aborts on a context whose ranges overflow its interval
+# log line), the probe's synthetic key press, its XIM client messages (which carry what is typed) and its Suspend
+# of the wrong length must not, and the probe's end must follow. Then a client with no shown window makes grabs
+# whose facts only the facts' eventfd can wake the -showwindows thread for: each must be logged within 100 ms. The
+# engine must keep running with the context (Xorg aborts on a context whose ranges overflow its interval
 # lists). Run it in a container or VM with gnome-shell, the engine and python3-xlib, never inside your own desktop
 # session (it refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
@@ -92,13 +94,24 @@ check "GrabKeyboard on the shown window: Success, as the probe saw" \
   "$(nth 1 | grep -c ': Success$') $(grep -c '^sent GrabKeyboard status 0$' "$OUT/probe.out")" "1 1"
 check "GrabKeyboard on an unmapped window: NotViewable" "$(nth 3 | grep -c ': NotViewable$')" 1
 check "GrabPointer confined to the shown window: Success" "$(nth 4 | grep -c 'confine_to 0x[0-9a-f]* .*: Success$')" 1
-check "the XdndStatus client message, with its atom's name" "$(nth 12 | grep -c 'format 32 (XdndStatus)$')" 1
+XDND=$(sed -n 's/^xdndstatus //p' "$OUT/probe.out")
+check "the XdndStatus client message, with its atom's name" \
+  "$(nth 12 | grep -c "type XdndStatus (atom $XDND) format 32$")" 1
+read -r XIM XIMMORE <<<"$(sed -n 's/^xim //p' "$OUT/probe.out")"
+check "XIM's client messages (what is typed) are no facts: no fact, no log line" \
+  "$(grep -c "record fact: SendEvent(ClientMessage) client $BASE " "$OUT/bridge.log") \
+$(grep -c "(atom ${XIM:-x})\|(atom ${XIMMORE:-x})\|_XIM" "$OUT/bridge.log") $(grep -c '^sent SendEvent(ClientMessage _XIM' "$OUT/probe.out")" "1 0 3"
 check "XIWarpPointer of the probe's pointer to 120,90" \
   "$(nth 14 | grep -c "device $(sed -n 's/^pointer //p' "$OUT/probe.out") src .* dst 0x[0-9a-f]* 120,90$")" 1
 check "XIGrabDevice on the probe's keyboard: Success" \
   "$(nth 15 | grep -c "device $(sed -n 's/^keyboard \([0-9]*\) .*/\1/p' "$OUT/probe.out") .*: Success$")" 1
 check "XIPassiveGrabDevice: F9 with two modifier sets" "$(nth 17 | grep -c 'type 1 detail [0-9]* modifiers \[0x0,0x10\]')" 1
 check "Suspend on, then off" "$(nth 21 | grep -c 'suspend true$') $(nth 22 | grep -c 'suspend false$')" "1 1"
+# the facts' eventfd wakes the -showwindows thread: a client with no shown window (no X events for that thread)
+env -u WAYLAND_DISPLAY python3 "$HERE/record_facts_probe.py" wake "$OUT/bridge.log" >"$OUT/wake.out" 2>"$OUT/wake.err"
+WAKE=$(sed -n 's/^wake //p' "$OUT/wake.out"); echo "grab facts logged after (ms): $WAKE"
+check "the facts' eventfd wakes the -showwindows thread: 10 grabs of a windowless client, each logged within 100 ms" \
+  "$(echo "$WAKE" | awk '{n = 0; for (i = 1; i <= NF; i++) if ($i < 100) n++; print NF, n}')" "10 10"
 check "RECORD kept running (no fallback warning)" "$(grep -c "can't follow which client holds which key" "$OUT/bridge.log")" 0
 check "no fact was lost" "$(grep -c 'record fact(s) lost' "$OUT/bridge.log")" 0
 check "the bridge is still running" "$(kill -0 $BPID 2>/dev/null && echo yes)" yes

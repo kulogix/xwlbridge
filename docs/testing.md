@@ -83,5 +83,8 @@ inside your own desktop session). Besides the window extension's (see [extension
   their ungrabs (the active grabs with their reply statuses: Success on its window, NotViewable on an unmapped one),
   core and XI 2 warps, XI 2 active and passive grabs, an `XdndStatus` client message, XFIXES cursor hiding,
   ForceScreenSaver and XScreenSaverSuspend. Each must reach the bridge's `-showwindows` thread once and in order
-  (its `-verbose` `record fact:` line), the client's synthetic key press and a Suspend request of the wrong length
-  must not, the client's end must follow, and the engine must keep running with the context (18 checks).
+  (its `-verbose` `record fact:` line); the client's synthetic key press, the XIM client messages it sends as an
+  input method would (`_XIM_PROTOCOL` with a commit of typed text, `_XIM_MOREDATA`) and a Suspend request of the
+  wrong length must not, not even as a log line; the client's end must follow. Then a client with no shown window
+  makes ten grabs whose facts only the facts' eventfd can wake that thread for, each of which must be logged
+  within 100 ms, and the engine must keep running with the context (20 checks).
