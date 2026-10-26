@@ -487,6 +487,14 @@ export default class XwlbridgeWindows extends Extension {
     }
 
     _flush() {
+        // MonitorsChanged goes first: the windows a layout change moved are reported after it, so a caller that
+        // converts with the layout's scale (the bridge's X = logical x S) knows which reports are in the new
+        // layout and waits for GetMonitors before taking them
+        if (this._monitorsDirty) {
+            this._monitorsDirty = false;
+            for (const name of this._subscribers.keys())
+                this._emit(name, 'MonitorsChanged', null);
+        }
         const dirty = [...this._dirty];
         this._dirty.clear();
         for (const win of dirty) {
@@ -515,11 +523,6 @@ export default class XwlbridgeWindows extends Extension {
                 this._lastStack.set(pid, key);
                 this._emitTo(pid, 'Restacked', new GLib.Variant('(as)', [tags]));
             }
-        }
-        if (this._monitorsDirty) {
-            this._monitorsDirty = false;
-            for (const name of this._subscribers.keys())
-                this._emit(name, 'MonitorsChanged', null);
         }
     }
 

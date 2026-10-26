@@ -489,11 +489,45 @@ def main():
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and tuple(c[1][:2]) == (300, 300))
     check('  ...signals flow again after the resync', ok, ext.signals[-3:])
 
+    # -- a scale change: MonitorsChanged comes before the Changed of the windows it moved, so a caller that converts
+    # with the layout's scale (the bridge: X = logical x S) knows which reports are in the new layout
+    for scale_up in (True, False):
+        ext.signals.clear()
+        what = set_scale(ext.bus, 0, scale_up)
+        ok = pump(wl, 4, lambda: any(n == 'Changed' and a_[0] == tag_a for n, a_ in ext.signals)
+                  and any(n == 'MonitorsChanged' for n, _ in ext.signals))
+        names = [n if n != 'Changed' else f'Changed({a_[0][-1]})' for n, a_ in ext.signals]
+        first_mc = next((i for i, (n, _) in enumerate(ext.signals) if n == 'MonitorsChanged'), None)
+        first_a = next((i for i, (n, a_) in enumerate(ext.signals) if n == 'Changed' and a_[0] == tag_a), None)
+        check(f'monitor 0 {what}: MonitorsChanged, then the Changed of the windows it moved',
+              ok and first_mc is not None and first_a is not None and first_mc < first_a, names)
+
     helper.terminate()
     helper.wait(5)
     check('no Wayland protocol error', not wl.errors, wl.errors)
     print(f'\n{PASS} passed, {FAIL} failed')
     return 1 if FAIL else 0
+
+
+def set_scale(bus, index, up):
+    """Monitor `index` to its largest supported scale (up) or back to 1, the others at scale 1 side by side
+    (org.gnome.Mutter.DisplayConfig.ApplyMonitorsConfig, method 1: temporary). Returns what it did."""
+    dc, path = 'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig'
+    serial, monitors, _logical, _props = bus.call_sync(dc, path, dc, 'GetCurrentState', None, None,
+                                                       Gio.DBusCallFlags.NONE, -1, None).unpack()
+    layout, x, chosen = [], 0, 1.0
+    for i, ((conn, _v, _p, _s), modes, _mprops) in enumerate(monitors):
+        mode = next(m for m in modes if m[6].get('is-current'))
+        scale = 1.0
+        if i == index and up:
+            scale = max(float(s) for s in mode[5])
+            chosen = scale
+        layout.append((x, 0, scale, 0, i == 0, [(conn, mode[0], {})]))
+        x += round(mode[1] / scale)
+    bus.call_sync(dc, path, dc, 'ApplyMonitorsConfig',
+                  GLib.Variant('(uua(iiduba(ssa{sv}))a{sv})', (serial, 1, layout, {})), None,
+                  Gio.DBusCallFlags.NONE, -1, None)
+    return f'at scale {chosen:g}'
 
 
 def helper_window(tag):

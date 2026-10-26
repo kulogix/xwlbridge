@@ -47,8 +47,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat,
-    wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+    wl_buffer, wl_callback, wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer,
+    wl_region, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
 };
 use wayland_client::{Connection as WlConnection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -108,6 +108,8 @@ mod cursorimg;
 // the reverse keyboards,
 mod keyboard;
 mod keymap;
+// a shown surface across a live change of S,
+mod livescale;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
@@ -1128,6 +1130,9 @@ struct Chrome {
     /// The header surface has a buffer committed (not while maximised or
     /// fullscreen, where the design removes it).
     shown: bool,
+    /// The logical width its input region was set for: the region follows
+    /// the header's width (a resize, a change of S).
+    input_width: i32,
 }
 
 impl Chrome {
@@ -1383,6 +1388,8 @@ struct Shown {
     chrome: Option<Chrome>,
     /// The window geometry last set (`content` at the surface offset).
     window_geometry: (i32, i32, i32, i32),
+    /// Its S as committed and as the compositor has it (`livescale`).
+    scales: livescale::SurfaceScale,
 }
 
 /// `-showscreen`: a window of the X screen, composited onto the canvas.
@@ -1490,6 +1497,23 @@ struct Sync {
     /// one waits for its pacing time (`winsync::send_due`).
     sent_at: HashMap<Window, Instant>,
     due: HashMap<Window, Instant>,
+    /// The desktop's geometry reports that wait for the layout they are in
+    /// (after a `MonitorsChanged`, until `GetMonitors` answers).
+    layout: winsync::LayoutGate<Held>,
+}
+
+/// A desktop geometry report that waits for its layout
+/// (`winsync::LayoutGate`).
+enum Held {
+    /// A `Changed`'s rectangle (its state bits were taken at once).
+    Geometry {
+        xid: Window,
+        rect: Rect,
+        flags: u32,
+        wire: u32,
+    },
+    /// A MoveResize's reply or a resync's rectangles.
+    Event(winsync::Event),
 }
 
 impl Sync {
@@ -1500,11 +1524,7 @@ impl Sync {
         screen: (u16, u16),
         hidpi: bool,
     ) -> Turn {
-        let scale = if !hidpi {
-            1
-        } else {
-            winsync::hidpi_scale(&list)
-        };
+        let scale = scale_for(&list, hidpi);
         let scale_changed = scale != self.scale;
         if scale_changed {
             crate::log!(
@@ -1587,6 +1607,12 @@ impl Sync {
             _ => Turn::AsIs,
         }
     }
+}
+
+/// S for the desktop's monitors `list`: the largest scale rounded up, or 1
+/// with HiDPI off.
+fn scale_for(list: &[winsync::MonitorInfo], hidpi: bool) -> u32 {
+    if hidpi { winsync::hidpi_scale(list) } else { 1 }
 }
 
 /// `_NET_WORKAREA`: the desktop's work area `area` (what the desktop
@@ -1720,6 +1746,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
             due: HashMap::new(),
+            layout: winsync::LayoutGate::new(),
         }),
         Err(e) => {
             crate::log!("-showwindows: no window sync with the desktop ({e}): {keep}");
@@ -1963,6 +1990,8 @@ struct State {
     #[cfg(feature = "gnome")]
     settings_rx: Option<std::sync::mpsc::Receiver<decor_settings::Settings>>,
     qh: QueueHandle<State>,
+    /// The connection's wl_display (`wl_display.sync` fences, `livescale`).
+    wl_display: wl_display::WlDisplay,
 }
 
 fn run(
@@ -2155,6 +2184,7 @@ fn run(
         #[cfg(feature = "gnome")]
         settings_rx: None,
         qh: qh.clone(),
+        wl_display: wl.display(),
     };
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
@@ -2478,6 +2508,7 @@ impl State {
             dirty: true,
             shadow_dirty: true,
             shown: false,
+            input_width: lw,
         })
     }
 
@@ -2583,10 +2614,23 @@ impl State {
         // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`.
         let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
         painter.paint(pixels, width, height, b.stride, &c.state);
+        // the logical header size (width / S, header px)
+        let lw = logical_x(i32::from(width), 1, scale).0;
         if let Some(v) = c.viewport.as_ref() {
-            // destination: the logical header size (width / S, header px)
-            let lw = logical_x(i32::from(width), 1, scale).0;
             v.set_destination(lw, c.frame.header.max(1));
+        }
+        if lw != c.input_width
+            && let Some(compositor) = self.compositor.as_ref()
+        {
+            // the whole header band takes input (make_chrome), at its width
+            // now: a region narrower than the header left its right end
+            // (the close button) without input after a change of S or a
+            // resize
+            let region = compositor.create_region(&qh, ());
+            region.add(0, 0, lw, c.frame.header.max(0));
+            c.surface.set_input_region(Some(&region));
+            region.destroy();
+            c.input_width = lw;
         }
         c.surface.attach(Some(&b.buffers[i]), 0, 0);
         c.surface
@@ -3548,6 +3592,7 @@ impl State {
                 let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
                 (0, 0, lw, lh)
             },
+            scales: livescale::SurfaceScale::default(),
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -3889,6 +3934,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(width), i32::from(height)),
+                scales: livescale::SurfaceScale::default(),
             },
         );
         self.popups.push(w);
@@ -4619,12 +4665,20 @@ impl State {
                 );
                 s.xdg_surface
                     .set_window_geometry(0, 0, lw.max(1), lh.max(1));
+                if s.present.is_none() {
+                    s.window_geometry = (0, 0, lw.max(1), lh.max(1));
+                }
             }
         }
         let Some(s) = self.windows.get(&w) else {
             return Ok(());
         };
-        if !s.configured || !s.dirty || s.frame_pending {
+        // the first commit at a new S does not wait for the frame callback
+        // of the last one: the surface goes to the new S within a frame
+        // (livescale.rs; an occluded window's callback may come much later)
+        let committed = s.scales.committed();
+        let rescale = committed != 0 && committed != self.scale();
+        if !s.configured || !s.dirty || (s.frame_pending && !rescale) {
             return Ok(());
         }
         let Some(b) = s.buffers.as_ref() else {
@@ -4833,7 +4887,14 @@ impl State {
                 .damage_buffer(ox, oy, i32::from(cw), i32::from(ch));
         } else {
             if let Some(v) = s.viewport.as_ref() {
-                v.set_destination(logical(i32::from(b.width)), logical(i32::from(b.height)));
+                let (lw, lh) = (logical(i32::from(b.width)), logical(i32::from(b.height)));
+                v.set_destination(lw, lh);
+                // the window geometry is the whole surface: at a new S the
+                // buffer stays and both are X / S (livescale.rs)
+                if s.window_geometry != (0, 0, lw, lh) {
+                    s.xdg_surface.set_window_geometry(0, 0, lw, lh);
+                    s.window_geometry = (0, 0, lw, lh);
+                }
             }
             s.surface.attach(Some(&b.buffers[i]), 0, 0);
             s.surface
@@ -4863,6 +4924,27 @@ impl State {
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
+        // a commit of a new S or window geometry: fenced, so what the
+        // compositor says about the state before it is read in that state's
+        // terms (livescale.rs)
+        let was = s.scales.committed();
+        let geometry = (s.window_geometry.2, s.window_geometry.3);
+        if let Some(fence) = s.scales.commit(scale as u32, geometry) {
+            self.wl_display.sync(&self.qh, Fence { window: w, fence });
+            if was != scale as u32 {
+                let (lw, lh) = (
+                    (i32::from(b.width) + scale / 2) / scale,
+                    (i32::from(b.height) + scale / 2) / scale,
+                );
+                crate::log!(
+                    "-showwindows: {w:#x} at S = {scale} (was {was}): buffer {}x{} X pixels, viewport destination {lw}x{lh} logical, window geometry {}x{}",
+                    b.width,
+                    b.height,
+                    geometry.0,
+                    geometry.1
+                );
+            }
+        }
         let framed = s.frame.is_framed();
         if s.frames == 1 {
             let (lw, lh) = (
@@ -5281,9 +5363,15 @@ impl State {
         }
         // with a viewport the buffer is in X pixels and its destination in
         // logical ones, so wl_pointer's surface-local position is logical;
-        // without one the surface is its buffer (X pixels)
+        // without one the surface is its buffer (X pixels). Right after a
+        // change of S the compositor may still measure it on the surface
+        // from before (livescale.rs): its X offset is local x that S.
         if s.viewport.is_some() {
-            Some((f64::from(s.x) / scale + sx, f64::from(s.y) / scale + sy))
+            let k = f64::from(s.scales.input_scale(self.scale())) / scale;
+            Some((
+                f64::from(s.x) / scale + sx * k,
+                f64::from(s.y) / scale + sy * k,
+            ))
         } else {
             Some(((f64::from(s.x) + sx) / scale, (f64::from(s.y) + sy) / scale))
         }
@@ -6324,18 +6412,46 @@ impl State {
         let (iw, ih) = winsync::inner_size(r.w, r.h, border);
         let (iw, ih) = (iw.min(u32::from(MAX_SIDE)), ih.min(u32::from(MAX_SIDE)));
         let mut aux = ConfigureWindowAux::new().x(r.x).y(r.y);
-        if (r.w, r.h) != size {
+        let resize = (r.w, r.h) != size;
+        if resize {
             aux = aux.width(iw).height(ih);
         }
+        // A move only: the synthetic ConfigureNotify must carry the size the
+        // X window has, not the one we last heard of. No window manager
+        // redirects a client's own resize here, so it may have resized itself
+        // since (GTK does as soon as XSETTINGS' scale changes, while the
+        // desktop moves the window for the new layout), and GTK takes a
+        // stale size in a synthetic event as its own: at 2 -> 1 its next
+        // scale change then doubled it twice. The server grab keeps any
+        // client's resize from coming between the size we read and the event.
+        let grabbed = !resize && self.x.grab_server().is_ok();
         let seq = match self.x.configure_window(w, &aux) {
             Ok(c) => c.sequence_number(),
             Err(e) => {
+                if grabbed {
+                    let _ = self.x.ungrab_server();
+                }
                 crate::vlog!("-showwindows: can't configure {w:#x}: {e}");
                 return;
             }
         };
+        let (iw, ih) = if grabbed {
+            self.x
+                .get_geometry(w)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map_or((iw, ih), |g| (u32::from(g.width), u32::from(g.height)))
+        } else {
+            (iw, ih)
+        };
         let ev = synthetic_configure(w, r.x, r.y, iw, ih, border);
         let _ = self.x.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev);
+        if grabbed {
+            let _ = self.x.ungrab_server();
+        }
+        // what X has now (outer size: the border included)
+        let b = 2 * i32::from(border);
+        let r = Rect::new(r.x, r.y, iw as i32 + b, ih as i32 + b);
         if let Some(sync) = self.sync.as_mut() {
             sync.geo.x_sent(w, r, seq);
         }
@@ -6496,9 +6612,20 @@ impl State {
     fn sync_event_from(&mut self, e: winsync::Event) {
         use winsync::Event as E;
         match e {
-            E::MonitorsChanged => {
+            E::MonitorsChanged(wire) => {
                 if let Some(sync) = self.sync.as_mut() {
+                    // the desktop's reports after it are in the new layout,
+                    // whose S comes with the answer (`winsync::LayoutGate`)
+                    sync.layout.changed(wire, sync.monitors_asked);
                     sync.ask_monitors();
+                }
+            }
+            E::MonitorsFailed => {
+                // no answer is coming: ask again on the next change, and
+                // what waited goes (the next answer's resync has it)
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.monitors_asked = false;
+                    sync.layout.reset();
                 }
             }
             E::WorkArea(_) => {
@@ -6510,18 +6637,112 @@ impl State {
                 self.publish_work_area();
             }
             E::Monitors(list) => {
+                let old = self.scale();
+                // the desktop reports that waited for this layout: with the
+                // same S they are in X space already, and go before the
+                // layout decides whether the sync stays on (it goes off
+                // while the X screen is resized, as at any layout change,
+                // and would drop them: the X window was then first fitted
+                // into the shrunken X screen); with a new S, at that S
+                let same = scale_for(&list, self.hidpi) == old;
+                let answered = self.sync.as_mut().map(|s| s.layout.answered());
+                let (now, later) = match answered {
+                    Some(winsync::Answered::Release(held)) if same => (held, None),
+                    a => (Vec::new(), a),
+                };
+                self.take_held(now);
                 let turn = self
                     .sync
                     .as_mut()
                     .map(|s| s.got_monitors(list, self.screen, self.hidpi));
+                if self.scale() != old {
+                    self.rescale_windows(old);
+                }
                 match turn {
                     Some(Turn::On) => self.sync_turn(true),
                     Some(Turn::Off) => self.sync_turn(false),
                     _ => {}
                 }
                 self.publish_work_area();
+                match later {
+                    Some(winsync::Answered::AskAgain) => {
+                        if let Some(sync) = self.sync.as_mut() {
+                            sync.ask_monitors();
+                        }
+                    }
+                    Some(winsync::Answered::Release(held)) => self.take_held(held),
+                    None => {}
+                }
             }
             e => self.sync_event(e),
+        }
+    }
+
+    /// The desktop's reports that waited for the layout they are in
+    /// (`winsync::LayoutGate`), in order, at the S that layout has.
+    fn take_held(&mut self, held: Vec<Held>) {
+        if held.is_empty() {
+            return;
+        }
+        crate::vlog!(
+            "-showwindows: {} desktop report(s) waited for the new layout: taken at S = {}",
+            held.len(),
+            self.scale()
+        );
+        for h in held {
+            match h {
+                Held::Geometry {
+                    xid,
+                    rect,
+                    flags,
+                    wire,
+                } => {
+                    if self.synced() {
+                        self.desktop_geometry(xid, rect, flags, wire);
+                    }
+                }
+                Held::Event(e) => self.sync_event(e),
+            }
+        }
+    }
+
+    /// S changed (from `old`, `livescale`): XSETTINGS, Xft.dpi, the X
+    /// cursor and the headers follow at once (`update_settings`), and every
+    /// shown surface is committed again at the new S now, without waiting
+    /// for an outstanding frame callback (`try_paint`): the same X-pixel
+    /// buffer (no X window is resized; a toolkit that follows the new
+    /// XSETTINGS resizes itself) with the viewport destination and window
+    /// geometry at X / S, a framed window's buffer with its frame at S. That
+    /// is the surface a window opened at this S has. (0.3.0 left every shown
+    /// surface at the old S until the client drew again: an idle window kept
+    /// its old logical size, and the pointer mapped up to S times past it.)
+    fn rescale_windows(&mut self, old: u32) {
+        self.update_settings();
+        let scale = self.scale();
+        let shown: Vec<Window> = self
+            .windows
+            .keys()
+            .copied()
+            .filter(|w| *w != self.root)
+            .collect();
+        crate::log!(
+            "-showwindows: S = {scale} (was {old}): {} shown surface(s) go to the new S",
+            shown.len()
+        );
+        for w in shown {
+            // the size limits are logical too (the X hints / S), and go with
+            // the commit below, as for a window shown at this S
+            let toplevel = self.windows.get(&w).and_then(|s| match &s.role {
+                Role::Toplevel(t) => Some((t.clone(), s.frame)),
+                _ => None,
+            });
+            if let Some((t, frame)) = toplevel {
+                self.apply_size_hints(w, &t, frame);
+            }
+            if let Some(s) = self.windows.get_mut(&w) {
+                s.dirty = true;
+            }
+            self.paint(w);
         }
     }
 
@@ -6532,6 +6753,19 @@ impl State {
     fn sync_event(&mut self, e: winsync::Event) {
         use winsync::Event as E;
         let parts = self.reach().takes(&e);
+        // a MoveResize's reply or a resync stamped after a MonitorsChanged
+        // is in the new layout: it waits for its S (`winsync::LayoutGate`)
+        if parts.geometry
+            && let Some(wire) = match &e {
+                E::Applied { wire, .. } | E::State(_, wire) => Some(*wire),
+                _ => None,
+            }
+            && let Some(sync) = self.sync.as_mut()
+            && sync.layout.holds(wire)
+        {
+            sync.layout.hold(Held::Event(e));
+            return;
+        }
         match e {
             E::Available { features, .. } => {
                 if let Some(sync) = self.sync.as_mut() {
@@ -6589,7 +6823,20 @@ impl State {
                     self.desktop_state(xid, flags, wire);
                 }
                 if parts.geometry {
-                    self.desktop_geometry(xid, rect, flags, wire);
+                    // its rectangle is in the layout of the newest
+                    // MonitorsChanged before it (`winsync::LayoutGate`)
+                    if let Some(sync) = self.sync.as_mut()
+                        && sync.layout.holds(wire)
+                    {
+                        sync.layout.hold(Held::Geometry {
+                            xid,
+                            rect,
+                            flags,
+                            wire,
+                        });
+                    } else {
+                        self.desktop_geometry(xid, rect, flags, wire);
+                    }
                 }
             }
             // a resync's rectangles, a MoveResize's reply, the stacking
@@ -6674,7 +6921,7 @@ impl State {
                 crate::vlog!("-showwindows: the desktop's window of {xid:#x} is gone")
             }
             // taken before the guard above (sync_event)
-            E::MonitorsChanged => {}
+            E::MonitorsChanged(_) | E::MonitorsFailed => {}
         }
     }
 
@@ -6765,6 +7012,7 @@ impl State {
         sync.available = on;
         sync.monitors = None;
         sync.monitors_asked = false;
+        sync.layout.reset();
         // the extension that comes may be a new one (a shell restart): it
         // numbers its messages afresh
         sync.stamps.reset();
@@ -7339,6 +7587,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: (0, 0, i32::from(sw), i32::from(sh)),
+                scales: livescale::SurfaceScale::default(),
             },
         );
         Ok(())
@@ -7892,9 +8141,23 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                 // surface-local (logical) pixels; X is logical x S. The
                 // compositor repeats the current logical size on every
                 // configure (including a move), so converting here is what
-                // keeps an X window from shrinking by S each time.
-                let (width, height) =
-                    winsync::Space::new(state.scale()).configure_size(width, height);
+                // keeps an X window from shrinking by S each time. Right
+                // after a change of S it may still repeat the size from
+                // before it: that is no size it asks for (livescale.rs).
+                let repeats = state
+                    .windows
+                    .get(w)
+                    .is_some_and(|s| s.scales.repeats(width, height));
+                if repeats {
+                    crate::vlog!(
+                        "-showwindows: configure {w:#x}: {width}x{height} repeats the geometry from before the S change"
+                    );
+                }
+                let (width, height) = if repeats {
+                    (0, 0)
+                } else {
+                    winsync::Space::new(state.scale()).configure_size(width, height)
+                };
                 state.resize.push((*w, width, height));
                 if *w != state.root {
                     let (m, f, t) = toplevel_states(&states);
@@ -8026,6 +8289,31 @@ impl Dispatch<wl_callback::WlCallback, Window> for State {
     ) {
         if let wl_callback::Event::Done { .. } = event {
             state.frame_done.push(*data);
+        }
+    }
+}
+
+/// A `wl_display.sync` sent right after a shown surface's commit at a new S
+/// (its user data): when it comes back, the compositor has that commit
+/// (`livescale::SurfaceScale::fenced`).
+struct Fence {
+    window: Window,
+    fence: u32,
+}
+
+impl Dispatch<wl_callback::WlCallback, Fence> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &Fence,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(s) = state.windows.get_mut(&data.window)
+        {
+            s.scales.fenced(data.fence);
         }
     }
 }

@@ -102,7 +102,11 @@ While the extension is there:
 - **Resync.** At start, on `MonitorsChanged` and whenever the extension comes back (the lock screen turns it
   off and on again, as does a shell restart), the bridge reads `GetMonitors` and `GetState` and puts every X
   window where the desktop has it. Replies and signals are put in the desktop's order by their D-Bus message
-  serials (they all leave gnome-shell on one connection), so a late reply never undoes a newer report.
+  serials (they all leave gnome-shell on one connection), so a late reply never undoes a newer report. A
+  position report sent after a `MonitorsChanged` waits for `GetMonitors`' answer and is taken at the scale that
+  answer brings (X = logical x S, [hidpi.md](hidpi.md#a-live-change-of-scale)). With an extension of 0.3.0, which
+  sent `MonitorsChanged` after those reports, a window moved by a scale change is first placed at the old scale
+  and then put right by the resync.
 - **Layout.** Geometry (positions and sizes both ways, the position a window opens at, X's stacking order, an
   app's XRaiseWindow, and the work area) syncs only while the X screen holds the desktop's monitors one to one (X
   positions are the desktop's, and the pointer reaches only the X screen). With HiDPI off on a scaled desktop, or
@@ -179,7 +183,7 @@ rectangle.
 |---|---|
 | `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags, u serial)` | The window moved, was resized or changed state. Flags: 1 = a user grab (interactive move or resize) is active on it, 2 minimized, 4 maximized, 8 fullscreen, 16 above, 32 focused. Changes are coalesced (one per window per main-loop turn, only when something differs); `serial` grows with every `Changed`. Sent from the first show on. |
 | `Restacked(as tags)` | The stacking order of the caller's windows changed (bottom to top; windows that are not showing - minimised, on another workspace - first). |
-| `MonitorsChanged()` | Monitors or work areas changed: call `GetMonitors`. |
+| `MonitorsChanged()` | Monitors or work areas changed: call `GetMonitors`. It comes before the `Changed` of the windows the change moved (the same main-loop turn's signals), so a `Changed` after it is in the new layout. |
 | `WindowGone(s tag)` | The window was closed or lost its tag. |
 
 Errors: `org.freedesktop.DBus.Error.InvalidArgs` (a tag without the `xwlbridge:` prefix, an out-of-range
@@ -200,8 +204,9 @@ Unknown flag bits are ignored, so later versions can add flags without breaking 
 virtual monitors, in a scratch session (container or VM; it refuses to run inside a desktop session), with a
 Wayland client that tags its toplevels and calls the API from the same process: every method, the clamp, the
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
-and tag checks from other processes, unicast signals, stacking, window removal, and disable/enable as on the
-lock screen, including a window minimized across it (50 checks). `contrib/gnome-shell/tests/run_install_flow.sh`
+and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
+lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
+`MonitorsChanged` must come before the `Changed` of the window it moved (58 checks). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
 are gone). `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable

@@ -293,6 +293,22 @@ fn at_desk(desk: Rect, x: Rect) -> Rect {
     }
 }
 
+/// Where X goes for desktop rectangle `desk` (logical): its position in X
+/// space; its size is X's own `x` when `desk` carries X's size in logical
+/// pixels (as `desktop_position` reports every desktop rectangle), since
+/// converting that back would round an odd X size at S = 2 (299 -> 150 ->
+/// 300): 0.3.0 resized such a window by a pixel on every desktop report,
+/// and the ConfigureWindow carrying that size undid a resize the client had
+/// just made itself (GTK's, when XSETTINGS' scale changes).
+fn follow(space: Space, desk: Rect, x: Rect) -> Rect {
+    let xd = space.to_desk(x);
+    if (desk.w, desk.h) == (xd.w, xd.h) {
+        at_desk(space.to_x(desk), x)
+    } else {
+        space.to_x(desk)
+    }
+}
+
 impl Geometry {
     pub fn new() -> Geometry {
         Geometry::default()
@@ -305,7 +321,17 @@ impl Geometry {
 
     /// A new S (a monitor was scaled, added or removed): the screen is
     /// reconfigured, so the desktop's rectangles are unknown until the next
-    /// resync and X's own rectangles are re-expressed in the new space.
+    /// resync. Each X window keeps the rectangle the X server has: an S
+    /// change resizes no X window (Xwayland's model: the X size is the
+    /// client's, and its surface is shown at X / S at once; a toolkit that
+    /// follows the new XSETTINGS resizes itself). The resync then puts it
+    /// where the desktop has it, in the new space: position only, as for
+    /// any desktop report (`desktop_position`).
+    ///
+    /// (0.3.0 re-expressed it as the desktop's rectangle times the new S
+    /// here without configuring X, so the resync found X "already there":
+    /// at 1 -> 2 the window kept its old logical size until the next
+    /// desktop change, and at 2 -> 1 it stayed where the old S put it.)
     pub fn set_scale(&mut self, scale: u32) {
         let space = Space::new(scale);
         if space == self.space {
@@ -313,7 +339,6 @@ impl Geometry {
         }
         self.space = space;
         for w in self.wins.values_mut() {
-            w.x = w.desk.map_or(w.x, |d| space.to_x(d));
             w.pending = None;
             w.in_flight = None;
             w.late = None;
@@ -321,6 +346,7 @@ impl Geometry {
             w.desk = None;
             w.serial = None;
             w.settle = None;
+            w.overridden = None;
         }
     }
 
@@ -458,7 +484,7 @@ impl Geometry {
         }
         // released with X's last move landed: the desktop is authoritative
         // again, and a change it made meanwhile stands
-        w.desk.map(|d| space.to_x(d)).filter(|d| *d != w.x)
+        w.desk.map(|d| follow(space, d, w.x)).filter(|d| *d != w.x)
     }
 
     /// The window's frame callback: the coalesced X -> desktop move to send
@@ -594,7 +620,7 @@ impl Geometry {
             // while `w.x` is X pixels: compare and return in X space, once.
             // (At S = 2 comparing them directly made every report during a
             // header grab half the X window: 366 -> 183 -> 92 ...)
-            let rect_x = space.to_x(rect);
+            let rect_x = follow(space, rect, w.x);
             return (rect_x != w.x).then_some(rect_x);
         }
         if w.in_flight.is_some() {
@@ -626,7 +652,7 @@ impl Geometry {
             // move of ours): X's own move goes next
             return None;
         }
-        let rect_x = space.to_x(rect);
+        let rect_x = follow(space, rect, w.x);
         if rect_x == w.x {
             w.pending = None;
             return None;
@@ -655,7 +681,7 @@ impl Geometry {
         w.late = None;
         if w.held {
             // X rules while held: push X's rectangle instead
-            if space.to_x(rect) != w.x {
+            if follow(space, rect, w.x) != w.x {
                 w.pending = Some(w.x);
             }
             return None;
@@ -665,7 +691,7 @@ impl Geometry {
         }
         w.pending = None;
         w.pending_flags = 0;
-        let rect_x = space.to_x(rect);
+        let rect_x = follow(space, rect, w.x);
         (rect_x != w.x).then_some(rect_x)
     }
 
@@ -1103,7 +1129,8 @@ impl Reach {
             Event::Available { .. }
             | Event::Unavailable
             | Event::Failed { .. }
-            | Event::MonitorsChanged
+            | Event::MonitorsChanged(_)
+            | Event::MonitorsFailed
             | Event::WindowGone(_)
             | Event::Monitors(_)
             | Event::WorkArea(_) => Parts {
@@ -1150,6 +1177,103 @@ impl StateStamps {
     /// The extension went away: a new one numbers its messages afresh.
     pub fn reset(&mut self) {
         self.newest.clear();
+    }
+}
+
+/// At most this many desktop reports wait for a layout ([`LayoutGate`]);
+/// past it the oldest go (the resync after the answer has newer ones).
+pub const MAX_HELD: usize = 1024;
+
+/// Desktop geometry reports and the layout they are in. A desktop rectangle
+/// is logical, and X = logical x S, where S comes with the layout: the
+/// extension sends `MonitorsChanged` before the reports of the windows a
+/// layout change moved (one main-loop turn's signals, in that order), and
+/// `GetMonitors`' answer tells the new S. A report stamped after a
+/// `MonitorsChanged` (its order stamp is newer) is in that new layout, so it
+/// waits for the answer and is then taken at the S it brings; a report
+/// stamped before it is in the layout the bridge has, and is taken at once.
+/// (0.3.0 took them all at once: at 2 -> 1 the desktop's move of a window
+/// was applied at the old S and put the X window off the X screen.)
+#[derive(Debug)]
+pub struct LayoutGate<T> {
+    /// The stamp of the oldest `MonitorsChanged` whose answer is not taken:
+    /// every report after it is in a layout not answered yet.
+    pending: Option<u32>,
+    /// A `MonitorsChanged` came while a `GetMonitors` was already on its way:
+    /// that answer may predate the change, so the next one decides.
+    again: bool,
+    held: std::collections::VecDeque<T>,
+}
+
+impl<T> Default for LayoutGate<T> {
+    fn default() -> Self {
+        LayoutGate {
+            pending: None,
+            again: false,
+            held: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+/// What a `GetMonitors` answer does to the reports waiting for it.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answered<T> {
+    /// They are in this layout: take them, in order, at its S.
+    Release(Vec<T>),
+    /// The answer may predate the newest change: ask again, they wait on.
+    AskAgain,
+}
+
+impl<T> LayoutGate<T> {
+    pub fn new() -> LayoutGate<T> {
+        LayoutGate::default()
+    }
+
+    /// A `MonitorsChanged` stamped `stamp`; `asked`: a `GetMonitors` was
+    /// already on its way (the caller asks only once at a time).
+    pub fn changed(&mut self, stamp: u32, asked: bool) {
+        if asked {
+            self.again = true;
+        }
+        if self.pending.is_none() {
+            self.pending = Some(stamp);
+        }
+    }
+
+    /// Whether a desktop report stamped `stamp` waits for the layout.
+    pub fn holds(&self, stamp: u32) -> bool {
+        self.pending.is_some_and(|p| serial_newer(stamp, p))
+    }
+
+    /// A report that waits (`holds` said so).
+    pub fn hold(&mut self, report: T) {
+        if self.held.len() >= MAX_HELD {
+            self.held.pop_front();
+        }
+        self.held.push_back(report);
+    }
+
+    /// `GetMonitors` answered and the answer is taken (S is the layout's).
+    pub fn answered(&mut self) -> Answered<T> {
+        if self.pending.is_some() && std::mem::take(&mut self.again) {
+            return Answered::AskAgain;
+        }
+        self.pending = None;
+        self.again = false;
+        Answered::Release(self.held.drain(..).collect())
+    }
+
+    /// The extension came or went, or `GetMonitors` failed: what waited is
+    /// dropped (the next answer and its resync carry the desktop's state).
+    pub fn reset(&mut self) {
+        self.pending = None;
+        self.again = false;
+        self.held.clear();
+    }
+
+    #[allow(dead_code)] // tests
+    pub fn waiting(&self) -> usize {
+        self.held.len()
     }
 }
 
@@ -1378,7 +1502,11 @@ pub enum Event {
     },
     /// Our display's windows, bottom to top, and the order stamp.
     Restacked(Vec<Xid>, u32),
-    MonitorsChanged,
+    /// The monitors or work areas changed (and the order stamp: the reports
+    /// after it are in the new layout, `LayoutGate`).
+    MonitorsChanged(u32),
+    /// `GetMonitors` failed (no answer is coming for it).
+    MonitorsFailed,
     WindowGone(Xid),
     /// Our display's windows, bottom to top, and the reply's order stamp.
     State(Vec<WindowState>, u32),
@@ -1943,6 +2071,9 @@ pub mod bus {
                 Ok(None) => {}
                 Err(e) => {
                     crate::vlog!("-showwindows: window sync: {method} failed: {e}");
+                    if method == "GetMonitors" {
+                        self.shared.emit(Event::MonitorsFailed);
+                    }
                     if let Some(xid) = r.xid() {
                         self.shared.emit(Event::Failed {
                             xid,
@@ -2023,7 +2154,7 @@ pub mod bus {
                 body.deserialize::<Vec<String>>().ok()?,
                 stamp,
             )),
-            "MonitorsChanged" => Some(Event::MonitorsChanged),
+            "MonitorsChanged" => Some(Event::MonitorsChanged(stamp)),
             "WindowGone" => Some(Event::WindowGone(tag_window(
                 &body.deserialize::<String>().ok()?,
                 display,
@@ -2999,26 +3130,172 @@ mod tests {
         );
     }
 
+    /// What reverse.rs hands `resync`/`changed`: the desktop's position with
+    /// X's own size (`desktop_position`).
+    fn report(g: &Geometry, desk: Rect) -> Rect {
+        desktop_position(desk, g.x_rect(XID).unwrap(), g.space())
+    }
+
     #[test]
-    fn an_s_change_reespresses_x_rectangles_and_forgets_the_desktop() {
+    fn an_s_change_keeps_each_x_window_as_the_x_server_has_it() {
+        // a 400x300 X window at 100,50 on an unscaled desktop
         let mut g = Geometry::new();
+        g.track(XID, Rect::new(100, 50, 400, 300));
+        let r = report(&g, Rect::new(100, 50, 400, 300));
+        assert_eq!(g.resync(XID, r, 0, 1), None);
+        // 1 -> 2: nothing configured X, so its rectangle stands (0.3.0 made it
+        // 200,100 800x600 here, and the resync then found it "already there")
         g.set_scale(2);
-        g.track(XID, Rect::new(200, 100, 400, 300));
-        assert_eq!(
-            g.resync(XID, Rect::new(100, 50, 200, 150), 0, 1),
-            None,
-            "X is already there in the new space"
-        );
-        // the desktop's logical rectangles are unchanged; X moves to the new space
-        g.set_scale(1);
+        assert_eq!(g.x_rect(XID), Some(Rect::new(100, 50, 400, 300)));
         assert_eq!(
             g.desk(XID),
             None,
             "the screen was reconfigured: wait for a resync"
         );
-        assert_eq!(g.space(), Space::new(1));
-        g.track(XID, Rect::new(100, 50, 200, 150));
-        assert_eq!(g.resync(XID, Rect::new(100, 50, 200, 150), 0, 2), None);
+        assert_eq!(g.space(), Space::new(2));
+        // the desktop still has it at 100,50 (its surface is now 200x150
+        // logical): X goes to 200,100 in the new space, at its own size
+        let r = report(&g, Rect::new(100, 50, 200, 150));
+        assert_eq!(r, Rect::new(100, 50, 200, 150));
+        assert_eq!(g.resync(XID, r, 0, 2), Some(Rect::new(200, 100, 400, 300)));
+    }
+
+    #[test]
+    fn after_two_to_one_the_resync_puts_x_where_the_desktop_has_it() {
+        // a 400x300 X window at 200,100 at S = 2 (logical 100,50 200x150)
+        let mut g = Geometry::new();
+        g.set_scale(2);
+        g.track(XID, Rect::new(200, 100, 400, 300));
+        let r = report(&g, Rect::new(100, 50, 200, 150));
+        assert_eq!(g.resync(XID, r, 0, 1), None);
+        // 2 -> 1: the desktop moved it to logical 760,465 (mutter keeps a
+        // window's place in the monitor); X follows there at S = 1, 400x300
+        g.set_scale(1);
+        assert_eq!(g.x_rect(XID), Some(Rect::new(200, 100, 400, 300)));
+        let r = report(&g, Rect::new(760, 465, 200, 150));
+        assert_eq!(
+            r,
+            Rect::new(760, 465, 400, 300),
+            "X's size, not the old logical one"
+        );
+        assert_eq!(g.resync(XID, r, 0, 2), Some(Rect::new(760, 465, 400, 300)));
+        // and the same position again is no move (0.3.0 left X at 200,100
+        // because it believed X was at the desktop's rectangle already)
+        g.x_sent(XID, Rect::new(760, 465, 400, 300), 9);
+        assert_eq!(
+            g.x_configured(XID, Rect::new(760, 465, 400, 300), 9, t0()),
+            None
+        );
+        let r = report(&g, Rect::new(760, 465, 400, 300));
+        assert_eq!(g.resync(XID, r, 0, 3), None);
+    }
+
+    #[test]
+    fn an_odd_x_size_at_2x_is_never_rounded_by_a_desktop_report() {
+        // GTK's client-side-decorated 352x299 at S = 2 (logical 176x149.5)
+        let x = Rect::new(200, 100, 352, 299);
+        let mut g = Geometry::new();
+        g.set_scale(2);
+        g.track(XID, x);
+        let at = |g: &Geometry, px, py| report(g, Rect::new(px, py, 999, 999));
+        // a resync, a desktop move and a user's drag: the position follows,
+        // the size stays X's to the pixel (0.3.0 made it 352x300 each time,
+        // and that ConfigureWindow undid a resize GTK had just made)
+        let r = at(&g, 100, 50);
+        assert_eq!(g.resync(XID, r, 0, 1), None, "X is there already");
+        let r = at(&g, 150, 60);
+        assert_eq!(
+            g.changed(XID, r, 0, 2, t0()),
+            Some(Rect::new(300, 120, 352, 299))
+        );
+        g.x_sent(XID, Rect::new(300, 120, 352, 299), 5);
+        g.x_configured(XID, Rect::new(300, 120, 352, 299), 5, t0());
+        let r = at(&g, 160, 60);
+        assert_eq!(
+            g.changed(XID, r, st::USER, 3, t0()),
+            Some(Rect::new(320, 120, 352, 299))
+        );
+        // a size of the desktop's own (tiling) is still taken
+        assert_eq!(
+            g.changed(XID, Rect::new(0, 16, 480, 524), st::USER, 4, t0()),
+            Some(Rect::new(0, 32, 960, 1048))
+        );
+    }
+
+    #[test]
+    fn an_s_change_drops_what_was_in_flight_in_the_old_space() {
+        let mut g = Geometry::new();
+        g.track(XID, Rect::new(100, 50, 400, 300));
+        let r = report(&g, Rect::new(100, 50, 400, 300));
+        g.resync(XID, r, 0, 1);
+        g.x_configured(XID, Rect::new(120, 50, 400, 300), 1, t0());
+        let m = g.frame(XID).expect("a move goes");
+        assert!(g.in_flight(XID));
+        g.set_scale(2);
+        assert!(!g.in_flight(XID) && !g.pending(XID));
+        // its late reply (old-space coordinates) moves nothing
+        assert_eq!(g.applied(XID, m.rect, m.rect, Some(2)), None);
+        assert_eq!(g.x_rect(XID), Some(Rect::new(120, 50, 400, 300)));
+    }
+
+    #[test]
+    fn reports_after_monitors_changed_wait_for_the_new_layout() {
+        let mut gate: LayoutGate<u32> = LayoutGate::new();
+        assert!(!gate.holds(5), "no change pending: taken at once");
+        gate.changed(10, false);
+        assert!(!gate.holds(9), "sent before the change: the old layout's");
+        assert!(gate.holds(11), "sent after it: the new layout's");
+        gate.hold(11);
+        gate.hold(12);
+        assert_eq!(gate.waiting(), 2);
+        assert_eq!(gate.answered(), Answered::Release(vec![11, 12]));
+        assert!(!gate.holds(13), "answered: taken at once again");
+        assert_eq!(gate.answered(), Answered::Release(vec![]));
+    }
+
+    #[test]
+    fn a_change_while_the_monitors_were_asked_waits_for_the_next_answer() {
+        let mut gate: LayoutGate<u32> = LayoutGate::new();
+        gate.changed(10, false);
+        // another change while that GetMonitors is on its way: its answer
+        // may predate it
+        gate.changed(20, true);
+        assert!(gate.holds(15), "after the first change: not answered yet");
+        assert!(gate.holds(21));
+        gate.hold(15);
+        gate.hold(21);
+        assert_eq!(gate.answered(), Answered::AskAgain);
+        assert!(gate.holds(22), "still waiting");
+        gate.hold(22);
+        assert_eq!(gate.answered(), Answered::Release(vec![15, 21, 22]));
+        // the oldest unanswered change decides
+        gate.changed(30, false);
+        gate.changed(40, false);
+        assert!(!gate.holds(28));
+        assert!(gate.holds(31));
+    }
+
+    #[test]
+    fn the_layout_gate_survives_wrapping_stamps_and_drops_on_reset() {
+        let mut gate: LayoutGate<u32> = LayoutGate::new();
+        gate.changed(u32::MAX - 1, false);
+        assert!(gate.holds(u32::MAX));
+        assert!(gate.holds(3), "wrapped: still newer");
+        assert!(!gate.holds(u32::MAX - 5));
+        gate.hold(3);
+        gate.reset();
+        assert!(!gate.holds(4));
+        assert_eq!(gate.answered(), Answered::Release(vec![]));
+        // bounded
+        gate.changed(1, false);
+        for i in 0..(MAX_HELD as u32 + 10) {
+            gate.hold(i);
+        }
+        assert_eq!(gate.waiting(), MAX_HELD);
+        match gate.answered() {
+            Answered::Release(v) => assert_eq!(v.first(), Some(&10), "the oldest went"),
+            a => panic!("{a:?}"),
+        }
     }
 
     #[test]
@@ -3617,7 +3894,8 @@ mod tests {
                 wire: 8,
             },
             Event::Restacked(vec![XID], 9),
-            Event::MonitorsChanged,
+            Event::MonitorsChanged(11),
+            Event::MonitorsFailed,
             Event::WindowGone(XID),
             Event::State(Vec::new(), 10),
             Event::Monitors(Vec::new()),
@@ -4068,6 +4346,7 @@ new GLib.MainLoop(null, false).run();
             },
             Event::Restacked(o, _) => Event::Restacked(o, 0),
             Event::State(s, _) => Event::State(s, 0),
+            Event::MonitorsChanged(_) => Event::MonitorsChanged(0),
             e => e,
         }
     }
@@ -4237,12 +4516,16 @@ new GLib.MainLoop(null, false).run();
         let stamps: Vec<u32> = got
             .iter()
             .filter_map(|e| match e {
-                Event::Changed { wire, .. } | Event::Restacked(_, wire) => Some(*wire),
+                Event::Changed { wire, .. }
+                | Event::Restacked(_, wire)
+                | Event::MonitorsChanged(wire) => Some(*wire),
                 _ => None,
             })
             .collect();
         assert!(
-            stamps.len() == 2 && serial_newer(stamps[1], stamps[0]),
+            stamps.len() == 3
+                && serial_newer(stamps[1], stamps[0])
+                && serial_newer(stamps[2], stamps[1]),
             "stamps in the extension's order: {stamps:?}"
         );
         assert_eq!(
@@ -4258,7 +4541,7 @@ new GLib.MainLoop(null, false).run();
                     wire: 0,
                 },
                 Event::Restacked(vec![1, 3], 0),
-                Event::MonitorsChanged,
+                Event::MonitorsChanged(0),
                 Event::WindowGone(mine),
             ],
             "only the extension's, only ours, in order"

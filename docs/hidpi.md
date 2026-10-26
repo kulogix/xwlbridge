@@ -34,9 +34,11 @@ the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
   larger. When S changes, the current cursor is committed again at the new
   scale.
 - When S changes, the screen is reconfigured: the engine is resized, RandR
-  monitors and their millimetre sizes are re-expressed, the extension resyncs
-  every window, and the window sync comes back on once the X screen holds the
-  new layout.
+  monitors and their millimetre sizes are re-expressed, every shown surface
+  goes to the new S at once and the extension resyncs every window's
+  position (see [A live change of scale](#a-live-change-of-scale)); the
+  window sync stays on, or comes back on once the X screen holds the new
+  layout.
 
 ## What apps learn
 
@@ -111,6 +113,67 @@ One X screen has one S. On a 1x + 2x desktop S is 2, so the 1x monitor's X
 windows are rendered at 2x and downscaled to 1x (slightly soft), while the 2x
 monitor is native. This is the same trade-off Xwayland makes; a window moved
 between the monitors keeps its X pixels and is resampled by the compositor.
+
+## A live change of scale
+
+When the desktop's scale changes while windows are shown (100 % to 200 % and
+back, or to 125 %, which is S = 2 as well):
+
+- **No X window is resized.** An X window's size is its client's: the X
+  server keeps it, as in Xwayland's model, and the bridge does not change it
+  either. Its surface is committed again at once, in the frame the desktop
+  paints next: the same X-pixel buffer with the viewport destination and the
+  window geometry at X / S, and for a window the bridge frames, the header,
+  margins and shadow at the new S, and its size limits (the X hints / S).
+  That is the surface the bridge gives the same X window when it starts at
+  that scale. Pointer, touch and tablet input map through the new S from
+  then on.
+- **Toolkits that follow the settings rescale themselves.** XSETTINGS and
+  `Xft.dpi` change in the same step, so GTK 3 resizes its window to its size
+  at the new scale (a 300x200 window is 600x400 X pixels at 2x, shown at
+  300x200 logical, exactly as a GTK window opened at 2x). Toolkits that do
+  not follow them live keep their X size and are shown at 1 / S: an xterm with
+  its bitmap font, a plain Xlib window and a Qt 5 window are half as large at
+  2x as at 1x, as when they are opened at 2x; Qt 6 takes the new device pixel
+  ratio but keeps its window size.
+- **Positions follow at the new S.** The desktop keeps each window's place in
+  its monitor, and the X window goes there in the new X space. The window
+  extension sends `MonitorsChanged` before the reports of the windows the
+  change moved; the bridge takes a report sent after it only once
+  `GetMonitors` has told the new S (0.3.0 applied them at the old S, and at
+  2 -> 1 an X window landed outside the X screen until the next change).
+- Until GNOME has the new surface, what it says about the old one is read in
+  the old terms: a configure that repeats the window's previous size resizes
+  nothing, and positions on the surface map through the previous S (one
+  `wl_display.sync` after the commit tells when; `src/xvfb/reverse/livescale.rs`).
+- The window sync stays on through the change (a full resync); at 125 % the
+  X screen grows first (3072x1920 for a 1920x1200 monitor), and the sync comes
+  back on as soon as it holds the new layout.
+
+Measured on GNOME 50.1 (headless, `contrib/gnome-shell/tests/run_live_scale.sh`,
+xvnc, xvfb and xwayland engines), 1 -> 2 -> 1 -> 1.25 -> 1, against windows
+opened at each scale and GNOME's own Xwayland in the same session:
+
+| window | X size at 1x | after 1 -> 2 (bridge) | opened at 2x | GNOME's Xwayland after 1 -> 2 |
+|---|---|---|---|---|
+| plain Xlib, undecorated | 400x300 | 400x300, shown 200x150 | 400x300, 200x150 | 400x300, shown 200x150 |
+| xterm (bitmap font) | 244x134 | 244x134 | 244x134 | 484x256, old buffer shown at 1/2 |
+| GTK 3 | 300x200 | 600x400 | 600x400 | 1200x762 |
+| GTK 3, client-side decorations | 352x299 | 704x598 | 704x598 | 1460x1240 |
+| Qt 6 | 300x200 | 300x200, device pixel ratio 2 | 600x400 | 600x400 |
+| Qt 5 | 300x200 | 300x200 | 300x200 | 600x400, old buffer shown at 1/2 |
+
+Every bridge surface was at the new S within one frame of GNOME's Xwayland
+surfaces (in the first or second frame the shell painted after its monitors
+changed), each X window moved once, straight to its place at the new S, the
+desktop's pointer on each window landed in its X window where it maps to,
+and back at 1x every window was its 1x self again. GNOME's own Xwayland is not consistent
+here: mutter 50.1 resizes an X window it frames, and a GTK one, to keep its
+logical size, but shows the old buffer at 1 / S until the client draws again
+(seconds, in the headless shell, for xterm and Qt 5), and GTK 3 then scales
+itself on top (four times its X size at 2x, and its size drifts with each
+round trip), while a plain X window keeps its X size. The bridge follows the
+model instead: what the window shows when the bridge starts at that scale.
 
 ## Measured in the 2x VM (2026-10-24)
 
