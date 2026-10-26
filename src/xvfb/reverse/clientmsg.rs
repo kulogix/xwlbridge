@@ -77,6 +77,11 @@ impl State {
             }
             if let Some(s) = self.windows.get_mut(&e.window) {
                 s.wm = wm;
+                // a request of its own: the compositor's first configure may
+                // predate it, so it no longer answers what was asked at map
+                if asks.fullscreen.is_some() || asks.maximize.is_some() {
+                    s.at_map = None;
+                }
             }
             if asks.attention {
                 // told again even when it was (mutter decides afresh)

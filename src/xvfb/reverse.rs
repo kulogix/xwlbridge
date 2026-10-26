@@ -407,6 +407,28 @@ fn content_logical(w: i32, h: i32, scale: u32) -> (u16, u16) {
     )
 }
 
+/// The X size for a restore configure (`configure`, X pixels, of a window
+/// whose X size is `current`) of a window that opened maximised or
+/// fullscreen and was never shown otherwise (`own`: its client's own size,
+/// None for any other window or restore). The bridge asked for the state
+/// before the window's first commit, so the desktop never had a size of its
+/// own for it: mutter's restore repeats the maximised size, and a
+/// compositor may say 0x0 ("the client decides"). Natively mutter restores
+/// such an X window to the client's own size (its saved rectangle is the one
+/// the client mapped with), so that is the size; a configure with another
+/// size is the compositor's own choice and is followed (None).
+fn restore_size(
+    own: Option<(u16, u16)>,
+    configure: (i32, i32),
+    current: (u16, u16),
+) -> Option<(u16, u16)> {
+    let own = own?;
+    let unknown = configure.0 <= 0
+        || configure.1 <= 0
+        || configure == (i32::from(current.0), i32::from(current.1));
+    (unknown && own != current && frame_bytes(own.0, own.1).is_some()).then_some(own)
+}
+
 /// The X content rectangle of an X-pixel surface configure: `w`/`h` are the
 /// toplevel's configure size after `Space::configure_size`, i.e. the surface
 /// box (content + the frame) in X pixels.  The frame's header and margin are
@@ -907,6 +929,13 @@ struct Atoms {
     emulated_mode: u32,
     net_frame_extents: u32,
     net_request_frame_extents: u32,
+    /// ICCCM `WM_STATE` (property and type): the window manager's, Normal
+    /// while a toplevel is shown, Withdrawn once its client withdrew it.
+    wm_state: u32,
+    /// What a window manager cleans off a withdrawn window besides
+    /// `_NET_WM_STATE` (mutter's unmanage), so its next map starts afresh.
+    net_wm_desktop: u32,
+    net_wm_fullscreen_monitors: u32,
 }
 
 impl Atoms {
@@ -926,6 +955,45 @@ impl Atoms {
             sticky: self.net_wm_state_sticky,
             focused: self.net_wm_state_focused,
         }
+    }
+}
+
+/// Writes ICCCM `WM_STATE` (`wmstate::wm_state`) on `w`, as the window
+/// manager writes it: type `WM_STATE`, format 32, replacing the old value.
+fn set_wm_state<'c, C: Connection>(
+    x: &'c C,
+    w: Window,
+    a: &Atoms,
+    state: wmstate::Icccm,
+) -> Result<x11rb::cookie::VoidCookie<'c, C>, x11rb::errors::ConnectionError> {
+    x.change_property32(
+        PropMode::REPLACE,
+        w,
+        a.wm_state,
+        a.wm_state,
+        &wmstate::wm_state(state),
+    )
+}
+
+/// What the window manager does when a client withdraws a window it shows,
+/// as mutter's unmanage does (x11/window-x11.c:605-621): cleans the state it
+/// keeps off the window (`_NET_WM_DESKTOP`, `_NET_WM_STATE`,
+/// `_NET_WM_FULLSCREEN_MONITORS`), so that the next map starts from what the
+/// client writes then, and sets `WM_STATE` to Withdrawn, which tells the
+/// client the withdraw is done (ICCCM 4.1.4). The window may be gone already
+/// (a destroy unmaps too): its BadWindow errors mean nothing.
+fn withdraw<C: Connection>(x: &C, w: Window, a: &Atoms) {
+    for p in [
+        a.net_wm_desktop,
+        a.net_wm_state,
+        a.net_wm_fullscreen_monitors,
+    ] {
+        if let Ok(c) = x.delete_property(w, p) {
+            c.ignore_error();
+        }
+    }
+    if let Ok(c) = set_wm_state(x, w, a, wmstate::Icccm::Withdrawn) {
+        c.ignore_error();
     }
 }
 
@@ -1334,6 +1402,21 @@ struct Shown {
     wm: wmstate::WinState,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
+    /// What was asked of the compositor at map (`wmstate::at_map`), until
+    /// its first configure answers it (`wmstate::configured`); None after
+    /// that, or once the client asked for fullscreen or a maximise itself.
+    at_map: Option<wmstate::AtMap>,
+    /// The first frame waits for the X window to have the size the
+    /// compositor's first configure gave it (a window that opens maximised
+    /// or fullscreen), so the desktop never shows the client's own size
+    /// first: set when the bridge resized the X window and read its
+    /// geometry back (its ConfigureNotify is then in the event queue),
+    /// cleared once the X events are worked (`first_frames_sized`).
+    first_size: bool,
+    /// The client's own X size (border included) of a window that opened
+    /// maximised or fullscreen, until the window is first neither: what its
+    /// first restore gives it back (`restore_size`).
+    own_size: Option<(u16, u16)>,
     /// P1: a panel, toolbar, dialog or menu (or a modal window) that belongs
     /// to its client's main window, and waits for one to be shown.
     p1_grouped: bool,
@@ -2067,6 +2150,9 @@ fn run(
         emulated_mode: atom(b"_XWLBRIDGE_EMULATED_MODE")?,
         net_frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
         net_request_frame_extents: atom(b"_NET_REQUEST_FRAME_EXTENTS")?,
+        wm_state: atom(b"WM_STATE")?,
+        net_wm_desktop: atom(b"_NET_WM_DESKTOP")?,
+        net_wm_fullscreen_monitors: atom(b"_NET_WM_FULLSCREEN_MONITORS")?,
     };
 
     let wl = WlConnection::connect_to_env()
@@ -2318,6 +2404,8 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        // the X sizes the first configures asked for are known now
+        state.first_frames_sized();
         if state.sync.is_some() {
             state.sync_poll();
             while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
@@ -3359,6 +3447,13 @@ impl State {
         // manage time; from here on the property is the bridge's
         // (`publish_state`)
         let pre_map = wmstate::initial(&self.net_wm_state(w), &self.atoms.state());
+        // what of it the compositor carries out is asked for before the
+        // first commit, as mutter applies it at manage (winstate audit W9a);
+        // a pre-map HIDDEN is minimised after the first frame, as a WM_HINTS
+        // IconicState is
+        let asks = wmstate::at_map(&pre_map);
+        let starts_iconic = iconic;
+        let iconic = iconic || asks.minimize;
         self.adopt_client(w);
         // the section 5.1 decision, from what the client declares; the frame
         // needs wl_subcompositor for its own header surface
@@ -3490,12 +3585,20 @@ impl State {
             let (lw, lh) = self.logical_size(i32::from(sw), i32::from(sh));
             xdg_surface.set_window_geometry(0, 0, lw, lh);
         }
+        // maximised under fullscreen when both were asked, as mutter keeps
+        // both; the compositor's first configure answers (the states loop)
+        if asks.maximize {
+            toplevel.set_maximized();
+        }
+        if asks.fullscreen {
+            toplevel.set_fullscreen(None);
+        }
         surface.commit();
         if chrome.is_none() {
             frame = decor::FrameGeom::NONE;
         }
         crate::log!(
-            "-showwindows: showing {w:#x} {:?} (class {:?}) {}x{}+{}+{} depth {}{}{}{}",
+            "-showwindows: showing {w:#x} {:?} (class {:?}) {}x{}+{}+{} depth {}{}{}{}{}",
             title,
             class,
             width,
@@ -3503,7 +3606,17 @@ impl State {
             x,
             y,
             depth,
-            if iconic { ", starts iconic" } else { "" },
+            match (asks.maximize, asks.fullscreen) {
+                (true, true) => ", opens maximised and fullscreen",
+                (true, false) => ", opens maximised",
+                (false, true) => ", opens fullscreen",
+                (false, false) => "",
+            },
+            match (starts_iconic, asks.minimize) {
+                (true, _) => ", starts iconic",
+                (false, true) => ", starts hidden (_NET_WM_STATE_HIDDEN)",
+                (false, false) => "",
+            },
             if no_input {
                 ", takes no keyboard input"
             } else {
@@ -3558,9 +3671,13 @@ impl State {
             maximized: false,
             fullscreen: false,
             tiled: false,
-            // what the client declared stands (`wmstate::mapped`)
+            // what the client declared stands, and what was asked at map is
+            // taken as accepted until the compositor answers (`wmstate::mapped`)
             wm: wmstate::mapped(pre_map),
             property: wmstate::Property::default(),
+            at_map: Some(asks),
+            first_size: false,
+            own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
             p1_grouped: grouped,
             p1_waiting: waiting,
             p2_moves: 0,
@@ -3602,6 +3719,14 @@ impl State {
         // (over the client's pre-map atoms) even when sync_flags had nothing
         // to tell
         self.publish_state(w);
+        // and the window is managed: ICCCM WM_STATE Normal, as mutter sets it
+        // at manage (a client that waits for a window manager sees one)
+        if self.wm_announced
+            && let Ok(c) = set_wm_state(&self.x, w, &self.atoms, wmstate::Icccm::Normal)
+        {
+            // (the window may be gone again already)
+            c.ignore_error();
+        }
         Ok(())
     }
 
@@ -3908,6 +4033,9 @@ impl State {
                 tiled: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
+                at_map: None,
+                first_size: false,
+                own_size: None,
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -4068,20 +4196,16 @@ impl State {
             Event::UnmapNotify(e) if e.event == self.root => {
                 // the client withdrew its window: the window manager's state
                 // goes with it, so the next map starts from what the client
-                // writes then, as mutter cleans it off at withdraw
-                // (x11/window-x11.c:605-617)
+                // writes then, and WM_STATE says Withdrawn, as mutter does at
+                // withdraw (`withdraw`)
                 let withdrawn = self.wm_announced
                     && self
                         .windows
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
                 self.hide(e.window, qh);
-                // a destroy unmaps too, and the window may be gone by now:
-                // its BadWindow means nothing
-                if withdrawn
-                    && let Ok(c) = self.x.delete_property(e.window, self.atoms.net_wm_state)
-                {
-                    c.ignore_error();
+                if withdrawn {
+                    withdraw(&self.x, e.window, &self.atoms);
                 }
             }
             Event::DestroyNotify(e) => {
@@ -4291,11 +4415,27 @@ impl State {
             if self.windows.get(&w).is_some_and(|s| s.present.is_some()) {
                 continue;
             }
+            // the first restore of a window that opened maximised or
+            // fullscreen: the client's own size (`restore_size`)
+            let own = self.windows.get(&w).and_then(|s| {
+                let (max, full) = self
+                    .states
+                    .iter()
+                    .find(|(x, ..)| *x == w)
+                    .map(|(_, t)| (t.maximized, t.fullscreen))?;
+                let restoring = (s.maximized || s.fullscreen) && !max && !full;
+                restore_size(
+                    s.own_size.filter(|_| restoring),
+                    (width, height),
+                    (s.width, s.height),
+                )
+            });
             if let Some(s) = self.windows.get(&w)
-                && width > 0
-                && height > 0
-                && (width as u16, height as u16) != (s.width, s.height)
-                && frame_bytes(width as u16, height as u16).is_some()
+                && (own.is_some()
+                    || (width > 0
+                        && height > 0
+                        && (width as u16, height as u16) != (s.width, s.height)
+                        && frame_bytes(width as u16, height as u16).is_some()))
             {
                 let synced = self.synced_toplevel(w);
                 // the configure is a window-geometry size; a normally framed
@@ -4339,6 +4479,12 @@ impl State {
                 } else {
                     (width, height)
                 };
+                let (gw, gh) = own.map_or((gw, gh), |(ow, oh)| {
+                    crate::log!(
+                        "-showwindows: {w:#x} is restored for the first time since it opened maximised or fullscreen: its own size, {ow}x{oh}"
+                    );
+                    (i32::from(ow), i32::from(oh))
+                });
                 crate::vlog!(
                     "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
                     s.frame
@@ -4351,9 +4497,28 @@ impl State {
                     (gw as u32, gh as u32)
                 };
                 let at = s.at;
+                let first_frame = s.frames == 0 && matches!(s.role, Role::Toplevel(_));
                 let cookie = self
                     .x
                     .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih));
+                // the first configure gave the window its size (it opens
+                // maximised or fullscreen): its first frame waits for the X
+                // window to have it. The geometry's reply comes after the
+                // server did the configure, so the ConfigureNotify (if the
+                // size changed) is in the event queue by then
+                if first_frame
+                    && let Ok(g) = self.x.get_geometry(w).map(|c| c.reply())
+                    && let Ok(g) = g
+                {
+                    crate::vlog!(
+                        "-showwindows: {w:#x}'s first frame waits for its configured size ({}x{} now)",
+                        g.width,
+                        g.height
+                    );
+                    if let Some(s) = self.windows.get_mut(&w) {
+                        s.first_size = true;
+                    }
+                }
                 // the desktop's resize: its notification is not the client's
                 // (unless a move of the client's waits to go out: then the
                 // notification carries that move to the desktop, size and all)
@@ -4458,12 +4623,44 @@ impl State {
                     sync.geo.settle(w, expected, Instant::now());
                 }
             }
-            if changed && let Some(s) = self.windows.get_mut(&w) {
-                // xdg-shell maximises both axes
-                (s.wm.max_horz, s.wm.max_vert) = (maximized, maximized);
-                s.wm.fullscreen = fullscreen;
+            // the window manager's state follows the compositor's; its first
+            // configure answers what was asked at map, either way
+            let answered = self.windows.get_mut(&w).and_then(|s| s.at_map.take());
+            // once the window is neither maximised nor fullscreen the
+            // desktop knows a size of its own (`restore_size`)
+            if !maximized
+                && !fullscreen
+                && let Some(s) = self.windows.get_mut(&w)
+            {
+                s.own_size = None;
             }
-            if changed || focus_changed {
+            if let Some(s) = self.windows.get_mut(&w) {
+                wmstate::configured(
+                    &mut s.wm,
+                    answered.is_some(),
+                    changed,
+                    maximized,
+                    fullscreen,
+                );
+            }
+            if let Some(asked) = answered
+                && ((asked.maximize && !maximized) || (asked.fullscreen && !fullscreen))
+            {
+                crate::log!(
+                    "-showwindows: {w:#x} asked before its map to be{}{}: the desktop did not carry it out",
+                    if asked.maximize && !maximized {
+                        " maximised"
+                    } else {
+                        ""
+                    },
+                    if asked.fullscreen && !fullscreen {
+                        " fullscreen"
+                    } else {
+                        ""
+                    }
+                );
+            }
+            if changed || focus_changed || answered.is_some() {
                 self.publish_state(w);
             }
             if changed {
@@ -4594,6 +4791,27 @@ impl State {
         logical_x(w, h, self.scale())
     }
 
+    /// The first frames that waited for their X window's configured size
+    /// (`Shown::first_size`) go now: the X events queued before the
+    /// geometry replies are worked, so each window's size is the server's.
+    fn first_frames_sized(&mut self) {
+        let waited: Vec<Window> = self
+            .windows
+            .iter_mut()
+            .filter_map(|(w, s)| std::mem::take(&mut s.first_size).then_some(*w))
+            .collect();
+        for w in waited {
+            if let Some(s) = self.windows.get(&w) {
+                crate::vlog!(
+                    "-showwindows: {w:#x}'s first frame at its configured size, {}x{}",
+                    s.width,
+                    s.height
+                );
+            }
+            self.paint(w);
+        }
+    }
+
     /// Copies the window's current contents into a free buffer and commits
     /// it, if it changed, the surface is configured and a buffer is free.
     fn paint(&mut self, w: Window) {
@@ -4612,6 +4830,15 @@ impl State {
             && s.frames == 0
             && let Some(p) = s.parent
             && self.windows.get(&p).is_some_and(|p| p.frames == 0)
+        {
+            return Ok(());
+        }
+        // a first frame that waits for the size the first configure gave the
+        // X window (`Shown::first_size`)
+        if self
+            .windows
+            .get(&w)
+            .is_some_and(|s| s.frames == 0 && s.first_size)
         {
             return Ok(());
         }
@@ -7515,6 +7742,9 @@ impl State {
                 tiled: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
+                at_map: None,
+                first_size: false,
+                own_size: None,
                 p1_grouped: false,
                 p1_waiting: false,
                 p2_moves: 0,
@@ -8906,6 +9136,132 @@ mod tests {
         assert!(!super::sync_turned_off(Some("auto")));
         assert!(!super::sync_turned_off(Some("")));
         assert!(!super::sync_turned_off(None));
+    }
+
+    #[test]
+    fn a_window_that_opened_maximised_is_restored_to_its_clients_own_size() {
+        use super::restore_size;
+        let own = Some((220, 140));
+        // mutter 50.1: the restore configure repeats the maximised size (the
+        // desktop never had another size for the window)
+        assert_eq!(restore_size(own, (1280, 688), (1280, 688)), own);
+        // "the client decides"
+        assert_eq!(restore_size(own, (0, 0), (1280, 688)), own);
+        assert_eq!(restore_size(own, (0, 688), (1280, 688)), own);
+        // a size of the compositor's own choice is followed
+        assert_eq!(restore_size(own, (640, 480), (1280, 688)), None);
+        // already the client's size: nothing to do
+        assert_eq!(restore_size(own, (220, 140), (220, 140)), None);
+        // any other window, or a later restore (the desktop knows a size of
+        // its own by then): the configure is followed
+        assert_eq!(restore_size(None, (1280, 688), (1280, 688)), None);
+        assert_eq!(restore_size(None, (0, 0), (1280, 688)), None);
+        // never a size that cannot be shown
+        assert_eq!(
+            restore_size(Some((u16::MAX, u16::MAX)), (0, 0), (1280, 688)),
+            None
+        );
+    }
+
+    #[test]
+    fn wm_state_is_normal_while_shown_and_withdrawn_once_the_client_withdrew() {
+        use x11rb::protocol::xproto::{AtomEnum, CreateWindowAux};
+        let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let x = xvfb.connect();
+        let atom = |n: &[u8]| x.intern_atom(false, n).unwrap().reply().unwrap().atom;
+        let a = super::Atoms {
+            wm_state: atom(b"WM_STATE"),
+            net_wm_state: atom(b"_NET_WM_STATE"),
+            net_wm_desktop: atom(b"_NET_WM_DESKTOP"),
+            net_wm_fullscreen_monitors: atom(b"_NET_WM_FULLSCREEN_MONITORS"),
+            ..Default::default()
+        };
+        let root = x.setup().roots[0].root;
+        let w = x.generate_id().unwrap();
+        x.create_window(
+            0,
+            w,
+            root,
+            0,
+            0,
+            100,
+            100,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        // what a client reads back, as from mutter: type WM_STATE, format
+        // 32, [state, None]
+        let read = |p: u32| {
+            let r = x
+                .get_property(false, w, p, AtomEnum::ANY, 0, 16)
+                .unwrap()
+                .reply()
+                .unwrap();
+            (
+                r.type_,
+                r.format,
+                r.value32().map(|v| v.collect::<Vec<u32>>()),
+            )
+        };
+        super::set_wm_state(&x, w, &a, wmstate::Icccm::Normal)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(read(a.wm_state), (a.wm_state, 32, Some(vec![1, 0])));
+        // the state the window manager keeps on the window, as a client
+        // that wrote it before map (or the bridge) left it
+        x.change_property32(
+            PropMode::REPLACE,
+            w,
+            a.net_wm_state,
+            AtomEnum::ATOM,
+            &[a.wm_state],
+        )
+        .unwrap();
+        x.change_property32(
+            PropMode::REPLACE,
+            w,
+            a.net_wm_desktop,
+            AtomEnum::CARDINAL,
+            &[2],
+        )
+        .unwrap();
+        x.change_property32(
+            PropMode::REPLACE,
+            w,
+            a.net_wm_fullscreen_monitors,
+            AtomEnum::CARDINAL,
+            &[0, 0, 0, 0],
+        )
+        .unwrap();
+        // the client withdraws it: the state goes, WM_STATE says Withdrawn
+        super::withdraw(&x, w, &a);
+        let none = (x11rb::NONE, 0, None);
+        assert_eq!(read(a.net_wm_state), none);
+        assert_eq!(read(a.net_wm_desktop), none);
+        assert_eq!(read(a.net_wm_fullscreen_monitors), none);
+        assert_eq!(read(a.wm_state), (a.wm_state, 32, Some(vec![0, 0])));
+        // mapped again: Normal again
+        super::set_wm_state(&x, w, &a, wmstate::Icccm::Normal)
+            .unwrap()
+            .check()
+            .unwrap();
+        assert_eq!(read(a.wm_state), (a.wm_state, 32, Some(vec![1, 0])));
+        // a destroy unmaps too: withdrawing a window that is gone raises no
+        // error on the connection (each BadWindow is the window's, ignored)
+        x.destroy_window(w).unwrap().check().unwrap();
+        super::withdraw(&x, w, &a);
+        x.get_input_focus().unwrap().reply().unwrap();
+        assert!(
+            x.poll_for_event().unwrap().is_none(),
+            "an X error from withdrawing a window that is gone"
+        );
     }
 
     #[test]

@@ -4359,13 +4359,14 @@ mod tests {
 
     /// A real Xvfb, for the tests that need the X server's own behaviour;
     /// None where there is none (GitHub's runners), and the test is skipped.
-    struct TestXvfb {
+    /// The engine modules' tests use it too.
+    pub(super) struct TestXvfb {
         child: std::process::Child,
         display: String,
     }
 
     impl TestXvfb {
-        fn start() -> Option<TestXvfb> {
+        pub(super) fn start() -> Option<TestXvfb> {
             use std::io::BufRead;
             let child = {
                 let _spawning = SPAWNING
@@ -4390,7 +4391,7 @@ mod tests {
             Some(x)
         }
 
-        fn connect(&self) -> x11rb::rust_connection::RustConnection {
+        pub(super) fn connect(&self) -> x11rb::rust_connection::RustConnection {
             x11rb::rust_connection::RustConnection::connect(Some(&self.display))
                 .expect("connect to the test Xvfb")
                 .0

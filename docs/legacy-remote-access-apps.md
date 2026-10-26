@@ -107,7 +107,7 @@ On the real bus the session reads `wayland` and an empty display. Through the pr
 
 ## 3. The WM_STATE helper
 
-TeamViewer refuses to capture until its own windows on `:20` look managed by a window manager. The helper sets `WM_STATE` on the top-level windows of `:20`.
+TeamViewer refuses to capture until its own windows on `:20` look managed by a window manager. The helper sets `WM_STATE` on the top-level windows of `:20`. (A display that shows its windows on the desktop, `-showwindows`, has the bridge as its window manager, which sets `WM_STATE` itself; the helper is for the mirror display this page sets up.)
 
 ```sh
 mkdir -p ~/.local/lib/xwlbridge-contrib ~/.config/systemd/user

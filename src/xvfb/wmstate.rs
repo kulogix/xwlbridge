@@ -18,15 +18,27 @@
 //! - when the client withdraws the window the property is deleted, so its
 //!   next map starts afresh.
 //!
+//! What the client asked for before map that the compositor carries out is
+//! asked for before the window's first commit ([`at_map`], winstate audit
+//! W9a), so the desktop opens the window maximised, fullscreen or (after its
+//! first frame) minimised, as mutter applies the pre-map state at manage
+//! time: the window's first frame on the desktop is already in that state.
+//! The compositor's first configure is its answer ([`configured`]).
+//!
+//! ICCCM's `WM_STATE` ([`wm_state`]) is the window manager's too: Normal
+//! from the map, Withdrawn when the client withdraws the window, as mutter
+//! writes it (Iconic is not written yet: the desktop does not tell the
+//! bridge when a window it minimised comes back).
+//!
 //! What the desktop does not carry out for a window is not published
 //! ([`Carried`]): the property says what the desktop does with the window,
 //! not only what the client wished, with three exceptions: demands-attention
 //! is what the desktop was told (mutter decides it, and the desktop does not
 //! report it yet), a modal asked for after map is kept as declared, and a
-//! pre-map fullscreen is kept as an accepted request ([`mapped`]). A client
-//! that wrote
-//! `_NET_WM_STATE_MAXIMIZED_*` before map no longer reads "maximised" back
-//! while its window is shown normal-sized (GTK 3's restore button), and
+//! pre-map maximise and fullscreen are kept as accepted requests from the map
+//! until the compositor answers them ([`mapped`]). A client that wrote
+//! `_NET_WM_STATE_MAXIMIZED_*` before map reads "maximised" back only while
+//! the desktop has its window maximised (GTK 3's restore button), and
 //! `_NET_WM_STATE_FOCUSED` follows the desktop's keyboard focus (GTK 3's
 //! `:backdrop`).
 //!
@@ -39,6 +51,10 @@
 //! - `_NET_WM_STATE_SHADED` is dropped: mutter 50.1 has no shading (D13).
 //! - A TOGGLE of ABOVE tests demands-attention, as mutter's does (D8,
 //!   settled native).
+//! - A pre-map maximise on one axis only is not carried out at map: mutter
+//!   maximises that axis alone, xdg-shell maximises both, so the window
+//!   opens normal-sized rather than larger than asked (one-axis maximise is
+//!   the window extension's, winstate audit W9c).
 
 /// The atoms of `_NET_WM_STATE` the window manager knows (mutter's
 /// `atomnames.h` has these twelve, and neither `_STAYS_ON_TOP` nor
@@ -141,24 +157,97 @@ pub fn initial(atoms: &[u32], a: &StateAtoms) -> WinState {
     s
 }
 
+/// What the bridge asks the compositor for at map, from the client's pre-map
+/// state ([`initial`]): mutter applies a pre-map maximise and fullscreen at
+/// manage time (window-props.c:819-855) and minimises a pre-map HIDDEN window
+/// after placement (`minimize_after_placement`, constraints.c:660-666).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AtMap {
+    /// `xdg_toplevel.set_maximized` before the first commit: both axes were
+    /// asked (xdg-shell maximises both; one axis is not carried out at map).
+    pub maximize: bool,
+    /// `xdg_toplevel.set_fullscreen` before the first commit.
+    pub fullscreen: bool,
+    /// `xdg_toplevel.set_minimized` once the first frame is up (as
+    /// `WM_HINTS` IconicState is).
+    pub minimize: bool,
+}
+
+/// What to ask the compositor for at map (see [`AtMap`]). xdg-shell allows
+/// `set_maximized` and `set_fullscreen` before the initial commit, so the
+/// first configure already carries the state and the window never shows a
+/// normal-sized frame; a minimise needs a mapped window, so it waits for the
+/// first frame.
+pub fn at_map(pre_map: &WinState) -> AtMap {
+    AtMap {
+        maximize: pre_map.max_horz && pre_map.max_vert,
+        fullscreen: pre_map.fullscreen,
+        minimize: pre_map.hidden,
+    }
+}
+
 /// The window manager's state when the window is mapped, from the client's
 /// pre-map state ([`initial`]). What the client declared stands: modal,
 /// keep-above, attention, and the requests nothing carries out yet. A
-/// pre-map fullscreen is taken as accepted, as a fullscreen request is
-/// ([`request`]'s callers set it at once): SDL 2 maps a fullscreen window
-/// with the atom, changes the X mode, and only then asks, and the bridge's
-/// mode emulation looks for the atom when the mode changes. Maximised and
-/// minimised are what the compositor reports: the window opens
-/// normal-sized and shown (mutter applies both at manage; the bridge does
-/// not apply them at map yet), and unfocused until the desktop focuses it.
+/// pre-map maximise (both axes) and fullscreen are asked of the compositor
+/// before the first commit ([`at_map`]) and taken as accepted, as mutter has
+/// them at manage and as a fullscreen request after map is ([`request`]'s
+/// callers set it at once): the client never reads its own maximise back as
+/// undone, and SDL 2, which maps a fullscreen window with the atom, changes
+/// the X mode, and only then asks, has the atom the bridge's mode emulation
+/// looks for. The compositor's first configure then decides
+/// ([`configured`]). A maximise on one axis is not carried out, and a
+/// minimise is the compositor's to report: the window opens normal-sized on
+/// that axis, shown, and unfocused until the desktop focuses it.
 pub fn mapped(pre_map: WinState) -> WinState {
+    let max = at_map(&pre_map).maximize;
     WinState {
-        max_horz: false,
-        max_vert: false,
+        max_horz: max,
+        max_vert: max,
         hidden: false,
         focused: false,
         ..pre_map
     }
+}
+
+/// Takes the compositor's maximised and fullscreen state from an
+/// xdg_toplevel configure (`maximized`, `fullscreen`) into `s`. `first`: the
+/// compositor's first configure of the window, its answer to what was asked
+/// at map ([`at_map`]): it decides either way, so a maximise or fullscreen
+/// the compositor did not carry out leaves the property. Later configures
+/// change `s` only when the compositor's state changed (`changed`): a
+/// request after map is accepted at once, and a configure sent before the
+/// compositor took it must not undo it. xdg-shell maximises both axes.
+pub fn configured(s: &mut WinState, first: bool, changed: bool, maximized: bool, fullscreen: bool) {
+    if first || changed {
+        s.max_horz = maximized;
+        s.max_vert = maximized;
+        s.fullscreen = fullscreen;
+    }
+}
+
+/// ICCCM's window states (4.1.3.1, `WM_STATE`'s first field) that the
+/// bridge writes. IconicState (3), which mutter writes while a window is
+/// minimised or on another workspace, needs the desktop to report both
+/// ways (winstate audit W7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icccm {
+    Withdrawn,
+    Normal,
+}
+
+/// ICCCM `WM_STATE` for `state`, as mutter writes it
+/// (`set_wm_state_on_xwindow`, x11/window-x11.c:3662-3680): the state, then
+/// the icon window, None (mutter has no icon windows). Type `WM_STATE`,
+/// format 32. The window manager writes Normal when it manages a window
+/// (core/window.c:1447) and Withdrawn when the client withdraws it
+/// (window-x11.c:621, after deleting the state it keeps).
+pub fn wm_state(state: Icccm) -> [u32; 2] {
+    let v = match state {
+        Icccm::Withdrawn => 0,
+        Icccm::Normal => 1,
+    };
+    [v, 0]
 }
 
 /// What a `_NET_WM_STATE` client message asks for that the compositor
@@ -689,18 +778,127 @@ mod tests {
     }
 
     #[test]
-    fn a_maximised_before_show_window_shown_normal_sized_says_so() {
-        // GTK 3's gtk_window_maximize() and Qt's showMaximized() write both
-        // MAXIMIZED atoms before map. Until the bridge honours them at map,
-        // the window is shown normal-sized, and the published property must
-        // say so (the client's restore button, CSD shadows and resize
-        // edges follow it): the first write replaces them with nothing
+    fn a_pre_map_maximise_and_fullscreen_are_asked_before_the_first_commit() {
+        // mutter applies them at manage (window-props.c:819-855): the
+        // bridge asks the compositor before the window's first commit
+        let ask = |atoms: &[u32]| at_map(&initial(atoms, &A));
+        // GTK 3's gtk_window_maximize() and Qt's showMaximized() before
+        // show write both axes
+        assert_eq!(
+            ask(&[4, 5]),
+            AtMap {
+                maximize: true,
+                ..AtMap::default()
+            }
+        );
+        // one axis: mutter maximises that axis alone, xdg-shell both; not
+        // carried out at map (the window extension's, W9c)
+        assert_eq!(ask(&[4]), AtMap::default());
+        assert_eq!(ask(&[5]), AtMap::default());
+        // SDL 2's fullscreen game
+        assert_eq!(
+            ask(&[6]),
+            AtMap {
+                fullscreen: true,
+                ..AtMap::default()
+            }
+        );
+        // HIDDEN: minimised after placement (minimize_after_placement)
+        assert_eq!(
+            ask(&[7]),
+            AtMap {
+                minimize: true,
+                ..AtMap::default()
+            }
+        );
+        // all three: maximised under the fullscreen, as mutter keeps both
+        assert_eq!(
+            ask(&[5, 6, 7, 4]),
+            AtMap {
+                maximize: true,
+                fullscreen: true,
+                minimize: true
+            }
+        );
+        // nothing the compositor carries out: nothing asked
+        for atom in [1, 2, 3, 8, 9, 10, 11, 12, STAYS_ON_TOP, SHADED, 0] {
+            assert_eq!(ask(&[atom]), AtMap::default(), "atom {atom}");
+        }
+        assert_eq!(ask(&[]), AtMap::default());
+    }
+
+    #[test]
+    fn a_maximised_before_show_window_reads_maximised_from_the_map_on() {
+        // asked before the first commit and taken as accepted, as mutter's
+        // property has it from manage on: the first write keeps both axes,
+        // so GTK 3 and Qt never read their own maximise as undone
         let shown = mapped(initial(&[4, 5], &A));
-        assert!(!shown.max_horz && !shown.max_vert);
+        assert!(shown.max_horz && shown.max_vert);
         let mut p = Property::default();
         assert_eq!(
             p.write(net_wm_state(&shown.published(Carried::default()), &A)),
-            Some(vec![])
+            Some(vec![4, 5])
+        );
+        // one axis is not carried out: the window opens normal-sized, and
+        // the property says so
+        for atoms in [[4], [5]] {
+            let shown = mapped(initial(&atoms, &A));
+            assert!(!shown.max_horz && !shown.max_vert, "{atoms:?}");
+            assert_eq!(
+                net_wm_state(&shown.published(Carried::default()), &A),
+                Vec::<u32>::new()
+            );
+        }
+    }
+
+    #[test]
+    fn the_compositors_first_configure_answers_what_was_asked_at_map() {
+        let asked = mapped(initial(&[4, 5, 6], &A));
+        // the desktop carried both out (mutter does)
+        let mut s = asked;
+        configured(&mut s, true, true, true, true);
+        assert!(s.max_horz && s.max_vert && s.fullscreen);
+        // a desktop that did not: out of the state, so out of the property,
+        // although the state did not change from the bridge's record (which
+        // starts normal-sized)
+        let mut s = asked;
+        configured(&mut s, true, false, false, false);
+        assert!(!s.max_horz && !s.max_vert && !s.fullscreen);
+        assert!(net_wm_state(&s.published(Carried::default()), &A).is_empty());
+        // maximised only (the fullscreen not carried out)
+        let mut s = asked;
+        configured(&mut s, true, true, true, false);
+        assert!(s.max_horz && s.max_vert && !s.fullscreen);
+        // nothing asked, and the desktop maximises the window by itself (a
+        // window as large as the work area): the property says so
+        let mut s = mapped(WinState::default());
+        configured(&mut s, true, true, true, false);
+        assert!(s.max_horz && s.max_vert && !s.fullscreen);
+        // after the first: a configure that does not change the
+        // compositor's state does not undo a request accepted at once (a
+        // fullscreen request, before the compositor configured it)
+        let mut s = WinState {
+            fullscreen: true,
+            ..WinState::default()
+        };
+        configured(&mut s, false, false, false, false);
+        assert!(s.fullscreen);
+        // ... and one that does is taken
+        configured(&mut s, false, true, true, false);
+        assert!(s.max_horz && s.max_vert && !s.fullscreen);
+        // the rest of the state is the window manager's, never the
+        // configure's
+        let mut s = mapped(initial(&[1, 8, 10, 11], &A));
+        let before = s;
+        configured(&mut s, true, true, true, true);
+        assert_eq!(
+            s,
+            WinState {
+                max_horz: true,
+                max_vert: true,
+                fullscreen: true,
+                ..before
+            }
         );
     }
 
@@ -712,11 +910,22 @@ mod tests {
         // declared, kept: modal, skip-*, keep-above/below, attention, sticky
         assert!(m.modal && m.skip_pager && m.skip_taskbar && m.above && m.below);
         assert!(m.attention && m.sticky);
-        // a fullscreen request is accepted at once, as after map (SDL 2's
-        // fullscreen games change the X mode before they ask)
-        assert!(m.fullscreen);
-        // the compositor's to report: normal-sized, shown, not focused
-        assert!(!m.max_horz && !m.max_vert && !m.hidden && !m.focused);
+        // asked of the compositor before the first commit, and taken as
+        // accepted until its first configure: maximised (both axes) and
+        // fullscreen (SDL 2's fullscreen games change the X mode before they
+        // ask)
+        assert!(m.max_horz && m.max_vert && m.fullscreen);
+        // the compositor's to report: shown (a pre-map HIDDEN is minimised
+        // after the first frame), not focused
+        assert!(!m.hidden && !m.focused);
         assert_eq!(mapped(WinState::default()), WinState::default());
+    }
+
+    #[test]
+    fn wm_state_is_written_as_mutter_writes_it() {
+        // ICCCM 4.1.3.1: WithdrawnState 0, NormalState 1, then the icon
+        // window, None (set_wm_state_on_xwindow, x11/window-x11.c:3662-3680)
+        assert_eq!(wm_state(Icccm::Normal), [1, 0]);
+        assert_eq!(wm_state(Icccm::Withdrawn), [0, 0]);
     }
 }
