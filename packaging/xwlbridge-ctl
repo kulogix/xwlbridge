@@ -453,12 +453,13 @@ cmd_run() {
   cfg_load
   build_command; local rc=$?
   [ $rc -eq 0 ] || die "$rc" "$ERR"
-  local others=""
+  local others="" ol=()
   [ "$MODE" = display ] || others=$(other_usermode_servers)
   if [ -n "$others" ]; then
     # EX_TEMPFAIL: the service retries (back-off up to 2 min) and takes over once it is gone
     say "another RealVNC Server in user mode is already running for $(id -un); RealVNC allows one per user. Stop it (this service then starts by itself):"
-    describe_pids $others | while IFS= read -r l; do say "  $l"; done
+    mapfile -t ol <<<"$others"   # one pid (or "?") per line, never word-split: "?" is also a glob
+    describe_pids "${ol[@]}" | while IFS= read -r l; do say "  $l"; done
     exit 75
   fi
   local n; for n in "${NOTES[@]}"; do say "$n"; done
@@ -939,20 +940,21 @@ cmd_doctor() {
     fi
   fi
 
-  local others o byhand="" foreign=""
+  local others o byhand=() foreign=()
   others=$(other_usermode_servers)
   [ "$others" = "?" ] && [ "$(t5 systemctl --user is-active "$UNIT" 2>/dev/null)" = active ] && others=""
-  for o in $others; do
+  while IFS= read -r o; do   # one pid (or "?") per line, never word-split: "?" is also a glob
+    [ -n "$o" ] || continue
     # under a bridge started by hand (xwlbridge-ctl run / xwlbridge ... in a terminal), or something else
-    if [ "$o" != "?" ] && [ "$(cat "/proc/$(awk '{print $4}' "/proc/$o/stat" 2>/dev/null)/comm" 2>/dev/null)" = xwlbridge ]; then byhand+="$o "; else foreign+="$o "; fi
-  done
-  if [ -n "$foreign" ]; then
+    if [ "$o" != "?" ] && [ "$(cat "/proc/$(awk '{print $4}' "/proc/$o/stat" 2>/dev/null)/comm" 2>/dev/null)" = xwlbridge ]; then byhand+=("$o"); else foreign+=("$o"); fi
+  done <<<"$others"
+  if [ ${#foreign[@]} -gt 0 ]; then
     report fail realvnc.other_server "another RealVNC Server in user mode runs for $(id -un), outside $UNIT; RealVNC allows one per user" \
-      "$(describe_pids $foreign)" "Stop it; $UNIT then starts within 2 minutes, or: $PROG restart"
+      "$(describe_pids "${foreign[@]}")" "Stop it; $UNIT then starts within 2 minutes, or: $PROG restart"
   fi
-  if [ -n "$byhand" ]; then
+  if [ ${#byhand[@]} -gt 0 ]; then
     report warn realvnc.other_server "RealVNC Server runs under a bridge started by hand (not $UNIT); while it runs, the service cannot start (one user-mode server per user)" \
-      "$(describe_pids $byhand)"
+      "$(describe_pids "${byhand[@]}")"
   fi
   if [ -f /usr/share/applications/realvnc-vncserver-service.desktop ]; then
     report info realvnc.app_entry "RealVNC's own app-grid entry \"VNC Server\" starts its service-mode server (no use on Wayland); use \"VNC Server (Wayland desktop)\" or: $PROG show"
@@ -1001,7 +1003,7 @@ cmd_doctor() {
     local who lpid
     who=$(grep -oE 'users:\(\("[^"]+' <<<"$l" | head -1 | sed 's/^users:(("//')
     lpid=$(grep -oE 'pid=[0-9]+' <<<"$l" | head -1 | cut -d= -f2)
-    if [ -n "$lpid" ] && [[ " $byhand " == *" $lpid "* ]]; then
+    if [ -n "$lpid" ] && [[ " ${byhand[*]} " == *" $lpid "* ]]; then
       report warn realvnc.port "port $port: served by the bridge started by hand (pid $lpid), not by $UNIT"
     elif [ "$port" = 5900 ] && [ "$sac" = active ] && { [ -z "$lpid" ] || [ "$who" = vncserver-x11-s ]; }; then
       :   # RealVNC's system service: reported above with the two choices

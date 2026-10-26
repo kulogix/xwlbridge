@@ -189,7 +189,10 @@ accepts nobody. Choose one:
 2. Keep it and serve your desktop on another port: `RfbPort=5901` in `~/.vnc/config.d/vncserver-x11`, then
    `vncserver-x11 -reload`. Viewers connect to `host::5901` (RealVNC Viewer syntax).
 
-`install.sh` chooses port 5901 by itself when 5900 is taken at install time (this was not exercised in the tests).
+`install.sh` chooses port 5901 by itself when 5900 is taken at install time. With `--port realvnc` (or when RealVNC's
+own settings set `RfbPort`) it keeps RealVNC's port; if that is in use, it says so and by whom (RealVNC's system
+service, another user's process, or the process `ss` shows) and still finishes the install: the service serves the port
+once it is free. Both cases are covered by `packaging/tests/test_ctl.sh`.
 GNOME's app grid shows RealVNC's **VNC Server** launcher, which starts the system service, not your user-mode server;
 use the tray icon, `xwlbridge-ctl show` or the **VNC Server (Wayland desktop)** entry that install.sh adds.
 
