@@ -38,6 +38,12 @@
 //! pointer for relative motion while the cursor is hidden and one is held
 //! (SDL2's relative mouse mode; GTK 4's XI2 grabs have no confine-to and do
 //! not count), see [`confining_grab`].
+//!
+//! And what the clients ask of the window manager (grabs, warps, client
+//! messages, cursor hiding, screen-saver suspension), with the replies to
+//! their grabs, as facts for the -showwindows thread: see
+//! [`wmfacts`](super::wmfacts). It is all one context ([`ranges`]), whose
+//! shape Xorg's limits decide ([`xorg_intervals`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -51,6 +57,12 @@ use x11rb::rust_connection::RustConnection;
 
 use super::attrib::{self, Class, Fake, Ledger, Rules, Who};
 use super::motion::{Motion, MotionLog};
+use super::wmfacts::{
+    self, CHANGE_ACTIVE_POINTER_GRAB, FORCE_SCREEN_SAVER, GRAB_BUTTON, GRAB_KEYBOARD, GRAB_POINTER,
+    SCREEN_SAVER_SUSPEND, SEND_EVENT, UNGRAB_KEY, UNGRAB_POINTER, WARP_POINTER, XFIXES_HIDE_CURSOR,
+    XFIXES_SHOW_CURSOR, XI_GRAB_DEVICE, XI_PASSIVE_GRAB_DEVICE, XI_PASSIVE_UNGRAB_DEVICE,
+    XI_UNGRAB_DEVICE, XI_WARP_POINTER,
+};
 use crate::bridge::input::{
     BUTTON_PRESS, BUTTON_RELEASE, InputPolicy, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY, ONE_SHOT,
     linger_due,
@@ -64,15 +76,13 @@ const GET_IMAGE: u8 = 73;
 const SHM_GET_IMAGE: u8 = 4;
 /// The core NoOperation request: the agent's marker (see `attrib`).
 const NO_OPERATION: u8 = 127;
-/// The core requests that take (`GrabPointer`) and end (`UngrabPointer`) a
-/// client's pointer grab.
-const GRAB_POINTER: u8 = 26;
-const UNGRAB_POINTER: u8 = 27;
 
 /// RECORD's reply categories (the protocol numbers them; x11rb has no names).
-const FROM_CLIENT: u8 = 1;
-const CLIENT_STARTED: u8 = 2;
-const CLIENT_DIED: u8 = 3;
+pub(super) const FROM_SERVER: u8 = 0;
+pub(super) const FROM_CLIENT: u8 = 1;
+pub(super) const CLIENT_STARTED: u8 = 2;
+pub(super) const CLIENT_DIED: u8 = 3;
+pub(super) const START_OF_DATA: u8 = 4;
 
 /// An input event to inject to undo what a departed client left held:
 /// (`KEY_RELEASE` or `BUTTON_RELEASE`, keycode or button).
@@ -414,107 +424,12 @@ pub fn run(
 ) -> Result<(), super::AnyError> {
     // what a RECORD thread of ours saw before, or a dead one left behind
     clear_grabs();
-    let xtest = conn
-        .extension_information(x11rb::protocol::xtest::X11_EXTENSION_NAME)?
-        .ok_or("no XTEST")?
-        .major_opcode;
-    // without MIT-SHM (Xvfb -noshm) there are no ShmGetImage requests to see
-    let shm = conn
-        .extension_information(x11rb::protocol::shm::X11_EXTENSION_NAME)?
-        .map(|e| e.major_opcode);
+    let ext = Extensions::of(&conn)?;
+    let (xtest, shm) = (ext.xtest, ext.shm);
     conn.extension_information(record::X11_EXTENSION_NAME)?
         .ok_or("no RECORD extension")?;
     record::query_version(&conn, 1, 13)?.reply()?;
-    let none8 = Range8 { first: 0, last: 0 };
-    let none_ext = ExtRange {
-        major: none8,
-        minor: Range16 { first: 0, last: 0 },
-    };
-    let range = Range {
-        // the agent's markers
-        core_requests: Range8 {
-            first: NO_OPERATION,
-            last: NO_OPERATION,
-        },
-        core_replies: none8,
-        ext_requests: ExtRange {
-            major: Range8 {
-                first: xtest,
-                last: xtest,
-            },
-            minor: Range16 {
-                first: FAKE_INPUT.into(),
-                last: FAKE_INPUT.into(),
-            },
-        },
-        ext_replies: none_ext,
-        delivered_events: none8,
-        device_events: none8,
-        errors: none8,
-        // classify each client while it is surely still there, and start
-        // capture for one that connects while it is stopped (-coldconnect)
-        client_started: true,
-        client_died: true,
-    };
-    let reads_of = |core: Range8, ext: Option<u8>, minor: u8| Range {
-        core_requests: core,
-        ext_requests: match ext {
-            Some(major) => ExtRange {
-                major: Range8 {
-                    first: major,
-                    last: major,
-                },
-                minor: Range16 {
-                    first: minor.into(),
-                    last: minor.into(),
-                },
-            },
-            None => none_ext,
-        },
-        client_started: false,
-        client_died: false,
-        ..range
-    };
-    // whose pointer grabs confine (SDL2's relative mode): see `grab_confine`
-    let grabs = Range {
-        core_requests: Range8 {
-            first: GRAB_POINTER,
-            last: UNGRAB_POINTER,
-        },
-        ext_requests: none_ext,
-        client_started: false,
-        client_died: false,
-        ..range
-    };
-    // The ranges with core requests go first: Xorg (record.c,
-    // RecordConvertRangesToIntervals) sizes the one interval list core and
-    // extension requests share as twice the ranges from the first one with a
-    // core request on, and asserts (the server aborts) when the extension
-    // requests then overflow it, which XTest's range ahead of this one did.
-    // (All three ranges have core requests now: three core and two extension
-    // intervals, in a list sized for six.)
-    let ranges = [
-        reads_of(
-            Range8 {
-                first: GET_IMAGE,
-                last: GET_IMAGE,
-            },
-            shm,
-            SHM_GET_IMAGE,
-        ),
-        grabs,
-        range,
-    ];
-    let ctx = conn.generate_id()?;
-    // each request comes with the server time it was handled at
-    let header = record::HType::FROM_CLIENT_TIME;
-    conn.record_create_context(
-        ctx,
-        header.into(),
-        &[record::CS::ALL_CLIENTS.into()],
-        &ranges,
-    )?
-    .check()?;
+    let ctx = create_context(&conn, &ext)?;
     let agent_base = attrib.agent_base;
     let ledger = attrib.ledger.clone();
     let mut classifier = Classifier::new(attrib);
@@ -525,79 +440,99 @@ pub fn run(
     // their program; and the programs whose last such connection did nothing
     let mut prefetched: HashMap<u32, (String, Option<u32>)> = HashMap::new();
     let mut idle = IdlePrograms::default();
+    // what the clients ask of the window manager, for the -showwindows
+    // thread (read only while it takes them)
+    let mut facts = wmfacts::Reader::new(ext.wm, agent_base);
+    let mut live: Option<wmfacts::Live> = None;
     for reply in conn.record_enable_context(ctx)? {
         let r = match reply {
             Ok(r) => r,
             Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
+        if wmfacts::subscribed() {
+            facts.record(&r);
+            wmfacts::deliver(facts.take());
+        }
         match r.category {
+            // from here on every request is recorded
+            START_OF_DATA => {
+                live.get_or_insert_with(wmfacts::Live::start);
+            }
             // -showwindows: the desktop's input on shown windows, on its own master device
             FROM_CLIENT if super::reverse::is_reverse_client(r.xid_base) => {}
             FROM_CLIENT => {
                 // the client's own byte order; RECORD says whether it is not ours
                 let little = cfg!(target_endian = "little") != r.client_swapped;
                 let timed = r.element_header & u8::from(record::HType::FROM_CLIENT_TIME) != 0;
+                let sequenced =
+                    r.element_header & u8::from(record::HType::FROM_CLIENT_SEQUENCE) != 0;
                 let mut read_root = false;
                 let now = Instant::now();
-                for_each_request(&r.data, little, timed, |op, minor, body, time| {
-                    if op == xtest
-                        && minor == FAKE_INPUT
-                        && body.len() >= 2
-                        && fake_delay(body, little) != 0
-                    {
-                        // a delayed FakeInput: the server sleeps for `time` ms
-                        // and then runs the request again with no delay, which
-                        // RECORD reports again, in its real place among the
-                        // other clients' input; this first sight is no input
-                        // yet
-                    } else if op == xtest && minor == FAKE_INPUT && body.len() >= 2 {
-                        if injected.insert(r.xid_base)
-                            && let Some(who) = classifier.known.get(&r.xid_base)
+                for_each_request(
+                    &r.data,
+                    little,
+                    timed,
+                    sequenced,
+                    |op, minor, body, time, _| {
+                        if op == xtest
+                            && minor == FAKE_INPUT
+                            && body.len() >= 2
+                            && fake_delay(body, little) != 0
                         {
-                            idle.used(&who.program, who.pid);
-                        }
-                        lock(holds).input(r.xid_base, body[0], body[1], now);
-                        if let Some(m) = fake_motion(body, little) {
-                            motions.push(m);
-                        }
-                        let i16_at = |b: &[u8]| {
-                            (if little {
-                                u16::from_le_bytes([b[0], b[1]])
+                            // a delayed FakeInput: the server sleeps for `time` ms
+                            // and then runs the request again with no delay, which
+                            // RECORD reports again, in its real place among the
+                            // other clients' input; this first sight is no input
+                            // yet
+                        } else if op == xtest && minor == FAKE_INPUT && body.len() >= 2 {
+                            if injected.insert(r.xid_base)
+                                && let Some(who) = classifier.known.get(&r.xid_base)
+                            {
+                                idle.used(&who.program, who.pid);
+                            }
+                            lock(holds).input(r.xid_base, body[0], body[1], now);
+                            if let Some(m) = fake_motion(body, little) {
+                                motions.push(m);
+                            }
+                            let i16_at = |b: &[u8]| {
+                                (if little {
+                                    u16::from_le_bytes([b[0], b[1]])
+                                } else {
+                                    u16::from_be_bytes([b[0], b[1]])
+                                }) as i16
+                            };
+                            let (x, y) = if body.len() >= 24 {
+                                (i16_at(&body[20..]), i16_at(&body[22..]))
                             } else {
-                                u16::from_be_bytes([b[0], b[1]])
-                            }) as i16
-                        };
-                        let (x, y) = if body.len() >= 24 {
-                            (i16_at(&body[20..]), i16_at(&body[22..]))
-                        } else {
-                            (0, 0)
-                        };
-                        let who = classifier.who(r.xid_base);
-                        ledger.push(Fake {
-                            who,
-                            type_: body[0],
-                            detail: body[1],
-                            x,
-                            y,
-                            time,
-                        });
-                    } else if op == NO_OPERATION {
-                        if r.xid_base == agent_base {
-                            ledger.marker();
+                                (0, 0)
+                            };
+                            let who = classifier.who(r.xid_base);
+                            ledger.push(Fake {
+                                who,
+                                type_: body[0],
+                                detail: body[1],
+                                x,
+                                y,
+                                time,
+                            });
+                        } else if op == NO_OPERATION {
+                            if r.xid_base == agent_base {
+                                ledger.marker();
+                            }
+                        } else if op == UNGRAB_POINTER {
+                            grab_gone(&mut confines(), r.xid_base);
+                        } else if let Some(confine) = grab_confine(op, body, little) {
+                            grab_seen(&mut confines(), r.xid_base, confine);
+                        } else if r.xid_base != reads.agent_base
+                            && reads_pixels(op, minor, shm)
+                            && body.len() >= 4
+                            && u32_at(&body[..4], little) == reads.root
+                        {
+                            read_root = true;
                         }
-                    } else if op == UNGRAB_POINTER {
-                        grab_gone(&mut confines(), r.xid_base);
-                    } else if let Some(confine) = grab_confine(op, body, little) {
-                        grab_seen(&mut confines(), r.xid_base, confine);
-                    } else if r.xid_base != reads.agent_base
-                        && reads_pixels(op, minor, shm)
-                        && body.len() >= 4
-                        && u32_at(&body[..4], little) == reads.root
-                    {
-                        read_root = true;
-                    }
-                });
+                    },
+                );
                 if read_root {
                     if active.insert(r.xid_base)
                         && let Some(who) = classifier.known.get(&r.xid_base)
@@ -683,6 +618,242 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// The major opcodes of the extensions whose requests the context records.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Extensions {
+    pub xtest: u8,
+    /// Without MIT-SHM (Xvfb -noshm) there are no ShmGetImage requests to see.
+    pub shm: Option<u8>,
+    /// XInput, XFIXES and MIT-SCREEN-SAVER, for the window manager's facts.
+    pub wm: wmfacts::Majors,
+}
+
+impl Extensions {
+    /// The engine's, as `conn` finds them; XTEST is required.
+    pub(super) fn of(conn: &RustConnection) -> Result<Extensions, super::AnyError> {
+        let major = |name: &'static str| -> Result<Option<u8>, super::AnyError> {
+            Ok(conn.extension_information(name)?.map(|e| e.major_opcode))
+        };
+        Ok(Extensions {
+            xtest: major(x11rb::protocol::xtest::X11_EXTENSION_NAME)?.ok_or("no XTEST")?,
+            shm: major(x11rb::protocol::shm::X11_EXTENSION_NAME)?,
+            wm: wmfacts::Majors {
+                xinput: major(x11rb::protocol::xinput::X11_EXTENSION_NAME)?,
+                xfixes: major(x11rb::protocol::xfixes::X11_EXTENSION_NAME)?,
+                saver: major(wmfacts::SCREEN_SAVER_NAME)?,
+            },
+        })
+    }
+}
+
+/// Creates the one RECORD context on `conn` (which then enables it): every
+/// client's requests in [`ranges`], each with the server time it was
+/// handled at and its sequence number (which pairs a grab with its reply).
+pub(super) fn create_context(
+    conn: &RustConnection,
+    ext: &Extensions,
+) -> Result<record::Context, super::AnyError> {
+    let ranges = ranges(ext);
+    // never a context the server would refuse or abort on
+    let lists = xorg_intervals(&ranges)?;
+    crate::vlog!(
+        "xvfb: RECORD context: {} ranges ({}); XInput {}, XFIXES {}, MIT-SCREEN-SAVER {}",
+        ranges.len(),
+        lists
+            .iter()
+            .map(|(name, used, size)| format!("{name} {used}/{size}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+        present(ext.wm.xinput),
+        present(ext.wm.xfixes),
+        present(ext.wm.saver)
+    );
+    let ctx = conn.generate_id()?;
+    let header = record::HType::FROM_CLIENT_TIME | record::HType::FROM_CLIENT_SEQUENCE;
+    conn.record_create_context(
+        ctx,
+        header.into(),
+        &[record::CS::ALL_CLIENTS.into()],
+        &ranges,
+    )?
+    .check()?;
+    Ok(ctx)
+}
+
+fn present(major: Option<u8>) -> &'static str {
+    if major.is_some() { "yes" } else { "absent" }
+}
+
+/// The context's ranges. Every one carries core requests, so that Xorg's
+/// interval lists hold them in any order (see [`xorg_intervals`]):
+/// - root reads: GetImage, and MIT-SHM's ShmGetImage;
+/// - the window manager's facts (see `wmfacts`): core 25-34, 41 and 115, the
+///   replies to 26 and 31 (27-30 have none), XInput 41, 51-52 (and 51's
+///   reply) and 54-55, XFIXES 29-30 and MIT-SCREEN-SAVER 5, each extension's
+///   minors next to some of those core requests;
+/// - the agent's markers (NoOperation) and XTest's FakeInput, and who
+///   connects and leaves.
+pub(super) fn ranges(e: &Extensions) -> Vec<Range> {
+    let core = |first: u8, last: u8| Range8 { first, last };
+    let ext = |major: Option<u8>, first: u8, last: u8| match major {
+        Some(m) => ExtRange {
+            major: core(m, m),
+            minor: Range16 {
+                first: first.into(),
+                last: last.into(),
+            },
+        },
+        None => ExtRange::default(),
+    };
+    let range = |core_requests: Range8, ext_requests: ExtRange| Range {
+        core_requests,
+        ext_requests,
+        ..Range::default()
+    };
+    let xi = e.wm.xinput;
+    vec![
+        range(
+            core(GET_IMAGE, GET_IMAGE),
+            ext(e.shm, SHM_GET_IMAGE, SHM_GET_IMAGE),
+        ),
+        Range {
+            core_replies: core(GRAB_POINTER, GRAB_KEYBOARD),
+            ext_replies: ext(xi, XI_GRAB_DEVICE, XI_GRAB_DEVICE),
+            ..range(
+                core(SEND_EVENT, UNGRAB_POINTER),
+                ext(xi, XI_GRAB_DEVICE, XI_UNGRAB_DEVICE),
+            )
+        },
+        range(
+            core(GRAB_BUTTON, CHANGE_ACTIVE_POINTER_GRAB),
+            ext(e.wm.xfixes, XFIXES_HIDE_CURSOR, XFIXES_SHOW_CURSOR),
+        ),
+        range(
+            core(GRAB_KEYBOARD, UNGRAB_KEY),
+            ext(xi, XI_PASSIVE_GRAB_DEVICE, XI_PASSIVE_UNGRAB_DEVICE),
+        ),
+        range(
+            core(WARP_POINTER, WARP_POINTER),
+            ext(xi, XI_WARP_POINTER, XI_WARP_POINTER),
+        ),
+        range(
+            core(FORCE_SCREEN_SAVER, FORCE_SCREEN_SAVER),
+            ext(e.wm.saver, SCREEN_SAVER_SUSPEND, SCREEN_SAVER_SUSPEND),
+        ),
+        // classify each client while it is surely still there, and start
+        // capture for one that connects while it is stopped (-coldconnect)
+        Range {
+            client_started: true,
+            client_died: true,
+            ..range(
+                core(NO_OPERATION, NO_OPERATION),
+                ext(Some(e.xtest), FAKE_INPUT, FAKE_INPUT),
+            )
+        },
+    ]
+}
+
+/// What Xorg's RECORD makes of a context's `ranges` (record.c), so that the
+/// bridge never creates a context the server refuses or aborts on: first
+/// RecordSanityCheckRegisterClients' BadValue checks, then the interval
+/// lists of RecordConvertRangesToIntervals. Each list is sized when its first
+/// interval goes in, as twice the ranges from that one on. Core and
+/// extension requests share one list (an extension's major opcode is a
+/// request too), and so do core and extension replies; each extension's
+/// minor opcodes get a list per major range. Xorg asserts that every list
+/// holds its intervals, and the server aborts when one does not: an XTest
+/// range without core requests ahead of the others did that. Ok: each list's
+/// name, intervals and size.
+pub(super) fn xorg_intervals(ranges: &[Range]) -> Result<Vec<(String, usize, usize)>, String> {
+    let present = |r: Range8| r.first != 0 || r.last != 0;
+    for (i, r) in ranges.iter().enumerate() {
+        let ext_bad = |e: &ExtRange| {
+            (present(e.major)
+                && (e.major.first < 128 || e.major.last < 128 || e.major.first > e.major.last))
+                || e.minor.first > e.minor.last
+        };
+        // event codes 0 and 1 are errors and replies
+        let events_bad = |e: Range8| present(e) && (e.first < 2 || e.last < 2 || e.first > e.last);
+        if r.core_requests.first > r.core_requests.last
+            || r.core_replies.first > r.core_replies.last
+            || ext_bad(&r.ext_requests)
+            || ext_bad(&r.ext_replies)
+            || events_bad(r.delivered_events)
+            || events_bad(r.device_events)
+            || r.errors.first > r.errors.last
+        {
+            return Err(format!("RECORD range {i} would be a BadValue"));
+        }
+    }
+    #[derive(Default)]
+    struct List {
+        used: usize,
+        size: Option<usize>,
+    }
+    impl List {
+        fn add(&mut self, i: usize, n: usize, name: &str) -> Result<(), String> {
+            let size = *self.size.get_or_insert(2 * (n - i));
+            self.used += 1;
+            if self.used > size {
+                return Err(format!(
+                    "RECORD's {name} interval list would overflow ({} intervals, room for {size}):                      the X server would abort",
+                    self.used
+                ));
+            }
+            Ok(())
+        }
+    }
+    type Core = fn(&Range) -> Range8;
+    type Ext = fn(&Range) -> ExtRange;
+    let sets: [(&str, Core, Option<Ext>); 5] = [
+        ("request", |r| r.core_requests, Some(|r| r.ext_requests)),
+        ("reply", |r| r.core_replies, Some(|r| r.ext_replies)),
+        ("error", |r| r.errors, None),
+        ("delivered event", |r| r.delivered_events, None),
+        ("device event", |r| r.device_events, None),
+    ];
+    let n = ranges.len();
+    let mut out = Vec::new();
+    for (name, core, ext) in sets {
+        let mut list = List::default();
+        for (i, r) in ranges.iter().enumerate() {
+            if present(core(r)) {
+                list.add(i, n, name)?;
+            }
+        }
+        // per extension major range, its minor opcodes' list
+        let mut minors: Vec<((u8, u8), List)> = Vec::new();
+        for (i, r) in ranges.iter().enumerate() {
+            let Some(e) = ext.map(|f| f(r)).filter(|e| present(e.major)) else {
+                continue;
+            };
+            list.add(i, n, name)?;
+            let key = (e.major.first, e.major.last);
+            let at = match minors.iter().position(|(k, _)| *k == key) {
+                Some(at) => at,
+                None => {
+                    minors.push((key, List::default()));
+                    minors.len() - 1
+                }
+            };
+            minors[at]
+                .1
+                .add(i, n, &format!("{name} minor ({}..{})", key.0, key.1))?;
+        }
+        if let Some(size) = list.size {
+            out.push((name.to_string(), list.used, size));
+        }
+        for ((first, last), l) in minors {
+            out.push((
+                format!("{name} minor {first}..{last}"),
+                l.used,
+                l.size.unwrap_or(0),
+            ));
+        }
+    }
+    Ok(out)
 }
 
 /// Programs that start the session by connecting (`-coldconnect start`) for
@@ -839,16 +1010,18 @@ fn u32_at(b: &[u8], little: bool) -> u32 {
     }
 }
 
-/// Calls `f(major, minor, body, time)` for each request in `data`, a run of
-/// whole requests in the client's byte order: `minor` is the header's second
-/// byte (an extension's minor opcode), `body` what follows the header, `time`
-/// the server time RECORD put before the request if `timed` (in our byte
-/// order), else 0.
-fn for_each_request(
+/// Calls `f(major, minor, body, time, seq)` for each request in `data`, a
+/// run of whole requests in the client's byte order: `minor` is the header's
+/// second byte (an extension's minor opcode), `body` what follows the header,
+/// `time` the server time RECORD put before the request if `timed` (in our
+/// byte order), else 0, and `seq` the request's sequence number RECORD put
+/// after that if `sequenced`.
+pub(super) fn for_each_request(
     mut data: &[u8],
     little: bool,
     timed: bool,
-    mut f: impl FnMut(u8, u8, &[u8], u32),
+    sequenced: bool,
+    mut f: impl FnMut(u8, u8, &[u8], u32, Option<u32>),
 ) {
     let u16_at = |b: &[u8]| {
         if little {
@@ -857,14 +1030,26 @@ fn for_each_request(
             u16::from_be_bytes([b[0], b[1]])
         }
     };
+    // RECORD's element headers: the time, then the sequence number
+    let word = |data: &mut &[u8]| -> Option<u32> {
+        let w = u32::from_ne_bytes(data.get(..4)?.try_into().ok()?);
+        *data = &data[4..];
+        Some(w)
+    };
     loop {
         let mut time = 0;
         if timed {
-            if data.len() < 4 {
+            let Some(t) = word(&mut data) else {
                 return;
-            }
-            time = u32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
-            data = &data[4..];
+            };
+            time = t;
+        }
+        let mut seq = None;
+        if sequenced {
+            let Some(s) = word(&mut data) else {
+                return;
+            };
+            seq = Some(s);
         }
         if data.len() < 4 {
             return;
@@ -882,7 +1067,7 @@ fn for_each_request(
         if len < body || len > data.len() {
             return;
         }
-        f(data[0], data[1], &data[body..len], time);
+        f(data[0], data[1], &data[body..len], time, seq);
         data = &data[len..];
     }
 }
@@ -1099,7 +1284,7 @@ mod tests {
     /// The (type, detail) of every FakeInput request in `data`.
     fn fake_inputs(data: &[u8], little: bool, xtest: u8) -> Vec<(u8, u8)> {
         let mut seen = Vec::new();
-        for_each_request(data, little, false, |op, minor, body, _| {
+        for_each_request(data, little, false, false, |op, minor, body, _, _| {
             if op == xtest && minor == FAKE_INPUT && body.len() >= 2 {
                 seen.push((body[0], body[1]));
             }
@@ -1216,7 +1401,7 @@ mod tests {
         shm_other.resize(32, 0);
         let mut reads = Vec::new();
         for (data, little) in [(get_image, true), (shm_other, false)] {
-            for_each_request(&data, little, false, |op, minor, body, _| {
+            for_each_request(&data, little, false, false, |op, minor, body, _, _| {
                 if reads_pixels(op, minor, Some(130)) {
                     reads.push(u32_at(&body[..4], little));
                 }
@@ -1264,7 +1449,7 @@ mod tests {
     /// The pointer moves of every FakeInput request in `data`.
     fn motions_in(data: &[u8], little: bool) -> Vec<Motion> {
         let mut seen = Vec::new();
-        for_each_request(data, little, false, |op, minor, body, _| {
+        for_each_request(data, little, false, false, |op, minor, body, _, _| {
             if op == 140
                 && minor == FAKE_INPUT
                 && let Some(m) = fake_motion(body, little)
@@ -1308,7 +1493,7 @@ mod tests {
     /// The confine-to windows of every GrabPointer request in `data`.
     fn confines_in(data: &[u8], little: bool) -> Vec<u32> {
         let mut seen = Vec::new();
-        for_each_request(data, little, false, |op, _, body, _| {
+        for_each_request(data, little, false, false, |op, _, body, _, _| {
             if let Some(c) = grab_confine(op, body, little) {
                 seen.push(c);
             }
@@ -1407,7 +1592,7 @@ mod tests {
         data.extend(99u32.to_ne_bytes());
         data.extend([NO_OPERATION, 0, 1, 0]);
         let mut seen = Vec::new();
-        for_each_request(&data, true, true, |op, minor, body, time| {
+        for_each_request(&data, true, true, false, |op, minor, body, time, _| {
             seen.push((op, minor, time, fake_motion(body, true)));
         });
         assert_eq!(
@@ -1436,5 +1621,523 @@ mod tests {
         let mut short = vec![140u8, 2, 4, 0, MOTION_NOTIFY, 1];
         short.resize(16, 0);
         assert!(motions_in(&short, true).is_empty());
+    }
+
+    /// Every set of the extensions an engine may lack (XTEST it must have).
+    fn all_extension_sets() -> Vec<Extensions> {
+        (0..16u8)
+            .map(|bits| {
+                let on = |bit: u8, major: u8| (bits & bit != 0).then_some(major);
+                Extensions {
+                    xtest: 132,
+                    shm: on(1, 130),
+                    wm: wmfacts::Majors {
+                        xinput: on(2, 131),
+                        xfixes: on(4, 138),
+                        saver: on(8, 144),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    /// The interval-count invariant: Xorg's lists hold the context's ranges
+    /// on every engine, in any order of the ranges (each carries core
+    /// requests, so the shared request list is sized for all of them).
+    #[test]
+    fn the_context_fits_xorgs_interval_lists_with_any_extensions_in_any_order() {
+        for e in all_extension_sets() {
+            let mut r = ranges(&e);
+            assert!(
+                r.iter().all(|r| r.core_requests.first != 0),
+                "every range has core requests"
+            );
+            for turn in 0..r.len() {
+                let lists =
+                    xorg_intervals(&r).unwrap_or_else(|err| panic!("{e:?} turn {turn}: {err}"));
+                let (_, used, size) = lists.iter().find(|l| l.0 == "request").unwrap();
+                assert_eq!(*size, 2 * r.len());
+                let exts = [e.shm, e.wm.xfixes, e.wm.saver]
+                    .iter()
+                    .filter(|m| m.is_some())
+                    .count()
+                    + 1
+                    + if e.wm.xinput.is_some() { 3 } else { 0 };
+                assert_eq!(*used, r.len() + exts, "{e:?}");
+                let (_, used, _) = lists.iter().find(|l| l.0 == "reply").unwrap();
+                assert_eq!(*used, 1 + usize::from(e.wm.xinput.is_some()));
+                r.rotate_left(1);
+                r.reverse();
+            }
+        }
+    }
+
+    /// The model finds what aborted Xvnc once (an XTest range without core
+    /// requests ahead of the root-read range), and what a range of today's
+    /// context without its core companion would do in front.
+    #[test]
+    fn the_interval_model_finds_the_orders_that_abort_the_server() {
+        let ext = |major: u8, minor: u16| ExtRange {
+            major: Range8 {
+                first: major,
+                last: major,
+            },
+            minor: Range16 {
+                first: minor,
+                last: minor,
+            },
+        };
+        let xtest = Range {
+            ext_requests: ext(132, 2),
+            client_started: true,
+            client_died: true,
+            ..Range::default()
+        };
+        let reads = Range {
+            core_requests: Range8 {
+                first: GET_IMAGE,
+                last: GET_IMAGE,
+            },
+            ext_requests: ext(130, 4),
+            ..Range::default()
+        };
+        let err = xorg_intervals(&[xtest, reads]).unwrap_err();
+        assert!(
+            err.contains("request interval list would overflow"),
+            "{err}"
+        );
+        assert!(xorg_intervals(&[reads, xtest]).is_ok());
+        let mut today = ranges(&all_extension_sets()[15]);
+        today[0].core_requests = Range8::default();
+        assert!(xorg_intervals(&today).is_err());
+        // a reply list overflows the same way
+        let replies = |core: u8, major: u8| Range {
+            core_requests: Range8 { first: 1, last: 1 },
+            core_replies: Range8 {
+                first: core,
+                last: core,
+            },
+            ext_replies: if major == 0 {
+                ExtRange::default()
+            } else {
+                ext(major, 1)
+            },
+            ..Range::default()
+        };
+        assert!(xorg_intervals(&[replies(0, 131), replies(0, 131), replies(26, 131)]).is_err());
+        assert!(xorg_intervals(&[replies(26, 131), replies(0, 131), replies(0, 131)]).is_ok());
+    }
+
+    #[test]
+    fn ranges_the_server_refuses_are_found() {
+        let bad = [
+            Range {
+                core_requests: Range8 { first: 9, last: 8 },
+                ..Range::default()
+            },
+            Range {
+                ext_requests: ExtRange {
+                    major: Range8 {
+                        first: 100,
+                        last: 100,
+                    },
+                    minor: Range16 { first: 0, last: 0 },
+                },
+                ..Range::default()
+            },
+            Range {
+                ext_replies: ExtRange {
+                    major: Range8 {
+                        first: 140,
+                        last: 140,
+                    },
+                    minor: Range16 { first: 3, last: 2 },
+                },
+                ..Range::default()
+            },
+            Range {
+                delivered_events: Range8 { first: 1, last: 4 },
+                ..Range::default()
+            },
+            Range {
+                device_events: Range8 { first: 2, last: 1 },
+                ..Range::default()
+            },
+            Range {
+                errors: Range8 { first: 3, last: 2 },
+                ..Range::default()
+            },
+        ];
+        for (i, r) in bad.into_iter().enumerate() {
+            assert!(
+                xorg_intervals(&[r]).unwrap_err().contains("BadValue"),
+                "{i}"
+            );
+        }
+    }
+
+    #[test]
+    fn requests_carry_their_time_and_sequence_number() {
+        // [time][seq][request]..., both words in our byte order
+        let mut data = Vec::new();
+        for (time, seq) in [(1234u32, 7u32), (99, 8)] {
+            data.extend(time.to_ne_bytes());
+            data.extend(seq.to_ne_bytes());
+            data.extend([NO_OPERATION, 0, 1, 0]);
+        }
+        let mut seen = Vec::new();
+        for_each_request(&data, true, true, true, |op, _, body, time, seq| {
+            seen.push((op, body.len(), time, seq));
+        });
+        assert_eq!(
+            seen,
+            vec![
+                (NO_OPERATION, 0, 1234, Some(7)),
+                (NO_OPERATION, 0, 99, Some(8))
+            ]
+        );
+        // a header cut short ends the run
+        let mut seen = 0;
+        for_each_request(&data[..6], true, true, true, |_, _, _, _, _| seen += 1);
+        assert_eq!(seen, 0);
+    }
+
+    /// Whether `program` is on PATH.
+    fn installed(program: &str) -> bool {
+        std::env::var_os("PATH")
+            .is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(program).is_file()))
+    }
+
+    /// The context as the agent creates it, on the three stock engines'
+    /// real servers (each skipped where it is not installed; one that is
+    /// installed must start): created without the server refusing or
+    /// aborting, and every kind of fact read from a client's real requests,
+    /// in order, with the grabs' real reply statuses.
+    #[test]
+    fn the_context_is_created_and_every_fact_read_on_xvfb_xvnc_and_xwayland() {
+        use crate::config::EngineType;
+        for (engine, program) in [
+            (EngineType::Xvfb, "Xvfb"),
+            (EngineType::Xvnc, "Xvnc"),
+            (EngineType::Xwayland, "Xwayland"),
+        ] {
+            if !installed(program) {
+                eprintln!("skipped {program}: not installed here");
+                continue;
+            }
+            let server = crate::xvfb::tests::TestXvfb::start_engine(engine)
+                .unwrap_or_else(|| panic!("{program} is installed but did not start"));
+            facts_on(server, program);
+        }
+    }
+
+    fn facts_on(server: crate::xvfb::tests::TestXvfb, program: &str) {
+        use std::io::IoSlice;
+        use x11rb::CURRENT_TIME;
+        use x11rb::NONE;
+        use x11rb::protocol::xfixes::ConnectionExt as _;
+        use x11rb::protocol::xinput::{self, ConnectionExt as _};
+        use x11rb::protocol::xproto::{
+            ButtonIndex, ClientMessageEvent, ConnectionExt as _, CreateWindowAux, EventMask,
+            GrabMode, GrabStatus, KeyPressEvent, ModMask, ScreenSaver, WindowClass,
+        };
+        let rec = server.connect();
+        let ext = Extensions::of(&rec).unwrap();
+        assert!(
+            ext.wm.xinput.is_some() && ext.wm.xfixes.is_some() && ext.wm.saver.is_some(),
+            "{program}: {ext:?}"
+        );
+        rec.extension_information(record::X11_EXTENSION_NAME)
+            .unwrap()
+            .expect("RECORD");
+        record::query_version(&rec, 1, 13).unwrap().reply().unwrap();
+        let ctx = create_context(&rec, &ext).expect("the context is created");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wm = ext.wm;
+        let reader = std::thread::spawn(move || {
+            let mut facts = wmfacts::Reader::new(wm, 1);
+            let Ok(replies) = rec.record_enable_context(ctx) else {
+                return;
+            };
+            for r in replies {
+                let Ok(r) = r else {
+                    return;
+                };
+                if r.category == START_OF_DATA && tx.send(None).is_err() {
+                    return;
+                }
+                facts.record(&r);
+                for f in facts.take() {
+                    if tx.send(Some(f)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        let wait = Duration::from_secs(10);
+        assert_eq!(
+            rx.recv_timeout(wait).unwrap(),
+            None,
+            "{program}: StartOfData"
+        );
+
+        let c = server.connect();
+        let base = c.setup().resource_id_base;
+        let root = c.setup().roots[0].root;
+        let saver = ext.wm.saver.unwrap();
+        c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        c.xfixes_query_version(5, 0).unwrap().reply().unwrap();
+        let window = |c: &RustConnection| {
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                w,
+                root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            w
+        };
+        let (w, unmapped) = (window(&c), window(&c));
+        c.map_window(w).unwrap();
+        let xdnd_status = c
+            .intern_atom(false, b"XdndStatus")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let a = GrabMode::ASYNC;
+        let status = |s: GrabStatus| u8::from(s);
+        // each request below is one fact
+        let s = c
+            .grab_keyboard(true, w, CURRENT_TIME, a, a)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(s, GrabStatus::SUCCESS, "{program}");
+        c.ungrab_keyboard(CURRENT_TIME).unwrap();
+        let s = c
+            .grab_keyboard(false, unmapped, CURRENT_TIME, a, a)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(s, GrabStatus::NOT_VIEWABLE, "{program}");
+        let s = c
+            .grab_pointer(
+                false,
+                w,
+                EventMask::BUTTON_PRESS,
+                a,
+                a,
+                w,
+                NONE,
+                CURRENT_TIME,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(s, GrabStatus::SUCCESS, "{program}");
+        c.change_active_pointer_grab(NONE, CURRENT_TIME, EventMask::BUTTON_RELEASE)
+            .unwrap();
+        c.ungrab_pointer(CURRENT_TIME).unwrap();
+        c.grab_button(
+            false,
+            w,
+            EventMask::BUTTON_PRESS,
+            a,
+            a,
+            NONE,
+            NONE,
+            ButtonIndex::M3,
+            ModMask::ANY,
+        )
+        .unwrap();
+        c.ungrab_button(ButtonIndex::M3, w, ModMask::ANY).unwrap();
+        c.grab_key(true, root, ModMask::M4, 75u8, a, a).unwrap();
+        c.ungrab_key(75u8, root, ModMask::M4).unwrap();
+        c.warp_pointer(NONE, root, 0, 0, 0, 0, 10, 20).unwrap();
+        // an XdndStatus, and a synthetic key press, which is no fact
+        let cm = ClientMessageEvent::new(32, w, xdnd_status, [w, 1, 0, 0, 0]);
+        c.send_event(false, w, EventMask::NO_EVENT, cm).unwrap();
+        let key = KeyPressEvent {
+            response_type: x11rb::protocol::xproto::KEY_PRESS_EVENT,
+            detail: 38,
+            sequence: 0,
+            time: 0,
+            root,
+            event: w,
+            child: NONE,
+            root_x: 1,
+            root_y: 1,
+            event_x: 1,
+            event_y: 1,
+            state: Default::default(),
+            same_screen: true,
+        };
+        c.send_event(true, w, EventMask::KEY_PRESS, key).unwrap();
+        c.force_screen_saver(ScreenSaver::RESET).unwrap();
+        c.xinput_xi_warp_pointer(NONE, root, 0, 0, 0, 0, 30 << 16, 40 << 16, 2u16)
+            .unwrap();
+        let mask = [u32::from(xinput::XIEventMask::KEY_PRESS)];
+        let s = c
+            .xinput_xi_grab_device(
+                w,
+                CURRENT_TIME,
+                NONE,
+                3u16,
+                a,
+                a,
+                xinput::GrabOwner::NO_OWNER,
+                &mask,
+            )
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(s, GrabStatus::SUCCESS, "{program}");
+        c.xinput_xi_ungrab_device(CURRENT_TIME, 3u16).unwrap();
+        c.xinput_xi_passive_grab_device(
+            CURRENT_TIME,
+            root,
+            NONE,
+            75,
+            3u16,
+            xinput::GrabType::KEYCODE,
+            xinput::GrabMode22::ASYNC,
+            a,
+            xinput::GrabOwner::NO_OWNER,
+            &mask,
+            &[0, 0x10],
+        )
+        .unwrap()
+        .reply()
+        .unwrap();
+        c.xinput_xi_passive_ungrab_device(root, 75, 3u16, xinput::GrabType::KEYCODE, &[0, 0x10])
+            .unwrap();
+        c.xfixes_hide_cursor(w).unwrap();
+        c.xfixes_show_cursor(w).unwrap();
+        // XScreenSaverSuspend by hand (x11rb's screensaver feature is off):
+        // on, off, and one a word too long (a BadLength: no fact)
+        let suspend = |on: u32, words: u16| {
+            let mut r = vec![saver, wmfacts::SCREEN_SAVER_SUSPEND];
+            r.extend(words.to_ne_bytes());
+            r.extend(on.to_ne_bytes());
+            r.resize(usize::from(words) * 4, 0);
+            let _ = c
+                .send_request_without_reply(&[IoSlice::new(&r)], vec![])
+                .unwrap();
+        };
+        suspend(1, 2);
+        suspend(0, 2);
+        suspend(1, 3);
+        // everything above was handled; then the client goes
+        c.get_input_focus().unwrap().reply().unwrap();
+        drop(c);
+
+        // Xorg sends RECORD's data when it flushes output to any client, and
+        // a client's end makes no output: another client's round trip does
+        let other = server.connect();
+        let mut got = Vec::new();
+        let start = std::time::Instant::now();
+        while got
+            .last()
+            .is_none_or(|f: &wmfacts::Fact| f.what != wmfacts::What::ClientGone)
+        {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Some(f)) if f.client == base => got.push(f),
+                Ok(_) => {}
+                Err(_) if start.elapsed() < wait => {
+                    other.get_input_focus().unwrap().reply().unwrap();
+                }
+                Err(e) => panic!("{program}: {e}; facts so far: {got:#?}"),
+            }
+        }
+        let names: Vec<&str> = got.iter().map(|f| f.what.name()).collect();
+        assert_eq!(
+            names,
+            [
+                "GrabKeyboard",
+                "UngrabKeyboard",
+                "GrabKeyboard",
+                "GrabPointer",
+                "ChangeActivePointerGrab",
+                "UngrabPointer",
+                "GrabButton",
+                "UngrabButton",
+                "GrabKey",
+                "UngrabKey",
+                "WarpPointer",
+                "SendEvent(ClientMessage)",
+                "ForceScreenSaver",
+                "XIWarpPointer",
+                "XIGrabDevice",
+                "XIUngrabDevice",
+                "XIPassiveGrabDevice",
+                "XIPassiveUngrabDevice",
+                "XFixesHideCursor",
+                "XFixesShowCursor",
+                "ScreenSaverSuspend",
+                "ScreenSaverSuspend",
+                "ClientGone",
+            ],
+            "{program}"
+        );
+        use wmfacts::What;
+        let ok = status(GrabStatus::SUCCESS);
+        assert!(
+            matches!(got[0].what, What::GrabKeyboard { window, status, .. } if window == w && status == ok)
+        );
+        assert!(
+            matches!(got[2].what, What::GrabKeyboard { window, status, .. }
+            if window == unmapped && status == u8::from(GrabStatus::NOT_VIEWABLE))
+        );
+        assert!(
+            matches!(got[3].what, What::GrabPointer { confine_to, status, .. } if confine_to == w && status == ok)
+        );
+        assert!(
+            matches!(got[8].what, What::GrabKey { window, key: 75, modifiers: 0x40, .. } if window == root)
+        );
+        assert!(
+            matches!(got[10].what, What::WarpPointer { dst, dst_x: 10, dst_y: 20, .. } if dst == root)
+        );
+        assert!(
+            matches!(got[11].what, What::ClientMessage { window, message_type, format: 32, data, .. }
+                if window == w && message_type == xdnd_status && wmfacts::data32(&data) == [w, 1, 0, 0, 0]),
+            "{:?}",
+            got[11]
+        );
+        assert!(
+            matches!(got[13].what, What::XiWarpPointer { deviceid: 2, dst_x, dst_y, .. }
+            if dst_x == 30 << 16 && dst_y == 40 << 16)
+        );
+        assert!(
+            matches!(got[14].what, What::XiGrabDevice { deviceid: 3, status, .. } if status == ok)
+        );
+        assert!(
+            matches!(&got[16].what, What::XiPassiveGrab { detail: 75, grab_type: 1, modifiers, .. }
+                if modifiers == &[0, 0x10])
+        );
+        assert_eq!(got[20].what, What::ScreenSaverSuspend { suspend: true });
+        assert_eq!(got[21].what, What::ScreenSaverSuspend { suspend: false });
+        // in the server's time order
+        assert!(got.windows(2).take(21).all(|p| p[0].time <= p[1].time));
+        eprintln!(
+            "{program}: RECORD context created; {} facts in order, the client's end after {} ms of round trips",
+            got.len(),
+            start.elapsed().as_millis()
+        );
+        drop(other);
+        drop(server);
+        reader.join().unwrap();
     }
 }

@@ -77,3 +77,11 @@ inside your own desktop session). Besides the window extension's (see [extension
   drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
   `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
   DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.
+- `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see
+  [architecture](./architecture.md#-showwindows--reverseinput--a11ybus)). An X client with a shown window makes
+  every request the bridge reads through RECORD for the window manager: keyboard, pointer, button and key grabs and
+  their ungrabs (the active grabs with their reply statuses: Success on its window, NotViewable on an unmapped one),
+  core and XI 2 warps, XI 2 active and passive grabs, an `XdndStatus` client message, XFIXES cursor hiding,
+  ForceScreenSaver and XScreenSaverSuspend. Each must reach the bridge's `-showwindows` thread once and in order
+  (its `-verbose` `record fact:` line), the client's synthetic key press and a Suspend request of the wrong length
+  must not, the client's end must follow, and the engine must keep running with the context (18 checks).

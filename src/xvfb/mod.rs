@@ -108,6 +108,9 @@ mod tray;
 mod wlhost;
 // -showwindows' window sync with the desktop (reverse.rs)
 mod winsync;
+// what X clients ask of the window manager (grabs, warps, ...), read from
+// RECORD for -showwindows (record.rs, reverse.rs)
+mod wmfacts;
 pub mod xrelay;
 mod xserver;
 
@@ -4431,29 +4434,85 @@ mod tests {
 
     /// A real Xvfb, for the tests that need the X server's own behaviour;
     /// None where there is none (GitHub's runners), and the test is skipped.
+    /// [`TestXvfb::start_engine`] starts the other stock engines' servers.
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,
+        /// -engine xwayland's private compositor, the rootful Xwayland's.
+        _host: Option<super::wlhost::Host>,
+        /// Xvnc's RFB socket's directory.
+        _dir: Option<super::PrivateDir>,
     }
 
     impl TestXvfb {
         pub(super) fn start() -> Option<TestXvfb> {
+            Self::start_engine(crate::config::EngineType::Xvfb)
+        }
+
+        /// A real X server of `engine`'s kind, started much as the bridge
+        /// starts it (no cookie): Xvfb, Xvnc with no RFB listener but a private
+        /// socket, or a rootful Xwayland on the bridge's private compositor.
+        /// None where that server is not installed.
+        pub(super) fn start_engine(engine: crate::config::EngineType) -> Option<TestXvfb> {
+            use crate::config::EngineType;
             use std::io::BufRead;
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt as _;
+            let (mut host, mut dir, mut wl_sock) = (None, None, None);
+            let mut cmd = match engine {
+                EngineType::Xvnc => {
+                    let d = super::PrivateDir(
+                        super::mkdtemp(&std::env::temp_dir().join("xwlbridge-test-xvnc-XXXXXX"))
+                            .ok()?,
+                    );
+                    let mut c = std::process::Command::new("Xvnc");
+                    c.args(["-geometry", "640x480", "-depth", "24", "-rfbport", "-1"])
+                        .arg("-rfbunixpath")
+                        .arg(d.0.join(super::XVNC_SOCKET))
+                        .args(["-rfbunixmode", "0600", "-SecurityTypes", "None"]);
+                    dir = Some(d);
+                    c
+                }
+                EngineType::Xwayland => {
+                    let (h, sock) = super::wlhost::Host::start(640, 480).ok()?;
+                    let mut c = std::process::Command::new("Xwayland");
+                    c.args(["-geometry", "640x480", "-shm"])
+                        .env("WAYLAND_SOCKET", sock.as_raw_fd().to_string())
+                        .env_remove("WAYLAND_DISPLAY");
+                    host = Some(h);
+                    wl_sock = Some(sock);
+                    c
+                }
+                _ => {
+                    let mut c = std::process::Command::new("Xvfb");
+                    c.args(["-screen", "0", "640x480x24"]);
+                    c
+                }
+            };
+            cmd.args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            if let Some(fd) = wl_sock.as_ref().map(AsRawFd::as_raw_fd) {
+                // Xwayland's end of its compositor connection survives exec
+                unsafe {
+                    cmd.pre_exec(move || {
+                        libc::fcntl(fd, libc::F_SETFD, 0);
+                        Ok(())
+                    });
+                }
+            }
             let child = {
                 let _spawning = SPAWNING
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::process::Command::new("Xvfb")
-                    .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
-                    .args(["-screen", "0", "640x480x24"])
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
-                    .ok()?
+                cmd.spawn().ok()?
             };
+            drop(wl_sock);
             let mut x = TestXvfb {
                 child,
                 display: String::new(),
+                _host: host,
+                _dir: dir,
             };
             let out = x.child.stdout.take()?;
             let mut line = String::new();

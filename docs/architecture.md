@@ -88,6 +88,20 @@ This is an accident filter, not a security boundary.
 ## -showwindows, -reverseinput, -a11ybus
 
 - `-showwindows` (stock engines, experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. `-showscreen` shows the whole X screen as one window. Per-window decorations (`src/xvfb/decor.rs`, `-nodecorations` to opt out): a header `wl_subsurface` painted with cairo/pango `dlopen`, a content-vs-surface `FrameGeom` conversion so winsync keeps working in client coordinates (the window geometry is the surface box, because mutter clips pointer input to it), `_NET_FRAME_EXTENTS`, and presses on the header handed to mutter's `xdg_toplevel.move`/`resize`. `decor_settings.rs` follows GNOME's live settings (settings portal, dconf fallback).
+- The window manager's facts (`-showwindows`, stock engines). On GNOME's own Xwayland, mutter is the X window
+  manager and sees the requests it acts on. On the bridge's display the bridge stands in for it, so the agent's one
+  RECORD context (`src/xvfb/record.rs`; the same context that attributes XTest input) also records the requests a
+  window manager must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, the
+  core pointer, button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer
+  and its active and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. They
+  reach the `-showwindows` thread through an eventfd it polls, in the order the X server handled them. A grab is
+  a fact only once its reply says whether it succeeded, and a request only at a length the server accepts. RECORD
+  is never asked for key or pointer events, and a SendEvent is read only when it carries a ClientMessage (XDND,
+  for instance): a synthetic key event a client sends is not read. Requests from the bridge's own connections
+  are left out. Nothing acts on these facts yet; with `-verbose` each is logged as a `record fact:` line. Xorg
+  sizes RECORD's interval lists from the context's ranges and aborts on an overflow, so every range of the context
+  carries core requests, and the bridge checks the ranges against a model of Xorg's lists before it creates the
+  context.
 - `-a11ybus` (stock engines): a private AT-SPI bus for the display.
 - `-reverseinput`: a second XInput2 master, `xwlbridge-reverse`. A desktop-side proxy types and clicks through it into windows on the display without echoing to the desktop.
 
@@ -107,7 +121,7 @@ Two systemd user units, both PartOf, After and Requisite of `graphical-session.t
 | Path | Content |
 |---|---|
 | `src/bridge` | X protocol server, input, keymap/XKB, capture, clipboard, backends (`wayland/`, `gnome/`) |
-| `src/xvfb` | Stock engines and agent: `record.rs` input attribution, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `decor.rs`/`decor_settings.rs` window decorations, `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
+| `src/xvfb` | Stock engines and agent: `record.rs` input attribution and the one RECORD context, `wmfacts.rs` the window manager's facts from it, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `decor.rs`/`decor_settings.rs` window decorations, `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
 | `src/uidisplay.rs`, `uihook/` | `-uidisplay` |
 | `src/childenv.rs` | `run` and the environment |
 | `dynres/` | Upstream's RealVNC dynamic-resolution hook |
