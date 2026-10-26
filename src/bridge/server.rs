@@ -29,7 +29,7 @@ pub(crate) struct Server {
     /// to the compositor (`-dynres`).
     pub dynres: DynRes,
     /// X keysym and modifier tables built from the compositor keymap (`None`
-    /// until received).
+    /// until received). Set with the two below by [`set_keymap`](Self::set_keymap).
     pub keymap: Mutex<Option<KeyTable>>,
     /// The compositor keymap itself (xkb text), and a counter bumped on each
     /// change, for consumers that need the source (the Xvfb engine uploads it).
@@ -129,20 +129,30 @@ impl DesktopGroup {
 }
 
 impl Server {
-    /// Records a new compositor keymap text (backends call this alongside
-    /// building [`keymap`](Self::keymap)).
-    pub fn set_keymap_text(&self, text: &str) {
-        *self.keymap_text.lock().unwrap() = Some(Arc::from(text));
-        self.keymap_gen
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        self.keymap_notify.call();
-    }
-
-    /// Records which layout of the keymap is active (see `keymap_group`).
-    #[allow(dead_code)] // only the gnome backend tells layouts apart
-    pub fn set_keymap_group(&self, group: u32) {
+    /// Records the X keyboard a backend made of the compositor keymap: `table`,
+    /// the X tables built from it (`None`: none could be built, the previous
+    /// stay), `text`, the keymap itself when it is new, and `group`, the layout
+    /// of it that is active (`None`: the backend does not tell layouts apart).
+    /// If the text or the layout changed, bumps `keymap_gen` and wakes the
+    /// agent.
+    ///
+    /// The table goes first: the agent, woken here (or at its next round),
+    /// uploads the text's active layout and then names it in
+    /// `_XKB_RULES_NAMES` from the table, which must be that same layout's.
+    pub fn set_keymap(&self, table: Option<KeyTable>, text: Option<&str>, group: Option<u32>) {
         use std::sync::atomic::Ordering;
-        if self.keymap_group.swap(group, Ordering::AcqRel) != group {
+        if let Some(t) = table {
+            *self.keymap.lock().unwrap() = Some(t);
+        }
+        let mut changed = false;
+        if let Some(text) = text {
+            *self.keymap_text.lock().unwrap() = Some(Arc::from(text));
+            changed = true;
+        }
+        if let Some(g) = group {
+            changed |= self.keymap_group.swap(g, Ordering::AcqRel) != g;
+        }
+        if changed {
             self.keymap_gen.fetch_add(1, Ordering::Release);
             self.keymap_notify.call();
         }
@@ -270,16 +280,50 @@ mod notify_tests {
         let (n, f) = counter();
         server.keymap_notify.set(f);
         let gen0 = server.keymap_gen.load(Ordering::Acquire);
-        server.set_keymap_text("xkb_keymap {};");
+        server.set_keymap(None, Some("xkb_keymap {};"), None);
         assert_eq!(n.load(Ordering::SeqCst), 1);
-        server.set_keymap_group(1);
+        server.set_keymap(None, None, Some(1));
         assert_eq!(n.load(Ordering::SeqCst), 2);
         // the same layout again is no change: no upload to wake for
-        server.set_keymap_group(1);
+        server.set_keymap(None, None, Some(1));
         assert_eq!(n.load(Ordering::SeqCst), 2);
-        assert_eq!(server.keymap_gen.load(Ordering::Acquire), gen0 + 2);
+        // a new keymap and its layout at once: one change
+        server.set_keymap(None, Some("xkb_keymap { };"), Some(0));
+        assert_eq!(n.load(Ordering::SeqCst), 3);
+        assert_eq!(server.keymap_gen.load(Ordering::Acquire), gen0 + 3);
         server.keymap_notify.clear();
-        server.set_keymap_group(0);
-        assert_eq!(n.load(Ordering::SeqCst), 2);
+        server.set_keymap(None, None, Some(1));
+        assert_eq!(n.load(Ordering::SeqCst), 3);
+    }
+
+    /// The agent, woken by a new keymap or layout, uploads the text's active layout and names it in
+    /// `_XKB_RULES_NAMES` from the table: by then the table is that layout's (it named the previous one when the
+    /// table was stored after the wake).
+    #[test]
+    fn the_agent_woken_for_a_layout_finds_that_layouts_table() {
+        use crate::bridge::keymap::build_layout;
+        const US_DE: &str = include_str!("testdata/xkbcommon113_us_de.xkb");
+        let server = Server::for_test();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let (log, weak) = (seen.clone(), Arc::downgrade(&server));
+        // what the agent reads when it wakes: the text and layout it uploads, the table it names
+        server.keymap_notify.set(Box::new(move || {
+            let server = weak.upgrade().unwrap();
+            let rules = server.keymap.lock().unwrap().as_ref().map(|t| {
+                let r = t.xkb.rules.as_ref().unwrap();
+                r.layout.clone()
+            });
+            let text = server.keymap_text.lock().unwrap().is_some();
+            let group = server.keymap_group.load(Ordering::Acquire);
+            log.lock().unwrap().push((text, group, rules));
+        }));
+        // a new keymap ([us, de], us active), then switches to de and back
+        server.set_keymap(build_layout(US_DE, 0), Some(US_DE), Some(0));
+        server.set_keymap(build_layout(US_DE, 1), None, Some(1));
+        server.set_keymap(build_layout(US_DE, 0), None, Some(0));
+        let us = (true, 0, Some("us".to_string()));
+        let de = (true, 1, Some("de".to_string()));
+        assert_eq!(*seen.lock().unwrap(), [us.clone(), de, us]);
+        server.keymap_notify.clear();
     }
 }

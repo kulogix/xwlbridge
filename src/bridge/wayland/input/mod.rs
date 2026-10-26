@@ -115,10 +115,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             // track modifier state from it, so chords like Ctrl+C produce
             // `modifiers` updates on the virtual keyboard
             state.server.input.set_modifier_keymap(&text);
-            state.server.set_keymap_text(&text);
-            if let Some(table) = crate::bridge::keymap::build(&text) {
-                let xkb_types = table.xkb.types.len() as u8;
-                *state.server.keymap.lock().unwrap() = Some(table);
+            // (the table with its text: a stock engine's agent, woken by it,
+            // names the keymap it uploads from the table)
+            let table = crate::bridge::keymap::build(&text);
+            let xkb_types = table.as_ref().map(|t| t.xkb.types.len() as u8);
+            state.server.set_keymap(table, Some(&text), None);
+            if let Some(xkb_types) = xkb_types {
                 crate::log!("loaded compositor keymap");
                 // tell X clients to re-read the mapping; vncagent caches
                 // keycode->keysym and would otherwise type stale characters after

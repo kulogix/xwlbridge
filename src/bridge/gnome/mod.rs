@@ -1676,9 +1676,8 @@ impl Backend {
         }
         self.keymap_hash = Some(hash);
         self.server.input.set_modifier_keymap(&text);
-        self.server.set_keymap_text(&text);
         self.keymap_text = Some(text);
-        self.load_x_keymap("loaded compositor keymap");
+        self.load_x_keymap("loaded compositor keymap", true);
         self.arm_input_keymap();
     }
 
@@ -1692,24 +1691,30 @@ impl Backend {
             return;
         }
         self.group = group;
-        self.load_x_keymap(&format!("keyboard layout {group} is active"));
+        self.load_x_keymap(&format!("keyboard layout {group} is active"), false);
     }
 
     /// Builds the X keyboard mapping for the active layout of the current
     /// keymap and tells X clients (on a stock engine, the agent uploads it).
-    fn load_x_keymap(&mut self, what: &str) {
+    /// `new_keymap`: the keymap itself is new, not only its active layout.
+    fn load_x_keymap(&mut self, what: &str, new_keymap: bool) {
         let Some(text) = self.keymap_text.as_deref() else {
             return;
         };
-        self.server.set_keymap_group(self.group);
-        if let Some(table) = crate::bridge::keymap::build_layout(text, self.group) {
-            let xkb_types = table.xkb.types.len() as u8;
-            if self.server.config.engine == crate::config::EngineType::Builtin {
-                // a stock engine's agent says this once its X server has it
-                let syms: Vec<u32> = (0..=u8::MAX).map(|kc| table.level1(kc)).collect();
-                self.server.input.set_x_key_syms(Some(syms.into()));
-            }
-            *self.server.keymap.lock().unwrap() = Some(table);
+        let table = crate::bridge::keymap::build_layout(text, self.group);
+        let xkb_types = table.as_ref().map(|t| t.xkb.types.len() as u8);
+        if let Some(t) = &table
+            && self.server.config.engine == crate::config::EngineType::Builtin
+        {
+            // a stock engine's agent says this once its X server has it
+            let syms: Vec<u32> = (0..=u8::MAX).map(|kc| t.level1(kc)).collect();
+            self.server.input.set_x_key_syms(Some(syms.into()));
+        }
+        // (the table with the text and layout it is of: the agent this wakes
+        // names the layout it uploads from the table)
+        self.server
+            .set_keymap(table, new_keymap.then_some(text), Some(self.group));
+        if let Some(xkb_types) = xkb_types {
             crate::log!("gnome: {what}");
             let count = crate::bridge::keymap::MAX_KEYCODE - crate::bridge::keymap::MIN_KEYCODE + 1;
             self.server.events.keyboard_mapping_changed(
