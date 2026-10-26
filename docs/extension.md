@@ -35,20 +35,29 @@ only for a user who enabled it. So the service enables it for each user once, at
 session (`xwlbridge-ctl run`, which both `xwlbridge-realvnc.service` and `xwlbridge.service` run), and says so in
 its log:
 
-- It uses the running shell's own `gnome-extensions enable`. GNOME runs the extension at once when it found it at
-  login (the package was installed before this login); otherwise the extension is added to
-  `org.gnome.shell enabled-extensions`, and it runs from the next login.
+- It uses the running shell's own `gnome-extensions enable`, and then reads `org.gnome.shell enabled-extensions`
+  back (GNOME answers yes even when its settings did not keep the change). GNOME runs the extension at once when
+  it found it at login (the package was installed before this login); otherwise the extension is added to
+  `enabled-extensions`, and it runs from the next login.
 - It does this only when `extension=auto`, when the GNOME Shell that runs is one the extension is for (by GNOME's
-  own `shell-version` rule), and when there is no copy of `install.sh`'s in `~/.local/share/gnome-shell/extensions/`
-  (`install.sh` enables that one itself).
+  own `shell-version` rule; on another one, such as Ubuntu 24.04's GNOME 46, the doctor says that GNOME does not
+  load it), and when there is no copy of `install.sh`'s in `~/.local/share/gnome-shell/extensions/` (`install.sh`
+  enables that one itself).
 - It writes a marker, `~/.local/state/xwlbridge/extension-enabled`. From then on the extension is yours to turn on
   and off: turn it off in the Extensions app or with `gnome-extensions disable xwlbridge-windows@xwlbridge`, and it
   stays off. An extension you had turned off before the first start (in `disabled-extensions`) stays off too.
 - With `extension=off` the service leaves GNOME's settings alone; set it back to `auto`, and the next start enables
   the extension.
-- When GNOME's settings can't be read or written (no `gsettings` or dconf), the service says so and starts anyway,
-  and the next start tries again. Each call to GNOME is bounded to 5 s, and none of this keeps the bridge from
-  starting. After the first start the service only checks that the marker is there.
+- When GNOME's settings can't be read or written, or did not keep the change (no `gsettings` or dconf), the
+  service says so, writes no marker and starts anyway, and the next start tries again. When an administrator has
+  locked `enabled-extensions` (a dconf lock: `gsettings writable org.gnome.shell enabled-extensions` says
+  `false`), neither the service nor the Extensions app can enable it: each start says so, and so does the doctor.
+- A start that is stopped while it enables the extension (a logout, `systemctl --user stop` or `restart`) gives
+  the marker back, and one killed outright leaves a marker that says `enabling`; two minutes later that settles
+  nothing, so the next start finishes the job, and the doctor reports it as an interrupted first start, not as
+  your choice.
+- Each call to GNOME is bounded to 5 s, and none of this keeps the bridge from starting. After the first start the
+  service only checks the marker.
 
 If remote unlock or this extension stopped working after a gnome-shell crash, GNOME may have turned off all
 user extensions: `gsettings get org.gnome.shell disable-user-extensions` shows `true`; set it back to `false`.

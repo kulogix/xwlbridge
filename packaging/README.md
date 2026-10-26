@@ -368,6 +368,9 @@ disable (the Extensions app, `gnome-extensions disable xwlbridge-windows@xwlbrid
 stays. It leaves the extension alone with `extension=off`, when it was turned off
 before, on a GNOME Shell it is not for, and when `install.sh` put its own copy in
 `~/.local/share/gnome-shell/extensions/` ([docs/extension.md](../docs/extension.md)).
+When GNOME's settings did not keep the change, or an administrator locked
+`org.gnome.shell enabled-extensions`, it says so, records nothing, and the next start
+tries again; `xwlbridge-ctl doctor` says why.
 
 Before removing the package, each user who enabled the service runs `systemctl
 --user disable --now xwlbridge-realvnc xwlbridge` (and may delete `~/.config/xwlbridge`,
