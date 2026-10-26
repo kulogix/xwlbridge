@@ -6831,10 +6831,11 @@ impl State {
 
     /// The state part of `GetState`'s snapshot (`wire`: its reply's order
     /// stamp), asked for when window state syncs (`state_turn`) and when
-    /// geometry does (`sync_turn`): for each listed window the desktop has
-    /// not reported yet, the desktop's first report (`StateStamps::snapshot`:
-    /// a window shown while the extension was away had its first `Changed`
-    /// go to nobody, so its next one is the user's change).
+    /// geometry does (`sync_turn`): for each listed window the extension
+    /// reported to nobody (it has a `serial`, and this bridge took no report
+    /// of it), the desktop's first report (`StateStamps::snapshot`: a window
+    /// shown while the extension was away had its first `Changed` go to
+    /// nobody, so its next one is the user's change).
     fn desktop_snapshot(&mut self, list: &[winsync::WindowState], wire: u32) {
         let mut first = 0;
         for ws in list {
@@ -6844,7 +6845,7 @@ impl State {
             let Some(sync) = self.sync.as_mut() else {
                 return;
             };
-            if sync.stamps.snapshot(ws.xid, wire) {
+            if sync.stamps.snapshot(ws.xid, ws.serial, wire) {
                 first += 1;
                 self.desktop_first_report(ws.xid, ws.flags & winsync::st::ABOVE != 0);
             }

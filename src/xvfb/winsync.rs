@@ -1198,23 +1198,34 @@ impl StateStamps {
         self.reported.contains(&xid)
     }
 
-    /// `GetState`'s report of `xid` (`stamp`: its reply's order stamp):
-    /// true, and taken, when it is the desktop's first report of the window
-    /// (not `seen`). The extension reports each window once when it gets
-    /// it (when it is enabled, or the window's tag arrives) and then only
-    /// what changes, and a caller hears its reports only from its first call
-    /// (other than `Version` and `Features`) on. A window shown while the
-    /// extension was away (the lock screen), or before the bridge's first
-    /// call at its start, had that first report go to nobody, so its next
-    /// `Changed` is a change (the user's Always on Top, often), not a first
-    /// report; the snapshot asked for once window state syncs is the
-    /// desktop's report of it, and every `Changed` after it is newer. A
+    /// `GetState`'s report of `xid` (`serial`: the window's `serial` there,
+    /// that of the extension's last `Changed` of it, 0 for none yet;
+    /// `stamp`: the reply's order stamp): true, and taken, when it is the
+    /// desktop's first report of the window. The extension reports each
+    /// window once when it gets it (when it is enabled, or the window's tag
+    /// arrives, once the desktop shows it) and then only what changes, and
+    /// a caller hears its reports only from its first call (other than
+    /// `Version` and `Features`) on. A window shown while the extension was
+    /// away (the lock screen), or before the bridge's first call at its
+    /// start, had that first report go to nobody, so its next `Changed` is a
+    /// change (the user's Always on Top, often), not a first report; the
+    /// snapshot asked for once window state syncs is the desktop's report
+    /// of it, and every `Changed` after it is newer.
+    ///
+    /// Taken only for what the extension declares: a window it reported
+    /// (`serial` not 0) whose report this bridge has not taken (not
+    /// `seen`). With `serial` 0 its first `Changed` is still to come (its
+    /// tag has just arrived, or the desktop has not shown it yet), and that
+    /// one reaches this caller and is the first report: the telling it may
+    /// miss (the tag after the call: winstate audit C2) is still told again
+    /// then, where a snapshot taken first would have it told again before
+    /// that `Changed` and the `Changed` taken as the user's change. A
     /// window reported already is left to its `Changed`: a snapshot can be
     /// older than a telling queued while it was asked for (a telling counts
     /// as told when it is queued), and taken as a report it would undo that
     /// telling as the user's change.
-    pub fn snapshot(&mut self, xid: Xid, stamp: u32) -> bool {
-        !self.seen(xid) && self.take(xid, stamp)
+    pub fn snapshot(&mut self, xid: Xid, serial: u32, stamp: u32) -> bool {
+        serial != 0 && !self.seen(xid) && self.take(xid, stamp)
     }
 
     /// The window is no longer shown.
@@ -3914,7 +3925,7 @@ mod tests {
         assert!(s.take(XID, 10));
         s.reset();
         assert!(
-            s.snapshot(XID + 1, 40),
+            s.snapshot(XID + 1, 2, 40),
             "the desktop's first report of the window"
         );
         assert!(s.seen(XID + 1));
@@ -3922,19 +3933,39 @@ mod tests {
             s.take(XID + 1, 41),
             "its next Changed (the user's Always on Top) is a report, not a first one"
         );
-        assert!(!s.snapshot(XID + 1, 42), "a first report comes once");
+        assert!(!s.snapshot(XID + 1, 3, 42), "a first report comes once");
         // a window reported already is left to its Changed: the snapshot is
         // not taken, and a Changed older than it still is
-        assert!(!s.snapshot(XID, 40));
+        assert!(!s.snapshot(XID, 1, 40));
         assert!(s.take(XID, 39));
         // a Changed older than a snapshot that was the first report is stale
         // (the snapshot says what the desktop had then)
-        assert!(s.snapshot(XID + 2, 50));
+        assert!(s.snapshot(XID + 2, 4, 50));
         assert!(!s.take(XID + 2, 49));
         assert!(s.take(XID + 2, 51));
         // hidden and shown again: a first report is to come again
         s.forget(XID + 1);
-        assert!(s.snapshot(XID + 1, 60));
+        assert!(s.snapshot(XID + 1, 5, 60));
+    }
+
+    #[test]
+    fn a_window_the_extension_has_not_reported_keeps_its_first_changed() {
+        // GetState lists a window with serial 0: its tag has just arrived,
+        // or the desktop has not shown it yet, and the extension's first
+        // Changed of it is still to come (to this caller, which asked):
+        // that Changed, newer than the snapshot, is the first report (the
+        // C2 guard), not a change
+        let mut s = StateStamps::new();
+        assert!(!s.snapshot(XID, 0, 40), "no report of the window yet");
+        assert!(!s.seen(XID), "its first report is still to come");
+        assert!(s.take(XID, 41));
+        assert!(s.seen(XID));
+        // the same at a return of the extension, for a window shown while
+        // it was away whose tag arrives as the snapshot is made
+        s.reset();
+        assert!(!s.snapshot(XID + 1, 0, 70));
+        assert!(!s.seen(XID + 1));
+        assert!(s.snapshot(XID + 1, 6, 72), "reported to nobody before");
     }
 
     #[test]

@@ -86,8 +86,10 @@ While the extension is there:
   desktop was told them, and stay there while the extension is away (the desktop keeps them). The same holds for
   a window that opened while the extension was away (during the lock screen): the extension that comes back
   reports each window once, before the bridge hears its signals, so when window state syncs again the bridge
-  reads `GetState` and takes it as the desktop's first report of each window it had not reported yet; the
-  user's next change on such a window is then the user's.
+  reads `GetState` and takes it as the desktop's first report of each window the extension reported before
+  (its `serial` is not 0) and the bridge has no report of; the user's next change on such a window is then the
+  user's. A window the extension has not reported yet (`serial` 0: its tag has just arrived) keeps its first
+  `Changed` as its first report.
 - **Resync.** At start, on `MonitorsChanged` and whenever the extension comes back (the lock screen turns it
   off and on again, as does a shell restart), the bridge reads `GetMonitors` and `GetState` and puts every X
   window where the desktop has it. Replies and signals are put in the desktop's order by their D-Bus message
