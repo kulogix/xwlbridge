@@ -12,9 +12,12 @@
 #   keymap_probe.py gtk TITLE OUT       a GTK 3 window with one entry; OUT holds the entry's text (rewritten on
 #                                       every change), so a test reads what a toolkit made of the keys, and
 #                                       OUT.locks GTK's own Caps/Num Lock state (GdkKeymap, from the X server's
-#                                       XkbStateNotify), as "caps=0|1 num=0|1", rewritten on every change; and
+#                                       XkbStateNotify), as "caps=0|1 num=0|1", rewritten on every change;
 #                                       OUT.keys a line per key press as GDK made it: "keycode group state
-#                                       keyval groups" (groups: how many layouts GDK's keymap has for the key).
+#                                       keyval groups" (groups: how many layouts GDK's keymap has for the key);
+#                                       and OUT.sig a line per copy-clipboard, paste-clipboard or cut-clipboard
+#                                       signal of the entry (GTK's own Ctrl+C, Ctrl+V and Ctrl+X bindings,
+#                                       matched through GTK's key hash like any shortcut).
 #   keymap_probe.py leds OUT            an X client with one top-level window that is never mapped (so the bridge
 #                                       adopts it, as any client with a window, and shows nothing): OUT holds
 #                                       what its core keyboard says, rewritten on every change, as
@@ -95,6 +98,14 @@ def gtk(title, out):
     w.set_default_size(320, 80)
     e = Gtk.Entry()
     e.connect('changed', lambda entry: write(out, entry.get_text()))
+
+    def signal(name):
+        def log(*_):
+            with open(out + '.sig', 'a') as f:
+                f.write(name + '\n')
+        return log
+    for name in ('copy-clipboard', 'paste-clipboard', 'cut-clipboard'):
+        e.connect(name, signal(name))
     w.add(e)
     w.connect('destroy', Gtk.main_quit)
     w.show_all()

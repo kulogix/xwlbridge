@@ -11,17 +11,21 @@
 # goes and comes back (the same keymap: not loaded again), and the input source changes while xev runs (shown
 # windows follow).
 #
-# With two input sources, LAYOUT is FIRST+SECOND (us+de, de+us, us+fr): GNOME puts both into one keymap, and a
-# switch between them only changes the layout group, which mutter tells the focused client in
+# With two input sources, LAYOUT is FIRST+SECOND (us+de, de+us, us+fr, us+ru, ru+us): GNOME puts both into one
+# keymap, and a switch between them only changes the layout group, which mutter tells the focused client in
 # wl_keyboard.modifiers. Then the case is the switches themselves (to the second source and back, while xev and a
-# GTK 3 entry run, and a window mapped while the second source is active) and the lock state: Caps Lock and Num
-# Lock pressed in the shown window and in a native (Wayland) window the person then leaves for the shown one. On
-# both displays an X client of the shown window's display reports its core keyboard's LEDs, locked modifiers and
-# group (keymap_probe.py leds), and the GTK 3 entry its own Caps/Num Lock state; B's KeyPress events, text, LEDs
-# and lock state must equal R's at every point.
+# GTK 3 entry run, and a window mapped while the second source is active), the lock state (Caps Lock and Num Lock
+# pressed in the shown window and in a native (Wayland) window the person then leaves for the shown one), and
+# GTK 3's own shortcuts (Ctrl+C, Ctrl+V) with the second source active, which under a non-Latin source (ru) GTK
+# finds in the keymap's other layouts. On both displays an X client of the shown window's display reports its core
+# keyboard's LEDs, locked modifiers and group (keymap_probe.py leds), and the GTK 3 entry its own Caps/Num Lock
+# state and every key event as GDK made it; B's KeyPress events, text, shortcuts, GDK's key events, LEDs and lock
+# state must equal R's at every point. Each GTK 3 entry starts right after an xev has gone, so the X server gives
+# it that client's slot (resource base), as clients get in a long session: the bridge must give it the reverse
+# keyboard all the same before it reads its keymap.
 #
-# Run it in a container or VM with gnome-shell, the engine, xev, xkbcomp, xinput, python3-dbus and python3-gi
-# with GTK 3, never inside your own desktop session (it refuses to run where a gnome-shell already owns
+# Run it in a container or VM with gnome-shell, the engine, xev, xkbcomp, xinput, setxkbmap, python3-dbus and
+# python3-gi with GTK 3, never inside your own desktop session (it refuses to run where a gnome-shell already owns
 # org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
@@ -30,16 +34,16 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr|us+de|de+us|us+fr]}
+BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr|us+de|de+us|us+fr|us+ru|ru+us]}
 ENGINE=${2:-xvnc} LAYOUT=${3:-de}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_reverse_keymap.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 case $LAYOUT in
   de) OTHER=fr SOURCES="[('xkb', 'de')]" ;;
   fr) OTHER=de SOURCES="[('xkb', 'fr')]" ;;
-  us+de|de+us|us+fr) FIRST=${LAYOUT%+*} SECOND=${LAYOUT#*+} SOURCES="[('xkb', '${LAYOUT%+*}'), ('xkb', '${LAYOUT#*+}')]" ;;
-  *) echo "run_reverse_keymap.sh: unknown layout $LAYOUT (de, fr, us+de, de+us or us+fr)" >&2; exit 2 ;;
+  us+de|de+us|us+fr|us+ru|ru+us) FIRST=${LAYOUT%+*} SECOND=${LAYOUT#*+} SOURCES="[('xkb', '${LAYOUT%+*}'), ('xkb', '${LAYOUT#*+}')]" ;;
+  *) echo "run_reverse_keymap.sh: unknown layout $LAYOUT (de, fr, us+de, de+us, us+fr, us+ru or ru+us)" >&2; exit 2 ;;
 esac
-for t in gnome-shell $ENGBIN xev xkbcomp xinput python3; do
+for t in gnome-shell $ENGBIN xev xkbcomp xinput setxkbmap python3; do
   command -v $t >/dev/null || { echo "run_reverse_keymap.sh: $t is not installed here" >&2; exit 2; }
 done
 [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { echo "run_reverse_keymap.sh: no session bus: run it under dbus-run-session" >&2; exit 2; }
@@ -132,10 +136,8 @@ for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
 for i in $(seq 100); do grep -q 'uploaded the compositor keymap' "$OUT/bridge.log" && break; sleep 0.1; done; sleep 2
 RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 on() { local d=$1; shift; if [ "$d" = R ]; then env -u WAYLAND_DISPLAY DISPLAY=:0 XAUTHORITY="$RAUTH" GDK_BACKEND=x11 "$@"; else env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 GDK_BACKEND=x11 "$@"; fi; }
-PASS=0 FAIL=0 GAPS=0
+PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
-# a known difference from R (said why in $4): reported on every run, not counted as a failure
-gap() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else GAPS=$((GAPS+1)); echo "GAP  $1: got [$2], want [$3] ($4)"; fi; }
 focused() { grep -c "\"title\":\"$1\",\"focus\":true" "$OUT/desk.jsonl" 2>/dev/null; }
 gone() { grep -c "\"title\":\"$1\"" "$OUT/desk.jsonl" 2>/dev/null; }
 # a Shift tap first (the first key right after a focus change can be lost, on R as on B), then the keys
@@ -219,26 +221,37 @@ send "${AGAIN[@]}"; close "k1-gtk-B4"
 check "B: after the switch back to $LAYOUT, the running GTK 3 entry types $LAYOUT" "$(text "$OUT/entry.B4")" "$AGAIN_TEXT"
 else
 # two input sources in one keymap: a switch is a group change (wl_keyboard.modifiers), and so are the locks
-# the keys that tell the two layouts apart, the keysyms they give, and the text they type
-case $FIRST+$SECOND in
-  us+de|de+us) KEYS=(21 44 26 39 12) ;;
-  us+fr) KEYS=(16 30 17 39 3) ;;
+# the keys that tell the two layouts apart (the pair's other layout than us), the keysyms they give, and the text
+# they type
+PAIR=$FIRST; [ "$FIRST" = us ] && PAIR=$SECOND
+case $PAIR in
+  de) KEYS=(21 44 26 39 12) ;;
+  fr) KEYS=(16 30 17 39 3) ;;
+  ru) KEYS=(46 21 44 26 39) ;;
 esac
 S_us_de="y z bracketleft semicolon minus" T_us_de='yz[;-' S_de_de="z y udiaeresis odiaeresis ssharp" T_de_de='zyüöß'
 S_us_fr="q a w semicolon 2" T_us_fr='qaw;2' S_fr_fr="a q z m eacute" T_fr_fr='aqzmé'
-PAIR=$([ "$FIRST" = fr ] || [ "$SECOND" = fr ] && echo fr || echo de)
+S_us_ru="c y z bracketleft semicolon" T_us_ru='cyz[;'
+S_ru_ru="Cyrillic_es Cyrillic_en Cyrillic_ya Cyrillic_ha Cyrillic_zhe" T_ru_ru='сняхж'
 v=S_${FIRST}_$PAIR; SA=${!v}; v=T_${FIRST}_$PAIR; TA=${!v}
 v=S_${SECOND}_$PAIR; SB=${!v}; v=T_${SECOND}_$PAIR; TB=${!v}
+# what A, B and Caps Lock type in the first source (the lock cases run there)
+if [ "$FIRST" = ru ]; then LOCK_TEXT='ФИфФИ12' NATIVE_A='Ф'; else LOCK_TEXT='ABaAB12' NATIVE_A='A'; fi
 echo "sources $FIRST, $SECOND ($ENGINE): keys ${KEYS[*]} type '$TA' in $FIRST and '$TB' in $SECOND"
+names() { on B xkbcomp -w 0 "$@" :20 - 2>&1 | grep -oE '^xkb_symbols "[^"]*"' | cut -d'"' -f2; }
 # the input source, as Super+Space switches it (the probe extension), then the time mutter takes to tell clients;
 # with a shown window on the keyboard the bridge hears it, and the core keyboard gets the new layout (the time
-# that took is logged, and kept in upload_ms)
+# that took is logged, and kept in upload_ms). After an upload: the core keyboard's layout and the one
+# _XKB_RULES_NAMES names (setxkbmap -query), in rules_names
 uploads() { grep -c 'uploaded the compositor keymap' "$OUT/bridge.log"; }
 switch() { local n0 t0 now ms=""; n0=$(uploads); t0=$(date +%s%N)
   now=$(gdbus call --session -d org.test.Probe -o /org/test/Probe -m org.test.Probe.Switch "$1")
   for i in $(seq 150); do [ "$(uploads)" -gt "$n0" ] && { ms=$(( ($(date +%s%N) - t0) / 1000000 )); break; }; sleep 0.01; done
   if [ -n "$ms" ]; then echo "$ms" >>"$OUT/upload_ms"; ms="uploaded $ms ms after the switch"; else ms="not uploaded"; fi
-  echo "  input source now $now (core keyboard: $ms)"; sleep 0.8; }
+  echo "  input source now $now (core keyboard: $ms)"; sleep 0.8
+  if [ "$ms" != "not uploaded" ]; then
+    echo "$(names | sed -n 's/^pc+\([^+:(]*\).*/\1/p') $(on B setxkbmap -query 2>/dev/null | awk '$1 == "layout:" { print $2 }')" >>"$OUT/rules_names"
+  fi; }
 # the person clicks window $1
 activate() { gdbus call --session -d org.test.Probe -o /org/test/Probe -m org.test.Probe.Activate "$1" >/dev/null
   for i in $(seq 100); do [ "$(focused "$1")" = 1 ] && break; sleep 0.1; done
@@ -295,25 +308,40 @@ for d in R B; do
     close_native "$n"; close "$t"
     [ $kind = xev ] && presses "$OUT/lk_xev.$d" >"$OUT/lk_presses.$d"
   done
+  # 4. shortcuts with the second source active: C and Ctrl+C in xev; then, in a GTK 3 entry that takes xev's slot,
+  # C, Ctrl+C and Ctrl+V (GtkEntry's own bindings: its copy-clipboard and paste-clipboard signals, matched through
+  # GTK's key hash like any shortcut), and C and Ctrl+C again after the switch back
+  switch 1
+  window $d "k2-keysxev-$d" "$OUT/sc_xev.$d" xev -name "k2-keysxev-$d" -event keyboard
+  send 46 29+46; close "k2-keysxev-$d"
+  presses "$OUT/sc_xev.$d" >"$OUT/sc_presses.$d"
+  window $d "k2-keys-$d" "$OUT/sc_gtk.$d.log" python3 "$HERE/keymap_probe.py" gtk "k2-keys-$d" "$OUT/sc_entry.$d"
+  send 46 29+46 29+47; echo "-- $SECOND active" >>"$OUT/sc_entry.$d.sig"
+  switch 0; send 46 29+46; echo "-- $FIRST active" >>"$OUT/sc_entry.$d.sig"; close "k2-keys-$d"
   kill $LPID 2>/dev/null; wait $LPID 2>/dev/null
 done
 check "R (GNOME's Xwayland): xev types $FIRST, $SECOND after the switch, $FIRST after the switch back (the harness's own check)" \
   "$(seq_of "$OUT/sw_xev.R")" "$SA $SB $SA"
 check "R's GTK 3 entry likewise" "$(text "$OUT/sw_entry.R")" "$TA$TB$TA"
 check "R: a window mapped while $SECOND is active types $SECOND" "$(seq_of "$OUT/s1_xev.R") / $(text "$OUT/s1_entry.R")" "$SB / $TB"
-check "R: Caps Lock and Num Lock in the GTK 3 entry, pressed in it and in a native window" "$(text "$OUT/lk_entry.R")" "ABaAB12"
-check "R: the native window typed with Caps Lock on" "$(text "$OUT/lk_nativegtk.R")/$(text "$OUT/lk_nativexev.R")" "A/A"
+check "R: Caps Lock and Num Lock in the GTK 3 entry, pressed in it and in a native window" "$(text "$OUT/lk_entry.R")" "$LOCK_TEXT"
+check "R: the native window typed with Caps Lock on" "$(text "$OUT/lk_nativegtk.R")/$(text "$OUT/lk_nativexev.R")" "$NATIVE_A/$NATIVE_A"
+sig() { tr '\n' ' ' <"$OUT/sc_entry.$1.sig" 2>/dev/null | sed 's/ $//'; }
+check "R: GTK 3's Ctrl+C and Ctrl+V work with $SECOND active, and Ctrl+C with $FIRST" "$(sig R)" \
+  "copy-clipboard paste-clipboard -- $SECOND active copy-clipboard -- $FIRST active"
 check "B: shown xev types $FIRST, $SECOND after the switch, $FIRST after the switch back" "$(seq_of "$OUT/sw_xev.B")" "$SA $SB $SA"
 check "B: ... every KeyPress equals R's (state, keycode, keysym, XmbLookupString)" \
   "$(diff "$OUT/sw_presses.R" "$OUT/sw_presses.B" >/dev/null && echo same || echo different)" same
 check "B: the shown GTK 3 entry shows R's text across the switches" "$(text "$OUT/sw_entry.B")" "$(text "$OUT/sw_entry.R")"
-# (GTK 3 types with the core keyboard's keymap: the core keyboard takes each layout the shown windows hear of)
-check "B: the core keyboard took the new layout at each of the 4 switches made while a shown window had the keyboard" \
-  "$(wc -l <"$OUT/upload_ms" 2>/dev/null || echo 0)" 4
+# the core keyboard (engine-side tools, and a client that read its keyboard before the bridge adopted it) takes
+# each layout the shown windows hear of
+check "B: the core keyboard took the new layout at each of the 5 switches made while a shown window had the keyboard" \
+  "$(wc -l <"$OUT/upload_ms" 2>/dev/null || echo 0)" 5
 echo "  core keyboard uploads after a switch: $(tr '\n' ' ' <"$OUT/upload_ms" 2>/dev/null)ms"
-# (the agent uploads a changed keymap when it is told, not at its next half-second round: GTK 3 types the old
-# layout until then)
+# (the agent uploads a changed keymap when it is told, not at its next half-second round)
 check "B: ... each within 250 ms of the switch" "$(sort -n "$OUT/upload_ms" 2>/dev/null | tail -1 | awk '{print ($1 < 250) ? "yes" : "no: " $1 " ms"}')" yes
+check "B: ... and each time _XKB_RULES_NAMES names the core keyboard's layout (setxkbmap -query)" \
+  "$(awk '$1 != $2 { bad = bad " " $1 "/" $2 } END { print (NR == 5 && bad == "") ? "yes" : "no:" bad " (" NR " uploads)" }' "$OUT/rules_names" 2>/dev/null)" yes
 check "B: a shown window mapped while $SECOND is active types $SECOND, KeyPresses equal to R's" \
   "$(seq_of "$OUT/s1_xev.B") / $(diff "$OUT/s1_presses.R" "$OUT/s1_presses.B" >/dev/null && echo same || echo different)" "$SB / same"
 check "B: ... and its GTK 3 entry shows R's text" "$(text "$OUT/s1_entry.B")" "$(text "$OUT/s1_entry.R")"
@@ -327,15 +355,24 @@ check "B: its Caps Lock and Num Lock LEDs follow its locked modifiers at every p
   "$(echo "$CMP" | sed -n 's/^leds-follow //p')" yes
 check "B: its LEDs equal R's wherever R's follow R's locked modifiers" "$(echo "$CMP" | sed -n 's/^leds //p')" same
 echo "  points where R's LEDs do not say what R's locked modifiers say: $(echo "$CMP" | sed -n 's/^stale: //p')"
-# GTK 3 selects its XKB state events on XkbUseCoreKbd when the display opens, before the bridge adopts the client
-# onto the reverse master: on B they come from the core keyboard, which the shown windows' keys do not go through
-gap "B: the GTK 3 entry's own Caps/Num Lock state (GdkKeymap) equals R's at every point" \
-  "$(diff "$OUT/snap_gtk.R" "$OUT/snap_gtk.B" >/dev/null && echo same || echo different)" same \
-  "GTK's XkbStateNotify selection is on the core keyboard"
+# (GTK 3 selects its XKB state events on XkbUseCoreKbd as its display opens: on B, on the reverse keyboard)
+check "B: the GTK 3 entry's own Caps/Num Lock state (GdkKeymap) equals R's at every point" \
+  "$(diff "$OUT/snap_gtk.R" "$OUT/snap_gtk.B" >/dev/null && echo same || echo different)" same
+# the case: a GTK 3 entry's X client took the slot of an xev that had gone (the agent logs each client's arrival
+# with -verbose), and still has the reverse keyboard, with all of the keymap's layouts and the desktop's locks
+check "(the case) a shown GTK 3 entry's X client has the X client slot of an xev that had gone" \
+  "$(awk '/xvfb: X client 0x[0-9a-f]+ is / { b = $5; n = $7; sub(",", "", n); if (n == "xev") x[b] = 1; else if (n == "python3" && (b in x)) r++ }
+          END { print (r > 0) ? "yes" : "no" }' "$OUT/bridge.log")" yes
+keys() { for f in sw s1 lk sc; do cat "$OUT/${f}_entry.$1.keys" 2>/dev/null; done; }
+check "B: every key event GDK made in the shown GTK 3 entries equals R's (keycode, group, state, keyval, the key's layouts in GDK's keymap)" \
+  "$(diff <(keys R) <(keys B) >/dev/null && echo same || echo different)" same
+check "B: GTK 3's Ctrl+C and Ctrl+V with $SECOND active, and Ctrl+C with $FIRST, as on R" "$(sig B)" "$(sig R)"
+check "B: ... the entry's text is R's" "$(text "$OUT/sc_entry.B")" "$(text "$OUT/sc_entry.R")"
+check "B: ... and shown xev's C and Ctrl+C with $SECOND active: every KeyPress equals R's" \
+  "$(diff "$OUT/sc_presses.R" "$OUT/sc_presses.B" >/dev/null && echo same || echo different)" same
 for d in R B; do echo "--- $d: the shown windows' core keyboard"; cat "$OUT/snap_x.$d"; echo "--- $d: GTK 3's own lock state"; cat "$OUT/snap_gtk.$d"; done
 RK=$(on B xinput list --id-only 'xwlbridge-reverse keyboard' 2>/dev/null)
 RX=$(on B xinput list --id-only 'xwlbridge-reverse XTEST keyboard' 2>/dev/null)
-names() { on B xkbcomp -w 0 "$@" :20 - 2>&1 | grep -oE '^xkb_symbols "[^"]*"' | cut -d'"' -f2; }
 echo "reverse keyboard $RK: $(names -i "$RK"); its XTest keyboard $RX: $(names -i "$RX"); core keyboard: $(names)"
 check "B: the reverse master keyboard holds both sources" "$(names -i "$RK" | grep -c "^pc+$FIRST+$SECOND:2+")" 1
 check "B: its XTest keyboard too" "$(names -i "$RX" | grep -c "^pc+$FIRST+$SECOND:2+")" 1
@@ -343,5 +380,5 @@ check "B: the core keyboard holds the active source alone, the first again by no
 fi
 echo quit >&7
 grep -E 'keymap|reverse keyboard' "$OUT/bridge.log" | tail -12
-echo "run_reverse_keymap.sh ($ENGINE, $LAYOUT): $PASS passed, $FAIL failed$([ $GAPS -gt 0 ] && echo ", $GAPS known gap(s)")"
+echo "run_reverse_keymap.sh ($ENGINE, $LAYOUT): $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ]
