@@ -15,12 +15,22 @@ check() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; 
 
 export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config XDG_RUNTIME_DIR=$T/run
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
-unset XWLBRIDGE_CONFIG DISPLAY
+unset XWLBRIDGE_CONFIG XWLBRIDGE_RECORDMONITOR DISPLAY
 # the desktop session of the user running the tests is not the scripts' business here (CI has none)
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_DATA_HOME
-# nor the machine's system-wide extensions, nor the user's own state directory (run writes a marker there)
-unset XDG_STATE_HOME XDG_DATA_DIRS XWLBRIDGE_WINDOWS_EXTENSION
-export XWLBRIDGE_SYSTEM_EXTENSIONS_DIR=$T/sysext
+# nor the user's own state directory (run writes a marker there), nor the bridge's own switch for the extension
+unset XDG_STATE_HOME XWLBRIDGE_WINDOWS_EXTENSION
+# nor are the machine's system data directories: GNOME Shell (and so run's first-start enable and the doctor) finds
+# system-wide extensions in XDG_DATA_DIRS, and this project's .deb puts the window extension in /usr/share
+export XDG_DATA_DIRS=$T/xdgdata
+# What the scripts still read from the machine, and the tests cannot keep from them without a hook in the scripts:
+# the system-wide settings (when a user has none of their own) and RealVNC's system-wide parameters. Said when
+# present, as the checks that read settings or RealVNC's parameters may then differ.
+for f in /etc/xwlbridge/xwlbridge.conf /etc/vnc/config.d/common /etc/vnc/config.d/common.custom \
+         /etc/vnc/config.d/vncserver-x11 /etc/vnc/config.d/vncserver-x11.custom /etc/vnc/policy.d/common \
+         /etc/vnc/policy.d/vncserver-x11; do
+  [ -r "$f" ] && grep -qvE '^[[:space:]]*($|#)' "$f" 2>/dev/null && printf 'note this machine has settings in %s\n' "$f"
+done
 MARK=$T/EXECUTED
 
 # fake bridge: prints its argv and what "Xvnc"/"Xvfb" resolve to on its PATH
@@ -285,8 +295,10 @@ done
 
 rm -f "$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf"
 cp "$HERE/../xwlbridge.conf" "$T/pkg/bin/xwlbridge.conf"   # template beside the script (source tree layout)
+printf '# test_ctl.sh: the template beside the script\n' >>"$T/pkg/bin/xwlbridge.conf"
 PATH="$T/empty:$SYS" "$C" config set rfb_port 5902 2>/dev/null
 check "config set creates the file from the template" grep -q '^# xwlbridge: RealVNC Server' "$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf"
+check "  ...the script's own template (not a system-wide one from a package)" grep -qx '# test_ctl.sh: the template beside the script' "$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf"
 check "config get" test "$(PATH="$T/empty:$SYS" "$C" config get rfb_port)" = 5902
 check "config set replaces in place" test "$(grep -c '^rfb_port=' "$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf")" = 1
 PATH="$T/empty:$SYS" "$C" config set engine bogus 2>/dev/null; rc=$?
@@ -515,6 +527,22 @@ check "  ...a listener this user cannot inspect -> 75, said so" bash -c '[ $1 -e
 check "  ...doctor fails realvnc.other_server, saying so" python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["checks"] if c["id"]=="realvnc.other_server"]; assert len(c)==1 and c[0]["status"]=="fail" and c[0]["detail"].startswith("a process this user cannot inspect listens on " + sys.argv[2]), c' "$T/doctor_q.json" "$sock"
 rm -f "$T/ss/unix"
 unhostlike
+
+# ---- a RealVNC Server under a bridge started by hand (xwlbridge-ctl run, or xwlbridge ... in a terminal): the doctor
+# warns that the service cannot start meanwhile, and names that bridge as the port's holder
+if command -v python3 >/dev/null; then
+  mkdir -p "$T/procs"; cp "$(command -v bash)" "$T/procs/xwlbridge"
+  "$T/procs/xwlbridge" -c '"$1" -RfbPort=5905; :' _ "$T/other/vncserver-x11-core" & HANDBR=$!
+  # up to 30 s for the look-alike to be exec'd (a loaded runner); it is there within milliseconds otherwise
+  HANDRV=""; for _ in $(seq 300); do HANDRV=$(pgrep -P "$HANDBR" | head -1); [ -n "$HANDRV" ] && [ "$(cat "/proc/$HANDRV/comm" 2>/dev/null)" = vncserver-x11-c ] && break; sleep 0.1; done
+  printf 'LISTEN 0      5      0.0.0.0:5905      0.0.0.0:*    users:(("vncserver-x11-c",pid=%s,fd=3))\n' "$HANDRV" >"$T/ss/tcp"
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "rfb_port=5905"
+  (cd "$T/cwd1" && PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_byhand.json" 2>/dev/null)
+  check "doctor: RealVNC under a bridge started by hand -> warn realvnc.other_server, naming it" python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["checks"] if c["id"]=="realvnc.other_server"]; assert len(c)==1 and c[0]["status"]=="warn" and "started by hand" in c[0]["summary"] and c[0]["detail"].startswith("pid %s: " % sys.argv[2]), c' "$T/doctor_byhand.json" "$HANDRV"
+  check "  ...and warns realvnc.port: served by the bridge started by hand (pid N)" python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["checks"] if c["id"]=="realvnc.port"]; assert len(c)==1 and c[0]["status"]=="warn" and ("port 5905: served by the bridge started by hand (pid %s)" % sys.argv[2]) in c[0]["summary"], c' "$T/doctor_byhand.json" "$HANDRV"
+  rm -f "$T/ss/tcp"
+  pkill -P "$HANDRV" 2>/dev/null; kill "$HANDRV" "$HANDBR" 2>/dev/null; wait "$HANDBR" 2>/dev/null
+fi
 
 # ---- install.sh / uninstall.sh in a scratch HOME with a fake systemd user manager
 H2=$T/home2; mkdir -p "$H2" "$T/fakebin"
@@ -758,8 +786,12 @@ if command -v python3 >/dev/null; then
   wdoc() { FAKE_DIR=$FD PATH="$T/fakegnome:$T/empty:$SYS" "$C" "$@" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["status"] + " " + c[0]["summary"] if c else "missing")'; }
   out=$(wdoc); check "doctor: window extension not installed -> info" grep -q "^info .*is not installed" <<<"$out"
   out=$(wdoc --display); check "  ...the display service's doctor checks it too" grep -q "^info .*is not installed" <<<"$out"
+  # a system-wide copy (this project's .deb has one in /usr/share): found where GNOME Shell looks, XDG_DATA_DIRS
+  SE=$T/xdgdata/gnome-shell/extensions/$EXT_UUID; mkdir -p "$SE"; cp "$HERE/../../contrib/gnome-shell/$EXT_UUID/metadata.json" "$SE/"
+  out=$(wdoc); check "doctor: a system-wide copy (XDG_DATA_DIRS) -> installed there, not enabled -> warn" grep -qF "is installed ($SE) but not enabled" <<<"$out"
+  out=$(XDG_DATA_DIRS=$T/nothing:$T/xdgdata/ wdoc); check "  ...in any of the system data directories" grep -qF "is installed ($SE) but not enabled" <<<"$out"
   WE=$HOME/.local/share/gnome-shell/extensions/$EXT_UUID; mkdir -p "$WE"; cp "$HERE/../../contrib/gnome-shell/$EXT_UUID/metadata.json" "$WE/"
-  out=$(wdoc); check "doctor: installed, not enabled -> warn" grep -q "^warn .*installed (.*) but not enabled" <<<"$out"
+  out=$(wdoc); check "doctor: installed, not enabled -> warn (the user's copy first, as GNOME Shell loads it)" grep -qF "is installed ($WE) but not enabled" <<<"$out"
   printf '%s\n' "['$EXT_UUID']" >"$FD/gsettings.d/enabled-extensions"; : >"$FD/shell_running"
   out=$(wdoc); check "doctor: enabled but not loaded by this session -> warn: log out and in" grep -q "^warn .*has not loaded it: log out and in once" <<<"$out"
   : >"$FD/ext_active"
@@ -772,13 +804,13 @@ if command -v python3 >/dev/null; then
   out=$(wdoc); check "doctor: user extensions turned off by GNOME -> warn" grep -q "^warn .*GNOME has turned off all user extensions" <<<"$out"
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"
   out=$(wdoc); check "doctor: extension=off -> info" grep -q "^info .*turned off (extension=off)" <<<"$out"
-  rm -rf "$HOME/.local/share/gnome-shell"
+  rm -rf "$HOME/.local/share/gnome-shell" "$T/xdgdata/gnome-shell"
 fi
 
 # ---- the Debian package's system-wide window extension: run (the service's start) enables it for the user once,
 # with a marker, and leaves it alone from then on (a disable stays), with extension=off, beside install.sh's own
 # copy, on a GNOME Shell it is not for, and without GNOME's settings; it never holds the bridge up
-SX=$T/sysext/$EXT_UUID   # XWLBRIDGE_SYSTEM_EXTENSIONS_DIR (exported at the top) stands for /usr/share/gnome-shell/extensions
+SX=$T/xdgdata/gnome-shell/extensions/$EXT_UUID   # $XDG_DATA_DIRS (exported at the top) stands for /usr/local/share:/usr/share
 mkdir -p "$SX"; cp "$HERE/../../contrib/gnome-shell/$EXT_UUID/metadata.json" "$HERE/../../contrib/gnome-shell/$EXT_UUID/extension.js" "$SX/"
 FE=$T/fe MK=$HOME/.local/state/xwlbridge/extension-enabled ME=$(id -un)
 ROLE="the window integration of -showwindows (it also tells the bridge GNOME's primary monitor on mutter 50.1)"
@@ -861,7 +893,7 @@ efresh; mkdir -p "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"; cp "$SX/
 check "deb + install.sh's copy in ~/.local/share: run leaves it alone" bash -c '[ "$1" = yes ] && [ ! -s "$2" ]' _ "$(started && untouched && echo yes)" "$FE/gnome.log"
 rm -rf "$HOME/.local/share/gnome-shell"
 # no system-wide copy (install.sh without the package, or no extension at all): nothing
-efresh; XWLBRIDGE_SYSTEM_EXTENSIONS_DIR=$T/empty erun
+efresh; XDG_DATA_DIRS=$T/empty erun
 check "no system-wide copy: run leaves GNOME alone" bash -c '[ "$1" = yes ] && [ ! -s "$2" ]' _ "$(started && untouched && echo yes)" "$FE/gnome.log"
 # GNOME's settings not writable here (gsettings' memory backend) and the shell has not seen it: a warning, the
 # bridge starts, no marker, and the next start tries again
@@ -925,16 +957,42 @@ efresh; : >"$FE/gs_slow"
 wait $p1 $p2; rm -f "$FE/gs_slow"
 check "deb, two starts at once: both asked GNOME's settings, one enable, one line" bash -c '[ "$1" = 2 ] && [ "$2" = 1 ] && [ "$3" = 1 ]' _ \
   "$(grep -c "^gsettings writable org.gnome.shell enabled-extensions" "$FE/gnome.log")" "$(grep -c "^gnome-extensions enable" "$FE/gnome.log")" "$(cat "$T/err1" "$T/err2" | grep -c "enabled the GNOME Shell extension")"
-# GNOME Shell's own search path, $XDG_DATA_DIRS (the user manager's), when the test override is unset: the first
-# directory with a metadata.json wins; an empty entry, a trailing slash and a directory without one are skipped
+# GNOME Shell's own search path, $XDG_DATA_DIRS: the first directory with a metadata.json wins; an empty entry, a
+# trailing slash and a directory without one are skipped
 efresh; mkdir -p "$T/xdg1/gnome-shell/extensions/$EXT_UUID" "$T/xdg2/gnome-shell/extensions/$EXT_UUID"
 cp "$SX/metadata.json" "$T/xdg2/gnome-shell/extensions/$EXT_UUID/"
-xrun() { out=$(env -u XWLBRIDGE_SYSTEM_EXTENSIONS_DIR XDG_DATA_DIRS="$1" FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?; }
+xrun() { out=$(XDG_DATA_DIRS="$1" FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?; }
 xrun "$T/xdg1::$T/xdg2/:$T/xdg3"
 check "deb, the copy on \$XDG_DATA_DIRS: enabled, the line names the directory GNOME loads" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && said "enabled the GNOME Shell extension $EXT_UUID ($T/xdg2/gnome-shell/extensions/$EXT_UUID) for $ME" && echo yes)"
 efresh; xrun "$T/xdg1:$T/xdg3/"
 check "  ...no directory on it with a metadata.json: nothing" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
-rm -rf "$T/xdg1" "$T/xdg2"
+# GNOME Shell gets the user manager's environment, so the search path is the session's (systemctl --user
+# show-environment), as the doctor's is, and not whatever the starting process has: a fake user manager whose
+# environment is $FAKE_MANAGER
+mkdir -p "$T/fakemgr"
+cat >"$T/fakemgr/systemctl" <<'EOS'
+#!/bin/bash
+case "$*" in "--user show-environment") cat "${FAKE_MANAGER:?}" 2>/dev/null;; *) exit 1;; esac
+EOS
+chmod 755 "$T/fakemgr/systemctl"
+mrun() { out=$(FAKE_MANAGER=$T/manager_env XDG_DATA_DIRS="$1" FAKE_DIR=$FE PATH="$T/fakemgr:$T/fakegnome:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?; }
+efresh; printf 'XDG_DATA_DIRS=%s\n' "$T/xdg2" >"$T/manager_env"; mrun "$T/xdg1"
+check "deb, the copy on the session's XDG_DATA_DIRS (not run's own): enabled, the line names it" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && said "enabled the GNOME Shell extension $EXT_UUID ($T/xdg2/gnome-shell/extensions/$EXT_UUID) for $ME" && echo yes)"
+efresh; printf 'XDG_DATA_DIRS=%s\n' "$T/xdg1" >"$T/manager_env"; mrun "$T/xdg2"
+check "  ...a copy only on run's own XDG_DATA_DIRS, where GNOME Shell does not look: nothing" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
+# install.sh's copy in the session's XDG_DATA_HOME is the one GNOME Shell loads (the user's first): left to install.sh
+efresh; mkdir -p "$T/mdata/gnome-shell/extensions/$EXT_UUID"; cp "$SX/metadata.json" "$T/mdata/gnome-shell/extensions/$EXT_UUID/"
+printf 'XDG_DATA_HOME=%s\nXDG_DATA_DIRS=%s\n' "$T/mdata" "$T/xdg2" >"$T/manager_env"; mrun "$T/xdg2"
+check "deb + install.sh's copy in the session's XDG_DATA_HOME: run leaves it to install.sh" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
+if command -v python3 >/dev/null; then
+  # the doctor looks there too, and judges a system-wide copy found there as the package's (the service enables it)
+  mdoc() { FAKE_MANAGER=$T/manager_env XDG_DATA_DIRS=$T/xdg1 FAKE_DIR=$FE PATH="$T/fakemgr:$T/fakegnome:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["status"] + " " + c[0]["summary"] + " | " + c[0]["detail"].replace("\n", " / ") if c else "missing")'; }
+  efresh; printf 'XDG_DATA_DIRS=%s\n' "$T/xdg2" >"$T/manager_env"; d=$(mdoc)
+  check "doctor, deb on the session's XDG_DATA_DIRS: warn, the service enables it at its next start" grep -qF "warn window extension $EXT_UUID 1.0 is installed ($T/xdg2/gnome-shell/extensions/$EXT_UUID) but not enabled | The service enables it for $ME at its next start" <<<"$d"
+  printf 'XDG_DATA_HOME=%s\nXDG_DATA_DIRS=%s\n' "$T/mdata" "$T/xdg2" >"$T/manager_env"; d=$(mdoc)
+  check "  ...install.sh's copy in the session's XDG_DATA_HOME first, as GNOME Shell loads it" grep -qF "warn window extension $EXT_UUID 1.0 is installed ($T/mdata/gnome-shell/extensions/$EXT_UUID) but not enabled | gnome-extensions enable $EXT_UUID" <<<"$d"
+fi
+rm -rf "$T/xdg1" "$T/xdg2" "$T/mdata" "$T/manager_env"
 # no gsettings at all: cannot tell whether the user enabled it: a warning, nothing changed
 efresh; mkdir -p "$T/fakegnome_nogs"; cp "$T/fakegnome/busctl" "$T/fakegnome/gnome-extensions" "$T/fakegnome/gnome-shell" "$T/fakegnome_nogs/"
 out=$(FAKE_DIR=$FE PATH="$T/fakegnome_nogs:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
@@ -983,33 +1041,81 @@ if command -v python3 >/dev/null; then
   touch "$MK"; d=$(edoc)
   check "doctor, deb while a start is enabling it: info" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX): the service is enabling it for $ME (since 2026-10-01T10:00:00Z)" <<<"$d"
 fi
-rm -rf "$FE" "$HOME/.local/state" "$T/sysext"
+rm -rf "$FE" "$HOME/.local/state" "$T/xdgdata/gnome-shell"
 
 # ---- capture=monitor: the bridge refuses RecordMonitor before mutter 51 (mutter#2718) and records with RecordArea;
-# the doctor says so (warn, not fail), and run still passes -recordmonitor (the bridge decides). A fake mutter
-# --version, and a systemctl with no user manager (the host's own services must not answer)
+# the doctor says so (warn, not fail), and run still passes -recordmonitor (the bridge decides). Whether the bridge
+# gets XWLBRIDGE_RECORDMONITOR=force is read where the service gets its environment, never from the doctor's own: a
+# fake mutter --version, and a fake user manager with its state in $FAKE_SVC (manager: show-environment; environment,
+# envfiles, unset: the unit's Environment=, EnvironmentFiles, UnsetEnvironment; mainpid: its main process, 0 = not
+# running)
 if command -v python3 >/dev/null; then
   mkdir -p "$T/fakemutter"
   printf '#!/bin/sh\necho "mutter ${FAKE_MUTTER_VERSION:-50.1}"\n' >"$T/fakemutter/mutter"
-  printf '#!/bin/sh\nexit 1\n' >"$T/fakemutter/systemctl"
+  cat >"$T/fakemutter/systemctl" <<'EOS'
+#!/bin/bash
+s=${FAKE_SVC:?}
+case "$*" in
+  "--user show-environment") cat "$s/manager" 2>/dev/null;;
+  "--user show -p MainPID --value "*) cat "$s/mainpid" 2>/dev/null || echo 0;;
+  "--user show -p Environment --value "*) cat "$s/environment" 2>/dev/null || echo;;
+  "--user show -p EnvironmentFiles --value "*) cat "$s/envfiles" 2>/dev/null;;
+  "--user show -p UnsetEnvironment --value "*) cat "$s/unset" 2>/dev/null || echo;;
+  *) exit 1;;
+esac
+EOS
   chmod 755 "$T/fakemutter"/*
+  SVC=$T/svc
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "capture=monitor"
-  # cdoc MUTTER_VERSION [XWLBRIDGE_RECORDMONITOR]: the doctor's session.capture check
+  # cdoc MUTTER_VERSION [FILE CONTENT]...: the doctor's session.capture check ("status summary // detail"), with
+  # these $FAKE_SVC files (and nothing else) for the user manager
   cdoc() {
-    ( unset XWLBRIDGE_RECORDMONITOR; [ $# -gt 1 ] && export XWLBRIDGE_RECORDMONITOR=$2
-      FAKE_MUTTER_VERSION=$1 PATH="$T/fakemutter:$T/empty:$SYS" "$C" doctor --json 2>/dev/null ) | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="session.capture"]; print(c[0]["status"] + " " + c[0]["summary"] if c else "missing")'
+    local v=$1; shift; rm -rf "$SVC"; mkdir -p "$SVC"
+    while [ $# -ge 2 ]; do printf '%s\n' "$2" >"$SVC/$1"; shift 2; done
+    FAKE_SVC=$SVC FAKE_MUTTER_VERSION=$v PATH="$T/fakemutter:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="session.capture"]; print(c[0]["status"] + " " + c[0]["summary"] + " // " + c[0]["detail"].replace("\n", " ") if c else "missing")'
   }
+  AREA="^warn capture=monitor on mutter 50.1: the bridge records with RecordArea instead (mutter#2718"
+  FORCED="^warn capture=monitor on mutter 50.1 with XWLBRIDGE_RECORDMONITOR=force: the bridge records with RecordMonitor"
   out=$(cdoc 50.1)
-  check "doctor: capture=monitor on mutter 50.1 -> warn, RecordArea instead" grep -q "^warn capture=monitor on mutter 50.1: the bridge records with RecordArea instead (mutter#2718" <<<"$out"
+  check "doctor: capture=monitor on mutter 50.1 -> warn, RecordArea instead" grep -q "$AREA" <<<"$out"
   out=$(cdoc 51.0)
   check "doctor: capture=monitor on mutter 51.0 -> ok" grep -q "^ok capture=monitor (RecordMonitor) on mutter 51.0" <<<"$out"
-  out=$(cdoc 50.1 force)
-  check "doctor: XWLBRIDGE_RECORDMONITOR=force on mutter 50.1 -> warn, RecordMonitor used" grep -q "^warn capture=monitor on mutter 50.1 with XWLBRIDGE_RECORDMONITOR=force: the bridge records with RecordMonitor" <<<"$out"
-  out=$(cdoc 50.1 " FORCE")
-  check "  ...in any case" grep -q "^warn .*with XWLBRIDGE_RECORDMONITOR=force" <<<"$out"
-  out=$(cdoc 50.1 1)
-  check "  ...a value other than force forces nothing" grep -q "^warn capture=monitor on mutter 50.1: the bridge records with RecordArea instead" <<<"$out"
-  out=$(PATH="$T/fakemutter:$T/empty:$SYS" "$C" run 2>/dev/null)
+  out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force")
+  check "doctor: XWLBRIDGE_RECORDMONITOR=force in the user manager's environment -> warn, RecordMonitor used" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from the user manager'"'"'s environment" <<<"$2"' _ "$FORCED" "$out"
+  out=$(cdoc 50.1 environment "XWLBRIDGE_RECORDMONITOR=force")
+  check "  ...in the unit's Environment=" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from xwlbridge-realvnc.service'"'"'s Environment=" <<<"$2"' _ "$FORCED" "$out"
+  printf '# a drop-in'"'"'s EnvironmentFile=\nOTHER=1\nXWLBRIDGE_RECORDMONITOR= " FORCE"\n' >"$T/svc.env"
+  out=$(cdoc 50.1 envfiles "$T/svc.env (ignore_errors=no)")
+  check "  ...in an EnvironmentFile= (quoted, any case)" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from $3 (xwlbridge-realvnc.service'"'"'s EnvironmentFile=)" <<<"$2"' _ "$FORCED" "$out" "$T/svc.env"
+  # an EnvironmentFile= that does not assign it leaves what came before (systemd only adds the file's assignments)
+  printf 'OTHER=1\n' >"$T/other.env"
+  out=$(cdoc 50.1 environment "XWLBRIDGE_RECORDMONITOR=force" envfiles "$T/other.env (ignore_errors=no)")
+  check "  ...Environment= force, an EnvironmentFile= without it -> still RecordMonitor" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from xwlbridge-realvnc.service'"'"'s Environment=" <<<"$2"' _ "$FORCED" "$out"
+  out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force" envfiles "$T/other.env (ignore_errors=yes)")
+  check "  ...the manager's force, an EnvironmentFile= without it -> still RecordMonitor" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from the user manager'"'"'s environment" <<<"$2"' _ "$FORCED" "$out"
+  out=$(cdoc 50.1 envfiles "$T/svc.env (ignore_errors=no)"$'\n'"$T/other.env (ignore_errors=no)")
+  check "  ...two EnvironmentFile=s, force then one without it -> still RecordMonitor, from the first" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from $3 (xwlbridge-realvnc.service'"'"'s EnvironmentFile=)" <<<"$2"' _ "$FORCED" "$out" "$T/svc.env"
+  printf 'XWLBRIDGE_RECORDMONITOR=1\nOTHER=1\nXWLBRIDGE_RECORDMONITOR=force\n' >"$T/last.env"
+  out=$(cdoc 50.1 envfiles "$T/last.env (ignore_errors=no)")
+  check "  ...a file's last assignment wins (1, then force -> RecordMonitor)" bash -c 'grep -q "$1" <<<"$2" && grep -qF "XWLBRIDGE_RECORDMONITOR=force comes from $3 (" <<<"$2"' _ "$FORCED" "$out" "$T/last.env"
+  out=$(cdoc 50.1 environment "XWLBRIDGE_RECORDMONITOR=1")
+  check "  ...a value other than force forces nothing" grep -q "$AREA" <<<"$out"
+  out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force" environment "A=1 XWLBRIDGE_RECORDMONITOR= B=2")
+  check "  ...an empty Environment= assignment clears the manager's" grep -q "$AREA" <<<"$out"
+  out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force" unset "XWLBRIDGE_RECORDMONITOR")
+  check "  ...UnsetEnvironment= removes it" grep -q "$AREA" <<<"$out"
+  out=$( (export XWLBRIDGE_RECORDMONITOR=force; cdoc 50.1) )
+  check "  ...the doctor's own environment is not the service's (forces nothing)" grep -q "$AREA" <<<"$out"
+  # the running service: its main process's environment is the fact, whatever the unit says now
+  env XWLBRIDGE_RECORDMONITOR=force sleep 30 & RUNNING=$!
+  out=$(cdoc 50.1 mainpid "$RUNNING")
+  check "  ...the running service's environment has it -> RecordMonitor" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from the running service'"'"'s environment (pid $3)" <<<"$2"' _ "$FORCED" "$out" "$RUNNING"
+  kill $RUNNING 2>/dev/null; wait $RUNNING 2>/dev/null
+  env -u XWLBRIDGE_RECORDMONITOR sleep 30 & RUNNING=$!
+  out=$(cdoc 50.1 mainpid "$RUNNING" manager "XWLBRIDGE_RECORDMONITOR=force")
+  check "  ...the running service's environment has none (set since it started) -> RecordArea" grep -q "$AREA" <<<"$out"
+  kill $RUNNING 2>/dev/null; wait $RUNNING 2>/dev/null
+  out=$(PATH="$T/fakemutter:$T/empty:$SYS" FAKE_SVC=$SVC "$C" run 2>/dev/null)
   check "capture=monitor: run still gives the bridge -recordmonitor" grep -qx -- "ARG=-recordmonitor" <<<"$out"
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
   out=$(cdoc 50.1)

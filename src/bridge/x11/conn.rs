@@ -3056,7 +3056,7 @@ mod tests {
     fn an_unhandled_request_is_refused_every_time_and_logged_once_per_client() {
         // ListFonts (49) is what an Xlib/Tk app on the built-in engine sends;
         // one client sent it 663 times in a stored log, each with a line
-        let server = Server::for_test();
+        let server = Server::for_test(&[]);
         let (mut one, mut one_peer) = connection(&server);
         let (mut two, mut two_peer) = connection(&server);
         let ((), lines) = crate::logcap::capture(|| {
@@ -3113,7 +3113,7 @@ mod tests {
             };
             raw(&request.serialize().0)
         };
-        let server = Server::for_test();
+        let server = Server::for_test(&[]);
         let (mut one, _one_peer) = connection(&server);
         let (mut two, _two_peer) = connection(&server);
         let ((), lines) = crate::logcap::capture(|| {

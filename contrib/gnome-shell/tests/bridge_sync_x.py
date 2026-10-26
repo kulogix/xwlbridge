@@ -74,6 +74,9 @@ elif cmd == 'activate':
 elif cmd == 'stack':  # the root's children (bottom to top) that are these xids
     ids = [int(v, 0) for v in sys.argv[2:]]
     print(' '.join('%#x' % c.id for c in root.query_tree().children if c.id in ids))
+elif cmd == 'extents':  # the frame extents the window's frame declares (_NET_FRAME_EXTENTS): left,right,top,bottom
+    p = w.get_full_property(d.intern_atom('_NET_FRAME_EXTENTS'), Xatom.CARDINAL)
+    print(','.join(str(v) for v in p.value) if p else 'none')
 elif cmd == 'netstate':
     p = w.get_full_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM)
     print(' '.join(d.get_atom_name(a) for a in (p.value if p else [])))

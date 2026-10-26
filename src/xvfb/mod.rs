@@ -4429,8 +4429,11 @@ mod tests {
         assert!(k.rings(&bell_on(12, true)));
     }
 
-    /// A real Xvfb, for the tests that need the X server's own behaviour;
-    /// None where there is none (GitHub's runners), and the test is skipped.
+    /// A real Xvfb, for the tests that need the X server's own behaviour.
+    /// Where none is installed, the test is skipped; GitHub's Ubuntu runners
+    /// have one (and CI installs it), so the test runs there. An Xvfb that is
+    /// installed but does not start fails the test: a broken one must not
+    /// look like a missing one.
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,
@@ -4439,7 +4442,7 @@ mod tests {
     impl TestXvfb {
         pub(super) fn start() -> Option<TestXvfb> {
             use std::io::BufRead;
-            let child = {
+            let spawned = {
                 let _spawning = SPAWNING
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -4449,16 +4452,27 @@ mod tests {
                     .stdout(std::process::Stdio::piped())
                     .stderr(std::process::Stdio::null())
                     .spawn()
-                    .ok()?
+            };
+            let child = match spawned {
+                Ok(child) => child,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    eprintln!("skipped: no Xvfb here");
+                    return None;
+                }
+                Err(e) => panic!("Xvfb is installed but can't be started: {e}"),
             };
             let mut x = TestXvfb {
                 child,
                 display: String::new(),
             };
-            let out = x.child.stdout.take()?;
+            let out = x.child.stdout.take().expect("Xvfb's stdout");
             let mut line = String::new();
-            std::io::BufReader::new(out).read_line(&mut line).ok()?;
-            x.display = format!(":{}", line.trim().parse::<u32>().ok()?);
+            let read = std::io::BufReader::new(out).read_line(&mut line);
+            let status = x.child.try_wait().ok().flatten();
+            let n = line.trim().parse::<u32>().unwrap_or_else(|_| {
+                panic!("Xvfb reported no display ({read:?}, {line:?}, exit {status:?})")
+            });
+            x.display = format!(":{n}");
             Some(x)
         }
 
@@ -4484,7 +4498,6 @@ mod tests {
         use x11rb::protocol::xkb::{self, ConnectionExt as _};
         use x11rb::protocol::xproto::ConnectionExt as _;
         let Some(xvfb) = TestXvfb::start() else {
-            eprintln!("skipped: no Xvfb here");
             return;
         };
         // the agent: the reverse master (as setup_reverse makes it), then the bells

@@ -2,6 +2,8 @@
 mod args;
 mod geometry;
 mod layout;
+#[cfg(all(test, feature = "gnome"))]
+pub mod testbus;
 mod transform;
 pub mod wire;
 

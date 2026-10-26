@@ -173,7 +173,7 @@ fi
 echo "gnome-shell: $gs_status${crashed_at:+, at $crashed_at}; survived $survived/$CYCLES cycles"
 grep -E "received signal|^#[0-9]+ " "$OUT/shell.log" | head -8 | sed 's/^/  shell: /'
 refused=$(grep -c -- '-recordmonitor refused' "$OUT/bridge.log")
-forced=$(grep -c 'XWLBRIDGE_RECORDMONITOR=force' "$OUT/bridge.log")
+forced=$(grep -c 'XWLBRIDGE_RECORDMONITOR=force: recording with RecordMonitor' "$OUT/bridge.log")   # (the refusal's hint names the variable too)
 area=$(grep -c 'with RecordArea$' "$OUT/bridge.log"); mon=$(grep -c 'with RecordMonitor$' "$OUT/bridge.log")
 echo "bridge: refusal lines $refused, force lines $forced, streams recorded with RecordArea $area, with RecordMonitor $mon"
 grep -m2 -E -- '-recordmonitor refused|XWLBRIDGE_RECORDMONITOR' "$OUT/bridge.log" | sed 's/^/  bridge: /'

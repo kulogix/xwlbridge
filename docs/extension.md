@@ -42,7 +42,9 @@ its log:
 - It does this only when `extension=auto`, when the GNOME Shell that runs is one the extension is for (by GNOME's
   own `shell-version` rule; on another one, such as Ubuntu 24.04's GNOME 46, the doctor says that GNOME does not
   load it), and when there is no copy of `install.sh`'s in `~/.local/share/gnome-shell/extensions/` (`install.sh`
-  enables that one itself).
+  enables that one itself). Both copies are looked for where GNOME Shell looks, as `xwlbridge-ctl doctor` does: the
+  session's `XDG_DATA_HOME`, then each directory of its `XDG_DATA_DIRS` (the user manager's environment, which
+  GNOME Shell gets too).
 - It writes a marker, `~/.local/state/xwlbridge/extension-enabled`. From then on the extension is yours to turn on
   and off: turn it off in the Extensions app or with `gnome-extensions disable xwlbridge-windows@xwlbridge`, and it
   stays off. An extension you had turned off before the first start (in `disabled-extensions`) stays off too.
@@ -215,15 +217,18 @@ installed during a session (enabled for the next login). `packaging/tests/test_c
 and the service's choices with fakes (opt-out, upgrades, a user who turned the extension off, GNOME versions and
 the doctor on a GNOME Shell the extension is not for, no running shell, settings that cannot be read or written
 or do not keep the change, a lock, a shell that does not answer or writes late, a start stopped or killed while
-it enables it, two starts at once, GNOME's `$XDG_DATA_DIRS` search path).
+it enables it, two starts at once, GNOME's `$XDG_DATA_DIRS` search path, the session's and not the starting
+process's).
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
-`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|off|nofit]` runs a bridge binary with `-showwindows` against
-this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized, raised and flagged from the X
-side, and from the desktop by a probe extension): placement at map, self-moves and the clamp, desktop moves,
-an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the extension going and
-coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0.1.2 behaviour with
+`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|sync-nodecorations|off|nofit]` runs a bridge binary
+with `-showwindows` against this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized, raised
+and flagged from the X side, and from the desktop by a probe extension): the frame around each window (measured on
+both sides and checked against the `_NET_FRAME_EXTENTS` the bridge declares), placement at map, self-moves and the
+clamp, desktop moves, an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the
+extension going and coming back (as at the lock screen) and maximise (25 checks); `sync` runs with the bridge's
+decorations, `sync-nodecorations` with `-nodecorations`; `off` checks the 0.1.2 behaviour with
 `XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went

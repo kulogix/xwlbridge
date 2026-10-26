@@ -50,6 +50,35 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    /// The server for `config`, its screen and input at the configured
+    /// geometry, before any connection or backend.
+    pub fn new(
+        config: Config,
+        input: Arc<Input>,
+        xwayland_clip: Option<crate::uidisplay::UiDisplay>,
+    ) -> Server {
+        let geom = config.geometry.unwrap_or_default();
+        let atoms = Atoms::new(config.xkb());
+        Server {
+            config,
+            atoms: Mutex::new(atoms),
+            screen: Mutex::new(Screen::new(geom.width, geom.height)),
+            input,
+            events: EventSink::default(),
+            clipboard: Clipboard::default(),
+            framebuffer: Arc::new(Framebuffer::default()),
+            damage: DamageSink::default(),
+            cursor: CursorState::default(),
+            dynres: DynRes::default(),
+            keymap: Mutex::new(None),
+            keymap_text: Mutex::new(None),
+            keymap_gen: std::sync::atomic::AtomicU64::new(0),
+            keymap_group: std::sync::atomic::AtomicU32::new(0),
+            xwayland_clip,
+            auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
     /// Records a new compositor keymap text (backends call this alongside
     /// building [`keymap`](Self::keymap)).
     pub fn set_keymap_text(&self, text: &str) {
@@ -117,30 +146,54 @@ impl Server {
 
 #[cfg(test)]
 impl Server {
-    /// The server `main` builds for the built-in engine with no options, for
-    /// tests that drive a [`Connection`](crate::bridge::x11::conn::Connection).
-    pub fn for_test() -> Arc<Self> {
-        let (config, _) = Config::parse_args("xwlbridge", &[]).expect("no options");
+    /// The server `main` builds for these command-line options (none: the
+    /// built-in engine), through [`Server::new`], with its own input and no
+    /// desktop Xwayland (the gnome backend's tests make one): for tests that
+    /// drive a [`Connection`](crate::bridge::x11::conn::Connection) or a
+    /// backend.
+    pub fn for_test(args: &[&str]) -> Arc<Self> {
+        let argv: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+        let (config, _) = Config::parse_args("xwlbridge", &argv).expect("test options");
         let geom = config.geometry.unwrap_or_default();
         let input = Arc::new(Input::new(geom.width, geom.height, config.input_policy()));
-        let atoms = Atoms::new(config.xkb());
-        Arc::new(Server {
-            config,
-            atoms: Mutex::new(atoms),
-            screen: Mutex::new(Screen::new(geom.width, geom.height)),
-            input,
-            events: EventSink::default(),
-            clipboard: Clipboard::default(),
-            framebuffer: Arc::new(Framebuffer::default()),
-            damage: DamageSink::default(),
-            cursor: CursorState::default(),
-            dynres: DynRes::default(),
-            keymap: Mutex::new(None),
-            keymap_text: Mutex::new(None),
-            keymap_gen: std::sync::atomic::AtomicU64::new(0),
-            keymap_group: std::sync::atomic::AtomicU32::new(0),
-            xwayland_clip: None,
-            auto_repeat_noted: std::sync::atomic::AtomicBool::new(false),
-        })
+        Arc::new(Server::new(config, input, None))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+
+    use super::Server;
+    use crate::util::Geometry;
+
+    #[test]
+    fn a_new_server_has_no_keymap_yet_and_has_noted_nothing() {
+        let s = Server::for_test(&[]);
+        assert!(s.keymap.lock().unwrap().is_none());
+        assert!(s.keymap_text.lock().unwrap().is_none());
+        assert_eq!(s.keymap_gen.load(Ordering::Acquire), 0);
+        assert_eq!(s.keymap_group.load(Ordering::Acquire), 0);
+        // the once-per-bridge auto-repeat line is still to come
+        assert!(!s.auto_repeat_noted.load(Ordering::Acquire));
+        assert!(s.xwayland_clip.is_none());
+    }
+
+    #[test]
+    fn the_test_server_is_the_one_main_builds_for_its_options() {
+        let s = Server::for_test(&["-geometry", "800x600"]);
+        let want = Geometry {
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(s.geometry(), want);
+        assert_eq!(s.config.geometry, Some(want));
+        // a keymap text bumps the generation, as the backends rely on
+        s.set_keymap_text("xkb_keymap {};");
+        assert_eq!(s.keymap_gen.load(Ordering::Acquire), 1);
+        assert_eq!(
+            s.keymap_text.lock().unwrap().as_deref(),
+            Some("xkb_keymap {};")
+        );
     }
 }
