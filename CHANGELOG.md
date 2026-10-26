@@ -7,6 +7,7 @@ All notable changes to xwlbridge are listed here. The format follows Keep a Chan
 ### Fixed
 
 - `-recordmonitor` (setting `capture=monitor`) is refused on mutter older than 51, where disabling a monitor recorded with RecordMonitor crashes GNOME Shell and ends the user's session ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718), fixed in mutter 51 by mutter!5316). There, and when mutter's version can't be read, the bridge says once that it refused and records with RecordArea, the default, which gives the same pixels. The cursor choice follows what is actually recorded, so on mutter 46 a refused `-recordmonitor` also draws the cursor into frames as RecordArea needs there. `XWLBRIDGE_RECORDMONITOR=force` overrides the check for a distribution's mutter that has the fix. `xwlbridge-ctl doctor` now warns instead of failing for `capture=monitor` on such a mutter, and says which recording the bridge will use.
+- GNOME: a "Stop sharing" on GNOME's screen-sharing indicator is final also right after or right before a monitor change. The bridge took a close of its session within 2 s after (or up to 3 s before) any monitor change, including a no-op apply or a colour-mode flip, for that change's doing and recreated the session, so sharing came straight back against the user's Stop; most likely right after a layout change, when the indicator reappears for the bridge's restarted session. GNOME never closes a remote-desktop session for a monitor change, so a close is now the lock screen or the user's Stop only.
 
 ## 0.3.0 (2026-10-25)
 
