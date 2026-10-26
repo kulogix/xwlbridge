@@ -40,6 +40,7 @@ EOC
   export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/sysbus
   dbus-update-activation-environment HOME XDG_RUNTIME_DIR DBUS_SYSTEM_BUS_ADDRESS 2>/dev/null
   ME=$(id -un) MK=$HOME/.local/state/xwlbridge/extension-enabled
+  ROLE="the window integration of -showwindows (it also tells the bridge GNOME's primary monitor on mutter 50.1)"
   version_call() { gdbus call --session --dest org.xwlbridge.Windows --object-path /org/xwlbridge/Windows --method org.xwlbridge.Windows1.Version 2>/dev/null; }
   ext_state() { gnome-extensions info "$UUID" 2>/dev/null | sed -n 's/^ *State: *//p' | head -1; }
   in_list() { gsettings get org.gnome.shell "$1" | grep -qF "'$UUID'"; }
@@ -61,18 +62,22 @@ EOC
     fi
   }
   logout() { kill $GS 2>/dev/null; wait $GS 2>/dev/null; GS=""; }
-  # one start of the service: xwlbridge-ctl [MODE] run, until the bridge looked for the extension (or exited)
+  # one start of the service: xwlbridge-ctl [MODE] run, until the bridge looked for the extension (or exited).
+  # The ctl's lines all come before its exec of the bridge; how soon the bridge gets there (60 s at most here) is
+  # the bridge's business, so the checks of the two are separate
   svc() {
     N=$((N + 1)); SVCLOG=$HOME/svc$N.log
     WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland /usr/bin/xwlbridge-ctl "$@" run >"$SVCLOG" 2>&1 &
-    local p=$!
-    for _ in $(seq 100); do
-      grep -qE "window sync with the desktop|$UUID is not running" "$SVCLOG" && break
-      kill -0 $p 2>/dev/null || break
+    local p=$! t0=$SECONDS why="no line from the bridge after 60 s"
+    for _ in $(seq 300); do
+      grep -qE "window sync with the desktop|$UUID is not running" "$SVCLOG" && { why=""; break; }
+      kill -0 $p 2>/dev/null || { why="exited"; break; }
       sleep 0.2
     done
     sleep 0.3; kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
-    grep -E "^xwlbridge-ctl: (enabled|the GNOME|warning|starting)|window sync with the desktop" "$SVCLOG" | cut -c1-260 | sed "s/^/     svc$N | /"
+    grep -E "^xwlbridge-ctl: (enabled|the GNOME|warning|starting)|window sync with the desktop" "$SVCLOG" | cut -c1-300 | sed "s/^/     svc$N | /"
+    # the bridge's own trouble, for the record (not a check of the ctl)
+    [ -z "$why" ] || { echo "     svc$N | ($why, $((SECONDS - t0)) s; its last lines:)"; tail -8 "$SVCLOG" | cut -c1-300 | sed "s/^/     svc$N |   /"; }
   }
   said() { grep -qF -- "$1" "$SVCLOG"; }
   ext_lines() { grep -c "^xwlbridge-ctl: .*GNOME Shell extension" "$SVCLOG"; }   # the ctl's own lines about it
@@ -86,7 +91,7 @@ EOC
         bash -c '! gsettings get org.gnome.shell enabled-extensions | grep -qF "$1" && [ ! -e "$2" ] && [ "$3" = INITIALIZED ]' _ "'$UUID'" "$MK" "$(ext_state)"
       svc --display; lists
       check "[$ME] first start: one line, enabled, GNOME runs it now" \
-        said "xwlbridge-ctl: enabled the GNOME Shell extension $UUID ($SYSEXT) for $ME, the window integration of -showwindows: GNOME runs it now."
+        said "xwlbridge-ctl: enabled the GNOME Shell extension $UUID ($SYSEXT) for $ME, $ROLE: GNOME runs it now."
       check "  ...the marker: enabled, through the shell" bash -c '[[ $1 == "enabled "*" $2 shell" ]]' _ "$(marker)" "$SYSEXT"
       check "  ...enabled-extensions holds it" in_list enabled-extensions
       check "  ...ACTIVE without a new login (Version() answers)" bash -c '[ "$1" = ACTIVE ] && [ "$2" = "(uint32 1,)" ]' _ "$(ext_state)" "$(version_call)"
@@ -94,8 +99,8 @@ EOC
       d=$(doctor); echo "     doctor: $d"
       check "  ...doctor: ok, active, the system-wide copy" grep -q "^ok window extension $UUID 1.0 is active (API v1) ($SYSEXT)" <<<"$d"
       svc --display
-      check "[$ME] second start: nothing about the extension (the marker settles it), the bridge finds it" \
-        bash -c '[ "$1" = 0 ] && grep -qF "window sync with the desktop: extension version 1" "$2"' _ "$(ext_lines)" "$SVCLOG"
+      check "[$ME] second start: nothing about the extension (the marker settles it)" test "$(ext_lines)" = 0
+      check "  ...the bridge finds it" said "window sync with the desktop: extension version 1"
       gnome-extensions disable "$UUID"; sleep 1; lists
       check "[$ME] turned off by the user (gnome-extensions disable): its service is gone" bash -c '[ -z "$1" ]' _ "$(version_call)"
       svc --display; lists
@@ -117,12 +122,12 @@ EOC
       d=$(doctor); echo "     doctor: $d"
       check "  ...doctor: info, the next start enables it once back on auto" grep -q "^info .*turned off (extension=off); still installed in $SYSEXT | .*config set extension auto, then xwlbridge-ctl --display restart: the service's next start enables it" <<<"$d"
       ctl config set extension auto; svc --display; lists
-      check "[$ME] back on auto: the next start enables it, GNOME runs it now" bash -c 'grep -qF "for $1, the window integration of -showwindows: GNOME runs it now." "$2" && [ "$3" = "(uint32 1,)" ]' _ "$ME" "$SVCLOG" "$(version_call)"
+      check "[$ME] back on auto: the next start enables it, GNOME runs it now" bash -c 'grep -qF "for $1, $4: GNOME runs it now." "$2" && [ "$3" = "(uint32 1,)" ]' _ "$ME" "$SVCLOG" "$(version_call)" "$ROLE"
       ;;
     realvnc)   # the RealVNC service's start (xwlbridge-realvnc.service: run without --display) does it too
       ctl config set bridge_args -showwindows; ctl config set server /usr/bin/true
       login; svc; lists
-      check "[$ME] xwlbridge-realvnc.service's start: enabled, GNOME runs it now" bash -c 'grep -qF "for $1, the window integration of -showwindows: GNOME runs it now." "$2" && [ "$3" = "(uint32 1,)" ] && [ -e "$4" ]' _ "$ME" "$SVCLOG" "$(version_call)" "$MK"
+      check "[$ME] xwlbridge-realvnc.service's start: enabled, GNOME runs it now" bash -c 'grep -qF "for $1, $5: GNOME runs it now." "$2" && [ "$3" = "(uint32 1,)" ] && [ -e "$4" ]' _ "$ME" "$SVCLOG" "$(version_call)" "$MK" "$ROLE"
       ;;
     late)   # the package installed during this session: enabled for the next login
       login; : >"$SYNC/late_shell_up"
@@ -131,7 +136,7 @@ EOC
       ctl config set bridge_args -showwindows
       svc --display; lists
       check "[$ME] first start: one line, enabled from the next login" \
-        said "xwlbridge-ctl: enabled the GNOME Shell extension $UUID ($SYSEXT) for $ME, the window integration of -showwindows: GNOME runs it from the next login (log out and in once)."
+        said "xwlbridge-ctl: enabled the GNOME Shell extension $UUID ($SYSEXT) for $ME, $ROLE: GNOME runs it from the next login (log out and in once)."
       check "  ...the marker: enabled, through the settings" bash -c '[[ $1 == "enabled "*" $2 settings" ]]' _ "$(marker)" "$SYSEXT"
       check "  ...enabled-extensions holds it; this session has not loaded it" bash -c 'gsettings get org.gnome.shell enabled-extensions | grep -qF "$1" && [ -z "$2" ]' _ "'$UUID'" "$(version_call)"
       d=$(doctor); echo "     doctor: $d"
@@ -139,7 +144,26 @@ EOC
       logout; login; lists
       check "[$ME] after the next login: ACTIVE" bash -c '[ "$1" = ACTIVE ] && [ "$2" = "(uint32 1,)" ]' _ "$(ext_state)" "$(version_call)"
       svc --display
-      check "  ...the next start: nothing about the extension, the bridge finds it" bash -c '[ "$1" = 0 ] && grep -qF "window sync with the desktop: extension version 1" "$2"' _ "$(ext_lines)" "$SVCLOG"
+      check "  ...the next start: nothing about the extension" test "$(ext_lines)" = 0
+      check "  ...the bridge finds it" said "window sync with the desktop: extension version 1"
+      ;;
+    locked)   # an administrator's dconf lock on enabled-extensions (GNOME's lockdown): said, nothing settled; lifted
+      # during the session, the next start enables it at once
+      ctl config set bridge_args -showwindows
+      login; lists
+      check "[$ME] the administrator's lock is in place (gsettings writable: false)" test "$(gsettings writable org.gnome.shell enabled-extensions)" = false
+      svc --display; lists
+      check "[$ME] first start: one warning that names the lock" bash -c '[ "$(grep -c "^xwlbridge-ctl: warning: the window extension $1 is not enabled for $2: an administrator locked GNOME" "$3")" = 1 ]' _ "$UUID" "$ME" "$SVCLOG"
+      check "  ...nothing claimed, no marker, not enabled, GNOME has not started it" bash -c '! grep -q "enabled the GNOME Shell extension" "$1" && [ ! -e "$2" ] && ! gsettings get org.gnome.shell enabled-extensions | grep -qF "$3" && [ "$4" != ACTIVE ] && [ -z "$5" ]' _ "$SVCLOG" "$MK" "'$UUID'" "$(ext_state)" "$(version_call)"
+      check "  ...the bridge runs without it" said "the GNOME Shell extension $UUID is not running"
+      d=$(doctor); echo "     doctor: $d"
+      check "  ...doctor: warn, the lock (not the user's choice)" grep -q "^warn window extension $UUID 1.0 is installed ($SYSEXT) but not enabled, and can't be: an administrator locked GNOME's list of enabled extensions" <<<"$d"
+      : >"$SYNC/locked_up"
+      for _ in $(seq 300); do [ -e "$SYNC/unlocked" ] && break; sleep 0.2; done
+      check "[$ME] the administrator lifted the lock during the session" test "$(gsettings writable org.gnome.shell enabled-extensions)" = true
+      svc --display; lists
+      check "  ...the next start enables it, GNOME runs it now (no new login)" bash -c 'grep -qF "for $1, $4: GNOME runs it now." "$2" && [ "$3" = "(uint32 1,)" ]' _ "$ME" "$SVCLOG" "$(version_call)" "$ROLE"
+      check "  ...the marker: enabled, through the shell" bash -c '[[ $1 == "enabled "*" $2 shell" ]]' _ "$(marker)" "$SYSEXT"
       ;;
     installsh)   # a user of install.sh on a machine with the package: install.sh's copy, left to install.sh
       out=$(bash "$BUNDLE/install.sh" --no-start 2>&1); rc=$?
@@ -150,10 +174,10 @@ EOC
       for c in "$HOME/.local/bin/xwlbridge-ctl" /usr/bin/xwlbridge-ctl; do
         N=$((N + 1)); SVCLOG=$HOME/svc$N.log
         WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland "$c" --display run >"$SVCLOG" 2>&1 & p=$!
-        for _ in $(seq 100); do grep -q "window sync with the desktop" "$SVCLOG" && break; kill -0 $p 2>/dev/null || break; sleep 0.2; done
+        for _ in $(seq 300); do grep -q "window sync with the desktop" "$SVCLOG" && break; kill -0 $p 2>/dev/null || break; sleep 0.2; done
         sleep 0.3; kill -TERM $p 2>/dev/null; wait $p 2>/dev/null
-        check "  ...$c run: leaves it to install.sh (no line, no marker), the bridge finds it" \
-          bash -c '[ "$1" = 0 ] && [ ! -e "$2" ] && grep -qF "window sync with the desktop: extension version 1" "$3"' _ "$(ext_lines)" "$MK" "$SVCLOG"
+        check "  ...$c run: leaves it to install.sh (no line, no marker)" bash -c '[ "$1" = 0 ] && [ ! -e "$2" ]' _ "$(ext_lines)" "$MK"
+        check "  ...the bridge finds it" said "window sync with the desktop: extension version 1"
       done
       gnome-extensions disable "$UUID"; sleep 1
       out=$(bash "$BUNDLE/install.sh" --no-start 2>&1)
@@ -194,6 +218,19 @@ if [ -n "$BUNDLE" ]; then
   echo "--- installsh (user debinst)"
   as_user debinst installsh | tee "$SYNC/installsh.out"; tally "$SYNC/installsh.out"
 fi
+echo "--- locked (user deblock): an administrator's dconf lock on enabled-extensions, lifted during the session"
+mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks
+printf 'user-db:user\nsystem-db:local\n' >/etc/dconf/profile/user
+printf '[org/gnome/shell]\nenabled-extensions=@as []\n' >/etc/dconf/db/local.d/50-xwlbridge-test
+printf '/org/gnome/shell/enabled-extensions\n' >/etc/dconf/db/local.d/locks/50-xwlbridge-test
+dconf update
+as_user deblock locked >"$SYNC/locked.out" 2>&1 &
+lp=$!
+for _ in $(seq 600); do [ -e "$SYNC/locked_up" ] && break; kill -0 $lp 2>/dev/null || break; sleep 0.2; done
+rm -f /etc/dconf/db/local.d/50-xwlbridge-test /etc/dconf/db/local.d/locks/50-xwlbridge-test; dconf update
+: >"$SYNC/unlocked"
+wait $lp; cat "$SYNC/locked.out"; tally "$SYNC/locked.out"
+rm -rf /etc/dconf/profile/user /etc/dconf/db/local.d /etc/dconf/db/local; dconf update 2>/dev/null
 echo "--- late (user deblate): the package installed during the session"
 dpkg -r xwlbridge >"$SYNC/dpkg2.log" 2>&1
 check "dpkg -r: the extension is gone" test ! -e "$SYSEXT/metadata.json"

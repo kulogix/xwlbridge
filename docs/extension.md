@@ -203,10 +203,13 @@ container only: it installs the package and adds users) installs the Debian pack
 (`xwlbridge-ctl run`, with `-showwindows`) for fresh users, each in a scratch session with a real headless GNOME
 Shell: enabled at the first start and running without a new login, the bridge started right after finds it, a
 later disable kept across starts and logins, `extension=off` and back, the RealVNC service's start, a user of
-`install.sh` left to `install.sh`, and the package installed during a session (enabled for the next login; 36
-checks). `packaging/tests/test_ctl.sh` covers the installer's and the service's choices with fakes (opt-out,
-upgrades, a user who turned the extension off, GNOME versions, no running shell, settings that cannot be read or
-written, a shell that does not answer).
+`install.sh` left to `install.sh`, an administrator's dconf lock on `enabled-extensions` (said at the start and by
+the doctor, nothing settled; lifted during the session, the next start enables it at once), and the package
+installed during a session (enabled for the next login). `packaging/tests/test_ctl.sh` covers the installer's
+and the service's choices with fakes (opt-out, upgrades, a user who turned the extension off, GNOME versions and
+the doctor on a GNOME Shell the extension is not for, no running shell, settings that cannot be read or written
+or do not keep the change, a lock, a shell that does not answer or writes late, a start stopped or killed while
+it enables it, two starts at once, GNOME's `$XDG_DATA_DIRS` search path).
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
