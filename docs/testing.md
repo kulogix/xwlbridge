@@ -52,3 +52,9 @@ inside your own desktop session). Besides the window extension's (see [extension
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
   ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
   `xset s default` must restore 0/0 (13 checks).
+- `run_titles.sh BRIDGE [xvnc|xvfb|xwayland]`: titles of shown windows. X clients set `_NET_WM_NAME`/`WM_NAME` byte
+  for byte (a 4096-byte Latin-1 WM_NAME, a `_NET_WM_NAME` over 4096 bytes, titles mutter cuts to 512 characters
+  and titles it keeps whole, NULs, invalid UTF-8, a wrong type, an empty one, live changes), on the bridge and on
+  the shell's own Xwayland. Each shown window's title must be GNOME's own, as far as one Wayland request carries it
+  (4083 bytes), and every shown window must stay shown (78 checks). `SHELL_EXTERNAL=1` runs it against a
+  gnome-shell of another GNOME version in another container (no own Xwayland there, so no R comparison).

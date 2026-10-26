@@ -747,4 +747,44 @@ mod tests {
         assert!(!resizer.connected());
         drop(host);
     }
+
+    /// A request longer than 4096 bytes ends the client's connection on a
+    /// compositor with libwayland's limit (this one is wayland-backend's
+    /// server, with its default 4096-byte buffer; GNOME Shell's is
+    /// run_titles.sh): a 4096-byte Latin-1 X title sent whole did that to every
+    /// shown window. Through the bridge's sender the same title is a request of
+    /// exactly 4096 bytes, and the connection lives.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the unguarded request is what is measured
+    fn a_title_longer_than_one_request_ends_the_connection_unless_it_is_cut() {
+        let (host, fd) = Host::start(800, 600).unwrap();
+        let resizer = host.resizer();
+        let conn = Connection::from_socket(UnixStream::from(fd)).unwrap();
+        let mut queue = conn.new_event_queue::<T>();
+        let qh = queue.handle();
+        let mut t = T::default();
+        conn.display().get_registry(&qh, ());
+        queue.roundtrip(&mut t).unwrap();
+        let surface = t.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let xs = t.wm.as_ref().unwrap().get_xdg_surface(&surface, &qh, ());
+        let top = xs.get_toplevel(&qh, ());
+        let title = "\u{e9}".repeat(4096);
+        super::super::reverse::send_title(&top, &title);
+        queue
+            .roundtrip(&mut t)
+            .expect("a request of 4096 bytes is taken");
+        assert!(resizer.connected());
+        // the same title whole: 8208 bytes
+        top.set_title(title);
+        assert!(
+            queue.roundtrip(&mut t).is_err(),
+            "the compositor closes the connection"
+        );
+        let start = Instant::now();
+        while resizer.connected() && start.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!resizer.connected());
+        drop(host);
+    }
 }

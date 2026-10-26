@@ -25,8 +25,11 @@ impl DataControlManager for ZwlrDataControlManagerV1 {
     fn create_source(&self, qh: &QueueHandle<State>, published: Published) -> Self::Source {
         self.create_data_source(qh, published)
     }
-    fn offer(source: &Self::Source, mime: String) {
-        source.offer(mime);
+    fn offer(source: &Self::Source, mime: &str) {
+        if let Some(mime) = crate::util::wire::ident(mime, crate::util::wire::OFFER) {
+            #[allow(clippy::disallowed_methods)] // the guarded sender
+            source.offer(mime.to_owned());
+        }
     }
     fn set_selection(device: &Self::Device, sel: Sel, source: Option<&Self::Source>) {
         match sel {

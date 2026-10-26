@@ -3,6 +3,7 @@ mod args;
 mod geometry;
 mod layout;
 mod transform;
+pub mod wire;
 
 pub use args::ArgEnum;
 pub use geometry::{Geometry, bbox, mm};

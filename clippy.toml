@@ -1,0 +1,50 @@
+# Every Wayland request that carries a string goes through a guarded sender (src/util/wire.rs): a request over
+# 4096 bytes ends the whole connection (wayland-backend's MAX_BYTES_OUT; under -showwindows, every shown window),
+# and a NUL in a string panics the sending thread. The senders carry #[allow(clippy::disallowed_methods)].
+disallowed-methods = [
+    # wayland.xml
+    { path = "wayland_client::protocol::wl_data_source::WlDataSource::offer", reason = "send strings through util::wire" },
+    { path = "wayland_client::protocol::wl_data_offer::WlDataOffer::accept", reason = "send strings through util::wire" },
+    { path = "wayland_client::protocol::wl_data_offer::WlDataOffer::receive", reason = "send strings through util::wire" },
+    { path = "wayland_client::protocol::wl_shell_surface::WlShellSurface::set_title", reason = "send strings through util::wire" },
+    { path = "wayland_client::protocol::wl_shell_surface::WlShellSurface::set_class", reason = "send strings through util::wire" },
+    # xdg
+    { path = "wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel::set_title", reason = "send strings through util::wire (reverse.rs send_title)" },
+    { path = "wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel::set_app_id", reason = "send strings through util::wire (reverse.rs send_app_id)" },
+    { path = "wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1::activate", reason = "send strings through util::wire (a token: whole or not at all)" },
+    { path = "wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1::set_app_id", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1::set_toplevel_tag", reason = "send strings through util::wire (reverse.rs send_tag)" },
+    { path = "wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1::set_toplevel_description", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1::set_name", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::xdg::foreign::zv1::client::zxdg_importer_v1::ZxdgImporterV1::import", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2::import_toplevel", reason = "send strings through util::wire" },
+    # ext
+    { path = "wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1::offer", reason = "send strings through util::wire (data_control ext.rs offer)" },
+    { path = "wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1::receive", reason = "send strings through util::wire (clipboard.rs DataOffer::receive)" },
+    { path = "wayland_protocols::ext::workspace::v1::client::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1::create_workspace", reason = "send strings through util::wire" },
+    # wp
+    { path = "wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1::offer", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1::receive", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_sandbox_engine", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_app_id", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_instance_id", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1::set_surrounding_text", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1::set_preferred_language", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3::set_surrounding_text", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::commit_string", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::preedit_string", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::language", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2::set_feedback", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2::set_feedback", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2::set_feedback", reason = "send strings through util::wire" },
+    { path = "wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2::set_feedback", reason = "send strings through util::wire" },
+    # wlr
+    { path = "wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1::offer", reason = "send strings through util::wire (data_control wlr.rs offer)" },
+    { path = "wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1::receive", reason = "send strings through util::wire (clipboard.rs DataOffer::receive)" },
+    { path = "wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1::get_layer_surface", reason = "send strings through util::wire" },
+    # misc
+    { path = "wayland_protocols_misc::gtk_primary_selection::client::gtk_primary_selection_source::GtkPrimarySelectionSource::offer", reason = "send strings through util::wire" },
+    { path = "wayland_protocols_misc::gtk_primary_selection::client::gtk_primary_selection_offer::GtkPrimarySelectionOffer::receive", reason = "send strings through util::wire" },
+    { path = "wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::commit_string", reason = "send strings through util::wire" },
+    { path = "wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::set_preedit_string", reason = "send strings through util::wire" },
+]

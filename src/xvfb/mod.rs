@@ -100,6 +100,8 @@ mod rfb;
 mod settings;
 // -showwindows' pointer during a held self-drag of a synced window (reverse.rs)
 mod selfdrag;
+// shown windows' titles from their X properties, as mutter makes them (text.rs)
+mod text;
 // the -showwindows X tray (gnome and xvfb only; see tray::enabled for the setting)
 #[cfg_attr(not(all(feature = "gnome", feature = "xvfb")), allow(dead_code))]
 mod tray;
@@ -4528,6 +4530,75 @@ mod tests {
                 (core, true),
             ]
         );
+    }
+
+    /// The title of a shown window as mutter makes it, read from a real X
+    /// server: a 4096-byte Latin-1 WM_NAME (the title that ended every shown
+    /// window's connection) and a `_NET_WM_NAME` longer than what is read, as
+    /// far as one request carries them, mutter's 512-character cut, and its
+    /// rules for a NUL and a wrong type.
+    #[test]
+    fn a_real_x_server_gives_shown_windows_mutters_titles() {
+        use super::{CreateWindowAux, WindowClass};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
+        use x11rb::wrapper::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let c = xvfb.connect();
+        let atom = |n: &[u8]| c.intern_atom(false, n).unwrap().reply().unwrap().atom;
+        let (net, utf8) = (atom(b"_NET_WM_NAME"), atom(b"UTF8_STRING"));
+        let (wm_name, string) = (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into());
+        let w = c.generate_id().unwrap();
+        let root = c.setup().roots[0].root;
+        c.create_window(
+            0,
+            w,
+            root,
+            0,
+            0,
+            10,
+            10,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        let set = |prop: u32, ty: u32, v: &[u8]| {
+            c.change_property8(PropMode::REPLACE, w, prop, ty, v)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        let title = || super::reverse::read_title(&c, net, utf8, w);
+        assert_eq!(title(), "");
+        // mutter keeps all 4096 characters; one request carries 2041
+        set(wm_name, string, &[0xe9; 4096]);
+        assert_eq!(title(), "\u{e9}".repeat(2041));
+        // mutter cuts a title that begins with 513 ASCII characters to 512
+        set(wm_name, string, "x".repeat(600).as_bytes());
+        assert_eq!(title(), "x".repeat(512));
+        // 6000 bytes: the first 4096 are read, the last character cut, and
+        // the 4083 bytes one request carries are sent
+        set(net, utf8, "日".repeat(2000).as_bytes());
+        assert_eq!(title(), "日".repeat(1361));
+        set(net, utf8, "Grüße 日本".as_bytes());
+        assert_eq!(title(), "Grüße 日本");
+        // a NUL: _NET_WM_NAME is invalid, WM_NAME ends there
+        set(net, utf8, b"a\0b");
+        set(wm_name, string, b"first\0second");
+        assert_eq!(title(), "first");
+        // a _NET_WM_NAME that is not UTF8_STRING is not one
+        set(net, string, b"not UTF8_STRING");
+        assert_eq!(title(), "first");
+        // an empty one is a title
+        set(net, utf8, b"");
+        assert_eq!(title(), "");
+        c.delete_property(w, net).unwrap().check().unwrap();
+        assert_eq!(title(), "first");
     }
 
     /// Held by the tests that spawn processes while they bind sockets: a child

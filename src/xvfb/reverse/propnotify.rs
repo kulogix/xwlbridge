@@ -22,7 +22,7 @@ impl State {
                 let title = self.title(e.window);
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     if let Role::Toplevel(t) = &s.role {
-                        t.set_title(title.clone());
+                        super::send_title(t, &title);
                     }
                     // the header's title is its own surface: relayout it, no
                     // client pixels are copied
