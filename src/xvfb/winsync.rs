@@ -18,7 +18,7 @@
 //! events into `Geometry` and does what comes out (a MoveResize to send, or
 //! an X ConfigureWindow plus the synthetic ConfigureNotify of ICCCM 4.1.5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// An X window id.
@@ -974,6 +974,9 @@ pub struct Layers {
     own: HashMap<Xid, bool>,
     parent: HashMap<Xid, Xid>,
     told: HashMap<Xid, bool>,
+    /// Told above before the desktop side went away: told again at the
+    /// next `changes`, above or not (`retell`).
+    again: HashSet<Xid>,
 }
 
 impl Layers {
@@ -995,6 +998,7 @@ impl Layers {
         self.own.remove(&xid);
         self.parent.remove(&xid);
         self.told.remove(&xid);
+        self.again.remove(&xid);
     }
 
     /// Whether `xid` is above: its own wish or its parent chain's (a cycle
@@ -1014,14 +1018,16 @@ impl Layers {
     }
 
     /// What to tell the desktop (SetAbove), by window: every known window
-    /// whose state differs from what it was told (untold = not above).
+    /// whose state differs from what it was told (untold = not above), and
+    /// every one `retell` marked.
     pub fn changes(&mut self) -> Vec<(Xid, bool)> {
         let mut xids: Vec<Xid> = self.own.keys().copied().collect();
         xids.sort_unstable();
         let mut out = Vec::new();
         for w in xids {
             let on = self.above(w);
-            if self.told.get(&w).copied().unwrap_or(false) != on {
+            let again = self.again.remove(&w);
+            if again || self.told.get(&w).copied().unwrap_or(false) != on {
                 self.told.insert(w, on);
                 out.push((w, on));
             }
@@ -1029,8 +1035,17 @@ impl Layers {
         out
     }
 
-    /// The desktop side came back: tell it again (the next `changes`).
+    /// The desktop side came back: tell it again (the next `changes`). A
+    /// window told above before is told either way: above again, or not
+    /// above when it no longer is (its client asked while the desktop side
+    /// was away, and the desktop kept what it was told).
     pub fn retell(&mut self) {
+        self.again = self
+            .told
+            .iter()
+            .filter(|(_, on)| **on)
+            .map(|(w, _)| *w)
+            .collect();
         self.told.clear();
     }
 
@@ -1039,12 +1054,13 @@ impl Layers {
         self.told.get(&xid).copied().unwrap_or(false)
     }
 
-    /// The desktop's first report of `xid` (`on`: above there). It is never
-    /// the user's change, since the user has not seen the window yet, so it
-    /// does not become the window's wish. When it contradicts what the
-    /// desktop was told, the telling did not reach it (a call can overtake
-    /// the window's tag, before the desktop knows the window: winstate audit
-    /// C2): true, and the next `changes` tells it again.
+    /// The desktop's first report of `xid` since it is shown (`on`: above
+    /// there; `StateStamps::seen`). It is never the user's change, since the
+    /// user has not seen the window yet, so it does not become the window's
+    /// wish. When it contradicts what the desktop was told, the telling did
+    /// not reach it (a call can overtake the window's tag, before the
+    /// desktop knows the window: winstate audit C2): true, and the next
+    /// `changes` tells it again.
     pub fn first_report(&mut self, xid: Xid, on: bool) -> bool {
         if self.told_above(xid) && !on {
             self.told.remove(&xid);
@@ -1142,6 +1158,9 @@ impl Reach {
 #[derive(Debug, Default)]
 pub struct StateStamps {
     newest: HashMap<Xid, u32>,
+    /// The windows the desktop has reported since they are shown, by this
+    /// extension or one before it (`seen`).
+    reported: HashSet<Xid>,
 }
 
 impl StateStamps {
@@ -1156,23 +1175,33 @@ impl StateStamps {
             Some(&cur) if !serial_newer(stamp, cur) => false,
             _ => {
                 self.newest.insert(xid, stamp);
+                self.reported.insert(xid);
                 true
             }
         }
     }
 
-    /// Whether a state report about `xid` was taken since it is shown (or
-    /// since the extension came): the next one is the desktop's first.
+    /// Whether a state report about `xid` was taken since it is shown,
+    /// whichever extension sent it: when not, the next one is the desktop's
+    /// first report of the window (`Layers::first_report`). The extension's
+    /// return does not make the next report a first one: the extension that
+    /// comes finds every shown window at once (it tags them when it is
+    /// enabled), so nothing told after that can overtake a tag, and its
+    /// first report of a window it already had is often the user's own
+    /// change (its reports of what did not change since went out before the
+    /// bridge was subscribed).
     pub fn seen(&self, xid: Xid) -> bool {
-        self.newest.contains_key(&xid)
+        self.reported.contains(&xid)
     }
 
     /// The window is no longer shown.
     pub fn forget(&mut self, xid: Xid) {
         self.newest.remove(&xid);
+        self.reported.remove(&xid);
     }
 
-    /// The extension went away: a new one numbers its messages afresh.
+    /// The extension went away: a new one numbers its messages afresh. The
+    /// windows it reported stay reported (`seen`).
     pub fn reset(&mut self) {
         self.newest.clear();
     }
@@ -1250,6 +1279,8 @@ pub fn layout_fits(monitors: &[MonitorInfo], screen: (u16, u16), scale: u32) -> 
 #[derive(Debug, Default)]
 pub struct Attention {
     told: HashMap<Xid, bool>,
+    /// Asked to demand attention since the last `hint` (`ask`).
+    asked: HashSet<Xid>,
 }
 
 impl Attention {
@@ -1258,14 +1289,30 @@ impl Attention {
     }
 
     /// The window's hints ask for attention or not: what to tell the
-    /// desktop (SetDemandsAttention), if anything (untold = no attention).
+    /// desktop (SetDemandsAttention), if anything (untold = no attention):
+    /// a change, or attention again after `ask`.
     pub fn hint(&mut self, xid: Xid, on: bool) -> Option<bool> {
+        let asked = self.asked.remove(&xid);
         let was = self.told.insert(xid, on).unwrap_or(false);
-        (was != on).then_some(on)
+        (was != on || (asked && on)).then_some(on)
+    }
+
+    /// The window manager is asked to make `xid` demand attention (an
+    /// activation the raise gating refused, or the client's
+    /// `_NET_WM_STATE` request): the next `hint` with attention tells the
+    /// desktop again even when it was told so already. mutter decides at
+    /// each request (`meta_window_set_demands_attention`, core/window.c,
+    /// sets its flag only for a window that is covered, minimised or on
+    /// another workspace: "If the window's in full view, there's no point
+    /// setting the flag"), so a window refused in full view and refused
+    /// again once covered demands attention then.
+    pub fn ask(&mut self, xid: Xid) {
+        self.asked.insert(xid);
     }
 
     pub fn forget(&mut self, xid: Xid) {
         self.told.remove(&xid);
+        self.asked.remove(&xid);
     }
 
     /// Whether the desktop was last told that `xid` demands attention.
@@ -3631,7 +3678,49 @@ mod tests {
         l.set(2, false, None);
         let _ = l.changes();
         l.retell();
+        assert!(!l.told_above(1), "untold until the next changes");
         assert_eq!(l.changes(), vec![(1, true)], "not-above needs no telling");
+        assert!(l.told_above(1));
+        assert!(l.changes().is_empty(), "told once");
+        // a window told above whose client removed it while the desktop side
+        // was away (the desktop kept it above): told "not above" then
+        l.set(3, true, None);
+        let _ = l.changes();
+        l.set(3, false, None);
+        l.retell();
+        assert_eq!(l.changes(), vec![(1, true), (3, false)]);
+        assert!(l.changes().is_empty());
+        // gone in between: nothing
+        l.retell();
+        l.forget(1);
+        assert!(l.changes().is_empty());
+    }
+
+    #[test]
+    fn attention_asked_for_again_is_told_again() {
+        // mutter decides at every request (meta_window_set_demands_attention
+        // sets its flag only for a covered window): a refusal in full view,
+        // then one once covered, are both told
+        let mut a = Attention::new();
+        a.ask(1);
+        assert_eq!(a.hint(1, true), Some(true), "the first refusal");
+        assert_eq!(a.hint(1, true), None, "a hint alone: on change only");
+        a.ask(1);
+        assert_eq!(a.hint(1, true), Some(true), "refused again: told again");
+        assert_eq!(a.hint(1, true), None, "the ask is used up");
+        // an ask while the window has the keyboard (no attention) tells
+        // nothing, and is not kept for later
+        a.ask(1);
+        assert_eq!(a.hint(1, false), Some(false));
+        a.ask(1);
+        assert_eq!(a.hint(1, false), None);
+        assert_eq!(a.hint(1, true), Some(true));
+        assert_eq!(a.hint(1, true), None);
+        // forgotten with the window
+        a.ask(2);
+        a.forget(2);
+        assert_eq!(a.hint(2, true), Some(true));
+        assert_eq!(a.hint(2, true), None);
     }
 
     #[test]
@@ -3761,6 +3850,32 @@ mod tests {
                 _ => assert!(u == both && f == both && none == both, "{e:?}"),
             }
         }
+    }
+
+    #[test]
+    fn the_desktops_first_report_comes_once_per_shown_window() {
+        let mut s = StateStamps::new();
+        assert!(
+            !s.seen(XID),
+            "shown, not reported yet: the next is the first"
+        );
+        assert!(s.take(XID, 10));
+        assert!(s.seen(XID));
+        // the extension went and came (the lock screen): it numbers afresh,
+        // but its first report of a window it already had is no first report
+        // of the window (the user's own change, often)
+        s.reset();
+        assert!(s.seen(XID), "still reported since shown");
+        assert!(s.take(XID, 3), "the new extension's numbering");
+        // a window shown while it was away: its first report is still to come
+        assert!(!s.seen(XID + 1));
+        // hidden and shown again: the next report is a first one
+        s.forget(XID);
+        assert!(!s.seen(XID));
+        s.reset();
+        assert!(!s.seen(XID));
+        assert!(s.take(XID, 4));
+        assert!(s.seen(XID));
     }
 
     #[test]

@@ -74,7 +74,12 @@ While the extension is there:
 - **Attention.** WM_HINTS UrgencyHint or `_NET_WM_STATE_DEMANDS_ATTENTION` -> `SetDemandsAttention`. When
   the window gets the keyboard, the bridge removes `_NET_WM_STATE_DEMANDS_ATTENTION` (EWMH makes that the
   window manager's job). An activation the raise gating turns into attention sets it too, as mutter's refusal
-  does; an urgency hint alone does not (mutter keeps urgency apart from the property).
+  does; an urgency hint alone does not (mutter keeps urgency apart from the property). GNOME flags only a
+  window that is covered, minimised or on another workspace, and decides again at each request, so the bridge
+  tells it every refused activation and every `_NET_WM_STATE_DEMANDS_ATTENTION` request, not only the first.
+  The extension does not report GNOME's decision, so the property's `_NET_WM_STATE_DEMANDS_ATTENTION` is what
+  the bridge told: a window in full view that asked has it, where GNOME's own Xwayland leaves it out, and a
+  TOGGLE of ABOVE (which tests it) then removes keep-above from such a window where GNOME's would add it.
 - **Always on Top.** The desktop's "Always on Top" on a shown window becomes its `_NET_WM_STATE_ABOVE`, so the
   user's choice also survives the lock screen. `_NET_WM_STATE` is the bridge's, as it is mutter's on GNOME's own
   Xwayland ([no-split.md](no-split.md#limits-of--showwindows)): keep-above and attention are in it once the
@@ -203,5 +208,7 @@ on GNOME's own Xwayland: FOCUSED follows the desktop's focus, a client's own wri
 STAYS_ON_TOP requests change nothing, mutter's toggle rule and order, a pre-map state read once (keep-above kept,
 SHADED and STAYS_ON_TOP dropped), the property deleted on withdraw, and a GTK 3 window
 (`gtk3_state_probe.py`) maximised before show that keeps no restore button and goes `:backdrop` while unfocused,
-and an SDL 2-style pre-map fullscreen kept for the mode emulation (25 checks on Xvnc). A held-button drag is not covered: the headless shell has no
+an SDL 2-style pre-map fullscreen kept for the mode emulation, a refused activation that GNOME flags once the
+window is covered (refused first in full view, then again), and after the extension went away and came back a
+keep-above its client removed meanwhile and the user's next Always on Top change (33 checks on Xvnc). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

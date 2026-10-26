@@ -1674,6 +1674,10 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_state_max_horz, Bridge),
         (a.net_wm_state_fullscreen, Bridge),
         (a.net_wm_state_modal, Bridge),
+        // the desktop's focus is xdg_toplevel's `activated` state, which
+        // mutter, KWin, sway and weston all send; a compositor that never
+        // sent it would leave every window unfocused here (GTK 3:
+        // `:backdrop`)
         (a.net_wm_state_focused, Bridge),
         (a.net_frame_extents, Decorations),
         (a.net_request_frame_extents, Decorations),
@@ -4072,8 +4076,12 @@ impl State {
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
                 self.hide(e.window, qh);
-                if withdrawn {
-                    let _ = self.x.delete_property(e.window, self.atoms.net_wm_state);
+                // a destroy unmaps too, and the window may be gone by now:
+                // its BadWindow means nothing
+                if withdrawn
+                    && let Ok(c) = self.x.delete_property(e.window, self.atoms.net_wm_state)
+                {
+                    c.ignore_error();
                 }
             }
             Event::DestroyNotify(e) => {
@@ -6763,11 +6771,13 @@ impl State {
         }
         let on = flags & winsync::st::ABOVE != 0;
         if first {
-            // the desktop's first report of the window, never the user's
-            // change: what was told before the desktop knew the window (the
-            // tag can come after the call: winstate audit C2) is told again;
-            // demands-attention is not in the report, so it is told again
-            // whenever it was told (a repeat changes nothing there)
+            // the desktop's first report of the window since it is shown
+            // (not since the extension came back: `StateStamps::seen`),
+            // never the user's change: what was told before the desktop knew
+            // the window (the tag can come after the call: winstate audit
+            // C2) is told again; demands-attention is not in the report, so
+            // it is told again whenever it was told (a repeat changes
+            // nothing there)
             let above = sync.layers.first_report(xid, on);
             let attention = sync.attention.told(xid);
             if attention {
@@ -6864,7 +6874,8 @@ impl State {
         sync.monitors = None;
         sync.monitors_asked = false;
         // the extension that comes may be a new one (a shell restart): it
-        // numbers its messages afresh
+        // numbers its messages afresh (the windows it reported stay
+        // reported: its first report after a return is no first report)
         sync.stamps.reset();
         if !on {
             self.sync_turn(false);
@@ -6878,10 +6889,19 @@ impl State {
     /// Window state syncs (`on`: the extension came) or no longer does (it
     /// went), whether or not the desktop's layout fits the X screen: when it
     /// comes, keep-above and attention are told again (the desktop side may
-    /// be new) and every shown toplevel's hints are read; `_NET_SUPPORTED`
-    /// and `_NET_ACTIVE_WINDOW` follow both ways.
+    /// be new; keep-above also to a window no longer above whose client
+    /// asked while the extension was away) and every shown toplevel's hints
+    /// are read; `_NET_SUPPORTED` and `_NET_ACTIVE_WINDOW` follow both ways.
     fn state_turn(&mut self, on: bool) {
         if on && let Some(sync) = self.sync.as_mut() {
+            // every window's keep-above as it is now, before the first
+            // telling (which tells them all): a client may have asked while
+            // the extension was away
+            for (w, s) in &self.windows {
+                if matches!(s.role, Role::Toplevel(_)) {
+                    sync.layers.set(*w, s.wm.above, s.parent);
+                }
+            }
             sync.layers.retell();
             for w in sync.attention.retell() {
                 sync.client
@@ -7231,13 +7251,29 @@ impl State {
         if r == Raise::DemandAttention {
             // the window manager's own demands-attention, as mutter sets it
             // for an activation it refuses (core/window.c:3850): told to the
-            // desktop and published by sync_flags
+            // desktop at every refusal (mutter decides at each one), and
+            // published by sync_flags
             if let Some(s) = self.windows.get_mut(&w) {
                 s.wm.attention = true;
             }
+            self.ask_attention(w);
             self.sync_flags(w);
         }
         r
+    }
+
+    /// The window manager is asked to make shown toplevel `w` demand
+    /// attention (a refused activation, the client's `_NET_WM_STATE`
+    /// request): its next `sync_flags` tells the desktop again even when it
+    /// was told so already, because the desktop decides at each request
+    /// (`winsync::Attention::ask`). Only while window state syncs: when the
+    /// extension comes back, `state_turn` tells what the state has then.
+    fn ask_attention(&mut self, w: Window) {
+        if self.state_synced_toplevel(w)
+            && let Some(sync) = self.sync.as_mut()
+        {
+            sync.attention.ask(w);
+        }
     }
 
     /// Keep-above and attention of shown toplevel `w`, from the window

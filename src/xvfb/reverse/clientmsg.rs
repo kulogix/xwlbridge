@@ -78,6 +78,10 @@ impl State {
             if let Some(s) = self.windows.get_mut(&e.window) {
                 s.wm = wm;
             }
+            if asks.attention {
+                // told again even when it was (mutter decides afresh)
+                self.ask_attention(e.window);
+            }
             // keep-above and attention go to the desktop (with the window
             // sync), and the property follows
             self.sync_flags(e.window);

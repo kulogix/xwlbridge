@@ -20,7 +20,11 @@
 //!
 //! What the desktop does not carry out for a window is not published
 //! ([`Carried`]): the property says what the desktop does with the window,
-//! never only what the client wished. A client that wrote
+//! not only what the client wished, with three exceptions: demands-attention
+//! is what the desktop was told (mutter decides it, and the desktop does not
+//! report it yet), a modal asked for after map is kept as declared, and a
+//! pre-map fullscreen is kept as an accepted request ([`mapped`]). A client
+//! that wrote
 //! `_NET_WM_STATE_MAXIMIZED_*` before map no longer reads "maximised" back
 //! while its window is shown normal-sized (GTK 3's restore button), and
 //! `_NET_WM_STATE_FOCUSED` follows the desktop's keyboard focus (GTK 3's
@@ -166,6 +170,11 @@ pub struct Asks {
     pub fullscreen: Option<bool>,
     /// Maximise or restore.
     pub maximize: Option<Maximize>,
+    /// The window is to demand attention: mutter calls
+    /// `meta_window_set_demands_attention`, which decides afresh at each
+    /// request (it sets the flag only for a window that is covered), so the
+    /// desktop is told again even when the state already has it.
+    pub attention: bool,
 }
 
 /// A maximise request: on or off, on the axes it names.
@@ -221,7 +230,11 @@ pub fn request(s: &mut WinState, action: u32, first: u32, second: u32, a: &State
     if names(a.above) {
         // mutter's toggle tests demands-attention, not above
         // (window-x11.c:3391-3392): a toggle makes a window above unless it
-        // demands attention
+        // demands attention. mutter tests its own flag, which it sets only
+        // for a covered window; `s.attention` is what was asked (the desktop
+        // reports no attention yet), so for a window in full view that
+        // asked for attention the toggle removes keep-above where mutter's
+        // adds it
         s.above = make(s.attention);
     }
     if names(a.below) {
@@ -229,6 +242,7 @@ pub fn request(s: &mut WinState, action: u32, first: u32, second: u32, a: &State
     }
     if names(a.attention) {
         s.attention = make(s.attention);
+        asks.attention = s.attention;
     }
     if names(a.sticky) {
         s.sticky = make(s.sticky);
@@ -246,16 +260,23 @@ pub struct Carried {
     /// Keep-above was told to the desktop (the extension's `SetAbove`).
     pub above: bool,
     /// Demands-attention was told to the desktop (`SetDemandsAttention`).
+    /// This is the request, not the desktop's decision: mutter sets the flag
+    /// only for a window that is covered, minimised or on another workspace,
+    /// and the desktop does not report it yet, so for a window in full view
+    /// the property says DEMANDS_ATTENTION where mutter's would not.
     pub attention: bool,
 }
 
 impl WinState {
     /// The state as published, for what the desktop carries out (`c`):
     /// modal, maximised, fullscreen and focused always (xdg-shell and
-    /// xdg_dialog_v1 carry them, or the compositor reports them); keep-above
-    /// and attention as told; skip-pager, skip-taskbar, hidden, keep-below
-    /// and sticky not yet (nothing on the desktop does them for the bridge's
-    /// windows).
+    /// xdg_dialog_v1 carry them, or the compositor reports them; a modal
+    /// asked for after map stays the client's declaration, as in mutter,
+    /// although only a window modal at map is shown as a modal dialog);
+    /// keep-above and attention as told (attention: see
+    /// [`Carried::attention`]); skip-pager, skip-taskbar, hidden,
+    /// keep-below and sticky not yet (nothing on the desktop does them for
+    /// the bridge's windows).
     pub fn published(&self, c: Carried) -> WinState {
         WinState {
             skip_pager: false,
@@ -476,7 +497,10 @@ mod tests {
         let base = WinState::default();
         // MODAL :3355-3360, SKIP_PAGER :3366-3371, SKIP_TASKBAR :3377-3382,
         // BELOW :3398-3403, DEMANDS_ATTENTION :3409-3413, STICKY :3419-3423:
-        // add, remove and toggle on the flag itself
+        // add, remove and toggle on the flag itself (the SKIP_* toggles test
+        // mutter's effective window->skip_*, which also has the skips its
+        // window type forces; the bridge keeps the request alone while it
+        // publishes neither)
         type Field = fn(&mut WinState) -> &mut bool;
         let fields: [(u32, Field); 6] = [
             (1, |s| &mut s.modal),
@@ -497,7 +521,17 @@ mod tests {
                         want,
                         "atom {atom} from {start} action {action}"
                     );
-                    assert_eq!(asks, Asks::default());
+                    // DEMANDS_ATTENTION: mutter's meta_window_set_demands_attention
+                    // for every "make" (it decides afresh: told again)
+                    let attention = atom == 10 && want;
+                    assert_eq!(
+                        asks,
+                        Asks {
+                            attention,
+                            ..Asks::default()
+                        },
+                        "atom {atom} from {start} action {action}"
+                    );
                     // nothing else changed
                     *field(&mut t) = start;
                     assert_eq!(t, s, "atom {atom} action {action}");
@@ -526,8 +560,15 @@ mod tests {
         }
         // the atom may be the second one; ABOVE reads attention before the
         // same message's DEMANDS_ATTENTION part applies (:3388 before :3409)
-        let (t, _) = no(base, TOGGLE, 10, 8);
-        assert!(t.above && t.attention);
+        let (t, asks) = no(base, TOGGLE, 10, 8);
+        assert!(t.above && t.attention && asks.attention);
+        // asked again while the state has it: asked again
+        let att = WinState {
+            attention: true,
+            ..base
+        };
+        assert!(no(att, ADD, 10, 0).1.attention);
+        assert!(!no(att, TOGGLE, 10, 0).1.attention, "a toggle removes it");
         // FULLSCREEN :3306-3318: the compositor's; the toggle tests it
         assert_eq!(no(base, ADD, 6, 0).1.fullscreen, Some(true));
         assert_eq!(no(base, TOGGLE, 0, 6).1.fullscreen, Some(true));
@@ -542,7 +583,8 @@ mod tests {
                 fs,
                 Asks {
                     fullscreen: Some(false),
-                    maximize: None
+                    maximize: None,
+                    attention: false
                 }
             )
         );
