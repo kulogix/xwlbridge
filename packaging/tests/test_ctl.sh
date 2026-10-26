@@ -498,7 +498,8 @@ unhostlike
 if command -v python3 >/dev/null; then
   mkdir -p "$T/procs"; cp "$(command -v bash)" "$T/procs/xwlbridge"
   "$T/procs/xwlbridge" -c '"$1" -RfbPort=5905; :' _ "$T/other/vncserver-x11-core" & HANDBR=$!
-  HANDRV=""; for _ in $(seq 50); do HANDRV=$(pgrep -P "$HANDBR" | head -1); [ -n "$HANDRV" ] && [ "$(cat "/proc/$HANDRV/comm" 2>/dev/null)" = vncserver-x11-c ] && break; sleep 0.1; done
+  # up to 30 s for the look-alike to be exec'd (a loaded runner); it is there within milliseconds otherwise
+  HANDRV=""; for _ in $(seq 300); do HANDRV=$(pgrep -P "$HANDBR" | head -1); [ -n "$HANDRV" ] && [ "$(cat "/proc/$HANDRV/comm" 2>/dev/null)" = vncserver-x11-c ] && break; sleep 0.1; done
   printf 'LISTEN 0      5      0.0.0.0:5905      0.0.0.0:*    users:(("vncserver-x11-c",pid=%s,fd=3))\n' "$HANDRV" >"$T/ss/tcp"
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "rfb_port=5905"
   (cd "$T/cwd1" && PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_byhand.json" 2>/dev/null)
@@ -815,6 +816,17 @@ EOS
   printf '# a drop-in'"'"'s EnvironmentFile=\nOTHER=1\nXWLBRIDGE_RECORDMONITOR= " FORCE"\n' >"$T/svc.env"
   out=$(cdoc 50.1 envfiles "$T/svc.env (ignore_errors=no)")
   check "  ...in an EnvironmentFile= (quoted, any case)" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from $3 (xwlbridge-realvnc.service'"'"'s EnvironmentFile=)" <<<"$2"' _ "$FORCED" "$out" "$T/svc.env"
+  # an EnvironmentFile= that does not assign it leaves what came before (systemd only adds the file's assignments)
+  printf 'OTHER=1\n' >"$T/other.env"
+  out=$(cdoc 50.1 environment "XWLBRIDGE_RECORDMONITOR=force" envfiles "$T/other.env (ignore_errors=no)")
+  check "  ...Environment= force, an EnvironmentFile= without it -> still RecordMonitor" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from xwlbridge-realvnc.service'"'"'s Environment=" <<<"$2"' _ "$FORCED" "$out"
+  out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force" envfiles "$T/other.env (ignore_errors=yes)")
+  check "  ...the manager's force, an EnvironmentFile= without it -> still RecordMonitor" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from the user manager'"'"'s environment" <<<"$2"' _ "$FORCED" "$out"
+  out=$(cdoc 50.1 envfiles "$T/svc.env (ignore_errors=no)"$'\n'"$T/other.env (ignore_errors=no)")
+  check "  ...two EnvironmentFile=s, force then one without it -> still RecordMonitor, from the first" bash -c 'grep -q "$1" <<<"$2" && grep -qF "comes from $3 (xwlbridge-realvnc.service'"'"'s EnvironmentFile=)" <<<"$2"' _ "$FORCED" "$out" "$T/svc.env"
+  printf 'XWLBRIDGE_RECORDMONITOR=1\nOTHER=1\nXWLBRIDGE_RECORDMONITOR=force\n' >"$T/last.env"
+  out=$(cdoc 50.1 envfiles "$T/last.env (ignore_errors=no)")
+  check "  ...a file's last assignment wins (1, then force -> RecordMonitor)" bash -c 'grep -q "$1" <<<"$2" && grep -qF "XWLBRIDGE_RECORDMONITOR=force comes from $3 (" <<<"$2"' _ "$FORCED" "$out" "$T/last.env"
   out=$(cdoc 50.1 environment "XWLBRIDGE_RECORDMONITOR=1")
   check "  ...a value other than force forces nothing" grep -q "$AREA" <<<"$out"
   out=$(cdoc 50.1 manager "XWLBRIDGE_RECORDMONITOR=force" environment "A=1 XWLBRIDGE_RECORDMONITOR= B=2")

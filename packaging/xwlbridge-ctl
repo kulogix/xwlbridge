@@ -629,7 +629,10 @@ service_env() {
   while IFS= read -r f; do
     f=${f% (ignore_errors=*)}
     [ -r "$f" ] || continue
-    m=$(grep -E "^[[:space:]]*$name[[:space:]]*=" "$f" 2>/dev/null | tail -1) || continue
+    # a file that does not assign NAME leaves the value as it was: grep's own status decides (no pipeline, whose
+    # status would be its last command's), and the file's last assignment wins
+    m=$(grep -E "^[[:space:]]*$name[[:space:]]*=" "$f" 2>/dev/null) || continue
+    m=${m##*$'\n'}
     v=$(unquote "$(trim "${m#*=}")"); src="$f ($UNIT's EnvironmentFile=)"
   done < <(t5 systemctl --user show -p EnvironmentFiles --value "$UNIT" 2>/dev/null)
   while IFS= read -r w; do
