@@ -151,7 +151,7 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 | `backend` | `gnome` | `gnome`, `wlr` or `auto` |
 | `bridge` | `auto` | the `xwlbridge` binary; auto = next to `xwlbridge-ctl`, else on PATH |
 | `display` | `auto` | `xwlbridge.service` only: the display number (e.g. `20`); auto = the bridge picks one |
-| `extension` | `auto` | the window extension `xwlbridge-windows@xwlbridge`: `auto` = `install.sh` installs and enables it and the bridge uses it while GNOME runs it; `off` = `install.sh` leaves it out (removing its own copy) and the bridge does not use it ([docs/extension.md](../docs/extension.md)) |
+| `extension` | `auto` | the window extension `xwlbridge-windows@xwlbridge`: `auto` = `install.sh` installs and enables it (with the Debian package the service enables it once, at its first start; a later disable stays), and the bridge uses it while GNOME runs it; `off` = `install.sh` leaves it out (removing its own copy), the service does not enable it, and the bridge does not use it ([docs/extension.md](../docs/extension.md)) |
 | `tray` | `on` | X tray icons (XEmbed) on GNOME's top bar with `-showwindows`; `off` = the bridge runs with `-notray` (0.2.0's behaviour). GNOME needs the AppIndicator extension ([docs/tray.md](../docs/tray.md)) |
 
 RealVNC's own settings (authentication, encryption, permissions, ...) stay in
@@ -355,8 +355,22 @@ with `vncpasswd -user`) count as new: leave out `--purge` to keep them.
     systemctl --user enable --now xwlbridge-realvnc   # per user
 
 The package installs `/usr/bin/xwlbridge`, `/usr/bin/xwlbridge-ctl`, the two user units
-in `/usr/lib/systemd/user/`, the app-grid entry and the default settings in
+in `/usr/lib/systemd/user/`, the app-grid entry, the default settings in
 `/usr/share/xwlbridge/` (copied to `~/.config/xwlbridge/` by `xwlbridge-ctl config
-set`). It enables nothing by itself. Before removing it, each user who enabled
-it runs `systemctl --user disable --now xwlbridge-realvnc xwlbridge` (and may delete
-`~/.config/xwlbridge`); dpkg cannot reach per-user files.
+set`) and the window extension in `/usr/share/gnome-shell/extensions/`. It enables
+nothing by itself: each user enables the service.
+
+The service enables the window extension for its user once, at its first start in
+a GNOME session, and logs one line about it: at once through the running shell
+when it found the extension at login, else in GNOME's settings for the next login.
+A marker (`~/.local/state/xwlbridge/extension-enabled`) records that, so a later
+disable (the Extensions app, `gnome-extensions disable xwlbridge-windows@xwlbridge`)
+stays. It leaves the extension alone with `extension=off`, when it was turned off
+before, on a GNOME Shell it is not for, and when `install.sh` put its own copy in
+`~/.local/share/gnome-shell/extensions/` ([docs/extension.md](../docs/extension.md)).
+
+Before removing the package, each user who enabled the service runs `systemctl
+--user disable --now xwlbridge-realvnc xwlbridge` (and may delete `~/.config/xwlbridge`,
+`~/.local/state/xwlbridge`, and turn the extension off with `gnome-extensions disable
+xwlbridge-windows@xwlbridge`); dpkg cannot reach per-user files. GNOME ignores an
+enabled extension that is no longer installed.

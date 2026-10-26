@@ -18,6 +18,9 @@ mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 unset XWLBRIDGE_CONFIG DISPLAY
 # the desktop session of the user running the tests is not the scripts' business here (CI has none)
 unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_DATA_HOME
+# nor the machine's system-wide extensions, nor the user's own state directory (run writes a marker there)
+unset XDG_STATE_HOME XDG_DATA_DIRS XWLBRIDGE_WINDOWS_EXTENSION
+export XWLBRIDGE_SYSTEM_EXTENSIONS_DIR=$T/sysext
 MARK=$T/EXECUTED
 
 # fake bridge: prints its argv and what "Xvnc"/"Xvfb" resolve to on its PATH
@@ -157,9 +160,11 @@ hostlike() {
 }
 unhostlike() { kill $HOSTLIKE 2>/dev/null; wait $HOSTLIKE 2>/dev/null; HOSTLIKE=""; }
 
-# fake GNOME tools with state in $FAKE_DIR: gsettings (org.gnome.shell's extension keys), gnome-extensions,
-# gnome-shell --version, busctl (ShellVersion while $FAKE_DIR/shell_running exists; the window extension's
-# Version() while $FAKE_DIR/ext_active exists)
+# fake GNOME tools with state in $FAKE_DIR, each call logged in $FAKE_DIR/gnome.log: gsettings (org.gnome.shell's
+# extension keys), gnome-extensions (the running shell knows the window extension while $FAKE_DIR/shell_knows_ext
+# exists: enable/disable then edit the lists as the shell's EnableExtension/DisableExtension do), gnome-shell
+# --version, busctl (ShellVersion $FAKE_SHELL_VERSION, default 50.1, while $FAKE_DIR/shell_running exists; the
+# window extension's Version() while $FAKE_DIR/ext_active exists)
 mkdir -p "$T/fakegnome"
 cat >"$T/fakegnome/gsettings" <<'EOS'
 #!/bin/bash
@@ -168,7 +173,7 @@ case "$1 ${2:-}" in
   "get org.gnome.shell")
     case ${3:-} in
       enabled-extensions|disabled-extensions) cat "$d/$3" 2>/dev/null || echo "@as []";;
-      disable-user-extensions) cat "$d/$3" 2>/dev/null || echo false;;
+      disable-user-extensions|disable-extension-version-validation) cat "$d/$3" 2>/dev/null || echo false;;
       *) exit 1;;
     esac;;
   "set org.gnome.shell") [ -e "$FAKE_DIR/gs_memory_backend" ] && exit 0   # accepted, never stored
@@ -179,8 +184,26 @@ EOS
 cat >"$T/fakegnome/gnome-extensions" <<'EOS'
 #!/bin/bash
 echo "gnome-extensions $*" >>"$FAKE_DIR/gnome.log"
+[ -e "$FAKE_DIR/ext_hang" ] && exec sleep 30   # a shell that does not answer
 [ -e "$FAKE_DIR/shell_knows_ext" ] || { echo "Extension “${2:-}” does not exist" >&2; exit 2; }
-case $1 in info) printf '%s\n  State: %s\n' "$2" "$(cat "$FAKE_DIR/ext_state" 2>/dev/null || echo ACTIVE)";; esac
+d=$FAKE_DIR/gsettings.d; mkdir -p "$d"
+items() { local v; v=$(cat "$d/$1" 2>/dev/null || echo "@as []"); v=${v#@as }; v=${v#[}; v=${v%]}
+  tr ',' '\n' <<<"$v" | sed "s/^[[:space:]]*'//; s/'[[:space:]]*\$//" | grep -v '^$'; }
+put() { local k=$1 out="" it; shift; for it in "$@"; do out+="${out:+, }'$it'"; done; [ -n "$out" ] && out="[$out]" || out="@as []"
+  printf '%s\n' "$out" >"$d/$k"; }
+# extensionSystem.js enableExtension/disableExtension: the UUID leaves one list (written only if it was there)
+# and joins the other (written only if it was not)
+move() {  # move FROM TO UUID
+  local from to
+  mapfile -t from < <(items "$1"); mapfile -t to < <(items "$2")
+  if printf '%s\n' "${from[@]}" | grep -qxF "$3"; then mapfile -t from < <(printf '%s\n' "${from[@]}" | grep -vxF "$3"); put "$1" "${from[@]}"; fi
+  printf '%s\n' "${to[@]}" | grep -qxF "$3" || put "$2" "${to[@]}" "$3"
+}
+case $1 in
+  info) printf '%s\n  State: %s\n' "$2" "$(cat "$FAKE_DIR/ext_state" 2>/dev/null || echo ACTIVE)";;
+  enable) move disabled-extensions enabled-extensions "$2";;
+  disable) move enabled-extensions disabled-extensions "$2";;
+esac
 EOS
 cat >"$T/fakegnome/gnome-shell" <<'EOS'
 #!/bin/sh
@@ -188,8 +211,9 @@ echo "GNOME Shell ${FAKE_SHELL_VERSION:-50.1}"
 EOS
 cat >"$T/fakegnome/busctl" <<'EOS'
 #!/bin/bash
+[ -n "${FAKE_DIR:-}" ] && echo "busctl $*" >>"$FAKE_DIR/gnome.log"
 case "$*" in
-  *"get-property org.gnome.Shell /org/gnome/Shell org.gnome.Shell ShellVersion") [ -e "$FAKE_DIR/shell_running" ] && echo 's "50.1"';;
+  *"get-property org.gnome.Shell /org/gnome/Shell org.gnome.Shell ShellVersion") [ -e "$FAKE_DIR/shell_running" ] && echo "s \"${FAKE_SHELL_VERSION:-50.1}\"";;
   *"org.xwlbridge.Windows1 Version") [ -e "$FAKE_DIR/ext_active" ] && echo "u 1";;
   *"org.xwlbridge.Windows1 Features") [ -e "$FAKE_DIR/ext_active" ] && { [ -e "$FAKE_DIR/ext_notags" ] && echo "as 0" || echo 'as 2 "move-resize" "state"'; };;
   *"GetNameOwner s org.xwlbridge.Windows") [ -e "$FAKE_DIR/ext_active" ] && { [ -e "$FAKE_DIR/ext_squatter" ] && echo 's ":1.73"' || echo 's ":1.5"'; };;
@@ -738,6 +762,132 @@ if command -v python3 >/dev/null; then
   out=$(wdoc); check "doctor: extension=off -> info" grep -q "^info .*turned off (extension=off)" <<<"$out"
   rm -rf "$HOME/.local/share/gnome-shell"
 fi
+
+# ---- the Debian package's system-wide window extension: run (the service's start) enables it for the user once,
+# with a marker, and leaves it alone from then on (a disable stays), with extension=off, beside install.sh's own
+# copy, on a GNOME Shell it is not for, and without GNOME's settings; it never holds the bridge up
+SX=$T/sysext/$EXT_UUID   # XWLBRIDGE_SYSTEM_EXTENSIONS_DIR (exported at the top) stands for /usr/share/gnome-shell/extensions
+mkdir -p "$SX"; cp "$HERE/../../contrib/gnome-shell/$EXT_UUID/metadata.json" "$HERE/../../contrib/gnome-shell/$EXT_UUID/extension.js" "$SX/"
+FE=$T/fe MK=$HOME/.local/state/xwlbridge/extension-enabled ME=$(id -un)
+# efresh: a fresh user (no marker, the extension in neither list) in a session whose GNOME Shell 50.1 found the
+# system-wide copy at login
+efresh() { rm -rf "$FE" "$HOME/.local/state" "$HOME/.local/share/gnome-shell"; mkdir -p "$FE/gsettings.d"; : >"$FE/gnome.log"; : >"$FE/shell_running"; : >"$FE/shell_knows_ext"; }
+# erun [CTL OPTIONS]: `run` with the fake GNOME tools; the (fake) bridge's output in $out, its status in $rc, the ctl's lines in $T/err
+erun() { out=$(FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" "$@" run 2>"$T/err"); rc=$?; }
+started() { [ $rc -eq 0 ] && grep -qx -- "ARG=-engine" <<<"$out"; }   # the bridge was started
+in_list() { grep -qF "'$EXT_UUID'" "$FE/gsettings.d/$1" 2>/dev/null; }
+marker_is() { local s; read -r s _ <"$MK" 2>/dev/null && [ "$s" = "$1" ]; }
+said() { grep -qF -- "$1" "$T/err"; }
+asked() { grep -qE "^(gnome-extensions enable|gsettings set org.gnome.shell (enabled|disabled)-extensions)" "$FE/gnome.log"; }
+untouched() { ! asked && ! in_list enabled-extensions && [ ! -e "$MK" ] && ! said "GNOME Shell extension"; }
+said_before_start() { local e s; e=$(grep -n "enabled the GNOME Shell extension" "$T/err" | cut -d: -f1); s=$(grep -n "starting: " "$T/err" | cut -d: -f1); [ -n "$e" ] && [ -n "$s" ] && [ "$e" -lt "$s" ]; }
+kept_off() { ! in_list enabled-extensions && in_list disabled-extensions && ! asked && ! said "enabled the GNOME Shell extension"; }
+conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
+efresh; erun
+check "deb, first start: the bridge starts" started
+check "  ...the running shell enables the extension (gnome-extensions enable)" grep -qx "gnome-extensions enable $EXT_UUID" "$FE/gnome.log"
+check "  ...enabled-extensions holds it" in_list enabled-extensions
+check "  ...the marker says enabled" marker_is enabled
+check "  ...one line says so: for whom, that it runs now, how to turn it off" said "enabled the GNOME Shell extension $EXT_UUID ($SX) for $ME, the window integration of -showwindows: GNOME runs it now. To turn it off: Extensions, or gnome-extensions disable $EXT_UUID (it then stays off"
+check "  ...before the bridge is started" said_before_start
+: >"$FE/gnome.log"; erun
+check "deb, the next start: the bridge starts, and GNOME is not even asked (the marker settles it)" bash -c '[ "$1" = yes ] && [ ! -s "$2" ]' _ "$(started && echo yes)" "$FE/gnome.log"
+# the user turns it off (the Extensions app: the shell's DisableExtension)
+FAKE_DIR=$FE PATH="$T/fakegnome:$SYS" gnome-extensions disable "$EXT_UUID"; : >"$FE/gnome.log"; erun
+check "deb: turned off by the user, the next start keeps it off" kept_off
+check "  ...and starts the bridge" started
+for m in --display --realvnc; do
+  printf '%s\n' "@as []" >"$FE/gsettings.d/disabled-extensions"; erun "$m"   # also when it is in neither list
+  check "  ...in neither list: still kept off ($m run)" bash -c '[ "$1" = yes ]' _ "$(! in_list enabled-extensions && ! asked && marker_is enabled && echo yes)"
+done
+# a fresh user of the display service (xwlbridge.service) gets it too
+efresh; erun --display
+check "deb, --display run (xwlbridge.service): enabled on the first start too" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && marker_is enabled && echo yes)"
+# extension=off: nothing at all; back on auto, the next start enables it
+efresh; conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"; erun
+check "deb, extension=off: not enabled, no marker, GNOME not asked" bash -c '[ "$1" = yes ] && ! grep -qE "^(gnome-extensions|gsettings set)" "$2"' _ "$(started && untouched && echo yes)" "$FE/gnome.log"
+check "  ...the bridge is told to leave it alone" grep -qx "ENV_WINDOWS_EXTENSION=off" <<<"$out"
+conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"; erun
+check "  ...back on auto: the next start enables it" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && marker_is enabled && echo yes)"
+efresh; out=$(XWLBRIDGE_WINDOWS_EXTENSION=" OFF" FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
+check "deb, the bridge's XWLBRIDGE_WINDOWS_EXTENSION=off in the service's environment: not enabled" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
+# GNOME Shell versions: the shell's own rule (a "shell-version" entry starts with the running major version)
+for v in 48.2 51.0; do
+  efresh; FAKE_SHELL_VERSION=$v erun
+  check "deb, GNOME Shell $v (the extension is for 49 and 50): not enabled, no marker" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
+done
+efresh; FAKE_SHELL_VERSION=49.4 erun
+check "deb, GNOME Shell 49.4: enabled" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && echo yes)"
+efresh; printf 'true\n' >"$FE/gsettings.d/disable-extension-version-validation"; FAKE_SHELL_VERSION=48.2 erun
+check "deb, GNOME Shell 48.2 with disable-extension-version-validation (the shell loads it anyway): enabled" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && echo yes)"
+# no GNOME Shell answering (a start outside the session): nothing yet; a start inside the session enables it
+efresh; rm -f "$FE/shell_running"; erun
+check "deb, no running GNOME Shell: not enabled, no marker" bash -c '[ "$1" = yes ]' _ "$(started && untouched && echo yes)"
+: >"$FE/shell_running"; erun
+check "  ...the next start in the session enables it" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && marker_is enabled && echo yes)"
+# the shell has not seen it (the package was installed during this session): the settings, for the next login
+efresh; rm -f "$FE/shell_knows_ext"; printf '%s\n' "['someone@else']" >"$FE/gsettings.d/enabled-extensions"; erun
+check "deb, installed after this login: enabled in GNOME's settings for the next login" bash -c '[ "$1" = yes ]' _ "$(started && in_list enabled-extensions && marker_is enabled && echo yes)"
+check "  ...the user's other extensions kept, in order" test "$(cat "$FE/gsettings.d/enabled-extensions")" = "['someone@else', '$EXT_UUID']"
+check "  ...the line says it runs from the next login" said "for $ME, the window integration of -showwindows: GNOME runs it from the next login (log out and in once)."
+check "  ...the marker says how" bash -c 'read -r s _ d h <"$1" && [ "$s $h" = "enabled settings" ]' _ "$MK"
+# already enabled by the user: settled without a write; a later disable stays
+efresh; printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/enabled-extensions"; erun
+check "deb, already enabled: settled (marker found-enabled), nothing written, nothing said" bash -c '[ "$1" = yes ] && ! grep -q "^gnome-extensions enable\|^gsettings set" "$2"' _ "$(started && marker_is found-enabled && ! said "GNOME Shell extension" && echo yes)" "$FE/gnome.log"
+FAKE_DIR=$FE PATH="$T/fakegnome:$SYS" gnome-extensions disable "$EXT_UUID"; : >"$FE/gnome.log"; erun
+check "  ...then turned off: kept off" kept_off
+# turned off before the first start (in disabled-extensions): kept off, said once
+efresh; printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"; erun
+check "deb, in disabled-extensions before the first start: kept off" kept_off
+check "  ...said once, the marker records it" bash -c '[ "$1" = yes ]' _ "$(said "the GNOME Shell extension $EXT_UUID stays off for $ME: it was turned off" && marker_is found-disabled && echo yes)"
+erun
+check "  ...the next start says nothing" bash -c '[ "$1" = yes ]' _ "$(started && ! said "GNOME Shell extension" && echo yes)"
+# install.sh's own copy in the user's directory: install.sh enables it and keeps a disable; run leaves it to it
+efresh; mkdir -p "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID"; cp "$SX/metadata.json" "$HOME/.local/share/gnome-shell/extensions/$EXT_UUID/"; erun
+check "deb + install.sh's copy in ~/.local/share: run leaves it alone" bash -c '[ "$1" = yes ] && [ ! -s "$2" ]' _ "$(started && untouched && echo yes)" "$FE/gnome.log"
+rm -rf "$HOME/.local/share/gnome-shell"
+# no system-wide copy (install.sh without the package, or no extension at all): nothing
+efresh; XWLBRIDGE_SYSTEM_EXTENSIONS_DIR=$T/empty erun
+check "no system-wide copy: run leaves GNOME alone" bash -c '[ "$1" = yes ] && [ ! -s "$2" ]' _ "$(started && untouched && echo yes)" "$FE/gnome.log"
+# GNOME's settings not writable here (gsettings' memory backend) and the shell has not seen it: a warning, the
+# bridge starts, no marker, and the next start tries again
+efresh; rm -f "$FE/shell_knows_ext"; : >"$FE/gs_memory_backend"; erun
+check "deb, settings not writable: a warning, the bridge starts" bash -c '[ "$1" = yes ]' _ "$(started && said "warning: could not enable the GNOME Shell extension $EXT_UUID for $ME" && said "gnome-extensions enable $EXT_UUID" && echo yes)"
+check "  ...no marker (the next start tries again)" test ! -e "$MK"
+: >"$FE/gnome.log"; erun; rm -f "$FE/gs_memory_backend"
+check "  ...and it does" grep -qx "gnome-extensions enable $EXT_UUID" "$FE/gnome.log"
+# no gsettings at all: cannot tell whether the user enabled it: a warning, nothing changed
+efresh; mkdir -p "$T/fakegnome_nogs"; cp "$T/fakegnome/busctl" "$T/fakegnome/gnome-extensions" "$T/fakegnome/gnome-shell" "$T/fakegnome_nogs/"
+out=$(FAKE_DIR=$FE PATH="$T/fakegnome_nogs:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
+check "deb, no gsettings: a warning, nothing enabled, the bridge starts" bash -c '[ "$1" = yes ]' _ "$(started && ! asked && [ ! -e "$MK" ] && said "warning: cannot read GNOME's extension settings" && echo yes)"
+# the marker cannot be written (an unusable XDG_STATE_HOME): not enabled, since a later disable could not be kept
+efresh; : >"$T/statefile"; out=$(XDG_STATE_HOME=$T/statefile FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
+check "deb, the marker cannot be written: a warning, not enabled, the bridge starts" bash -c '[ "$1" = yes ]' _ "$(started && ! asked && ! in_list enabled-extensions && said "warning: cannot write $T/statefile/xwlbridge/extension-enabled" && echo yes)"
+# GNOME has turned off all user extensions: enabled, and said that it runs once they are back on
+efresh; printf 'true\n' >"$FE/gsettings.d/disable-user-extensions"; erun
+check "deb, disable-user-extensions true: enabled, and said that GNOME turned them all off" bash -c '[ "$1" = yes ]' _ "$(in_list enabled-extensions && said "GNOME has turned off all user extensions, so it runs once they are back on" && echo yes)"
+# a shell that does not answer: each call is bounded, the bridge starts
+efresh; : >"$FE/ext_hang"; t0=$(date +%s); erun; t1=$(date +%s); rm -f "$FE/ext_hang"
+check "deb, gnome-extensions hangs: the bridge starts within the 5 s bound (enabled through the settings)" bash -c '[ "$1" = yes ] && [ $(($3 - $2)) -lt 9 ]' _ "$(started && in_list enabled-extensions && echo yes)" "$t0" "$t1"
+check "  ...the line does not claim when GNOME runs it" said "GNOME runs it now if it found it at login, else from the next login (log out and in once)."
+# a configuration error never reaches GNOME
+efresh; conf "engine=nope"; erun
+check "a configuration error (exit 78): GNOME untouched" bash -c '[ "$1" = 78 ] && [ ! -s "$2" ] && [ ! -e "$3" ]' _ "$rc" "$FE/gnome.log" "$MK"
+conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
+# the doctor on the system-wide copy: before the first start, after it, and after the user turned it off
+if command -v python3 >/dev/null; then
+  edoc() { FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["status"] + " " + c[0]["summary"] + " | " + c[0]["detail"].replace("\n", " / ") if c else "missing")'; }
+  efresh; d=$(edoc)
+  check "doctor, deb before the first start: warn, the service enables it at its next start" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled | The service enables it for $ME at its next start" <<<"$d"
+  erun; : >"$FE/ext_active"; d=$(edoc)
+  check "doctor, deb after the first start: ok, active, the system-wide copy" grep -q "^ok window extension $EXT_UUID 1.0 is active (API v1) ($SX)" <<<"$d"
+  rm -f "$FE/ext_active"; FAKE_DIR=$FE PATH="$T/fakegnome:$SYS" gnome-extensions disable "$EXT_UUID"; d=$(edoc)
+  check "doctor, deb turned off by the user: info, kept off, how to turn it on" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) and turned off for $ME, which the service keeps (turned off after it was enabled on .* | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
+  efresh; conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"; d=$(edoc)
+  check "doctor, deb with extension=off: info, how to use it (the next start enables it)" grep -q "^info .*turned off (extension=off); still installed in $SX | .*xwlbridge-ctl config set extension auto, then xwlbridge-ctl restart: the service's next start enables it" <<<"$d"
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
+fi
+rm -rf "$FE" "$HOME/.local/state" "$T/sysext"
 
 # ---- capture=monitor: the bridge refuses RecordMonitor before mutter 51 (mutter#2718) and records with RecordArea;
 # the doctor says so (warn, not fail), and run still passes -recordmonitor (the bridge decides). A fake mutter
