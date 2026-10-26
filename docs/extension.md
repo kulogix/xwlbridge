@@ -207,7 +207,7 @@ an animation's coalescing, a self-resize, stacking both ways, raise gating, keep
 coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0.1.2 behaviour with
 `XWLBRIDGE_WINDOWS_EXTENSION=off`, and that without the extension `_NET_WM_STATE_FOCUSED` follows the desktop's
 focus, a window maximised before map opens maximised with its pre-map state replaced at map, and shown windows
-carry ICCCM `WM_STATE` (12 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+carry ICCCM `WM_STATE`, with the pre-map cases below that need no extension (20 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
 away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
@@ -219,9 +219,13 @@ and Withdrawn with its `_NET_WM_STATE` deleted on withdraw, a client that waits 
 `WM_STATE`, a pre-map HIDDEN window minimised before it is shown, a GTK 3 window (`gtk3_state_probe.py`) and,
 where PyQt6 is installed, a Qt window (`qt_state_probe.py`) maximised before show that open maximised and never
 read their maximise back as undone (and GTK's goes `:backdrop` while unfocused), an SDL 2-style pre-map
-fullscreen that opens fullscreen and is kept for the mode emulation, a refused activation and a client's
+fullscreen that opens fullscreen and is kept for the mode emulation, a window maximised before map whose client
+restores it right after the map (it ends at its own size), one that opens fullscreen and maximised (FULLSCREEN in
+every property value written until the client leaves fullscreen, then maximised at the work area's size, then
+restored to its own size), a bordered one restored to its outer size, a pre-map fullscreen left right after the
+map (FULLSCREEN never written back), a maximise and restore asked back to back, a refused activation and a client's
 `_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
 again), and after the extension went away and came back a keep-above two clients removed meanwhile (told once,
-with no flap) and the user's next Always on Top change, also on a window that opened while it was away (52
-checks on Xvnc, 55 with PyQt6). A held-button drag is not covered: the headless shell has no
+with no flap) and the user's next Always on Top change, also on a window that opened while it was away (63
+checks on Xvnc, 66 with PyQt6). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

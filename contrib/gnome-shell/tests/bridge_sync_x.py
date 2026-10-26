@@ -84,15 +84,31 @@ if cmd == 'waitwm':  # waitwm TITLE: a client that maps a window and waits for a
     print('%#x %s' % (w.id, 'managed in %d ms' % ms if ms is not None else 'not managed in 5 s'), flush=True)
     while True:
         d.next_event()
+def requests(w, steps):
+    # ACTION:ATOM[:ATOM2] ...: _NET_WM_STATE requests (0 remove, 1 add, 2 toggle), in order and in one flush
+    for step in steps:
+        action, *names = step.split(':')
+        a = [d.intern_atom(n) for n in names[:2]] + [0]
+        ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_WM_STATE'),
+                                          data=(32, [int(action), a[0], a[1], 1, 0]))
+        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+    d.sync()
+
 if cmd in ('premap', 'place'):
     # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
     # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
+    # Among the atoms, border:N gives the window an X border of N, and then:ACTION:ATOM[:ATOM2] is a _NET_WM_STATE
+    # request sent right after the map, in the same flush (before the window manager can have answered the map:
+    # Wine restoring a placement right after SW_SHOWMAXIMIZED)
     from Xlib import Xutil
     title = sys.argv[2]
     geo, atoms = ((80, 80, 220, 140), sys.argv[3:]) if cmd == 'premap' else \
         (tuple(int(v) for v in sys.argv[3:7]), sys.argv[7:])
+    then = [a[len('then:'):] for a in atoms if a.startswith('then:')]
+    bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
+    atoms = [a for a in atoms if not a.startswith(('then:', 'border:'))]
     s = d.screen()
-    w = root.create_window(*geo, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+    w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=s.white_pixel)
     w.set_wm_name(title)
     w.set_wm_class(title, title)
@@ -101,6 +117,8 @@ if cmd in ('premap', 'place'):
                               height=geo[3])
     w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in atoms])
     w.map()
+    if then:
+        requests(w, then)
     d.sync()
     print('%#x' % w.id, flush=True)
     while True:
@@ -145,6 +163,8 @@ elif cmd == 'state':  # state ACTION ATOM [ATOM2]: a _NET_WM_STATE request (0 re
     ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_WM_STATE'),
                                       data=(32, [int(sys.argv[3]), atoms[0], atoms[1], 1, 0]))
     root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask); d.sync()
+elif cmd == 'requests':  # requests ACTION:ATOM[:ATOM2]...: _NET_WM_STATE requests back to back, in one flush
+    requests(w, sys.argv[3:])
 elif cmd == 'write':  # write ATOM...: the client writes its own _NET_WM_STATE (after map: the window manager's)
     w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
     d.sync()
