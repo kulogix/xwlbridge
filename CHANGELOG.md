@@ -2,6 +2,12 @@
 
 All notable changes to xwlbridge are listed here. The format follows Keep a Changelog.
 
+## Unreleased
+
+### Fixed
+
+- Stock engines (`xvfb`, `xvnc`, `xwayland`): the X screen saver no longer turns On by itself. The engines start with `-s 0 -p 0`, the settings GNOME's own Xwayland has (timeout 0, cycle 0, and those as the `xset s default` values), so `xset q` shows `timeout: 0 cycle: 0` and `XScreenSaverQueryInfo` reports the saver disabled. Before, the stock servers' 600 s timeout counted only X input, so the saver went On ten minutes after the last X input while the person worked in native apps (ScreenSaverNotify, state On). A client's own `xset s N` still sets a timeout, as on any X server.
+
 ## 0.3.0 (2026-10-25)
 
 ### Added

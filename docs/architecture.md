@@ -23,7 +23,7 @@ xwlbridge runs an X server (the engine) whose root window shows the desktop. A b
 - `xvfb`: Xorg's Xvfb. Complete X11. Fixed size.
 - `xwayland`: a rootful Xwayland on a private headless Wayland compositor inside xwlbridge. It never touches the user's session. Complete X11. It resizes. A few percent of frames can be torn during fast motion.
 
-The stock engines need the `xvfb` build feature and `xkbcomp`.
+The stock engines need the `xvfb` build feature and `xkbcomp`. They start with the X screen saver off (`-s 0 -p 0`: timeout 0 and cycle 0, also as the `xset s default` values), as GNOME's own Xwayland has it; a client's `xset s N` still sets a timeout.
 
 ## Data flow: builtin engine
 
