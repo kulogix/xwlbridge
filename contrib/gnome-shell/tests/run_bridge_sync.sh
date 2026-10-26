@@ -257,6 +257,8 @@ elif [ "$MODE" = state ]; then
   ext EnableExtension; sleep 3
   check "extension back: the ABOVE xlogo removed while it was away is gone on the desktop too" \
     "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE)" "False 0"
+  check "... and xlogo was not told above on the way (no flap)" \
+    "$(awk -v w="$L stays above other windows" '/window state no longer follows the desktop/{n=0} index($0, w){n++} END{print n+0}' "$OUT/bridge.log")" 0
   check "extension back: xeyes still above" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "True 1"
   cmd unabove xeyes; sleep 1
   check "the user turns Always on Top off after the extension came back: off, and out of the property" \

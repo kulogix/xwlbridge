@@ -210,5 +210,6 @@ SHADED and STAYS_ON_TOP dropped), the property deleted on withdraw, and a GTK 3 
 (`gtk3_state_probe.py`) maximised before show that keeps no restore button and goes `:backdrop` while unfocused,
 an SDL 2-style pre-map fullscreen kept for the mode emulation, a refused activation that GNOME flags once the
 window is covered (refused first in full view, then again), and after the extension went away and came back a
-keep-above its client removed meanwhile and the user's next Always on Top change (33 checks on Xvnc). A held-button drag is not covered: the headless shell has no
+keep-above its client removed meanwhile (told once, with no flap) and the user's next Always on Top change (34
+checks on Xvnc). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.
