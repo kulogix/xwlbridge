@@ -6,7 +6,8 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 CTL=$HERE/../xwlbridge-ctl
-T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+T=$(mktemp -d); HOSTLIKE=""; trap 'kill $HOSTLIKE 2>/dev/null; rm -rf "$T"' EXIT
+TR=$(cd "$T" && pwd -P)
 PASS=0; FAILN=0
 ok() { PASS=$((PASS + 1)); printf 'ok   %s\n' "$1"; }
 bad() { FAILN=$((FAILN + 1)); printf 'FAIL %s\n' "$1"; [ $# -gt 1 ] && printf '     %s\n' "${@:2}"; }
@@ -15,6 +16,8 @@ check() { local name=$1; shift; if "$@"; then ok "$name"; else bad "$name"; fi; 
 export HOME=$T/home XDG_CONFIG_HOME=$T/home/.config XDG_RUNTIME_DIR=$T/run
 mkdir -p "$HOME" "$XDG_RUNTIME_DIR"; chmod 700 "$XDG_RUNTIME_DIR"
 unset XWLBRIDGE_CONFIG DISPLAY
+# the desktop session of the user running the tests is not the scripts' business here (CI has none)
+unset DBUS_SESSION_BUS_ADDRESS WAYLAND_DISPLAY XDG_SESSION_TYPE XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP XDG_DATA_HOME
 MARK=$T/EXECUTED
 
 # fake bridge: prints its argv and what "Xvnc"/"Xvfb" resolve to on its PATH
@@ -50,10 +53,109 @@ printf '#!/bin/sh\ntouch %s\n' "$MARK" >"$T/xvfb/Xvfb"; chmod 755 "$T/xvfb/Xvfb"
 mkdir -p "$T/sys"
 for f in /usr/bin/* /bin/*; do
   case ${f##*/} in X|Xorg|Xvnc|Xtigervnc|Xvfb|Xwayland|Xnest|Xephyr|xwlbridge|xwlbridge-ctl|vncserver-x11*) continue;;
-    gsettings|dconf|gnome-extensions|gnome-shell|busctl|gdbus|dbus-send) continue;; esac
+    gsettings|dconf|gnome-extensions|gnome-shell|busctl|gdbus|dbus-send) continue;;
+    vnclicense|journalctl) continue;;   # the machine's RealVNC licence and the user's journal: not the test's
+    ss|pgrep|systemctl|rm|rmdir|find) continue;; esac   # the fakes and guards below
   [ -e "$T/sys/${f##*/}" ] || ln -s "$f" "$T/sys/${f##*/}"
 done
 SYS=$T/sys
+
+# The machine's own state must not change the results, and the scripts must not change the machine: the user
+# running the tests may have this project's live service with its RealVNC Server (which holds the shared
+# /tmp/.vnc-UID/vncserver-x11.CtrlComms), a bridge started by hand, RealVNC's system service on port 5900 (root's,
+# so ss shows no owner). So in $SYS:
+#   ss         reports only the fixture listeners in $T/ss/unix (-x) and $T/ss/tcp (-t); none by default
+#   pgrep      sees only the test's own processes (a command line under $T)
+#   systemctl  answers as on a machine without a reachable service manager (as in CI)
+#   rm, rmdir, find (-delete/-exec)  leave anything outside $T alone and log it in $T/outside.log
+mkdir -p "$T/ss"
+fake() {  # fake NAME REAL <<'EOS' ...: $SYS/NAME from a quoted here-document, its placeholders filled in
+  rm -f -- "$SYS/$1"   # (never written through a link into the system's own program)
+  cat >"$SYS/$1"
+  sed -i -e "s|@T@|$T|g; s|@TR@|$TR|g; s|@REAL@|$2|g; s|@NAME@|$1|g" -- "$SYS/$1"; chmod 755 "$SYS/$1"
+}
+fake ss "" <<'EOS'
+#!/bin/bash
+# test_ctl.sh's ss: the fixture listeners only ($T/ss/unix for -x, $T/ss/tcp for -t), never the machine's
+d=@T@/ss flags="" filter="" f="" port="" p=""
+for a in "$@"; do case $a in --*) ;; -*) flags+=${a#-};; *) filter+="$a ";; esac; done
+case $flags in *x*) f=$d/unix;; *t*) f=$d/tcp;; *) exit 0;; esac
+[ -f "$f" ] || exit 0
+[[ $filter =~ sport\ =\ :([0-9]+) ]] && port=${BASH_REMATCH[1]}
+[[ $flags == *p* ]] && p=1
+awk -v port="$port" -v p="$p" 'NF && (port == "" || $4 ~ (":" port "$")) { if (!p) sub(/[[:space:]]+users:.*/, ""); print }' "$f"
+EOS
+fake pgrep "$(command -v pgrep || true)" <<'EOS'
+#!/bin/bash
+# test_ctl.sh's pgrep: the real one, keeping only the test's own processes (a command line under the test directory)
+real=@REAL@ t=@T@ tr=@TR@ st=1
+for a in "$@"; do
+  case $a in -c|--count|-l|--list-name|-a|--list-full|-d|-d?*|--delimiter|--delimiter=*|-w|--lightweight|-v|--inverse)
+    echo "test_ctl.sh's pgrep: the fake does not support $a" >&2; exit 2;; esac
+done
+[ -n "$real" ] || exit 1
+while read -r pid _; do
+  [ "$pid" = $$ ] && continue
+  cl=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || continue
+  case $cl in *"$0"*) continue;; *"$t/"*|*"$tr/"*) printf '%s\n' "$pid"; st=0;; esac
+done < <("$real" "$@")
+exit $st
+EOS
+fake systemctl "" <<'EOS'
+#!/bin/bash
+# test_ctl.sh's systemctl: no service manager reachable (as in CI); unit files are looked up offline (none)
+case " $* " in *" is-enabled "*) echo not-found; exit 4;; esac
+echo "System has not been booted with systemd as init system (PID 1). Can't operate." >&2
+exit 1
+EOS
+for n in rm rmdir; do
+  fake "$n" "$(command -v "$n")" <<'EOS'
+#!/bin/bash
+# test_ctl.sh's @NAME@: an operand outside the test directory is left alone and logged in $T/outside.log
+real=@REAL@ t=@TR@ end=0
+opts=() ops=() keep=()
+for a in "$@"; do
+  if [ $end = 0 ] && [ "$a" = -- ]; then end=1
+  elif [ $end = 0 ] && [[ $a == -?* ]]; then opts+=("$a")
+  else ops+=("$a"); fi
+done
+for o in "${ops[@]}"; do
+  p=$(realpath -m -- "$(dirname -- "$o")")/$(basename -- "$o")   # the directory entry itself: a link is not followed
+  case $p in "$t"/*) keep+=("$o");; *) printf '%s %s\n' @NAME@ "$p" >>"$t/outside.log";; esac
+done
+[ ${#ops[@]} -gt 0 ] && [ ${#keep[@]} -eq 0 ] && exit 0
+exec "$real" "${opts[@]}" -- "${keep[@]}"
+EOS
+done
+fake find "$(command -v find)" <<'EOS'
+#!/bin/bash
+# test_ctl.sh's find: with -delete or -exec..., a start point outside the test directory is skipped and logged
+real=@REAL@ t=@TR@ i=0 n=$# changes=0
+args=("$@") pre=() starts=() keep=()
+while [ $i -lt $n ]; do
+  case ${args[i]} in -H|-L|-P|-O*) pre+=("${args[i]}"); i=$((i + 1));; -D) pre+=("${args[i]}" "${args[i+1]:-}"); i=$((i + 2));; *) break;; esac
+done
+while [ $i -lt $n ]; do case ${args[i]} in -*|'('|'!'|',') break;; esac; starts+=("${args[i]}"); i=$((i + 1)); done
+expr=("${args[@]:i}")
+for a in "${expr[@]}"; do case $a in -delete|-exec|-execdir|-ok|-okdir) changes=1;; esac; done
+[ $changes = 1 ] || exec "$real" "$@"
+[ ${#starts[@]} -gt 0 ] || starts=(.)
+for a in "${starts[@]}"; do
+  p=$(realpath -m -- "$a")
+  case $p in "$t"|"$t"/*) keep+=("$a");; *) printf 'find %s\n' "$p" >>"$t/outside.log";; esac
+done
+[ ${#keep[@]} -gt 0 ] || exit 0
+exec "$real" "${pre[@]}" "${keep[@]}" "${expr[@]}"
+EOS
+# a process of the machine's (its command line is not under $T) that looks like one of the user's own:
+# hostlike NAME starts one, sleeping, named NAME (as pgrep -x sees it) with argv[0] /usr/bin/NAME
+mkdir -p "$T/hostlike"
+hostlike() {
+  cp "$(command -v bash)" "$T/hostlike/$1"
+  (exec -a "/usr/bin/$1" "$T/hostlike/$1" -c 'sleep 60 & s=$!; trap "kill $s; exit" TERM; wait') & HOSTLIKE+=" $!"
+  sleep 0.2
+}
+unhostlike() { kill $HOSTLIKE 2>/dev/null; wait $HOSTLIKE 2>/dev/null; HOSTLIKE=""; }
 
 # fake GNOME tools with state in $FAKE_DIR: gsettings (org.gnome.shell's extension keys), gnome-extensions,
 # gnome-shell --version, busctl (ShellVersion while $FAKE_DIR/shell_running exists; the window extension's
@@ -326,7 +428,25 @@ if command -v python3 >/dev/null; then
 fi
 check "doctor never executed a decoy" test ! -e "$MARK"
 
+# ---- the doctor's port check sees the fixture listeners only: a listener of the machine's does not count
+if command -v python3 >/dev/null; then
+  python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); print(s.getsockname()[1], flush=True); time.sleep(60)' >"$T/hostport" &
+  HOSTLIKE+=" $!"
+  for _ in $(seq 50); do [ -s "$T/hostport" ] && break; sleep 0.1; done
+  hp=$(cat "$T/hostport")
+  conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "rfb_port=$hp"
+  PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_hostport.json" 2>/dev/null
+  check "doctor: a listener of the machine's (not a fixture) on the rfb_port is not seen -> port free" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d["realvnc.port"]; assert c["status"]=="ok" and ("port %s is free" % sys.argv[2]) in c["summary"], c' "$T/doctor_hostport.json" "$hp"
+  printf 'LISTEN 0      5      0.0.0.0:%s      0.0.0.0:*    users:(("someprog",pid=4242,fd=3))\n' "$hp" >"$T/ss/tcp"
+  PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_hostport2.json" 2>/dev/null
+  check "  ...a fixture listener on it is (doctor fails realvnc.port, naming it)" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d["realvnc.port"]; assert c["status"]=="fail" and ("port %s is in use by someprog (pid 4242)" % sys.argv[2]) in c["summary"], c' "$T/doctor_hostport2.json" "$hp"
+  rm -f "$T/ss/tcp"
+  unhostlike
+fi
+
 # ---- one RealVNC user-mode server per user: another one running -> run exits 75 (retried), doctor fails
+# (a RealVNC server of the machine's, outside the test, runs meanwhile: the user's live service has one)
+hostlike vncserver-x11-core
 mkdir -p "$T/other"
 printf '#!/bin/sh\nsleep 30\n' >"$T/other/vncserver-x11-core"; chmod 755 "$T/other/vncserver-x11-core"
 "$T/other/vncserver-x11-core" -RfbPort=5910 & OTHER=$!
@@ -342,7 +462,15 @@ if command -v python3 >/dev/null; then
 fi
 kill $OTHER 2>/dev/null; wait $OTHER 2>/dev/null
 out=$(PATH="$T/empty:$SYS" "$C" run 2>/dev/null)
-check "once it is gone, run starts the bridge" grep -q -- '-engine' <<<"$out"
+check "once it is gone, run starts the bridge (the machine's own RealVNC server is not seen)" grep -q -- '-engine' <<<"$out"
+# found through its control socket, as RealVNC itself finds it (ss -x): here the machine's server above, which
+# pgrep does not show, so only the socket can name it
+sock=/tmp/.vnc-$(id -u)/vncserver-x11.CtrlComms hl=${HOSTLIKE##* }
+printf 'u_str LISTEN 0      5      %s 4711            * 0    users:(("vncserver-x11-c",pid=%s,fd=3))\n' "$sock" "$hl" >"$T/ss/unix"
+out=$(PATH="$T/empty:$SYS" "$C" run 2>"$T/err"); rc=$?
+check "a server on the control socket -> run exits 75, names it" bash -c '[ $1 -eq 75 ] && [ -z "$2" ] && grep -q "pid $3:" "$4"' _ $rc "$out" "$hl" "$T/err"
+rm -f "$T/ss/unix"
+unhostlike
 
 # ---- install.sh / uninstall.sh in a scratch HOME with a fake systemd user manager
 H2=$T/home2; mkdir -p "$H2" "$T/fakebin"
@@ -413,7 +541,10 @@ check "install with RealVNC's own RfbPort -> rfb_port=realvnc" bash -c '[ $1 -eq
 check "  ...RealVNC's file untouched" test "$(cat "$H3/.vnc/config.d/vncserver-x11")" = "$(printf '%s\n' 'RfbPort=5910' 'IpClientAddresses=+127.0.0.1,-')"
 # the bridge's -uidisplay hook copy (newer bridges: ~/.cache/xwlbridge) is runtime litter of ours
 mkdir -p "$H3/.cache/xwlbridge"; : >"$H3/.cache/xwlbridge/xwlbridge-uihook-0123456789abcdef.so"
+# (a bridge of the machine's, outside the test, runs meanwhile: the user's live service has one)
+hostlike xwlbridge
 HOME=$H3 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$H3/.local/share/xwlbridge/uninstall.sh" --purge >/dev/null 2>&1
+unhostlike
 after=$(cd "$H3" && find . | sort)
 [ "$before" = "$after" ] || { echo "--- HOME difference (before vs after) for: ...uninstall --purge: HOME as before (hook cache dir removed, RealVNC settings kept)"; diff <(echo "$before") <(echo "$after"); env | grep -E "^XDG_|^TMPDIR=|^HOME=" | sed "s/^/env: /"; }
 check "  ...uninstall --purge: HOME as before (hook cache dir removed, RealVNC settings kept)" test "$before" = "$after"
@@ -471,7 +602,7 @@ xinst() { HOME=$1 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$FX PATH="$T/fakebin:
 xuninst() { HOME=$1 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$FX PATH="$T/fakebin:$T/empty:$SYS" bash "$1/.local/share/xwlbridge/uninstall.sh" "${@:2}" 2>&1; }
 enabled_list() { cat "$FX/gsettings.d/enabled-extensions" 2>/dev/null; }
 H20=$T/home20; mkdir -p "$H20/.local/share/gnome-shell/extensions/someone@else"   # the user's own extensions dir
-printf '%s\n' "['someone@else']" >"$FX/gsettings.d/enabled-extensions" 2>/dev/null || { mkdir -p "$FX/gsettings.d"; printf '%s\n' "['someone@else']" >"$FX/gsettings.d/enabled-extensions"; }
+mkdir -p "$FX/gsettings.d"; printf '%s\n' "['someone@else']" >"$FX/gsettings.d/enabled-extensions"
 E20=$H20/.local/share/gnome-shell/extensions/$EXT_UUID
 out=$(xinst "$H20"); rc=$?
 check "extension: install keeps the user's other extensions enabled" bash -c '[ $1 -eq 0 ] && [ "$(cat "$2/gsettings.d/enabled-extensions")" = "['"'"'someone@else'"'"', '"'"'$3'"'"']" ]' _ $rc "$FX" "$EXT_UUID"
@@ -642,6 +773,18 @@ if command -v python3 >/dev/null; then
   echo enabled >"$F14/st/xwlbridge-realvnc.service.enabled"
   follow "$F14" doctor --json >"$T/doctor_both.json" 2>/dev/null
   check "both services enabled: doctor checks xwlbridge-realvnc.service" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert [c for c in d["checks"] if c["id"].startswith("realvnc.")]' "$T/doctor_both.json"
+fi
+
+# ---- nothing outside the test directory was changed: what the scripts tried there is what uninstall.sh removes
+# in /tmp (the bridge's runtime directory /tmp/xwlbridge-UID; RealVNC's empty runtime directories in /tmp/.vnc-UID,
+# when they exist), and the guards left it alone
+o_rm="rm $(realpath -m /tmp)/xwlbridge-$(id -u)" o_find="find $(realpath -m "/tmp/.vnc-$(id -u)")"
+if [ -f "$T/outside.log" ] && grep -qxF "$o_rm" "$T/outside.log" && ! grep -qvxF -e "$o_rm" -e "$o_find" "$T/outside.log"; then
+  ok "nothing outside the test directory was changed (uninstall.sh's /tmp runtime directories were left alone)"
+else
+  bad "nothing outside the test directory was changed (uninstall.sh's /tmp runtime directories were left alone)" \
+    "outside the test directory: $(sort -u "$T/outside.log" 2>/dev/null | grep -vxF -e "$o_rm" -e "$o_find" | tr '\n' ';')" \
+    "$o_rm intercepted: $(grep -qxF "$o_rm" "$T/outside.log" 2>/dev/null && echo yes || echo no)"
 fi
 
 printf '\n%d passed, %d failed\n' "$PASS" "$FAILN"

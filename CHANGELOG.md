@@ -2,6 +2,12 @@
 
 All notable changes to xwlbridge are listed here. The format follows Keep a Changelog.
 
+## Unreleased
+
+### Fixed
+
+- `packaging/tests/test_ctl.sh` no longer depends on the machine it runs on. On a desktop with the live `xwlbridge-realvnc.service`, 6 checks failed (its RealVNC Server, the running bridge and RealVNC's system service on port 5900 were seen), and its uninstall runs removed `/tmp/xwlbridge-UID` and could remove empty RealVNC runtime directories in `/tmp/.vnc-UID`. `ss`, `pgrep` and `systemctl` are now fakes that see only the test's own fixtures, the desktop session's environment, RealVNC's licence tool and the user's journal are out of its reach, and `rm`, `rmdir` and `find` leave everything outside the test's directory alone.
+
 ## 0.3.0 (2026-10-25)
 
 ### Added
