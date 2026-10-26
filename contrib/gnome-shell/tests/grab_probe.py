@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""An X window for run_grab_policy.sh: its WM_CLASS given byte for byte (or none), optionally announcing that its
+keyboard grabs may take the desktop's shortcuts (the _XWAYLAND_MAY_GRAB_KEYBOARD ClientMessage SDL 3 sends to the
+root before XGrabKeyboard), then an active keyboard grab held for a second.
+
+  grab_probe.py --title T --stop FILE [--class-hex HEX] [--class-type STRING|UTF8_STRING]
+                [--announce FORMAT:BYTE ...] [--announce-before-map] [--to-user-time-window] [--remap] [--grab]
+
+--announce 32:0 sends format 32 with byte 0 of the data set to 1 (l[0] = 1, as SDL does); 32:none sends all zero;
+8:5 sends format 8 with byte 5 set; 16:7 format 16 with byte 7 set. Several are sent in order.
+Prints "window 0x..." once mapped and "grab N" (the GrabKeyboard status) after the grab.
+SPDX-License-Identifier: MIT
+"""
+import argparse
+import os
+import struct
+import sys
+import time
+
+from Xlib import X, Xatom, display
+from Xlib.protocol import event
+
+
+def wait_event(d, kind, window, timeout=5.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == kind and e.window.id == window.id:
+                return True
+        time.sleep(0.01)
+    return False
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--title', required=True)
+    ap.add_argument('--stop', required=True)
+    ap.add_argument('--class-hex')
+    ap.add_argument('--class-type', default='STRING')
+    ap.add_argument('--announce', action='append', default=[])
+    ap.add_argument('--announce-before-map', action='store_true')
+    ap.add_argument('--to-user-time-window', action='store_true')
+    ap.add_argument('--remap', action='store_true')
+    ap.add_argument('--grab', action='store_true')
+    a = ap.parse_args()
+
+    d = display.Display()
+    root = d.screen().root
+    w = root.create_window(40, 40, 320, 200, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask)
+    w.set_wm_name(a.title)
+    w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, a.title.encode())
+    if a.class_hex is not None:
+        w.change_property(Xatom.WM_CLASS, d.intern_atom(a.class_type), 8, bytes.fromhex(a.class_hex))
+    target = w
+    if a.to_user_time_window:
+        # GTK 3's kind: an unmapped child of the toplevel holds _NET_WM_USER_TIME
+        utw = w.create_window(-1, -1, 1, 1, 0, X.CopyFromParent, X.InputOutput, X.CopyFromParent)
+        w.change_property(d.intern_atom('_NET_WM_USER_TIME_WINDOW'), Xatom.WINDOW, 32, [utw.id])
+        target = utw
+    may = d.intern_atom('_XWAYLAND_MAY_GRAB_KEYBOARD')
+
+    def announce(spec):
+        fmt, byte = spec.split(':')
+        fmt = int(fmt)
+        raw = bytearray(20)
+        if byte != 'none':
+            raw[int(byte)] = 1
+        if fmt == 8:
+            data = (8, bytes(raw))
+        elif fmt == 16:
+            data = (16, list(struct.unpack('<10H', bytes(raw))))
+        else:
+            data = (32, list(struct.unpack('<5I', bytes(raw))))
+        ev = event.ClientMessage(window=target, client_type=may, data=data)
+        root.send_event(ev, event_mask=X.SubstructureNotifyMask | X.SubstructureRedirectMask)
+        d.sync()
+        print(f'announced {spec} to {hex(target.id)}', flush=True)
+        time.sleep(0.2)
+
+    if a.announce_before_map:
+        for spec in a.announce:
+            announce(spec)
+    w.map()
+    d.sync()
+    if not wait_event(d, X.MapNotify, w):
+        print('not mapped', flush=True)
+        return 1
+    print(f'window {hex(w.id)}', flush=True)
+    time.sleep(0.5)
+    if not a.announce_before_map:
+        for spec in a.announce:
+            announce(spec)
+    if a.remap:
+        w.unmap()
+        d.sync()
+        wait_event(d, X.UnmapNotify, w)
+        time.sleep(0.3)
+        w.map()
+        d.sync()
+        wait_event(d, X.MapNotify, w)
+        print('remapped', flush=True)
+        time.sleep(0.5)
+    if a.grab:
+        time.sleep(0.3)
+        status = w.grab_keyboard(True, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+        d.sync()
+        print(f'grab {status}', flush=True)
+        time.sleep(1.0)
+        d.ungrab_keyboard(X.CurrentTime)
+        d.sync()
+    while not os.path.exists(a.stop):
+        while d.pending_events():
+            d.next_event()
+        time.sleep(0.05)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

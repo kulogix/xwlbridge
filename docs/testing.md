@@ -71,6 +71,14 @@ inside your own desktop session). Besides the window extension's (see [extension
   umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
   keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
   reaches a running `xev` and GTK entry (20 checks).
+- `run_grab_policy.sh BRIDGE [xvnc|xvfb|xwayland]`: which X keyboard grabs may take the desktop's shortcuts, the
+  bridge's verdict against mutter's for GNOME's own Xwayland in the same session (the shell runs with
+  `MUTTER_DEBUG=wayland`, so mutter logs each grant). The same X probe runs on each display, one after the other: a
+  `WM_CLASS` given byte for byte (case, Latin-1, a wrong type, none, no NUL), an `_XWAYLAND_MAY_GRAB_KEYBOARD`
+  announcement in formats 32, 8 and 16 (only Xlib's 8-byte `l[0]` counts), before the window is mapped, to its
+  user-time window or across an unmap, then `XGrabKeyboard`. mutter's system list, deny rules, `*` and `?` and the
+  user's `xwayland-grab-access-rules`, changed live with `gsettings` between cases, must give the bridge mutter's
+  verdict (131 checks). The bridge acts on no grab here.
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
