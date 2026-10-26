@@ -649,7 +649,8 @@ impl Manager {
         };
         self.balloons.cancel(w);
         self.open.remove(&w);
-        damage::destroy(&self.conn, icon.damage).ok();
+        // the icon's client may have destroyed it, and its Damage with it
+        crate::xvfb::destroy_damage(&self.conn, icon.damage);
         self.conn.destroy_window(icon.container).ok();
         self.conn.flush().ok();
         self.told.remove(&icon.container);

@@ -71,3 +71,9 @@ inside your own desktop session). Besides the window extension's (see [extension
   umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
   keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
   reaches a running `xev` and GTK entry (20 checks).
+- `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
+  (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
+  window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
+  drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
+  `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
+  DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.

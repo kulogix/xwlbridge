@@ -78,7 +78,7 @@ use x11rb::protocol::xproto::{
     Family, HostMode, ImageFormat, MapState, NotifyDetail, NotifyMode, StackMode, Window,
     WindowClass,
 };
-use x11rb::protocol::{Event, composite, randr, res, shm, xkb, xtest};
+use x11rb::protocol::{Event, composite, damage, randr, res, shm, xkb, xtest};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -334,6 +334,29 @@ fn connect(display: u32, auth: &Auth) -> Result<(RustConnection, usize), AnyErro
 /// anything that selects on the root again must keep these.
 fn root_events() -> EventMask {
     EventMask::SUBSTRUCTURE_NOTIFY | EventMask::FOCUS_CHANGE
+}
+
+/// Frees the DAMAGE object of a window that may be gone already. An X client's
+/// DestroyWindow, or its exit, frees the window's Damage objects with the window
+/// (the server's `DamageExtDestroy`), and we hear of that from the UnmapNotify
+/// that comes before the DestroyNotify, so by the time we let go of the window
+/// this request can only fail, with BadDamage. That is its one failure mode, and
+/// an expected one: the error is discarded by x11rb instead of reaching the event
+/// loop (which logged it as an X error for every closed window), as an X window
+/// manager ignores errors while it tears down a window that vanished.
+fn destroy_damage(conn: &impl Connection, damage: damage::Damage) {
+    if let Ok(cookie) = damage::destroy(conn, damage) {
+        cookie.ignore_error();
+    }
+}
+
+/// Re-arms a NonEmpty DAMAGE object after its DamageNotify. The window can have
+/// been destroyed after the server sent the notification, taking the Damage
+/// with it; that BadDamage is expected, as for [`destroy_damage`], and discarded.
+fn subtract_damage(conn: &impl Connection, damage: damage::Damage) {
+    if let Ok(cookie) = damage::subtract(conn, damage, x11rb::NONE, x11rb::NONE) {
+        cookie.ignore_error();
+    }
 }
 
 /// After a failed keymap upload, retry after this, doubling up to the max.
@@ -4648,6 +4671,86 @@ mod tests {
         assert_eq!(title(), "");
         c.delete_property(w, net).unwrap().check().unwrap();
         assert_eq!(title(), "first");
+    }
+
+    #[test]
+    fn a_closed_windows_damage_goes_without_an_x_error() {
+        use super::{CreateWindowAux, Event, WindowClass, damage};
+        use x11rb::connection::Connection as _;
+        use x11rb::errors::ReplyError;
+        use x11rb::protocol::ErrorKind;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        // an app with two windows, and the bridge's reverse thread watching both
+        let app = xvfb.connect();
+        let bridge = xvfb.connect();
+        damage::query_version(&bridge, 1, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let root = app.setup().roots[0].root;
+        let window = || {
+            let w = app.generate_id().unwrap();
+            app.create_window(
+                0,
+                w,
+                root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            w
+        };
+        let (closed, open) = (window(), window());
+        app.get_input_focus().unwrap().reply().unwrap();
+        let watch = |w| {
+            let d = bridge.generate_id().unwrap();
+            damage::create(&bridge, d, w, damage::ReportLevel::NON_EMPTY)
+                .unwrap()
+                .check()
+                .unwrap();
+            d
+        };
+        let (gone, kept) = (watch(closed), watch(open));
+        // the app closes one: the server frees its Damage with it
+        app.destroy_window(closed).unwrap();
+        app.get_input_focus().unwrap().reply().unwrap();
+        // the bridge, later: a DamageNotify sent before the close is re-armed
+        // (reverse's DamageNotify arm), then both windows are let go (hide)
+        super::subtract_damage(&bridge, gone);
+        super::destroy_damage(&bridge, gone);
+        super::destroy_damage(&bridge, kept);
+        // every error of the requests above is in by the time this is answered
+        bridge.get_input_focus().unwrap().reply().unwrap();
+        let mut errors = Vec::new();
+        while let Some(ev) = bridge.poll_for_event().unwrap() {
+            if let Event::Error(e) = ev {
+                errors.push(e);
+            }
+        }
+        assert!(
+            errors.is_empty(),
+            "X errors reached the event loop: {errors:?}"
+        );
+        // and the open window's Damage was really destroyed, not skipped: it is
+        // gone from the server, as the closed one's was
+        for d in [kept, gone] {
+            match damage::destroy(&bridge, d).unwrap().check() {
+                Err(ReplyError::X11Error(e)) => {
+                    assert_eq!(e.error_kind, ErrorKind::DamageBadDamage)
+                }
+                other => panic!("Damage {d:#x} still existed: {other:?}"),
+            }
+        }
     }
 
     /// Held by the tests that spawn processes while they bind sockets: a child

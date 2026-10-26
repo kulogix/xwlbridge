@@ -3961,8 +3961,8 @@ impl State {
         self.sync_forget(w);
         self.p1_gone(w);
         crate::log!("-showwindows: {w:#x} went away after {} frame(s)", s.frames);
-        // the window may be gone already: errors are expected and harmless
-        let _ = damage::destroy(&self.x, s.damage);
+        // the window may be gone already, and its Damage with it
+        super::destroy_damage(&self.x, s.damage);
         if let Some(p) = s.pixmap {
             let _ = self.x.free_pixmap(p);
         }
@@ -4166,7 +4166,7 @@ impl State {
                 }
             }
             Event::DamageNotify(e) => {
-                let _ = damage::subtract(&self.x, e.damage, x11rb::NONE, x11rb::NONE);
+                super::subtract_damage(&self.x, e.damage);
                 if self
                     .canvas
                     .as_ref()
@@ -7486,7 +7486,8 @@ impl State {
         let Some(mut m) = c.members.remove(&w) else {
             return;
         };
-        let _ = damage::destroy(&self.x, m.damage);
+        // as in hide(): the window and its Damage may be gone already
+        super::destroy_damage(&self.x, m.damage);
         Self::drop_pixmap(&self.x, &mut m);
         c.restacked = true;
         if c.focus == Some(w) {
