@@ -22,6 +22,17 @@ the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
 - Input is converted the other way in one place: a compositor surface-local
   position is logical, so the reverse pointer moves to `origin + local x S` in
   X pixels; touch and tablet events take the same path.
+- The **X cursor** over shown windows is committed at buffer scale S with its
+  hotspot at `round(hotspot / S)` logical pixels, which is how mutter draws an
+  X cursor of GNOME's own Xwayland: an app's 48 px cursor at 2x (it loads
+  `Xcursor.size` 48) is 24 logical pixels, the size of GNOME's own cursor, and
+  the desktop's sprite (texture, hotspot and scale, as ScreenCast's cursor
+  metadata reports them) is Xwayland's. The one difference: an image whose
+  width or height S does not divide (none of a theme's cursors, which are
+  24 x S) is padded with transparent pixels on the right and bottom, so the
+  same pixels are drawn at the same place but the sprite is up to S - 1 pixels
+  larger. When S changes, the current cursor is committed again at the new
+  scale.
 - When S changes, the screen is reconfigured: the engine is resized, RandR
   monitors and their millimetre sizes are re-expressed, the extension resyncs
   every window, and the window sync comes back on once the X screen holds the

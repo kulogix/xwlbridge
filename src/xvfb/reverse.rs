@@ -102,6 +102,8 @@ use crate::util::wire;
 // Parts of this module that most changes touch, in files of their own:
 // the X client's requests to the window manager (ClientMessage),
 mod clientmsg;
+// X cursor images as the desktop's cursor at S,
+mod cursorimg;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap on
 // the reverse keyboards,
 mod keyboard;
@@ -1429,7 +1431,12 @@ struct Lock {
 struct CursorImage {
     surface: wl_surface::WlSurface,
     buffer: Option<(wl_shm_pool::WlShmPool, wl_buffer::WlBuffer)>,
+    /// The hotspot in surface (logical) pixels (`cursorimg::Layout::hot`).
     hot: (i32, i32),
+    /// The buffer scale of the committed buffer (1 until a scale is sent).
+    scale: u32,
+    /// The last visible X image, kept to commit it again when S changes.
+    image: Option<cursorimg::XCursor>,
     serial: u32,
     blank: bool,
 }
@@ -2198,6 +2205,8 @@ fn run(
             surface,
             buffer: None,
             hot: (0, 0),
+            scale: 1,
+            image: None,
             serial: 0,
             blank: false,
         });
@@ -5982,35 +5991,14 @@ impl State {
         }
         c.blank = blank;
         if !blank && img.width > 0 && img.height > 0 && img.width <= 256 && img.height <= 256 {
-            let (w, h) = (img.width as usize, img.height as usize);
-            let shm = self.shm.as_ref().expect("checked at start");
-            if let Ok(fd) = memfd(w * h * 4) {
-                let bytes: Vec<u8> = img
-                    .cursor_image
-                    .iter()
-                    .flat_map(|p| p.to_le_bytes())
-                    .collect();
-                let file = std::fs::File::from(fd.try_clone().expect("memfd dup"));
-                let _ = std::os::unix::fs::FileExt::write_all_at(&file, &bytes, 0);
-                let pool = shm.create_pool(fd.as_fd(), (w * h * 4) as i32, &self.qh, ());
-                let buffer = pool.create_buffer(
-                    0,
-                    w as i32,
-                    h as i32,
-                    (w * 4) as i32,
-                    wl_shm::Format::Argb8888,
-                    &self.qh,
-                    (0, 9),
-                );
-                c.surface.attach(Some(&buffer), 0, 0);
-                c.surface.damage_buffer(0, 0, w as i32, h as i32);
-                c.surface.commit();
-                if let Some((p, b)) = c.buffer.replace((pool, buffer)) {
-                    b.destroy();
-                    p.destroy();
-                }
-                c.hot = (i32::from(img.xhot), i32::from(img.yhot));
-            }
+            c.image = Some(cursorimg::XCursor {
+                width: img.width,
+                height: img.height,
+                xhot: img.xhot,
+                yhot: img.yhot,
+                pixels: img.cursor_image,
+            });
+            self.commit_cursor();
         }
         if blank && self.lock.is_none() {
             // a warp while blank locks (see motion); so does a client's
@@ -6028,6 +6016,69 @@ impl State {
             self.unlock();
         }
         self.apply_cursor();
+    }
+
+    /// Commits the last X cursor image to the cursor surface at S: buffer
+    /// scale S and the hotspot at round(hotspot / S), the sprite mutter makes
+    /// of GNOME's own Xwayland's cursor (`cursorimg`).
+    fn commit_cursor(&mut self) {
+        let scale = self.scale();
+        let Some(c) = self.cursor.as_mut() else {
+            return;
+        };
+        let Some(img) = c.image.as_ref() else {
+            return;
+        };
+        let shm = self.shm.as_ref().expect("checked at start");
+        let u = cursorimg::upload(img, scale, c.surface.version(), c.scale);
+        let l = u.layout;
+        let (w, h) = (l.width as usize, l.height as usize);
+        let Ok(fd) = memfd(w * h * 4) else {
+            return;
+        };
+        let file = std::fs::File::from(fd.try_clone().expect("memfd dup"));
+        let _ = std::os::unix::fs::FileExt::write_all_at(&file, &u.bytes, 0);
+        let pool = shm.create_pool(fd.as_fd(), (w * h * 4) as i32, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            w as i32,
+            h as i32,
+            (w * 4) as i32,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            (0, 9),
+        );
+        if let Some(s) = u.set_scale {
+            // only sent when it changes: at S = 1 the wire is 0.3.0's
+            c.surface.set_buffer_scale(s as i32);
+            crate::vlog!(
+                "-showwindows: X cursors at buffer scale {s} (was {})",
+                c.scale
+            );
+            c.scale = s;
+        }
+        c.surface.attach(Some(&buffer), 0, 0);
+        c.surface.damage_buffer(0, 0, w as i32, h as i32);
+        c.surface.commit();
+        if let Some((p, b)) = c.buffer.replace((pool, buffer)) {
+            b.destroy();
+            p.destroy();
+        }
+        c.hot = l.hot;
+    }
+
+    /// S changed under a shown cursor: the same X image at the new buffer
+    /// scale (the desktop rescales GNOME's Xwayland cursor the same way,
+    /// without a new X cursor).
+    fn rescale_cursor(&mut self) {
+        let scale = self.scale();
+        let stale = self.cursor.as_ref().is_some_and(|c| {
+            c.image.is_some() && cursorimg::stale(scale, c.surface.version(), c.scale)
+        });
+        if stale {
+            self.commit_cursor();
+            self.apply_cursor();
+        }
     }
 
     fn apply_cursor(&self) {
@@ -6059,6 +6110,8 @@ impl State {
         // the tray's Activate/Scroll points and the extension's pointer are
         // logical; the icon and its XTest click are X pixels
         super::tray::set_scale(scale);
+        // the X cursor is X pixels: its buffer scale follows S
+        self.rescale_cursor();
         // the header painter draws in logical pixels into an X-pixel buffer:
         // keep its cairo transform at S, and repaint the headers when S moves
         let mut scale_changed = false;
