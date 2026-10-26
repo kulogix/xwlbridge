@@ -43,14 +43,23 @@ pub enum DataOffer {
 }
 
 impl DataOffer {
-    pub fn receive(&self, mime: String, fd: BorrowedFd<'_>) {
+    /// Asks the offer's owner to write `mime` into `fd`, unless the request
+    /// could not carry `mime` whole (`util::wire`): then nothing is sent and
+    /// this is false, since a cut mime type names another type, and a request
+    /// too big to send would end the connection.
+    #[allow(clippy::disallowed_methods)] // the guarded sender
+    pub fn receive(&self, mime: &str, fd: BorrowedFd<'_>) -> bool {
+        let Some(mime) = crate::util::wire::ident(mime, crate::util::wire::RECEIVE) else {
+            return false;
+        };
         match self {
-            Self::Ext(o) => o.receive(mime, fd),
-            Self::Wlr(o) => o.receive(mime, fd),
+            Self::Ext(o) => o.receive(mime.to_owned(), fd),
+            Self::Wlr(o) => o.receive(mime.to_owned(), fd),
             Self::Token(_) => {}
             #[cfg(test)]
             Self::Fake => {}
         }
+        true
     }
     pub fn destroy(&self) {
         match self {
@@ -1612,5 +1621,24 @@ mod tests {
         // a Wayland app's selection is not ours to hand over
         announced(&c, Sel::Clipboard, &text_mimes());
         assert!(c.x_value_since(Sel::Clipboard, Some(ended)).is_none());
+    }
+
+    /// The strings the clipboard sends on the Wayland connection fit their
+    /// requests (`util::wire`): our own mime types always, a mime type to ask
+    /// an offer for only whole.
+    #[test]
+    fn clipboard_strings_fit_their_requests() {
+        use crate::util::wire;
+        for m in TEXT_MIMES {
+            assert_eq!(wire::ident(m, wire::OFFER), Some(*m), "{m}");
+        }
+        let (_rx, tx) = std::io::pipe().unwrap();
+        use std::os::fd::AsFd as _;
+        assert!(DataOffer::Fake.receive("text/plain", tx.as_fd()));
+        let longest = "x".repeat(wire::RECEIVE);
+        assert!(DataOffer::Fake.receive(&longest, tx.as_fd()));
+        // too long to ask for whole: not asked for at all
+        assert!(!DataOffer::Fake.receive(&format!("{longest}x"), tx.as_fd()));
+        assert!(!DataOffer::Fake.receive("text/plain\0x", tx.as_fd()));
     }
 }

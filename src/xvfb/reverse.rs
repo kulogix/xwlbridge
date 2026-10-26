@@ -81,7 +81,8 @@ use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, CONFIGURE_NOTIFY_EVENT, ClientMessageEvent, ConfigureNotifyEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, MapState, PropMode, StackMode, Window, WindowClass,
+    ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode, StackMode, Window,
+    WindowClass,
 };
 use x11rb::protocol::{Event, composite, damage, shm, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -92,9 +93,11 @@ use super::decor;
 use super::decor_settings;
 use super::selfdrag;
 use super::settings;
+use super::text;
 use super::winsync::{self, Due, Raise, Rect, Request};
 use super::{AnyError, Auth};
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
+use crate::util::wire;
 
 // Parts of this module that most changes touch, in files of their own:
 // the X client's requests to the window manager (ClientMessage),
@@ -129,6 +132,12 @@ const SCREEN_BG: render::Color = render::Color {
     blue: 0x3838,
     alpha: 0xffff,
 };
+
+/// `-showscreen`'s toplevel: its title and app id.
+fn screen_title(display: u32) -> String {
+    format!("X display :{display} (xwlbridge)")
+}
+const SCREEN_APP_ID: &str = "xwlbridge-screen";
 
 /// The resource base of the reverse thread's X connection (0: none yet). Its
 /// XTest is on the reverse master, whose buttons and keys are its own, so
@@ -806,6 +815,68 @@ fn find_master(conn: &RustConnection) -> Result<Option<Devices>, AnyError> {
             _ => None,
         },
     )
+}
+
+/// `w`'s title as mutter makes an X window's title (`text::title`), as far
+/// as one `xdg_toplevel.set_title` carries it, with no NUL. Both properties
+/// are asked for at once, so this is one round trip; WM_NAME's reply is
+/// dropped when `_NET_WM_NAME` wins.
+pub(super) fn read_title(
+    x: &RustConnection,
+    net_wm_name: u32,
+    utf8_string: u32,
+    w: Window,
+) -> String {
+    let ask = |prop: u32, ty: u32| {
+        x.get_property(false, w, prop, ty, 0, text::TITLE_LONGS)
+            .ok()
+    };
+    let any = u32::from(AtomEnum::ANY);
+    let read = |reply: Option<GetPropertyReply>, ty: u32| match reply {
+        Some(r) if r.format == 8 && (ty == any || r.type_ == ty) => text::Prop {
+            present: true,
+            more: r.bytes_after > 0,
+            value: r.value,
+        },
+        _ => text::Prop::default(),
+    };
+    let net = ask(net_wm_name, utf8_string);
+    let wm = ask(AtomEnum::WM_NAME.into(), any);
+    text::title(read(net.and_then(|c| c.reply().ok()), utf8_string), || {
+        read(wm.and_then(|c| c.reply().ok()), any)
+    })
+}
+
+// Every string the reverse thread sends to the compositor goes through one of
+// these senders (`util::wire`; `clippy.toml` forbids the requests anywhere
+// else): one request over 4096 bytes would end the connection, and a NUL
+// would panic this thread, and either takes every shown window with it.
+
+/// `xdg_toplevel.set_title`, cut to what the request can carry.
+pub(super) fn send_title(toplevel: &xdg_toplevel::XdgToplevel, title: &str) {
+    #[allow(clippy::disallowed_methods)] // the guarded sender
+    toplevel.set_title(wire::text(title, wire::SET_TITLE).to_owned());
+}
+
+/// `xdg_toplevel.set_app_id`, cut to what the request can carry.
+fn send_app_id(toplevel: &xdg_toplevel::XdgToplevel, app_id: &str) {
+    #[allow(clippy::disallowed_methods)] // the guarded sender
+    toplevel.set_app_id(wire::text(app_id, wire::SET_APP_ID).to_owned());
+}
+
+/// `xdg_toplevel_tag_manager_v1.set_toplevel_tag`, with the whole tag or not
+/// at all (a cut tag names another window, or none); whether it was sent.
+fn send_tag(
+    tags: &xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1,
+    toplevel: &xdg_toplevel::XdgToplevel,
+    tag: &str,
+) -> bool {
+    let Some(tag) = wire::ident(tag, wire::SET_TOPLEVEL_TAG) else {
+        return false;
+    };
+    #[allow(clippy::disallowed_methods)] // the guarded sender
+    tags.set_toplevel_tag(toplevel, tag.to_owned());
+    true
 }
 
 /// Runs the reverse direction on its own thread (own X and Wayland
@@ -3174,8 +3245,10 @@ impl State {
     /// Tags a new toplevel for the desktop's window sync (before its first
     /// commit, as the protocol asks), if the compositor offers tags.
     fn tag(&self, toplevel: &xdg_toplevel::XdgToplevel, w: Window) {
-        if let Some(tags) = &self.tags {
-            tags.set_toplevel_tag(toplevel, super::winsync::tag(self.display, w));
+        if let Some(tags) = &self.tags
+            && !send_tag(tags, toplevel, &winsync::tag(self.display, w))
+        {
+            crate::warning!("-showwindows: {w:#x}'s window-sync tag is too long to send");
         }
     }
 
@@ -3235,10 +3308,10 @@ impl State {
         }
         self.tag(&toplevel, w);
         let title = self.title(w);
-        toplevel.set_title(title.clone());
+        send_title(&toplevel, &title);
         let class = self.class(w);
         if let Some(c) = &class {
-            toplevel.set_app_id(c.clone());
+            send_app_id(&toplevel, c);
         }
         let mut parent = None;
         if let Some(p) = self.transient_for(w)
@@ -5083,22 +5156,9 @@ impl State {
         }
     }
 
+    /// `w`'s title as mutter would show it ([`read_title`]).
     fn title(&self, w: Window) -> String {
-        let get = |prop: u32, ty: u32| {
-            self.x
-                .get_property(false, w, prop, ty, 0, 1024)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .filter(|r| r.format == 8 && !r.value.is_empty())
-                .map(|r| r.value)
-        };
-        if let Some(v) = get(self.atoms.net_wm_name, self.atoms.utf8_string) {
-            return String::from_utf8_lossy(&v).into_owned();
-        }
-        // WM_NAME is usually STRING (Latin-1)
-        get(AtomEnum::WM_NAME.into(), AtomEnum::ANY.into())
-            .map(|v| v.iter().map(|&b| b as char).collect())
-            .unwrap_or_default()
+        read_title(&self.x, self.atoms.net_wm_name, self.atoms.utf8_string, w)
     }
 
     /// WM_CLASS's class part ("XClock"), the closest X has to an app id.
@@ -7055,8 +7115,8 @@ impl State {
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, self.root);
         let toplevel = xdg_surface.get_toplevel(qh, self.root);
         self.tag(&toplevel, self.root);
-        toplevel.set_title(format!("X display :{display} (xwlbridge)"));
-        toplevel.set_app_id("xwlbridge-screen".into());
+        send_title(&toplevel, &screen_title(display));
+        send_app_id(&toplevel, SCREEN_APP_ID);
         let viewport = self
             .viewporter
             .as_ref()
@@ -9087,5 +9147,62 @@ mod tests {
         assert_eq!(csd_edge_at((292.0, 190.0), (600, 400), ext, 2), None);
         // no extents: not a CSD border
         assert_eq!(csd_edge_at((1.0, 1.0), (300, 200), [0, 0, 0, 0], 1), None);
+    }
+
+    /// Every string the reverse thread sends fits its request, whatever the
+    /// X client set: the shown windows' connection stays alive.
+    #[test]
+    fn every_string_of_a_shown_window_fits_its_request() {
+        use crate::util::wire::{self, MAX_MESSAGE, testkit::Wire};
+        let mut w = Wire::new();
+        let (toplevel, tags) = w.ids();
+        // a 4096-byte Latin-1 WM_NAME, as read_title makes it: 8192 bytes of
+        // UTF-8 in full, the request that ended the connection
+        let title = text::title(text::Prop::default(), || text::Prop {
+            present: true,
+            value: vec![0xe9; 4096],
+            more: false,
+        });
+        send_title(&w.toplevel, &title);
+        // and had the title not been cut there
+        send_title(&w.toplevel, &"\u{e9}".repeat(4096));
+        // a NUL panicked this thread
+        send_title(&w.toplevel, "first\0second");
+        // WM_CLASS is read up to 1024 bytes, and every invalid byte is 3 in
+        // UTF-8; and anything longer
+        send_app_id(&w.toplevel, &"\u{fffd}".repeat(1024));
+        send_app_id(&w.toplevel, &"x".repeat(10_000));
+        assert!(send_tag(
+            &w.tags,
+            &w.toplevel,
+            &winsync::tag(u32::MAX, u32::MAX)
+        ));
+        // -showscreen's own
+        send_title(&w.toplevel, &screen_title(u32::MAX));
+        send_app_id(&w.toplevel, SCREEN_APP_ID);
+        let pad = |len: usize| 8 + 4 + (len + 1).div_ceil(4) * 4;
+        let tag_len = winsync::tag(u32::MAX, u32::MAX).len();
+        assert_eq!(pad(4082), MAX_MESSAGE);
+        assert_eq!(
+            w.sent(),
+            vec![
+                (toplevel, 2, pad(4082)), // 2041 'é': 4096 bytes in all
+                (toplevel, 2, pad(4082)), // cut to the same by the sender
+                (toplevel, 2, pad(5)),    // "first"
+                (toplevel, 3, pad(3072)),
+                (toplevel, 3, pad(wire::SET_APP_ID)),
+                (tags, 1, 4 + pad(tag_len)),
+                (toplevel, 2, pad(screen_title(u32::MAX).len())),
+                (toplevel, 3, pad(SCREEN_APP_ID.len())),
+            ]
+        );
+        // a tag that cannot go whole does not go at all
+        assert!(!send_tag(
+            &w.tags,
+            &w.toplevel,
+            &"g".repeat(wire::SET_TOPLEVEL_TAG + 1)
+        ));
+        assert!(!send_tag(&w.tags, &w.toplevel, "xwlbridge:1:0x1\0"));
+        assert_eq!(w.sent(), vec![]);
     }
 }

@@ -79,8 +79,9 @@ trait DataControlManager: Clone + Send + Sync + 'static {
     /// Mints a source carrying `published` (the selection and its value) as
     /// its `Dispatch` userdata.
     fn create_source(&self, qh: &QueueHandle<State>, published: Published) -> Self::Source;
-    /// Advertises a mime type on the source.
-    fn offer(source: &Self::Source, mime: String);
+    /// Advertises a mime type on the source, if the request can carry it
+    /// whole (`util::wire`).
+    fn offer(source: &Self::Source, mime: &str);
     /// Sets `sel`'s selection on the device to `source`, or clears it with
     /// `None` when X owns a selection whose value we could not get. Only ever
     /// called for a selection the device [carries](Self::carries).
@@ -113,7 +114,7 @@ fn publisher<M: DataControlManager>(
             // the mimes have to be offered before the source is used, or the
             // compositor takes it for a protocol error
             for m in clipboard::TEXT_MIMES {
-                M::offer(&source, (*m).to_string());
+                M::offer(&source, m);
             }
             source
         });
@@ -355,7 +356,12 @@ impl State {
             crate::warning!("could not make a pipe for a clipboard read");
             return;
         };
-        offer.receive(mime.clone(), tx.as_fd());
+        if !offer.receive(&mime, tx.as_fd()) {
+            // only a mime type the compositor itself announced gets here, in an
+            // event no bigger than this request, so this is never expected
+            crate::warning!("a clipboard mime type too long to ask for; refusing the read");
+            return;
+        }
         // the request has to reach the compositor before we wait on the pipe,
         // exactly as wl-paste flushes before reading
         let _ = conn.flush();
