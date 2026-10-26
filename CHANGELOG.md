@@ -2,6 +2,12 @@
 
 All notable changes to xwlbridge are listed here. The format follows Keep a Changelog.
 
+## Unreleased
+
+### Fixed
+
+- GNOME: a "Stop sharing" on GNOME's screen-sharing indicator is final also right after or right before a monitor change. The bridge took a close of its session within 2 s after (or up to 3 s before) any monitor change, including a no-op apply or a colour-mode flip, for that change's doing and recreated the session, so sharing came straight back against the user's Stop; most likely right after a layout change, when the indicator reappears for the bridge's restarted session. GNOME never closes a remote-desktop session for a monitor change, so a close is now the lock screen or the user's Stop only.
+
 ## 0.3.0 (2026-10-25)
 
 ### Added

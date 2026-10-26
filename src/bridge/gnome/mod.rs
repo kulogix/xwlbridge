@@ -20,10 +20,12 @@
 //!   have gone, unless `-reclaim`). Which of the two it was shows within a few
 //!   seconds: the screen shield coming up (asked of org.gnome.ScreenSaver
 //!   until then, since its state trails an animated lock by up to a second) is
-//!   a lock, a monitor change just before is that change (the session is
-//!   recreated), anything else is the user's stop. While locked the X side
-//!   shows a padlock, not the last frame (the lock-screen extension in
-//!   contrib/ lets viewers see and unlock the lock screen instead).
+//!   a lock, anything else is the user's stop. A monitor change never closes
+//!   the session (mutter keeps a remote-desktop session across them), so it
+//!   is no part of that decision: a stop right after or right before one is
+//!   still final. While locked the X side shows a padlock, not the last frame
+//!   (the lock-screen extension in contrib/ lets viewers see and unlock the
+//!   lock screen instead).
 //! - Started before gnome-shell is up (a service racing the login), it waits
 //!   for it; with no GNOME to mirror after that, it exits with an error, so the
 //!   service manager tries again rather than a blank screen staying up.
@@ -86,8 +88,48 @@ const CLOSE_CLASSIFY: Duration = Duration::from_secs(3);
 /// How often the lock state is polled meanwhile (`ActiveChanged` usually
 /// answers first).
 const LOCK_POLL: Duration = Duration::from_millis(250);
-/// A close this soon after a monitor change is the change's doing.
-const MONITOR_CLOSE_WINDOW: Duration = Duration::from_secs(2);
+
+/// What a close of our session by gnome-shell meant, as far as is known
+/// [`CLOSE_CLASSIFY`] after it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseVerdict {
+    /// Not known yet: the screen shield may still come up.
+    Wait,
+    /// The screen locked: resume after unlock.
+    Locked,
+    /// The local user stopped sharing: don't take the screen back until the
+    /// viewers have gone.
+    Stopped,
+    /// The local user stopped sharing, and `-reclaim` takes it back at once.
+    Reclaim,
+}
+
+/// Decides what a close by gnome-shell meant, `since_close` after it, with
+/// the screen shield up or not (`locked`) and `-reclaim` given or not.
+///
+/// A monitor change is deliberately not an input (F9, SE8). mutter 46 to
+/// 50.1 never closes a remote-desktop session for one: a RecordArea stream
+/// survives it, and a RecordMonitor stream whose monitor changed is closed
+/// alone (`meta-screen-cast-session.c` `on_stream_closed` closes the whole
+/// session only for a plain screencast). That stream's failure is handled
+/// as a broken stream ([`BROKEN_GRACE`]), with no close to classify. So a
+/// `Closed` next to a `MonitorsChanged` is still the lock screen or the
+/// local user's Stop, and a Stop is final, as gnome-remote-desktop treats
+/// any `Closed`. (0.3.0 took a close within 2 s after, or up to 3 s before,
+/// any monitor change for that change's doing and recreated the session,
+/// which overrode the user's Stop.)
+fn close_verdict(since_close: Duration, locked: bool, reclaim: bool) -> CloseVerdict {
+    if locked {
+        CloseVerdict::Locked
+    } else if since_close < CLOSE_CLASSIFY {
+        CloseVerdict::Wait
+    } else if reclaim {
+        CloseVerdict::Reclaim
+    } else {
+        CloseVerdict::Stopped
+    }
+}
+
 /// How long a `MonitorsChanged` burst is collected before it is acted on (a
 /// colour-mode flip, a no-op apply, a mode set come as a burst of signals).
 const MONITORS_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -362,7 +404,6 @@ struct Backend {
     /// whether the screen was locked or the local user stopped sharing.
     closed_pending: Option<Instant>,
     last_lock_poll: Option<Instant>,
-    last_monitors_changed: Option<Instant>,
     /// A `MonitorsChanged` waiting for its burst to end, and when it
     /// arrived.
     monitors_pending: Option<Instant>,
@@ -577,7 +618,6 @@ impl Backend {
             stopped_by_user: false,
             closed_pending: None,
             last_lock_poll: None,
-            last_monitors_changed: None,
             monitors_pending: None,
             session_layout: None,
             refresh_retry: None,
@@ -1256,8 +1296,8 @@ impl Backend {
                 self.bus_lost.get_or_insert_with(Instant::now);
             }
             Signal::MonitorsChanged => {
-                // acted on once the burst is over (monitors_changed)
-                self.last_monitors_changed = Some(Instant::now());
+                // acted on once the burst is over (monitors_changed); never
+                // part of what a close of the session meant (close_verdict)
                 self.monitors_pending.get_or_insert_with(Instant::now);
             }
             Signal::SelectionOwnerChanged {
@@ -1578,51 +1618,49 @@ impl Backend {
         }
     }
 
-    /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`]): the
-    /// screen shield coming up within the window is a lock; a monitor change
-    /// just before is that change; anything else is the local user's "stop".
+    /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`] and
+    /// [`close_verdict`]): the screen shield coming up within the window is a
+    /// lock; anything else is the local user's "stop".
     fn classify_close(&mut self) {
         let Some(at) = self.closed_pending else {
             return;
         };
         let now = Instant::now();
-        if self.last_lock_poll.is_none_or(|t| now - t >= LOCK_POLL) {
+        // the shield is asked for at most every LOCK_POLL (ActiveChanged
+        // usually answers first, see on_signal)
+        let poll = self.last_lock_poll.is_none_or(|t| now - t >= LOCK_POLL);
+        if poll {
             self.last_lock_poll = Some(now);
-            if self.screen_locked() {
+        }
+        let locked = poll && self.screen_locked();
+        match close_verdict(now - at, locked, self.server.config.reclaim) {
+            CloseVerdict::Wait => {}
+            CloseVerdict::Locked => {
                 self.closed_pending = None;
                 self.on_locked();
-                return;
             }
-        }
-        if self
-            .last_monitors_changed
-            .is_some_and(|t| t + MONITOR_CLOSE_WINDOW >= at)
-        {
-            self.closed_pending = None;
-            crate::log!("gnome: the session closed with a monitor change; recreating it");
-            self.retry_at = now;
-            return;
-        }
-        if now - at < CLOSE_CLASSIFY {
-            return;
-        }
-        self.closed_pending = None;
-        if self.server.config.reclaim {
-            crate::log!("gnome: screen sharing was stopped from GNOME; taking it back (-reclaim)");
-            self.retry_at = now;
-            return;
-        }
-        crate::warning!(
-            "gnome: screen sharing was stopped from GNOME; not resuming until \
-             the current viewers disconnect (-reclaim overrides)"
-        );
-        self.stopped_by_user = true;
-        if self.active.is_none() {
-            crate::bridge::placeholder::paint(
-                &self.server,
-                crate::bridge::placeholder::Kind::Stopped,
-            );
-            self.placeholder = Some(crate::bridge::placeholder::Kind::Stopped);
+            CloseVerdict::Reclaim => {
+                self.closed_pending = None;
+                crate::log!(
+                    "gnome: screen sharing was stopped from GNOME; taking it back (-reclaim)"
+                );
+                self.retry_at = now;
+            }
+            CloseVerdict::Stopped => {
+                self.closed_pending = None;
+                crate::warning!(
+                    "gnome: screen sharing was stopped from GNOME; not resuming until \
+                     the current viewers disconnect (-reclaim overrides)"
+                );
+                self.stopped_by_user = true;
+                if self.active.is_none() {
+                    crate::bridge::placeholder::paint(
+                        &self.server,
+                        crate::bridge::placeholder::Kind::Stopped,
+                    );
+                    self.placeholder = Some(crate::bridge::placeholder::Kind::Stopped);
+                }
+            }
         }
     }
 
@@ -2305,6 +2343,74 @@ impl Backend {
         self.server
             .dynres
             .set_undo_pending(self.dynres_saved.is_some() || self.woke.is_some());
+    }
+}
+
+#[cfg(test)]
+mod close_tests {
+    use super::{CLOSE_CLASSIFY, CloseVerdict, close_verdict};
+    use std::time::Duration;
+
+    use CloseVerdict::{Locked, Reclaim, Stopped, Wait};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    /// F9: a close is the lock screen or the local user's Stop; a Stop is
+    /// known once [`CLOSE_CLASSIFY`] has passed without the shield.
+    #[test]
+    fn a_close_is_a_lock_or_the_users_stop() {
+        assert_eq!(close_verdict(ms(500), false, false), Wait);
+        assert_eq!(close_verdict(ms(3100), false, false), Stopped);
+        assert_eq!(close_verdict(ms(1000), true, false), Locked);
+        assert_eq!(close_verdict(ms(1000), true, true), Locked);
+        assert_eq!(close_verdict(ms(3100), false, true), Reclaim);
+        // the window's edges
+        assert_eq!(close_verdict(Duration::ZERO, false, false), Wait);
+        assert_eq!(close_verdict(CLOSE_CLASSIFY - ms(1), false, false), Wait);
+        assert_eq!(close_verdict(CLOSE_CLASSIFY, false, false), Stopped);
+        assert_eq!(close_verdict(CLOSE_CLASSIFY, false, true), Reclaim);
+        // the shield seen on the last poll still makes it a lock
+        assert_eq!(close_verdict(CLOSE_CLASSIFY, true, false), Locked);
+    }
+
+    /// F9 / SE8: a monitor change is no input to what a close meant, so a
+    /// Stop just after one (F9: 0.3.0 recreated the session for a close up
+    /// to 2 s after any `MonitorsChanged`) or just before one (SE8: and for
+    /// a `MonitorsChanged` up to 3 s after the close) stays a Stop.
+    #[test]
+    fn a_monitor_change_never_overrides_a_stop() {
+        // The verdict's whole input. Were a monitor change (or its time) an
+        // input again, this would not compile.
+        let verdict: fn(Duration, bool, bool) -> CloseVerdict = close_verdict;
+        // every point of 0.3.0's window [close - 2 s, close + 3 s] gives
+        // what the clock and the shield give, never "recreate"
+        for t in (0..=5000).step_by(50) {
+            let since = ms(t);
+            for (locked, reclaim) in [(false, false), (false, true), (true, false), (true, true)] {
+                let want = if locked {
+                    Locked
+                } else if since < CLOSE_CLASSIFY {
+                    Wait
+                } else if reclaim {
+                    Reclaim
+                } else {
+                    Stopped
+                };
+                assert_eq!(
+                    verdict(since, locked, reclaim),
+                    want,
+                    "{t} ms {locked} {reclaim}"
+                );
+            }
+        }
+        // and once a Stop is known it stays known as time goes on
+        let first = (0..10_000)
+            .step_by(10)
+            .find(|&t| verdict(ms(t), false, false) == Stopped);
+        assert_eq!(first, Some(CLOSE_CLASSIFY.as_millis() as u64));
+        assert!((first.unwrap()..20_000).all(|t| verdict(ms(t), false, false) == Stopped));
     }
 }
 
