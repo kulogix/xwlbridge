@@ -34,6 +34,14 @@ if cmd == 'order':  # order FILE TITLE...: those titles bottom to top as the des
     rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
     print(' '.join(r['title'] for r in rows if r['title'] in sys.argv[3:]))
     sys.exit(0)
+if cmd == 'rootatoms':  # rootatoms PROP: the names in the root's ATOM property PROP
+    p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.ATOM)
+    print(' '.join(sorted(d.get_atom_name(a) for a in (p.value if p else []))))
+    sys.exit(0)
+if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: absent)
+    p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
+    print('%#x' % p.value[0] if p and len(p.value) else 'none')
+    sys.exit(0)
 xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
@@ -49,6 +57,10 @@ elif cmd == 'resize':  # w h
     w.configure(width=int(sys.argv[3]), height=int(sys.argv[4])); d.sync()
 elif cmd == 'above':
     state_msg(w, 1, '_NET_WM_STATE_ABOVE'); d.sync()
+elif cmd == 'unabove':
+    state_msg(w, 0, '_NET_WM_STATE_ABOVE'); d.sync()
+elif cmd == 'attention':  # the client asks for _NET_WM_STATE_DEMANDS_ATTENTION
+    state_msg(w, 1, '_NET_WM_STATE_DEMANDS_ATTENTION'); d.sync()
 elif cmd == 'urgent':
     h = w.get_wm_hints() or {}
     flags = (h.get('flags', 0) if isinstance(h, dict) else h.flags) | (1 << 8)

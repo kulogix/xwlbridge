@@ -76,14 +76,20 @@ While the extension is there:
   off and on again, as does a shell restart), the bridge reads `GetMonitors` and `GetState` and puts every X
   window where the desktop has it. Replies and signals are put in the desktop's order by their D-Bus message
   serials (they all leave gnome-shell on one connection), so a late reply never undoes a newer report.
-- **Layout.** The sync is on only while the desktop's monitors are unscaled and lie inside the X screen (X
-  positions are the desktop's, and the pointer reaches only the X screen): on a scaled desktop, or while a
-  fixed-size X screen (Xvfb) is smaller than the monitors, windows keep the 0.1.2 behaviour, and the log says
-  why.
+- **Layout.** Geometry (positions and sizes both ways, the position a window opens at, X's stacking order, an
+  app's XRaiseWindow, and the work area) syncs only while the X screen holds the desktop's monitors one to one (X
+  positions are the desktop's, and the pointer reaches only the X screen). With HiDPI off on a scaled desktop, or
+  while a fixed-size X screen (Xvfb, after a monitor is plugged in or grows) is smaller than the monitors, window
+  positions and sizes keep the 0.1.2 behaviour, and the log says why. Window state does not wait for the layout:
+  keep-above, attention, the desktop's Always on Top, `_NET_ACTIVE_WINDOW` (requests, through the raise gating,
+  and the root property) and the keyboard going back to a closed transient's parent need no coordinates, so they
+  follow the desktop whenever the extension is there, and `_NET_SUPPORTED` announces them then.
 
-While it is not there, `-showwindows` behaves exactly as 0.1.2 did (and `_NET_SUPPORTED` announces only what
-0.1.2 carries out). The log says which: `window sync with the desktop: extension version 1, ...` or
-`no window sync with the desktop (...): windows keep the 0.1.2 behaviour`.
+While the extension is not there, `-showwindows` behaves exactly as 0.1.2 did (and `_NET_SUPPORTED` announces
+only what 0.1.2 carries out). The log says which: `window sync with the desktop: extension version 1, ...`, or
+`no window sync with the desktop (...): windows keep the 0.1.2 behaviour`; a layout that does not fit is
+`no geometry sync with the desktop (...): window positions and sizes keep the 0.1.2 behaviour; window state still
+follows the desktop`.
 
 HiDPI scaling is handled by the bridge itself (`Space`, [hidpi.md](hidpi.md)); the extension receives and returns
 logical coordinates. Not yet supported: workspaces, sticky, minimise through the extension, keep-below (mutter has
@@ -176,10 +182,13 @@ who turned the extension off, GNOME older than 49, settings that cannot be writt
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
-`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|off]` runs a bridge binary with `-showwindows` against
+`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|off|nofit]` runs a bridge binary with `-showwindows` against
 this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized, raised and flagged from the X
 side, and from the desktop by a probe extension): placement at map, self-moves and the clamp, desktop moves,
 an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the extension going and
 coming back (as at the lock screen) and maximise (22 checks); `off` checks the 0.1.2 behaviour with
-`XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks). A held-button drag is not covered: the headless shell has no
+`XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
+`_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
+away and came back (23 checks). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

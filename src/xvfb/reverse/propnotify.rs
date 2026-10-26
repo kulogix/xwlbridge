@@ -70,11 +70,11 @@ impl State {
             {
                 self.refresh_presentation(e.window, qh)
             }
-            // with the window sync: keep-above and attention hints
+            // with window state synced: keep-above and attention hints
             Event::PropertyNotify(e)
                 if (e.atom == self.atoms.net_wm_state
                     || e.atom == u32::from(AtomEnum::WM_HINTS))
-                    && self.synced_toplevel(e.window) =>
+                    && self.state_synced_toplevel(e.window) =>
             {
                 self.sync_flags(e.window)
             }

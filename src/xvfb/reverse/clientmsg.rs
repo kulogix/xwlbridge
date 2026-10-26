@@ -18,7 +18,7 @@ impl State {
             self.answer_frame_extents(target);
             return;
         }
-        if self.synced_toplevel(e.window) && self.sync_client_message(&e) {
+        if self.state_synced_toplevel(e.window) && self.sync_client_message(&e) {
             return;
         }
         let d = e.data.as_data32();
@@ -116,7 +116,8 @@ impl State {
         }
     }
 
-    /// With the sync: `_NET_ACTIVE_WINDOW` (through the raise gating), and
+    /// With window state synced (the extension, whether or not the layout
+    /// fits): `_NET_ACTIVE_WINDOW` (through the raise gating), and
     /// `_NET_WM_STATE`'s keep-above and attention (the bridge, as the window
     /// manager, keeps the property). True: nothing more to do with it.
     fn sync_client_message(&mut self, e: &ClientMessageEvent) -> bool {
