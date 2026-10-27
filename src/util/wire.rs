@@ -115,6 +115,7 @@ pub(crate) mod testkit {
                 &qh,
                 (),
             );
+            #[allow(clippy::disallowed_methods)] // client-side only: no compositor reads it
             let surface = compositor.create_surface(&qh, ());
             let toplevel = wm_base
                 .get_xdg_surface(&surface, &qh, ())

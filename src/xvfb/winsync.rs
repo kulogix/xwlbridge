@@ -4686,7 +4686,7 @@ mod e2e_tests {
 
     #[test]
     #[ignore = "needs gnome-shell with xwlbridge-windows@xwlbridge on this session"]
-    #[allow(clippy::disallowed_methods)] // a short title and a tag of ours (util::wire)
+    #[allow(clippy::disallowed_methods)] // a short title, a tag and one surface of a test client
     fn the_real_extension_moves_clamps_and_reports_our_window() {
         let conn = Connection::connect_to_env().expect("WAYLAND_DISPLAY");
         let mut q = conn.new_event_queue();

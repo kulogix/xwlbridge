@@ -663,6 +663,7 @@ mod tests {
     delegate_noop!(T: ignore xdg_wm_base::XdgWmBase);
 
     #[test]
+    #[allow(clippy::disallowed_methods)] // Xwayland's side of our own compositor: no mutter there
     fn a_rootful_xwayland_session() {
         let (host, fd) = Host::start(800, 600).unwrap();
         let resizer = host.resizer();
