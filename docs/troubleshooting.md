@@ -194,6 +194,10 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   the lock state that came with it (0x02 Caps Lock, 0x10 Num Lock). `can't put the desktop's layout and lock state
   onto the reverse keyboard` means shown windows keep the X server's own layout group and lock state, which follow
   only the keys typed into them.
+- `-showwindows: the compositor has not answered in 10 s; still waiting`: at its start, the bridge's window thread
+  asked the compositor to confirm its first requests (a Wayland roundtrip) and has had no answer for 10 s, so nothing
+  is shown yet. The bridge keeps waiting and goes on as soon as the answer comes; if it never does, the compositor
+  itself is stuck (check gnome-shell's journal).
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
 what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped

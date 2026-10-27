@@ -91,6 +91,13 @@ inside your own desktop session). Besides the window extension's (see [extension
   whose keymaps name no components (its libxkbcommon 1.6 writes "(unnamed)") and so reach the X server only as their
   text; without an Xwayland there, B is checked against the layout's own keysyms and text (15 checks; 14 with
   `REVERSEINPUT=1`).
+- `run_starts.sh BRIDGE [xvnc|xvfb|xwayland] [windows|screen]`: `STARTS` (default 300) starts of the bridge, one
+  after the other, each of which must reach `-showwindows: window sync on` (screen: `showing the engine display's
+  screen`) within `WAIT` seconds (default 30). A start that does not is a stall: with gdb in the container (and
+  `--cap-add SYS_PTRACE`) every thread's backtrace is kept beside its log, which names the waiting thread and its
+  wait. A start-up race needs a busy machine to show: pin the container to a few CPUs (`--cpuset-cpus 0-3`) and set
+  `LOAD=8` busy loops beside it. Before 0.4.0 about 1 start in 100 to 200 stalled that way on each engine (the
+  window thread asleep in a Wayland roundtrip whose answer the ping thread had read).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
