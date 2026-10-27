@@ -440,6 +440,7 @@ impl Bed {
             0,
             qh.clone(),
             pings.handle(),
+            wl.display(),
             display,
             devs,
             PathBuf::from("/nonexistent/Xauthority"),
