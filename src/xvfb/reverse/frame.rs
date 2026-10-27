@@ -17,9 +17,10 @@ use x11rb::protocol::{composite, shm};
 
 use super::decor;
 use super::{
-    AnyError, BufferMark, Buffers, FeedbackMark, Fence, Parent, PresentKind, Role, State, Target,
-    attach_parent, buffer_x, content_logical, frame_bytes, frame_x, letterbox, logical_x, memfd,
-    monotonic_ns, pad_to_scale, surface_logical, surface_x,
+    AnyError, BufferMark, Buffers, FeedbackMark, Fence, POOL_SHRINK_AFTER, Parent, PresentKind,
+    Role, RustConnection, State, Target, attach_parent, buffer_x, content_logical, frame_bytes,
+    frame_x, letterbox, logical_x, memfd, monotonic_ns, pad_to_scale, pool_capacity,
+    surface_logical, surface_x,
 };
 
 /// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
@@ -170,14 +171,133 @@ pub(super) struct HeaderBuffers {
     pub(super) stride: usize,
     pub(super) map: *mut u8,
     pub(super) len: usize,
+    /// The memfd behind the pool, so the pool can grow in place.
+    fd: OwnedFd,
+    /// Bytes of each of the pool's two slots.
+    pub(super) capacity: usize,
+    /// Offset of the current pair of slots in the pool.  A growth while the
+    /// compositor still holds a slot does not overwrite that slot's bytes:
+    /// the new pair is appended after the old one (`base = old len`).  A
+    /// growth with no slot busy reuses the start compactly.
+    pub(super) base: usize,
+    /// When the paint first fit a smaller pool (delayed shrink).
+    smaller_at: Option<Instant>,
     /// The shadow's focus state each buffer holds (None: nothing painted
     /// yet): a focus change re-attaches the cached buffer, not a repaint.
     pub(super) painted: [Option<bool>; 2],
 }
 
+impl HeaderBuffers {
+    /// Grows the pool (memfd, mapping and wl_shm_pool) when `needed` no
+    /// longer fits, then replaces the two buffers with `width`x`height` ones
+    /// inside it.  Returns false when the window stayed smaller than the pool
+    /// for [`POOL_SHRINK_AFTER`]: the caller drops this pool and makes a fresh,
+    /// smaller one (wl_shm_pool.resize may only grow).
+    fn reload(
+        &mut self,
+        qh: &QueueHandle<State>,
+        w: Window,
+        width: u16,
+        height: u16,
+        shadow: bool,
+        now: Instant,
+    ) -> Result<bool, AnyError> {
+        let stride = width as usize * 4;
+        let needed = stride
+            .checked_mul(height as usize)
+            .ok_or("header or shadow too big")?;
+        if needed > self.capacity {
+            self.grow(needed)?;
+        } else {
+            let target = pool_capacity(needed);
+            if target < self.capacity {
+                let since = *self.smaller_at.get_or_insert(now);
+                if now.duration_since(since) >= POOL_SHRINK_AFTER {
+                    return Ok(false);
+                }
+            } else {
+                self.smaller_at = None;
+            }
+        }
+        for buf in &self.buffers {
+            buf.destroy();
+        }
+        let base = self.base;
+        let capacity = self.capacity;
+        let mk = |i: usize| {
+            let mark = if shadow {
+                BufferMark::Shadow(w, i)
+            } else {
+                BufferMark::Header(w, i)
+            };
+            self.pool.create_buffer(
+                (base + capacity * i) as i32,
+                i32::from(width),
+                i32::from(height),
+                stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                mark,
+            )
+        };
+        self.buffers = [mk(0), mk(1)];
+        self.busy = [false; 2];
+        self.painted = [None; 2];
+        self.width = width;
+        self.height = height;
+        self.stride = stride;
+        Ok(true)
+    }
+
+    /// Makes the pool bigger in place: the file grows, the local mapping and
+    /// the compositor's pool mapping follow.  A slot the compositor still
+    /// holds keeps its bytes: the new pair goes after the old one.  With no
+    /// slot busy the new pair starts at 0 (the old buffer objects are about
+    /// to be destroyed, so their ranges may be reused).
+    fn grow(&mut self, needed: usize) -> Result<(), AnyError> {
+        let capacity = pool_capacity(needed);
+        if capacity <= self.capacity {
+            return Ok(());
+        }
+        let two = capacity.checked_mul(2).ok_or("pool too big")?;
+        let busy = self.busy.iter().any(|&b| b);
+        let old_len = self.len;
+        let (base, len) = if busy {
+            (old_len, old_len.checked_add(two).ok_or("pool too big")?)
+        } else {
+            (0, old_len.max(two))
+        };
+        if len > old_len {
+            let wire_len = i32::try_from(len).map_err(|_| "pool too big")?;
+            if unsafe { libc::ftruncate(self.fd.as_raw_fd(), len as libc::off_t) } != 0 {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            // SAFETY: `self.map` is the mmap of the old `self.len` bytes; the
+            // file is now at least `len` bytes, so the mapping can grow.
+            let map = unsafe { libc::mremap(self.map.cast(), old_len, len, libc::MREMAP_MAYMOVE) };
+            if map == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            self.pool.resize(wire_len);
+            self.map = map.cast::<u8>();
+            self.len = len;
+        }
+        self.base = base;
+        self.capacity = capacity;
+        self.smaller_at = None;
+        Ok(())
+    }
+
+    /// First byte of slot `i` in the pool and its mapping.
+    pub(super) fn slot(&self, i: usize) -> usize {
+        self.base + self.capacity * i
+    }
+}
+
 impl Drop for HeaderBuffers {
     fn drop(&mut self) {
-        // SAFETY: `map` is the mmap of `len` bytes made in `paint_header`.
+        // SAFETY: `map` is the mmap of `len` bytes made in `paint_header`, and
+        // grown in place by `HeaderBuffers::grow`.
         unsafe { libc::munmap(self.map.cast(), self.len) };
     }
 }
@@ -394,17 +514,30 @@ impl State {
             .as_ref()
             .is_none_or(|b| (b.width, b.height) != (width, height));
         if realloc {
-            if let Some(b) = c.buffers.take() {
-                for buf in &b.buffers {
-                    buf.destroy();
+            let now = Instant::now();
+            let mut replace = c.buffers.is_none();
+            if let Some(b) = c.buffers.as_mut() {
+                match b.reload(&qh, w, width, height, false, now) {
+                    Ok(keep) => replace = !keep,
+                    Err(e) => {
+                        crate::vlog!("-showwindows: can't resize {w:#x}'s header pool: {e}");
+                        return;
+                    }
                 }
-                b.pool.destroy();
             }
-            match header_buffers(&shm, &qh, w, width, height) {
-                Ok(b) => c.buffers = Some(b),
-                Err(e) => {
-                    crate::vlog!("-showwindows: can't allocate {w:#x}'s header: {e}");
-                    return;
+            if replace {
+                if let Some(b) = c.buffers.take() {
+                    for buf in &b.buffers {
+                        buf.destroy();
+                    }
+                    b.pool.destroy();
+                }
+                match header_buffers(&shm, &qh, w, width, height) {
+                    Ok(b) => c.buffers = Some(b),
+                    Err(e) => {
+                        crate::vlog!("-showwindows: can't allocate {w:#x}'s header: {e}");
+                        return;
+                    }
                 }
             }
         }
@@ -416,10 +549,11 @@ impl State {
         };
         // The buffer `i` is the one attached below, at its own offset in the
         // pool (`header_buffers`): paint that slice, not the pool's start.
-        let half = b.len / 2;
+        let slot = b.slot(i);
+        let size = b.capacity;
         // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`,
         // and `i < 2`, so the slice is inside it.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
+        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(slot), size) };
         painter.paint(pixels, width, height, b.stride, &c.state);
         clear_padding(
             &mut pixels[..b.stride * usize::from(height)],
@@ -526,12 +660,25 @@ impl State {
             .as_ref()
             .is_none_or(|b| (b.width, b.height) != (width, height));
         if realloc {
-            c.drop_shadow_buffers();
-            match shadow_buffers(&shm, &qh, w, width, height) {
-                Ok(b) => c.shadow_buffers = Some(b),
-                Err(e) => {
-                    crate::vlog!("-showwindows: can't allocate {w:#x}'s shadow: {e}");
-                    return;
+            let now = Instant::now();
+            let mut replace = c.shadow_buffers.is_none();
+            if let Some(b) = c.shadow_buffers.as_mut() {
+                match b.reload(&qh, w, width, height, true, now) {
+                    Ok(keep) => replace = !keep,
+                    Err(e) => {
+                        crate::vlog!("-showwindows: can't resize {w:#x}'s shadow pool: {e}");
+                        return;
+                    }
+                }
+            }
+            if replace {
+                c.drop_shadow_buffers();
+                match shadow_buffers(&shm, &qh, w, width, height) {
+                    Ok(b) => c.shadow_buffers = Some(b),
+                    Err(e) => {
+                        crate::vlog!("-showwindows: can't allocate {w:#x}'s shadow: {e}");
+                        return;
+                    }
                 }
             }
         }
@@ -551,10 +698,11 @@ impl State {
                     return;
                 };
                 // the buffer `i` attached below, at its own offset (as the header)
-                let half = b.len / 2;
+                let slot = b.slot(i);
+                let size = b.capacity;
                 // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`,
                 // and `i < 2`, so the slice is inside it.
-                let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
+                let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(slot), size) };
                 if c.shadow_viewport.is_some() {
                     decor::paint_shadow_scaled(
                         pixels, width, height, b.stride, active, geom, radius, scale,
@@ -716,14 +864,9 @@ impl State {
         if realloc {
             // (re)allocate for the current surface size (content + frame)
             let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+            let qh = self.qh.clone();
+            let x = &self.x;
             let s = self.windows.get_mut(&w).expect("checked");
-            if let Some(b) = s.buffers.take() {
-                let _ = shm::detach(&self.x, b.seg);
-                for buf in &b.buffers {
-                    buf.destroy();
-                }
-                b.pool.destroy();
-            }
             let (cw, ch) = (s.width, s.height);
             let (surf_w, surf_h) = surface_x(s.frame, (cw, ch), scale as u32);
             let (width, height) = buffer_x(
@@ -738,24 +881,6 @@ impl State {
             );
             let padded = width != surf_w || height != surf_h;
             let frame = frame_bytes(width, height).ok_or("too big")?;
-            let fd = memfd(frame * 2)?;
-            // SAFETY: the fd is `frame * 2` bytes; mapped shared for the
-            // packed-row rearrangement, unmapped by `Buffers::drop`.
-            let map = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    frame * 2,
-                    libc::PROT_READ | libc::PROT_WRITE,
-                    libc::MAP_SHARED,
-                    fd.as_raw_fd(),
-                    0,
-                )
-            };
-            if map == libc::MAP_FAILED {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            let seg = self.x.generate_id()?;
-            shm::attach_fd(&self.x, seg, fd.try_clone()?, false)?;
             // a framed parent has transparent margins, so it needs alpha;
             // the content is made opaque below for depth-24 clients.  An
             // unframed depth-24 buffer that padding made larger has
@@ -766,32 +891,104 @@ impl State {
             } else {
                 wl_shm::Format::Xrgb8888
             };
-            let qh = self.qh.clone();
-            let pool = shm_global.create_pool(fd.as_fd(), (frame * 2) as i32, &qh, ());
-            let mk = |i: usize| {
-                pool.create_buffer(
-                    (frame * i) as i32,
-                    width as i32,
-                    height as i32,
-                    width as i32 * 4,
-                    format,
-                    &qh,
-                    (w, i),
-                )
-            };
-            let buffers = [mk(0), mk(1)];
-            s.buffers = Some(Buffers {
-                seg,
-                fd,
-                pool,
-                buffers,
-                busy: [false; 2],
-                width,
-                height,
-                frame,
-                map: map.cast::<u8>(),
-                len: frame * 2,
-            });
+            let now = Instant::now();
+            let replace = s.buffers.as_mut().is_some_and(|b| b.shrink_due(frame, now));
+            if replace {
+                // the window stayed smaller than the pool: let it go (a
+                // wl_shm pool may only grow in place)
+                if let Some(b) = s.buffers.take() {
+                    let _ = shm::detach(x, b.seg);
+                    for buf in &b.buffers {
+                        buf.destroy();
+                    }
+                    b.pool.destroy();
+                }
+            }
+            if let Some(b) = s.buffers.as_mut() {
+                // A size step inside the pool's headroom only makes new
+                // buffers at its two fixed slots: no memfd, mmap, X SHM
+                // attach or wl_shm pool.  The X segment is re-attached when
+                // the file grows (the server keeps the size it saw).
+                if frame > b.capacity {
+                    grow_content_pool(b, x, frame)?;
+                }
+                for buf in &b.buffers {
+                    buf.destroy();
+                }
+                let base = b.base;
+                let capacity = b.capacity;
+                let pool = &b.pool;
+                let mk = |i: usize| {
+                    pool.create_buffer(
+                        (base + capacity * i) as i32,
+                        width as i32,
+                        height as i32,
+                        width as i32 * 4,
+                        format,
+                        &qh,
+                        (w, i),
+                    )
+                };
+                b.buffers = [mk(0), mk(1)];
+                b.busy = [false; 2];
+                b.width = width;
+                b.height = height;
+                b.frame = frame;
+                // a reused slot may still hold a bigger old frame: clear it
+                // before the GetImage writes the new one
+                b.cleared = [false; 2];
+            } else {
+                let capacity = pool_capacity(frame);
+                let len = capacity.checked_mul(2).ok_or("too big")?;
+                let fd = memfd(len)?;
+                // SAFETY: the fd is `len` bytes; mapped shared for the
+                // packed-row rearrangement, unmapped by `Buffers::drop`.
+                let map = unsafe {
+                    libc::mmap(
+                        std::ptr::null_mut(),
+                        len,
+                        libc::PROT_READ | libc::PROT_WRITE,
+                        libc::MAP_SHARED,
+                        fd.as_raw_fd(),
+                        0,
+                    )
+                };
+                if map == libc::MAP_FAILED {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                let seg = x.generate_id()?;
+                shm::attach_fd(x, seg, fd.try_clone()?, false)?;
+                let pool = shm_global.create_pool(fd.as_fd(), len as i32, &qh, ());
+                let mk = |i: usize| {
+                    pool.create_buffer(
+                        (capacity * i) as i32,
+                        width as i32,
+                        height as i32,
+                        width as i32 * 4,
+                        format,
+                        &qh,
+                        (w, i),
+                    )
+                };
+                let buffers = [mk(0), mk(1)];
+                s.buffers = Some(Buffers {
+                    seg,
+                    fd,
+                    pool,
+                    buffers,
+                    busy: [false; 2],
+                    width,
+                    height,
+                    frame,
+                    capacity,
+                    base: 0,
+                    map: map.cast::<u8>(),
+                    len,
+                    // a fresh memfd is zeroed
+                    cleared: [true; 2],
+                    smaller_at: None,
+                });
+            }
             // (the window geometry for these buffers goes with the commit
             // that attaches one, below: a commit before that, or none, must
             // not carry it)
@@ -839,8 +1036,17 @@ impl State {
         // logical frame (pointer.rs), which the shown buffer matches.
         let (_, damage, fx) = content_placement(s.frame, (cw, ch), scale as u32);
         // the offset at the stride of the buffer actually attached
-        let base =
-            (b.frame * i) + ((damage.1 as usize) * (b.width as usize) + (damage.0 as usize)) * 4;
+        let slot = b.slot(i);
+        let base = slot + ((damage.1 as usize) * (b.width as usize) + (damage.0 as usize)) * 4;
+        if !b.cleared[i] {
+            // a slot reused after a size change still holds the old frame
+            // around the new content: start transparent
+            // SAFETY: the slot starts at `slot(i)` and is `frame` bytes
+            // inside the `len` byte mapping.
+            let slot = unsafe { std::slice::from_raw_parts_mut(b.map.add(slot), b.frame) };
+            slot.fill(0);
+            b.cleared[i] = true;
+        }
         let reply = shm::get_image(
             &self.x,
             source,
@@ -909,7 +1115,7 @@ impl State {
                     frame,
                 } => {
                     let started = Instant::now();
-                    let game = match pread_all(&b.fd, b.frame * i, b.frame) {
+                    let game = match pread_all(&b.fd, b.slot(i), b.frame) {
                         Ok(v) => v,
                         Err(e) => {
                             s.dirty = true;
@@ -1023,7 +1229,7 @@ impl State {
             let (real_w, real_h) = fx.surface_size((cw, ch));
             let padded = b.width != real_w || b.height != real_h;
             clear_padding(
-                &mut pixels[b.frame * i..][..b.frame],
+                &mut pixels[b.slot(i)..][..b.frame],
                 usize::from(b.width) * 4,
                 b.width,
                 b.height,
@@ -1032,7 +1238,7 @@ impl State {
             );
             // the buffer the bridge composed must stay premultiplied
             // (wl_shm ARGB8888: r, g, b at most the alpha)
-            decor::debug_assert_premultiplied(&pixels[b.frame * i..][..b.frame]);
+            decor::debug_assert_premultiplied(&pixels[b.slot(i)..][..b.frame]);
             // The window geometry is the whole surface box, with this buffer
             // (the chrome takes input there; while maximised/fullscreen
             // `s.frame` is NONE and the other branch shows the content).
@@ -1090,7 +1296,7 @@ impl State {
                     (radius, radius),
                 );
                 clear_padding(
-                    &mut pixels[b.frame * i..][..b.frame],
+                    &mut pixels[b.slot(i)..][..b.frame],
                     usize::from(b.width) * 4,
                     b.width,
                     b.height,
@@ -1210,26 +1416,83 @@ impl State {
     }
 }
 
-/// The header surface's pixel pool: an anonymous memfd, mapped here and
-/// attached to the compositor as two `wl_shm` ARGB8888 buffers.
-fn header_buffers(
+/// Grows a content pool in place for a frame of `needed` bytes: the memfd and
+/// its mapping grow, the compositor's pool follows (`wl_shm_pool.resize`), and
+/// the X server gets a new MIT-SHM segment for the larger file (the size it
+/// saw at the old attach is what it maps).  The old wl_buffers stay valid
+/// until the caller replaces them.
+fn grow_content_pool(b: &mut Buffers, x: &RustConnection, needed: usize) -> Result<(), AnyError> {
+    let capacity = pool_capacity(needed);
+    if capacity <= b.capacity {
+        return Ok(());
+    }
+    let two = capacity.checked_mul(2).ok_or("too big")?;
+    let busy = b.busy.iter().any(|&b| b);
+    let old_len = b.len;
+    let (base, len) = if busy {
+        // The compositor still holds a slot: append the new pair after the
+        // old one so no byte it may read is written (and its old X segment
+        // stays mapped).  The file grows to hold both generations.
+        (old_len, old_len.checked_add(two).ok_or("too big")?)
+    } else {
+        // The old buffer objects are destroyed before the new pair is
+        // painted, so the start of the pool may be reused.
+        (0, old_len.max(two))
+    };
+    if len > old_len {
+        let wire_len = i32::try_from(len).map_err(|_| "too big")?;
+        if unsafe { libc::ftruncate(b.fd.as_raw_fd(), len as libc::off_t) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // The X server maps the size it sees at attach, so the new segment
+        // comes after the ftruncate but before the local mapping is moved: a
+        // failed attach leaves this pool's mapping and wl_shm pool as they
+        // were (the file is only longer).
+        let seg = x.generate_id()?;
+        shm::attach_fd(x, seg, b.fd.try_clone()?, false)?;
+        // SAFETY: `b.map` is the mmap of the old `b.len` bytes; the file is
+        // now at least `len` bytes, so the mapping can grow.
+        let map = unsafe { libc::mremap(b.map.cast(), old_len, len, libc::MREMAP_MAYMOVE) };
+        if map == libc::MAP_FAILED {
+            let _ = shm::detach(x, seg);
+            return Err(std::io::Error::last_os_error().into());
+        }
+        b.pool.resize(wire_len);
+        let old = std::mem::replace(&mut b.seg, seg);
+        let _ = shm::detach(x, old);
+        b.map = map.cast::<u8>();
+        b.len = len;
+    }
+    b.base = base;
+    b.capacity = capacity;
+    b.smaller_at = None;
+    Ok(())
+}
+
+/// The header's or the shadow's pixel pool: an anonymous memfd, mapped here
+/// and attached to the compositor as two `wl_shm` ARGB8888 buffers.  It is
+/// made with headroom (`pool_capacity`) and grows in place; a size change
+/// inside it only makes new buffers ([`HeaderBuffers::reload`]).
+fn pixel_buffers(
     shm: &wl_shm::WlShm,
     qh: &QueueHandle<State>,
     w: Window,
     width: u16,
     height: u16,
+    shadow: bool,
 ) -> Result<HeaderBuffers, AnyError> {
     let stride = width as usize * 4;
     let len = stride
         .checked_mul(height as usize)
-        .ok_or("header too big")?;
-    let fd = memfd(len * 2)?;
-    // SAFETY: `fd` is `len * 2` bytes (ftruncate in `memfd`), mapped shared,
-    // and unmapped by `HeaderBuffers::drop`.
+        .ok_or("header or shadow too big")?;
+    let capacity = pool_capacity(len);
+    let fd = memfd(capacity * 2)?;
+    // SAFETY: `fd` is `capacity * 2` bytes (ftruncate in `memfd`), mapped
+    // shared, and unmapped by `HeaderBuffers::drop`.
     let map = unsafe {
         libc::mmap(
             std::ptr::null_mut(),
-            len * 2,
+            capacity * 2,
             libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_SHARED,
             fd.as_raw_fd(),
@@ -1239,21 +1502,24 @@ fn header_buffers(
     if map == libc::MAP_FAILED {
         return Err(std::io::Error::last_os_error().into());
     }
-    let pool = shm.create_pool(fd.as_fd(), (len * 2) as i32, qh, ());
-    let buffers = {
-        let mk = |i: usize| {
-            pool.create_buffer(
-                (len * i) as i32,
-                i32::from(width),
-                i32::from(height),
-                stride as i32,
-                wl_shm::Format::Argb8888,
-                qh,
-                BufferMark::Header(w, i),
-            )
+    let pool = shm.create_pool(fd.as_fd(), (capacity * 2) as i32, qh, ());
+    let mk = |i: usize| {
+        let mark = if shadow {
+            BufferMark::Shadow(w, i)
+        } else {
+            BufferMark::Header(w, i)
         };
-        [mk(0), mk(1)]
+        pool.create_buffer(
+            (capacity * i) as i32,
+            i32::from(width),
+            i32::from(height),
+            stride as i32,
+            wl_shm::Format::Argb8888,
+            qh,
+            mark,
+        )
     };
+    let buffers = [mk(0), mk(1)];
     Ok(HeaderBuffers {
         pool,
         buffers,
@@ -1262,9 +1528,23 @@ fn header_buffers(
         height,
         stride,
         map: map.cast::<u8>(),
-        len: len * 2,
+        len: capacity * 2,
+        fd,
+        capacity,
+        base: 0,
+        smaller_at: None,
         painted: [None; 2],
     })
+}
+
+fn header_buffers(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    w: Window,
+    width: u16,
+    height: u16,
+) -> Result<HeaderBuffers, AnyError> {
+    pixel_buffers(shm, qh, w, width, height, false)
 }
 
 fn shadow_buffers(
@@ -1274,52 +1554,7 @@ fn shadow_buffers(
     width: u16,
     height: u16,
 ) -> Result<HeaderBuffers, AnyError> {
-    let stride = width as usize * 4;
-    let len = stride
-        .checked_mul(height as usize)
-        .ok_or("shadow too big")?;
-    let fd = memfd(len * 2)?;
-    // SAFETY: `fd` is `len * 2` bytes (ftruncate in `memfd`), mapped shared,
-    // and unmapped by `HeaderBuffers::drop`.
-    let map = unsafe {
-        libc::mmap(
-            std::ptr::null_mut(),
-            len * 2,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED,
-            fd.as_raw_fd(),
-            0,
-        )
-    };
-    if map == libc::MAP_FAILED {
-        return Err(std::io::Error::last_os_error().into());
-    }
-    let pool = shm.create_pool(fd.as_fd(), (len * 2) as i32, qh, ());
-    let buffers = {
-        let mk = |i: usize| {
-            pool.create_buffer(
-                (len * i) as i32,
-                i32::from(width),
-                i32::from(height),
-                stride as i32,
-                wl_shm::Format::Argb8888,
-                qh,
-                BufferMark::Shadow(w, i),
-            )
-        };
-        [mk(0), mk(1)]
-    };
-    Ok(HeaderBuffers {
-        pool,
-        buffers,
-        busy: [false; 2],
-        width,
-        height,
-        stride,
-        map: map.cast::<u8>(),
-        len: len * 2,
-        painted: [None; 2],
-    })
+    pixel_buffers(shm, qh, w, width, height, true)
 }
 
 #[cfg(test)]

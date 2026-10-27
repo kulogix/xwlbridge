@@ -365,6 +365,25 @@ fn frame_bytes(w: u16, h: u16) -> Option<usize> {
     (frame.checked_mul(2)? <= MAX_POOL).then_some(frame)
 }
 
+/// A window's shm pools shrink only after it stayed smaller than the pool for
+/// this long, so an interactive resize back and forth does not churn memfds.
+const POOL_SHRINK_AFTER: Duration = Duration::from_secs(2);
+
+/// The capacity (bytes of one buffer) a pool is given for a frame needing
+/// `needed` bytes: 25% headroom, rounded up to 64 RGBA pixels (the unit the
+/// task asks for), and never more than half of [`MAX_POOL`] (the pool holds
+/// two buffers and must stay inside wl_shm's `int` size).
+fn pool_capacity(needed: usize) -> usize {
+    const GRAIN_PX: usize = 64;
+    let grain = GRAIN_PX * 4;
+    let grown = needed.saturating_add(needed / 4);
+    grown
+        .div_ceil(grain)
+        .saturating_mul(grain)
+        .min(MAX_POOL / 2)
+        .max(needed)
+}
+
 /// `FrameGeom`'s margins and header are logical CSS pixels (decor.rs).  This
 /// is the one conversion to X pixels, used for the X-sized buffers, the X
 /// window/EWMH properties and the X-side frame maths.  Pointer, winsync and
@@ -1340,13 +1359,49 @@ struct Buffers {
     busy: [bool; 2],
     width: u16,
     height: u16,
+    /// The bytes of the current frame (stride * height).
     frame: usize,
+    /// The bytes of each of the pool's two slots (>= `frame`).
+    capacity: usize,
+    /// Offset of the current pair of slots in the pool.  A growth while the
+    /// compositor still holds a slot appends the new pair after the old bytes
+    /// (`base = old len`); with no slot busy it reuses the start.
+    base: usize,
     /// The memfd's mapping, for the framed layout: the X server writes the
     /// content packed (its width, not the surface's), so the rows are moved
     /// to the surface stride here (no second buffer, no second copy into
     /// the compositor).
     map: *mut u8,
     len: usize,
+    /// Whether each slot was cleared since the last size change, so a reused
+    /// slot does not show a bigger old frame around the new one.
+    cleared: [bool; 2],
+    /// When the frame first fit a smaller pool (delayed shrink).
+    smaller_at: Option<Instant>,
+}
+
+impl Buffers {
+    /// First byte of slot `i` in the pool and its mapping.
+    fn slot(&self, i: usize) -> usize {
+        self.base + self.capacity * i
+    }
+
+    /// Whether the pool should be replaced by a smaller one: the frame has fit
+    /// a smaller pool continuously for [`POOL_SHRINK_AFTER`].
+    fn shrink_due(&mut self, needed: usize, now: Instant) -> bool {
+        let target = pool_capacity(needed);
+        if target >= self.capacity {
+            self.smaller_at = None;
+            return false;
+        }
+        let since = *self.smaller_at.get_or_insert(now);
+        if now.duration_since(since) >= POOL_SHRINK_AFTER {
+            self.smaller_at = None;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for Buffers {

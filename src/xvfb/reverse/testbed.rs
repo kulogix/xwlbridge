@@ -112,9 +112,15 @@ pub(super) struct Books {
     pub commits: Vec<Commit>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
     pub popups: Vec<PopupSpec>,
+    /// How many `wl_shm.create_pool` came: a resize should reuse them.
+    pub pools_made: u32,
+    /// Every live wl_shm_pool's current size in bytes.
+    pub pool_sizes: HashMap<u32, usize>,
     objects: HashMap<u32, Kind>,
     /// wl_shm buffers' sizes.
     buffers: HashMap<u32, (i32, i32)>,
+    /// Each wl_shm buffer's pool, offset and byte length.
+    buffer_pools: HashMap<u32, (u32, i32, usize)>,
     /// Each wp_viewport's wl_surface.
     viewports: HashMap<u32, u32>,
     /// Each xdg_positioner's latest state.
@@ -287,16 +293,30 @@ impl Books {
                 }
                 // wl_shm.create_pool(new_id, fd, size)
                 (_, Some(Kind::Shm), 0) => {
-                    self.objects.insert(arg(0), Kind::ShmPool);
+                    let pool = arg(0);
+                    self.objects.insert(pool, Kind::ShmPool);
+                    self.pools_made += 1;
+                    // (the fd takes no word in the body: size is the next arg)
+                    self.pool_sizes.insert(pool, arg(1) as usize);
                 }
                 // wl_shm_pool.create_buffer(new_id, offset, width, height, stride, format)
                 (_, Some(Kind::ShmPool), 0) => {
                     self.objects.insert(arg(0), Kind::ShmBuffer);
                     self.buffers.insert(arg(0), (arg(2) as i32, arg(3) as i32));
+                    let len = (arg(4) as usize).saturating_mul(arg(3) as usize);
+                    self.buffer_pools.insert(arg(0), (id, arg(1) as i32, len));
                 }
-                (_, Some(Kind::ShmPool), 1) => self.destroyed(id, &mut out),
+                (_, Some(Kind::ShmPool), 1) => {
+                    self.pool_sizes.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                // wl_shm_pool.resize(size)
+                (_, Some(Kind::ShmPool), 2) => {
+                    self.pool_sizes.insert(id, arg(0) as usize);
+                }
                 (_, Some(Kind::ShmBuffer), 0) => {
                     self.buffers.remove(&id);
+                    self.buffer_pools.remove(&id);
                     self.destroyed(id, &mut out);
                 }
                 // wp_viewporter.get_viewport(new_id, surface)
@@ -436,6 +456,18 @@ impl Books {
                             .insert(id, (region != 0).then_some(region));
                     }
                     let buffer_id = self.surface_buffer.get(&id).copied().flatten();
+                    if let Some(b) = buffer_id
+                        && let Some(&(pool, offset, len)) = self.buffer_pools.get(&b)
+                    {
+                        // mutter checks a buffer against its pool's current
+                        // mapping when it is attached: must be wholly inside
+                        let size = self.pool_sizes.get(&pool).copied().unwrap_or(0);
+                        if offset < 0 || (offset as usize).saturating_add(len) > size {
+                            self.errors.push(format!(
+                                "wl_buffer@{b} at {offset}+{len} outside wl_shm_pool@{pool} ({size} bytes)"
+                            ));
+                        }
+                    }
                     let buffer = buffer_id.and_then(|b| self.buffers.get(&b).copied());
                     let destination = self.surface_destination.get(&id).copied();
                     let opaque = self
@@ -968,6 +1000,111 @@ mod tests {
         (count(&header), count(&shadow))
     }
 
+    #[test]
+    fn a_hundred_resize_steps_reuse_their_pools_and_keep_buffers_inside() {
+        // V8: every size step used to make a fresh memfd, wl_shm pool and X
+        // SHM attach for the content, the header and the shadow (3 pools per
+        // step).  The pools now carry headroom and grow in place, so a run of
+        // small interactive steps allocates almost none.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let before = bed.mutter.books().pools_made;
+        for n in 0..100u32 {
+            let width = 200 + n % 30;
+            let height = 130 + (n * 7) % 26;
+            bed.resize(w, width, height);
+            bed.settle();
+            assert_eq!(
+                bed.mutter.books().errors,
+                Vec::<String>::new(),
+                "step {n} ({width}x{height})"
+            );
+        }
+        let after = bed.mutter.books().pools_made;
+        assert!(
+            after - before <= 6,
+            "{} pool allocations for 100 resize steps",
+            after - before
+        );
+    }
+
+    #[test]
+    fn a_growth_never_writes_a_busy_old_slot() {
+        // V8 review: the old pair lived at offsets 0 and capacity, so a
+        // growth's new slot 0 covered the old slot 1 while the compositor
+        // could still read it (a torn resize frame).  With slot 1 busy, the
+        // grown pair must not touch any byte of that old slot.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        bed.settle();
+        let (old_base, old_capacity, old_len) = {
+            let b = bed.state.windows[&w]
+                .buffers
+                .as_ref()
+                .expect("the content buffers");
+            (b.base, b.capacity, b.len)
+        };
+        // the old second slot as the compositor last saw it, and busy
+        let before = {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            let b = s.buffers.as_mut().unwrap();
+            // SAFETY: the slot is inside the pool's `len` byte mapping.
+            let slot = unsafe {
+                std::slice::from_raw_parts_mut(b.map.add(old_base + old_capacity), old_capacity)
+            };
+            slot.fill(0xa5);
+            b.busy = [false, true];
+            slot.to_vec()
+        };
+        // a size step that certainly outgrows the old pool, while the old
+        // slot 1 is still held
+        bed.resize(w, 600, 400);
+        bed.settle();
+        // the next frame is the one that would land in the grown pair while
+        // the compositor still holds the old slot 1
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.dirty = true;
+            s.frame_pending = false;
+        }
+        bed.state.paint(w);
+        bed.settle();
+        let b = bed.state.windows[&w]
+            .buffers
+            .as_ref()
+            .expect("the content buffers");
+        assert!(
+            b.capacity > old_capacity,
+            "the step grew the pool ({} -> {})",
+            old_capacity,
+            b.capacity
+        );
+        // SAFETY: the old range is inside the (possibly moved) mapping.
+        let after =
+            unsafe { std::slice::from_raw_parts(b.map.add(old_base + old_capacity), old_capacity) };
+        assert!(
+            after == &before[..],
+            "the growth wrote into the old busy slot 1"
+        );
+        // and the buffer ranges it attached do not overlap the busy old slot
+        let (old_start, old_end) = (old_base + old_capacity, old_base + 2 * old_capacity);
+        for i in 0..2 {
+            let start = b.slot(i);
+            let end = start + b.capacity;
+            assert!(
+                end <= old_start || start >= old_end,
+                "new buffer {i} [{start}, {end}) overlaps the busy old slot 1 [{old_start}, {old_end}) (old len {old_len})"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     /// A framed window, shown and settled: its header is attached.
     fn shown_framed(bed: &mut Bed) -> Window {
         let w = bed.window((20, 20, 220, 140), false, &[]);
@@ -1185,11 +1322,11 @@ mod tests {
         );
         let c = bed.state.windows[&w].chrome.as_ref().unwrap();
         let b = c.buffers.as_ref().unwrap();
-        let half = b.len / 2;
+        let size = b.capacity;
         // the bytes of the attached buffer (1) are the header of the second paint
-        let attached = unsafe { std::slice::from_raw_parts(b.map.add(half), half) };
+        let attached = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(1)), size) };
         let p = crate::xvfb::decor::Painter::load(false).unwrap();
-        let mut want = vec![0u8; half];
+        let mut want = vec![0u8; size];
         p.paint(&mut want, b.width, b.height, b.stride, &c.state);
         assert!(
             attached == &want[..],
@@ -1231,11 +1368,11 @@ mod tests {
         );
         let c = bed.state.windows[&w].chrome.as_ref().unwrap();
         let b = c.shadow_buffers.as_ref().unwrap();
-        let half = b.len / 2;
-        let attached = unsafe { std::slice::from_raw_parts(b.map.add(half), half) };
+        let size = b.capacity;
+        let attached = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(1)), size) };
         let radius = bed.state.decor_metrics().radius;
         let frame = bed.state.windows[&w].frame;
-        let mut want = vec![0u8; half];
+        let mut want = vec![0u8; size];
         crate::xvfb::decor::paint_shadow(
             &mut want,
             b.width,
@@ -1470,10 +1607,10 @@ mod tests {
             let i = painted_buffer(&lines);
             let c = s.chrome.as_ref().unwrap();
             let b = c.buffers.as_ref().unwrap();
-            let half = b.len / 2;
+            let size = b.capacity;
             // SAFETY: `map` is the mmap of `len` bytes made by
             // `header_buffers`, and `i < 2`, so the slice is inside it
-            let px = unsafe { std::slice::from_raw_parts(b.map.add(i * half), half) };
+            let px = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), size) };
             let alpha = |x: usize, y: usize| px[y * b.stride + x * 4 + 3];
             let (square, round) = if tiled_left {
                 (0, usize::from(b.width) - 1)
@@ -1499,9 +1636,9 @@ mod tests {
             let y = usize::try_from(fx.header.max(0)).unwrap() + usize::from(s.height) - 1;
             let count = (0..2)
                 .filter(|&i| {
-                    // SAFETY: one buffer of `frame` bytes at `frame * i`
+                    // SAFETY: one buffer of `frame` bytes at `slot(i)`
                     let px =
-                        unsafe { std::slice::from_raw_parts(cb.map.add(cb.frame * i), cb.frame) };
+                        unsafe { std::slice::from_raw_parts(cb.map.add(cb.slot(i)), cb.frame) };
                     px[(y * usize::from(cb.width) + x) * 4 + 3] == 0xff
                 })
                 .count();
@@ -1837,10 +1974,10 @@ mod tests {
         let i = (0..2)
             .find(|&i| b.buffers[i].id().protocol_id() == id)
             .expect("the attached buffer's index");
-        let half = b.frame;
+        let size = b.capacity;
         // SAFETY: `map` is the mmap of `len` bytes made in `try_paint`, and
         // `i < 2`, so the slice is inside it
-        let px = unsafe { std::slice::from_raw_parts(b.map.add(i * half), half) };
+        let px = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), size) };
         let stride = usize::from(b.width) * 4;
         for y in 0..usize::from(ch) {
             for x in usize::from(cw)..usize::from(b.width) {

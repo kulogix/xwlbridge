@@ -1321,7 +1321,7 @@ pub fn paint_shadow(
     geom: FrameGeom,
     radius: f64,
 ) {
-    paint_shadow_at(
+    let _ = paint_shadow_at(
         pixels, width, height, stride, active, geom, radius, SHADOW_PAD,
     );
 }
@@ -1340,7 +1340,7 @@ pub fn paint_shadow_scaled(
     radius: f64,
     scale: u32,
 ) {
-    paint_shadow_at(
+    let _ = paint_shadow_at(
         pixels,
         width,
         height,
@@ -1362,10 +1362,10 @@ fn paint_shadow_at(
     geom: FrameGeom,
     radius: f64,
     pad: i32,
-) {
+) -> usize {
     let (bw, bh) = (width as usize, height as usize);
     if bw == 0 || bh == 0 || stride < bw * 4 || pixels.len() < stride * bh {
-        return;
+        return 0;
     }
     let pad = f64::from(pad);
     let l = f64::from(geom.left.max(0));
@@ -1374,41 +1374,65 @@ fn paint_shadow_at(
     let b = f64::from(geom.bottom.max(0));
     let (ww, wh) = (bw as f64 - 2.0 * pad - l - r, bh as f64 - 2.0 * pad - t - b);
     if ww <= 1.0 || wh <= 1.0 {
-        return;
+        return 0;
     }
     let radii = geom.corner_radii(radius);
     let spec = shadow_spec(active);
     let cut = 4.0 * spec.sigma + 2.0;
     pixels[..stride * bh].fill(0);
-    for y in 0..bh {
+    // The shape's box in buffer pixels; the shadow only reaches `cut` past
+    // it.  Rows above and below the box need the whole width (rounded
+    // corners spread the field sideways); rows beside it need just the two
+    // vertical bands, widened by the largest corner radius for the corner
+    // cuts inside the box.  The interior is transparent and stays zero.
+    let (x0, y0) = (pad + l, pad + t);
+    let (x1, y1) = (x0 + ww, y0 + wh);
+    let rmax = radii.0.max(radii.1).max(radii.2).max(radii.3);
+    let xs = (x0 - cut).floor().max(0.0) as usize;
+    let xe = ((x1 + cut).ceil() as usize).min(bw);
+    let ys = (y0 - cut).floor().max(0.0) as usize;
+    let ye = ((y1 + cut).ceil() as usize).min(bh);
+    let left_end = ((x0 + rmax).ceil() as usize).min(bw);
+    let right_start = ((x1 - rmax).floor().max(0.0) as usize).min(bw);
+    let mut evaluated = 0;
+    for y in ys..ye {
         let row = y * stride;
-        let py = y as f64 + 0.5 - pad - t;
-        for x in 0..bw {
-            let i = row + x * 4;
-            // the parent covers the window; only the outside is ours
-            let px = x as f64 + 0.5 - pad - l;
-            let d = rounded_sdf_corners(px, py, ww, wh, radii);
-            if d <= 0.0 || d > cut {
-                continue;
+        let py = y as f64 + 0.5 - y0;
+        let ranges = if py < 0.0 || py >= wh {
+            [(xs, xe), (0, 0)]
+        } else {
+            [(xs, left_end.min(xe)), (right_start.max(left_end), xe)]
+        };
+        for (start, end) in ranges {
+            for x in start..end {
+                let i = row + x * 4;
+                // the parent covers the window; only the outside is ours
+                let px = x as f64 + 0.5 - x0;
+                evaluated += 1;
+                let d = rounded_sdf_corners(px, py, ww, wh, radii);
+                if d <= 0.0 || d > cut {
+                    continue;
+                }
+                // a crisp 1 px band just outside the shape (the CSS
+                // `0 0 0 1px` ring): full at the first outside pixel, gone by
+                // the second
+                let ring = spec.ring * (1.5 - d).clamp(0.0, 1.0);
+                // the measured blurred field starts just outside that ring
+                let blur = if d >= 1.0 {
+                    spec.alpha * 0.5 * erfc(d / (spec.sigma * std::f64::consts::SQRT_2))
+                } else {
+                    0.0
+                };
+                let a = 1.0 - (1.0 - ring) * (1.0 - blur);
+                let byte = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[i] = 0;
+                pixels[i + 1] = 0;
+                pixels[i + 2] = 0;
+                pixels[i + 3] = byte;
             }
-            // a crisp 1 px band just outside the shape (the CSS
-            // `0 0 0 1px` ring): full at the first outside pixel, gone by
-            // the second
-            let ring = spec.ring * (1.5 - d).clamp(0.0, 1.0);
-            // the measured blurred field starts just outside that ring
-            let blur = if d >= 1.0 {
-                spec.alpha * 0.5 * erfc(d / (spec.sigma * std::f64::consts::SQRT_2))
-            } else {
-                0.0
-            };
-            let a = 1.0 - (1.0 - ring) * (1.0 - blur);
-            let byte = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-            pixels[i] = 0;
-            pixels[i + 1] = 0;
-            pixels[i + 2] = 0;
-            pixels[i + 3] = byte;
         }
     }
+    evaluated
 }
 
 /// The shadow band's outer size for a surface box.
@@ -1857,6 +1881,143 @@ mod tests {
         assert_eq!(shadow_alpha(&px, stride, 0, p + ww / 2), 0);
         // inside the rounded corner (outside the shape) is shadowed
         assert!(shadow_alpha(&px, stride, p + 2, p + 2) > 0);
+    }
+
+    /// The full, pre-V8 shadow loop: the reference the banded paint must
+    /// match within one level per channel.
+    #[allow(clippy::too_many_arguments)]
+    fn full_shadow(
+        pixels: &mut [u8],
+        width: u16,
+        height: u16,
+        stride: usize,
+        active: bool,
+        geom: FrameGeom,
+        radius: f64,
+        pad: i32,
+    ) {
+        let (bw, bh) = (width as usize, height as usize);
+        let pad = f64::from(pad);
+        let l = f64::from(geom.left.max(0));
+        let t = f64::from(geom.top.max(0));
+        let r = f64::from(geom.right.max(0));
+        let b = f64::from(geom.bottom.max(0));
+        let (ww, wh) = (bw as f64 - 2.0 * pad - l - r, bh as f64 - 2.0 * pad - t - b);
+        let radii = geom.corner_radii(radius);
+        let spec = shadow_spec(active);
+        let cut = 4.0 * spec.sigma + 2.0;
+        pixels[..stride * bh].fill(0);
+        for y in 0..bh {
+            let row = y * stride;
+            let py = y as f64 + 0.5 - pad - t;
+            for x in 0..bw {
+                let i = row + x * 4;
+                let px = x as f64 + 0.5 - pad - l;
+                let d = rounded_sdf_corners(px, py, ww, wh, radii);
+                if d <= 0.0 || d > cut {
+                    continue;
+                }
+                let ring = spec.ring * (1.5 - d).clamp(0.0, 1.0);
+                let blur = if d >= 1.0 {
+                    spec.alpha * 0.5 * erfc(d / (spec.sigma * std::f64::consts::SQRT_2))
+                } else {
+                    0.0
+                };
+                let a = 1.0 - (1.0 - ring) * (1.0 - blur);
+                let byte = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+                pixels[i] = 0;
+                pixels[i + 1] = 0;
+                pixels[i + 2] = 0;
+                pixels[i + 3] = byte;
+            }
+        }
+    }
+
+    #[test]
+    fn the_banded_shadow_equals_the_full_paint_at_one_and_two_times() {
+        for (surface, scale) in [
+            ((120u16, 140u16), 1u32),
+            ((320, 240), 1),
+            ((640, 480), 1),
+            ((1280, 800), 1),
+            ((120, 140), 2),
+            ((320, 240), 2),
+            ((640, 480), 2),
+            ((1280, 800), 2),
+        ] {
+            let pad = SHADOW_PAD * scale as i32;
+            let (bw, bh) = shadow_size(surface);
+            let width = bw.saturating_mul(scale as u16);
+            let height = bh.saturating_mul(scale as u16);
+            let stride = usize::from(width) * 4;
+            let geom = FrameGeom {
+                header: HEADER_HEIGHT * scale as i32,
+                left: RESIZE_MARGIN * scale as i32,
+                right: RESIZE_MARGIN * scale as i32,
+                top: RESIZE_MARGIN * scale as i32,
+                bottom: RESIZE_MARGIN * scale as i32,
+                tiles: 0,
+            };
+            let radius = 12.0 * f64::from(scale);
+            let mut banded = vec![0xa5u8; stride * usize::from(height)];
+            let mut full = vec![0xa5u8; stride * usize::from(height)];
+            if scale == 1 {
+                paint_shadow(&mut banded, width, height, stride, true, geom, radius);
+            } else {
+                paint_shadow_scaled(
+                    &mut banded,
+                    width,
+                    height,
+                    stride,
+                    true,
+                    geom,
+                    radius,
+                    scale,
+                );
+            }
+            full_shadow(&mut full, width, height, stride, true, geom, radius, pad);
+            for (i, (a, b)) in banded.iter().zip(&full).enumerate() {
+                assert!(
+                    (i16::from(*a) - i16::from(*b)).abs() <= 1,
+                    "surface {surface:?} at S {scale}: byte {i} is {a}, full paint has {b}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_banded_shadow_evaluates_only_the_edge_band() {
+        // V8: the full 1920x1080 shadow used an SDF + erfc on every pixel
+        // (8.79 ms measured).  The band is the pad and edge cut on every side;
+        // the interior is transparent and must not be evaluated.
+        let (width, height) = (1920u16, 1080u16);
+        let stride = usize::from(width) * 4;
+        let mut pixels = vec![0u8; stride * usize::from(height)];
+        let spec = shadow_spec(true);
+        let cut = (4.0 * spec.sigma + 2.0) as usize;
+        let evaluated = paint_shadow_at(
+            &mut pixels,
+            width,
+            height,
+            stride,
+            true,
+            FrameGeom::ADWAITA,
+            12.0,
+            SHADOW_PAD,
+        );
+        // top and bottom bands (two cuts each) plus the two side bands in
+        // between: (4*cut*width + 2*cut*height), rounded generously up
+        let band = 4 * cut * usize::from(width) + 2 * cut * usize::from(height) + 4 * cut * cut;
+        assert!(
+            evaluated <= band,
+            "{evaluated} pixels evaluated, the band is at most {band}"
+        );
+        assert!(
+            evaluated < usize::from(width) * usize::from(height) / 2,
+            "{evaluated} pixels is not a band of a {}x{} buffer",
+            width,
+            height
+        );
     }
 
     #[test]

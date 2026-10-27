@@ -167,7 +167,9 @@ the bridge on GNOME:
   backdrop variant with `0 2px 6px 2px rgba(0,0,0,.2)`); the *rendered* field
   was measured on GNOME 50.1 (symmetric, ~0.39 peak, Gaussian sigma 6) and is
   matched to within 1-2 levels. No shadow while maximised, fullscreen or
-  tiled;
+  tiled. The content, header and shadow `wl_shm` pools carry 1.25x headroom and
+  grow in place, so a resize inside the headroom only makes new buffers, and a
+  slot the compositor still holds is never overwritten;
 - GNOME's live settings are followed through `org.freedesktop.portal.Settings`
   (`Read` and `SettingChanged`) with dconf as the fallback: `button-layout`,
   `action-double/middle/right-click-titlebar`, `titlebar-font`,
