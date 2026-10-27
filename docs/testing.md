@@ -71,6 +71,14 @@ inside your own desktop session). Besides the window extension's (see [extension
   umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
   keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
   reaches a running `xev` and GTK entry (20 checks).
+- `run_agent_restart.sh BRIDGE [xvnc|xvfb|xwayland] [RESTARTS]`: agent restarts under `-showwindows`. The bridge's
+  agent is killed RESTARTS times (default 20, 22 s apart), as a client killing it would (`xkill` on the window the
+  core keyboard's focus is on), and the bridge restarts it. Before the first restart and after each one, xev, a
+  GTK 3 entry and xterm (when installed) that stay open through every restart, and a new xev, must get the person's
+  key; `xdotool`'s key must reach the entry through the desktop (with PipeWire installed); every other round, a
+  client that connects while the agent is gone, in its slot, must be adopted (its core focus is its own window); and
+  the agent must never take the keyboard of shown windows for its own (139 checks for 20 restarts, with xterm and
+  PipeWire).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

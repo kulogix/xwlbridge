@@ -162,6 +162,23 @@ pub fn forget_client(xid_base: u32) {
     let _ = CONNECTION_BASE.compare_exchange(xid_base, 0, Ordering::Relaxed, Ordering::Relaxed);
 }
 
+/// Whether `w` is a window of one of the bridge's own X connections, which
+/// the reverse thread never gives the reverse master as an X client's: its
+/// own (`own_base`), whose ClientPointer is the reverse master already, and
+/// the running agent's, whose input is the core devices' (its core focus
+/// requests keep the core keyboard on its own focus window, and its XTest and
+/// pointer queries are the core pointer's). The window's owner says so: the
+/// resource base of the connection that created it, as the agent published
+/// its own ([`super::is_agent_client`]), not what the window looks like. An
+/// agent restarted while this thread runs creates its windows (its clipboard
+/// window is a top-level that is not override-redirect) in front of it, and
+/// adopting it put the reverse keyboard's focus on the agent's focus window
+/// at every round of its housekeeping: shown windows got no keys.
+pub(super) fn bridge_window(w: Window, resource_mask: u32, own_base: u32) -> bool {
+    let base = w & !resource_mask;
+    base == own_base || super::is_agent_client(base)
+}
+
 /// The reverse master's devices: input from these must not go to the desktop.
 #[derive(Clone, Debug)]
 pub struct Devices {
@@ -2352,6 +2369,11 @@ impl State {
         w & !self.resource_mask
     }
 
+    /// Whether `w` is the bridge's own window (see [`bridge_window`]).
+    fn bridge_window(&self, w: Window) -> bool {
+        bridge_window(w, self.resource_mask, self.x.setup().resource_id_base)
+    }
+
     /// WM_HINTS as 32-bit values (empty: none).
     fn wm_hints(&self, w: Window) -> Vec<u32> {
         self.x
@@ -3284,6 +3306,9 @@ impl State {
     /// Gives `w`'s client the reverse master as its ClientPointer, so its
     /// pointer grabs, warps and queries follow the desktop's input on it.
     fn adopt_client(&mut self, w: Window) {
+        if self.bridge_window(w) {
+            return;
+        }
         let set = self.x.xinput_xi_set_client_pointer(w, self.devs.pointer);
         match set
             .map_err(AnyError::from)
@@ -4015,6 +4040,19 @@ impl State {
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
         match ev {
+            // A window of the bridge's own (a restarted agent's clipboard
+            // window): its connection keeps its devices
+            Event::CreateNotify(e)
+                if e.parent == self.root
+                    && !e.override_redirect
+                    && self.bridge_window(e.window) =>
+            {
+                crate::vlog!(
+                    "-showwindows: {:#x} is the bridge's own window (X client {:#x}): not adopted",
+                    e.window,
+                    self.client_of(e.window)
+                );
+            }
             // A client's first top-level window: give it the reverse master
             // now, before it is mapped, as some clients pick their XInput
             // devices once, from their ClientPointer, when their window comes
