@@ -91,6 +91,10 @@ mod decor;
 // GNOME's live settings for the decorations (settings portal, dconf fallback)
 #[cfg(feature = "gnome")]
 mod decor_settings;
+// which X keyboard grabs may take the desktop's shortcuts (mutter's policy)
+mod grabpolicy;
+// GSettings keys outside the settings portal (the gsettings tool, dconf's Notify)
+mod gsettings;
 mod motion;
 mod record;
 mod reverse;

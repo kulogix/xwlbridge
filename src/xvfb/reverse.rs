@@ -91,6 +91,7 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::decor;
 #[cfg(feature = "gnome")]
 use super::decor_settings;
+use super::grabpolicy;
 use super::selfdrag;
 use super::settings;
 use super::text;
@@ -107,6 +108,8 @@ mod clientmsg;
 mod cursorimg;
 // what clients ask of the window manager (RECORD's facts),
 mod facts;
+// keyboard grabs by mutter's policy (the rules, _XWAYLAND_MAY_GRAB_KEYBOARD),
+mod grabs;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap and
 // keyboard state (layout group, locks) on the reverse keyboards (the keymap
 // also the agent's, under -reverseinput),
@@ -1280,6 +1283,12 @@ struct Atoms {
     /// `_NET_WM_STATE` (mutter's unmanage), so its next map starts afresh.
     net_wm_desktop: u32,
     net_wm_fullscreen_monitors: u32,
+    /// A client's announcement that its keyboard grabs may take the
+    /// desktop's shortcuts (mutter's, SDL 3 sends it; `grabs`).
+    xwayland_may_grab_keyboard: u32,
+    /// A window's user-time window, which mutter takes no announcement for
+    /// (`grabs`).
+    net_wm_user_time_window: u32,
 }
 
 impl Atoms {
@@ -1805,6 +1814,11 @@ struct Shown {
     /// sends it, and always for the `-showscreen` window, which declares
     /// none ([`declares_geometry`]).
     window_geometry: Option<Geometry>,
+    /// The client's last `_XWAYLAND_MAY_GRAB_KEYBOARD` (true: its keyboard
+    /// grabs may take the desktop's shortcuts; mutter's
+    /// `xwayland-may-grab-keyboard`, for as long as the window is shown),
+    /// None before the first.
+    may_grab_keyboard: Option<bool>,
 }
 
 impl Shown {
@@ -1830,6 +1844,8 @@ struct Member {
     picture: Option<u32>,
     override_redirect: bool,
     no_input: bool,
+    /// As [`Shown::may_grab_keyboard`].
+    may_grab_keyboard: Option<bool>,
 }
 
 struct Canvas {
@@ -2464,6 +2480,10 @@ struct State {
     /// GNOME's live settings, when the gnome build can watch them.
     #[cfg(feature = "gnome")]
     settings_rx: Option<std::sync::mpsc::Receiver<decor_settings::Settings>>,
+    /// mutter's rules for keyboard grabs (`grabpolicy`): the latest the
+    /// watcher sent, and the watcher.
+    grab_rules: Option<grabpolicy::Rules>,
+    grab_rules_rx: Option<std::sync::mpsc::Receiver<grabpolicy::Rules>>,
     qh: QueueHandle<State>,
 }
 
@@ -2555,6 +2575,8 @@ fn new_state(
         wm_state: atom(b"WM_STATE")?,
         net_wm_desktop: atom(b"_NET_WM_DESKTOP")?,
         net_wm_fullscreen_monitors: atom(b"_NET_WM_FULLSCREEN_MONITORS")?,
+        xwayland_may_grab_keyboard: atom(b"_XWAYLAND_MAY_GRAB_KEYBOARD")?,
+        net_wm_user_time_window: atom(b"_NET_WM_USER_TIME_WINDOW")?,
     };
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
@@ -2669,6 +2691,8 @@ fn new_state(
         settings_origin: None,
         #[cfg(feature = "gnome")]
         settings_rx: None,
+        grab_rules: None,
+        grab_rules_rx: None,
         qh,
     })
 }
@@ -2813,6 +2837,13 @@ fn run(
         let (tx, rx) = std::sync::mpsc::channel();
         decor_settings::watch(tx);
         state.settings_rx = Some(rx);
+    }
+    // mutter's keyboard grab rules, live (both modes: a grab of a window on
+    // the screen window is decided the same way)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        grabpolicy::watch(tx);
+        state.grab_rules_rx = Some(rx);
     }
 
     if screen_mode {
@@ -4148,6 +4179,7 @@ impl State {
             csd,
             chrome,
             window_geometry: None,
+            may_grab_keyboard: None,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -4159,6 +4191,7 @@ impl State {
             sync.geo.track(w, r);
         }
         self.windows.insert(w, shown);
+        self.note_grab_verdict(w);
         if frame.is_framed() {
             self.publish_frame_extents(w);
         }
@@ -4637,6 +4670,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: None,
+                may_grab_keyboard: None,
             },
         );
         self.popups.push(w);
@@ -4982,6 +5016,10 @@ impl State {
                 }
             }
             ev @ Event::PropertyNotify(_) => self.property_notify(ev, qh),
+            // mutter reads this one in any format (`grabs`)
+            Event::ClientMessage(e) if e.type_ == self.atoms.xwayland_may_grab_keyboard => {
+                self.may_grab_message(&e)
+            }
             // a client asking the window manager (EWMH / ICCCM requests to the root)
             Event::ClientMessage(e) if e.format == 32 => self.client_message(e),
             Event::XfixesCursorNotify(_) => self.update_cursor(),
@@ -4993,6 +5031,7 @@ impl State {
     /// Work the Wayland handlers queued.
     fn after_dispatch(&mut self, qh: &QueueHandle<State>) {
         self.poll_settings();
+        self.poll_grab_rules();
         for w in std::mem::take(&mut self.frame_done) {
             if let Some(s) = self.windows.get_mut(&w) {
                 s.frame_pending = false;
@@ -8484,6 +8523,7 @@ impl State {
                 csd: None,
                 chrome: None,
                 window_geometry: None,
+                may_grab_keyboard: None,
             },
         );
         Ok(())
@@ -8595,6 +8635,7 @@ impl State {
                 picture: None,
                 override_redirect,
                 no_input,
+                may_grab_keyboard: None,
             },
         );
         c.restacked = true;
@@ -8604,6 +8645,9 @@ impl State {
             if self.keyboard_on == Some(self.root) {
                 self.focus_x(w);
             }
+        }
+        if !override_redirect {
+            self.note_grab_verdict(w);
         }
         self.screen_dirty();
         Ok(())
