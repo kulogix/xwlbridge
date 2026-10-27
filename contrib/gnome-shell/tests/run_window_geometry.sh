@@ -3,7 +3,10 @@
 # and a probe extension (reports the desktop windows' frame rectangles, moves, resizes, maximises and unmaximises one
 # on request, takes screenshots), the bridge given as $1 with -showwindows (decorations on, the default) on the engine
 # given as $2 (xvnc by default) under WAYLAND_DEBUG=client, and X clients (xlogo, xeyes) mapped, resized, maximised,
-# restored, unmapped and mapped again, at desktop scale 1 and then 2 (with a window shown across the scale change).
+# restored, unmapped and mapped again, at desktop scale 1 and then 2 (with a window shown across the scale change);
+# at scale 1 an override-redirect popup menu (an xdg_popup) is mapped, unmapped, mapped again and resized. Then a
+# second bridge shows its X screen with -showscreen at scale 1: one window, scaled by its viewport to fit the work
+# area, which declares no window geometry (as rootful Xwayland), so mutter's default, its surface, is the geometry.
 # mutter checks the window geometry at every commit and logs "Client provided invalid window geometry for
 # xdg_surface#N (...). Working around." when the one a commit sets covers nothing of the surface (a geometry on a
 # commit without a buffer); the shell's log must hold none, and window_geometry_check.py must find every geometry the
@@ -107,7 +110,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 for i in $(seq 300); do [ "$(st "s['started'] and not s['overview']")" = True ] && break; sleep 0.1; done
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
-  >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
+  >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
 export DISPLAY=:20
 X() { env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" "$@"; }
@@ -181,6 +184,26 @@ env -u WAYLAND_DISPLAY xdotool windowunmap --sync $L; sleep 1; env -u WAYLAND_DI
 sleep 1; shown xlogo; sleep 1.5
 check "1x, unmapped and mapped again: decorated again" "$(frame_of xlogo $L)" "$FM,$FH"
 check "1x map again: no invalid window geometry" "$(warnings)" 0
+# an override-redirect popup menu of a client's window: an xdg_popup on it, with its own window geometry; mapped over
+# its window (where the desktop placed it: mutter dismisses a popup outside its parent), unmapped and mapped again,
+# then resized by its client while shown
+env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" menu menuhost 900 200 300 240 >"$OUT/menu.ids" & MPID=$!
+PIDS="$PIDS $MPID"
+shown menuhost; sleep 1.5
+read -r MH MENU <"$OUT/menu.ids"
+IFS=, read -r hx hy _ <<<"$(X geom $MH)"
+env -u WAYLAND_DISPLAY xdotool windowmove --sync $MENU $((hx + 20)) $((hy + 30))
+popups() { grep -c "showing $MENU (override-redirect, popup_menu) as a popup of $MH" "$OUT/bridge.log"; }
+env -u WAYLAND_DISPLAY xdotool windowmap --sync $MENU; sleep 1.5
+check "1x popup: the menu is shown as a popup of its window" "$(popups)" 1
+env -u WAYLAND_DISPLAY xdotool windowunmap --sync $MENU; sleep 1; env -u WAYLAND_DISPLAY xdotool windowmap --sync $MENU
+sleep 1.5
+check "1x popup unmapped and mapped again: shown again" "$(popups)" 2
+env -u WAYLAND_DISPLAY xdotool windowsize --sync $MENU 200 260; sleep 1.5
+check "1x popup resized while shown: no invalid window geometry" "$(warnings)" 0
+check "1x popup: the desktop kept it up throughout (none dismissed)" \
+  "$(grep -c "the desktop dismissed popup $MENU" "$OUT/bridge.log")" 0
+kill $MPID 2>/dev/null; wait $MPID 2>/dev/null; sleep 1
 # --- desktop scale 2, xeyes shown across the change
 got=$(set_scale 2)
 for i in $(seq 100); do grep -q 'HiDPI: X space = logical x 2' "$OUT/bridge.log" && break; sleep 0.1; done; sleep 4
@@ -231,7 +254,37 @@ check "protocol log: window geometries were sent (one per new surface size at le
 check "protocol log: no geometry on a commit without a buffer" "$(awk '{print $8}' <<<"$sum")" 0
 check "protocol log: every geometry sent lies within its commit's surface" "$(awk '{print $10}' <<<"$sum")" 0
 check "protocol log: every geometry in force lies within each commit's surface" "$(awk '{print $12}' <<<"$sum")" 0
+check "protocol log: the popup's window geometries were sent (its map, its map again and its resize)" \
+  "$(awk '{print ($14 >= 3) ? "yes" : "no"}' <<<"$sum")" yes
+# --- -showscreen at scale 1: a second bridge, the first one gone (its X clients with it)
+kill $BPID 2>/dev/null; wait $BPID 2>/dev/null
+got=$(set_scale 1)
+for i in $(seq 100); do [ "$(st "s['scale']")" = 1 ] && break; sleep 0.1; done; sleep 2
+S=1
+echo "=== desktop scale $got: $(st "s['scale']"); -showscreen"
+WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 21 -backend gnome -showwindows -showscreen -nowrap \
+  >"$OUT/bridge_screen.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 150); do [ -S /tmp/.X11-unix/X21 ] && break; sleep 0.1; done; sleep 2
+SCREEN="X display :21 (xwlbridge)"; export DISPLAY=:21
+env -u WAYLAND_DISPLAY xlogo -geometry 300x200+100+100 >/dev/null 2>&1 & PIDS="$PIDS $!"
+shown "$SCREEN"
+for i in $(seq 100); do grep -q 'showscreen: compositing .*"xlogo"' "$OUT/bridge_screen.log" && break; sleep 0.1; done
+sleep 2
+check "screen: the X screen is shown as one window" "$(grep -c 'showscreen: showing the' "$OUT/bridge_screen.log")" 1
+check "screen: xlogo is composited into it" "$(grep -q 'showscreen: compositing .*"xlogo"' "$OUT/bridge_screen.log" && echo yes)" yes
+FIT=$(grep -o 'showscreen: shown at [0-9]*x[0-9]*' "$OUT/bridge_screen.log" | tail -1 | grep -o '[0-9]*x[0-9]*$')
+check "screen: scaled to fit the work area" "$([ -n "$FIT" ] && echo yes)" yes
+check "screen: the desktop's frame is the surface the viewport makes" "$(desk "$SCREEN" w h | tr , x)" "$FIT"
+check "screen: no invalid window geometry" "$(warnings)" 0
+shot "$SCREEN" screen1x 400
+python3 "$HERE/window_geometry_check.py" "$OUT/bridge_screen.log" >"$OUT/geometry_check_screen.txt" 2>&1
+sed 's/^/  /' "$OUT/geometry_check_screen.txt" | tail -8
+sum=$(tail -1 "$OUT/geometry_check_screen.txt")
+check "screen protocol log: the window declares no geometry (mutter's default: its surface)" "$(awk '{print $2}' <<<"$sum")" 0
+check "screen protocol log: no geometry outside or cut by a commit's surface" \
+  "$(awk '{print $8 + $10 + $12}' <<<"$sum")" 0
 check "the whole run: no invalid window geometry" "$(warnings)" 0
 echo "run_window_geometry.sh ($ENGINE): $PASS passed, $FAIL failed"
-[ $FAIL -eq 0 ] || { echo "--- shell log (warnings)"; grep 'invalid window geometry' "$OUT/shell.log" | head; echo "--- bridge log (tail)"; grep -v '^\[' "$OUT/bridge.log" | tail -30; }
+[ $FAIL -eq 0 ] || { echo "--- shell log (warnings)"; grep 'invalid window geometry' "$OUT/shell.log" | head; echo "--- bridge log (tail)"; grep -v '^\[' "$OUT/bridge.log" | tail -30
+  [ -e "$OUT/bridge_screen.log" ] && { echo "--- -showscreen bridge log (tail)"; grep -v '^\[' "$OUT/bridge_screen.log" | tail -15; }; }
 [ $FAIL -eq 0 ]

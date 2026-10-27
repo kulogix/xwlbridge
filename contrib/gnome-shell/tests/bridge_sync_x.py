@@ -42,6 +42,27 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'menu':  # menu TITLE X Y W H: a window TITLE (WxH at X,Y) and, of the same client, an override-redirect
+    # popup menu on it (_NET_WM_WINDOW_TYPE_POPUP_MENU, 150x180, transient for it, not mapped yet); prints
+    # "WINDOW MENU" and keeps the connection, and so both windows, until it is killed (the caller maps, resizes and
+    # unmaps the menu, with xdotool, as its client would)
+    title = sys.argv[2]
+    x, y, ww, hh = (int(v) for v in sys.argv[3:7])
+    s = d.screen()
+    top = root.create_window(x, y, ww, hh, 0, s.root_depth, background_pixel=s.white_pixel)
+    top.set_wm_name(title)
+    top.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, title.encode())
+    top.set_wm_class(title, title)
+    top.map()
+    menu = root.create_window(x + 20, y + 30, 150, 180, 1, s.root_depth, background_pixel=s.black_pixel,
+                              border_pixel=s.white_pixel, override_redirect=True)
+    menu.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
+                         [d.intern_atom('_NET_WM_WINDOW_TYPE_POPUP_MENU')])
+    menu.change_property(Xatom.WM_TRANSIENT_FOR, Xatom.WINDOW, 32, [top.id])
+    d.sync()
+    print('%#x %#x' % (top.id, menu.id), flush=True)
+    while True:
+        d.next_event()
 xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':

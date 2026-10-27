@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 # The window geometry of every shown window, read from the bridge's own protocol log (WAYLAND_DEBUG=client, the
-# lines "-> interface@id.request(args)"; libwayland's "#" form is read too). xdg_surface.set_window_geometry is
+# wayland-rs lines "[time][rs] -> interface@id.request(args)"; a log without them, of a bridge on the system
+# libwayland, is read whole, "#" form too). Other lines in the log are not the bridge's: its own log lines, and an
+# Xwayland engine's libwayland lines ("[time] {Queue} -> ...", WAYLAND_DEBUG is inherited, and its object ids are
+# another connection's); such a line written into the middle of a wayland-rs line is taken out and the cut line
+# joined again with its rest, which starts the next line. xdg_surface.set_window_geometry is
 # double-buffered state that the next wl_surface.commit applies, and mutter intersects the geometry with what the
 # surface covers at every commit (meta_wayland_xdg_surface_post_apply_state): a geometry on a commit without a
 # buffer intersects to nothing and mutter logs "Client provided invalid window geometry ... Working around.", and a
@@ -12,7 +16,8 @@
 # This is stricter than mutter, which also counts the surface's subsurfaces: the bridge's window geometry is the
 # parent surface itself (its header lies inside it; only the drop shadow lies outside the geometry).
 # Usage: window_geometry_check.py [LOG] (stdin by default). Prints each violation and a summary line
-#   "geometries N commits N with-geometry N empty N outside N stale N"; exit status 1 when any violation was seen.
+#   "geometries N commits N with-geometry N empty N outside N stale N popup-geometries N" (the last: the geometries
+#   sent for xdg_popup surfaces, which the counts before include); exit status 1 when any violation was seen.
 # SPDX-License-Identifier: MIT
 import re
 import sys
@@ -20,6 +25,30 @@ import sys
 MSG = re.compile(r'->\s*([A-Za-z_0-9]+)[@#](\d+)\.([A-Za-z_0-9]+)\((.*)\)\s*$')
 OBJ = re.compile(r'(?:new id\s+)?([A-Za-z_0-9]+|\[unknown\])[@#](\d+)$')
 UNSET = object()
+RS = '[rs]'
+# the start of a line that is not a wayland-rs protocol line: libwayland's "[time] " and the bridge's own log
+OTHER = re.compile(r'\[\d+\.\d+\] |xwlbridge: ')
+
+
+def own_lines(text):
+    """(line number, line) of the bridge's own protocol lines, each whole (see the header)."""
+    lines = text.split('\n')
+    if RS not in text:
+        return list(enumerate(lines, 1))
+    out, pending = [], None
+    for n, line in enumerate(lines, 1):
+        if pending is not None:
+            n, line = pending[0], pending[1] + line
+            pending = None
+        i = line.find(RS)
+        if i < 0:
+            continue
+        m = OTHER.search(line, i + len(RS))
+        if m:
+            pending = (n, line[:m.start()])
+            continue
+        out.append((n, line))
+    return out
 
 
 def args_of(text):
@@ -34,6 +63,7 @@ def obj(arg):
 class Surface:
     def __init__(self):
         self.xdg = False
+        self.popup = False       # its xdg_surface has the xdg_popup role
         self.buf = None          # (w, h) of the attached buffer, in buffer pixels
         self.scale = 1
         self.dest = None         # the viewport destination, logical
@@ -59,14 +89,14 @@ def within(g, size):
 def main():
     src = open(sys.argv[1], errors='replace') if len(sys.argv) > 1 else sys.stdin
     surfaces, buffers, viewports, xdgs = {}, {}, {}, {}
-    count = dict(geometries=0, commits=0, with_geometry=0, empty=0, outside=0, stale=0)
+    count = dict(geometries=0, commits=0, with_geometry=0, empty=0, outside=0, stale=0, popup_geometries=0)
 
     def bad(kind, n, sid, g, size):
         count[kind] += 1
         print('%s: line %d: wl_surface@%d window geometry %s, the surface %s' %
               (kind, n, sid, g, 'has no buffer' if size is None else 'is %dx%d' % size))
 
-    for n, line in enumerate(src, 1):
+    for n, line in own_lines(src.read()):
         m = MSG.search(line)
         if not m:
             continue
@@ -133,12 +163,16 @@ def main():
                 continue
             if req == 'set_window_geometry' and len(a) >= 4:
                 count['geometries'] += 1
+                if s.popup:
+                    count['popup_geometries'] += 1
                 s.pend_geom = tuple(int(v) for v in a[:4])
+            elif req == 'get_popup':
+                s.popup = True
             elif req == 'destroy':
-                s.xdg, s.geom, s.pend_geom = False, None, None
+                s.xdg, s.popup, s.geom, s.pend_geom = False, False, None, None
                 del xdgs[oid]
     print('geometries %(geometries)d commits %(commits)d with-geometry %(with_geometry)d '
-          'empty %(empty)d outside %(outside)d stale %(stale)d' % count)
+          'empty %(empty)d outside %(outside)d stale %(stale)d popup-geometries %(popup_geometries)d' % count)
     return 1 if count['empty'] or count['outside'] or count['stale'] else 0
 
 
