@@ -70,10 +70,13 @@ inside your own desktop session). Besides the window extension's (see [extension
   against a window opened at that scale. It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has
   them).
 - `run_max_toggle.sh BRIDGE [xvnc|xvfb|xwayland]`: a size the desktop asks for right after another one. For gaps of
-  0 to 50 ms, a plain 400x300 X window asks to be maximised and then restored (`_NET_WM_STATE`), and the desktop
-  resizes it and then back (`move_resize_frame`); 2 s later the X window must have its size from before, and the
-  desktop's window must not be maximised and have its size from before (77 checks; `SCALE=2` at 2x,
-  `BRIDGE_ARGS=-nodecorations`).
+  0 to 50 ms, a plain 400x300 X window asks to be maximised and then restored (`_NET_WM_STATE`), the desktop
+  resizes it and then back (`move_resize_frame`), and the desktop maximises a focused window and restores it with
+  a focus change in the same turn (`unmaximize` and `unset_input_focus`: mutter's state-change configure then
+  copies the unacked restore), or resizes it and back with that focus change; every second run the X client
+  repaints its window every 10 ms (`DRAW=alt`; `DRAW=1` always, `DRAW=0` never). 2 s later the X window must have
+  its size from before, and the desktop's window must not be maximised and have its size from before (229 checks;
+  `KINDS` picks of `max bounce maxfocus bouncefocus`, `SCALE=2` at 2x, `BRIDGE_ARGS=-nodecorations`).
 - `run_xsaver.sh BRIDGE xvfb|xvnc|xwayland [SECONDS]`: a stock engine's X screen saver against GNOME's own
   Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no

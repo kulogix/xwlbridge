@@ -12,9 +12,10 @@ window of that kind opened on the bridge at this scale:
   - B's toolkit scale is R's (the same XSETTINGS and Xft.dpi);
   - B's buffer is its X size plus the frame the bridge draws (F's), and its logical size is the buffer / S;
   - B's logical size on the desktop is F's when they have the same X size, and R's for xlib (no frame on either
-    side, no toolkit that rescales); a window whose X size is not F's is printed as a "note" line: Qt 6 takes the
-    new device pixel ratio in its old X size, so after 1 -> 2 it is shown at about half F's logical size (cramped)
-    and after 2 -> 1 at about twice it;
+    side, no toolkit that rescales); a window whose X size is not F's is printed as a "note" line, with R's
+    sizes and those of a window opened at this scale on GNOME's Xwayland (RF): Qt 6 takes the new device pixel
+    ratio in its old X size, so after 1 -> 2 it is shown at about half F's logical size (cramped) and after
+    2 -> 1 at about twice it, where mutter resizes R to keep its logical size, which is RF's;
   - the desktop picks the bridge's header at its right end (where the close button is), for the framed kinds;
   - B's surface was at the new S within one frame of R's (timeline.N-SCALE.json: frames the shell painted after
     its monitors changed);
@@ -213,8 +214,11 @@ for n, s in enumerate(steps, 1):
         elif gf and sf and sf['dst']:
             # not checked: a toolkit that takes the new scale without resizing its X window (Qt 6 with the new
             # device pixel ratio) is shown at the old X size / S, smaller (1 -> 2) or larger (2 -> 1) than F
+            grf, srf = geom(snap, f'ls-{k}-RF{n}'), surf(snap, f'ls-{k}-RF{n}')
             print(f'note {tag}: B is shown at {sb["dst"]} logical (X {gb[2:]}), a window opened at this scale at '
-                  f'{sf["dst"]} (X {gf[2:]}): it kept its X size (docs/hidpi.md)')
+                  f'{sf["dst"]} (X {gf[2:]}): it kept its X size (docs/hidpi.md); on GNOME\'s Xwayland R is shown '
+                  f'at {sr and sr["dst"]} (X {gr[2:]}), one opened there at this scale at {srf and srf["dst"]} '
+                  f'(X {grf and grf[2:]})')
         if k in UNFRAMED and sr and sr['dst']:
             check(f'{tag}: B\'s logical size on the desktop is R\'s', sb['dst'], sr['dst'])
         if timeline:
