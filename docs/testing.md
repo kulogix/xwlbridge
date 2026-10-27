@@ -64,13 +64,15 @@ inside your own desktop session). Besides the window extension's (see [extension
   the shell's own Xwayland. Each shown window's title must be GNOME's own, as far as one Wayland request carries it
   (4083 bytes), and every shown window must stay shown (78 checks). `SHELL_EXTERNAL=1` runs it against a
   gnome-shell of another GNOME version in another container (no own Xwayland there, so no R comparison).
-- `run_reverse_keymap.sh BRIDGE [xvnc|xvfb|xwayland] [de|fr|us+de|de+us|us+fr|us+ru|ru+us]`: non-US layouts in shown
+- `run_reverse_keymap.sh BRIDGE [xvnc|xvfb|xwayland] [de|fr|ru|us+de|de+us|us+fr|us+ru|ru+us]`: non-US layouts in shown
   windows against GNOME's own Xwayland in the same session. A person's keys (a RemoteDesktop session of the test's
   own, so mutter's keymap applies) go to `xev` and to a GTK 3 entry on Xwayland and then on the bridge's display:
   every KeyPress (state, keycode, keysym, composed text) and the entry's text must equal Xwayland's, for the y/z or
-  a/q swap, AltGr, umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap
-  and the core keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of
-  input source reaches a running `xev` and GTK entry (20 checks). With two input sources (`us+de`, `de+us`,
+  a/q swap, AltGr, umlauts and accented letters, dead keys, and Cyrillic, and GTK 3's own Ctrl+C and Ctrl+V must
+  work as on Xwayland (under `ru` through the locale's Latin layout, which GNOME adds to the keymap). The reverse
+  keyboards must hold the desktop's whole keymap, the locale's layout too, and the core keyboard the active layout
+  alone; the same keymap sent again is not loaded again, and a change of input source reaches a running `xev` and
+  GTK entry (25 checks). With two input sources (`us+de`, `de+us`,
   `us+fr`, `us+ru`, `ru+us`: one keymap, a switch is a layout group change): switches to the second source and back
   while `xev` and a GTK 3 entry run, windows mapped while the second source is active, Caps Lock and Num Lock
   pressed in the shown window and in a native (Wayland) window the person then leaves for it, and GTK 3's own
@@ -84,9 +86,10 @@ inside your own desktop session). Besides the window extension's (see [extension
   client's X client slot, as clients do in a long session (a check makes sure it did) (60 checks). The two-source cases need Xwayland and shown windows, so
   they run without the two variables below. `REVERSEINPUT=1` runs the bridge with `-reverseinput` instead, and B's
   keys come as the accessibility proxy types them (XTest through the reverse master, the client on that master):
-  they must equal R's too (18 checks). `SHELL_EXTERNAL=1` uses a gnome-shell in another container, for GNOME 46,
+  they must equal R's too; at the end a client removes the reverse master, and the core keyboard must still take the
+  next keymap once while the reverse keyboards' failed load is told once and retried on its own (24 checks). `SHELL_EXTERNAL=1` uses a gnome-shell in another container, for GNOME 46,
   whose keymaps name no components (its libxkbcommon 1.6 writes "(unnamed)") and so reach the X server only as their
-  text; without an Xwayland there, B is checked against the layout's own keysyms and text (15 checks; 13 with
+  text; without an Xwayland there, B is checked against the layout's own keysyms and text (15 checks; 14 with
   `REVERSEINPUT=1`).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
@@ -100,9 +103,13 @@ inside your own desktop session). Besides the window extension's (see [extension
   override-redirect menus and submenus (also placed where the window was before the desktop placed it), a menu and
   submenu that the window shrinks away from, and map/unmap/map bursts.
   `REF=n` runs the same cycles at the same time in n clients on the shell's own Xwayland, whose windows' surfaces are
-  then made while the bridge's are (mutter's Xwayland surface association). No Wayland protocol error, no stop of the
-  window thread, the main window and a window mapped after all cycles on the desktop, and the shell still running
-  (8 checks). `XWLBRIDGE_SURFACE_ID_FLOOR=0` turns the bridge's surface numbering off, to see the error it prevents.
+  then made while the bridge's are (mutter's Xwayland surface association); each of those clients must exit 0 having
+  done every cycle, or the run would not have tested the race it is for. No Wayland protocol error, no stop of the
+  window thread, every surface of the bridge's above the floor, the main window and a window mapped after all cycles
+  on the desktop, and the shell still running (9 checks, 10 with `REF`). `XWLBRIDGE_SURFACE_ID_FLOOR=0` turns the
+  bridge's surface numbering off, to see the error it prevents. The same rules are wired into `cargo test`:
+  `src/xvfb/reverse/testbed.rs` runs the window thread's own state on a real Xvfb against a fake mutter that keeps
+  mutter's surface association, its popup rules and its answers to window state requests.
   The shell runs under gdb where gdb is installed (`GDB=0` turns it off): a crash of the shell leaves a backtrace in
   its log instead of a core dump on the host.
 - `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see

@@ -12,7 +12,8 @@
 # desktop, also on a window that opened while the extension was away; state checks that the bridge owns each
 # window's _NET_WM_STATE as mutter does on GNOME's own Xwayland (its pre-map state read once and what the compositor
 # carries out of it asked before the first frame: maximised, fullscreen, minimised, also when the client changes it
-# right after the map, each request answered by its own configure; written in mutter's order, a client's own write
+# right after the map, each request answered by its own configure, a fullscreen asked right after a maximised map
+# never out of the property again; written in mutter's order, a client's own write
 # after map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw,
 # _NET_WM_STATE_FOCUSED following the desktop's focus), ICCCM WM_STATE (Normal while shown, Withdrawn on withdraw)
 # and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
@@ -207,6 +208,28 @@ bordered() {
   check "$1a bordered window maximised before map, restored: the size it mapped with (220x140 + 2x5)" \
     "$(desk bordered max) $(X geom $BD | cut -d, -f3)" "False 230x150"
 }
+# a window maximised before map whose client asks for fullscreen right after the map, in the same flush (GTK 3's
+# gtk_window_maximize() before show and gtk_window_fullscreen() after it, a player restoring both): mutter maximises
+# it at manage and makes it fullscreen at the request at once, so FULLSCREEN never leaves its property once it is in;
+# the desktop's answer to the at-map maximise, sent before it read the request, must not take it out. Then the same
+# two asked back to back at run time on a normal window
+fullsoon() {
+  X premap mtf $MAX2 then:1:_NET_WM_STATE_FULLSCREEN >"$OUT/mtf.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3; local MT RT
+  MT=$(head -1 "$OUT/mtf.id")
+  check "$1pre-map MAXIMIZED_*, fullscreen asked right after the map: fullscreen and maximised" "$(desk mtf full max)" "True,True"
+  check "$1... FULLSCREEN in every _NET_WM_STATE written after the request" \
+    "$(writes_after $MT "$MT asks for fullscreen true" | grep -vc FULLSCREEN) $(writes_after $MT "$MT asks for fullscreen true" | grep -c . | awk '{print ($1 > 0) ? "written" : "none"}')" "0 written"
+  check "$1... and nothing asked at map was taken as not carried out" "$(grep -c "$MT asked before its map" "$OUT/bridge.log")" 0
+  X state $MT 0 _NET_WM_STATE_FULLSCREEN; sleep 1.5
+  check "$1... the client leaves fullscreen: maximised, the X window at the desktop's size" \
+    "$(desk mtf full max) $(X geom $MT | cut -d, -f3)" "False,True $(desk mtf w h | tr , x)"
+  X premap rtmf >"$OUT/rtmf.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; RT=$(head -1 "$OUT/rtmf.id")
+  X requests $RT 1:${UNMAX2#0:} 1:_NET_WM_STATE_FULLSCREEN; sleep 2
+  check "$1a normal window asks for a maximise and fullscreen back to back: both, FULLSCREEN in every write after the request" \
+    "$(desk rtmf full max) $(writes_after $RT "$RT asks for fullscreen true" | grep -vc FULLSCREEN)" "True,True 0"
+}
 if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
   if [ "$MODE" = sync ]; then
@@ -373,6 +396,7 @@ elif [ "$MODE" = state ]; then
   unmaxnow ""
   fullmax ""
   bordered ""
+  fullsoon ""
   # a pre-map FULLSCREEN window whose client leaves fullscreen right after the map: the request takes effect at
   # once, as mutter's does, and the desktop's answer to the at-map request, which predates it, does not bring
   # FULLSCREEN back into the property
@@ -521,6 +545,7 @@ else
   unmaxnow "extension=off: "
   fullmax "extension=off: "
   bordered "extension=off: "
+  fullsoon "extension=off: "
   X withdraw $P; sleep 1
   check "extension=off: withdrawn: WM_STATE Withdrawn" "$(X wmstate $P)" Withdrawn
 fi

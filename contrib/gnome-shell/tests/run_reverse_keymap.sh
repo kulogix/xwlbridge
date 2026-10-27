@@ -1,15 +1,17 @@
 #!/bin/bash
 # Non-US layouts in shown windows, end to end, against GNOME's own Xwayland in the same session: a headless
-# gnome-shell (GNOME 49/50) with the input source LAYOUT (de or fr), the bridge given as $1 with -showwindows on the
+# gnome-shell (GNOME 49/50) with the input source LAYOUT (de, fr or ru), the bridge given as $1 with -showwindows on the
 # engine given as $2 (xvnc by default), and a person's keys sent through a RemoteDesktop session of the test's own
 # (keymap_probe.py inject), so they reach the focused window through mutter's keymap as a real keyboard's would.
 # The same keys go to `xev` and to a GTK 3 entry, first on mutter's Xwayland (the reference, R), then on the
 # bridge's display (B), each window focused on the desktop. A case passes when B's KeyPress events (state, keycode,
 # keysym, XmbLookupString) and the entry's text equal R's and the expected characters: y/z (de) and a/q (fr) swaps,
-# AltGr (level 3), umlauts and accented letters, and dead keys composed. The reverse keyboards' keymaps are dumped
-# with xkbcomp -i; the core keyboard keeps the active layout alone (the forward path). Then: the seat's keyboard
-# goes and comes back (the same keymap: not loaded again), and the input source changes while xev runs (shown
-# windows follow).
+# AltGr (level 3), umlauts and accented letters, dead keys composed, and Cyrillic (ru). GTK 3's own shortcuts
+# (Ctrl+C, Ctrl+V) in an entry must work as on R: under ru, GTK finds c and v in the locale's Latin layout, which
+# GNOME adds to the keymap (us for the C locale). The reverse keyboards' keymaps are dumped with xkbcomp -i: they hold
+# the desktop's whole keymap, the locale's layout too, as GNOME's Xwayland does; the core keyboard keeps the active
+# layout alone (the forward path). Then: the seat's keyboard goes and comes back (the same keymap: not loaded again),
+# and the input source changes while xev runs (shown windows follow).
 #
 # With two input sources, LAYOUT is FIRST+SECOND (us+de, de+us, us+fr, us+ru, ru+us): GNOME puts both into one
 # keymap, and a switch between them only changes the layout group, which mutter tells the focused client in
@@ -35,7 +37,9 @@
 # REVERSEINPUT=1 runs the bridge with -reverseinput instead of -showwindows (the accessibility proxy's mode). B's
 # windows are not shown then, and its keys come as the proxy types them (keymap_probe.py proxy: XTest through the
 # reverse master, each new client put on that master at its CreateNotify, the window focused on the reverse
-# keyboard), as the evdev keycodes GNOME read the person's keys with. They must give what R's give.
+# keyboard), as the evdev keycodes GNOME read the person's keys with. They must give what R's give. At the end a
+# client removes the reverse master (the bridge does not make it again): the core keyboard must still take the next
+# keymap once, while the reverse keyboards' failed load is told once and retried on its own.
 # SHELL_EXTERNAL=1 uses a gnome-shell that already runs, for another GNOME version in another container
 # (WAYLAND_DISPLAY, XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS point at it, its input source is LAYOUT, and a probe
 # extension like the one below writes DESK=file every 100 ms; SHELL_DESC names it in the output). Such a shell has
@@ -43,15 +47,16 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr|us+de|de+us|us+fr|us+ru|ru+us]}
+BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr|ru|us+de|de+us|us+fr|us+ru|ru+us]}
 ENGINE=${2:-xvnc} LAYOUT=${3:-de}
 EXT=${SHELL_EXTERNAL:-0} REV=${REVERSEINPUT:-0}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_reverse_keymap.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 case $LAYOUT in
   de) OTHER=fr SOURCES="[('xkb', 'de')]" ;;
   fr) OTHER=de SOURCES="[('xkb', 'fr')]" ;;
+  ru) OTHER=de SOURCES="[('xkb', 'ru')]" ;;
   us+de|de+us|us+fr|us+ru|ru+us) FIRST=${LAYOUT%+*} SECOND=${LAYOUT#*+} SOURCES="[('xkb', '${LAYOUT%+*}'), ('xkb', '${LAYOUT#*+}')]" ;;
-  *) echo "run_reverse_keymap.sh: unknown layout $LAYOUT (de, fr, us+de, de+us, us+fr, us+ru or ru+us)" >&2; exit 2 ;;
+  *) echo "run_reverse_keymap.sh: unknown layout $LAYOUT (de, fr, ru, us+de, de+us, us+fr, us+ru or ru+us)" >&2; exit 2 ;;
 esac
 if [ -n "${FIRST:-}" ] && { [ "$EXT" = 1 ] || [ "$REV" = 1 ]; }; then
   echo "run_reverse_keymap.sh: two input sources ($LAYOUT) need R and shown windows: not with REVERSEINPUT=1 or SHELL_EXTERNAL=1" >&2; exit 2
@@ -163,7 +168,7 @@ if [ "$EXT" = 1 ]; then
   m=$OUT/mark.seat; echo "key 42" >&7; echo "mark $m" >&7
   for i in $(seq 100); do [ -e "$m" ] && break; sleep 0.05; done; sleep 0.5
 fi
-if [ "$REV" = 1 ]; then FLAG=-reverseinput; LOADED="-reverseinput: loaded the core keyboard's keymap"
+if [ "$REV" = 1 ]; then FLAG=-reverseinput; LOADED="-reverseinput: loaded the desktop's keymap"
 else FLAG=-showwindows; LOADED="loaded the desktop's keymap"; fi
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome $FLAG -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
@@ -224,6 +229,14 @@ if [ $LAYOUT = de ]; then
   NOTE="y/z swapped, AltGr+Q = @, ü ö ß, Shift+2 = \", dead acute + e = é, dead circumflex + a = â, AltGr+E = €"
   LATER=(16 30 3) LATER_SYMS="a eacute q"
   KEYCHK=AB01 KEYSYM=y   # the key left of X: y on de (z on us)
+elif [ $LAYOUT = ru ]; then
+  KEYS=(46 21 44 26 39 42+3 41)
+  SYMS="Cyrillic_en Cyrillic_es Cyrillic_ha Cyrillic_io Cyrillic_ya Cyrillic_zhe Shift_L quotedbl"
+  AGAIN=(46 21) AGAIN_SYMS="Cyrillic_en Cyrillic_es" AGAIN_TEXT="сн"
+  TEXT='сняхж"ё'
+  NOTE="Cyrillic letters, Shift+2 = \", ё; the locale's us is the keymap's second layout (Latin shortcuts)"
+  LATER=(21 44 26) LATER_SYMS="udiaeresis y z"
+  KEYCHK=AB03 KEYSYM=Cyrillic_es   # the C key
 else
   KEYS=(16 30 17 44 39 3 8 10 11 100+11 26 18 42+26 18)
   SYMS="ISO_Level3_Shift Shift_L a agrave at ccedilla dead_circumflex dead_diaeresis e eacute ecircumflex ediaeresis egrave m q w z"
@@ -254,9 +267,21 @@ else
     "$(diff "$OUT/presses.R" "$OUT/presses.B" >/dev/null && echo same || echo different)" same
   check "B: the GTK 3 entry shows R's text" "$(text "$OUT/entry.B")" "$(text "$OUT/entry.R")"
 fi
+if [ "$EXT" != 1 ]; then
+  # GTK 3's own shortcuts: C, Ctrl+C and Ctrl+V in an entry (its copy-clipboard and paste-clipboard bindings,
+  # matched through GTK's key hash in every layout of its keymap: under ru, the locale's us layout's c and v)
+  for d in R B; do
+    window $d "k1-keys-$d" "$OUT/keys_gtk.$d.log" python3 "$HERE/keymap_probe.py" gtk "k1-keys-$d" "$OUT/keys_entry.$d"
+    send $d 46 29+46 29+47; close "k1-keys-$d" $d
+  done
+  ksig() { tr '\n' ' ' <"$OUT/keys_entry.$1.sig" 2>/dev/null | sed 's/ $//'; }
+  check "R: GTK 3's Ctrl+C and Ctrl+V work (the harness's own check)" "$(ksig R)" "copy-clipboard paste-clipboard"
+  check "B: GTK 3's Ctrl+C and Ctrl+V, as on R" "$(ksig B)" "$(ksig R)"
+fi
 # the keymaps the X server holds: the reverse master keyboard and its XTest keyboard (what shown windows, and the
-# proxy's clients, use), and the core keyboard (the forward path: the active layout alone, or with a keymap that
-# names no components, GNOME 46's, all of it)
+# proxy's clients, use: the desktop's whole keymap, as GNOME's Xwayland holds it, with the locale's layout after the
+# input source, us for the C locale here), and the core keyboard (the forward path: the active layout alone, or with
+# a keymap that names no components, GNOME 46's, all of it)
 RK=$(on B xinput list --id-only 'xwlbridge-reverse keyboard' 2>/dev/null)
 RX=$(on B xinput list --id-only 'xwlbridge-reverse XTEST keyboard' 2>/dev/null)
 names() { on B xkbcomp -w 0 "$@" :20 - 2>&1 | grep -oE '^xkb_symbols "[^"]*"' | cut -d'"' -f2; }
@@ -269,7 +294,10 @@ if [ "$(names)" = "(unnamed)" ]; then
 else
   check "B: the core keyboard keeps the active layout alone (forward path)" "$(names)" "pc+$LAYOUT+inet(evdev)"
 fi
-[ "$REV" = 1 ] && check "B: under -reverseinput the reverse keyboards hold the core keyboard's keymap" "$(names -i "$RK")" "$(names)"
+if [ "$(names -i "$RK")" != "(unnamed)" ]; then
+  check "B: the reverse keyboards hold the desktop's whole keymap, the locale's layout too (as GNOME's Xwayland)" \
+    "$(names -i "$RK") $(names -i "$RX")" "pc+$LAYOUT+us:2+inet(evdev) pc+$LAYOUT+us:2+inet(evdev)"
+fi
 on B xkbcomp -w 0 :20 "$OUT/core.xkb" 2>/dev/null
 loads() { grep -c "$LOADED" "$OUT/bridge.log"; }
 if [ "$REV" != 1 ]; then
@@ -293,6 +321,22 @@ n0=$(loads); gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$L
 for i in $(seq 100); do [ "$(loads)" -gt "$n0" ] && break; sleep 0.1; done; sleep 1
 send B "${AGAIN[@]}"; close "k1-gtk-B4" B
 check "B: after the switch back to $LAYOUT, the running GTK 3 entry types $LAYOUT" "$(text "$OUT/entry.B4")" "$AGAIN_TEXT"
+if [ "$REV" = 1 ]; then
+  # a client removes the reverse master (the bridge does not make it again), and the input source changes: the
+  # reverse keyboards' load fails from here on. The core keyboard still takes the new keymap once (the forward
+  # path's table with it), and that failure is told once and retried on its own back-off (2 s, 4 s, ...), not
+  # with another upload of the core keyboard's keymap each time
+  uploaded() { grep -c 'uploaded the compositor keymap' "$OUT/bridge.log"; }
+  told() { grep -c "can't load the desktop's keymap" "$OUT/bridge.log"; }
+  on B xinput remove-master "$RK" 2>>"$OUT/xinput.log"; sleep 1
+  n0=$(uploaded) w0=$(told)
+  gsettings set org.gnome.desktop.input-sources sources "[('xkb', '$OTHER')]"; sleep 12
+  core=$(names); want="pc+$OTHER+inet(evdev)"; [ "$core" = "(unnamed)" ] && want="(unnamed)"
+  check "B: with the reverse master gone, the core keyboard takes the new keymap once" \
+    "$(( $(uploaded) - n0 )) $core" "1 $want"
+  check "B: ... and the reverse keyboards' failed load is told once and retried on its own" \
+    "$(( $(told) - w0 )) $(grep -c 'keymap load failed again' "$OUT/bridge.log" | awk '{print ($1 > 0) ? "retried" : "not retried"}')" "1 retried"
+fi
 else
 # two input sources in one keymap: a switch is a group change (wl_keyboard.modifiers), and so are the locks
 # the keys that tell the two layouts apart (the pair's other layout than us), the keysyms they give, and the text
