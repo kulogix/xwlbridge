@@ -1491,6 +1491,10 @@ struct Agent {
     /// After a failed upload: of which generation, when to try again, and
     /// the delay used.
     keymap_retry: Option<(u64, Instant, Duration)>,
+    /// `-reverseinput` without `-showwindows`: the desktop's keymap and
+    /// layout on the reverse keyboards, apart from the core keyboard's upload
+    /// (`reverse::keymap::ReverseInput`).
+    reverse_input: reverse::keymap::ReverseInput,
     /// The window on top of everything: the mirror, or (with Composite) an
     /// input-only shield, so that pointer input reaches no other client's
     /// (offscreen, so invisible) window.
@@ -1953,6 +1957,7 @@ impl Agent {
             root_reads,
             keymap_gen: u64::MAX,
             keymap_retry: None,
+            reverse_input: reverse::keymap::ReverseInput::default(),
             top,
             pos: None,
             pos_dirty: false,
@@ -4074,6 +4079,40 @@ impl Agent {
                 self.keymap_retry = Some((generation, Instant::now() + delay, delay));
             }
         }
+        self.sync_reverse_input();
+    }
+
+    /// `-reverseinput` without `-showwindows`: the reverse keyboards get the
+    /// desktop's keymap whole and its active layout as their group
+    /// (`reverse::keymap::ReverseInput`), each when it changed or a retry is
+    /// due. With `-showwindows` the reverse thread does it (from the keymap
+    /// and the layout its own keyboard is told).
+    fn sync_reverse_input(&mut self) {
+        let Some(master) = self.reverse.as_ref().map(|d| d.keyboard) else {
+            return;
+        };
+        if self.server.config.showwindows {
+            return;
+        }
+        let group = self.server.keymap_group.load(Ordering::Acquire);
+        // (copied only when something is due: a round is every half second)
+        let text = {
+            let text = self.server.keymap_text.lock().unwrap();
+            match text.as_deref() {
+                Some(t) if self.reverse_input.due(t, group, Instant::now()).is_some() => {
+                    t.to_owned()
+                }
+                _ => return,
+            }
+        };
+        self.reverse_input.sync(
+            &self.conn,
+            self.display,
+            &self.auth.file,
+            master,
+            &text,
+            group,
+        );
     }
 
     /// Starts or stops capture for our clients: one holds a DAMAGE object, or
@@ -4194,7 +4233,7 @@ impl Agent {
             Ok(()) => {
                 crate::log!("xvfb: uploaded the compositor keymap");
                 self.publish_rules_names();
-                self.reverse_input_keymap(&text, group, loud)
+                true
             }
             Err(e) => {
                 if loud {
@@ -4229,63 +4268,6 @@ impl Agent {
             .map(|&k| reverse::keymap::keyboard_types(&self.conn, k))
             .max()
             .unwrap_or(0)
-    }
-
-    /// `-reverseinput` without `-showwindows`: the reverse master's keyboards get the core keyboard's keymap too
-    /// (the active layout). The desktop-side proxy (tools/x11-a11y-proxy) makes the reverse master the ClientPointer
-    /// of every client it types into, so that client reads its keys with the reverse master's keymap, and it gets the
-    /// person's keys as the keycodes GNOME read them with; on the X server's default map a non-US layout typed wrong
-    /// characters (AltGr was Alt, `ü` was `[`). With `-showwindows` the reverse thread loads the desktop's whole
-    /// keymap there instead (`reverse::keymap`). Returns whether the reverse keyboards have it (or need nothing).
-    fn reverse_input_keymap(&self, text: &str, group: u32, loud: bool) -> bool {
-        let Some(devs) = self.reverse.as_ref() else {
-            return true;
-        };
-        if self.server.config.showwindows {
-            return true;
-        }
-        let plan = reverse::keymap::Plan::active_layout(text, group);
-        let t0 = Instant::now();
-        let loaded =
-            reverse::keymap::keyboards_of(&self.conn, devs.keyboard).and_then(|keyboards| {
-                let mut ways = Vec::new();
-                for &k in &keyboards {
-                    ways.push(reverse::keymap::load(
-                        &self.conn,
-                        self.display,
-                        &self.auth.file,
-                        k,
-                        &plan,
-                        "-reverseinput",
-                    )?);
-                }
-                ways.dedup();
-                Ok((keyboards, ways))
-            });
-        match loaded {
-            Ok((keyboards, ways)) => {
-                crate::log!(
-                    "xvfb: -reverseinput: loaded the core keyboard's keymap ({}) into the reverse keyboards \
-                     {keyboards:?} ({}, {} ms)",
-                    plan.describe(),
-                    ways.join(", "),
-                    t0.elapsed().as_millis()
-                );
-                true
-            }
-            Err(e) => {
-                if loud {
-                    crate::warning!(
-                        "xvfb: -reverseinput: can't load the core keyboard's keymap ({}) onto the reverse \
-                         keyboards, so what the proxy types may come out in another layout (retrying): {e}",
-                        plan.describe()
-                    );
-                } else {
-                    crate::vlog!("xvfb: -reverseinput: keymap load failed again: {e}");
-                }
-                false
-            }
-        }
     }
 
     /// `_XKB_RULES_NAMES` on the root, as setxkbmap leaves it: xkbcomp loads a

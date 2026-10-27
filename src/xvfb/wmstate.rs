@@ -318,30 +318,49 @@ impl Answers {
     }
 }
 
+/// One xdg_toplevel configure, as [`configured`] takes it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Configure {
+    /// The compositor's state changed with it (maximised, fullscreen or
+    /// tiled, against its configure before).
+    pub changed: bool,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    /// The compositor sent it before it read a fullscreen request of the
+    /// client's, which the window manager took at once: it says the
+    /// fullscreen state from before that request. The bridge knows it by a
+    /// `wl_display.sync` sent right before each such request (requests are
+    /// handled and events delivered in order), not by guessing which
+    /// configure answers what.
+    pub before_request: bool,
+}
+
 /// Takes the compositor's maximised and fullscreen state from one
-/// xdg_toplevel configure (`maximized`, `fullscreen`) into `s`, and returns
-/// what asked at map it did not carry out (for the log). xdg-shell
-/// maximises both axes.
+/// xdg_toplevel configure (`c`) into `s`, and returns what asked at map it
+/// did not carry out (for the log). xdg-shell maximises both axes.
 /// - A state asked at map ([`Answers`]) stays the accepted request until
 ///   a configure carries it (carried out), or until its own configure (the
 ///   oldest request's still due) does not (not carried out: it leaves the
 ///   property).
-/// - The rest follows the compositor when its state changed (`changed`): a
-///   request after map is accepted at once (fullscreen), and a configure
-///   sent before the compositor took it must not undo it.
+/// - The rest follows the compositor when its state changed: a request
+///   after map is accepted at once (fullscreen, as mutter's handler sets it
+///   at once), and a configure sent before the compositor read it does not
+///   undo it ([`Configure::before_request`]), whatever else that configure
+///   changes (a maximise answered meanwhile: the window stays fullscreen in
+///   the property, as on mutter, where it never leaves it).
 /// - A state the client asked for itself while its at-map answer was due
 ///   ([`Answers::superseded`]): a maximise is the compositor's from its
 ///   at-map configure on (the maximise accepted at map is answered, and a
 ///   maximise request waits for the compositor); a fullscreen request took
 ///   effect at once, and the configures up to its at-map one predate it, so
 ///   they do not undo it.
-pub fn configured(
-    s: &mut WinState,
-    answers: &mut Answers,
-    changed: bool,
-    maximized: bool,
-    fullscreen: bool,
-) -> AtMap {
+pub fn configured(s: &mut WinState, answers: &mut Answers, c: Configure) -> AtMap {
+    let Configure {
+        changed,
+        maximized,
+        fullscreen,
+        before_request,
+    } = c;
     let mut refused = AtMap::default();
     let decides_max = answers.has((Asked::Maximize, true));
     let decides_full = answers.has((Asked::Fullscreen, true));
@@ -379,7 +398,7 @@ pub fn configured(
         if !decides_max {
             (s.max_horz, s.max_vert) = (maximized, maximized);
         }
-        if !decides_full && !full_held {
+        if !decides_full && !full_held && !before_request {
             s.fullscreen = fullscreen;
         }
     }
@@ -1044,6 +1063,8 @@ mod tests {
         s: WinState,
         answers: Answers,
         seen: (bool, bool),
+        /// Fullscreen requests the compositor has not read yet.
+        unread: u32,
     }
 
     impl Configures {
@@ -1053,6 +1074,7 @@ mod tests {
                 s: mapped(pre_map),
                 answers: Answers::new(at_map(&pre_map)),
                 seen: (false, false),
+                unread: 0,
             }
         }
 
@@ -1063,20 +1085,38 @@ mod tests {
             configured(
                 &mut self.s,
                 &mut self.answers,
-                changed,
-                maximized,
-                fullscreen,
+                Configure {
+                    changed,
+                    maximized,
+                    fullscreen,
+                    before_request: self.unread > 0,
+                },
             )
         }
 
         /// The client's own `_NET_WM_STATE` request, as clientmsg applies it
-        /// (a fullscreen request is accepted at once).
+        /// (a fullscreen request is accepted at once), each configure from
+        /// here on coming after the compositor read it.
         fn request(&mut self, action: u32, first: u32) {
             let asks = request(&mut self.s, action, first, 0, &A);
             if let Some(on) = asks.fullscreen {
                 self.s.fullscreen = on;
             }
             self.answers.superseded(&asks);
+        }
+
+        /// The same request, which the compositor has not read yet: the
+        /// configures until [`Self::read`] were sent before it
+        /// (`Configure::before_request`).
+        fn request_unread(&mut self, action: u32, first: u32) {
+            self.request(action, first);
+            self.unread += 1;
+        }
+
+        /// The compositor read the oldest request not read yet (the bridge's
+        /// sync before it is done).
+        fn read(&mut self) {
+            self.unread -= 1;
         }
 
         fn state(&self) -> (bool, bool, bool) {
@@ -1215,6 +1255,81 @@ mod tests {
         // a later configure that changes the compositor's state is taken
         assert_eq!(c.configure(false, false), NONE);
         assert!(!c.s.fullscreen);
+    }
+
+    #[test]
+    fn a_fullscreen_request_holds_against_every_configure_sent_before_it_was_read() {
+        // S3 review 2 S-A: maximised before map (GTK 3's gtk_window_maximize()
+        // before show), fullscreen asked right after the map, in the same
+        // flush. mutter answers the at-map maximise, (1280x688, maximized),
+        // before it reads the request, then the request, (1280x720,
+        // maximized + fullscreen). Native: FULLSCREEN never leaves the
+        // property once it is in
+        let mut c = Configures::at_map(&[4, 5]);
+        c.request_unread(ADD, 6);
+        assert_eq!(c.state(), (true, true, true));
+        assert_eq!(c.configure(true, false), NONE);
+        assert_eq!(
+            c.state(),
+            (true, true, true),
+            "the maximise's answer predates it"
+        );
+        c.read();
+        assert_eq!(c.configure(true, true), NONE);
+        assert_eq!(c.state(), (true, true, true));
+        assert_eq!(c.answers, Answers::default());
+        // later configures are the compositor's: it leaves fullscreen
+        assert_eq!(c.configure(true, false), NONE);
+        assert_eq!(c.state(), (true, true, false));
+        // without the mark, that first configure changed the maximised state
+        // and took fullscreen away for one write (what S-A measured)
+        let mut c = Configures::at_map(&[4, 5]);
+        c.request(ADD, 6);
+        c.configure(true, false);
+        assert_eq!(c.state(), (true, true, false), "the flap the mark prevents");
+
+        // the run-time case (`rtmf`): a normal window asks for a maximise and
+        // a fullscreen back to back; the maximise is answered first
+        let mut c = Configures::at_map(&[]);
+        assert_eq!(c.configure(false, false), NONE);
+        c.request(ADD, 4);
+        assert_eq!(
+            c.state(),
+            (false, false, false),
+            "a maximise waits for the compositor"
+        );
+        c.request_unread(ADD, 6);
+        assert_eq!(c.configure(true, false), NONE);
+        assert_eq!(c.state(), (true, true, true));
+        c.read();
+        assert_eq!(c.configure(true, true), NONE);
+        assert_eq!(c.state(), (true, true, true));
+
+        // leaving fullscreen: a configure sent before the request was read
+        // (a restore the desktop made meanwhile) does not bring FULLSCREEN
+        // back
+        let mut c = Configures::at_map(&[]);
+        c.configure(true, true);
+        assert_eq!(c.state(), (true, true, true));
+        c.request_unread(0, 6);
+        assert_eq!(c.state(), (true, true, false));
+        assert_eq!(c.configure(false, true), NONE);
+        assert_eq!(c.state(), (false, false, false));
+        c.read();
+        assert_eq!(c.configure(false, false), NONE);
+        assert_eq!(c.state(), (false, false, false));
+
+        // two requests not read yet (in and out again): held until both are
+        let mut c = Configures::at_map(&[4, 5]);
+        c.request_unread(ADD, 6);
+        c.request_unread(0, 6);
+        assert_eq!(c.configure(true, false), NONE);
+        assert_eq!(c.state(), (true, true, false));
+        c.read();
+        c.read();
+        // the compositor's own changes after that are taken
+        assert_eq!(c.configure(true, true), NONE);
+        assert_eq!(c.state(), (true, true, true));
     }
 
     #[test]

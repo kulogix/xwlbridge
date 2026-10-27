@@ -120,6 +120,9 @@ mod propnotify;
 mod registry;
 // and the rules of mutter's that the shown windows' surfaces keep.
 mod surfaces;
+// Tests of the wiring: this module's state on a real X server and a fake mutter.
+#[cfg(test)]
+mod testbed;
 
 /// The master device the desktop's input on shown windows (or a proxy's)
 /// goes through.
@@ -580,6 +583,14 @@ struct DragMark {
     drag: u64,
     origin: usize,
 }
+
+/// A `wl_display.sync` sent right before a fullscreen request of shown
+/// window `.0` (its user data), as a barrier: requests are handled and
+/// events delivered in order (wl_display.sync), so every configure that
+/// comes before its `done` was sent before the compositor read the request
+/// (`Shown::fullscreen_due`), whatever and whenever the compositor answers.
+#[derive(Clone, Copy, Debug)]
+struct FullscreenMark(Window);
 
 /// A held self-drag of a synced toplevel (`begin_move`): the window, its
 /// number (for its frame callbacks), whether wl_pointer drives it (else a
@@ -1607,6 +1618,12 @@ struct Shown {
     /// still to be answered, each request by its own configure
     /// (`wmstate::configured`).
     answers: wmstate::Answers,
+    /// The client's fullscreen requests (accepted at once, as mutter's are)
+    /// that the compositor has not read yet: a `wl_display.sync` sent right
+    /// before each ([`FullscreenMark`]), until its `done`. A configure that
+    /// comes meanwhile was sent before the compositor had the request, so it
+    /// does not undo it (`wmstate::configured`).
+    fullscreen_due: Vec<wl_callback::WlCallback>,
     /// The first frame waits for the X window to have the size the
     /// compositor's first configure gave it (a window that opens maximised
     /// or fullscreen), so the desktop never shows the client's own size
@@ -2103,10 +2120,9 @@ struct State {
     atoms: Atoms,
     resource_mask: u32,
     compositor: Option<wl_compositor::WlCompositor>,
-    /// The compositor announces `gtk_shell1`: it is mutter (or a fork).
-    gtk_shell: bool,
-    /// Every wl_surface of ours is numbered at least this (`surfaces`; 0: any).
-    surface_floor: u32,
+    /// How our wl_surfaces are made: each one through it, above the floor
+    /// the compositor's globals call for (`surfaces`).
+    surfaces: surfaces::Surfaces,
     subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     wm_base: Option<xdg_wm_base::XdgWmBase>,
@@ -2184,9 +2200,10 @@ struct State {
     /// Toplevels the compositor asked to close.
     close: Vec<Window>,
     /// The compositor's xdg_toplevel configures, in the order they came:
-    /// (window, size in X pixels, states). The root's (`-showscreen`) is the
+    /// (window, size in X pixels, states, sent before the compositor read a
+    /// fullscreen request of the client's). The root's (`-showscreen`) is the
     /// size the screen is shown at; its states mean nothing.
-    configures: Vec<(Window, i32, i32, TopStates)>,
+    configures: Vec<(Window, i32, i32, TopStates, bool)>,
     /// Popups the compositor dismissed.
     popup_done: Vec<Window>,
     /// Pointer-lock state changes: (window, locked).
@@ -2312,19 +2329,26 @@ struct State {
     qh: QueueHandle<State>,
 }
 
+/// The reverse thread's state on its X connection `x` (screen `screen` of the
+/// engine display `display`), with the reverse master `devs`; `qh` is the
+/// queue the compositor's globals are announced on (its registry is asked for
+/// already) and `ping_qh` the ping thread's. The X server's extensions are
+/// checked and the root's events selected here; the globals come with the
+/// queue's first roundtrips (`run`).
 #[allow(clippy::too_many_arguments)]
-fn run(
+fn new_state(
+    x: RustConnection,
+    screen: usize,
+    qh: QueueHandle<State>,
+    ping_qh: QueueHandle<Pinger>,
     display: u32,
     devs: Devices,
-    auth: &Auth,
-    screen_mode: bool,
+    xauthority: std::path::PathBuf,
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
     report_group: Box<dyn Fn(u32) + Send>,
-) -> Result<(), AnyError> {
-    let (x, screen) = super::connect(display, auth)?;
-    CONNECTION_BASE.store(x.setup().resource_id_base, Ordering::Relaxed);
+) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
     let s = &x.setup().roots[screen];
     let (root, sw, sh) = (s.root, s.width_in_pixels, s.height_in_pixels);
@@ -2396,15 +2420,8 @@ fn run(
     };
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
-    let keymaps = keymap::Keymaps::new(&x, auth.file.clone());
-
-    let wl = WlConnection::connect_to_env()
-        .map_err(|e| format!("no Wayland display to show windows on: {e}"))?;
-    let mut queue: EventQueue<State> = wl.new_event_queue();
-    let qh = queue.handle();
-    let ping_qh = spawn_pinger(&wl);
-    wl.display().get_registry(&qh, ());
-    let mut state = State {
+    let keymaps = keymap::Keymaps::new(&x, xauthority);
+    Ok(State {
         x,
         root,
         screen: (sw, sh),
@@ -2413,8 +2430,9 @@ fn run(
         atoms,
         resource_mask,
         compositor: None,
-        gtk_shell: false,
-        surface_floor: 0,
+        surfaces: surfaces::Surfaces::new(
+            std::env::var("XWLBRIDGE_SURFACE_ID_FLOOR").ok().as_deref(),
+        ),
         subcompositor: None,
         shm: None,
         wm_base: None,
@@ -2513,8 +2531,43 @@ fn run(
         settings_origin: None,
         #[cfg(feature = "gnome")]
         settings_rx: None,
-        qh: qh.clone(),
-    };
+        qh,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run(
+    display: u32,
+    devs: Devices,
+    auth: &Auth,
+    screen_mode: bool,
+    decorations: bool,
+    windowbuttons: Option<String>,
+    hidpi: bool,
+    report_group: Box<dyn Fn(u32) + Send>,
+) -> Result<(), AnyError> {
+    let (x, screen) = super::connect(display, auth)?;
+    CONNECTION_BASE.store(x.setup().resource_id_base, Ordering::Relaxed);
+    let wl = WlConnection::connect_to_env()
+        .map_err(|e| format!("no Wayland display to show windows on: {e}"))?;
+    let mut queue: EventQueue<State> = wl.new_event_queue();
+    let qh = queue.handle();
+    let ping_qh = spawn_pinger(&wl);
+    wl.display().get_registry(&qh, ());
+    let mut state = new_state(
+        x,
+        screen,
+        qh.clone(),
+        ping_qh,
+        display,
+        devs,
+        auth.file.clone(),
+        decorations,
+        windowbuttons,
+        hidpi,
+        report_group,
+    )?;
+    let root = state.root;
     queue.roundtrip(&mut state)?;
     queue.roundtrip(&mut state)?;
     if state.compositor.is_none() || state.shm.is_none() || state.wm_base.is_none() {
@@ -2523,14 +2576,10 @@ fn run(
         );
     }
     // mutter may hand a new surface of ours to its own Xwayland (`surfaces`)
-    state.surface_floor = surfaces::surface_floor(
-        state.gtk_shell,
-        std::env::var("XWLBRIDGE_SURFACE_ID_FLOOR").ok().as_deref(),
-    );
-    if state.surface_floor > 0 {
+    if state.surfaces.floor() > 0 {
         crate::vlog!(
             "-showwindows: our surfaces are numbered from {} (mutter's Xwayland surface association)",
-            state.surface_floor
+            state.surfaces.floor()
         );
     }
     crate::log!(
@@ -2572,7 +2621,7 @@ fn run(
     if let Some(c) = state.compositor.as_ref() {
         // user data 0: no window's (the pointer ignores it)
         let none: Window = 0;
-        let surface = surfaces::create_surface(c, &qh, none, state.surface_floor);
+        let surface = state.surfaces.create(c, &qh, none);
         state.cursor = Some(CursorImage {
             surface,
             buffer: None,
@@ -2803,8 +2852,7 @@ impl State {
     ) -> Option<Chrome> {
         let sub = self.subcompositor.as_ref()?;
         let compositor = self.compositor.as_ref()?;
-        let surface =
-            surfaces::create_surface(compositor, qh, Target::Header(w), self.surface_floor);
+        let surface = self.surfaces.create(compositor, qh, Target::Header(w));
         let subsurface = sub.get_subsurface(&surface, parent, qh, ());
         subsurface.set_position(0, 0);
         // the header repaints on its own (title, focus, settings), so its
@@ -2837,8 +2885,7 @@ impl State {
         // SHADOW_PAD px outside the window geometry, which is visual only
         // (empty input region), exactly where GNOME clips pointer input.  It
         // is painted once per size/focus/scheme change, never per frame.
-        let shadow_surface =
-            surfaces::create_surface(compositor, qh, Target::Shadow(w), self.surface_floor);
+        let shadow_surface = self.surfaces.create(compositor, qh, Target::Shadow(w));
         let shadow_subsurface = sub.get_subsurface(&shadow_surface, parent, qh, ());
         shadow_subsurface.set_position(-decor::SHADOW_PAD, -decor::SHADOW_PAD);
         shadow_subsurface.set_desync();
@@ -3741,7 +3788,7 @@ impl State {
         }
         let compositor = self.compositor.clone().expect("checked at start");
         let wm_base = self.wm_base.clone().expect("checked at start");
-        let surface = surfaces::create_surface(&compositor, qh, w, self.surface_floor);
+        let surface = self.surfaces.create(&compositor, qh, w);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
         let toplevel = xdg_surface.get_toplevel(qh, w);
         let viewport = self
@@ -3944,6 +3991,7 @@ impl State {
             wm: wmstate::mapped(pre_map),
             property: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
+            fullscreen_due: Vec::new(),
             first_size: false,
             own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
             resized: None,
@@ -4363,7 +4411,7 @@ impl State {
         // the desktop is clipped instead of misplaced.
         positioner.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::empty());
         let compositor = self.compositor.as_ref().expect("checked at start");
-        let surface = surfaces::create_surface(compositor, qh, w, self.surface_floor);
+        let surface = self.surfaces.create(compositor, qh, w);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
         let popup = xdg_surface.get_popup(Some(&p.xdg_surface), &positioner, qh, w);
         positioner.destroy();
@@ -4429,6 +4477,7 @@ impl State {
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
+                fullscreen_due: Vec::new(),
                 first_size: false,
                 own_size: None,
                 resized: None,
@@ -4836,13 +4885,13 @@ impl State {
         // with its own states, then those states. One batch can hold a
         // maximise and the restore right after it (a client that asked for
         // both at once), and a size means something only in its own state.
-        for (w, width, height, st) in std::mem::take(&mut self.configures) {
+        for (w, width, height, st, before) in std::mem::take(&mut self.configures) {
             if w == self.root {
                 self.rescale(width, height);
                 continue;
             }
             self.configure_size(w, width, height, st);
-            self.configure_states(w, st, qh);
+            self.configure_states(w, st, before, qh);
         }
         for w in std::mem::take(&mut self.popup_done) {
             crate::log!("-showwindows: the desktop dismissed popup {w:#x}");
@@ -5047,7 +5096,13 @@ impl State {
 
     /// The states of one xdg_toplevel configure of shown toplevel `w`, after
     /// its size (`configure_size`).
-    fn configure_states(&mut self, w: Window, st: TopStates, qh: &QueueHandle<State>) {
+    fn configure_states(
+        &mut self,
+        w: Window,
+        st: TopStates,
+        before_request: bool,
+        qh: &QueueHandle<State>,
+    ) {
         let TopStates {
             maximized,
             fullscreen,
@@ -5139,9 +5194,19 @@ impl State {
             }
         }
         // the window manager's state follows the compositor's; each request
-        // asked at map is answered by its own configure
+        // asked at map is answered by its own configure, and a configure sent
+        // before the compositor read a fullscreen request does not undo it
         let refused = self.windows.get_mut(&w).map_or_else(Default::default, |s| {
-            wmstate::configured(&mut s.wm, &mut s.answers, changed, maximized, fullscreen)
+            wmstate::configured(
+                &mut s.wm,
+                &mut s.answers,
+                wmstate::Configure {
+                    changed,
+                    maximized,
+                    fullscreen,
+                    before_request,
+                },
+            )
         });
         if refused.maximize || refused.fullscreen {
             crate::log!(
@@ -5844,7 +5909,7 @@ impl State {
             let Some(subcompositor) = self.subcompositor.as_ref() else {
                 return;
             };
-            let child = surfaces::create_surface(compositor, qh, w, self.surface_floor);
+            let child = self.surfaces.create(compositor, qh, w);
             let subsurface = subcompositor.get_subsurface(&child, &parent, qh, ());
             if sync {
                 subsurface.set_sync();
@@ -8183,7 +8248,7 @@ impl State {
         });
         let compositor = self.compositor.as_ref().expect("checked at start");
         let wm_base = self.wm_base.as_ref().expect("checked at start");
-        let surface = surfaces::create_surface(compositor, qh, self.root, self.surface_floor);
+        let surface = self.surfaces.create(compositor, qh, self.root);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, self.root);
         let toplevel = xdg_surface.get_toplevel(qh, self.root);
         self.tag(&toplevel, self.root);
@@ -8234,6 +8299,7 @@ impl State {
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
+                fullscreen_due: Vec::new(),
                 first_size: false,
                 own_size: None,
                 resized: None,
@@ -8811,9 +8877,15 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                 // keeps an X window from shrinking by S each time.
                 let (width, height) =
                     winsync::Space::new(state.scale()).configure_size(width, height);
+                // sent before the compositor read a fullscreen request of
+                // the client's (`Shown::fullscreen_due`)
+                let before = state
+                    .windows
+                    .get(w)
+                    .is_some_and(|s| !s.fullscreen_due.is_empty());
                 state
                     .configures
-                    .push((*w, width, height, toplevel_states(&states)));
+                    .push((*w, width, height, toplevel_states(&states), before));
             }
             _ => {}
         }
@@ -8957,6 +9029,25 @@ impl Dispatch<wl_callback::WlCallback, DragMark> for State {
             && let Some(d) = state.drag.as_mut().filter(|d| d.id == data.drag)
         {
             d.pointer.laid_out(data.origin);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, FullscreenMark> for State {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        mark: &FullscreenMark,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        // the compositor has read the fullscreen request sent after it (a
+        // window shown again since has marks of its own)
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(s) = state.windows.get_mut(&mark.0)
+        {
+            s.fullscreen_due.retain(|c| c != callback);
         }
     }
 }

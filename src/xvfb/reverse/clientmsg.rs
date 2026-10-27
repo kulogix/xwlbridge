@@ -1,10 +1,11 @@
 //! A client's requests to the window manager: the ClientMessage events
 //! sent to the root (EWMH and ICCCM), for shown windows.
 
+use wayland_client::{Connection as WlConnection, Proxy as _};
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _};
 
-use super::{Role, State, wmstate};
+use super::{FullscreenMark, Role, State, wmstate};
 
 impl State {
     /// A client's request to the window manager: `_NET_WM_STATE` (as
@@ -41,7 +42,16 @@ impl State {
             // mutter does not know
             let mut wm = s.wm;
             let asks = wmstate::request(&mut wm, d[0], d[1], d[2], &a.state());
+            let mut mark = None;
             if let Some(on) = asks.fullscreen {
+                // the compositor's configures sent before it reads this
+                // request still say the state before it: a sync right before
+                // it marks where it is read (`Shown::fullscreen_due`)
+                mark = t.backend().upgrade().map(|b| {
+                    WlConnection::from_backend(b)
+                        .display()
+                        .sync(&self.qh, FullscreenMark(e.window))
+                });
                 if on {
                     t.set_fullscreen(None);
                 } else {
@@ -80,6 +90,7 @@ impl State {
                 // a request of its own: the state it names is no longer
                 // what was asked at map (`wmstate::Answers::superseded`)
                 s.answers.superseded(&asks);
+                s.fullscreen_due.extend(mark);
             }
             if asks.attention {
                 // told again even when it was (mutter decides afresh)

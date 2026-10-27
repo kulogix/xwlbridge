@@ -23,13 +23,14 @@
 //!
 //! The core keyboard keeps the agent's map (the active layout alone, `kbdstate` tells the backend which): the
 //! forward path is unchanged. Under `-reverseinput` without `-showwindows` there is no reverse thread, and the agent
-//! loads the core keyboard's keymap onto the reverse keyboards with [`load`] too (`Agent::upload_keymap`).
+//! does the same on the reverse keyboards ([`ReverseInput`]): the desktop's whole keymap with [`load`], and its
+//! active layout as their locked group, which it knows from the backend.
 
 use std::borrow::Cow;
 use std::io::IoSlice;
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use x11rb::connection::RequestConnection as _;
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
@@ -37,7 +38,7 @@ use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use super::State;
-use crate::bridge::xkbdesc::{component_name, one_layout};
+use crate::bridge::xkbdesc::component_name;
 use crate::xvfb::AnyError;
 
 /// The longest keymap the compositor may hand us (libxkbcommon's are about 60 KB; more than this is not a keymap).
@@ -125,29 +126,6 @@ impl Plan {
         }
     }
 
-    /// The keymap the agent uploads to the core keyboard (`Agent::upload_keymap`): only the compositor's active
-    /// layout `group` (from 0) when `text` names its components, else the text as it is, every layout in it.
-    pub fn active_layout(text: &str, group: u32) -> Plan {
-        match Components::of(text) {
-            Some(c) => {
-                let c = Components {
-                    symbols: one_layout(&c.symbols, group),
-                    ..c
-                };
-                Plan {
-                    symbols: Some(c.symbols.clone()),
-                    by_name: Some(c.clone()).filter(Components::by_name),
-                    sources: vec![Source::Include(c.source())],
-                }
-            }
-            None => Plan {
-                symbols: None,
-                by_name: None,
-                sources: vec![Source::Text(text.to_owned())],
-            },
-        }
-    }
-
     /// What the log calls it.
     pub fn describe(&self) -> &str {
         self.symbols
@@ -205,6 +183,157 @@ pub(crate) fn load(
         }
     }
     Err(failed.join("; ").into())
+}
+
+/// The first wait before [`ReverseInput`] tries again after a failure, doubled at each one after it up to
+/// [`RETRY_MAX`] (the agent's back-off for the core keyboard's upload).
+const RETRY: Duration = Duration::from_secs(2);
+const RETRY_MAX: Duration = Duration::from_secs(60);
+
+/// `-reverseinput` without `-showwindows` (the agent's): the desktop's keymap on the reverse keyboards, as GNOME's own
+/// Xwayland holds it. The accessibility proxy (tools/x11-a11y-proxy) makes the reverse master the ClientPointer of
+/// every client it types into, so that client reads its keys with the reverse master's keymap, and it gets the
+/// person's keys as the keycodes GNOME read them with.
+///
+/// Xwayland holds every layout of the keymap (the set's input sources, plus the locale's layout GNOME adds, `us` for
+/// C and en_US), with the active one as the locked group: under a non-Latin source (ru) a client still finds the
+/// Latin layout's c and v for Ctrl+C and Ctrl+V (GTK 3 and Qt look in the keymap's other layouts). So the reverse
+/// keyboards get the whole keymap ([`Plan::of`], loaded again only when it changes), and the layout the backend
+/// says is active (`Server::keymap_group`) as their locked group, a switch being one XkbLatchLockState, as on
+/// Xwayland, where a switch changes only the group (`kbdstate::lock_group`; the modifiers are left alone). The core
+/// keyboard keeps the active layout alone (the forward path).
+///
+/// This is apart from the core keyboard's upload, with a back-off of its own: a failure here neither holds back the
+/// forward path's table nor uploads the core keyboard's keymap again.
+#[derive(Debug, Default)]
+pub(crate) struct ReverseInput {
+    /// The keymap text the reverse keyboards hold, whole.
+    loaded: Option<String>,
+    /// The layout locked on them since that load.
+    group: Option<u32>,
+    /// After a failure: when to try again, and the wait used.
+    retry: Option<(Instant, Duration)>,
+    /// A failure was warned about since the last success (the next ones are told with -verbose only).
+    warned: bool,
+}
+
+/// What [`ReverseInput`] does next.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// The desktop's keymap onto the reverse keyboards.
+    Load,
+    /// Its layout (mutter's index) as their locked group.
+    Lock(u32),
+}
+
+impl ReverseInput {
+    /// What is due for the desktop's keymap `text` with its layout `group` active, at `now`: nothing while a retry
+    /// waits, else a load of a keymap the keyboards do not hold, then the group's lock.
+    pub fn due(&self, text: &str, group: u32, now: Instant) -> Option<Step> {
+        if self.retry.is_some_and(|(at, _)| now < at) {
+            return None;
+        }
+        if self.loaded.as_deref() != Some(text) {
+            return Some(Step::Load);
+        }
+        (self.group != Some(group)).then_some(Step::Lock(group))
+    }
+
+    /// The keyboards hold `text` now (a load resets their group: it is locked again).
+    pub fn loaded(&mut self, text: &str) {
+        self.loaded = Some(text.to_owned());
+        self.group = None;
+        (self.retry, self.warned) = (None, false);
+    }
+
+    /// Layout `group` is locked on them now.
+    pub fn locked(&mut self, group: u32) {
+        self.group = Some(group);
+        (self.retry, self.warned) = (None, false);
+    }
+
+    /// The step failed at `now`: it is tried again after the back-off. Whether this is the first failure since the
+    /// last success (warn about it).
+    pub fn failed(&mut self, now: Instant) -> bool {
+        let wait = self.retry.map_or(RETRY, |(_, d)| (d * 2).min(RETRY_MAX));
+        self.retry = Some((now + wait, wait));
+        !std::mem::replace(&mut self.warned, true)
+    }
+
+    /// Does what is due on the reverse master keyboard `master` and the keyboards attached to it, over the agent's
+    /// connection `x` (XKB on) to display `display` (xkbcomp with the engine's authority file `xauthority`): a load,
+    /// then the lock it calls for.
+    pub fn sync(
+        &mut self,
+        x: &RustConnection,
+        display: u32,
+        xauthority: &Path,
+        master: u16,
+        text: &str,
+        group: u32,
+    ) {
+        for _ in 0..2 {
+            match self.due(text, group, Instant::now()) {
+                None => return,
+                Some(Step::Load) => {
+                    let plan = Plan::of(text);
+                    let t0 = Instant::now();
+                    let loaded = keyboards_of(x, master).and_then(|keyboards| {
+                        let mut ways = Vec::new();
+                        for &k in &keyboards {
+                            ways.push(load(x, display, xauthority, k, &plan, "-reverseinput")?);
+                        }
+                        ways.dedup();
+                        Ok((keyboards, ways))
+                    });
+                    match loaded {
+                        Ok((keyboards, ways)) => {
+                            crate::log!(
+                                "xvfb: -reverseinput: loaded the desktop's keymap ({}) into the reverse keyboards \
+                                 {keyboards:?} ({}, {} ms)",
+                                plan.describe(),
+                                ways.join(", "),
+                                t0.elapsed().as_millis()
+                            );
+                            self.loaded(text);
+                        }
+                        Err(e) => {
+                            if self.failed(Instant::now()) {
+                                crate::warning!(
+                                    "xvfb: -reverseinput: can't load the desktop's keymap ({}) onto the reverse \
+                                     keyboards, so what the proxy types may come out in another layout (retrying): {e}",
+                                    plan.describe()
+                                );
+                            } else {
+                                crate::vlog!("xvfb: -reverseinput: keymap load failed again: {e}");
+                            }
+                            return;
+                        }
+                    }
+                }
+                Some(Step::Lock(g)) => match super::kbdstate::lock_group(x, master, g) {
+                    Ok(()) => {
+                        crate::log!(
+                            "xvfb: -reverseinput: keyboard layout {g} of the desktop's keymap is active on the \
+                             reverse keyboards"
+                        );
+                        self.locked(g);
+                    }
+                    Err(e) => {
+                        if self.failed(Instant::now()) {
+                            crate::warning!(
+                                "xvfb: -reverseinput: can't make layout {g} of the desktop's keymap the reverse \
+                                 keyboards' (retrying): {e}"
+                            );
+                        } else {
+                            crate::vlog!("xvfb: -reverseinput: layout lock failed again: {e}");
+                        }
+                        return;
+                    }
+                },
+            }
+        }
+    }
 }
 
 /// How many key types keyboard `kbd` (or `xkb::ID::USE_CORE_KBD`) holds now, or 0 if that can't be read.
@@ -569,32 +698,53 @@ pub(super) mod tests {
         assert_eq!(plan.by_name, None);
         assert_eq!(plan.sources, [Source::Text(text.to_owned())]);
         assert_eq!(plan.describe(), "a keymap without component names");
-        // the agent's (-reverseinput): the same, every layout in it (none can be picked out)
-        assert_eq!(Plan::active_layout(text, 1), plan);
     }
 
     #[test]
-    fn the_agents_keymap_for_the_reverse_keyboards_is_the_core_keyboards() {
-        // -reverseinput: the active layout alone, as `Agent::upload_keymap` puts on the core keyboard
-        let text = keymap("pc_us_de_2_inet(evdev)");
-        let plan = Plan::active_layout(&text, 1);
-        let c = Components {
-            symbols: "pc+de+inet(evdev)".into(),
-            ..Components::of(&text).unwrap()
-        };
-        assert_eq!(plan.by_name, Some(c.clone()));
-        assert_eq!(plan.sources, [Source::Include(c.source())]);
+    fn reverse_input_loads_the_whole_keymap_then_locks_its_layout_and_retries_on_its_own() {
+        // -reverseinput: GNOME's [us, ru] keymap with its locale's us (`pc+us+ru:2+us:3`), as Xwayland holds it
+        let text = keymap("pc_us_ru_2_us_3_inet(evdev)");
+        let t0 = Instant::now();
+        let mut r = ReverseInput::default();
+        assert_eq!(r.due(&text, 1, t0), Some(Step::Load));
         assert_eq!(
-            plan.sources,
-            [Source::Include(
-                crate::xvfb::include_keymap(&text, 1).unwrap()
-            )]
+            Plan::of(&text).describe(),
+            "pc+us+ru:2+us:3+inet(evdev)",
+            "every layout"
         );
-        assert_eq!(plan.describe(), "pc+de+inet(evdev)");
+        r.loaded(&text);
+        assert_eq!(r.due(&text, 1, t0), Some(Step::Lock(1)));
+        r.locked(1);
+        assert_eq!(r.due(&text, 1, t0), None);
+        // a switch (Super+Space) is a lock, not a load
+        assert_eq!(r.due(&text, 0, t0), Some(Step::Lock(0)));
+        r.locked(0);
+        // a new set of input sources is a load, and its layout is locked after it
+        let other = keymap("pc_de_us_2_inet(evdev)");
+        assert_eq!(r.due(&other, 0, t0), Some(Step::Load));
+        // it fails: warned once, then tried again after 2 s, 4 s, ... 60 s, quietly; the core keyboard's upload
+        // is not this job's (the agent keeps its own generation and back-off)
+        assert!(r.failed(t0), "the first failure is told");
+        assert_eq!(r.due(&other, 0, t0 + Duration::from_millis(1999)), None);
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(r.due(&other, 0, t1), Some(Step::Load));
+        assert!(!r.failed(t1), "and the next ones quietly");
+        assert_eq!(r.due(&other, 0, t1 + Duration::from_millis(3999)), None);
+        let mut t = t1 + Duration::from_secs(4);
+        assert_eq!(r.due(&other, 0, t), Some(Step::Load));
+        for _ in 0..10 {
+            r.failed(t);
+            t += Duration::from_secs(60);
+        }
         assert_eq!(
-            Plan::active_layout(&text, 0).describe(),
-            "pc+us+inet(evdev)"
+            r.retry.map(|(_, d)| d),
+            Some(Duration::from_secs(60)),
+            "at most a minute"
         );
+        // it works: no wait left, and a failure after it is told again
+        r.loaded(&other);
+        assert_eq!(r.due(&other, 0, t), Some(Step::Lock(0)));
+        assert!(r.failed(t));
     }
 
     #[test]
@@ -950,7 +1100,8 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_real_x_server_gives_the_reverse_keyboards_the_core_keyboards_keymap_for_reverseinput() {
+    fn a_real_x_server_gives_the_reverse_keyboards_the_desktops_keymap_and_layout_for_reverseinput()
+    {
         let Some(bed) = Bed::new() else {
             eprintln!("skipped: no Xvfb here");
             return;
@@ -972,21 +1123,71 @@ pub(super) mod tests {
         assert_eq!(symbols_of(&bed.agent, bed.core), "pc+de+inet(evdev)");
         // before: the reverse keyboards keep the X server's default, so AltGr is Alt there (Mod1, not Mod5)
         assert_eq!(keysym(&bed.shown, KEY_Y), XK_Y);
-        // the agent's load under -reverseinput: the same keymap, by name
-        let plan = Plan::active_layout(XKBCOMMON_1_13_DE, 0);
-        let keyboards = keyboards_of(&bed.agent, *bed.keyboards.last().unwrap()).unwrap();
-        assert_eq!(keyboards, bed.keyboards);
-        for &k in &keyboards {
-            let way = load(&bed.agent, bed.display, missing, k, &plan, "-reverseinput").unwrap();
-            assert_eq!(way, "by component names");
-            assert_eq!(symbols_of(&bed.agent, k), "pc+de+inet(evdev)");
+        // the agent's work under -reverseinput: the desktop's keymap whole (de and the locale's us), as GNOME's
+        // Xwayland holds it, and de, its active layout, as the group
+        let master = *bed.keyboards.last().unwrap();
+        let mut r = ReverseInput::default();
+        r.sync(
+            &bed.agent,
+            bed.display,
+            missing,
+            master,
+            XKBCOMMON_1_13_DE,
+            0,
+        );
+        assert_eq!(r.due(XKBCOMMON_1_13_DE, 0, Instant::now()), None);
+        for &k in &bed.keyboards {
+            assert_eq!(symbols_of(&bed.agent, k), "pc+de+us:2+inet(evdev)");
         }
-        // a client the proxy types into (on the reverse master) reads German keys, AltGr+Q is @ (level 3: Mod5)
+        // a client the proxy types into (on the reverse master) reads German keys, AltGr+Q is @ (level 3: Mod5),
+        // and the locale's us is its second layout (y on the Z key's place: Latin shortcuts under any source)
         assert_eq!(keysym(&bed.shown, KEY_Y), XK_Z);
+        assert_eq!(keysym_at(&bed.shown, KEY_Y, 2), XK_Y);
         assert_eq!(keysym_at(&bed.shown, KEY_Q, 4), 0x40);
         let pressed = bed.type_keys(&[KEY_ALTGR, KEY_Q]);
         assert_eq!(pressed, [(KEY_ALTGR, 0), (KEY_Q, 0x80)]);
+        // the core keyboard keeps the active layout alone
         assert_eq!(keysym(&bed.plain, KEY_Y), XK_Z);
+        assert_eq!(symbols_of(&bed.agent, bed.core), "pc+de+inet(evdev)");
+        // the desktop switches to its layout 1 (us): the group is locked, nothing is loaded again, and the
+        // proxy's keys come in group 1 (the event's state, bits 13-14, for a client that says it uses XKB, as
+        // Xlib's do), its modifiers untouched
+        bed.shown.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        r.sync(
+            &bed.agent,
+            bed.display,
+            missing,
+            master,
+            XKBCOMMON_1_13_DE,
+            1,
+        );
+        let state = bed.agent.xkb_get_state(master).unwrap().reply().unwrap();
+        assert_eq!(
+            (u8::from(state.locked_group), u16::from(state.locked_mods)),
+            (1, 0)
+        );
+        let (kc, state) = bed.type_key_state(KEY_Y);
+        assert_eq!((kc, (state >> 13) & 3), (KEY_Y, 1), "{state:#x}");
+        r.sync(
+            &bed.agent,
+            bed.display,
+            missing,
+            master,
+            XKBCOMMON_1_13_DE,
+            0,
+        );
+        let (_, state) = bed.type_key_state(KEY_Y);
+        assert_eq!(state & 0x6000, 0, "{state:#x}");
+        // a reverse master that is gone (a client removed it): the load fails, and is tried again on its own
+        // back-off
+        let mut gone = ReverseInput::default();
+        gone.sync(&bed.agent, bed.display, missing, 250, XKBCOMMON_1_13_DE, 0);
+        let now = Instant::now();
+        assert_eq!(gone.due(XKBCOMMON_1_13_DE, 0, now), None);
+        assert_eq!(
+            gone.due(XKBCOMMON_1_13_DE, 0, now + Duration::from_secs(3)),
+            Some(Step::Load)
+        );
     }
 
     pub(in crate::xvfb::reverse) fn components(symbols: &str) -> Components {

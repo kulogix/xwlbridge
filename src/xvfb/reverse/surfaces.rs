@@ -3,7 +3,7 @@
 //! connection every shown window is on.
 //!
 //! 1. **No surface number GNOME's own Xwayland is about to use**
-//!    ([`create_surface`]). mutter matches an X window of its own Xwayland
+//!    ([`Surfaces`]). mutter matches an X window of its own Xwayland
 //!    with that window's `wl_surface` by the number in the window's
 //!    `WL_SURFACE_ID` message. When that X message is handled before
 //!    Xwayland's `wl_compositor.create_surface` is, the window waits in a
@@ -57,20 +57,73 @@ pub(super) const SURFACE_ID_FLOOR: u32 = 4096;
 /// below the floor is an object in both processes).
 const SURFACE_ID_FLOOR_MAX: u32 = 1 << 16;
 
-/// The surface number floor to use: [`SURFACE_ID_FLOOR`] on mutter (which
-/// announces `gtk_shell1`; mutter 50 has only Xwayland's `WL_SURFACE_ID`
-/// association), none elsewhere: compositors that give Xwayland
-/// `xwayland_shell_v1` (wlroots, KWin) pair its windows by a serial set on
-/// Xwayland's own surfaces, which no surface of another client can take.
-/// `XWLBRIDGE_SURFACE_ID_FLOOR` (a number up to 65536, 0 for none)
-/// overrides it, for measurements.
-pub(super) fn surface_floor(mutter: bool, env: Option<&str>) -> u32 {
-    let default = if mutter { SURFACE_ID_FLOOR } else { 0 };
-    match env.map(str::trim).filter(|v| !v.is_empty()) {
-        Some(v) => v
-            .parse()
-            .map_or(default, |f: u32| f.min(SURFACE_ID_FLOOR_MAX)),
-        None => default,
+/// How many surfaces [`create_surface`] makes at most before it gives one
+/// back below the floor (each one but the last was destroyed at once).
+const FLOOR_TRIES: u32 = 4;
+
+/// How the bridge's `wl_surface`s are made on this compositor (rule 1): each
+/// one by [`Surfaces::create`], numbered at least [`Surfaces::floor`]. No
+/// caller names the floor: it follows from the globals the compositor
+/// announces, each of which the registry tells [`Surfaces::global`], so a
+/// surface made anywhere (a window, a menu, a header, a shadow, the cursor, a
+/// game's presentation, `-showscreen`'s root) is above it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Surfaces {
+    /// The compositor announces `gtk_shell1`: it is mutter (or a fork).
+    mutter: bool,
+    /// The floor `XWLBRIDGE_SURFACE_ID_FLOOR` asks for, if it is set.
+    asked: Option<u32>,
+}
+
+impl Surfaces {
+    /// Before the compositor's globals are known; `env` is
+    /// `XWLBRIDGE_SURFACE_ID_FLOOR` (a number up to 65536, 0 for none), which
+    /// overrides what the globals say, for measurements. A value that is no
+    /// number is not taken.
+    pub(super) fn new(env: Option<&str>) -> Surfaces {
+        let asked = env
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|f| f.min(SURFACE_ID_FLOOR_MAX));
+        Surfaces {
+            mutter: false,
+            asked,
+        }
+    }
+
+    /// The compositor announced the global `interface` (every
+    /// `wl_registry.global` comes here, bound or not).
+    pub(super) fn global(&mut self, interface: &str) {
+        if interface == "gtk_shell1" {
+            self.mutter = true;
+        }
+    }
+
+    /// The lowest number a new surface of ours gets: [`SURFACE_ID_FLOOR`] on
+    /// mutter (which announces `gtk_shell1`; mutter 50 has only Xwayland's
+    /// `WL_SURFACE_ID` association), none elsewhere: compositors that give
+    /// Xwayland `xwayland_shell_v1` (wlroots, KWin) pair its windows by a
+    /// serial set on Xwayland's own surfaces, which no surface of another
+    /// client can take. `XWLBRIDGE_SURFACE_ID_FLOOR` overrides it.
+    pub(super) fn floor(&self) -> u32 {
+        self.asked
+            .unwrap_or(if self.mutter { SURFACE_ID_FLOOR } else { 0 })
+    }
+
+    /// A new `wl_surface` of ours on `compositor`, at least [`Self::floor`]
+    /// ([`create_surface`]).
+    pub(super) fn create<D, U>(
+        &self,
+        compositor: &wl_compositor::WlCompositor,
+        qh: &QueueHandle<D>,
+        data: U,
+    ) -> wl_surface::WlSurface
+    where
+        D: Dispatch<wl_surface::WlSurface, U> + Dispatch<wl_region::WlRegion, ()> + 'static,
+        U: Clone + Send + Sync + 'static,
+    {
+        create_surface(compositor, qh, data, self.floor(), || {})
     }
 }
 
@@ -82,20 +135,58 @@ pub(super) fn surface_floor(mutter: bool, env: Option<&str>) -> u32 {
 /// and the number), and the next one is tried; at or above the floor, every
 /// number below it is held, the probe is destroyed and the surface gets a
 /// number above it. Numbers freed below the floor later (a seat's keyboard
-/// made again) are filled the same way at the next surface, so every surface
-/// is above the floor, not only the first ones. The first surface on mutter
-/// makes the 4000-odd placeholders (about 48 KB of requests, once); every
-/// later one costs one region made and destroyed.
+/// made again) are filled the same way at the next surface. The first surface
+/// on mutter makes the 4000-odd placeholders (about 48 KB of requests, once);
+/// every later one costs one region made and destroyed.
+///
+/// The ping thread reads the same connection, and a `delete_id` it reads
+/// frees its number at once, so a number below the floor can come free
+/// between the probe and the surface (`between` stands for that moment, for
+/// the tests). A surface that got such a number is destroyed before it has a
+/// role (always a valid request) and another is made, so every surface is
+/// above the floor; after [`FLOOR_TRIES`] the last one is kept, with a
+/// warning.
 #[allow(clippy::disallowed_methods)] // the one place surfaces are made
-pub(super) fn create_surface<D, U>(
+fn create_surface<D, U>(
     compositor: &wl_compositor::WlCompositor,
     qh: &QueueHandle<D>,
     data: U,
     floor: u32,
+    mut between: impl FnMut(),
 ) -> wl_surface::WlSurface
 where
     D: Dispatch<wl_surface::WlSurface, U> + Dispatch<wl_region::WlRegion, ()> + 'static,
-    U: Send + Sync + 'static,
+    U: Clone + Send + Sync + 'static,
+{
+    let mut tries = 0;
+    loop {
+        hold_below(compositor, qh, floor);
+        between();
+        let surface = compositor.create_surface(qh, data.clone());
+        let id = surface.id().protocol_id();
+        tries += 1;
+        // (0: the connection is gone, nothing is sent any more)
+        if id >= floor || id == 0 {
+            return surface;
+        }
+        if tries == FLOOR_TRIES {
+            crate::warning!(
+                "-showwindows: a surface of ours is numbered {id}, below {floor}: mutter may give it to its own Xwayland"
+            );
+            return surface;
+        }
+        crate::vlog!(
+            "-showwindows: number {id} came free below {floor} as a surface was made: that surface is destroyed and another made"
+        );
+        surface.destroy();
+    }
+}
+
+/// Holds every free number below `floor` with an empty placeholder region
+/// (see [`create_surface`]).
+fn hold_below<D>(compositor: &wl_compositor::WlCompositor, qh: &QueueHandle<D>, floor: u32)
+where
+    D: Dispatch<wl_region::WlRegion, ()> + 'static,
 {
     for _ in 0..floor {
         let probe = compositor.create_region(qh, ());
@@ -109,7 +200,6 @@ where
         }
         // below the floor: kept for the connection's life (not destroyed)
     }
-    compositor.create_surface(qh, data)
 }
 
 /// Whether mutter keeps a popup at `popup` (x, y, width, height, in its
@@ -242,8 +332,11 @@ mod tests {
                                 .push(format!("wl_surface@{surface} already has a different role"));
                         }
                     }
-                    (o, 0) if self.objects.get(&o) == Some(&"wl_region") => {
-                        // wl_region.destroy: mutter frees the number
+                    (o, 0)
+                        if matches!(self.objects.get(&o), Some(&"wl_region" | &"wl_surface")) =>
+                    {
+                        // wl_region.destroy, wl_surface.destroy: mutter
+                        // frees the number
                         self.objects.remove(&o);
                         self.delete_id(o);
                     }
@@ -310,25 +403,37 @@ mod tests {
         qh: &QueueHandle<Client>,
         floor: u32,
     ) -> (wl_surface::WlSurface, xdg_surface::XdgSurface) {
-        let surface = create_surface(compositor, qh, (), floor);
+        let surface = create_surface(compositor, qh, (), floor, || {});
         let xdg = wm_base.get_xdg_surface(&surface, qh, ());
         (surface, xdg)
     }
 
     #[test]
     fn mutter_finds_the_floor_by_its_gtk_shell_and_the_variable_overrides_it() {
-        assert_eq!(surface_floor(true, None), SURFACE_ID_FLOOR);
-        assert_eq!(surface_floor(false, None), 0);
-        assert_eq!(surface_floor(true, Some("0")), 0);
-        assert_eq!(surface_floor(false, Some("64")), 64);
-        assert_eq!(surface_floor(true, Some(" ")), SURFACE_ID_FLOOR);
-        assert_eq!(surface_floor(true, Some("many")), SURFACE_ID_FLOOR);
-        assert_eq!(surface_floor(false, Some("-1")), 0);
-        // not a billion placeholders
+        // as the registry tells the globals, in any order
+        let seen = |env: Option<&str>, globals: &[&str]| {
+            let mut s = Surfaces::new(env);
+            for g in globals {
+                s.global(g);
+            }
+            s.floor()
+        };
+        let mutter = ["wl_compositor", "gtk_shell1", "xdg_wm_base"];
+        let other = ["wl_compositor", "xdg_wm_base", "xwayland_shell_v1"];
+        assert_eq!(seen(None, &mutter), SURFACE_ID_FLOOR);
         assert_eq!(
-            surface_floor(true, Some("1000000000")),
-            SURFACE_ID_FLOOR_MAX
+            seen(None, &["gtk_shell1", "wl_compositor"]),
+            SURFACE_ID_FLOOR
         );
+        assert_eq!(seen(None, &other), 0);
+        assert_eq!(seen(None, &[]), 0, "nothing heard yet");
+        assert_eq!(seen(Some("0"), &mutter), 0);
+        assert_eq!(seen(Some("64"), &other), 64);
+        assert_eq!(seen(Some(" "), &mutter), SURFACE_ID_FLOOR);
+        assert_eq!(seen(Some("many"), &mutter), SURFACE_ID_FLOOR);
+        assert_eq!(seen(Some("-1"), &other), 0);
+        // not a billion placeholders
+        assert_eq!(seen(Some("1000000000"), &mutter), SURFACE_ID_FLOOR_MAX);
     }
 
     #[test]
@@ -405,6 +510,64 @@ mod tests {
     }
 
     #[test]
+    fn a_number_freed_as_a_surface_is_made_is_not_the_surfaces() {
+        // the ping thread reads the connection too, and the delete_id it
+        // reads frees a number at once: one freed below the floor between
+        // the probe and the surface would be the surface's (`between`)
+        let floor = 64;
+        let (conn, mut queue, compositor, wm_base, mut mutter) = connect([]);
+        let qh = queue.handle();
+        let early = compositor.create_region(&qh, ());
+        let low = early.id().protocol_id();
+        let (_first, _x) = show(&compositor, &wm_base, &qh, floor);
+        early.destroy();
+        mutter.pump(&conn);
+        // GNOME's Xwayland waits on that number now; its delete_id is on
+        // the way, not read yet
+        mutter.waiting.insert(low);
+        let mut calls = 0;
+        let surface = create_surface(&compositor, &qh, (), floor, || {
+            calls += 1;
+            if calls == 1 {
+                receive(&conn, &mut queue);
+            }
+        });
+        assert!(calls >= 2, "made again");
+        assert!(
+            surface.id().protocol_id() >= floor,
+            "{:?} took the number freed in between",
+            surface.id()
+        );
+        let _xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+        mutter.pump(&conn);
+        assert_eq!(mutter.errors, Vec::<String>::new());
+        // the one that got it was made and destroyed with no role
+        assert!(mutter.taken.contains(&low));
+        assert_eq!(mutter.objects.get(&low), None);
+    }
+
+    #[test]
+    fn the_probe_leaves_no_region_behind() {
+        // after the first surface, each one costs a region made and
+        // destroyed: the regions mutter holds stay the placeholders
+        let floor = 64;
+        let (conn, mut queue, compositor, wm_base, mut mutter) = connect([]);
+        let qh = queue.handle();
+        let regions = |m: &Mutter| m.objects.values().filter(|k| **k == "wl_region").count();
+        let mut shown = vec![show(&compositor, &wm_base, &qh, floor)];
+        mutter.pump(&conn);
+        receive(&conn, &mut queue);
+        let held = regions(&mutter);
+        assert!(held > 0 && held < floor as usize, "{held} placeholders");
+        for _ in 0..10 {
+            shown.push(show(&compositor, &wm_base, &qh, floor));
+            mutter.pump(&conn);
+            receive(&conn, &mut queue);
+        }
+        assert_eq!(regions(&mutter), held);
+    }
+
+    #[test]
     fn a_dead_connection_makes_no_endless_placeholders() {
         let (client, server) = UnixStream::pair().unwrap();
         let conn = Connection::from_socket(client).unwrap();
@@ -417,7 +580,7 @@ mod tests {
         let _ = conn.flush();
         let _ = conn.prepare_read().map(|g| g.read());
         // returns (with an inert surface) instead of looping
-        let _ = create_surface(&compositor, &qh, (), SURFACE_ID_FLOOR);
+        let _ = create_surface(&compositor, &qh, (), SURFACE_ID_FLOOR, || {});
     }
 
     #[test]

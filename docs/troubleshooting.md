@@ -176,9 +176,15 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   keyboard data (`/usr/share/X11/xkb`) must be there. The core keyboard (the line `xvfb: uploaded the compositor
   keymap`) has no such fallback: a layout the X server's data lacks gives `xvfb: can't upload the compositor
   keymap` there, and engine-side tools type US.
-- `xvfb: -reverseinput: loaded the core keyboard's keymap (pc+de+inet(evdev)) into the reverse keyboards [11, 9]`:
+- `xvfb: -reverseinput: loaded the desktop's keymap (pc+de+us:2+inet(evdev)) into the reverse keyboards [11, 9]`:
   with `-reverseinput` and without `-showwindows`, the reverse master's keyboards, which the accessibility proxy
-  types through, get the core keyboard's keymap (the desktop's active layout) each time the core keyboard does.
+  types through, get the desktop's whole keymap (as GNOME's own Xwayland holds it), at the start and whenever it
+  changes; `xvfb: -reverseinput: keyboard layout 1 of the desktop's keymap is active on the reverse keyboards`
+  follows, and again at each input-source switch the GNOME backend hears of. `can't load the desktop's keymap ...
+  onto the reverse keyboards (retrying)` (and `can't make layout N ... the reverse keyboards'`) means what the proxy
+  types may come out in another layout until a retry works (after 2 s, then twice as long each time, up to a
+  minute; with `-verbose`, `keymap load failed again`); the core keyboard's own upload goes on as before. A
+  reverse master that a client removed fails every time: the bridge does not make it again.
 - `-showwindows: keyboard layout 1 of the desktop's keymap is active in shown windows`: GNOME switched input
   sources (a layout group of its keymap, counted from 0 in the keymap's order: `pc+us+de:2+...` has `de` as layout
   1), and shown windows type that layout now. Like GNOME's own Xwayland, the bridge hears of a switch, and of the

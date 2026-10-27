@@ -162,6 +162,37 @@ pub(super) fn apply(
     Ok(())
 }
 
+/// XkbLatchLockState that locks layout `index` (mutter's, as [`group`] takes it) as the group of `device` and
+/// changes nothing else: no modifier is affected. The agent's, under `-reverseinput` without `-showwindows`: it
+/// knows the desktop's active layout (`Server::keymap_group`) but not its locks.
+pub(super) fn group_lock(major: u8, device: u16, index: u32) -> [u8; 16] {
+    let mut r = latch_lock_state(
+        major,
+        device,
+        &LatchLock {
+            locks: 0,
+            group: group(index),
+            latches: None,
+        },
+    );
+    // affectModLocks: none
+    r[6] = 0;
+    r
+}
+
+/// Sends [`group_lock`] over `x` (XKB on) and waits for the X server's answer: a refused one would leave the
+/// reverse keyboards on another layout.
+pub(super) fn lock_group(x: &RustConnection, device: u16, index: u32) -> Result<(), AnyError> {
+    let major = x
+        .extension_information(xkb::X11_EXTENSION_NAME)?
+        .ok_or("no XKB")?
+        .major_opcode;
+    let request = group_lock(major, device, index);
+    x.send_request_without_reply(&[IoSlice::new(&request)], Vec::new())?
+        .check()?;
+    Ok(())
+}
+
 impl State {
     /// `wl_keyboard.modifiers`: the desktop's layout group and lock state go onto the reverse keyboards, as
     /// Xwayland puts them onto its seat keyboard and that keyboard's master.
@@ -296,6 +327,27 @@ mod tests {
         k.reset();
         assert!(k.report(0));
         assert!(!k.report(0));
+    }
+
+    #[test]
+    fn the_agents_group_lock_touches_no_modifier() {
+        // x11rb's request with the group locked and no modifier affected, byte for byte
+        for (index, g) in [(0, 0), (1, 1), (2, 2), (3, 3), (5, 1)] {
+            let theirs = xkb::LatchLockStateRequest {
+                device_spec: 9,
+                affect_mod_locks: 0u8.into(),
+                mod_locks: 0u8.into(),
+                lock_group: true,
+                group_lock: (g as u8).into(),
+                affect_mod_latches: 0u8.into(),
+                latch_group: false,
+                group_latch: 0,
+            }
+            .serialize(135)
+            .0[0]
+                .to_vec();
+            assert_eq!(group_lock(135, 9, index).to_vec(), theirs, "{index}");
+        }
     }
 
     #[test]
