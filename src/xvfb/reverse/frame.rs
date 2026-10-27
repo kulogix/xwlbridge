@@ -16,8 +16,8 @@ use x11rb::protocol::{composite, shm};
 use super::decor;
 use super::{
     AnyError, BufferMark, Buffers, FeedbackMark, Fence, Parent, PresentKind, Role, State, Target,
-    attach_parent, frame_bytes, frame_x, letterbox, logical_x, memfd, monotonic_ns,
-    surface_logical, surface_x,
+    attach_parent, content_logical, frame_bytes, frame_x, letterbox, logical_x, memfd,
+    monotonic_ns, surface_logical, surface_x,
 };
 
 /// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
@@ -98,24 +98,32 @@ fn request_feedback(
 /// Where a framed window's content goes in one of its X-pixel surface
 /// buffers: the offset of its first pixel (`arrange_content`'s `base`,
 /// before the offset of the second buffer of the pair), the damage
-/// rectangle in buffer coordinates, and the frame's margin and header in X
-/// pixels (`arrange_content`'s margin, the surface box).  `FrameGeom` is
+/// rectangle in buffer coordinates, and the frame in X pixels
+/// (`arrange_content`'s left margin, the surface box).  `FrameGeom` is
 /// logical (decor.rs) and the buffer is in X pixels, so the frame is
 /// converted once here (`frame_x`); the pointer subtracts the *logical*
 /// origin (pointer.rs) and stays logical, which the shown buffer matches:
-/// its X pixel at `(margin*S, header*S)` is the surface point
-/// `(margin, header)`.
+/// its X pixel at `(left*S, header*S)` is the surface point
+/// `(left, header)`.
 fn content_placement(
     frame: decor::FrameGeom,
     content: (u16, u16),
     scale: u32,
-) -> (usize, (i32, i32, i32, i32), (i32, i32)) {
+) -> (usize, (i32, i32, i32, i32), decor::FrameGeom) {
     let fx = frame_x(frame, scale);
     let (ox, oy) = fx.content_origin();
     let sw = usize::from(fx.surface_size(content).0);
     let base = (oy as usize * sw + ox as usize) * 4;
     let damage = (ox, oy, i32::from(content.0), i32::from(content.1));
-    (base, damage, (fx.margin.max(0), fx.header.max(0)))
+    (base, damage, fx)
+}
+
+/// The header's buffer size in X pixels: the content wide (the header
+/// subsurface is the content wide, at the left margin) and the header's
+/// height at scale S.  It must not follow the surface box: the invisible
+/// resize margins would make the title bar wider than the window.
+fn header_buffer_size(content: (u16, u16), frame: decor::FrameGeom, scale: u32) -> (u16, u16) {
+    (content.0.max(1), frame_x(frame, scale).header.max(1) as u16)
 }
 
 /// The header's or the shadow's pixels: their own memfd and two wl_shm
@@ -149,7 +157,7 @@ pub(super) struct Chrome {
     surface: wl_surface::WlSurface,
     subsurface: wl_subsurface::WlSubsurface,
     /// The header's buffer is in X pixels (painted at S); the destination is
-    /// the logical header size (header logical px wide, the surface / S).
+    /// the logical header size (the content wide, the header high).
     viewport: Option<wp_viewport::WpViewport>,
     shadow_surface: wl_surface::WlSurface,
     shadow_subsurface: wl_subsurface::WlSubsurface,
@@ -165,7 +173,7 @@ pub(super) struct Chrome {
     pub(super) shown: bool,
     /// The logical width its input region was set for: the region follows
     /// the header's width (a resize, a change of S).
-    input_width: i32,
+    pub(super) input_width: i32,
 }
 
 impl Chrome {
@@ -215,8 +223,9 @@ impl Chrome {
 }
 
 impl State {
-    /// The header subsurface of a framed window: above the content, at the
-    /// surface origin, full surface width and header height.
+    /// The header subsurface of a framed window: above the content, at
+    /// `(left margin, 0)` — exactly as wide as the content, like a native
+    /// Adwaita header (the side margins stay the parent's, for resizing).
     pub(super) fn make_chrome(
         &self,
         w: Window,
@@ -230,7 +239,7 @@ impl State {
         let compositor = self.compositor.as_ref()?;
         let surface = self.surfaces.create(compositor, qh, Target::Header(w));
         let subsurface = sub.get_subsurface(&surface, parent, qh, ());
-        subsurface.set_position(0, 0);
+        subsurface.set_position(frame.left.max(0), 0);
         // the header repaints on its own (title, focus, settings), so its
         // commits must not wait for a parent commit: desynchronized
         subsurface.set_desync();
@@ -240,10 +249,10 @@ impl State {
         // The header is outside the xdg window geometry (content only); say
         // explicitly that the whole header band takes input, or the
         // compositor clips it to the window geometry.  wl_region is in the
-        // parent surface's logical coordinates (frame is logical, the X
-        // surface is content + frame / S).
-        let (sw, _) = surface_x(frame, content, self.scale());
-        let lw = self.logical_size(i32::from(sw), 1).0;
+        // header surface's logical coordinates: the header is the content
+        // wide, so its region is the content width (the side margins are
+        // outside it — the parent takes their input, for resizing).
+        let lw = i32::from(content_logical(i32::from(content.0), 1, self.scale()).0);
         let region = compositor.create_region(qh, ());
         region.add(0, 0, lw, frame.header.max(0));
         surface.set_input_region(Some(&region));
@@ -283,6 +292,7 @@ impl State {
                 hover: None,
                 pressed: None,
                 font: self.title_font.clone(),
+                tiles: frame.tiles,
             },
             frame,
             buffers: None,
@@ -331,11 +341,10 @@ impl State {
         let Some(c) = s.chrome.as_mut() else {
             return;
         };
-        // HeaderBuffers are X pixels, painted at buffer scale S; the
-        // content origin and header are converted from logical once here.
-        let (ox, _) = frame_x(c.frame, scale).content_origin();
-        let width = (i32::from(s.width) + 2 * ox).max(1) as u16;
-        let height = frame_x(c.frame, scale).header.max(1) as u16;
+        // HeaderBuffers are X pixels, painted at buffer scale S: the header
+        // is the content wide (make_chrome), so its buffer is the content's
+        // X size, and its height the header's.
+        let (width, height) = header_buffer_size((s.width, s.height), c.frame, scale);
         let realloc = c
             .buffers
             .as_ref()
@@ -411,7 +420,10 @@ impl State {
     }
 
     /// Paints the window's drop shadow once per size/focus/scheme change into
-    /// its own subsurface below the parent (never per client frame).
+    /// its own subsurface below the parent (never per client frame).  A
+    /// tiled window keeps it: its shape follows the visible edge, whose
+    /// tiled sides have no margin (a native tiled window's shadow is clipped
+    /// by the screen edge the same way).
     fn paint_shadow(&mut self, w: Window) {
         let shm = self.shm.clone().expect("checked at start");
         let qh = self.qh.clone();
@@ -420,9 +432,10 @@ impl State {
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
-        if s.maximized || s.fullscreen || s.tiled || !s.frame.is_framed() {
+        if s.maximized || s.fullscreen || !s.frame.is_framed() {
             return;
         }
+        let frame = s.frame;
         // The shadow surface's buffer is logical: convert the X surface box
         // once, then add the logical SHADOW_PAD (the subsurface sits at
         // -SHADOW_PAD logical).
@@ -472,7 +485,7 @@ impl State {
                 // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`,
                 // and `i < 2`, so the slice is inside it.
                 let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
-                decor::paint_shadow(pixels, width, height, b.stride, active, radius);
+                decor::paint_shadow(pixels, width, height, b.stride, active, frame, radius);
                 // the shadow the bridge painted must stay premultiplied
                 // (wl_shm ARGB8888: r, g, b at most the alpha)
                 decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
@@ -504,7 +517,9 @@ impl State {
     }
 
     /// Shows or hides the header with the compositor's maximised/fullscreen
-    /// state (the design removes it there; the geometry stays content).
+    /// state (the design removes it there; the geometry stays content), and
+    /// follows a tiling change: the header moves in over the dropped margin
+    /// and its top corners square, the shadow follows the new visible edge.
     pub(super) fn update_header(&mut self, w: Window) {
         let Some(s) = self.windows.get_mut(&w) else {
             return;
@@ -513,13 +528,20 @@ impl State {
             return;
         };
         let want = !s.maximized && !s.fullscreen;
-        let shadow = want && !s.tiled;
+        let shadow = want;
+        // the header sits at the current left margin (0 on a tiled edge) and
+        // squares the corners that touch a tiled edge
+        c.subsurface.set_position(s.frame.left.max(0), 0);
+        if c.state.tiles != s.frame.tiles {
+            c.state.tiles = s.frame.tiles;
+            c.dirty = true;
+        }
         crate::vlog!(
-            "-showwindows: {w:#x} header want {want}, shown {}, maximized {} fullscreen {} tiled {}",
+            "-showwindows: {w:#x} header want {want}, shown {}, maximized {} fullscreen {} tiles {}",
             c.shown,
             s.maximized,
             s.fullscreen,
-            s.tiled
+            s.frame.tiles
         );
         if want && !c.shown {
             c.drop_buffers();
@@ -533,8 +555,8 @@ impl State {
             c.shown = false;
             c.drop_buffers();
         }
-        // The shadow follows the same rule, except that a tiled window keeps
-        // its header but not the shadow.
+        // The shadow stays with the header (a tiled window's shadow hugs
+        // its visible edge, whose tiled sides have no margin).
         if !shadow {
             if c.shadow_buffers.is_some() {
                 c.shadow_surface.attach(None, 0, 0);
@@ -707,7 +729,7 @@ impl State {
         // the content origin of the GetImage below, `arrange_content`'s
         // margin and the damage rectangle.  The pointer path keeps the
         // logical frame (pointer.rs), which the shown buffer matches.
-        let (_, damage, (mx, mh)) = content_placement(s.frame, (cw, ch), scale as u32);
+        let (_, damage, fx) = content_placement(s.frame, (cw, ch), scale as u32);
         // the offset at the stride of the buffer actually attached
         let base =
             (b.frame * i) + ((damage.1 as usize) * (b.width as usize) + (damage.0 as usize)) * 4;
@@ -872,9 +894,12 @@ impl State {
         } else if s.frame.is_framed() {
             // the frame is X pixels here (`content_placement` above), like
             // the buffer and the radius: `arrange_content` clears the
-            // margins around the content in buffer pixels.
+            // margins around the content in buffer pixels.  The bottom
+            // corners follow the tiling: square where the window is tiled
+            // against the floor or a side.
             let radius =
                 self.decor.as_ref().map_or(12.0, |p| p.metrics().radius) * f64::from(scale);
+            let (_, _, bl, br) = s.frame.corner_radii(radius);
             // SAFETY: `map` is the mmap of `len` bytes made above.
             let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
             decor::arrange_content(
@@ -882,9 +907,9 @@ impl State {
                 base,
                 b.width,
                 (cw, ch),
-                mx as u16,
+                fx.left.max(0) as u16,
                 s.depth != 32,
-                radius,
+                (bl, br),
             );
             // the buffer the bridge composed must stay premultiplied
             // (wl_shm ARGB8888: r, g, b at most the alpha)
@@ -894,8 +919,13 @@ impl State {
             // `s.frame` is NONE and the other branch shows the content).
             // The protocol geometry is logical (X / S), the viewport's
             // destination.
-            let (sw, sh) = (i32::from(cw) + 2 * mx, i32::from(ch) + mh + mx);
-            let size = surface_logical(s.viewport.is_some(), sw, sh, scale as u32);
+            let (sw, sh) = fx.surface_size((cw, ch));
+            let size = surface_logical(
+                s.viewport.is_some(),
+                i32::from(sw),
+                i32::from(sh),
+                scale as u32,
+            );
             let parent = Parent {
                 surface: &s.surface,
                 xdg: &s.xdg_surface,
@@ -1141,8 +1171,8 @@ mod tests {
         let content = (32u16, 24u16); // the X window, X pixels
         for s in [1u32, 2, 3] {
             let (sw, sh) = surface_x(decor::FrameGeom::ADWAITA, content, s);
-            let (base, damage, (mx, mh)) = content_placement(decor::FrameGeom::ADWAITA, content, s);
-            let (ox, oy) = (mx as usize, mh as usize);
+            let (base, damage, fx) = content_placement(decor::FrameGeom::ADWAITA, content, s);
+            let (ox, oy) = (fx.left.max(0) as usize, fx.header.max(0) as usize);
             // the X-pixel frame, stated outright (not taken from the code under test)
             let want = (
                 (decor::RESIZE_MARGIN as u32 * s) as usize,
@@ -1179,7 +1209,15 @@ mod tests {
                     px.copy_from_slice(&[x as u8, y as u8, 7, 0xff]);
                 }
             }
-            decor::arrange_content(&mut buf, base, sw, content, mx as u16, false, 0.0);
+            decor::arrange_content(
+                &mut buf,
+                base,
+                sw,
+                content,
+                fx.left.max(0) as u16,
+                false,
+                (0.0, 0.0),
+            );
             let at = |x: usize, y: usize| -> [u8; 4] {
                 buf[(y * usize::from(sw) + x) * 4..][..4]
                     .try_into()
@@ -1224,6 +1262,34 @@ mod tests {
                         .iter()
                         .all(|&b| b == 0),
                     "S = {s}: bottom margin row {y}"
+                );
+            }
+        }
+    }
+
+    /// The header buffer is the content wide at every S (the header is the
+    /// content wide, make_chrome): its size must not follow the surface
+    /// box, whose invisible resize margins made the title bar wider than
+    /// the window.  A tiled frame keeps the content width too (its tiled
+    /// edges have no margin at all).
+    #[test]
+    fn the_header_buffer_is_the_content_wide_at_every_scale() {
+        let content = (220u16, 140u16);
+        for s in [1u32, 2, 3] {
+            for frame in [
+                decor::FrameGeom::ADWAITA,
+                decor::FrameGeom::framed(decor::TILE_LEFT),
+                decor::FrameGeom::framed(decor::TILE_RIGHT),
+            ] {
+                let (w, h) = header_buffer_size(content, frame, s);
+                assert_eq!(
+                    w, content.0,
+                    "S = {s}, {frame:?}: the header is the content wide"
+                );
+                assert_eq!(
+                    h,
+                    decor::HEADER_HEIGHT as u16 * s as u16,
+                    "S = {s}, {frame:?}: the header is the header high"
                 );
             }
         }

@@ -365,15 +365,20 @@ fn frame_bytes(w: u16, h: u16) -> Option<usize> {
     (frame.checked_mul(2)? <= MAX_POOL).then_some(frame)
 }
 
-/// `FrameGeom`'s header and margin are logical CSS pixels (decor.rs).  This
+/// `FrameGeom`'s margins and header are logical CSS pixels (decor.rs).  This
 /// is the one conversion to X pixels, used for the X-sized buffers, the X
 /// window/EWMH properties and the X-side frame maths.  Pointer, winsync and
 /// window-geometry paths stay logical.
 fn frame_x(frame: decor::FrameGeom, scale: u32) -> decor::FrameGeom {
     let s = scale.max(1) as i32;
+    let mul = |v: i32| v.max(0).saturating_mul(s);
     decor::FrameGeom {
-        header: frame.header.max(0).saturating_mul(s),
-        margin: frame.margin.max(0).saturating_mul(s),
+        header: mul(frame.header),
+        left: mul(frame.left),
+        right: mul(frame.right),
+        top: mul(frame.top),
+        bottom: mul(frame.bottom),
+        tiles: frame.tiles,
     }
 }
 
@@ -559,7 +564,7 @@ fn first_restore(
     configure: (i32, i32),
     current: XSize,
 ) -> (Option<XSize>, Option<XSize>) {
-    let sized = now.maximized || now.fullscreen || now.tiled;
+    let sized = now.maximized || now.fullscreen || now.tiles != 0;
     let size = if was && !sized {
         restore_size(own, configure, current)
     } else {
@@ -771,8 +776,9 @@ fn size_limits(v: &[u32]) -> ((i32, i32), (i32, i32)) {
 struct TopStates {
     maximized: bool,
     fullscreen: bool,
-    /// Snapped against a screen edge (TILED_LEFT/RIGHT/TOP/BOTTOM).
-    tiled: bool,
+    /// Snapped against a screen edge: the `TILED_LEFT/RIGHT/TOP/BOTTOM`
+    /// states as [`decor::TILE_*`] bits.
+    tiles: u8,
     /// The desktop shows the window focused (`activated`): mutter sets it
     /// exactly when the window appears focused (`meta_window_appears_focused`,
     /// wayland/meta-wayland-xdg-shell.c:728-729), which on its own Xwayland
@@ -806,7 +812,10 @@ fn toplevel_states(states: &[u8]) -> TopStates {
             2 => out.fullscreen = true,
             4 => out.activated = true,
             // TILED_LEFT/RIGHT/TOP/BOTTOM: `xdg_toplevel_state` 5..8
-            5..=8 => out.tiled = true,
+            5 => out.tiles |= decor::TILE_LEFT,
+            6 => out.tiles |= decor::TILE_RIGHT,
+            7 => out.tiles |= decor::TILE_TOP,
+            8 => out.tiles |= decor::TILE_BOTTOM,
             _ => {}
         }
     }
@@ -1605,11 +1614,13 @@ struct Shown {
     /// A modal dialog's xdg_dialog_v1 (GNOME attaches it to its parent).
     dialog: Option<xdg_dialog_v1::XdgDialogV1>,
     /// The compositor's last maximised / fullscreen / tiled state, as told to
-    /// X.  Tiled keeps the header but drops the shadow (a snapped window sits
-    /// against the screen edge, where a shadow would overlap its neighbour).
+    /// X.  The tiled states (`TILED_LEFT/RIGHT/TOP/BOTTOM`, as
+    /// [`decor::TILE_*`] bits) drop the margin on the tiled edges and square
+    /// the corners that touch them, as a native tiled window's frame does;
+    /// the header and the shadow stay.
     maximized: bool,
     fullscreen: bool,
-    tiled: bool,
+    tiles: u8,
     /// The window manager's state of the window (`_NET_WM_STATE`'s source:
     /// the bridge owns the property, as mutter does on its own Xwayland;
     /// toplevels only).
@@ -3143,15 +3154,21 @@ impl State {
         let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
         let (ox, oy) = frame.content_origin();
         let sp = (p.0 + f64::from(ox), p.1 + f64::from(oy));
-        let surface_w = f64::from(frame.surface_size(content).0);
         let layout = s
             .chrome
             .as_ref()
             .map(|c| c.state.layout.clone())
             .unwrap_or_default();
-        // a button first (the whole header band)
+        // a button first (the whole header band): the header is the content
+        // wide and sits at the left margin (make_chrome), so its buttons are
+        // laid out on the content width, at the header's own x
         if sp.1 < f64::from(frame.header)
-            && let Some(b) = decor::hit_button(&m, surface_w, &layout, sp)
+            && let Some(b) = decor::hit_button(
+                &m,
+                f64::from(content.0),
+                &layout,
+                (sp.0 - f64::from(frame.left.max(0)), sp.1),
+            )
         {
             if button != 1 {
                 return true;
@@ -3299,11 +3316,13 @@ impl State {
                 let sp = (p.0 + f64::from(ox), p.1 + f64::from(oy));
                 let content = content_logical(i32::from(s.width), i32::from(s.height), scale);
                 if sp.1 < f64::from(s.frame.header) {
+                    // the header is the content wide, at the left margin:
+                    // its buttons are laid out on the content width
                     decor::hit_button(
                         &m,
-                        f64::from(s.frame.surface_size(content).0),
+                        f64::from(content.0),
                         &c.state.layout,
-                        sp,
+                        (sp.0 - f64::from(s.frame.left.max(0)), sp.1),
                     )
                 } else {
                     None
@@ -3368,28 +3387,33 @@ impl State {
         self.apply_cursor();
     }
 
-    /// The content-local point of a pointer event on `surface` (the header is
-    /// offset by the content origin in the surface).
+    /// The content-local point of a pointer event on `surface`: the content
+    /// surface's points are surface-local (the content starts at the frame's
+    /// origin); the header's own x is the content-local one already (it sits
+    /// at the left margin), its y above the content.
     fn surface_point(
         &self,
         surface: &wl_surface::WlSurface,
         x: f64,
         y: f64,
     ) -> Option<(Window, (f64, f64))> {
-        let w = if let Some(&w) = surface.data::<Window>() {
-            w
+        let (w, header) = if let Some(&w) = surface.data::<Window>() {
+            (w, false)
         } else {
             match *surface.data::<Target>()? {
-                Target::Header(w) => w,
+                Target::Header(w) => (w, true),
                 // the shadow has an empty input region: it never gets a point
                 Target::Shadow(_) | Target::Content(_) => return None,
             }
         };
-        // both the content surface and the header (at the surface origin)
-        // are surface boxes: content starts at the frame's origin
         let frame = self.frame_of(w);
         let (ox, oy) = frame.content_origin();
-        Some((w, (x - f64::from(ox), y - f64::from(oy))))
+        let p = if header {
+            (x, y - f64::from(oy))
+        } else {
+            (x - f64::from(ox), y - f64::from(oy))
+        };
+        Some((w, p))
     }
 
     /// WM_NORMAL_HINTS as 32-bit values (empty: none).
@@ -3754,11 +3778,12 @@ impl State {
             },
             if frame.is_framed() {
                 format!(
-                    ", framed (header {} logical px, margin {} logical px; {}x{} X)",
+                    ", framed (header {} logical px, margin {}+{} logical px; {}x{} X)",
                     frame.header,
-                    frame.margin,
+                    frame.left,
+                    frame.right,
                     self.frame_x(frame).header,
-                    self.frame_x(frame).margin
+                    self.frame_x(frame).left + self.frame_x(frame).right
                 )
             } else if self.decorations && !decision.framed {
                 format!(", not framed ({})", decision.why.as_str())
@@ -3801,7 +3826,7 @@ impl State {
             dialog,
             maximized: false,
             fullscreen: false,
-            tiled: false,
+            tiles: 0,
             // what the client declared stands, and what was asked at map is
             // taken as accepted until the compositor answers (`wmstate::mapped`)
             wm: wmstate::mapped(pre_map),
@@ -4289,7 +4314,7 @@ impl State {
                 dialog: None,
                 maximized: false,
                 fullscreen: false,
-                tiled: false,
+                tiles: 0,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -4868,7 +4893,7 @@ impl State {
         // fullscreen: the client's own size (`first_restore`)
         let (own, keep) = first_restore(
             s.own_size,
-            s.maximized || s.fullscreen || s.tiled,
+            s.maximized || s.fullscreen || s.tiles != 0,
             st,
             (width, height),
             current,
@@ -5002,7 +5027,7 @@ impl State {
         let TopStates {
             maximized,
             fullscreen,
-            tiled,
+            tiles,
             activated,
         } = st;
         let Some(wm_before) = self.windows.get(&w).map(|s| s.wm) else {
@@ -5040,6 +5065,10 @@ impl State {
             .unwrap_or(decor::FrameGeom::NONE);
         let want_frame = if maximized || fullscreen {
             decor::FrameGeom::NONE
+        } else if chrome_frame.is_framed() {
+            // the tiled states drop the margin on the tiled edges and square
+            // the corners that touch them (a native tiled window's frame)
+            decor::FrameGeom::framed(tiles)
         } else {
             chrome_frame
         };
@@ -5057,12 +5086,12 @@ impl State {
         let old_state = self
             .windows
             .get(&w)
-            .map(|s| (s.maximized, s.fullscreen, s.tiled));
+            .map(|s| (s.maximized, s.fullscreen, s.tiles));
         let changed = self.windows.get_mut(&w).is_some_and(|s| {
-            let c = (s.maximized, s.fullscreen, s.tiled) != (maximized, fullscreen, tiled);
+            let c = (s.maximized, s.fullscreen, s.tiles) != (maximized, fullscreen, tiles);
             (s.maximized, s.fullscreen) = (maximized, fullscreen);
-            s.tiled = tiled;
-            // the shadow follows the state (tiled, maximised, fullscreen):
+            s.tiles = tiles;
+            // the shadow follows the state (tiles, maximised, fullscreen):
             // a configure that changes none of them keeps its shadow
             if let (true, Some(chrome)) = (c, s.chrome.as_mut()) {
                 chrome.shadow_dirty = true;
@@ -5085,7 +5114,7 @@ impl State {
         // desktop may still report the old state's surface. Do not follow
         // that as a move (it re-sent the maximised rectangle over an
         // unmaximise); settle until the desktop reports a new position.
-        if old_state != Some((maximized, fullscreen, tiled)) {
+        if old_state != Some((maximized, fullscreen, tiles)) {
             let expected = self.sync.as_ref().and_then(|s| s.geo.x_rect(w));
             if let (Some(expected), Some(sync)) = (expected, self.sync.as_mut()) {
                 sync.geo.settle(w, expected, Instant::now());
@@ -6005,8 +6034,8 @@ impl State {
             }
         };
         let (dminw, dminh) = (
-            2 * f.margin.max(0) * scale,
-            (f.header.max(0) + f.margin.max(0)) * scale,
+            (f.left.max(0) + f.right.max(0)) * scale,
+            (f.header.max(0) + f.bottom.max(0)) * scale,
         );
         t.set_min_size(add(minw, dminw), add(minh, dminh));
         t.set_max_size(add(maxw, dminw), add(maxh, dminh));
@@ -8011,7 +8040,7 @@ impl State {
                 dialog: None,
                 maximized: false,
                 fullscreen: false,
-                tiled: false,
+                tiles: 0,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -9440,10 +9469,14 @@ mod tests {
     fn the_own_size_lasts_until_a_configure_the_compositor_does_not_size() {
         use super::{TopStates, first_restore};
         let own = Some((220, 140));
-        let st = |maximized, fullscreen, tiled| TopStates {
+        let st = |maximized, fullscreen, tiled: bool| TopStates {
             maximized,
             fullscreen,
-            tiled,
+            tiles: if tiled {
+                decor::TILE_LEFT | decor::TILE_TOP
+            } else {
+                0
+            },
             activated: false,
         };
         // Wine's SW_SHOWMAXIMIZED, then SetWindowPlacement right after the
@@ -9499,7 +9532,7 @@ mod tests {
         let st = |maximized, fullscreen| TopStates {
             maximized,
             fullscreen,
-            tiled: false,
+            tiles: 0,
             activated: false,
         };
         // a window that opened maximised and fullscreen: mutter 50.1 sizes
@@ -9671,21 +9704,28 @@ mod tests {
     fn configure_states_are_read() {
         use super::{TopStates, toplevel_states};
         let b = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-        let t = |maximized, fullscreen, tiled, activated| TopStates {
+        let t = |maximized, fullscreen, tiles, activated| TopStates {
             maximized,
             fullscreen,
-            tiled,
+            tiles,
             activated,
         };
         // xdg_toplevel_state: 1 maximized, 2 fullscreen, 3 resizing,
         // 4 activated, 5..8 tiled
-        assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, false, true));
-        assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, false, true));
-        assert_eq!(toplevel_states(&b(&[5])), t(false, false, true, false));
-        assert_eq!(toplevel_states(&b(&[3, 9])), t(false, false, false, false));
-        assert_eq!(toplevel_states(&b(&[])), t(false, false, false, false));
+        assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, 0, true));
+        assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, 0, true));
+        assert_eq!(
+            toplevel_states(&b(&[5])),
+            t(false, false, decor::TILE_LEFT, false)
+        );
+        assert_eq!(
+            toplevel_states(&b(&[5, 8])),
+            t(false, false, decor::TILE_LEFT | decor::TILE_BOTTOM, false)
+        );
+        assert_eq!(toplevel_states(&b(&[3, 9])), t(false, false, 0, false));
+        assert_eq!(toplevel_states(&b(&[])), t(false, false, 0, false));
         // the desktop's focus alone (an unfocused window has no 4)
-        assert_eq!(toplevel_states(&b(&[4])), t(false, false, false, true));
+        assert_eq!(toplevel_states(&b(&[4])), t(false, false, 0, true));
     }
 
     #[test]
@@ -10991,7 +11031,7 @@ mod tests {
                 let (lw, lh) = logical_x(sw, sh, scale);
                 let s = scale as i32;
                 let logical = |v: i32| ((v + s / 2) / s).max(1);
-                let (mx, mh) = (frame.margin * s, frame.header * s);
+                let (mx, mh) = (frame.left * s, frame.header * s);
                 let old_paint = (
                     0,
                     0,

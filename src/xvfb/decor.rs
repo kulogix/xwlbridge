@@ -26,56 +26,118 @@ pub const HEADER_HEIGHT: i32 = 46;
 /// Invisible resize margin around the content, logical pixels.
 pub const RESIZE_MARGIN: i32 = 6;
 
-/// The decoration around an X client: a header above and an invisible resize
-/// margin on the other three sides. Both zero when a window is not framed.
+/// Invisible resize margins around the content, logical pixels, per edge.
+/// An edge the window is tiled against has none (the content reaches the
+/// screen edge there, as a native tiled window's does); `top` is the north
+/// resize strip inside the header band (the header is drawn from the
+/// surface's top edge). All zero when a window is not framed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FrameGeom {
     pub header: i32,
-    pub margin: i32,
+    pub left: i32,
+    pub right: i32,
+    pub top: i32,
+    pub bottom: i32,
+    /// The xdg_toplevel tiled states (`TILED_LEFT/RIGHT/TOP/BOTTOM`, as
+    /// [`TILE_*`] bits): a corner touching a tiled edge is square.
+    pub tiles: u8,
 }
+
+/// `xdg_toplevel_state` 5 (TILED_LEFT) as a [`FrameGeom::tiles`] bit.
+pub const TILE_LEFT: u8 = 1;
+/// `xdg_toplevel_state` 6 (TILED_RIGHT).
+pub const TILE_RIGHT: u8 = 2;
+/// `xdg_toplevel_state` 7 (TILED_TOP).
+pub const TILE_TOP: u8 = 4;
+/// `xdg_toplevel_state` 8 (TILED_BOTTOM).
+pub const TILE_BOTTOM: u8 = 8;
 
 impl FrameGeom {
     pub const NONE: FrameGeom = FrameGeom {
         header: 0,
-        margin: 0,
+        left: 0,
+        right: 0,
+        top: 0,
+        bottom: 0,
+        tiles: 0,
     };
     pub const ADWAITA: FrameGeom = FrameGeom {
         header: HEADER_HEIGHT,
-        margin: RESIZE_MARGIN,
+        left: RESIZE_MARGIN,
+        right: RESIZE_MARGIN,
+        top: RESIZE_MARGIN,
+        bottom: RESIZE_MARGIN,
+        tiles: 0,
     };
 
-    pub fn is_framed(self) -> bool {
-        self.header > 0 || self.margin > 0
+    /// The Adwaita frame of a window tiled on `tiles`: the margin drops on
+    /// the tiled edges (the content reaches the screen edge there) and the
+    /// corners touching them are square; the header and the other margins
+    /// stay.
+    pub fn framed(tiles: u8) -> FrameGeom {
+        let m = |edge: u8| if tiles & edge != 0 { 0 } else { RESIZE_MARGIN };
+        FrameGeom {
+            header: HEADER_HEIGHT,
+            left: m(TILE_LEFT),
+            right: m(TILE_RIGHT),
+            top: m(TILE_TOP),
+            bottom: m(TILE_BOTTOM),
+            tiles,
+        }
     }
 
-    /// The surface box: content plus both margins and the header.
-    pub fn surface_size(self, content: (u16, u16)) -> (u16, u16) {
-        let m = self.margin.max(0) as u32;
-        let h = self.header.max(0) as u32;
+    pub fn is_framed(self) -> bool {
+        self.header > 0 || self.left > 0 || self.right > 0 || self.top > 0 || self.bottom > 0
+    }
+
+    /// The four corner radii of the visible window: top left, top right,
+    /// bottom left, bottom right. 0 where the corner touches a tiled edge
+    /// (a native tiled window's square flush corner), `radius` elsewhere.
+    pub fn corner_radii(self, radius: f64) -> (f64, f64, f64, f64) {
+        let square = |edges: u8| (self.tiles & edges != 0).then_some(0.0);
         (
-            (u32::from(content.0) + 2 * m).min(u32::from(u16::MAX)) as u16,
-            (u32::from(content.1) + h + m).min(u32::from(u16::MAX)) as u16,
+            square(TILE_LEFT | TILE_TOP).unwrap_or(radius),
+            square(TILE_RIGHT | TILE_TOP).unwrap_or(radius),
+            square(TILE_LEFT | TILE_BOTTOM).unwrap_or(radius),
+            square(TILE_RIGHT | TILE_BOTTOM).unwrap_or(radius),
+        )
+    }
+
+    /// The surface box: content plus the side margins and the header (whose
+    /// band holds the top margin).
+    pub fn surface_size(self, content: (u16, u16)) -> (u16, u16) {
+        let m = (self.left.max(0) + self.right.max(0)) as u32;
+        let h = self.header.max(0) as u32;
+        let b = self.bottom.max(0) as u32;
+        (
+            (u32::from(content.0) + m).min(u32::from(u16::MAX)) as u16,
+            (u32::from(content.1) + h + b).min(u32::from(u16::MAX)) as u16,
         )
     }
 
     /// The content rectangle inside a surface rectangle (the xdg window
     /// geometry is the surface box while a window is framed normally).
     pub fn content_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
-        let m = self.margin.max(0);
+        let (ml, mr) = (self.left.max(0), self.right.max(0));
         let hh = self.header.max(0);
-        (x + m, y + hh, (w - 2 * m).max(0), (h - hh - m).max(0))
+        (
+            x + ml,
+            y + hh,
+            (w - ml - mr).max(0),
+            (h - hh - self.bottom.max(0)).max(0),
+        )
     }
 
     /// The surface rectangle around a content rectangle.
     pub fn surface_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
-        let m = self.margin.max(0);
+        let (ml, mr) = (self.left.max(0), self.right.max(0));
         let hh = self.header.max(0);
-        (x - m, y - hh, w + 2 * m, h + hh + m)
+        (x - ml, y - hh, w + ml + mr, h + hh + self.bottom.max(0))
     }
 
     /// Where the content's outer corner is inside the surface.
     pub fn content_origin(self) -> (i32, i32) {
-        (self.margin.max(0), self.header.max(0))
+        (self.left.max(0), self.header.max(0))
     }
 
     /// What a surface point is over. `content` is the content size (the
@@ -83,7 +145,10 @@ impl FrameGeom {
     pub fn hit(self, p: (f64, f64), content: (u16, u16)) -> Hit {
         let (w, h) = self.surface_size(content);
         let (x, y) = (p.0, p.1);
-        let m = f64::from(self.margin.max(0));
+        let ml = f64::from(self.left.max(0));
+        let mr = f64::from(self.right.max(0));
+        let mt = f64::from(self.top.max(0));
+        let mb = f64::from(self.bottom.max(0));
         let hh = f64::from(self.header.max(0));
         if x < 0.0 || y < 0.0 || x >= f64::from(w) || y >= f64::from(h) {
             return Hit::Outside;
@@ -91,9 +156,9 @@ impl FrameGeom {
         // the header's own top band resizes from the north edge, as on a
         // native GNOME window
         if self.header > 0 && y < hh {
-            let west = x < m;
-            let east = x >= f64::from(w) - m;
-            let north = y < m.min(hh);
+            let west = x < ml;
+            let east = x >= f64::from(w) - mr;
+            let north = y < mt.min(hh);
             return match (north, west, east) {
                 (true, true, _) => Hit::Edge(Edge::NorthWest),
                 (true, _, true) => Hit::Edge(Edge::NorthEast),
@@ -103,10 +168,10 @@ impl FrameGeom {
                 _ => Hit::Title,
             };
         }
-        if self.margin > 0 {
-            let west = x < m;
-            let east = x >= f64::from(w) - m;
-            let south = y >= f64::from(h) - m;
+        if self.left > 0 || self.right > 0 || self.bottom > 0 {
+            let west = x < ml;
+            let east = x >= f64::from(w) - mr;
+            let south = y >= f64::from(h) - mb;
             match (south, west, east) {
                 (true, true, _) => return Hit::Edge(Edge::SouthWest),
                 (true, _, true) => return Hit::Edge(Edge::SouthEast),
@@ -462,6 +527,9 @@ pub struct HeaderState {
     /// The titlebar font description from GNOME (`titlebar-font`), when the
     /// user's setting overrides the system font.
     pub font: Option<String>,
+    /// The window's tiled states (`TILE_*`): a top corner touching a tiled
+    /// edge is drawn square.
+    pub tiles: u8,
 }
 
 impl Default for HeaderState {
@@ -474,6 +542,7 @@ impl Default for HeaderState {
             hover: None,
             pressed: None,
             font: None,
+            tiles: 0,
         }
     }
 }
@@ -736,21 +805,27 @@ impl Painter {
             (self.scale_ctx)(cr, scale, scale);
             (self.set_antialias)(cr, 6); // CAIRO_ANTIALIAS_BEST
 
-            // Rounded top corners, square bottom (the header joins the
-            // content); outside the radius is transparent.
+            // Rounded top corners — square where the window is tiled
+            // against an edge there — and a square bottom (the header joins
+            // the content); outside the radius is transparent.
             let r = m.radius.min(h / 2.0).min(w / 2.0);
+            let square = |edges: u8| (st.tiles & edges != 0).then_some(0.0);
+            let (tl, tr) = (
+                square(TILE_LEFT | TILE_TOP).unwrap_or(r),
+                square(TILE_RIGHT | TILE_TOP).unwrap_or(r),
+            );
             (self.new_sub_path)(cr);
             // quarter circles as cubic Beziers (k = 4*(sqrt(2)-1)/3):
             // cairo_arc is avoided here because on some cairo builds the
             // arc's implicit line-to produced a notched right edge.
             const K: f64 = 0.552_284_749_830_793_4;
-            (self.move_to)(cr, r, 0.0);
-            (self.line_to)(cr, w - r, 0.0);
-            (self.curve_to)(cr, w - r + K * r, 0.0, w, r - K * r, w, r);
+            (self.move_to)(cr, tl, 0.0);
+            (self.line_to)(cr, w - tr, 0.0);
+            (self.curve_to)(cr, w - tr + K * tr, 0.0, w, tr - K * tr, w, tr);
             (self.line_to)(cr, w, h);
             (self.line_to)(cr, 0.0, h);
-            (self.line_to)(cr, 0.0, r);
-            (self.curve_to)(cr, 0.0, r - K * r, r - K * r, 0.0, r, 0.0);
+            (self.line_to)(cr, 0.0, tl);
+            (self.curve_to)(cr, 0.0, tl - K * tl, tl - K * tl, 0.0, tl, 0.0);
             (self.close_path)(cr);
             let (bg, fg) = if st.active {
                 (m.bg_active, m.fg_active)
@@ -765,15 +840,14 @@ impl Painter {
                 (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
                 (self.set_source_rgba)(cr, m.border[0], m.border[1], m.border[2], m.border[3]);
                 (self.set_line_width)(cr, 1.0);
-                const K: f64 = 0.552_284_749_830_793_4;
                 (self.new_sub_path)(cr);
-                (self.move_to)(cr, r, 0.5);
-                (self.line_to)(cr, w - r, 0.5);
-                (self.curve_to)(cr, w - r + K * r, 0.5, w - 0.5, r - K * r, w - 0.5, r);
+                (self.move_to)(cr, tl, 0.5);
+                (self.line_to)(cr, w - tr, 0.5);
+                (self.curve_to)(cr, w - tr + K * tr, 0.5, w - 0.5, tr - K * tr, w - 0.5, tr);
                 (self.line_to)(cr, w - 0.5, h);
                 (self.line_to)(cr, 0.5, h);
-                (self.line_to)(cr, 0.5, r);
-                (self.curve_to)(cr, 0.5, r - K * r, r - K * r, 0.5, r, 0.5);
+                (self.line_to)(cr, 0.5, tl);
+                (self.curve_to)(cr, 0.5, tl - K * tl, tl - K * tl, 0.5, tl, 0.5);
                 (self.stroke)(cr);
             }
 
@@ -1022,14 +1096,14 @@ pub fn arrange_content(
     base: usize,
     surface_w: u16,
     content: (u16, u16),
-    margin: u16,
+    left: u16,
     opaque: bool,
-    radius: f64,
+    radius: (f64, f64),
 ) {
     let sw = surface_w as usize;
     let cw = content.0 as usize;
     let ch = content.1 as usize;
-    let m = margin as usize;
+    let m = left as usize;
     let sstride = sw * 4;
     let cstride = cw * 4;
     if cw == 0 || ch == 0 || sstride < cstride || base + ch * cstride > buf.len() {
@@ -1045,7 +1119,7 @@ pub fn arrange_content(
     }
     for r in 0..ch {
         // `base` is the content's first row at its x offset; the surface row
-        // starts `margin` pixels before it
+        // starts `left` pixels before it
         let row = base + r * sstride - m * 4;
         if row + sstride > buf.len() {
             break;
@@ -1073,7 +1147,8 @@ pub fn arrange_content(
 }
 
 /// Rounds the bottom corners of the content buffer (the window's own bottom
-/// corners, as an Adwaita window has them) with the shape's pixel coverage:
+/// corners, as an Adwaita window has them — square where the window is tiled
+/// against the floor or a side) with the shape's pixel coverage:
 /// a pixel outside the rounded rectangle is fully transparent and one it
 /// partly covers is scaled down on *all four* bytes. The buffer is
 /// premultiplied ARGB8888, so alpha and colour go together — cutting the
@@ -1081,24 +1156,32 @@ pub fn arrange_content(
 /// nothing, which the compositor added to the wallpaper as coloured corners,
 /// and the cut was binary (jagged). `pixels` is the content region, `origin`
 /// its offset in the surface buffer and `stride` the surface stride.
+/// `radius` is `(bottom left, bottom right)`.
 pub fn round_bottom(
     pixels: &mut [u8],
     width: u16,
     height: u16,
     stride: usize,
     origin: (usize, usize),
-    radius: f64,
+    radius: (f64, f64),
 ) {
     let (w, h) = (width as usize, height as usize);
-    let r = radius.max(0.0) as usize;
-    if r == 0 || w < 2 * r || h < r || stride < w * 4 {
+    let (bl, br) = (radius.0.max(0.0), radius.1.max(0.0));
+    let r = bl.max(br) as usize;
+    if r == 0 || w < bl as usize + br as usize || h < r || stride < w * 4 {
         return;
     }
     // one corner pixel: its coverage of the rounded shape (the signed
     // distance the shadow uses, negative inside) as a linear ramp over the
     // pixel, then all four bytes scaled by it
     let cover = |pixels: &mut [u8], x: usize, y: usize| {
-        let d = rounded_sdf(x as f64 + 0.5, y as f64 + 0.5, w as f64, h as f64, r as f64);
+        let d = rounded_sdf_corners(
+            x as f64 + 0.5,
+            y as f64 + 0.5,
+            w as f64,
+            h as f64,
+            (0.0, 0.0, bl, br),
+        );
         let c = (0.5 - d).clamp(0.0, 1.0);
         if c >= 1.0 {
             return;
@@ -1207,18 +1290,35 @@ pub fn rounded_sdf(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
     qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
 }
 
+/// Signed distance to a `w`x`h` rectangle whose top left is (0,0) with
+/// per-corner radii `(top left, top right, bottom left, bottom right)` —
+/// a corner the window is tiled against has 0, so the shadow hugs its
+/// square flush edge.
+pub fn rounded_sdf_corners(x: f64, y: f64, w: f64, h: f64, r: (f64, f64, f64, f64)) -> f64 {
+    let rad = match (x >= w / 2.0, y >= h / 2.0) {
+        (false, false) => r.0,
+        (true, false) => r.1,
+        (false, true) => r.2,
+        (true, true) => r.3,
+    };
+    rounded_sdf(x, y, w, h, rad)
+}
+
 /// Paints the window's drop shadow into an ARGB8888 buffer of
-/// `width`x`height`: the window geometry is inset by [`SHADOW_PAD`] on every
+/// `width`x`height`: the *visible* rectangle (`geom`'s insets name where it
+/// sits inside the surface box, so a tiled edge with no margin gets its
+/// shadow right against the content) is inset by [`SHADOW_PAD`] on every
 /// side, and the shadow lives outside its rounded shape (the visible corner
-/// cuts show it).  The buffer is transparent inside the window: the parent
-/// surface covers it there.  Painted once per size, focus or scheme change,
-/// never per client frame.
+/// cuts show it; corners touching a tiled edge are square).  The buffer is
+/// transparent inside the window: the parent surface covers it there.
+/// Painted once per size, focus or scheme change, never per client frame.
 pub fn paint_shadow(
     pixels: &mut [u8],
     width: u16,
     height: u16,
     stride: usize,
     active: bool,
+    geom: FrameGeom,
     radius: f64,
 ) {
     let (bw, bh) = (width as usize, height as usize);
@@ -1226,21 +1326,26 @@ pub fn paint_shadow(
         return;
     }
     let pad = f64::from(SHADOW_PAD);
-    let (ww, wh) = (bw as f64 - 2.0 * pad, bh as f64 - 2.0 * pad);
+    let l = f64::from(geom.left.max(0));
+    let t = f64::from(geom.top.max(0));
+    let r = f64::from(geom.right.max(0));
+    let b = f64::from(geom.bottom.max(0));
+    let (ww, wh) = (bw as f64 - 2.0 * pad - l - r, bh as f64 - 2.0 * pad - t - b);
     if ww <= 1.0 || wh <= 1.0 {
         return;
     }
+    let radii = geom.corner_radii(radius);
     let spec = shadow_spec(active);
     let cut = 4.0 * spec.sigma + 2.0;
     pixels[..stride * bh].fill(0);
     for y in 0..bh {
         let row = y * stride;
-        let py = y as f64 + 0.5 - pad;
+        let py = y as f64 + 0.5 - pad - t;
         for x in 0..bw {
             let i = row + x * 4;
             // the parent covers the window; only the outside is ours
-            let px = x as f64 + 0.5 - pad;
-            let d = rounded_sdf(px, py, ww, wh, radius);
+            let px = x as f64 + 0.5 - pad - l;
+            let d = rounded_sdf_corners(px, py, ww, wh, radii);
             if d <= 0.0 || d > cut {
                 continue;
             }
@@ -1280,11 +1385,23 @@ mod tests {
     #[test]
     fn frame_geom_round_trip() {
         for &(w, h) in &[(1u16, 1u16), (640, 480), (1920, 1080), (16384, 4000)] {
-            for g in [FrameGeom::NONE, FrameGeom::ADWAITA] {
+            for g in [
+                FrameGeom::NONE,
+                FrameGeom::ADWAITA,
+                FrameGeom::framed(TILE_LEFT),
+                FrameGeom::framed(TILE_RIGHT),
+                FrameGeom::framed(TILE_TOP),
+                FrameGeom::framed(TILE_BOTTOM),
+                FrameGeom::framed(TILE_LEFT | TILE_TOP | TILE_BOTTOM),
+                FrameGeom::framed(TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM),
+            ] {
                 let (sw, sh) = g.surface_size((w, h));
                 let (ox, oy) = g.content_origin();
                 assert_eq!(
-                    (i32::from(sw) - 2 * ox, i32::from(sh) - oy - g.margin.max(0)),
+                    (
+                        i32::from(sw) - g.left.max(0) - g.right.max(0),
+                        i32::from(sh) - g.header.max(0) - g.bottom.max(0)
+                    ),
                     (i32::from(w), i32::from(h)),
                     "{g:?} {w}x{h}"
                 );
@@ -1295,6 +1412,73 @@ mod tests {
                 assert_eq!((sx, sy), (-ox, -oy));
                 assert_eq!((ssw, ssh), (i32::from(sw), i32::from(sh)));
             }
+        }
+    }
+
+    #[test]
+    fn tiling_drops_the_margin_and_squares_the_tiled_corners() {
+        let m = Metrics::adwaita(50, false).radius;
+        let g = FrameGeom::framed(TILE_LEFT | TILE_BOTTOM);
+        // the tiled edges have no margin, the others keep the Adwaita one
+        assert_eq!(g.left, 0);
+        assert_eq!(g.bottom, 0);
+        assert_eq!(g.right, RESIZE_MARGIN);
+        assert_eq!(g.top, RESIZE_MARGIN);
+        assert_eq!(g.header, HEADER_HEIGHT);
+        // the corners touching a tiled edge are square: top left and bottom
+        // left touch the left edge, bottom left and bottom right the floor
+        assert_eq!(g.corner_radii(m), (0.0, m, 0.0, 0.0));
+        // and the hit test: no resize edge on the tiled side, content flush
+        assert_eq!(g.hit((0.0, 60.0), (100, 100)), Hit::Content, "tiled west");
+        assert_eq!(
+            g.hit((50.0, f64::from(HEADER_HEIGHT) + 99.5), (100, 100)),
+            Hit::Content,
+            "tiled south"
+        );
+        // the untiled frame keeps its rounded corners and margins
+        let u = FrameGeom::ADWAITA;
+        assert_eq!(u.corner_radii(m), (m, m, m, m));
+    }
+
+    #[test]
+    fn the_shadow_starts_at_the_visible_edge_not_the_surface_box() {
+        // the surface box carries invisible resize margins; the shadow must
+        // wrap the *visible* rectangle, so on the left/right/bottom there is
+        // no transparent gap between the content edge and the shadow's ring
+        let content = (120u16, 80u16);
+        let g = FrameGeom::ADWAITA;
+        let (sw, sh) = g.surface_size(content);
+        let (bw, bh) = shadow_size((sw, sh));
+        let stride = usize::from(bw) * 4;
+        let mut px = vec![0u8; stride * usize::from(bh)];
+        paint_shadow(&mut px, bw, bh, stride, true, g, 15.0);
+        let pad = SHADOW_PAD as usize;
+        let ox = usize::try_from(g.content_origin().0).unwrap_or(0);
+        let oy = usize::try_from(g.content_origin().1).unwrap_or(0);
+        let cw = usize::from(content.0);
+        let ch = usize::from(content.1);
+        // the visible rect in shadow-buffer pixels: surface box + SHADOW_PAD
+        let vx = pad + ox;
+        let vy = pad + oy;
+        let vw = vx + cw;
+        let vh = vy + ch;
+        // just inside the edge is covered by the parent: transparent (the
+        // straight part of each edge, not the rounded corners)
+        for (x, y) in [
+            (vx, vy + ch / 2),
+            (vw - 1, vy + ch / 2),
+            (vx + cw / 2, vh - 1),
+        ] {
+            assert_eq!(
+                shadow_alpha(&px, stride, x, y),
+                0,
+                "({x},{y}) inside the window"
+            );
+        }
+        // just outside the left, right and bottom edge: the ring
+        for (x, y) in [(vx - 1, vy + ch / 2), (vw, vy + ch / 2), (vx + cw / 2, vh)] {
+            let a = shadow_alpha(&px, stride, x, y);
+            assert!(a > 0, "no shadow at ({x},{y}): the ring has a gap");
         }
     }
 
@@ -1471,7 +1655,7 @@ mod tests {
         // every byte is 0 (not the colour over a zero alpha, which the
         // compositor adds to the wallpaper), a partly covered pixel scales
         // all four bytes together, an inside one keeps them
-        round_bottom(&mut px, 10, 6, 40, (0, 0), 3.0);
+        round_bottom(&mut px, 10, 6, 40, (0, 0), (3.0, 3.0));
         let at =
             |x: usize, y: usize| -> [u8; 4] { px[(y * 40) + x * 4..][..4].try_into().unwrap() };
         assert_eq!(at(0, 5), [0, 0, 0, 0], "bottom-left corner, coverage 0");
@@ -1539,6 +1723,7 @@ mod tests {
                             }
                         }
                     }
+
                     arrange_content(
                         &mut buf,
                         base,
@@ -1546,7 +1731,7 @@ mod tests {
                         (cw, ch),
                         m as u16,
                         depth != 32,
-                        radius * f64::from(s),
+                        (radius * f64::from(s), radius * f64::from(s)),
                     );
                     for (i, px) in buf.chunks_exact(4).enumerate() {
                         assert!(
@@ -1593,7 +1778,7 @@ mod tests {
         let (bw, bh) = (120u16, 120u16);
         let stride = bw as usize * 4;
         let mut px = vec![0u8; stride * bh as usize];
-        paint_shadow(&mut px, bw, bh, stride, true, 15.0);
+        paint_shadow(&mut px, bw, bh, stride, true, FrameGeom::NONE, 15.0);
         let p = SHADOW_PAD as usize;
         let ww = bw as usize - 2 * p;
         // inside the window geometry (covered by the parent) is transparent
@@ -1737,7 +1922,7 @@ mod tests {
         for (i, v) in [1u8, 2, 3, 4, 5, 6].iter().enumerate() {
             buf[base + i * 4] = *v;
         }
-        arrange_content(&mut buf, base, 5, (3, 2), 1, true, 0.0);
+        arrange_content(&mut buf, base, 5, (3, 2), 1, true, (0.0, 0.0));
         for (row, vals) in [[1u8, 2, 3], [4, 5, 6]].iter().enumerate() {
             let start = (1 + row) * 5 * 4;
             // left margin transparent

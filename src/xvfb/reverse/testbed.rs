@@ -23,12 +23,14 @@ use wayland_client::{Connection as WlConnection, EventQueue, QueueHandle};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask,
-    PropMode, Window, WindowClass,
+    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
+    EventMask, PropMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+#[cfg(feature = "gnome")]
+use super::Sync;
 use super::{Pinger, Role, State, TopStates, create_master, new_state, surfaces};
 
 /// What kind of object a number is, as far as the fake needs to know.
@@ -820,6 +822,41 @@ mod tests {
         w
     }
 
+    /// Puts the bed's window sync at `scale` (S), as the desktop's monitors
+    /// would: the painter draws logical pixels at S and every `frame_x`
+    /// conversion follows.  None of the sync's own behaviour turns on
+    /// (`available` and `on` stay false; it never talks to a bus).
+    #[cfg(feature = "gnome")]
+    fn set_sync_scale(bed: &mut Bed, scale: u32) {
+        use crate::xvfb::winsync;
+        bed.state.sync = Some(Sync {
+            client: winsync::bus::Client::spawn_at(0, None).unwrap(),
+            available: false,
+            on: false,
+            monitors: None,
+            scale,
+            monitors_asked: false,
+            work_area: false,
+            features: Vec::new(),
+            work_area_value: None,
+            layout_why: None,
+            order_stamp: None,
+            geo: winsync::Geometry::new(),
+            gate: winsync::RaiseGate::new(),
+            layers: winsync::Layers::new(),
+            attention: winsync::Attention::new(),
+            stamps: winsync::StateStamps::new(),
+            order: Vec::new(),
+            stack_echo: HashMap::new(),
+            sent_at: HashMap::new(),
+            due: HashMap::new(),
+            layout: winsync::LayoutGate::new(),
+        });
+        if let Some(p) = bed.state.decor.as_mut() {
+            p.set_scale(f64::from(scale));
+        }
+    }
+
     /// The X size of `w` on the X server, as the server has it.
     fn x_size(bed: &Bed, w: Window) -> (u16, u16) {
         let g = bed.state.x.get_geometry(w).unwrap().reply().unwrap();
@@ -1038,6 +1075,7 @@ mod tests {
         let half = b.len / 2;
         let attached = unsafe { std::slice::from_raw_parts(b.map.add(half), half) };
         let radius = bed.state.decor_metrics().radius;
+        let frame = bed.state.windows[&w].frame;
         let mut want = vec![0u8; half];
         crate::xvfb::decor::paint_shadow(
             &mut want,
@@ -1045,6 +1083,7 @@ mod tests {
             b.height,
             b.stride,
             c.state.active,
+            frame,
             radius,
         );
         assert!(
@@ -1070,7 +1109,7 @@ mod tests {
         let state = |w: Window, activated: bool| TopStates {
             maximized: false,
             fullscreen: false,
-            tiled: false,
+            tiles: 0,
             activated: activated && w == a || (!activated && w == b),
         };
         let (_, lines) = crate::logcap::capture(|| {
@@ -1115,6 +1154,331 @@ mod tests {
         assert!(
             shadows <= 2,
             "at most 2 shadow paints for a focus change after moves, got {shadows}"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The buffer index of the newest "header painted into buffer" log line.
+    fn painted_buffer(lines: &[(u8, String)]) -> usize {
+        for (_, l) in lines.iter().rev() {
+            if let Some(rest) = l.split("header painted into buffer ").nth(1)
+                && let Some(d) = rest.chars().next().and_then(|c| c.to_digit(10))
+            {
+                return d as usize;
+            }
+        }
+        panic!("no header paint in {lines:?}");
+    }
+
+    #[test]
+    fn a_header_buffer_is_exactly_as_wide_as_the_content() {
+        // U1: the header is the content wide and sits at the left margin
+        // (make_chrome): its buffer must not follow the surface box, whose
+        // invisible resize margins made the title bar wider than the window
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let c = s.chrome.as_ref().unwrap();
+        let b = c.buffers.as_ref().unwrap();
+        assert_eq!(b.width, s.width, "the header buffer is the content wide");
+        assert_eq!(
+            b.height,
+            crate::xvfb::decor::HEADER_HEIGHT as u16,
+            "the header buffer is the header high"
+        );
+        assert_eq!(
+            c.input_width,
+            i32::from(s.width),
+            "the header's input region is the content wide: the margins stay with the parent"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_buffer_is_the_content_wide_at_scale_2() {
+        // U1 at S = 2: the header stays the content's X size (the margins do
+        // not scale it up) and is painted at the buffer scale
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let c = s.chrome.as_ref().unwrap();
+        let b = c.buffers.as_ref().unwrap();
+        assert_eq!(
+            b.width, s.width,
+            "S = 2: the header buffer is the content wide"
+        );
+        assert_eq!(
+            b.height,
+            2 * crate::xvfb::decor::HEADER_HEIGHT as u16,
+            "S = 2: the header is painted at the buffer scale"
+        );
+        assert_eq!(
+            c.input_width,
+            i32::from(s.width) / 2,
+            "S = 2: the input region is the content's logical width"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn tiling_the_side_edges_squares_their_corners_and_drops_their_margin() {
+        // U3: the xdg_toplevel tiled_left/tiled_right states drop the margin
+        // on the tiled edge and square the corners that touch it, as a
+        // native tiled window's frame is; the other edges keep theirs
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let r = bed.state.decor_metrics().radius;
+        for (tiles, tiled_left) in [
+            (crate::xvfb::decor::TILE_LEFT, true),
+            (crate::xvfb::decor::TILE_RIGHT, false),
+        ] {
+            let w = shown_framed(&mut bed);
+            // the agent redirects every toplevel offscreen in production; the
+            // testbed has none, so redirect here for the content paints below
+            x11rb::protocol::composite::redirect_window(
+                &bed.state.x,
+                w,
+                x11rb::protocol::composite::Redirect::MANUAL,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            let (_, lines) = crate::logcap::capture(|| {
+                bed.state.configure_states(
+                    w,
+                    TopStates {
+                        maximized: false,
+                        fullscreen: false,
+                        tiles,
+                        activated: true,
+                    },
+                    false,
+                    &bed.qh,
+                );
+                bed.settle();
+                bed.painted(w);
+                bed.settle();
+            });
+            let s = &bed.state.windows[&w];
+            assert_eq!(
+                s.frame,
+                crate::xvfb::decor::FrameGeom::framed(tiles),
+                "the frame follows the tiled state"
+            );
+            let (tl, tr, bl, br) = s.frame.corner_radii(r);
+            if tiled_left {
+                assert_eq!((tl, bl), (0.0, 0.0), "the left corners are square");
+                assert_eq!((tr, br), (r, r), "the right corners stay round");
+            } else {
+                assert_eq!((tr, br), (0.0, 0.0), "the right corners are square");
+                assert_eq!((tl, bl), (r, r), "the left corners stay round");
+            }
+            // the pointer: no resize edge where the margin used to be
+            // (content-local points, as the pointer maps them)
+            bed.state.pointer_on = Some(w);
+            if tiled_left {
+                bed.state.pointer_s = Some((-4.0, -23.0));
+                assert_eq!(
+                    bed.state.edge_at(),
+                    None,
+                    "no resize edge inside the old west margin"
+                );
+                bed.state.pointer_s = Some((220.0, -23.0));
+                assert_eq!(
+                    bed.state.edge_at(),
+                    Some(crate::xvfb::decor::Edge::East),
+                    "the east margin stays"
+                );
+            } else {
+                bed.state.pointer_s = Some((218.0, -23.0));
+                assert_eq!(
+                    bed.state.edge_at(),
+                    None,
+                    "no resize edge inside the old east margin"
+                );
+            }
+            // the header buffer draws the tiled top corner square
+            let i = painted_buffer(&lines);
+            let c = s.chrome.as_ref().unwrap();
+            let b = c.buffers.as_ref().unwrap();
+            let half = b.len / 2;
+            // SAFETY: `map` is the mmap of `len` bytes made by
+            // `header_buffers`, and `i < 2`, so the slice is inside it
+            let px = unsafe { std::slice::from_raw_parts(b.map.add(i * half), half) };
+            let alpha = |x: usize, y: usize| px[y * b.stride + x * 4 + 3];
+            let (square, round) = if tiled_left {
+                (0, usize::from(b.width) - 1)
+            } else {
+                (usize::from(b.width) - 1, 0)
+            };
+            assert_eq!(
+                alpha(square, 0),
+                0xff,
+                "the tiled top corner is drawn square"
+            );
+            assert_eq!(alpha(round, 0), 0, "the other top corner stays round");
+            // the content's bottom corner that touches the tiled edge is
+            // square too (arrange_content keeps it opaque there)
+            let cb = s.buffers.as_ref().unwrap();
+            let fx = bed.state.frame_x(s.frame);
+            let x = usize::try_from(fx.left.max(0)).unwrap()
+                + if tiled_left {
+                    0
+                } else {
+                    usize::from(s.width) - 1
+                };
+            let y = usize::try_from(fx.header.max(0)).unwrap() + usize::from(s.height) - 1;
+            let count = (0..2)
+                .filter(|&i| {
+                    // SAFETY: one buffer of `frame` bytes at `frame * i`
+                    let px =
+                        unsafe { std::slice::from_raw_parts(cb.map.add(cb.frame * i), cb.frame) };
+                    px[(y * usize::from(cb.width) + x) * 4 + 3] == 0xff
+                })
+                .count();
+            assert_eq!(
+                count, 1,
+                "the tiled bottom corner is drawn square in the content buffer"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_press_three_pixels_inside_the_header_moves_it() {
+        // U1's mapping: the header sits at the left margin and its buttons
+        // are laid out on the content width, so a press 3 logical px inside
+        // the header's left edge is the title bar (a move), not a button and
+        // not a resize
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        // the press the pointer would deliver for a press at the surface
+        // point (left + 3, header/2): the header's own x, the content's y
+        bed.state.header_press(w, 1, 7, (3.0, -23.0));
+        assert!(
+            bed.state.last_title_click.is_some(),
+            "the press hit the title bar (a move), not a button or an edge"
+        );
+        // and the close button still takes a press where it is drawn: find
+        // it on the header's own width and press it there
+        let s = &bed.state.windows[&w];
+        let c = s.chrome.as_ref().unwrap();
+        let m = bed.state.decor_metrics();
+        let layout = c.state.layout.clone();
+        let content_w = f64::from(s.width);
+        let close_x = (0..usize::from(s.width))
+            .map(|x| x as f64)
+            .find(|&x| {
+                crate::xvfb::decor::hit_button(&m, content_w, &layout, (x, 23.0))
+                    == Some(crate::xvfb::decor::Button::Close)
+            })
+            .expect("the close button is on the header");
+        let (_, lines) = crate::logcap::capture(|| {
+            assert!(
+                bed.state.header_press(w, 1, 8, (close_x, -23.0)),
+                "the close button takes the press"
+            );
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.contains("header: close button")),
+            "the press reached the close button: {lines:?}"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_frame_extents_follow_the_frame() {
+        // the EWMH frame extents the client sees (the header band only: the
+        // invisible resize margins are not frame) stay consistent with the
+        // frame the pointer maps against, through tiling and maximise
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let atom = bed.atom(b"_NET_FRAME_EXTENTS");
+        let extents = |bed: &Bed, w| -> Option<Vec<u32>> {
+            let r = bed
+                .client
+                .get_property(false, w, atom, AtomEnum::CARDINAL, 0, 4)
+                .unwrap()
+                .reply()
+                .unwrap();
+            if r.type_ == 0 {
+                return None;
+            }
+            Some(r.value32().unwrap().collect())
+        };
+        let w = shown_framed(&mut bed);
+        let want = [0u32, 0, crate::xvfb::decor::HEADER_HEIGHT as u32, 0];
+        assert_eq!(
+            extents(&bed, w),
+            Some(want.to_vec()),
+            "the framed window's extents are the header band"
+        );
+        assert_eq!(
+            extents(&bed, w).unwrap()[2],
+            bed.state.frame_x(bed.state.windows[&w].frame).header as u32,
+            "the extents agree with the frame the pointer maps against"
+        );
+        // tiling a side keeps them (the tiled edge drops only the invisible
+        // margin)
+        bed.state.configure_states(
+            w,
+            TopStates {
+                maximized: false,
+                fullscreen: false,
+                tiles: crate::xvfb::decor::TILE_LEFT,
+                activated: true,
+            },
+            false,
+            &bed.qh,
+        );
+        bed.settle();
+        assert_eq!(
+            extents(&bed, w),
+            Some(want.to_vec()),
+            "tiling keeps the extents"
+        );
+        assert_eq!(
+            extents(&bed, w).unwrap()[2],
+            bed.state.frame_x(bed.state.windows[&w].frame).header as u32,
+            "the extents agree with the tiled frame"
+        );
+        // and the pointer maps the tiled edge consistently with the frame
+        // the extents describe: no resize band where the frame has no margin
+        let (ox, oy) = bed.state.windows[&w].frame.content_origin();
+        bed.state.pointer_on = Some(w);
+        // the pointer 2 surface px inside the west edge of the header band
+        bed.state.pointer_s = Some((2.0 - f64::from(ox), 23.0 - f64::from(oy)));
+        assert_eq!(
+            bed.state.edge_at(),
+            None,
+            "no resize band on the tiled edge, as the frame's extents say"
+        );
+        // maximising removes the frame: no extents
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        bed.ask_state(w, 1, vert, horz);
+        bed.settle();
+        assert_eq!(
+            extents(&bed, w),
+            None,
+            "a maximised window has no frame extents"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }

@@ -117,13 +117,23 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     return;
                 };
                 let (w, (sx, sy)) = match target {
-                    Target::Content(w) | Target::Header(w) => {
+                    Target::Content(w) => {
                         let frame = state
                             .windows
                             .get(&w)
                             .map_or(decor::FrameGeom::NONE, |s| s.frame);
                         let (ox, oy) = frame.content_origin();
                         (w, (surface_x - f64::from(ox), surface_y - f64::from(oy)))
+                    }
+                    Target::Header(w) => {
+                        // the header sits at the left margin: its own x is
+                        // the content-local one, its y above the content
+                        let frame = state
+                            .windows
+                            .get(&w)
+                            .map_or(decor::FrameGeom::NONE, |s| s.frame);
+                        let oy = frame.header.max(0);
+                        (w, (surface_x, surface_y - f64::from(oy)))
                     }
                     // visual only, empty input region
                     Target::Shadow(_) => return,
