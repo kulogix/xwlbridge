@@ -6,13 +6,16 @@ root before XGrabKeyboard), then an active keyboard grab held for a second.
   grab_probe.py --title T --stop FILE [--class-hex HEX] [--class-type STRING|UTF8_STRING]
                 [--announce FORMAT:BYTE ...] [--announce-before-map] [--to-user-time-window]
                 [--self-user-time-window] [--named-by-other] [--remap] [--grab] [--id-offset N]
+                [--override-redirect]
 
 --announce 32:0 sends format 32 with byte 0 of the data set to 1 (l[0] = 1, as SDL does); 32:none sends all zero;
 8:5 sends format 8 with byte 5 set; 16:7 format 16 with byte 7 set. Several are sent in order.
 --to-user-time-window sends them to the window's _NET_WM_USER_TIME_WINDOW (an unmapped child, as GTK 3 has it);
 --self-user-time-window names the window itself as its _NET_WM_USER_TIME_WINDOW; --named-by-other maps a second
 toplevel, once the window is mapped, that names the window as its _NET_WM_USER_TIME_WINDOW. --id-offset N takes N
-resource ids first, so that the window's XID is the client's base + N.
+resource ids first, so that the window's XID is the client's base + N. --override-redirect makes the window
+override-redirect (a menu's kind), after a managed toplevel of the same client (its owner, mapped first, at XID
+base + N), and places it over that owner where the desktop put it (GNOME dismisses a popup outside its parent).
 Prints "window 0x..." once mapped and "grab N" (the GrabKeyboard status) after the grab.
 SPDX-License-Identifier: MIT
 """
@@ -51,14 +54,39 @@ def main():
     ap.add_argument('--remap', action='store_true')
     ap.add_argument('--grab', action='store_true')
     ap.add_argument('--id-offset', type=int, default=0)
+    ap.add_argument('--override-redirect', action='store_true')
     a = ap.parse_args()
 
     d = display.Display()
     root = d.screen().root
     for _ in range(a.id_offset):
         root.create_pixmap(1, 1, d.screen().root_depth)
-    w = root.create_window(40, 40, 320, 200, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
-                           background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask)
+    geometry = (40, 40, 320, 200)
+    if a.override_redirect:
+        # the owner: the bridge shows an override-redirect window as a popup of a shown window of its client
+        owner = root.create_window(40, 300, 300, 200, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
+                                   background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask)
+        owner.set_wm_name(a.title + '-owner')
+        owner.change_property(Xatom.WM_CLASS, Xatom.STRING, 8, b'owner\0Owner\0')
+        owner.map()
+        d.sync()
+        if not wait_event(d, X.MapNotify, owner):
+            print('owner not mapped', flush=True)
+            return 1
+        # where the desktop put it, once settled (the bridge moves the X window where GNOME shows it)
+        time.sleep(1.0)
+        at = None
+        for _ in range(25):
+            time.sleep(0.2)
+            t = root.translate_coords(owner, 0, 0)
+            if (t.x, t.y) == at:
+                break
+            at = (t.x, t.y)
+        print(f'owner {hex(owner.id)} at {at[0]},{at[1]}', flush=True)
+        geometry = (at[0] + 20, at[1] + 20, 200, 120)
+    w = root.create_window(*geometry, 0, d.screen().root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=d.screen().white_pixel, event_mask=X.StructureNotifyMask,
+                           **({'override_redirect': True} if a.override_redirect else {}))
     w.set_wm_name(a.title)
     w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, a.title.encode())
     if a.class_hex is not None:

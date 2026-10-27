@@ -8,7 +8,7 @@ use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, 
 use x11rb::rust_connection::RustConnection;
 
 use super::super::grabpolicy::{self, Rules, Verdict, WmClass};
-use super::State;
+use super::{Role, State};
 
 /// How much of WM_CLASS is read (mutter reads all of it; real ones are a few
 /// dozen bytes), in 4-byte units: 64 KiB.
@@ -38,13 +38,16 @@ impl State {
     /// (`handle_other_xevent`, `src/x11/events.c`): as the
     /// `xwayland-may-grab-keyboard` property of the managed window the
     /// message names, which lives as long as that window is managed (here:
-    /// shown; an unmap loses it). mutter drops the message
+    /// shown; an unmap loses it). mutter manages override-redirect windows
+    /// too, and drops the message
     /// - for a window it does not manage (one not mapped yet, the root);
-    /// - for a managed window's `_NET_WM_USER_TIME_WINDOW`, which it sets
-    ///   aside for everything but its property changes: a child of the
-    ///   window, as GTK 3 and Qt have it (not a shown window here either),
-    ///   or the window itself (read here when the message comes; measured
-    ///   on GNOME 50.1: no grant).
+    /// - for the `_NET_WM_USER_TIME_WINDOW` of a managed window that is not
+    ///   override-redirect, which it sets aside for everything but its
+    ///   property changes: a child of the window, as GTK 3 and Qt have it
+    ///   (not a shown window here either), or the window itself
+    ///   ([`own_user_time_window`]; measured on GNOME 50.1: no grant). It
+    ///   never loads that property for an override-redirect window, so such a
+    ///   window that names itself keeps its messages (measured: granted).
     ///
     /// A shown window that another one names as its user-time window keeps
     /// its own messages, as on GNOME's Xwayland when it was mapped first
@@ -58,7 +61,10 @@ impl State {
             );
             return;
         }
-        if read_user_time_window(&self.x, self.atoms.net_wm_user_time_window, w) == Some(w) {
+        let (x, atom) = (&self.x, self.atoms.net_wm_user_time_window);
+        if own_user_time_window(self.shown_override_redirect(w), w, || {
+            read_user_time_window(x, atom, w)
+        }) {
             crate::vlog!(
                 "-showwindows: {w:#x} _XWAYLAND_MAY_GRAB_KEYBOARD {v}: the window is its own _NET_WM_USER_TIME_WINDOW, which mutter sets aside, ignored"
             );
@@ -102,6 +108,21 @@ impl State {
         }
     }
 
+    /// Whether the shown window `w` is override-redirect, as mutter records it
+    /// once, when it manages the window: a popup (only override-redirect
+    /// windows are shown as one), or an override-redirect `-showscreen`
+    /// member.
+    fn shown_override_redirect(&self, w: Window) -> bool {
+        match self.windows.get(&w) {
+            Some(s) => matches!(s.role, Role::Popup { .. }),
+            None => self
+                .canvas
+                .as_ref()
+                .and_then(|c| c.members.get(&w))
+                .is_some_and(|m| m.override_redirect),
+        }
+    }
+
     /// With `-verbose`: what a keyboard grab of the window just shown would
     /// get (the first question when a VM viewer does not get Super).
     pub(super) fn note_grab_verdict(&mut self, w: Window) {
@@ -139,7 +160,7 @@ impl State {
             {
                 Some(r) => self.apply_grab_rules(r),
                 None => crate::warning!(
-                    "-showwindows: xwayland-grab-access-rules not read yet: keyboard grabs follow mutter's system list alone for now"
+                    "-showwindows: xwayland-grab-access-rules not read yet: the bridge's verdicts use mutter's system list alone until it is read"
                 ),
             }
         }
@@ -195,6 +216,20 @@ fn effect(v: &Verdict) -> &'static str {
     } else {
         "on GNOME's own Xwayland a keyboard grab of it would leave the desktop its shortcuts"
     }
+}
+
+/// Whether mutter sets a message to the managed window `w` aside as one to
+/// its own `_NET_WM_USER_TIME_WINDOW`: when `w` is not override-redirect and
+/// that property (`user_time_window`, read only then) names `w` itself.
+/// mutter loads the property only for windows that are not override-redirect
+/// (its hook has no `INCLUDE_OR`, `src/x11/window-props.c`), so an
+/// override-redirect window's user-time window stays None there.
+fn own_user_time_window(
+    override_redirect: bool,
+    w: Window,
+    user_time_window: impl FnOnce() -> Option<Window>,
+) -> bool {
+    !override_redirect && user_time_window() == Some(w)
 }
 
 /// `w`'s `_NET_WM_USER_TIME_WINDOW` (`atom`) as mutter reads it
@@ -394,6 +429,71 @@ mod tests {
     }
 
     #[test]
+    fn only_a_window_that_is_not_override_redirect_loses_messages_to_itself() {
+        // the rule alone: an override-redirect window's property is not read
+        let reads = &std::cell::Cell::new(0);
+        let named = |v: Option<Window>| {
+            move || {
+                reads.set(reads.get() + 1);
+                v
+            }
+        };
+        assert!(own_user_time_window(false, 7, named(Some(7))));
+        assert!(!own_user_time_window(false, 7, named(Some(8))));
+        assert!(!own_user_time_window(false, 7, named(Some(0))));
+        assert!(!own_user_time_window(false, 7, named(None)));
+        assert_eq!(reads.get(), 4);
+        assert!(!own_user_time_window(true, 7, named(Some(7))));
+        assert_eq!(reads.get(), 4);
+
+        // on a real X server, the window's kind as `consider` reads it (an
+        // override-redirect window is shown as a popup or an
+        // override-redirect -showscreen member)
+        let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let app = xvfb.connect();
+        let us = xvfb.connect();
+        let utw = atom(&app, "_NET_WM_USER_TIME_WINDOW");
+        let managed = window(&app);
+        let or = app.generate_id().unwrap();
+        app.create_window(
+            0,
+            or,
+            app.setup().roots[0].root,
+            0,
+            0,
+            10,
+            10,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(1),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        for w in [managed, or] {
+            app.change_property32(PropMode::REPLACE, w, utw, AtomEnum::WINDOW, &[w])
+                .unwrap()
+                .check()
+                .unwrap();
+            app.map_window(w).unwrap().check().unwrap();
+        }
+        let set_aside = |w: Window| {
+            let a = us.get_window_attributes(w).unwrap().reply().unwrap();
+            own_user_time_window(a.override_redirect, w, || {
+                read_user_time_window(&us, utw, w)
+            })
+        };
+        // both name themselves; mutter sets aside the managed one's message
+        // alone
+        assert!(set_aside(managed));
+        assert!(!set_aside(or));
+    }
+
+    #[test]
     fn the_announcement_reaches_a_root_listener_as_sdl3_sends_it() {
         let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
             eprintln!("skipped: no Xvfb here");
@@ -428,8 +528,9 @@ mod tests {
         one[..4].copy_from_slice(&1u32.to_ne_bytes());
         send(32, one);
         send(32, [0; 20]);
+        // format 8: the last byte of Xlib's l[0] (byte 7 on a 64-bit host)
         let mut byte = [0u8; 20];
-        byte[5] = 1;
+        byte[std::mem::size_of::<std::ffi::c_long>() - 1] = 1;
         send(8, byte);
         let mut got = Vec::new();
         while got.len() < 3 {

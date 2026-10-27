@@ -4,7 +4,8 @@
 # window ... has a grab granted" for every active keyboard grab of GNOME's own Xwayland it grants
 # (meta_xwayland_grab_is_granted), and the bridge given as $1 with -showwindows -verbose on the engine given as $2
 # (xvnc by default), which logs what a keyboard grab of each shown window would get (at its map, and at every
-# _XWAYLAND_MAY_GRAB_KEYBOARD). The same X probe (grab_probe.py) runs on both displays per case: a WM_CLASS given
+# _XWAYLAND_MAY_GRAB_KEYBOARD); $3 screen runs the bridge with -showscreen as well (windows, the default: without). The
+# same X probe (grab_probe.py) runs on both displays per case: a WM_CLASS given
 # byte for byte, an announcement in some format or to some window (or none), then XGrabKeyboard. A case passes when
 # mutter's verdict (R) and the bridge's (B) are both the expected one, for mutter's system list, the user's
 # org.gnome.mutter.wayland xwayland-grab-access-rules (changed live, between cases, with gsettings), deny rules,
@@ -14,14 +15,15 @@
 # org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
-#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grab_policy.sh /xwlbridge xvnc
+#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grab_policy.sh /xwlbridge xvnc [windows|screen]
 #
 # ONLY=name,... runs only the cases named. OUT=dir keeps the logs there.
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_grab_policy.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
+BRIDGE=${1:?usage: run_grab_policy.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [windows|screen]}; ENGINE=${2:-xvnc}; MODE=${3:-windows}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_grab_policy.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
+case $MODE in windows) FLAG=-showwindows ;; screen) FLAG="-showwindows -showscreen" ;; *) echo "run_grab_policy.sh: unknown mode $MODE" >&2; exit 2 ;; esac
 for t in gnome-shell $ENGBIN gsettings python3; do
   command -v $t >/dev/null || { echo "run_grab_policy.sh: $t is not installed here" >&2; exit 2; }
 done
@@ -56,11 +58,11 @@ for i in $(seq 100); do [ -e "$OUT/inject.ready" ] && break; sleep 0.1; done
 # (mutter makes the session's virtual keyboard at its first key: a Shift tap)
 echo "key 42" >&7; echo "mark $OUT/inject.key" >&7
 for i in $(seq 100); do [ -e "$OUT/inject.key" ] && break; sleep 0.1; done
-"$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
+"$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome $FLAG -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
 for i in $(seq 100); do grep -q "mutter's rules for X keyboard grabs" "$OUT/bridge.log" && break; sleep 0.1; done
 RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
-echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE"
+echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; $FLAG"
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 check "the bridge reads mutter's system list from the installed schema" \
@@ -159,10 +161,15 @@ case_ deny-all N "denied by the rule '!*'" --class-hex "$(hex 'game\0Game\0')" -
 case_ deny-all-system N "denied by the rule '!*'" --class-hex "$H_VIEWER"
 rules "@as []"
 case_ back-to-system G "granted by the rule 'remote-viewer'" --class-hex "$H_VIEWER"
+# override-redirect windows (a popup of their owner, or a -showscreen member): mutter manages them too, but never loads
+# their _NET_WM_USER_TIME_WINDOW (its hook has no INCLUDE_OR), so one that names itself keeps its announcement (at an
+# XID of its own, as the self case below)
+case_ or-announce G "granted: the window announced it" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --override-redirect
+case_ or-self-user-time-window G "granted: the window announced it" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --self-user-time-window --override-redirect --id-offset 64
 # last, and at an XID of its own: after a window that is its own _NET_WM_USER_TIME_WINDOW, mutter grants nothing to a
 # later window with the same XID (measured)
 case_ self-user-time-window N "not granted" --class-hex "$(hex 'game\0Game\0')" --announce 32:0 --self-user-time-window --id-offset 32
 check "the bridge's window thread is still running" "$(grep -c -- '-showwindows: stopped\|panicked' "$OUT/bridge.log")" 0
-echo "run_grab_policy.sh ($ENGINE): $PASS passed, $FAIL failed"
+echo "run_grab_policy.sh ($ENGINE, $MODE): $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ] || { echo "--- bridge log (grabs)"; grep -i 'grab' "$OUT/bridge.log" | cut -c1-300 | tail -30; }
 [ $FAIL -eq 0 ]
