@@ -114,6 +114,9 @@ WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend g
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
 export DISPLAY=:20
 X() { env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" "$@"; }
+# the bridge's log $1 without the lines an Xwayland engine writes into it: the engine inherits WAYLAND_DEBUG, and one
+# of libwayland's "[time] {queue} ..." lines can land in the middle of a line of the bridge's, which it then cuts
+blog() { python3 -c 'import re, sys; sys.stdout.write(re.sub(r"\[\d+\.\d+\] [^\n]*\n", "", open(sys.argv[1], errors="replace").read()))' "$1"; }
 desk() { X desk "$OUT/desk.jsonl" "$@"; }
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
@@ -154,7 +157,7 @@ shot() { local x y w h f=$OUT/shot.$2.png; IFS=, read -r x y w h <<<"$(desk "$1"
   for i in $(seq 50); do [ -e "$f.done" ] && break; sleep 0.1; done; }
 FM=6 FH=46 S=1
 check "the shell's startup is over (no cover pane, no overview)" "$(st "s['started'] and not s['overview']")" True
-check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
+check "the bridge found the extension" "$(blog "$OUT/bridge.log" | grep -c 'window sync with the desktop: extension version')" 1
 # --- desktop scale 1
 env -u WAYLAND_DISPLAY xlogo -geometry 210x190+50+100 >/dev/null 2>&1 & PIDS="$PIDS $!"
 env -u WAYLAND_DISPLAY xeyes -geometry 150x100+700+400 >/dev/null 2>&1 & PIDS="$PIDS $!"
@@ -193,7 +196,7 @@ shown menuhost; sleep 1.5
 read -r MH MENU <"$OUT/menu.ids"
 IFS=, read -r hx hy _ <<<"$(X geom $MH)"
 env -u WAYLAND_DISPLAY xdotool windowmove --sync $MENU $((hx + 20)) $((hy + 30))
-popups() { grep -c "showing $MENU (override-redirect, popup_menu) as a popup of $MH" "$OUT/bridge.log"; }
+popups() { blog "$OUT/bridge.log" | grep -c "showing $MENU (override-redirect, popup_menu) as a popup of $MH"; }
 env -u WAYLAND_DISPLAY xdotool windowmap --sync $MENU; sleep 1.5
 check "1x popup: the menu is shown as a popup of its window" "$(popups)" 1
 env -u WAYLAND_DISPLAY xdotool windowunmap --sync $MENU; sleep 1; env -u WAYLAND_DISPLAY xdotool windowmap --sync $MENU
@@ -202,14 +205,15 @@ check "1x popup unmapped and mapped again: shown again" "$(popups)" 2
 env -u WAYLAND_DISPLAY xdotool windowsize --sync $MENU 200 260; sleep 1.5
 check "1x popup resized while shown: no invalid window geometry" "$(warnings)" 0
 check "1x popup: the desktop kept it up throughout (none dismissed)" \
-  "$(grep -c "the desktop dismissed popup $MENU" "$OUT/bridge.log")" 0
+  "$(blog "$OUT/bridge.log" | grep -c "the desktop dismissed popup $MENU")" 0
 kill $MPID 2>/dev/null; wait $MPID 2>/dev/null; sleep 1
 # --- desktop scale 2, xeyes shown across the change
 got=$(set_scale 2)
-for i in $(seq 100); do grep -q 'HiDPI: X space = logical x 2' "$OUT/bridge.log" && break; sleep 0.1; done; sleep 4
+for i in $(seq 100); do [ "$(blog "$OUT/bridge.log" | grep -c 'HiDPI: X space = logical x 2')" -gt 0 ] && break; sleep 0.1
+done; sleep 4
 S=2
-echo "=== desktop scale $got: $(st "s['scale']"); bridge: $(grep -o 'HiDPI: X space = logical x [0-9]*' "$OUT/bridge.log" | tail -1)"
-check "2x: the bridge's S is 2" "$(grep -o 'HiDPI: X space = logical x [0-9]*' "$OUT/bridge.log" | tail -1 | grep -o '[0-9]*$')" 2
+echo "=== desktop scale $got: $(st "s['scale']"); bridge: $(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1)"
+check "2x: the bridge's S is 2" "$(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1 | grep -o '[0-9]*$')" 2
 check "2x, across the scale change: xeyes still shown" "$(shown xeyes && echo yes)" yes
 env -u WAYLAND_DISPLAY xlogo -title xlogo2 -geometry 420x380+200+240 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown xlogo2; sleep 2
@@ -238,10 +242,10 @@ if [ "$ENGINE" = xvnc ]; then
   MODE0=$(env -u WAYLAND_DISPLAY xrandr | awk '/^ .*\*/{print $1; exit}')
   env -u WAYLAND_DISPLAY xrandr --output "$OUTPUT" --mode 1024x768; sleep 2
   check "2x, a mode change under the fullscreen xlogo2: shown on its emulated mode" \
-    "$(grep -c "$(printf '%#x' $L2) shown on its emulated mode" "$OUT/bridge.log")" 1
+    "$(blog "$OUT/bridge.log" | grep -c "$(printf '%#x' $L2) shown on its emulated mode")" 1
   shot xlogo2 mode2x 100
   X unfullscreen $L2; sleep 2
-  check "2x, unfullscreen: it left its emulated mode" "$(grep -c "$(printf '%#x' $L2) left its emulated mode" "$OUT/bridge.log")" 1
+  check "2x, unfullscreen: it left its emulated mode" "$(blog "$OUT/bridge.log" | grep -c "$(printf '%#x' $L2) left its emulated mode")" 1
   check "2x, unfullscreen: the mode is back" "$(env -u WAYLAND_DISPLAY xrandr | awk '/^ .*\*/{print $1; exit}')" "$MODE0"
   check "2x emulated mode: no invalid window geometry" "$(warnings)" 0
 fi
@@ -268,11 +272,12 @@ for i in $(seq 150); do [ -S /tmp/.X11-unix/X21 ] && break; sleep 0.1; done; sle
 SCREEN="X display :21 (xwlbridge)"; export DISPLAY=:21
 env -u WAYLAND_DISPLAY xlogo -geometry 300x200+100+100 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown "$SCREEN"
-for i in $(seq 100); do grep -q 'showscreen: compositing .*"xlogo"' "$OUT/bridge_screen.log" && break; sleep 0.1; done
+composited() { blog "$OUT/bridge_screen.log" | grep -c 'showscreen: compositing .*"xlogo"'; }
+for i in $(seq 100); do [ "$(composited)" -gt 0 ] && break; sleep 0.1; done
 sleep 2
-check "screen: the X screen is shown as one window" "$(grep -c 'showscreen: showing the' "$OUT/bridge_screen.log")" 1
-check "screen: xlogo is composited into it" "$(grep -q 'showscreen: compositing .*"xlogo"' "$OUT/bridge_screen.log" && echo yes)" yes
-FIT=$(grep -o 'showscreen: shown at [0-9]*x[0-9]*' "$OUT/bridge_screen.log" | tail -1 | grep -o '[0-9]*x[0-9]*$')
+check "screen: the X screen is shown as one window" "$(blog "$OUT/bridge_screen.log" | grep -c 'showscreen: showing the')" 1
+check "screen: xlogo is composited into it" "$([ "$(composited)" -gt 0 ] && echo yes)" yes
+FIT=$(blog "$OUT/bridge_screen.log" | grep -o 'showscreen: shown at [0-9]*x[0-9]*' | tail -1 | grep -o '[0-9]*x[0-9]*$')
 check "screen: scaled to fit the work area" "$([ -n "$FIT" ] && echo yes)" yes
 check "screen: the desktop's frame is the surface the viewport makes" "$(desk "$SCREEN" w h | tr , x)" "$FIT"
 check "screen: no invalid window geometry" "$(warnings)" 0
