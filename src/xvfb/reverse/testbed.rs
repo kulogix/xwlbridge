@@ -648,6 +648,11 @@ impl Bed {
             self.state.x_event(ev, seq, &self.qh);
         }
         self.state.first_frames_sized();
+        // (as the loop: what its reads pulled in is worked before the flush,
+        // which is where the poll would wait)
+        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+            self.state.x_event(ev, seq, &self.qh);
+        }
         self.state.x.flush().unwrap();
         self.wl.flush().unwrap();
     }
@@ -1864,5 +1869,144 @@ mod tests {
             "the opaque region is the content, not the padding"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The client's next event matching `want`, within `ms`. Nothing flushes the bridge's connection here: what
+    /// this waits for must already be on the wire.
+    fn wait_for_event(
+        client: &RustConnection,
+        ms: i32,
+        want: impl Fn(&x11rb::protocol::Event) -> bool,
+    ) -> Option<x11rb::protocol::Event> {
+        use std::os::fd::AsRawFd as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms as u64);
+        loop {
+            if let Some(ev) = client.poll_for_event().unwrap() {
+                if want(&ev) {
+                    return Some(ev);
+                }
+                continue; // (a MappingNotify reaches every client)
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let left = u32::try_from((deadline - now).as_millis())
+                .unwrap_or(u32::MAX)
+                .min(i32::MAX as u32) as i32;
+            let mut pfd = libc::pollfd {
+                fd: client.stream().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            if unsafe { libc::poll(&mut pfd, 1, left.max(1)) } < 0 {
+                return None;
+            }
+        }
+    }
+
+    #[test]
+    fn an_injected_button_reaches_the_x_server_before_the_loop_flushes() {
+        // ux/input-flush: the XTest press of a click used to wait for the loop's flush, which is after
+        // after_dispatch's repaints (headers, shadows); it leaves with the input event now, before any pass runs
+        let mut bed = bed!(true, []);
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        // the reverse pointer over the window, then the press (BTN_LEFT, as
+        // wl_pointer gives it): both are on the wire when the calls return
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.button(0x110, true);
+        let press = wait_for_event(&bed.client, 1000, |ev| {
+            matches!(ev, x11rb::protocol::Event::ButtonPress(_))
+        })
+        .expect("the press is on the wire before any pass ran");
+        assert!(
+            matches!(press, x11rb::protocol::Event::ButtonPress(e) if e.event == w && e.detail == 1),
+            "{press:?}"
+        );
+    }
+
+    #[test]
+    fn an_injected_key_reaches_the_x_server_before_the_loop_flushes() {
+        // ux/input-flush, the keyboard: the key leaves with its input event, not with the loop's flush after the
+        // repaints
+        let mut bed = bed!(true, []);
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+            )
+            .unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        // the reverse keyboard on the window, then the key (evdev 30, keycode
+        // 38): both are on the wire when the calls return
+        bed.state.focus_x(w);
+        bed.state.key(30, true);
+        let press = wait_for_event(&bed.client, 1000, |ev| {
+            matches!(ev, x11rb::protocol::Event::KeyPress(_))
+        })
+        .expect("the key is on the wire before any pass ran");
+        assert!(
+            matches!(press, x11rb::protocol::Event::KeyPress(e) if e.event == w && e.detail == 38),
+            "{press:?}"
+        );
+    }
+
+    #[test]
+    fn an_event_read_into_the_queue_before_the_poll_is_worked_in_the_same_pass() {
+        // ux/input-flush: the events first_frames_sized's replies pulled into x11rb's queue waited for the next
+        // pass (the poll slept on the empty socket, up to a second, without the window sync's own traffic); they
+        // are worked before the flush now, which is where the poll waits
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].csd, None);
+        // the window paints its first frame in first_frames_sized: its reply
+        // read is the pass's last read of X, and it pulls the answers' events
+        // into the queue. While first_size is set, the paint of the dirty
+        // loop before it does nothing (frame.rs), so the read happens in
+        // first_frames_sized alone
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.frames = 0;
+            s.buffers = None;
+            s.dirty = true;
+            s.first_size = true;
+        }
+        // a property change queued on the bridge's own connection, unflushed:
+        // its PropertyNotify comes out with the reply read above
+        let gtk = bed.atom(b"_GTK_FRAME_EXTENTS");
+        bed.state
+            .x
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                gtk,
+                x11rb::protocol::xproto::AtomEnum::CARDINAL,
+                &[24u32, 24, 24, 24],
+            )
+            .unwrap();
+        bed.turn();
+        let s = &bed.state.windows[&w];
+        assert!(
+            s.csd.is_some(),
+            "the PropertyNotify was worked before the pass ended: {:?}",
+            s.csd
+        );
+        assert!(
+            bed.state.x.poll_for_event().unwrap().is_none(),
+            "nothing waits in the queue for the poll"
+        );
     }
 }

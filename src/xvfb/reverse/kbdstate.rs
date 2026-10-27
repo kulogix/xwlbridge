@@ -38,7 +38,7 @@
 
 use std::io::IoSlice;
 
-use x11rb::connection::RequestConnection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xkb;
 use x11rb::rust_connection::RustConnection;
 
@@ -231,6 +231,9 @@ impl State {
                 );
             }
         }
+        // the state leaves at once: the keys of the same input frame go out
+        // after it, not with the loop's flush after the repaints
+        let _ = self.x.flush();
     }
 }
 
