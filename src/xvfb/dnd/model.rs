@@ -33,6 +33,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use super::codec::XAction;
+use super::tables::source_mimes;
 use super::{
     ALL, ASK, COPY, Cmd, Dnd, Enter, Held, MOVE, Millis, NONE, OfferId, SourceId, XTarget, XWindow,
 };
@@ -1098,8 +1099,8 @@ struct XSide {
     /// XdndDrop messages to P not answered yet.
     p_drops: u8,
     /// The FetchTypes not answered yet, oldest first (the answers come in
-    /// that order).
-    fetches: Vec<u32>,
+    /// that order), with the X source's drag each was asked in.
+    fetches: Vec<(u32, u8)>,
     /// The X source entered P once.
     p_entered: bool,
     /// How often the X source took XdndSelection (one drag each).
@@ -1140,6 +1141,20 @@ pub struct World {
 }
 
 const MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
+
+/// The X source's types in its drag number `n`, as its `XdndEnter` names
+/// them (`enter`) or as a fetch reads them; the second drag's differ, so a
+/// source made with another drag's types shows.
+fn x_types(n: u8, enter: bool) -> Vec<String> {
+    let mut v = vec!["text/uri-list".to_owned()];
+    if enter {
+        v.insert(0, "UTF8_STRING".to_owned());
+    }
+    if n > 1 {
+        v.push("text/x-moz-url".to_owned());
+    }
+    v
+}
 
 /// One flush of the bridge's: its requests, then the surfaces of a window
 /// it destroyed after them.
@@ -1223,8 +1238,16 @@ impl World {
     fn exec(&mut self, cmds: Vec<Cmd>) -> Result<(), String> {
         for c in cmds {
             if is_wayland(&c) {
-                if let Cmd::CreateSource { source, .. } = &c {
-                    self.x.src_drag.push((*source, self.x.owned));
+                if let Cmd::CreateSource { source, mimes, .. } = &c {
+                    let n = self.x.owned;
+                    if *mimes != source_mimes(&x_types(n, true))
+                        && *mimes != source_mimes(&x_types(n, false))
+                    {
+                        return Err(format!(
+                            "{source:?} made with {mimes:?}, not the types of the X source's drag {n}"
+                        ));
+                    }
+                    self.x.src_drag.push((*source, n));
                 }
                 self.pending.push(c);
                 continue;
@@ -1307,10 +1330,10 @@ impl World {
                     self.x.p_drops -= 1;
                 }
                 Cmd::FetchTypes { owner, fetch } => {
-                    if owner != XS || self.x.fetches.contains(&fetch) {
+                    if owner != XS || self.x.fetches.iter().any(|(f, _)| *f == fetch) {
                         return Err(format!("FetchTypes of {owner:#x}, number {fetch}"));
                     }
-                    self.x.fetches.push(fetch);
+                    self.x.fetches.push((fetch, self.x.owned));
                 }
                 Cmd::Convert { .. } | Cmd::ConvertDelete => {
                     if self.x.sel != Sel::Xs {
@@ -1843,11 +1866,7 @@ impl World {
                 self.budget.p_msgs -= 1;
                 self.x.p_session = true;
                 self.x.p_entered = true;
-                let cmds = self.dnd.p_enter(
-                    XS,
-                    5,
-                    vec!["UTF8_STRING".to_owned(), "text/uri-list".to_owned()],
-                );
+                let cmds = self.dnd.p_enter(XS, 5, x_types(self.x.owned, true));
                 self.exec(cmds)?;
             }
             Step::PPosition => {
@@ -1871,10 +1890,8 @@ impl World {
                 self.p_gone_after_release("drop")?;
             }
             Step::TypesFetched => {
-                let fetch = self.x.fetches.remove(0);
-                let cmds = self
-                    .dnd
-                    .types_fetched(fetch, vec!["text/uri-list".to_owned()]);
+                let (fetch, n) = self.x.fetches.remove(0);
+                let cmds = self.dnd.types_fetched(fetch, x_types(n, false));
                 self.exec(cmds)?;
             }
             Step::ObsStatus(a, act) => {
