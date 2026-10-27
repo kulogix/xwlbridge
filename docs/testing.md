@@ -77,7 +77,7 @@ inside your own desktop session). Besides the window extension's (see [extension
   GTK 3 entry and xterm (when installed) that stay open through every restart, and a new xev, must get the person's
   key; `xdotool`'s key must reach the entry through the desktop (with PipeWire installed); every other round, a
   client that connects while the agent is gone, in its slot, must be adopted (its core focus is its own window); and
-  the agent must never take the keyboard of shown windows for its own (139 checks for 20 restarts, with xterm and
+  the agent must never take the keyboard of shown windows for its own (160 checks for 20 restarts, with xterm and
   PipeWire).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the

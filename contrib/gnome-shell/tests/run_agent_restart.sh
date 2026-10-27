@@ -139,6 +139,13 @@ send() { local m=$OUT/mark.$RANDOM; echo "key 42" >&7; echo "sleep 0.5" >&7
 syms() { python3 "$HERE/keymap_probe.py" xev "$1" | awk '$4 != "Shift_L" { printf "%s", $4 }'; }
 text() { cat "$1" 2>/dev/null; }
 grew() { case $2 in "$1"*) echo "${2#"$1"}" ;; *) echo "(not a continuation of [$1]: [$2])" ;; esac; }
+# what READER (a command) gives beyond BEFORE, once it has changed (up to 3 s) and settled
+since() { local reader=$1 before=$2
+  for i in $(seq 30); do [ "$($reader)" != "$before" ] && break; sleep 0.1; done; sleep 0.3
+  grew "$before" "$($reader)"; }
+xev_syms() { syms "$OUT/xev.log"; }
+entry() { text "$OUT/entry"; }
+xterm_text() { text "$OUT/xterm.txt"; }
 restarts() { grep -c 'xvfb: restarting the agent' "$OUT/bridge.log"; }
 agents() { grep -c 'reverse input on master' "$OUT/bridge.log"; }
 taken() { grep -c 'core keyboard focus was .*taking it back' "$OUT/bridge.log"; }
@@ -159,18 +166,18 @@ LETTERS=(a b c d e f g h i j k l m n o p q r s t u)
 CODES=(30 48 46 32 18 33 34 35 23 36 37 38 50 49 24 25 16 19 31 20 22)
 # round R: letter R from the person's keyboard into every shown window, digit R % 10 from xdotool into the entry
 typing() { local r=$1 when=$2 l=${LETTERS[$1]} c=${CODES[$1]} d=$(( $1 % 10 )) before
-  activate b13-xev; before=$(syms "$OUT/xev.log"); send $c
-  check "$when: the long-lived xev gets $l" "$(grew "$before" "$(syms "$OUT/xev.log")")" "$l"
-  activate b13-gtk; before=$(text "$OUT/entry"); send $c
+  activate b13-xev; before=$(xev_syms); send $c
+  check "$when: the long-lived xev gets $l" "$(since xev_syms "$before")" "$l"
+  activate b13-gtk; before=$(entry); send $c
+  check "$when: the long-lived GTK 3 entry gets $l" "$(since entry "$before")" "$l"
+  # (once the person's key is there: the two come from different sources, whose order mutter keeps no promise of)
   if [ -n "$PW" ] && [ -n "$WP" ]; then
-    B xdotool key $d; sleep 0.8
-    check "$when: the long-lived GTK 3 entry gets $l, and xdotool's $d through the desktop" "$(grew "$before" "$(text "$OUT/entry")")" "$l$d"
-  else
-    check "$when: the long-lived GTK 3 entry gets $l" "$(grew "$before" "$(text "$OUT/entry")")" "$l"
+    before=$(entry); B xdotool key $d
+    check "$when: the long-lived GTK 3 entry gets xdotool's $d through the desktop" "$(since entry "$before")" "$d"
   fi
   if [ -n "$XTERM" ]; then
-    activate b13-xterm; before=$(text "$OUT/xterm.txt"); send $c
-    check "$when: the long-lived xterm gets $l" "$(grew "$before" "$(text "$OUT/xterm.txt")")" "$l"
+    activate b13-xterm; before=$(xterm_text); send $c
+    check "$when: the long-lived xterm gets $l" "$(since xterm_text "$before")" "$l"
   fi
   B xev -name "b13-new$r" -event keyboard >"$OUT/xev_new$r.log" 2>&1 & local wpid=$!
   wait_focused "b13-new$r"; send $c; kill $wpid 2>/dev/null; wait $wpid 2>/dev/null
