@@ -110,6 +110,9 @@ mod wlhost;
 mod winsync;
 // -showwindows' window-manager state of shown windows: _NET_WM_STATE (reverse.rs)
 mod wmstate;
+// what X clients ask of the window manager (grabs, warps, ...), read from
+// RECORD for -showwindows (record.rs, reverse.rs)
+mod wmfacts;
 pub mod xrelay;
 mod xserver;
 
@@ -4544,44 +4547,103 @@ mod tests {
     /// Where none is installed, the test is skipped; GitHub's Ubuntu runners
     /// have one (and CI installs it), so the test runs there. An Xvfb that is
     /// installed but does not start fails the test: a broken one must not
-    /// look like a missing one. The engine modules' tests use it too.
+    /// look like a missing one. The engine modules' tests use it too, and
+    /// [`TestXvfb::start_engine`] starts the other stock engines' servers the
+    /// same way.
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,
+        /// -engine xwayland's private compositor, the rootful Xwayland's.
+        _host: Option<super::wlhost::Host>,
+        /// Xvnc's RFB socket's directory.
+        _dir: Option<super::PrivateDir>,
     }
 
     impl TestXvfb {
         pub(super) fn start() -> Option<TestXvfb> {
+            Self::start_engine(crate::config::EngineType::Xvfb)
+        }
+
+        /// A real X server of `engine`'s kind, started much as the bridge
+        /// starts it (no cookie): Xvfb, Xvnc with no RFB listener but a private
+        /// socket, or a rootful Xwayland on the bridge's private compositor.
+        /// None where that server is not installed.
+        pub(super) fn start_engine(engine: crate::config::EngineType) -> Option<TestXvfb> {
+            use crate::config::EngineType;
             use std::io::BufRead;
+            use std::os::fd::AsRawFd;
+            use std::os::unix::process::CommandExt as _;
+            let (mut host, mut dir, mut wl_sock) = (None, None, None);
+            let mut cmd = match engine {
+                EngineType::Xvnc => {
+                    let d = super::PrivateDir(
+                        super::mkdtemp(&std::env::temp_dir().join("xwlbridge-test-xvnc-XXXXXX"))
+                            .ok()?,
+                    );
+                    let mut c = std::process::Command::new("Xvnc");
+                    c.args(["-geometry", "640x480", "-depth", "24", "-rfbport", "-1"])
+                        .arg("-rfbunixpath")
+                        .arg(d.0.join(super::XVNC_SOCKET))
+                        .args(["-rfbunixmode", "0600", "-SecurityTypes", "None"]);
+                    dir = Some(d);
+                    c
+                }
+                EngineType::Xwayland => {
+                    let (h, sock) = super::wlhost::Host::start(640, 480).ok()?;
+                    let mut c = std::process::Command::new("Xwayland");
+                    c.args(["-geometry", "640x480", "-shm"])
+                        .env("WAYLAND_SOCKET", sock.as_raw_fd().to_string())
+                        .env_remove("WAYLAND_DISPLAY");
+                    host = Some(h);
+                    wl_sock = Some(sock);
+                    c
+                }
+                _ => {
+                    let mut c = std::process::Command::new("Xvfb");
+                    c.args(["-screen", "0", "640x480x24"]);
+                    c
+                }
+            };
+            cmd.args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null());
+            if let Some(fd) = wl_sock.as_ref().map(AsRawFd::as_raw_fd) {
+                // Xwayland's end of its compositor connection survives exec
+                unsafe {
+                    cmd.pre_exec(move || {
+                        libc::fcntl(fd, libc::F_SETFD, 0);
+                        Ok(())
+                    });
+                }
+            }
+            let program = cmd.get_program().to_string_lossy().into_owned();
             let spawned = {
                 let _spawning = SPAWNING
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                std::process::Command::new("Xvfb")
-                    .args(["-displayfd", "1", "-nolisten", "tcp", "-noreset"])
-                    .args(["-screen", "0", "640x480x24"])
-                    .stdout(std::process::Stdio::piped())
-                    .stderr(std::process::Stdio::null())
-                    .spawn()
+                cmd.spawn()
             };
             let child = match spawned {
                 Ok(child) => child,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    eprintln!("skipped: no Xvfb here");
+                    eprintln!("skipped: no {program} here");
                     return None;
                 }
-                Err(e) => panic!("Xvfb is installed but can't be started: {e}"),
+                Err(e) => panic!("{program} is installed but can't be started: {e}"),
             };
+            drop(wl_sock);
             let mut x = TestXvfb {
                 child,
                 display: String::new(),
+                _host: host,
+                _dir: dir,
             };
-            let out = x.child.stdout.take().expect("Xvfb's stdout");
+            let out = x.child.stdout.take().expect("the X server's stdout");
             let mut line = String::new();
             let read = std::io::BufReader::new(out).read_line(&mut line);
             let status = x.child.try_wait().ok().flatten();
             let n = line.trim().parse::<u32>().unwrap_or_else(|_| {
-                panic!("Xvfb reported no display ({read:?}, {line:?}, exit {status:?})")
+                panic!("{program} reported no display ({read:?}, {line:?}, exit {status:?})")
             });
             x.display = format!(":{n}");
             Some(x)

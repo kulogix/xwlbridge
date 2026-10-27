@@ -105,3 +105,14 @@ inside your own desktop session). Besides the window extension's (see [extension
   (8 checks). `XWLBRIDGE_SURFACE_ID_FLOOR=0` turns the bridge's surface numbering off, to see the error it prevents.
   The shell runs under gdb where gdb is installed (`GDB=0` turns it off): a crash of the shell leaves a backtrace in
   its log instead of a core dump on the host.
+- `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see
+  [architecture](./architecture.md#-showwindows--reverseinput--a11ybus)). An X client with a shown window makes
+  every request the bridge reads through RECORD for the window manager: keyboard, pointer, button and key grabs and
+  their ungrabs (the active grabs with their reply statuses: Success on its window, NotViewable on an unmapped one),
+  core and XI 2 warps, XI 2 active and passive grabs, an `XdndStatus` client message, XFIXES cursor hiding,
+  ForceScreenSaver and XScreenSaverSuspend. Each must reach the bridge's `-showwindows` thread once and in order
+  (its `-verbose` `record fact:` line); the client's synthetic key press, the XIM client messages it sends as an
+  input method would (`_XIM_PROTOCOL` with a commit of typed text, `_XIM_MOREDATA`) and a Suspend request of the
+  wrong length must not, not even as a log line; the client's end must follow. Then a client with no shown window
+  makes ten grabs whose facts only the facts' eventfd can wake that thread for, each of which must be logged
+  within 100 ms, and the engine must keep running with the context (20 checks).

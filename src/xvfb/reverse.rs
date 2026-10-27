@@ -105,6 +105,8 @@ use crate::util::wire;
 mod clientmsg;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
+// what clients ask of the window manager (RECORD's facts),
+mod facts;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap and
 // keyboard state (layout group, locks) on the reverse keyboards (the keymap
 // also the agent's, under -reverseinput),
@@ -1071,6 +1073,8 @@ pub fn spawn_once(
             }
             // our X connection is gone (or never was): its slot is anyone's
             CONNECTION_BASE.store(0, Ordering::Relaxed);
+            // and nobody takes the window manager's facts any more
+            super::wmfacts::unsubscribe();
         });
 }
 
@@ -2643,11 +2647,18 @@ fn run(
 
     let xfd = state.x.stream().as_raw_fd();
     let sync_fd = state.sync.as_ref().map(|s| s.client.fd());
+    // what clients ask of the window manager, from the agent's RECORD
+    // thread: its eventfd wakes us (see wmfacts)
+    let facts_fd = super::wmfacts::subscribe();
+    let mut facts_due = true;
     loop {
         // (with their full sequence numbers: the window sync tells our own
         // configures' notifications from the clients' by them)
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
+        }
+        if std::mem::take(&mut facts_due) {
+            state.wm_facts();
         }
         // the desktop's reports first: a pointer motion read in the same
         // wake-up is relative to where the desktop has the window now
@@ -2692,15 +2703,21 @@ fn run(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            // (poll passes over a negative fd)
             libc::pollfd {
                 fd: sync_fd.unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: facts_fd.unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
-        let nfds = if sync_fd.is_some() { 3 } else { 2 };
         let timeout = state.sync_timeout_ms().unwrap_or(1000);
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        facts_due = n > 0 && pfds[3].revents != 0;
         if n > 0 && pfds[1].revents != 0 {
             if let Err(e) = guard.read()
                 && !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
