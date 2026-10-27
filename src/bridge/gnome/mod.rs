@@ -310,6 +310,13 @@ pub fn spawn(server: Arc<Server>) {
         .framebuffer
         .fresh
         .manage(Box::new(move || fresh_wake.wake()));
+    // the layout GNOME has active, as -showwindows' reverse thread hears it
+    // (it hears input-source switches while no session runs)
+    let group_wake = wake.clone();
+    server
+        .desktop_group
+        .notify
+        .set(Box::new(move || group_wake.wake()));
     // PipeWire's objects can't cross threads, so the backend is built on its
     // own thread; we wait for it to load the layout and keymap so the X server
     // reports them from the start.
@@ -870,6 +877,11 @@ impl Backend {
                     k.dispatch(false);
                 }
                 continue;
+            }
+            // (each pass: a report wakes the poll, and one that came while we
+            // were busy waits for nothing)
+            if let Some(group) = self.server.desktop_group.take() {
+                self.set_group(group);
             }
             if fds[0].revents != 0 {
                 self.wake.drain();
@@ -1689,38 +1701,45 @@ impl Backend {
         }
         self.keymap_hash = Some(hash);
         self.server.input.set_modifier_keymap(&text);
-        self.server.set_keymap_text(&text);
         self.keymap_text = Some(text);
-        self.load_x_keymap("loaded compositor keymap");
+        self.load_x_keymap("loaded compositor keymap", true);
         self.arm_input_keymap();
     }
 
     /// mutter switched layouts within its keymap (GNOME's input-source
     /// switch, Super+Space): the X keyboard becomes the new layout's, so X
-    /// clients looking up a keysym find the key that types it now.
+    /// clients looking up a keysym find the key that types it now. Reported by
+    /// the session's keyboard, and by `-showwindows`' reverse thread
+    /// (`Server::desktop_group`); both are mutter's, the last one counts.
     fn set_group(&mut self, group: u32) {
         if group == self.group {
             return;
         }
         self.group = group;
-        self.load_x_keymap(&format!("keyboard layout {group} is active"));
+        self.load_x_keymap(&format!("keyboard layout {group} is active"), false);
     }
 
     /// Builds the X keyboard mapping for the active layout of the current
     /// keymap and tells X clients (on a stock engine, the agent uploads it).
-    fn load_x_keymap(&mut self, what: &str) {
+    /// `new_keymap`: the keymap itself is new, not only its active layout.
+    fn load_x_keymap(&mut self, what: &str, new_keymap: bool) {
         let Some(text) = self.keymap_text.as_deref() else {
             return;
         };
-        self.server.set_keymap_group(self.group);
-        if let Some(table) = crate::bridge::keymap::build_layout(text, self.group) {
-            let xkb_types = table.xkb.types.len() as u8;
-            if self.server.config.engine == crate::config::EngineType::Builtin {
-                // a stock engine's agent says this once its X server has it
-                let syms: Vec<u32> = (0..=u8::MAX).map(|kc| table.level1(kc)).collect();
-                self.server.input.set_x_key_syms(Some(syms.into()));
-            }
-            *self.server.keymap.lock().unwrap() = Some(table);
+        let table = crate::bridge::keymap::build_layout(text, self.group);
+        let xkb_types = table.as_ref().map(|t| t.xkb.types.len() as u8);
+        if let Some(t) = &table
+            && self.server.config.engine == crate::config::EngineType::Builtin
+        {
+            // a stock engine's agent says this once its X server has it
+            let syms: Vec<u32> = (0..=u8::MAX).map(|kc| t.level1(kc)).collect();
+            self.server.input.set_x_key_syms(Some(syms.into()));
+        }
+        // (the table with the text and layout it is of: the agent this wakes
+        // names the layout it uploads from the table)
+        self.server
+            .set_keymap(table, new_keymap.then_some(text), Some(self.group));
+        if let Some(xkb_types) = xkb_types {
             crate::log!("gnome: {what}");
             let count = crate::bridge::keymap::MAX_KEYCODE - crate::bridge::keymap::MIN_KEYCODE + 1;
             self.server.events.keyboard_mapping_changed(

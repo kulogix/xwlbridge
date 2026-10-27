@@ -179,6 +179,15 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
 - `xvfb: -reverseinput: loaded the core keyboard's keymap (pc+de+inet(evdev)) into the reverse keyboards [11, 9]`:
   with `-reverseinput` and without `-showwindows`, the reverse master's keyboards, which the accessibility proxy
   types through, get the core keyboard's keymap (the desktop's active layout) each time the core keyboard does.
+- `-showwindows: keyboard layout 1 of the desktop's keymap is active in shown windows`: GNOME switched input
+  sources (a layout group of its keymap, counted from 0 in the keymap's order: `pc+us+de:2+...` has `de` as layout
+  1), and shown windows type that layout now. Like GNOME's own Xwayland, the bridge hears of a switch, and of the
+  Caps Lock and Num Lock state, while a shown window has the desktop's keyboard and when one gets it. With the
+  GNOME backend, `gnome: keyboard layout 1 is active` follows: the core keyboard takes that layout too (engine-side
+  tools type with it, see [no-split](no-split.md)). With `-verbose`, `the desktop's locked modifiers 0x12` gives
+  the lock state that came with it (0x02 Caps Lock, 0x10 Num Lock). `can't put the desktop's layout and lock state
+  onto the reverse keyboard` means shown windows keep the X server's own layout group and lock state, which follow
+  only the keys typed into them.
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
 what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped
@@ -305,8 +314,9 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   group. XTest keycodes are interpreted by the compositor in whatever group *it* is in, and the bridge cannot
   switch that, so the X side follows it instead. GNOME switches between up to four input sources by locking a
   group of one keymap (no new keymap); with the GNOME backend the bridge follows that switch while it has a
-  session (mutter reports the group to its input connection), and X clients are told about the new keyboard as
-  for a new keymap. Between sessions the last known group is kept, and input typed while no session runs is
+  session (mutter reports the group to its input connection), and, on a stock engine with `-showwindows`, while a
+  shown window has the keyboard (mutter reports it to that window too); X clients are told about the new keyboard
+  as for a new keymap. Between sessions the last known group is kept, and input typed while no session runs is
   replayed on the keys that have its keysyms in the layout the next session reports (a switch made meanwhile is
   followed; level-1 keysyms). (GNOME's keymap for a single `de` source is `pc+de+us:2+inet(evdev)`: the `us`
   group 2 is GNOME's shortcut fallback; it is never served, but shortcuts use it, see below.) The wlroots backend

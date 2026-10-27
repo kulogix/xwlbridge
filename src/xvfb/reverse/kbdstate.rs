@@ -1,0 +1,499 @@
+//! The desktop's keyboard state on the reverse keyboards: the layout group (GNOME's input-source switch) and the
+//! locked and latched modifiers (Caps Lock, Num Lock, sticky keys) shown windows type with.
+//!
+//! GNOME puts the input sources of a set into one keymap (`keymap`: all of its layouts are on the reverse
+//! keyboards). A switch between them changes only the layout group, and mutter tells a client that only in
+//! `wl_keyboard.modifiers`, to the focused client. Lock keys toggled while another app had the keyboard reach a
+//! client the same way, when it gets the keyboard (mutter sends `modifiers` right after `enter`). The X server has
+//! a state of its own, which only follows the keys it is sent: without this, shown windows kept the first layout
+//! after Super+Space, and typed lower case after Caps Lock was turned on in another app.
+//!
+//! Xwayland puts every `modifiers` onto its seat keyboard and that keyboard's master
+//! (`xwayland-input.c`, `keyboard_handle_modifiers`): the locked group, and the depressed, latched and locked
+//! modifiers, the 8 real ones (`XkbAllModifiersMask`; libxkbcommon keeps them at indices 0-7). The reverse
+//! thread does the same on the reverse master keyboard with XkbLatchLockState, which the X server applies to the
+//! master and to every keyboard attached to it:
+//! - the locked group and the locked modifiers, on every `modifiers`. The values are absolute, so a Caps Lock
+//!   press the X server already toggled, followed by mutter's `modifiers` saying so, changes nothing; both go over
+//!   the same X connection, in mutter's order (state before the key, the key, state after it).
+//! - the latched modifiers, when they changed since the last request (and after `enter` or a keymap load). The X
+//!   server latches through its key-action filters, and a latch request also resets those, so it is not repeated
+//!   for nothing on every Shift press.
+//! - not the depressed modifiers: no request sets them, and the X server has them from the keys it was sent (keys
+//!   already held when the keyboard comes are KBD-3's).
+//!
+//! x11rb's LatchLockState has no `latchMods` (xcb-proto has a pad byte there), so the request is encoded here.
+//!
+//! A client of a shown window reads this keyboard as its XkbUseCoreKbd: the bridge adopts it when it creates its
+//! first top-level window (`adopt_at_create`), before toolkits read their keymap and lock state (GDK does as its
+//! display opens, and keeps that device). So GTK 3 sees all of the keymap's layouts (its shortcuts find c and v
+//! under a non-Latin layout, as on Xwayland) and its own Caps/Num Lock state follows the desktop's.
+//!
+//! The core keyboard's lock state is left alone: it is the forward path's keyboard (VNC viewers, engine-side
+//! XTest tools). Its keymap is the active layout alone (`Agent::upload_keymap`), and the layout the desktop has
+//! active goes to the backend too (`report_group`, `Server::desktop_group`), as a session's keyboard reports it,
+//! so the core keyboard follows the switch also while no session runs: for engine-side tools, and for a client
+//! that read its keyboard before the bridge adopted it (libX11 keeps the device of its first read). Such a client
+//! types the active layout, but has that layout alone (no Latin shortcuts under a non-Latin one).
+
+use std::io::IoSlice;
+
+use x11rb::connection::RequestConnection as _;
+use x11rb::protocol::xkb;
+use x11rb::rust_connection::RustConnection;
+
+use super::State;
+use crate::xvfb::AnyError;
+
+/// `wl_keyboard.modifiers`, the parts the reverse keyboards take: modifier masks in the keymap's modifier
+/// indices, and the layout group (an index into the keymap's layouts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Modifiers {
+    pub latched: u32,
+    pub locked: u32,
+    pub group: u32,
+}
+
+/// What one XkbLatchLockState sets on a keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LatchLock {
+    /// The locked real modifiers (all 8 are set: those not here are unlocked).
+    pub locks: u8,
+    /// The locked group.
+    pub group: u8,
+    /// The latched real modifiers (all 8 are set), or `None`: the latches are left as they are.
+    pub latches: Option<u8>,
+}
+
+/// The real modifiers of a libxkbcommon mask, as Xwayland takes them (`XkbAllModifiersMask`): the bits above are
+/// virtual modifiers, which X does not have.
+fn real(mask: u32) -> u8 {
+    (mask & 0xff) as u8
+}
+
+/// The XKB group of mutter's layout index. XKB has 4 groups (the X server wraps a locked group past the keymap's
+/// count itself); mutter's index is below its keymap's layout count, at most 4 in a keymap X can load. `& 3` is
+/// the X server's own wrap for keymaps of 1, 2 or 4 layouts.
+fn group(index: u32) -> u8 {
+    (index & 3) as u8
+}
+
+/// The desktop's state on the reverse keyboards, as far as this thread put it there.
+#[derive(Debug, Default)]
+pub(super) struct KbdState {
+    /// The latched modifiers last set; `None`: none since the keyboard came, or the keymap was loaded.
+    latched: Option<u8>,
+    /// The locked group and modifiers last set (for the log).
+    last: Option<(u8, u8)>,
+    /// The desktop's layout last reported to the backend; `None`: none since the keyboard came.
+    reported: Option<u32>,
+    /// A request failed once (warned; later failures are only logged with -verbose).
+    failed: bool,
+}
+
+impl KbdState {
+    /// The request that puts the desktop's state `m` on the reverse keyboards; remembers what it sets.
+    pub fn next(&mut self, m: Modifiers) -> LatchLock {
+        let latches = real(m.latched);
+        let changed = self.latched != Some(latches);
+        self.latched = Some(latches);
+        LatchLock {
+            locks: real(m.locked),
+            group: group(m.group),
+            latches: changed.then_some(latches),
+        }
+    }
+
+    /// Whether the desktop's layout `group` (mutter's index) is news to the backend; remembers it.
+    pub fn report(&mut self, group: u32) -> bool {
+        self.reported.replace(group) != Some(group)
+    }
+
+    /// The keyboard came to one of our windows, or the reverse keyboards got a keymap: what the X server has
+    /// latched may be anything by now, so the next state sets the latches again; and the backend may have had
+    /// another layout from a session's keyboard meanwhile, so the next state reports the layout again (the
+    /// backend takes a layout it has as no change).
+    pub fn reset(&mut self) {
+        self.latched = None;
+        self.reported = None;
+    }
+}
+
+/// XkbLatchLockState on `device` (xkbLatchLockStateReq in XKBproto.h, 16 bytes): lock group `s.group` and
+/// exactly the modifiers `s.locks` (affect all 8), latch exactly `s.latches` (affect all 8) when it is there, no
+/// group latch. Every mask is a subset of its affect mask, so the X server has no BadMatch for it.
+pub(super) fn latch_lock_state(major: u8, device: u16, s: &LatchLock) -> [u8; 16] {
+    let mut r = [0u8; 16];
+    r[0] = major;
+    r[1] = xkb::LATCH_LOCK_STATE_REQUEST;
+    // the length in 4-byte units
+    r[2..4].copy_from_slice(&4u16.to_ne_bytes());
+    r[4..6].copy_from_slice(&device.to_ne_bytes());
+    // affectModLocks, modLocks, lockGroup, groupLock
+    r[6] = 0xff;
+    r[7] = s.locks;
+    r[8] = 1;
+    r[9] = s.group;
+    // affectModLatches, latchMods (then a pad, latchGroup false and groupLatch 0)
+    r[10] = if s.latches.is_some() { 0xff } else { 0 };
+    r[11] = s.latches.unwrap_or(0);
+    r
+}
+
+/// Puts `s` onto keyboard `device` (the reverse master: the X server does its attached keyboards too) over `x`,
+/// which has done XkbUseExtension. There is no reply: the X server has the state before any key sent after it on
+/// the same connection. With `check`, waits for the request's error, if any (else an error comes to the event
+/// loop).
+pub(super) fn apply(
+    x: &RustConnection,
+    device: u16,
+    s: &LatchLock,
+    check: bool,
+) -> Result<(), AnyError> {
+    let major = x
+        .extension_information(xkb::X11_EXTENSION_NAME)?
+        .ok_or("no XKB")?
+        .major_opcode;
+    let request = latch_lock_state(major, device, s);
+    let cookie = x.send_request_without_reply(&[IoSlice::new(&request)], Vec::new())?;
+    if check {
+        cookie.check()?;
+    }
+    Ok(())
+}
+
+impl State {
+    /// `wl_keyboard.modifiers`: the desktop's layout group and lock state go onto the reverse keyboards, as
+    /// Xwayland puts them onto its seat keyboard and that keyboard's master.
+    pub(super) fn desktop_modifiers(&mut self, m: Modifiers) {
+        // the core keyboard's layout follows (engine-side tools, clients adopted late), whatever the reverse
+        // keyboards can do
+        if self.kbd_state.report(m.group) {
+            (self.report_group)(m.group);
+        }
+        if !self.keymap.has_xkb() {
+            return;
+        }
+        let s = self.kbd_state.next(m);
+        let was = self.kbd_state.last.replace((s.group, s.locks));
+        if was.is_none_or(|(g, _)| g != s.group) {
+            crate::log!(
+                "-showwindows: keyboard layout {} of the desktop's keymap is active in shown windows",
+                s.group
+            );
+        }
+        if was.is_none_or(|(_, l)| l != s.locks) {
+            crate::vlog!(
+                "-showwindows: the desktop's locked modifiers {:#04x}",
+                s.locks
+            );
+        }
+        // the first state after the keyboard came (or after a latch) is checked: a refused request would leave
+        // shown windows on the X server's own state
+        if let Err(e) = apply(&self.x, self.devs.keyboard, &s, s.latches.is_some()) {
+            if std::mem::replace(&mut self.kbd_state.failed, true) {
+                crate::vlog!("-showwindows: can't set the reverse keyboard's state again: {e}");
+            } else {
+                crate::warning!(
+                    "-showwindows: can't put the desktop's layout and lock state onto the reverse keyboard, so \
+                     shown windows may type another layout or case: {e}"
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::xvfb::reverse::keymap::tests::{Bed, components};
+    use x11rb::protocol::xkb::ConnectionExt as _;
+    use x11rb::protocol::xproto::ConnectionExt as _;
+
+    #[test]
+    fn the_desktops_locks_and_layout_become_the_reverse_keyboards() {
+        let mut k = KbdState::default();
+        // [us, de] with de active, Caps Lock and Num Lock on (Lock and Mod2 at libxkbcommon's indices 1 and 4)
+        let s = k.next(Modifiers {
+            latched: 0,
+            locked: 0x12,
+            group: 1,
+        });
+        assert_eq!(
+            s,
+            LatchLock {
+                locks: 0x12,
+                group: 1,
+                latches: Some(0),
+            }
+        );
+        // a virtual modifier's bit (index 8 and up) is not X's: left out, as Xwayland does
+        let s = k.next(Modifiers {
+            latched: 0,
+            locked: 0x112,
+            group: 1,
+        });
+        assert_eq!((s.locks, s.group), (0x12, 1));
+        // the group stays in XKB's four
+        for (index, g) in [(0, 0), (3, 3), (4, 0), (5, 1)] {
+            let s = k.next(Modifiers {
+                group: index,
+                ..Modifiers::default()
+            });
+            assert_eq!(s.group, g, "{index}");
+        }
+        // the same state again (mutter repeats it with every Shift press): the same request, idempotent
+        let a = k.next(Modifiers {
+            locked: 2,
+            ..Modifiers::default()
+        });
+        let b = k.next(Modifiers {
+            locked: 2,
+            ..Modifiers::default()
+        });
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn latches_go_when_they_changed_and_after_the_keyboard_came() {
+        let mut k = KbdState::default();
+        let m = |latched| Modifiers {
+            latched,
+            ..Modifiers::default()
+        };
+        // the first state sets them (even none: the X server may have some of its own)
+        assert_eq!(k.next(m(0)).latches, Some(0));
+        assert_eq!(k.next(m(0)).latches, None);
+        // a sticky Shift, then the key it applied to cleared it
+        assert_eq!(k.next(m(1)).latches, Some(1));
+        assert_eq!(k.next(m(1)).latches, None);
+        assert_eq!(k.next(m(0)).latches, Some(0));
+        // the keyboard left and came back (or a keymap was loaded): set again
+        k.reset();
+        assert_eq!(k.next(m(0)).latches, Some(0));
+        // the locks and the group go every time
+        let s = k.next(Modifiers {
+            locked: 2,
+            group: 1,
+            latched: 0,
+        });
+        assert_eq!((s.locks, s.group, s.latches), (2, 1, None));
+    }
+
+    #[test]
+    fn the_backend_hears_of_each_new_layout_once() {
+        let mut k = KbdState::default();
+        // the first state the thread hears, whatever it is (the core keyboard may hold another layout)
+        assert!(k.report(0));
+        // mutter repeats it with every change of modifiers and after every enter
+        assert!(!k.report(0));
+        // Super+Space, and back
+        assert!(k.report(1));
+        assert!(!k.report(1));
+        assert!(k.report(0));
+        // the keyboard left and came back (or a keymap was loaded): reported again, since a session's keyboard
+        // may have told the backend another layout meanwhile (a switch made while no shown window had the keyboard)
+        k.reset();
+        assert!(k.report(0));
+        assert!(!k.report(0));
+    }
+
+    #[test]
+    fn latch_lock_state_is_x11rbs_request_with_the_latched_modifiers() {
+        let s = LatchLock {
+            locks: 0x12,
+            group: 1,
+            latches: None,
+        };
+        let ours = latch_lock_state(135, 9, &s);
+        let theirs = |affect_mod_latches: u8| {
+            xkb::LatchLockStateRequest {
+                device_spec: 9,
+                affect_mod_locks: 0xffu8.into(),
+                mod_locks: 0x12u8.into(),
+                lock_group: true,
+                group_lock: 1u8.into(),
+                affect_mod_latches: affect_mod_latches.into(),
+                latch_group: false,
+                group_latch: 0,
+            }
+            .serialize(135)
+            .0[0]
+                .to_vec()
+        };
+        // without latches: byte for byte x11rb's (header, length 4, device, masks, group)
+        assert_eq!(ours.to_vec(), theirs(0));
+        assert_eq!(
+            usize::from(u16::from_ne_bytes([ours[2], ours[3]])) * 4,
+            ours.len()
+        );
+        // with them: x11rb has no byte for latchMods (byte 11 is a pad in xcb-proto), ours carries them
+        let ours = latch_lock_state(
+            135,
+            9,
+            &LatchLock {
+                latches: Some(0x01),
+                ..s
+            },
+        );
+        let x11rb = theirs(0xff);
+        assert_eq!((x11rb[10], x11rb[11]), (0xff, 0));
+        assert_eq!((ours[10], ours[11]), (0xff, 0x01));
+        assert_eq!(ours[..10], x11rb[..10]);
+        assert_eq!(ours[12..], x11rb[12..]);
+    }
+
+    /// XkbGetState on keyboard `kbd`: (locked modifiers, locked group, latched modifiers).
+    fn state_of(x: &RustConnection, kbd: u16) -> (u8, u8, u8) {
+        let st = x.xkb_get_state(kbd).unwrap().reply().unwrap();
+        (
+            u16::from(st.locked_mods) as u8,
+            u8::from(st.locked_group),
+            u16::from(st.latched_mods) as u8,
+        )
+    }
+
+    /// Whether keyboard `kbd`'s indicator `name` ("Caps Lock", "Num Lock") is on.
+    fn led(x: &RustConnection, kbd: u16, name: &str) -> bool {
+        let atom = x
+            .intern_atom(false, name.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let r = x
+            .xkb_get_named_indicator(kbd, xkb::LedClass::DFLT_XI_CLASS, xkb::ID::DFLT_XI_ID, atom)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(r.found, "{name}");
+        r.on
+    }
+
+    const KEY_Y: u8 = 21 + 8;
+    const KEY_A: u8 = 30 + 8;
+    const SHIFT: u16 = 0x01;
+    const LOCK: u8 = 0x02;
+    const MOD2: u8 = 0x10;
+
+    #[test]
+    fn a_real_x_server_takes_the_desktops_layout_and_locks_on_the_reverse_keyboards_only() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        // GNOME's [us, de]: one keymap, de the second layout
+        let set = components("pc+us+de:2+inet(evdev)");
+        for &k in &bed.keyboards {
+            super::super::keymap::load_by_name(&bed.reverse, k, &set).unwrap();
+        }
+        let master = *bed.keyboards.last().unwrap();
+        // the shown client reads XKB state as Xlib's clients do (they say they use XKB)
+        bed.shown.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let core_before = state_of(&bed.agent, bed.core);
+        let mut k = KbdState::default();
+        // Super+Space to de while Caps Lock and Num Lock are on
+        let s = k.next(Modifiers {
+            latched: 0,
+            locked: u32::from(LOCK | MOD2),
+            group: 1,
+        });
+        apply(&bed.reverse, master, &s, true).unwrap();
+        // the master and its XTest keyboard (the X server does the attached keyboards)
+        for &kbd in &bed.keyboards {
+            assert_eq!(
+                state_of(&bed.agent, kbd),
+                (LOCK | MOD2, 1, 0),
+                "keyboard {kbd}"
+            );
+            assert!(led(&bed.agent, kbd, "Caps Lock") && led(&bed.agent, kbd, "Num Lock"));
+        }
+        // the core keyboard (the forward path) is untouched
+        assert_eq!(state_of(&bed.agent, bed.core), core_before);
+        assert!(!led(&bed.agent, bed.core, "Caps Lock"));
+        // a key typed as the reverse thread types: the shown client's KeyPress is in group 2 with the locks
+        let (kc, state) = bed.type_key_state(KEY_Y);
+        assert_eq!(kc, KEY_Y);
+        assert_eq!((state >> 13) & 3, 1, "{state:#x}");
+        assert_eq!(
+            state & u16::from(LOCK | MOD2),
+            u16::from(LOCK | MOD2),
+            "{state:#x}"
+        );
+        // the state is still the desktop's after the key
+        assert_eq!(state_of(&bed.agent, master), (LOCK | MOD2, 1, 0));
+        // back to us, the locks off
+        let s = k.next(Modifiers::default());
+        apply(&bed.reverse, master, &s, true).unwrap();
+        for &kbd in &bed.keyboards {
+            assert_eq!(state_of(&bed.agent, kbd), (0, 0, 0), "keyboard {kbd}");
+            assert!(!led(&bed.agent, kbd, "Caps Lock"));
+        }
+        let (_, state) = bed.type_key_state(KEY_Y);
+        assert_eq!(state & 0x6012, 0, "{state:#x}");
+        // a sticky Shift (latched on the desktop): the next key is shifted, and the X server clears the latch
+        let s = k.next(Modifiers {
+            latched: u32::from(SHIFT),
+            ..Modifiers::default()
+        });
+        assert_eq!(s.latches, Some(1));
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(state_of(&bed.agent, master), (0, 0, 1));
+        let (_, state) = bed.type_key_state(KEY_A);
+        assert_eq!(state & SHIFT, SHIFT, "{state:#x}");
+        assert_eq!(state_of(&bed.agent, master).2, 0);
+        // mutter says the latch is gone: nothing is left latched
+        let s = k.next(Modifiers::default());
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(state_of(&bed.agent, master), (0, 0, 0));
+        assert_eq!(state_of(&bed.agent, bed.core), core_before);
+    }
+
+    #[test]
+    fn a_caps_lock_press_and_the_desktops_state_after_it_agree() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let set = components("pc+us+inet(evdev)");
+        for &k in &bed.keyboards {
+            super::super::keymap::load_by_name(&bed.reverse, k, &set).unwrap();
+        }
+        let master = *bed.keyboards.last().unwrap();
+        bed.shown.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let mut k = KbdState::default();
+        const CAPS: u8 = 58 + 8;
+        // Caps Lock typed in the shown window: the X server locks it itself, then mutter's state says so
+        bed.type_key_state(CAPS);
+        assert_eq!(state_of(&bed.agent, master).0, LOCK);
+        let s = k.next(Modifiers {
+            locked: u32::from(LOCK),
+            ..Modifiers::default()
+        });
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(state_of(&bed.agent, master).0, LOCK);
+        assert_eq!(
+            bed.type_key_state(KEY_A).1 & u16::from(LOCK),
+            u16::from(LOCK)
+        );
+        // and off again
+        bed.type_key_state(CAPS);
+        let s = k.next(Modifiers::default());
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(state_of(&bed.agent, master).0, 0);
+        assert_eq!(bed.type_key_state(KEY_A).1 & u16::from(LOCK), 0);
+        // Caps Lock turned on in another app: only mutter's state says so, and the next key is upper case
+        let s = k.next(Modifiers {
+            locked: u32::from(LOCK),
+            ..Modifiers::default()
+        });
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(
+            bed.type_key_state(KEY_A).1 & u16::from(LOCK),
+            u16::from(LOCK)
+        );
+        // then pressed in the shown window: off, on both sides
+        bed.type_key_state(CAPS);
+        assert_eq!(state_of(&bed.agent, master).0, 0);
+    }
+}

@@ -1110,7 +1110,7 @@ impl Target {
 /// and XKB reports it as a BellNotify only to the clients that selected bells
 /// on that very keyboard. A client with no window rings on the virtual core
 /// keyboard. -showwindows gives every client with a top-level the reverse
-/// master (`reverse::adopt_client`), so those clients ring on its keyboard.
+/// master (`reverse::adopt_at_create`), so those clients ring on its keyboard.
 /// On GNOME's Xwayland every client is on the core keyboard, where mutter
 /// listens: listening on both keyboards here hears the same bells. A bell
 /// rings on one master keyboard (and its slaves, which nobody selects here),
@@ -1320,6 +1320,7 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
             if let Some(devs) = agent.reverse.as_ref().filter(|_| server.config.showwindows) {
                 // one reverse thread for the process: it outlives agent restarts
                 // (the master device stays, and the thread re-reads windows)
+                let groups = server.clone();
                 reverse::spawn_once(
                     display,
                     devs.clone(),
@@ -1328,6 +1329,7 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
                     !server.config.nodecorations,
                     server.config.windowbuttons.clone(),
                     server.config.hidpi() && !server.config.showscreen,
+                    Box::new(move |g| groups.desktop_group.report(g)),
                 );
             }
             if restart {
@@ -1432,6 +1434,7 @@ impl Drop for Teardown {
         server.damage.clear_external();
         server.clipboard.clear_watcher();
         server.cursor.clear_notify();
+        server.keymap_notify.clear();
     }
 }
 
@@ -1800,6 +1803,9 @@ impl Agent {
         server
             .damage
             .set_external(false, Some(Box::new(poke.clone())));
+        // and when the desktop's keymap or its active layout changes (an
+        // input-source switch must reach the X keyboard before the next key)
+        server.keymap_notify.set(Box::new(poke.clone()));
         // and when the desktop's cursor sprite changes
         let cursor = match cursor::CursorSync::new(&conn, root, top) {
             Ok(c) => {
@@ -2331,6 +2337,7 @@ impl Agent {
             if pfds[1].revents != 0 {
                 let mut v: u64 = 0;
                 unsafe { libc::read(self.wake.as_raw_fd(), (&mut v as *mut u64).cast(), 8) };
+                self.sync_keymap();
                 self.update_watching()?;
                 self.dynres_answers()?;
                 if let Some(c) = self.clip.as_mut() {
@@ -4036,8 +4043,15 @@ impl Agent {
             }
             self.clients = bases;
         }
-        // the compositor keymap changed (or a failed upload is due a retry: a
-        // transient failure must not leave the X server on the wrong layout)
+        self.sync_keymap();
+        Ok(())
+    }
+
+    /// Uploads the compositor keymap if it changed (or a failed upload is due
+    /// a retry: a transient failure must not leave the X server on the wrong
+    /// layout). At every housekeeping round, and when the keymap's change
+    /// wakes us (`Server::keymap_notify`).
+    fn sync_keymap(&mut self) {
         let generation = self.server.keymap_gen.load(Ordering::Acquire);
         let due = self
             .keymap_retry
@@ -4057,7 +4071,6 @@ impl Agent {
                 self.keymap_retry = Some((generation, Instant::now() + delay, delay));
             }
         }
-        Ok(())
     }
 
     /// Starts or stops capture for our clients: one holds a DAMAGE object, or
@@ -4616,7 +4629,7 @@ mod tests {
         let reverse = u8::try_from(devs.keyboard).unwrap();
         assert_eq!(bells, super::BellKeyboards(vec![core, reverse]));
         // a client with a top-level, adopted as the reverse thread does at its
-        // CreateNotify (reverse::adopt_client), and one without a window
+        // CreateNotify (reverse::adopt_at_create), and one without a window
         let shown = xvfb.connect();
         let w = shown.generate_id().unwrap();
         let s = &shown.setup().roots[0];
