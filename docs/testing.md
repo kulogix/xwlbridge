@@ -106,6 +106,18 @@ inside your own desktop session). Besides the window extension's (see [extension
   client that connects while the agent is gone, in its slot, must be adopted (its core focus is its own window); and
   the agent must never take the keyboard of shown windows for its own (160 checks for 20 restarts, with xterm and
   PipeWire).
+- `run_window_geometry.sh BRIDGE [xvnc|xvfb|xwayland]`: the window geometry of shown windows, with the bridge under
+  `WAYLAND_DEBUG=client`. Decorated windows are mapped, resized by their client and by the desktop, maximised and
+  restored, unmapped and mapped again at desktop scale 1, then at scale 2 (one window shown across the change), and
+  on Xvnc a fullscreen window's mode change is presented on its emulated mode; at scale 1 an override-redirect popup
+  menu (an `xdg_popup`) is mapped, unmapped, mapped again and resized. A second bridge then shows its X screen with
+  `-showscreen`, scaled to fit the work area: that window declares no geometry (as rootful Xwayland), and the
+  desktop's frame must be the surface its viewport makes. GNOME Shell's log must hold no `invalid window geometry`
+  warning, and `window_geometry_check.py` reads both bridges' protocol logs: every `xdg_surface.set_window_geometry`
+  must go with a commit that has a buffer and lie within the surface that commit makes, and the geometry in force
+  must lie within every later commit's surface. The frame (6 px margin, 46 px header, logical) and where windows
+  open, maximise and restore are checked too, and screenshots of the frame are kept (`shot.*.png` in `OUT`) for
+  comparisons between builds (49 checks on Xvnc, 44 on the other engines).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

@@ -436,6 +436,122 @@ fn logical_x(w: i32, h: i32, scale: u32) -> (i32, i32) {
     (((w + s / 2) / s).max(1), ((h + s / 2) / s).max(1))
 }
 
+/// An `xdg_surface` window geometry: `(x, y, width, height)`, logical and
+/// surface-local (`xdg_surface.set_window_geometry`).
+type Geometry = (i32, i32, i32, i32);
+
+/// The logical size a shown window's parent surface gets from an X-pixel
+/// buffer of `w`x`h`: its viewport destination (X / S, see [`logical_x`])
+/// when it has a viewport, else the buffer itself (buffer scale 1).
+fn surface_logical(viewport: bool, w: i32, h: i32, scale: u32) -> (i32, i32) {
+    if viewport {
+        logical_x(w, h, scale)
+    } else {
+        (w.max(1), h.max(1))
+    }
+}
+
+/// The window geometry to send with a parent commit whose buffer makes the
+/// surface `size` (logical, [`surface_logical`]), given the geometry `sent`
+/// last: the whole surface, unless that is what was sent last.
+///
+/// A `-showwindows` window's geometry is always the whole parent surface:
+/// while framed, the surface box (content, header and resize margin; mutter
+/// clips pointer input to the window geometry, so the chrome must be inside
+/// it); unframed, maximised or fullscreen, the content; presenting an
+/// emulated mode, the monitor. Only the drop shadow, a subsurface below the
+/// parent, lies outside it. The `-showscreen` window declares none
+/// ([`declares_geometry`]).
+///
+/// It goes out with the commit that attaches that buffer, never before:
+/// the geometry is double-buffered state applied by that commit, and mutter
+/// intersects it with the surface tree's extents at each commit
+/// (`meta_wayland_xdg_surface_post_apply_state`). On a commit without a
+/// buffer, such as the initial commit before the first configure, the
+/// extents are empty, so is the intersection, and mutter logs "Client
+/// provided invalid window geometry for xdg_surface#N (...). Working around.";
+/// on a commit of an older, smaller buffer it is cut to that buffer. GTK and
+/// libdecor send it the same way, with the buffer it describes.
+///
+/// Width and height are at least 1: a geometry of zero or negative size is a
+/// protocol error (`xdg_surface.invalid_size`), which would end every shown
+/// window on the connection.
+fn geometry_update(sent: Option<Geometry>, size: (i32, i32)) -> Option<Geometry> {
+    let g = (0, 0, size.0.max(1), size.1.max(1));
+    (sent != Some(g)).then_some(g)
+}
+
+/// Whether a shown window declares its window geometry: every `-showwindows`
+/// window does ([`geometry_update`]); the `-showscreen` window does not, as
+/// rootful Xwayland's own window does not (only its libdecor frame, with
+/// `-decorate`, sets one). Its surface is the X screen scaled to fit the
+/// work area by the viewport destination `rescale` sets ([`screen_fit`]),
+/// not X / S, and it is the window and nothing else: mutter's default
+/// geometry, the surface's extents at every commit, is exactly that, and it
+/// can never lie outside the surface. (0.3.0 sent none either.)
+fn declares_geometry(role: &Role) -> bool {
+    !matches!(role, Role::Screen { .. })
+}
+
+/// The `-showscreen` window's fit for the compositor's size `size` for it
+/// (logical; 0: the window's own choice): the scale (at most 1) that fits the
+/// X screen `screen` (X pixels) into it, and the viewport destination that
+/// makes the window's surface (logical, at least 1x1).
+fn screen_fit(screen: (u16, u16), size: (i32, i32)) -> (f64, (i32, i32)) {
+    let (sw, sh) = (f64::from(screen.0), f64::from(screen.1));
+    let scale = if size.0 > 0 && size.1 > 0 {
+        (f64::from(size.0) / sw)
+            .min(f64::from(size.1) / sh)
+            .min(1.0)
+    } else {
+        1.0
+    };
+    let (dw, dh) = ((sw * scale).round() as i32, (sh * scale).round() as i32);
+    (scale, (dw.max(1), dh.max(1)))
+}
+
+/// A shown window's parent surface, for [`attach_parent`].
+struct Parent<'a> {
+    surface: &'a wl_surface::WlSurface,
+    xdg: &'a xdg_surface::XdgSurface,
+    viewport: Option<&'a wp_viewport::WpViewport>,
+    /// The window's role: whether it declares a geometry at all
+    /// ([`declares_geometry`]).
+    role: &'a Role,
+}
+
+/// Attaches `buffer` to a shown window's parent surface, which it makes
+/// `size` (logical, [`surface_logical`]): the viewport destination, then the
+/// window geometry that size calls for ([`geometry_update`], recorded in
+/// `sent`; none for a window that declares none, [`declares_geometry`]), then
+/// the buffer. All three are double-buffered and take effect together with
+/// the commit the caller makes next (after its damage); every buffer the
+/// bridge commits on a parent goes through here, and no other path sends a
+/// window geometry.
+fn attach_parent(
+    p: &Parent<'_>,
+    sent: &mut Option<Geometry>,
+    buffer: &wl_buffer::WlBuffer,
+    size: (i32, i32),
+) {
+    if let Some(v) = p.viewport {
+        v.set_destination(size.0.max(1), size.1.max(1));
+    }
+    if declares_geometry(p.role)
+        && let Some(g) = geometry_update(*sent, size)
+    {
+        p.xdg.set_window_geometry(g.0, g.1, g.2, g.3);
+        *sent = Some(g);
+    }
+    p.surface.attach(Some(buffer), 0, 0);
+}
+
+/// The origin of the window geometry last sent (surface-local, logical);
+/// `(0, 0)` before the first buffer, where the surface's origin is.
+fn geometry_origin(sent: Option<Geometry>) -> (i32, i32) {
+    sent.map_or((0, 0), |g| (g.0, g.1))
+}
+
 /// The logical content size of an X-pixel content size: what `FrameGeom`
 /// (logical) and pointer positions are measured in.  The header hit-test,
 /// hover and edge cursor must use this, never the X content size, or at S = 2
@@ -1684,8 +1800,11 @@ struct Shown {
     csd: Option<[i32; 4]>,
     /// The header, when framed (its own `wl_subsurface`).
     chrome: Option<Chrome>,
-    /// The window geometry last set (`content` at the surface offset).
-    window_geometry: (i32, i32, i32, i32),
+    /// The window geometry last sent (always the whole parent surface, see
+    /// [`geometry_update`]); `None` until the first buffer commit, which
+    /// sends it, and always for the `-showscreen` window, which declares
+    /// none ([`declares_geometry`]).
+    window_geometry: Option<Geometry>,
 }
 
 impl Shown {
@@ -3147,7 +3266,6 @@ impl State {
     /// Shows or hides the header with the compositor's maximised/fullscreen
     /// state (the design removes it there; the geometry stays content).
     fn update_header(&mut self, w: Window) {
-        let scale = self.scale();
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
@@ -3187,31 +3305,19 @@ impl State {
         } else if c.shadow_buffers.is_none() || c.shadow_dirty {
             c.shadow_dirty = true;
         }
-        // The window geometry follows the surface: whole surface while the
-        // header is drawn, content (origin 0,0) while maximised/fullscreen,
-        // because `s.frame` is NONE there and the buffer is content-sized.
-        let geom = if want && s.frame.is_framed() {
-            let (sw, sh) = surface_x(s.frame, (s.width, s.height), scale);
-            let (lw, lh) = logical_x(i32::from(sw), i32::from(sh), scale);
-            (0, 0, lw, lh)
-        } else {
-            let (lw, lh) = logical_x(i32::from(s.width), i32::from(s.height), scale);
-            (0, 0, lw, lh)
-        };
-        if s.window_geometry != geom {
-            s.xdg_surface
-                .set_window_geometry(geom.0, geom.1, geom.2, geom.3);
-            s.window_geometry = geom;
-            // The geometry applies with the next buffer commit.  Do not
-            // commit here: an empty commit consumes the pending
-            // xdg_surface.ack_configure, and mutter then never matches the
-            // ack to its configure.  The configure stays pending, and when a
-            // maximise comes `save_rect` takes the saved
-            // rectangle from that stale configure (which has no position, so
-            // x/y stay 0): a decorated window unmaximised to the work-area
-            // origin instead of where it was.  The buffer commit in
-            // `try_paint` carries the ack instead.
-        }
+        // The window geometry follows the surface (whole surface while the
+        // header is drawn, content while maximised/fullscreen, because
+        // `s.frame` is NONE there and the buffer is content-sized).  It is
+        // not sent here but by `try_paint`, with the commit of the buffer
+        // it describes (`geometry_update`): the state change that brought
+        // us here marked the window dirty.  Do not commit here either: an
+        // empty commit consumes the pending xdg_surface.ack_configure, and
+        // mutter then never matches the ack to its configure.  The
+        // configure stays pending, and when a maximise comes `save_rect`
+        // takes the saved rectangle from that stale configure (which has
+        // no position, so x/y stay 0): a decorated window unmaximised to
+        // the work-area origin instead of where it was.  The buffer commit
+        // in `try_paint` carries the ack instead.
         self.paint_shadow(w);
     }
 
@@ -3926,16 +4032,16 @@ impl State {
         } else {
             None
         };
-        if frame.is_framed() {
-            // the window geometry is the whole surface while framed: mutter
-            // clips pointer input (the header and the resize margins) to it,
-            // so the chrome must be inside. winsync still works in content
-            // coordinates; the conversion is at its boundary.  The protocol
-            // geometry is logical: the X surface / S.
-            let (sw, sh) = self.surface_x(frame, (width, height));
-            let (lw, lh) = self.logical_size(i32::from(sw), i32::from(sh));
-            xdg_surface.set_window_geometry(0, 0, lw, lh);
-        }
+        // The initial commit carries no window geometry: the surface has no
+        // buffer yet, and mutter cuts the geometry to what the surface
+        // covers at the commit that sets it, here nothing (it logged
+        // "invalid window geometry ... Working around" for every framed
+        // window).  The first buffer commit sends it (`try_paint`,
+        // `geometry_update`): while framed the whole surface box, since
+        // mutter clips pointer input (the header and the resize margins) to
+        // it.  winsync still works in content coordinates; the conversion
+        // is at its boundary.
+        //
         // maximised under fullscreen when both were asked, as mutter keeps
         // both. The compositor answers each request with its own configure,
         // in this order, which `wmstate::Answers` relies on
@@ -4041,14 +4147,7 @@ impl State {
             decision,
             csd,
             chrome,
-            window_geometry: if frame.is_framed() {
-                let (sw, sh) = self.surface_x(frame, (width, height));
-                let (lw, lh) = self.logical_size(i32::from(sw), i32::from(sh));
-                (0, 0, lw, lh)
-            } else {
-                let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
-                (0, 0, lw, lh)
-            },
+            window_geometry: None,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -4416,13 +4515,15 @@ impl State {
         // xdg_positioner's anchor rectangle is relative to the parent's
         // *logical window geometry* (xdg-shell set_anchor_rect).  A normally
         // framed window's geometry is the whole surface, so the (logical)
-        // content origin is added; a maximised/fullscreen window's geometry
-        // is the content at `(fx,fy)`, so the geometry origin is subtracted
-        // again (measured: LibreOffice, maximised, menus were 6 px off).
-        // Both frame and window_geometry are logical; only the X popup
+        // content origin is added; a maximised/fullscreen window has no
+        // frame (`p.frame` is NONE) and its geometry is the content, so
+        // nothing is (measured: LibreOffice, maximised, menus were 6 px off
+        // when the frame's offset was kept).  The geometry's own origin is
+        // subtracted; it is the surface origin (`geometry_update`).  Both
+        // frame and window_geometry are logical; only the X popup
         // coordinates above needed Space.
         let (fx, fy) = p.frame.content_origin();
-        let (gx, gy) = (p.window_geometry.0, p.window_geometry.1);
+        let (gx, gy) = geometry_origin(p.window_geometry);
         let wm_base = self.wm_base.as_ref().expect("checked at start");
         let positioner = wm_base.create_positioner(qh, ());
         positioner.set_size(
@@ -4535,7 +4636,7 @@ impl State {
                 },
                 csd: None,
                 chrome: None,
-                window_geometry: (0, 0, i32::from(width), i32::from(height)),
+                window_geometry: None,
             },
         );
         self.popups.push(w);
@@ -5300,7 +5401,7 @@ impl State {
                 Role::Popup { parent, .. } => self.windows.get(&parent),
                 _ => None,
             })
-            .map(|p| (p.window_geometry.0, p.window_geometry.1));
+            .map(|p| geometry_origin(p.window_geometry));
         if let (
             Some((gx, gy)),
             Some(Shown {
@@ -5320,14 +5421,13 @@ impl State {
             // xdg_popup.configure is relative to the parent's *logical*
             // window geometry, the X window to its content: convert the
             // configure point to X once through Space, then subtract the
-            // content origin's offset *from the geometry origin* (zero for a
-            // normally framed window, `(fx,fy)` while maximised/fullscreen).
+            // parent's content origin, measured from the geometry origin
+            // (the surface origin, `geometry_update`): `(fx,fy)` for a
+            // normally framed parent, zero while maximised/fullscreen.
             let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
             let (fx, fy) = frame.content_origin();
-            let (ox, oy) = (
-                (fx - s.window_geometry.0) * scale,
-                (fy - s.window_geometry.1) * scale,
-            );
+            let (gx, gy) = geometry_origin(s.window_geometry);
+            let (ox, oy) = ((fx - gx) * scale, (fy - gy) * scale);
             let (nx, ny) = popup_position(origin, (px * scale - ox, py * scale - oy));
             if (nx, ny) != (i32::from(s.x), i32::from(s.y)) {
                 crate::vlog!(
@@ -5485,14 +5585,9 @@ impl State {
                 map: map.cast::<u8>(),
                 len: frame * 2,
             });
-            if s.viewport.is_some() {
-                let (lw, lh) = (
-                    (i32::from(width) + scale / 2) / scale,
-                    (i32::from(height) + scale / 2) / scale,
-                );
-                s.xdg_surface
-                    .set_window_geometry(0, 0, lw.max(1), lh.max(1));
-            }
+            // (the window geometry for these buffers goes with the commit
+            // that attaches one, below: a commit before that, or none, must
+            // not carry it)
         }
         let Some(s) = self.windows.get(&w) else {
             return Ok(());
@@ -5625,7 +5720,22 @@ impl State {
                         return Err(e.into());
                     }
                     busy[j] = true;
-                    s.surface.attach(Some(&buffers[j]), 0, 0);
+                    // the parent is the monitor: so is its window geometry
+                    let size = surface_logical(
+                        s.viewport.is_some(),
+                        p.monitor.0,
+                        p.monitor.1,
+                        scale as u32,
+                    );
+                    // (its viewport destination is set above, for every
+                    // presentation frame)
+                    let parent = Parent {
+                        surface: &s.surface,
+                        xdg: &s.xdg_surface,
+                        viewport: None,
+                        role: &s.role,
+                    };
+                    attach_parent(&parent, &mut s.window_geometry, &buffers[j], size);
                     s.surface.damage_buffer(0, 0, p.monitor.0, p.monitor.1);
                     p.cpu_ns = p.cpu_ns.saturating_add(started.elapsed().as_nanos() as u64);
                     p.comp_frames += 1;
@@ -5679,36 +5789,40 @@ impl State {
                 s.depth != 32,
                 radius,
             );
-            // normal: the whole surface (chrome takes input there);
-            // maximised/fullscreen: the content, because the header is gone.
-            // The protocol geometry is logical (X / S).
+            // The window geometry is the whole surface box, with this buffer
+            // (the chrome takes input there; while maximised/fullscreen
+            // `s.frame` is NONE and the other branch shows the content).
+            // The protocol geometry is logical (X / S), the viewport's
+            // destination.
             let (sw, sh) = (i32::from(cw) + 2 * mx, i32::from(ch) + mh + mx);
-            let geom = if s.maximized || s.fullscreen {
-                (
-                    s.frame.margin,
-                    s.frame.header,
-                    logical(i32::from(cw)),
-                    logical(i32::from(ch)),
-                )
-            } else {
-                (0, 0, logical(sw), logical(sh))
+            let size = surface_logical(s.viewport.is_some(), sw, sh, scale as u32);
+            let parent = Parent {
+                surface: &s.surface,
+                xdg: &s.xdg_surface,
+                viewport: s.viewport.as_ref(),
+                role: &s.role,
             };
-            if s.window_geometry != geom {
-                s.xdg_surface
-                    .set_window_geometry(geom.0, geom.1, geom.2, geom.3);
-                s.window_geometry = geom;
-            }
-            if let Some(v) = s.viewport.as_ref() {
-                v.set_destination(logical(sw), logical(sh));
-            }
-            s.surface.attach(Some(&b.buffers[i]), 0, 0);
+            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
             s.surface
                 .damage_buffer(ox, oy, i32::from(cw), i32::from(ch));
         } else {
-            if let Some(v) = s.viewport.as_ref() {
-                v.set_destination(logical(i32::from(b.width)), logical(i32::from(b.height)));
-            }
-            s.surface.attach(Some(&b.buffers[i]), 0, 0);
+            // unframed, maximised, fullscreen, a popup, or the -showscreen
+            // window: that one keeps its viewport in its role (`rescale` sets
+            // the destination), so `size` here is its buffer and serves no
+            // geometry: it declares none (`declares_geometry`)
+            let size = surface_logical(
+                s.viewport.is_some(),
+                i32::from(b.width),
+                i32::from(b.height),
+                scale as u32,
+            );
+            let parent = Parent {
+                surface: &s.surface,
+                xdg: &s.xdg_surface,
+                viewport: s.viewport.as_ref(),
+                role: &s.role,
+            };
+            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
             s.surface
                 .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
         }
@@ -5878,7 +5992,6 @@ impl State {
         // the emulated mode and the monitor are X pixels; wl_output's
         // positions and all Wayland destinations are logical (X / S)
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
-        let (lw, lh) = logical_x(mw, mh, scale as u32);
         let monitor = (mw, mh);
         // The game's pixels are its mode (X pixels); at 2x the fullscreen
         // configure may have made the X window the monitor's size, which
@@ -5952,6 +6065,16 @@ impl State {
             t.unset_fullscreen();
         }
         let parent = s.surface.clone();
+        // the parent becomes the monitor, and so does its window geometry,
+        // with the commit of the monitor-sized buffer below (`attach_parent`)
+        let size = surface_logical(s.viewport.is_some(), mw, mh, scale as u32);
+        let mut geometry = s.window_geometry;
+        let shown = Parent {
+            surface: &s.surface,
+            xdg: &s.xdg_surface,
+            viewport: s.viewport.as_ref(),
+            role: &s.role,
+        };
         let kind = if gpu {
             let Some(compositor) = self.compositor.as_ref() else {
                 return;
@@ -5979,10 +6102,7 @@ impl State {
             // the parent is the monitor: one black frame, then the child
             // carries every game frame; the parent's viewport destination is
             // the logical monitor size.
-            if let Some(v) = s.viewport.as_ref() {
-                v.set_destination(lw, lh);
-            }
-            parent.attach(Some(&buffers[0]), 0, 0);
+            attach_parent(&shown, &mut geometry, &buffers[0], size);
             parent.damage_buffer(0, 0, mw, mh);
             parent.commit();
             child.commit();
@@ -5996,10 +6116,7 @@ impl State {
                 sync,
             }
         } else {
-            if let Some(v) = s.viewport.as_ref() {
-                v.set_destination(lw, lh);
-            }
-            parent.attach(Some(&buffers[0]), 0, 0);
+            attach_parent(&shown, &mut geometry, &buffers[0], size);
             parent.damage_buffer(0, 0, mw, mh);
             parent.commit();
             PresentKind::Cpu {
@@ -6036,14 +6153,10 @@ impl State {
             }
         );
         if let Some(s) = self.windows.get_mut(&w) {
-            // the fullscreen parent's window geometry is the logical monitor;
-            // the viewport destination above carries the X-pixel buffer.
-            let geom = (0, 0, lw, lh);
-            if s.window_geometry != geom {
-                s.xdg_surface
-                    .set_window_geometry(geom.0, geom.1, geom.2, geom.3);
-                s.window_geometry = geom;
-            }
+            // the fullscreen parent's window geometry is the logical monitor,
+            // sent with its first buffer above; the viewport destination
+            // carries the X-pixel buffer.
+            s.window_geometry = geometry;
             s.present = Some(Present {
                 monitor,
                 origin: (mx, my),
@@ -8370,7 +8483,7 @@ impl State {
                 },
                 csd: None,
                 chrome: None,
-                window_geometry: (0, 0, i32::from(sw), i32::from(sh)),
+                window_geometry: None,
             },
         );
         Ok(())
@@ -8378,12 +8491,7 @@ impl State {
 
     /// The compositor's size for the screen window: scale to fit it.
     fn rescale(&mut self, width: i32, height: i32) {
-        let (sw, sh) = (f64::from(self.screen.0), f64::from(self.screen.1));
-        let scale = if width > 0 && height > 0 {
-            (f64::from(width) / sw).min(f64::from(height) / sh).min(1.0)
-        } else {
-            1.0
-        };
+        let (scale, (dw, dh)) = screen_fit(self.screen, (width, height));
         let Some(c) = self.canvas.as_mut() else {
             return;
         };
@@ -8398,8 +8506,7 @@ impl State {
             ..
         }) = self.windows.get(&self.root)
         {
-            let (dw, dh) = ((sw * scale).round() as i32, (sh * scale).round() as i32);
-            v.set_destination(dw.max(1), dh.max(1));
+            v.set_destination(dw, dh);
             crate::log!("-showscreen: shown at {dw}x{dh} (scale {scale:.3})");
         }
         self.screen_dirty();
@@ -10924,5 +11031,490 @@ mod tests {
         // (a client with no window is on the core keyboard)
         let plain = xvfb.connect();
         assert_ne!(core_keyboard(&plain), devs.keyboard);
+    }
+
+    /// A shown window's parent surface on a client connection whose other
+    /// end is read back by the test (no compositor): its xdg_surface,
+    /// viewport, role and shm buffers of the sizes asked for.
+    struct ParentWire {
+        conn: WlConnection,
+        server: std::os::unix::net::UnixStream,
+        _queue: EventQueue<WireClient>,
+        surface: wl_surface::WlSurface,
+        xdg: xdg_surface::XdgSurface,
+        viewport: wp_viewport::WpViewport,
+        /// A `-showwindows` toplevel, or the `-showscreen` window (which
+        /// keeps the viewport in its role, as `show_screen` makes it)
+        role: Role,
+        _pool: wl_shm_pool::WlShmPool,
+        _fd: OwnedFd,
+        buffers: Vec<(wl_buffer::WlBuffer, (i32, i32))>,
+    }
+
+    struct WireClient;
+    wayland_client::delegate_noop!(WireClient: ignore wayland_client::protocol::wl_registry::WlRegistry);
+    wayland_client::delegate_noop!(WireClient: ignore wl_compositor::WlCompositor);
+    wayland_client::delegate_noop!(WireClient: ignore wl_surface::WlSurface);
+    wayland_client::delegate_noop!(WireClient: ignore wl_region::WlRegion);
+    wayland_client::delegate_noop!(WireClient: ignore xdg_wm_base::XdgWmBase);
+    wayland_client::delegate_noop!(WireClient: ignore xdg_surface::XdgSurface);
+    wayland_client::delegate_noop!(WireClient: ignore xdg_toplevel::XdgToplevel);
+    wayland_client::delegate_noop!(WireClient: ignore wp_viewporter::WpViewporter);
+    wayland_client::delegate_noop!(WireClient: ignore wp_viewport::WpViewport);
+    wayland_client::delegate_noop!(WireClient: ignore wl_shm::WlShm);
+    wayland_client::delegate_noop!(WireClient: ignore wl_shm_pool::WlShmPool);
+    wayland_client::delegate_noop!(WireClient: ignore wl_buffer::WlBuffer);
+
+    /// One request as the compositor reads it: (sender id, opcode, args as
+    /// 32-bit words).
+    type Req = (u32, u16, Vec<i32>);
+
+    impl ParentWire {
+        /// A toplevel with one buffer of each X-pixel size in `sizes`.
+        fn new(sizes: &[(i32, i32)]) -> ParentWire {
+            ParentWire::with_role(sizes, false)
+        }
+
+        /// The `-showscreen` window, with one buffer of each size in `sizes`.
+        fn screen(sizes: &[(i32, i32)]) -> ParentWire {
+            ParentWire::with_role(sizes, true)
+        }
+
+        fn with_role(sizes: &[(i32, i32)], screen: bool) -> ParentWire {
+            let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+            server.set_nonblocking(true).unwrap();
+            let conn = WlConnection::from_socket(client).unwrap();
+            let queue = conn.new_event_queue::<WireClient>();
+            let qh = queue.handle();
+            let registry = conn.display().get_registry(&qh, ());
+            let compositor = registry.bind::<wl_compositor::WlCompositor, _, _>(1, 4, &qh, ());
+            let wm_base = registry.bind::<xdg_wm_base::XdgWmBase, _, _>(2, 1, &qh, ());
+            let viewporter = registry.bind::<wp_viewporter::WpViewporter, _, _>(3, 1, &qh, ());
+            let shm = registry.bind::<wl_shm::WlShm, _, _>(4, 1, &qh, ());
+            // (made as every surface is, `surfaces`: no floor here, as on a
+            // compositor without mutter's globals)
+            let surface = surfaces::Surfaces::default().create(&compositor, &qh, ());
+            let xdg = wm_base.get_xdg_surface(&surface, &qh, ());
+            let toplevel = xdg.get_toplevel(&qh, ());
+            let viewport = viewporter.get_viewport(&surface, &qh, ());
+            let role = if screen {
+                Role::Screen {
+                    toplevel,
+                    viewport: Some(viewport.clone()),
+                }
+            } else {
+                Role::Toplevel(toplevel)
+            };
+            let fd = memfd(4096).unwrap();
+            let pool = shm.create_pool(fd.as_fd(), 4096, &qh, ());
+            // (the compositor would check the sizes against the pool; the
+            // test reads the requests only)
+            let buffers = sizes
+                .iter()
+                .map(|&(w, h)| {
+                    let b = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, &qh, ());
+                    (b, (w, h))
+                })
+                .collect();
+            let mut s = ParentWire {
+                conn,
+                server,
+                _queue: queue,
+                surface,
+                xdg,
+                viewport,
+                role,
+                _pool: pool,
+                _fd: fd,
+                buffers,
+            };
+            s.sent(); // the set-up
+            s
+        }
+
+        /// The parent as `try_paint` passes it: the window's own viewport
+        /// (`Shown.viewport`, `None` for the `-showscreen` window) and role.
+        fn parent(&self) -> Parent<'_> {
+            Parent {
+                surface: &self.surface,
+                xdg: &self.xdg,
+                viewport: (!matches!(self.role, Role::Screen { .. })).then_some(&self.viewport),
+                role: &self.role,
+            }
+        }
+
+        /// The requests that reached the compositor since the last call.
+        fn sent(&mut self) -> Vec<Req> {
+            use std::io::Read;
+            self.conn.flush().expect("the connection is alive");
+            let mut all = Vec::new();
+            let mut buf = [0u8; 65536];
+            loop {
+                match self.server.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => all.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("read: {e}"),
+                }
+            }
+            let word = |at: usize| u32::from_ne_bytes(all[at..at + 4].try_into().unwrap());
+            let mut out = Vec::new();
+            let mut at = 0;
+            while at + 8 <= all.len() {
+                let (id, w) = (word(at), word(at + 4));
+                let size = (w >> 16) as usize;
+                let args = (at + 8..at + size)
+                    .step_by(4)
+                    .map(|a| word(a) as i32)
+                    .collect();
+                out.push((id, (w & 0xffff) as u16, args));
+                at += size;
+            }
+            assert_eq!(at, all.len(), "whole messages");
+            out
+        }
+
+        /// What the bridge does to show a new buffer `i` on the parent: the
+        /// attach with its size's geometry, the damage, the commit.
+        fn commit_buffer(&self, i: usize, sent: &mut Option<Geometry>, size: (i32, i32)) {
+            let (b, (w, h)) = &self.buffers[i];
+            attach_parent(&self.parent(), sent, b, size);
+            self.surface.damage_buffer(0, 0, *w, *h);
+            self.surface.commit();
+        }
+    }
+
+    /// mutter 50.1's window geometry rule for one xdg_surface, over the
+    /// requests the compositor read (`meta_wayland_xdg_surface_post_apply_state`
+    /// with `meta_wayland_shell_surface_determine_geometry`): at each commit
+    /// the geometry set last is intersected with the surface's extents (its
+    /// viewport destination, or its buffer; nothing without a buffer); a
+    /// commit that sets a geometry whose intersection is empty is the
+    /// "Client provided invalid window geometry ... Working around." warning.
+    /// (Subsurfaces count for mutter too: none here.)  Returns, per commit,
+    /// the effective geometry, whether a geometry was set with it and whether
+    /// mutter warned.
+    #[derive(Default)]
+    struct Mutter {
+        buffer: Option<(i32, i32)>,
+        dest: Option<(i32, i32)>,
+        unconstrained: Option<Geometry>,
+        /// the next commit's attach (`Some(None)`: a detach), destination
+        /// and window geometry
+        pending_buffer: Option<Option<(i32, i32)>>,
+        pending_dest: Option<(i32, i32)>,
+        pending_geometry: Option<Geometry>,
+    }
+
+    impl Mutter {
+        /// The surface's extents after the last commit read (logical; `None`
+        /// without a buffer): mutter's default window geometry for a surface
+        /// that never set one (`meta_wayland_shell_surface_calculate_geometry`).
+        fn extents(&self) -> Option<(i32, i32)> {
+            self.buffer.map(|b| self.dest.unwrap_or(b))
+        }
+
+        fn read(&mut self, s: &ParentWire, reqs: &[Req]) -> Vec<(Option<Geometry>, bool, bool)> {
+            let (surface, xdg, viewport) = (
+                s.surface.id().protocol_id(),
+                s.xdg.id().protocol_id(),
+                s.viewport.id().protocol_id(),
+            );
+            let size_of = |id: i32| {
+                s.buffers
+                    .iter()
+                    .find(|(b, _)| b.id().protocol_id() as i32 == id)
+                    .map(|(_, sz)| *sz)
+            };
+            let mut commits = Vec::new();
+            for (id, op, a) in reqs {
+                let (id, op) = (*id, *op);
+                if id == xdg && op == xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE {
+                    self.pending_geometry = Some((a[0], a[1], a[2], a[3]));
+                } else if id == viewport && op == wp_viewport::REQ_SET_DESTINATION_OPCODE {
+                    self.pending_dest = Some((a[0], a[1]));
+                } else if id == surface && op == wl_surface::REQ_ATTACH_OPCODE {
+                    self.pending_buffer = Some(if a[0] == 0 { None } else { size_of(a[0]) });
+                } else if id == surface && op == wl_surface::REQ_COMMIT_OPCODE {
+                    if let Some(b) = self.pending_buffer.take() {
+                        self.buffer = b;
+                    }
+                    if let Some(d) = self.pending_dest.take() {
+                        self.dest = Some(d);
+                    }
+                    let set = self.pending_geometry.take();
+                    if set.is_some() {
+                        self.unconstrained = set;
+                    }
+                    let extents = self.extents();
+                    let effective = self.unconstrained.map(|(x, y, w, h)| {
+                        let (ew, eh) = extents.unwrap_or((0, 0));
+                        let (x0, y0) = (x.max(0), y.max(0));
+                        let (x1, y1) = ((x + w).min(ew), (y + h).min(eh));
+                        (x0, y0, (x1 - x0).max(0), (y1 - y0).max(0))
+                    });
+                    let warned = set.is_some() && effective.is_some_and(|g| g.2 == 0 || g.3 == 0);
+                    commits.push((effective, set.is_some(), warned));
+                }
+            }
+            commits
+        }
+    }
+
+    #[test]
+    fn a_shown_window_s_geometry_goes_with_its_first_buffer() {
+        // a framed 212x192 xlogo at S = 1: the surface box is 224x244
+        let mut s = ParentWire::new(&[(224, 244)]);
+        let mut mutter = Mutter::default();
+        let mut sent = None;
+        // show's initial commit, before the first configure: no buffer, so
+        // no geometry (0.3.0 sent the box here, and mutter warned)
+        s.surface.commit();
+        let reqs = s.sent();
+        assert_eq!(reqs.len(), 1, "the commit alone: {reqs:?}");
+        assert_eq!(mutter.read(&s, &reqs), vec![(None, false, false)]);
+        // the first buffer brings the geometry, in its own commit
+        s.commit_buffer(0, &mut sent, (224, 244));
+        let reqs = s.sent();
+        let ops: Vec<(u32, u16)> = reqs.iter().map(|r| (r.0, r.1)).collect();
+        let (sid, xid, vid) = (
+            s.surface.id().protocol_id(),
+            s.xdg.id().protocol_id(),
+            s.viewport.id().protocol_id(),
+        );
+        assert_eq!(
+            ops,
+            vec![
+                (vid, wp_viewport::REQ_SET_DESTINATION_OPCODE),
+                (xid, xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE),
+                (sid, wl_surface::REQ_ATTACH_OPCODE),
+                (sid, wl_surface::REQ_DAMAGE_BUFFER_OPCODE),
+                (sid, wl_surface::REQ_COMMIT_OPCODE),
+            ]
+        );
+        assert_eq!(reqs[1].2, vec![0, 0, 224, 244]);
+        assert_eq!(
+            mutter.read(&s, &reqs),
+            vec![(Some((0, 0, 224, 244)), true, false)]
+        );
+        assert_eq!(sent, Some((0, 0, 224, 244)));
+        // a commit without a new buffer (a frame callback's, a drag mark's)
+        // and the next frame of the same size carry no geometry
+        s.surface.commit();
+        s.commit_buffer(0, &mut sent, (224, 244));
+        let reqs = s.sent();
+        assert!(
+            !reqs
+                .iter()
+                .any(|r| r.0 == xid && r.1 == xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE),
+            "{reqs:?}"
+        );
+        assert_eq!(
+            mutter.read(&s, &reqs),
+            vec![
+                (Some((0, 0, 224, 244)), false, false),
+                (Some((0, 0, 224, 244)), false, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn mutter_warns_for_a_geometry_on_a_commit_without_a_buffer() {
+        // 0.3.0's show: the frame's box set before the initial commit
+        let mut s = ParentWire::new(&[(224, 244)]);
+        let mut mutter = Mutter::default();
+        s.xdg.set_window_geometry(0, 0, 224, 244);
+        s.surface.commit();
+        let reqs = s.sent();
+        assert_eq!(
+            mutter.read(&s, &reqs),
+            vec![(Some((0, 0, 0, 0)), true, true)]
+        );
+        // the buffer commit then needed no geometry of its own to fix it
+        let mut sent = Some((0, 0, 224, 244));
+        s.commit_buffer(0, &mut sent, (224, 244));
+        let reqs = s.sent();
+        assert_eq!(
+            mutter.read(&s, &reqs),
+            vec![(Some((0, 0, 224, 244)), false, false)]
+        );
+    }
+
+    #[test]
+    fn the_geometry_follows_every_buffer_through_maximise_restore_resize_and_2x() {
+        let frame = decor::FrameGeom::ADWAITA;
+        // (X-pixel buffer, S): xlogo 212x192 framed; maximised (the frame
+        // detached: the content at its old size, then the work area);
+        // restored (the box of the work area, then of the old size); the
+        // client grows; at S = 2 a framed 424x384, an odd 425x385 and the
+        // monitor of an emulated mode; a 1x1 window
+        let steps: Vec<((i32, i32), u32)> = vec![
+            (surface_xi(frame, (212, 192), 1), 1),
+            ((212, 192), 1),
+            ((1280, 688), 1),
+            (surface_xi(frame, (1280, 688), 1), 1),
+            (surface_xi(frame, (212, 192), 1), 1),
+            (surface_xi(frame, (302, 252), 1), 1),
+            (surface_xi(frame, (424, 384), 2), 2),
+            (surface_xi(frame, (425, 385), 2), 2),
+            ((1920, 1200), 2),
+            ((1, 1), 1),
+        ];
+        let sizes: Vec<(i32, i32)> = steps.iter().map(|s| s.0).collect();
+        let mut s = ParentWire::new(&sizes);
+        let mut mutter = Mutter::default();
+        let mut sent = None;
+        s.surface.commit();
+        let reqs = s.sent();
+        mutter.read(&s, &reqs);
+        for (i, &((w, h), scale)) in steps.iter().enumerate() {
+            let size = surface_logical(true, w, h, scale);
+            s.commit_buffer(i, &mut sent, size);
+            let reqs = s.sent();
+            let commits = mutter.read(&s, &reqs);
+            let want = (0, 0, size.0, size.1);
+            // the geometry is the whole surface at every commit, and mutter
+            // never cuts it nor warns
+            assert_eq!(
+                commits,
+                vec![(Some(want), true, false)],
+                "step {i}: {w}x{h} at S = {scale}"
+            );
+            assert_eq!(sent, Some(want));
+        }
+    }
+
+    /// The framed surface box in X pixels as `i32`s (`surface_x`).
+    fn surface_xi(frame: decor::FrameGeom, content: (u16, u16), scale: u32) -> (i32, i32) {
+        let (w, h) = surface_x(frame, content, scale);
+        (i32::from(w), i32::from(h))
+    }
+
+    #[test]
+    fn the_framed_geometry_is_still_0_3_0_s_surface_box() {
+        // No change in where a framed window opens or how big the desktop
+        // takes it: what the first buffer commit sends now is what 0.3.0's
+        // show sent (the box / S) and its try_paint sent with each buffer
+        // (content + 2 m, content + H + m, X pixels / S).
+        let frame = decor::FrameGeom::ADWAITA;
+        for scale in [1u32, 2, 3] {
+            for content in [
+                (212u16, 192u16),
+                (151, 101),
+                (1, 1),
+                (425, 383),
+                (1280, 688),
+            ] {
+                let (sw, sh) = surface_xi(frame, content, scale);
+                let new = geometry_update(None, surface_logical(true, sw, sh, scale));
+                let (lw, lh) = logical_x(sw, sh, scale);
+                let s = scale as i32;
+                let logical = |v: i32| ((v + s / 2) / s).max(1);
+                let (mx, mh) = (frame.margin * s, frame.header * s);
+                let old_paint = (
+                    0,
+                    0,
+                    logical(i32::from(content.0) + 2 * mx),
+                    logical(i32::from(content.1) + mh + mx),
+                );
+                assert_eq!(new, Some((0, 0, lw, lh)), "{content:?} at S = {scale}");
+                assert_eq!(new, Some(old_paint), "{content:?} at S = {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_geometry_is_never_of_zero_size() {
+        // xdg_surface.invalid_size is a protocol error: it would end every
+        // shown window on the connection
+        assert_eq!(geometry_update(None, (0, 0)), Some((0, 0, 1, 1)));
+        assert_eq!(geometry_update(None, (-5, 7)), Some((0, 0, 1, 7)));
+        assert_eq!(geometry_update(Some((0, 0, 1, 1)), (0, -1)), None);
+        assert_eq!(surface_logical(false, 0, 0, 1), (1, 1));
+        assert_eq!(surface_logical(true, 1, 1, 2), (1, 1));
+        let mut s = ParentWire::new(&[(1, 1)]);
+        let mut sent = None;
+        s.commit_buffer(0, &mut sent, (0, 0));
+        let reqs = s.sent();
+        let xid = s.xdg.id().protocol_id();
+        let vid = s.viewport.id().protocol_id();
+        let geometry: Vec<&Vec<i32>> = reqs.iter().filter(|r| r.0 == xid).map(|r| &r.2).collect();
+        let dest: Vec<&Vec<i32>> = reqs.iter().filter(|r| r.0 == vid).map(|r| &r.2).collect();
+        assert_eq!(geometry, vec![&vec![0, 0, 1, 1]]);
+        assert_eq!(dest, vec![&vec![1, 1]]);
+        // and an unchanged one is not sent again; the origin reads (0, 0)
+        // before the first buffer and after
+        assert_eq!(geometry_update(sent, (1, 1)), None);
+        assert_eq!(geometry_origin(None), (0, 0));
+        assert_eq!(geometry_origin(sent), (0, 0));
+    }
+
+    #[test]
+    fn the_screen_window_declares_no_geometry() {
+        // -showscreen of a 1280x720 X screen, maximised in a 1280x688 work
+        // area: `rescale` fits it at 688/720, a 1223x688 surface
+        let (fit, dest) = screen_fit((1280, 720), (1280, 688));
+        assert_eq!(dest, (1223, 688));
+        assert!((fit - 688.0 / 720.0).abs() < 1e-9, "{fit}");
+        // no size (the window's own choice) or a larger one: 1:1
+        assert_eq!(screen_fit((1280, 720), (0, 0)), (1.0, (1280, 720)));
+        assert_eq!(screen_fit((1280, 720), (1920, 1168)), (1.0, (1280, 720)));
+        assert_eq!(screen_fit((1280, 720), (1, 1)).1, (1, 1));
+        assert!(!declares_geometry(&ParentWire::screen(&[]).role));
+        assert!(declares_geometry(&ParentWire::new(&[]).role));
+
+        let mut s = ParentWire::screen(&[(1280, 720)]);
+        let mut mutter = Mutter::default();
+        let mut sent = None;
+        s.surface.commit(); // show_screen's initial commit
+        let reqs = s.sent();
+        mutter.read(&s, &reqs);
+        // `rescale` sets the role's viewport; `try_paint`'s unframed branch
+        // then commits the X screen's buffer, whose `size` is that buffer
+        // (the window's own viewport is None), twice
+        s.viewport.set_destination(dest.0, dest.1);
+        let size = surface_logical(false, 1280, 720, 1);
+        s.commit_buffer(0, &mut sent, size);
+        s.commit_buffer(0, &mut sent, size);
+        let reqs = s.sent();
+        let (xid, vid) = (s.xdg.id().protocol_id(), s.viewport.id().protocol_id());
+        assert!(
+            !reqs.iter().any(|r| r.0 == xid),
+            "no window geometry: {reqs:?}"
+        );
+        // the destination is rescale's alone (attach_parent sets none here)
+        let dests: Vec<&Vec<i32>> = reqs.iter().filter(|r| r.0 == vid).map(|r| &r.2).collect();
+        assert_eq!(dests, vec![&vec![1223, 688]]);
+        assert_eq!(sent, None);
+        assert_eq!(geometry_origin(sent), (0, 0));
+        // mutter's default geometry is then the surface, 1223x688
+        assert_eq!(mutter.read(&s, &reqs), vec![(None, false, false); 2]);
+        assert_eq!(mutter.extents(), Some(dest));
+
+        // fe9e383 sent this window the geometry of an ordinary unframed
+        // window: the buffer, 1280x720, on the 1223x688 surface; mutter cut
+        // it to the surface without a warning
+        let Role::Screen { toplevel, .. } = &s.role else {
+            unreachable!()
+        };
+        let ordinary = Role::Toplevel(toplevel.clone());
+        let old = Parent {
+            surface: &s.surface,
+            xdg: &s.xdg,
+            viewport: None,
+            role: &ordinary,
+        };
+        let mut old_sent = None;
+        attach_parent(&old, &mut old_sent, &s.buffers[0].0, size);
+        s.surface.damage_buffer(0, 0, 1280, 720);
+        s.surface.commit();
+        let reqs = s.sent();
+        let geometry: Vec<&Vec<i32>> = reqs.iter().filter(|r| r.0 == xid).map(|r| &r.2).collect();
+        assert_eq!(geometry, vec![&vec![0, 0, 1280, 720]]);
+        assert_eq!(
+            mutter.read(&s, &reqs),
+            vec![(Some((0, 0, 1223, 688)), true, false)],
+            "the geometry sent lies outside the surface and is cut"
+        );
     }
 }
