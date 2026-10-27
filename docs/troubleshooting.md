@@ -170,6 +170,10 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   `xkbcomp -i` instead (`with xkbcomp`). `can't load the desktop's keymap ...` means shown windows may type with
   the X server's default (US) layout: check that the engine's X server finds its keyboard data
   (`/usr/share/X11/xkb`) and `xkbcomp`.
+- `-showwindows: the compositor has not answered in 10 s; still waiting`: at its start, the bridge's window thread
+  asked the compositor to confirm its first requests (a Wayland roundtrip) and has had no answer for 10 s, so nothing
+  is shown yet. The bridge keeps waiting and goes on as soon as the answer comes; if it never does, the compositor
+  itself is stuck (check gnome-shell's journal).
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
 what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped

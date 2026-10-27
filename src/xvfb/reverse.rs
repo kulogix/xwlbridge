@@ -113,6 +113,8 @@ mod pointer;
 mod propnotify;
 // and the compositor's globals.
 mod registry;
+// Waits on a Wayland queue that another thread's reads also fill.
+mod wlwait;
 
 /// The master device the desktop's input on shown windows (or a proxy's)
 /// goes through.
@@ -2046,7 +2048,10 @@ fn run(
         .map_err(|e| format!("no Wayland display to show windows on: {e}"))?;
     let mut queue: EventQueue<State> = wl.new_event_queue();
     let qh = queue.handle();
-    let ping_qh = spawn_pinger(&wl);
+    // the ping thread reads this connection too: every wait on this queue
+    // also polls its wake-up (wlwait)
+    let wake = wlwait::QueueWake::new().map_err(|e| format!("can't make an eventfd: {e}"))?;
+    let ping_qh = spawn_pinger(&wl).map_err(|e| format!("can't start the ping thread: {e}"))?;
     wl.display().get_registry(&qh, ());
     let mut state = State {
         x,
@@ -2156,8 +2161,8 @@ fn run(
         settings_rx: None,
         qh: qh.clone(),
     };
-    queue.roundtrip(&mut state)?;
-    queue.roundtrip(&mut state)?;
+    wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
+    wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
     if state.compositor.is_none() || state.shm.is_none() || state.wm_base.is_none() {
         return Err(
             "the compositor lacks wl_compositor, wl_subcompositor, wl_shm or xdg_wm_base".into(),
@@ -2287,7 +2292,9 @@ fn run(
             state.sync_poll();
         }
         state.update_settings();
-        queue.dispatch_pending(&mut state)?;
+        // (and armed: an event the ping thread reads for this queue from
+        // here on wakes the poll below)
+        wake.dispatch_pending(&mut queue, &mut state)?;
         state.after_dispatch(&qh);
         // anything the dispatch did may have queued X events (replies we
         // waited for read them in)
@@ -2323,14 +2330,19 @@ fn run(
                 revents: 0,
             },
             libc::pollfd {
+                fd: wake.fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            // (poll skips a negative fd)
+            libc::pollfd {
                 fd: sync_fd.unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let nfds = if sync_fd.is_some() { 3 } else { 2 };
         let timeout = state.sync_timeout_ms().unwrap_or(1000);
-        let n = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout) };
+        let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         if n > 0 && pfds[1].revents != 0 {
             if let Err(e) = guard.read()
                 && !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
@@ -7837,20 +7849,26 @@ impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Pinger {
 /// here, on a queue of their own: xdg_wm_base is bound to it (objects made
 /// from it name their own queue, the main one). Meanwhile shown windows just
 /// do not update, as every X window freezes on Xorg during a server grab.
-fn spawn_pinger(wl: &WlConnection) -> QueueHandle<Pinger> {
-    let mut queue: EventQueue<Pinger> = wl.new_event_queue();
+fn spawn_pinger(wl: &WlConnection) -> std::io::Result<QueueHandle<Pinger>> {
+    let queue: EventQueue<Pinger> = wl.new_event_queue();
     let qh = queue.handle();
-    let conn = wl.clone();
-    let _ = std::thread::Builder::new()
+    serve_pings(queue)?;
+    Ok(qh)
+}
+
+/// The ping thread, on `queue`. Both threads read the connection, so a ping
+/// is often read by the reverse thread and only queued here: the thread waits
+/// with the queue's wake-up (wlwait), not with `EventQueue::blocking_dispatch`,
+/// which can sleep through such a ping.
+fn serve_pings(mut queue: EventQueue<Pinger>) -> std::io::Result<()> {
+    let wake = wlwait::QueueWake::new()?;
+    std::thread::Builder::new()
         .name("showwindows-ping".into())
         .spawn(move || {
-            while queue.blocking_dispatch(&mut Pinger).is_ok() {
-                if conn.flush().is_err() {
-                    break;
-                }
-            }
-        });
-    qh
+            let e = wake.serve(&mut queue, &mut Pinger);
+            crate::vlog!("-showwindows: the ping thread stopped: {e}");
+        })?;
+    Ok(())
 }
 
 impl Dispatch<xdg_surface::XdgSurface, Window> for State {
