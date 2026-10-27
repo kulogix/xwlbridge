@@ -160,7 +160,9 @@ the bridge on GNOME:
 - the client-side drop shadow GTK draws around a CSD window, outside the
   window geometry: its own desynchronised `wl_subsurface` *below* the parent,
   26 px larger on every side with an empty input region (visual only), painted
-  once per size/focus/scheme change. The colours/geometry are GTK's
+  once per size/state/scheme change (the active and the backdrop variant are
+  each cached per size, so a focus change only re-attaches one). The
+  colours/geometry are GTK's
   `window.csd` values (`0 3px 9px 1px rgba(0,0,0,.5)` + the 1 px ring, the
   backdrop variant with `0 2px 6px 2px rgba(0,0,0,.2)`); the *rendered* field
   was measured on GNOME 50.1 (symmetric, ~0.39 peak, Gaussian sigma 6) and is
@@ -185,7 +187,8 @@ the bridge on GNOME:
   loaded).
 
 The header is removed while a window is maximised or fullscreen, as GNOME's
-own windows are, and comes back on restore. While it is removed the surface is
+own windows are, and comes back on restore (the X resize's ConfigureNotify does
+not re-attach it while the state lasts). While it is removed the surface is
 the content itself (so the client fills the work area, not the work area minus
 a phantom header), and the restore configure is converted with the frame it is
 coming back to. The doctor prints the setting and the values in force;

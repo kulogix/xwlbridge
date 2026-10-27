@@ -29,7 +29,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Pinger, Role, State, create_master, new_state, surfaces};
+use super::{Pinger, Role, State, TopStates, create_master, new_state, surfaces};
 
 /// What kind of object a number is, as far as the fake needs to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -467,6 +467,16 @@ impl Bed {
         })
     }
 
+    /// [`Bed::new`] with the bridge's decorations on: a framed window gets its header and shadow (`chrome`), as
+    /// under a real session (the painter is loaded here; None where cairo or pango is missing).
+    pub(super) fn framed(mutter: bool) -> Option<Bed> {
+        let mut bed = Bed::new(mutter, [])?;
+        bed.state.decorations = true;
+        bed.state.decor = crate::xvfb::decor::Painter::load(false).ok();
+        bed.state.announce_wm().unwrap();
+        Some(bed)
+    }
+
     /// One pass of the reverse thread's loop (`run`): the X events, the compositor's, and what they leave to do.
     pub(super) fn turn(&mut self) {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -786,6 +796,326 @@ mod tests {
         bed.settle();
         assert!(bed.popups_touch_their_parents());
         assert!(!bed.state.windows.contains_key(&menu));
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The header and shadow paints the bridge logged for `w` in `lines`, as (header, shadow) counts.
+    fn paints(lines: &[(u8, String)], w: Window) -> (usize, usize) {
+        let header = format!("{w:#x} header painted");
+        let shadow = format!("{w:#x} shadow painted");
+        let count = |p: &str| lines.iter().filter(|(_, l)| l.contains(p)).count();
+        (count(&header), count(&shadow))
+    }
+
+    /// A framed window, shown and settled: its header is attached.
+    fn shown_framed(bed: &mut Bed) -> Window {
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].chrome.as_ref().unwrap().shown,
+            "the header is attached"
+        );
+        w
+    }
+
+    /// The X size of `w` on the X server, as the server has it.
+    fn x_size(bed: &Bed, w: Window) -> (u16, u16) {
+        let g = bed.state.x.get_geometry(w).unwrap().reply().unwrap();
+        (g.width, g.height)
+    }
+
+    #[test]
+    fn a_maximised_window_gets_no_header_attach_after_its_configure() {
+        // U3: maximise detaches the header; the X resize's ConfigureNotify then must not re-attach it
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = shown_framed(&mut bed);
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.ask_state(w, 1, vert, horz);
+            bed.settle();
+        });
+        assert!(bed.state.windows[&w].maximized, "the window is maximised");
+        // the bridge resized X for the state, and X's ConfigureNotify for it was worked by the same settle
+        assert_eq!(
+            x_size(&bed, w),
+            (1280, 688),
+            "X was resized to the work area"
+        );
+        assert_eq!(
+            paints(&lines, w).0,
+            0,
+            "no header paint while maximised: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|(_, l)| l.contains(&format!("{w:#x} header painted"))),
+            "no header attach while maximised: {lines:?}"
+        );
+        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+        assert!(!c.shown, "the header stays detached while maximised");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_fullscreen_window_gets_no_header_attach_after_its_configure() {
+        // U3, fullscreen: the same sequence as maximise
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+        let w = shown_framed(&mut bed);
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.ask_state(w, 1, full, 0);
+            bed.settle();
+        });
+        assert!(bed.state.windows[&w].fullscreen, "the window is fullscreen");
+        assert_eq!(x_size(&bed, w), (1280, 720), "X was resized to the screen");
+        assert_eq!(
+            paints(&lines, w).0,
+            0,
+            "no header paint while fullscreen: {lines:?}"
+        );
+        assert!(
+            !lines
+                .iter()
+                .any(|(_, l)| l.contains(&format!("{w:#x} header painted"))),
+            "no header attach while fullscreen: {lines:?}"
+        );
+        assert!(!bed.state.windows[&w].chrome.as_ref().unwrap().shown);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_configure_of_a_window_whose_state_says_maximised_or_fullscreen_attaches_no_header() {
+        // U3, the guard itself: paint_header must not paint while the window is maximised or fullscreen even when its
+        // frame is still framed (the state flag set, the frame not yet NONE). `configure_states` sets the two
+        // together, so the flow never has that; this test sets the flag alone, then delivers the X resize's
+        // ConfigureNotify (which marks the chrome dirty), so that only paint_header's own check keeps the header off.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        for state in ["maximised", "fullscreen"] {
+            let w = shown_framed(&mut bed);
+            {
+                let s = bed.state.windows.get_mut(&w).unwrap();
+                match state {
+                    "maximised" => s.maximized = true,
+                    _ => s.fullscreen = true,
+                }
+                assert!(s.frame.is_framed(), "the frame is still framed");
+            }
+            // the header is detached as the state's update does it (`update_header` with the flag set)
+            bed.state.update_header(w);
+            assert!(!bed.state.windows[&w].chrome.as_ref().unwrap().shown);
+            let (_, lines) = crate::logcap::capture(|| {
+                bed.client
+                    .configure_window(w, &ConfigureWindowAux::new().width(1280).height(688))
+                    .unwrap();
+                bed.settle();
+            });
+            assert_eq!(
+                paints(&lines, w).0,
+                0,
+                "no header paint while {state}: {lines:?}"
+            );
+            assert!(
+                !bed.state.windows[&w].chrome.as_ref().unwrap().shown,
+                "the header stays detached while {state}"
+            );
+            // the window is removed for the next round
+            bed.client.unmap_window(w).unwrap();
+            bed.settle();
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn restoring_a_maximised_window_attaches_its_header_once() {
+        // U3: the header comes back when the state ends, exactly once
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = shown_framed(&mut bed);
+        bed.ask_state(w, 1, vert, horz);
+        bed.settle();
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.ask_state(w, 0, vert, horz);
+            bed.settle();
+        });
+        assert!(!bed.state.windows[&w].maximized, "the window is restored");
+        assert_eq!(
+            paints(&lines, w).0,
+            1,
+            "exactly one header attach on restore: {lines:?}"
+        );
+        assert!(bed.state.windows[&w].chrome.as_ref().unwrap().shown);
+    }
+
+    #[test]
+    fn two_header_paints_in_a_turn_attach_the_second_paint() {
+        // U4: with buffer 0 held by the compositor, the second paint goes into buffer 1 and is what is attached
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let s = bed.state.windows.get_mut(&w).unwrap();
+        let c = s.chrome.as_mut().unwrap();
+        c.buffers.as_mut().unwrap().busy[0] = true;
+        // a second title/focus change in the same turn
+        c.state.active = !c.state.active;
+        c.dirty = true;
+        let (_, lines) = crate::logcap::capture(|| bed.state.paint_header(w));
+        let painted = lines
+            .iter()
+            .find(|(_, l)| l.contains("header painted into buffer"))
+            .map(|(_, l)| l.clone())
+            .unwrap_or_default();
+        assert!(
+            painted.contains("into buffer 1"),
+            "attached buffer 1: {painted}"
+        );
+        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+        let b = c.buffers.as_ref().unwrap();
+        let half = b.len / 2;
+        // the bytes of the attached buffer (1) are the header of the second paint
+        let attached = unsafe { std::slice::from_raw_parts(b.map.add(half), half) };
+        let p = crate::xvfb::decor::Painter::load(false).unwrap();
+        let mut want = vec![0u8; half];
+        p.paint(&mut want, b.width, b.height, b.stride, &c.state);
+        assert!(
+            attached == &want[..],
+            "the attached buffer holds the second paint"
+        );
+    }
+
+    #[test]
+    fn a_shadow_paint_with_its_first_buffer_held_attaches_the_second_paint() {
+        // U4, the shadow: with shadow buffer 0 held by the compositor, a repaint goes into buffer 1 and is what is
+        // attached (the bytes equal a fresh paint of that focus state)
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let c = bed
+            .state
+            .windows
+            .get_mut(&w)
+            .unwrap()
+            .chrome
+            .as_mut()
+            .unwrap();
+        c.shadow_buffers.as_mut().unwrap().busy[0] = true;
+        // the other focus state, so that the cache holds neither buffer
+        c.state.active = !c.state.active;
+        c.shadow_dirty = true;
+        // (update_header ends by painting the shadow when it is dirty)
+        let (_, lines) = crate::logcap::capture(|| bed.state.update_header(w));
+        let painted = lines
+            .iter()
+            .find(|(_, l)| l.contains("shadow painted into buffer"))
+            .map(|(_, l)| l.clone())
+            .unwrap_or_default();
+        assert!(
+            painted.contains("into buffer 1"),
+            "attached buffer 1: {painted}"
+        );
+        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+        let b = c.shadow_buffers.as_ref().unwrap();
+        let half = b.len / 2;
+        let attached = unsafe { std::slice::from_raw_parts(b.map.add(half), half) };
+        let radius = bed.state.decor_metrics().radius;
+        let mut want = vec![0u8; half];
+        crate::xvfb::decor::paint_shadow(
+            &mut want,
+            b.width,
+            b.height,
+            b.stride,
+            c.state.active,
+            radius,
+        );
+        assert!(
+            attached == &want[..],
+            "the attached shadow buffer holds the paint of its focus state"
+        );
+    }
+
+    #[test]
+    fn focus_changes_repaint_at_most_two_shadows_and_desktop_moves_none() {
+        // U14: a focus change re-attaches the cached shadow; a move paints none. Each change is a toplevel
+        // configure (`configure_states`), as the desktop sends it: `activated` follows the focus, the state
+        // stays the same
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let a = shown_framed(&mut bed);
+        let b = bed.window((300, 20, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(b);
+        bed.settle();
+        let state = |w: Window, activated: bool| TopStates {
+            maximized: false,
+            fullscreen: false,
+            tiled: false,
+            activated: activated && w == a || (!activated && w == b),
+        };
+        let (_, lines) = crate::logcap::capture(|| {
+            for i in 0..10 {
+                let focus = if i % 2 == 0 { a } else { b };
+                for w in [a, b] {
+                    bed.state
+                        .configure_states(w, state(w, w == focus), false, &bed.qh);
+                }
+                bed.state.after_dispatch(&bed.qh);
+            }
+        });
+        let shadows = paints(&lines, a).1 + paints(&lines, b).1;
+        assert!(
+            shadows <= 2,
+            "at most 2 shadow paints for 10 focus changes, got {shadows}"
+        );
+        // 10 moves of the desktop's window: the same configure, no focus change
+        let (_, lines) = crate::logcap::capture(|| {
+            for _ in 0..10 {
+                bed.state
+                    .configure_states(a, state(a, true), false, &bed.qh);
+                bed.state.after_dispatch(&bed.qh);
+            }
+        });
+        let shadows = paints(&lines, a).1 + paints(&lines, b).1;
+        assert_eq!(shadows, 0, "no shadow paint for moves: {lines:?}");
+        // and a move leaves the shadow clean, so the next focus change re-attaches it
+        assert!(
+            !bed.state.windows[&a].chrome.as_ref().unwrap().shadow_dirty,
+            "a move does not dirty the shadow"
+        );
+        // a focus change after the moves: at most one shadow paint (the cached buffer is re-attached)
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.state
+                .configure_states(a, state(a, false), false, &bed.qh);
+            bed.state
+                .configure_states(b, state(b, true), false, &bed.qh);
+            bed.state.after_dispatch(&bed.qh);
+        });
+        let shadows = paints(&lines, a).1 + paints(&lines, b).1;
+        assert!(
+            shadows <= 2,
+            "at most 2 shadow paints for a focus change after moves, got {shadows}"
+        );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 }

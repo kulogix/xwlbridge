@@ -122,13 +122,16 @@ fn content_placement(
 /// buffers, painted only when the title/focus/size changes (never per frame).
 pub(super) struct HeaderBuffers {
     pool: wl_shm_pool::WlShmPool,
-    buffers: [wl_buffer::WlBuffer; 2],
+    pub(super) buffers: [wl_buffer::WlBuffer; 2],
     pub(super) busy: [bool; 2],
-    width: u16,
-    height: u16,
-    stride: usize,
-    map: *mut u8,
-    len: usize,
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) stride: usize,
+    pub(super) map: *mut u8,
+    pub(super) len: usize,
+    /// The shadow's focus state each buffer holds (None: nothing painted
+    /// yet): a focus change re-attaches the cached buffer, not a repaint.
+    pub(super) painted: [Option<bool>; 2],
 }
 
 impl Drop for HeaderBuffers {
@@ -159,7 +162,7 @@ pub(super) struct Chrome {
     pub(super) shadow_dirty: bool,
     /// The header surface has a buffer committed (not while maximised or
     /// fullscreen, where the design removes it).
-    shown: bool,
+    pub(super) shown: bool,
     /// The logical width its input region was set for: the region follows
     /// the header's width (a resize, a change of S).
     input_width: i32,
@@ -305,6 +308,17 @@ impl State {
         if !dirty && !shadow_dirty {
             return;
         }
+        // A maximised, fullscreen or unframed window has no header (the
+        // design removes it there): it stays detached, and `update_header`
+        // attaches it once the state ends.  Its resize's ConfigureNotify
+        // marks the chrome dirty, so this check is what keeps it off.
+        if self
+            .windows
+            .get(&w)
+            .is_some_and(|s| s.maximized || s.fullscreen || !s.frame.is_framed())
+        {
+            return;
+        }
         if !dirty {
             // only the shadow changed (focus, scheme, size): no title repaint
             self.paint_shadow(w);
@@ -347,8 +361,12 @@ impl State {
         let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
             return;
         };
-        // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+        // The buffer `i` is the one attached below, at its own offset in the
+        // pool (`header_buffers`): paint that slice, not the pool's start.
+        let half = b.len / 2;
+        // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`,
+        // and `i < 2`, so the slice is inside it.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
         painter.paint(pixels, width, height, b.stride, &c.state);
         // the header the bridge painted must stay premultiplied
         // (wl_shm ARGB8888: r, g, b at most the alpha)
@@ -434,30 +452,55 @@ impl State {
                 }
             }
         }
+        let active = c.state.active;
         let Some(b) = c.shadow_buffers.as_mut() else {
             return;
         };
-        let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
-            return;
+        // A buffer already holding this focus state (of this size: the
+        // buffers are reallocated on a size change) is attached as it is: a
+        // focus change costs no paint.  The compositor may still hold it;
+        // reading it is fine, only a paint writes.
+        let cached = (0..2).find(|&j| b.painted[j] == Some(active));
+        let i = match cached {
+            Some(j) => j,
+            None => {
+                let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
+                    return;
+                };
+                // the buffer `i` attached below, at its own offset (as the header)
+                let half = b.len / 2;
+                // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`,
+                // and `i < 2`, so the slice is inside it.
+                let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
+                decor::paint_shadow(pixels, width, height, b.stride, active, radius);
+                // the shadow the bridge painted must stay premultiplied
+                // (wl_shm ARGB8888: r, g, b at most the alpha)
+                decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
+                b.painted[i] = Some(active);
+                i
+            }
         };
-        // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`.
-        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
-        decor::paint_shadow(pixels, width, height, b.stride, c.state.active, radius);
-        // the shadow the bridge painted must stay premultiplied
-        // (wl_shm ARGB8888: r, g, b at most the alpha)
-        decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
         c.shadow_surface.attach(Some(&b.buffers[i]), 0, 0);
         c.shadow_surface
             .damage_buffer(0, 0, i32::from(width), i32::from(height));
         c.shadow_surface.commit();
+        // (a re-attach takes a release too: the flag follows the compositor)
         b.busy[i] = true;
         c.shadow_dirty = false;
-        crate::vlog!(
-            "-showwindows: {w:#x} shadow painted into buffer {i} ({}x{}, {})",
-            width,
-            height,
-            if c.state.active { "active" } else { "backdrop" }
-        );
+        let what = if active { "active" } else { "backdrop" };
+        if cached.is_some() {
+            crate::vlog!(
+                "-showwindows: {w:#x} shadow re-attached from buffer {i} ({}x{}, {what})",
+                width,
+                height
+            );
+        } else {
+            crate::vlog!(
+                "-showwindows: {w:#x} shadow painted into buffer {i} ({}x{}, {what})",
+                width,
+                height
+            );
+        }
     }
 
     /// Shows or hides the header with the compositor's maximised/fullscreen
@@ -1023,6 +1066,7 @@ fn header_buffers(
         stride,
         map: map.cast::<u8>(),
         len: len * 2,
+        painted: [None; 2],
     })
 }
 
@@ -1077,6 +1121,7 @@ fn shadow_buffers(
         stride,
         map: map.cast::<u8>(),
         len: len * 2,
+        painted: [None; 2],
     })
 }
 

@@ -4632,6 +4632,8 @@ impl State {
                         (s.width, s.height) = (w, h);
                         if let Some(c) = &mut s.chrome {
                             c.dirty = true;
+                            // the shadow follows the size
+                            c.shadow_dirty = true;
                         }
                         // the window got a new pixmap
                         if let Some(p) = s.pixmap.take() {
@@ -5060,7 +5062,9 @@ impl State {
             let c = (s.maximized, s.fullscreen, s.tiled) != (maximized, fullscreen, tiled);
             (s.maximized, s.fullscreen) = (maximized, fullscreen);
             s.tiled = tiled;
-            if let Some(chrome) = s.chrome.as_mut() {
+            // the shadow follows the state (tiled, maximised, fullscreen):
+            // a configure that changes none of them keeps its shadow
+            if let (true, Some(chrome)) = (c, s.chrome.as_mut()) {
                 chrome.shadow_dirty = true;
             }
             if s.frame != want_frame {
