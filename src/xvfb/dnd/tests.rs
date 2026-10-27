@@ -1862,6 +1862,43 @@ fn the_two_x_drag_world_holds_a_drag_in_the_last_ones_tail() {
     w.settle().and_then(|()| w.check_rest()).unwrap();
 }
 
+/// A late answer to a type fetch in the two-X-drag world: the first drag's
+/// probe fetches its types, the user lets go before the answer, the next
+/// drag of the same window probes and fetches again, and the first answer
+/// comes then. It starts nothing; the second answer starts the drag with the
+/// second drag's types (the model's X source offers each drag its own, and
+/// checks every source against them).
+#[test]
+fn the_two_x_drag_world_holds_a_late_answer_to_a_type_fetch() {
+    use model::{Step, Surf};
+    let mut w = World::new(
+        Scenario::Outbound,
+        false,
+        budget([2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 2]),
+    );
+    walk(
+        &mut w,
+        &[
+            Step::XOwner,
+            Step::PointerTo(Surf::Foreign),
+            Step::Tick,
+            Step::Release,
+            Step::Press,
+            Step::XOwner,
+            Step::PointerTo(Surf::Foreign),
+            Step::Tick,
+            Step::TypesFetched,
+        ],
+    );
+    assert!(
+        !w.dnd.holds_buttons() && !w.dnd.idle(),
+        "the first answer started nothing, the probe goes on: {w:?}"
+    );
+    walk(&mut w, &[Step::TypesFetched]);
+    assert!(w.comp.dragging() && w.dnd.holds_buttons(), "{w:?}");
+    w.settle().and_then(|()| w.check_rest()).unwrap();
+}
+
 /// The same with larger budgets (some 30 minutes; the last seven have two
 /// X drags, the second in the first one's tail): run with
 /// `cargo test --release --features gnome,xvfb -- --ignored deep_`.
