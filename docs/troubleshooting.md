@@ -127,7 +127,10 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
 
 - `xvfb: agent stopped: ...` then `xvfb: restarting the agent`: the agent (the bridge's X client of the stock
   X server) lost its connection while the X server lives on (an X error, a client killing it); whatever it held
-  is released on the desktop and a new agent takes over.
+  is released on the desktop and a new agent takes over. With `-showwindows`, shown windows stay and keep the
+  desktop's keyboard and pointer through it (`-verbose` logs the new agent's connection, `xvfb: the agent is X
+  client 0x...`, and its windows as `the bridge's own window ...: not adopted`). Before 0.4.0, shown windows could
+  get no keys at all after a restart, until the bridge itself was restarted.
 - `xvfb: the X server is gone; exiting` (exit status 69), or `the agent stopped N times in 60s; exiting`: the
   stock X server (`-engine xvnc`/`xvfb`) died. The bridge stops the wrapped command (RealVNC Server would
   otherwise wait for its display forever) and exits; run it under a service manager that restarts it

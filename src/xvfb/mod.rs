@@ -66,7 +66,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -408,6 +408,53 @@ static XKBCOMPS: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
 /// Tests that run xkbcomp or watch `XKBCOMP_RUNNING` take turns.
 #[cfg(test)]
 static XKBCOMP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The resource base of the running agent's own X connection (0: no agent
+/// runs). Its windows (the input shield, the core keyboard's focus window, the
+/// clipboard's window) are the bridge's, not an X client's: the -showwindows
+/// thread, which outlives agents, knows them by this owner and never gives the
+/// agent's connection the reverse master, whose keyboard would then be the
+/// one the agent's core focus requests, XTest and pointer queries act on
+/// (`reverse::bridge_window`). Published before the agent creates its first
+/// window, and taken back as soon as it stops: the X server then gives its
+/// slot, and so its resource base, to the next client that connects.
+static AGENT_BASE: AtomicU32 = AtomicU32::new(0);
+
+/// Tests that publish an agent base take turns (it is process-wide).
+#[cfg(test)]
+static AGENT_BASE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Whether `xid_base` is the running agent's own X connection.
+pub fn is_agent_client(xid_base: u32) -> bool {
+    xid_base != 0 && AGENT_BASE.load(Ordering::SeqCst) == xid_base
+}
+
+/// The agent's resource base, published (see [`AGENT_BASE`]) until
+/// [`retire`](Self::retire) or until this is dropped (an error part way
+/// through `Agent::new`, a panic).
+struct AgentBase(u32);
+
+impl AgentBase {
+    fn publish(xid_base: u32) -> AgentBase {
+        AGENT_BASE.store(xid_base, Ordering::SeqCst);
+        AgentBase(xid_base)
+    }
+
+    /// The agent stopped: its connection is gone, or goes with it. Only its
+    /// own base is taken back, once.
+    fn retire(&mut self) {
+        if self.0 != 0 {
+            let _ = AGENT_BASE.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
+            self.0 = 0;
+        }
+    }
+}
+
+impl Drop for AgentBase {
+    fn drop(&mut self) {
+        self.retire();
+    }
+}
 
 /// One xkbcomp of ours running, for as long as this lives.
 struct OwnXkbcomp;
@@ -1341,7 +1388,12 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
                 // released when it stopped
                 agent.release_orphaned_input()?;
             }
-            agent.run()
+            let ran = agent.run();
+            // its connection is gone (killed, or the X server dropped it), or
+            // goes with it: the X server gives its slot to the next client to
+            // connect, which is no part of the bridge
+            agent.published.retire();
+            ran
         }));
         if stopping() {
             // we are exiting and took the X server down ourselves, or were
@@ -1480,6 +1532,8 @@ struct Agent {
     wake: Arc<OwnedFd>,
     damage_atom: u32,
     own_base: u32,
+    /// `own_base`, published for the -showwindows thread (see [`AGENT_BASE`]).
+    published: AgentBase,
     clients: Vec<u32>,
     watching: bool,
     /// A client other than us holds a DAMAGE object.
@@ -1623,6 +1677,10 @@ impl Agent {
         let (root, width, height) = (s.root, s.width_in_pixels, s.height_in_pixels);
         let own_base = conn.setup().resource_id_base;
         let own_mask = conn.setup().resource_id_mask;
+        // before the first window of ours (the reverse thread may be running:
+        // this agent replaces one that stopped)
+        let published = AgentBase::publish(own_base);
+        crate::vlog!("xvfb: the agent is X client {own_base:#x}");
 
         // MIT-SHM: one segment the size of the screen
         shm::query_version(&conn)?.reply()?;
@@ -1951,6 +2009,7 @@ impl Agent {
             wake,
             damage_atom,
             own_base,
+            published,
             clients: Vec::new(),
             watching: false,
             damage_watching: false,
@@ -5373,6 +5432,250 @@ mod server_args_tests {
             args(EngineType::Xvfb, None, (1920, 1080))[..],
             with(&["-screen", "0", "1920x1080x24"])[1..]
         );
+    }
+}
+
+/// An agent restarted while the -showwindows thread runs (see `AgentBase`).
+#[cfg(test)]
+mod agent_restart_tests {
+    use super::tests::TestXvfb;
+
+    /// The agent's resource base is the agent's from before its first window
+    /// until it stops, and only then (the X server gives the slot to the next
+    /// client): `reverse::bridge_window` knows the bridge's windows by it, and
+    /// by the reverse thread's own base, and every other window is a client's.
+    #[test]
+    fn the_agents_resource_base_is_published_while_it_runs() {
+        use super::{AgentBase, is_agent_client, reverse::bridge_window};
+        let _turn = super::AGENT_BASE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (mask, own) = (0x1f_ffff, 0x60_0000);
+        assert!(!is_agent_client(0x20_0000));
+        let mut a = AgentBase::publish(0x20_0000);
+        assert!(is_agent_client(0x20_0000));
+        assert!(!is_agent_client(0x40_0000));
+        assert!(!is_agent_client(0));
+        // its windows (the shield, the focus window, the clipboard's), the
+        // reverse thread's own, and a client's
+        assert!(bridge_window(0x20_0009, mask, own));
+        assert!(bridge_window(0x60_0001, mask, own));
+        assert!(!bridge_window(0x80_0001, mask, own));
+        // it stopped: the next client in its slot is a client
+        a.retire();
+        assert!(!is_agent_client(0x20_0000));
+        assert!(!bridge_window(0x20_0009, mask, own));
+        // a new agent in the same slot: the old one's guard leaves it alone
+        let b = AgentBase::publish(0x20_0000);
+        a.retire();
+        drop(a);
+        assert!(is_agent_client(0x20_0000));
+        drop(b);
+        assert!(!is_agent_client(0x20_0000));
+        // an agent that never got to run (an error in Agent::new, a panic)
+        {
+            let _c = AgentBase::publish(0x40_0000);
+            assert!(is_agent_client(0x40_0000));
+        }
+        assert!(!is_agent_client(0x40_0000));
+    }
+
+    /// An agent restarted while the -showwindows thread runs (the bridge's
+    /// error recovery: the thread outlives agents) creates its windows in front
+    /// of that thread, its clipboard window a top-level that is not
+    /// override-redirect, here in the slot of the agent that went. The thread
+    /// knows them by their owner (`AgentBase`, `reverse::bridge_window`), so
+    /// the agent's connection keeps the core devices: its housekeeping
+    /// (`keep_reverse`, then `grab_core`) sees the core keyboard on its own
+    /// focus window and leaves the keyboard shown windows type with alone.
+    /// When the thread gave the agent's connection the reverse master, the
+    /// agent saw a shown window's focus there and took it back every half
+    /// second: shown windows got no keys. X clients are adopted as before,
+    /// also the next one in the slot of an agent that has gone.
+    #[test]
+    fn a_restarted_agent_keeps_the_core_keyboard_and_shown_windows_keep_theirs() {
+        use super::{Agent, AgentBase, CreateWindowAux, Event, EventMask, WindowClass, reverse};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::rust_connection::RustConnection;
+        /// Xorg's virtual core keyboard (the core pointer's pair).
+        const CORE_KEYBOARD: u16 = 3;
+        let _turn = super::AGENT_BASE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let base = |c: &RustConnection| c.setup().resource_id_base;
+        let round_trip = |c: &RustConnection| {
+            c.get_input_focus().unwrap().reply().unwrap();
+        };
+        let core_focus = |c: &RustConnection| c.get_input_focus().unwrap().reply().unwrap().focus;
+        // an agent as Agent::new makes one: its base published before its
+        // first window, the reverse master, its focus window with the core
+        // keyboard on it and the core pointer grabbed (setup_reverse), and its
+        // clipboard window (clip::Clip::new: InputOnly, not override-redirect,
+        // a child of the root)
+        let start_agent = || {
+            let conn = xvfb.connect();
+            let published = AgentBase::publish(base(&conn));
+            let root = conn.setup().roots[0].root;
+            conn.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let (devs, kfocus) = Agent::setup_reverse(&conn, root).unwrap();
+            let clip = conn.generate_id().unwrap();
+            conn.create_window(
+                0,
+                clip,
+                root,
+                -1,
+                -1,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            (conn, published, devs, kfocus)
+        };
+        // the first agent: its windows predate the reverse thread
+        let (a, mut a_published, devs, a_focus) = start_agent();
+        let root = a.setup().roots[0].root;
+        // the reverse thread, from here on for the life of the process: its
+        // ClientPointer is the reverse master, it hears every top-level's
+        // CreateNotify, and its CreateNotify arm (x_event) gives the client of
+        // a top-level the reverse master unless the window is the bridge's
+        let rev = xvfb.connect();
+        rev.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let rdevs = reverse::create_master(&rev).unwrap();
+        assert_eq!(
+            (rdevs.pointer, rdevs.keyboard),
+            (devs.pointer, devs.keyboard)
+        );
+        rev.xinput_xi_set_client_pointer(x11rb::NONE, devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        rev.change_window_attributes(
+            root,
+            &ChangeWindowAttributesAux::new().event_mask(EventMask::SUBSTRUCTURE_NOTIFY),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let (mask, rev_base) = (rev.setup().resource_id_mask, base(&rev));
+        let mut adopted = Vec::new();
+        let mut created = || {
+            round_trip(&rev);
+            while let Some(ev) = rev.poll_for_event().unwrap() {
+                if let Event::CreateNotify(e) = ev
+                    && e.parent == root
+                    && !e.override_redirect
+                    && !reverse::bridge_window(e.window, mask, rev_base)
+                {
+                    rev.xinput_xi_set_client_pointer(e.window, devs.pointer)
+                        .unwrap()
+                        .check()
+                        .unwrap();
+                    adopted.push(e.window & !mask);
+                }
+            }
+            std::mem::take(&mut adopted)
+        };
+        // a shown window, with the desktop's keyboard: the reverse thread puts
+        // the reverse keyboard's focus on it (keyboard enter)
+        let window = |c: &RustConnection| {
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                w,
+                root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            c.map_window(w).unwrap().check().unwrap();
+            w
+        };
+        let shown = xvfb.connect();
+        let s = window(&shown);
+        assert_eq!(created(), vec![base(&shown)]);
+        rev.xinput_xi_set_focus(s, x11rb::CURRENT_TIME, devs.keyboard)
+            .unwrap()
+            .check()
+            .unwrap();
+        // the shown window's client types with the reverse keyboard; the first
+        // agent has the core keyboard on its focus window
+        assert_eq!(core_focus(&shown), s);
+        assert_eq!(core_focus(&a), a_focus);
+        // the agent's connection is killed (xkill), the agent stops, and the
+        // supervisor starts a new one, which gets the departed agent's slot
+        rev.kill_client(a_focus).unwrap().check().unwrap();
+        a_published.retire();
+        drop(a);
+        let (b, mut b_published, _, b_focus) = start_agent();
+        assert_eq!(
+            base(&b),
+            a_focus & !mask,
+            "the new agent is in the departed agent's slot"
+        );
+        let xi_focus = |device| {
+            rev.xinput_xi_get_focus(device)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .focus
+        };
+        // the reverse thread hears its windows
+        let b_adopted = created();
+        // the new agent's housekeeping, as keep_reverse does it every round:
+        // where its core focus requests say the keyboard is, and grab_core
+        // to take it back when that is not its focus window
+        let focus = core_focus(&b);
+        if focus != b_focus {
+            Agent::grab_core(&b, root, b_focus).unwrap();
+        }
+        round_trip(&b);
+        // the keyboard shown windows type with still has the shown window
+        assert_eq!(xi_focus(devs.keyboard), s, "the reverse keyboard's focus");
+        assert_eq!(
+            xi_focus(CORE_KEYBOARD),
+            b_focus,
+            "the core keyboard's focus"
+        );
+        // as the agent's connection was not adopted: its core focus is the
+        // core keyboard's, and grab_core moves that keyboard only
+        assert_eq!(b_adopted, Vec::<u32>::new());
+        assert_eq!(focus, b_focus, "the agent's core keyboard focus");
+        Agent::grab_core(&b, root, b_focus).unwrap();
+        round_trip(&b);
+        assert_eq!(xi_focus(devs.keyboard), s);
+        assert_eq!(core_focus(&shown), s);
+        // an X client after the restart is adopted, as before
+        let after = xvfb.connect();
+        window(&after);
+        assert_eq!(created(), vec![base(&after)]);
+        assert_eq!(core_focus(&after), s);
+        // and so is the next client in the slot of an agent that has gone
+        rev.kill_client(b_focus).unwrap().check().unwrap();
+        b_published.retire();
+        drop(b);
+        let next = xvfb.connect();
+        assert_eq!(base(&next), a_focus & !mask, "the departed agent's slot");
+        window(&next);
+        assert_eq!(created(), vec![base(&next)]);
+        assert_eq!(core_focus(&next), s);
     }
 }
 
