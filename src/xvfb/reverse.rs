@@ -387,10 +387,31 @@ fn surface_x(frame: decor::FrameGeom, content: (u16, u16), scale: u32) -> (u16, 
     frame_x(frame, scale).surface_size(content)
 }
 
-/// The logical size of an X-pixel length under S (rounded once, at least 1).
+/// The logical size of an X-pixel length under S (the integer cover of the
+/// content, at least 1): a buffer is padded to a multiple of S, so its
+/// destination is exactly buffer / S.
 fn logical_x(w: i32, h: i32, scale: u32) -> (i32, i32) {
     let s = scale.max(1) as i32;
-    (((w + s / 2) / s).max(1), ((h + s / 2) / s).max(1))
+    let ceil = |v: i32| (v.max(0).div_euclid(s) + i32::from(v.max(0).rem_euclid(s) != 0)).max(1);
+    (ceil(w), ceil(h))
+}
+
+/// `v` rounded up to a whole number of X pixels at S (0 stays 0).
+fn pad_to_scale(v: i32, scale: u32) -> i32 {
+    let s = scale.max(1) as i32;
+    let v = v.max(0);
+    (v.div_euclid(s) + i32::from(v.rem_euclid(s) != 0)) * s
+}
+
+/// The size of a shown window's buffer for an X-pixel surface of `w`x`h`:
+/// padded to a multiple of S when it has a viewport (so the destination is
+/// buffer / S), else the surface itself.
+fn buffer_x(viewport: bool, w: i32, h: i32, scale: u32) -> (i32, i32) {
+    if viewport {
+        (pad_to_scale(w, scale).max(1), pad_to_scale(h, scale).max(1))
+    } else {
+        (w.max(1), h.max(1))
+    }
 }
 
 /// An `xdg_surface` window geometry: `(x, y, width, height)`, logical and
@@ -644,8 +665,8 @@ fn popup_anchor(dx: i32, dy: i32, pw: u16, ph: u16) -> ((i32, i32), (i32, i32)) 
 fn popup_rel(content: (i32, i32), origin: (i32, i32), at: (i32, i32), scale: i32) -> (i32, i32) {
     let s = scale.max(1);
     (
-        content.0 + (at.0 - origin.0) / s,
-        content.1 + (at.1 - origin.1) / s,
+        content.0 + (at.0 - origin.0).div_euclid(s),
+        content.1 + (at.1 - origin.1).div_euclid(s),
     )
 }
 
@@ -4205,14 +4226,15 @@ impl State {
         let p = self.windows.get(&parent).expect("found above");
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
-            (i32::from(x) - origin.0) / scale,
-            (i32::from(y) - origin.1) / scale,
+            (i32::from(x) - origin.0).div_euclid(scale),
+            (i32::from(y) - origin.1).div_euclid(scale),
         );
+        let (pw, ph) = self.logical_size(i32::from(p.width), i32::from(p.height));
         let ((ax, ay), (ox, oy)) = popup_anchor(
             dx,
             dy,
-            p.width.div_euclid(scale as u16),
-            p.height.div_euclid(scale as u16),
+            u16::try_from(pw.max(1)).unwrap_or(u16::MAX),
+            u16::try_from(ph.max(1)).unwrap_or(u16::MAX),
         );
         // xdg_positioner's anchor rectangle is relative to the parent's
         // *logical window geometry* (xdg-shell set_anchor_rect).  A normally
@@ -4228,10 +4250,8 @@ impl State {
         let (gx, gy) = geometry_origin(p.window_geometry);
         let wm_base = self.wm_base.as_ref().expect("checked at start");
         let positioner = wm_base.create_positioner(qh, ());
-        positioner.set_size(
-            i32::from(width).div_euclid(scale).max(1),
-            i32::from(height).div_euclid(scale).max(1),
-        );
+        let (size_lw, size_lh) = self.logical_size(i32::from(width), i32::from(height));
+        positioner.set_size(size_lw.max(1), size_lh.max(1));
         positioner.set_anchor_rect(ax + fx - gx, ay + fy - gy, 1, 1);
         positioner.set_offset(ox, oy);
         positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
@@ -4264,8 +4284,7 @@ impl State {
             .as_ref()
             .map(|m| m.get_fractional_scale(&surface, qh, ()));
         if let Some(v) = viewport.as_ref() {
-            let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
-            v.set_destination(lw.max(1), lh.max(1));
+            v.set_destination(size_lw.max(1), size_lh.max(1));
         }
         if kind == "tooltip" || kind == "notification" {
             let region = compositor.create_region(qh, ());
@@ -9981,7 +10000,7 @@ mod tests {
         // gy) of the parent's window geometry, which the compositor places
         // at (gx, gy) of its surface, plus the offset; popup_on checks
         // mutter's rule at popup_rel, so both must be the same point
-        let origin = (100, 80);
+        let origin = (100i32, 80i32);
         for scale in [1, 2, 3] {
             for (fx, fy) in [(0, 0), (6, 46), (12, 92)] {
                 for at in [
@@ -9992,7 +10011,10 @@ mod tests {
                     (1000, 2000),
                     (-1, 3),
                 ] {
-                    let (dx, dy) = ((at.0 - origin.0) / scale, (at.1 - origin.1) / scale);
+                    let (dx, dy) = (
+                        (at.0 - origin.0).div_euclid(scale),
+                        (at.1 - origin.1).div_euclid(scale),
+                    );
                     let ((ax, ay), (ox, oy)) = popup_anchor(dx, dy, 200, 100);
                     for (gx, gy) in [(0, 0), (fx, fy)] {
                         let placed = ((ax + fx - gx) + ox + gx, (ay + fy - gy) + oy + gy);
@@ -11012,11 +11034,12 @@ mod tests {
     }
 
     #[test]
-    fn the_framed_geometry_is_still_0_3_0_s_surface_box() {
+    fn the_framed_geometry_is_the_surface_boxs_integer_cover() {
         // No change in where a framed window opens or how big the desktop
-        // takes it: what the first buffer commit sends now is what 0.3.0's
-        // show sent (the box / S) and its try_paint sent with each buffer
-        // (content + 2 m, content + H + m, X pixels / S).
+        // takes it: what the first buffer commit sends now is the surface
+        // box's integer cover (content + 2 m, content + H + m, X pixels / S
+        // rounded up), so the padded buffer's destination is exactly
+        // buffer / S.
         let frame = decor::FrameGeom::ADWAITA;
         for scale in [1u32, 2, 3] {
             for content in [
@@ -11030,7 +11053,7 @@ mod tests {
                 let new = geometry_update(None, surface_logical(true, sw, sh, scale));
                 let (lw, lh) = logical_x(sw, sh, scale);
                 let s = scale as i32;
-                let logical = |v: i32| ((v + s / 2) / s).max(1);
+                let logical = |v: i32| ((v + s - 1) / s).max(1);
                 let (mx, mh) = (frame.left * s, frame.header * s);
                 let old_paint = (
                     0,

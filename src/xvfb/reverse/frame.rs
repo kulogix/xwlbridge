@@ -6,7 +6,9 @@ use std::os::fd::{AsFd, AsRawFd, OwnedFd};
 use std::time::Instant;
 
 use wayland_client::QueueHandle;
-use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_subsurface, wl_surface};
+use wayland_client::protocol::{
+    wl_buffer, wl_region, wl_shm, wl_shm_pool, wl_subsurface, wl_surface,
+};
 use wayland_protocols::wp::presentation_time::client::wp_presentation;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use x11rb::connection::Connection;
@@ -16,8 +18,8 @@ use x11rb::protocol::{composite, shm};
 use super::decor;
 use super::{
     AnyError, BufferMark, Buffers, FeedbackMark, Fence, Parent, PresentKind, Role, State, Target,
-    attach_parent, content_logical, frame_bytes, frame_x, letterbox, logical_x, memfd,
-    monotonic_ns, surface_logical, surface_x,
+    attach_parent, buffer_x, content_logical, frame_bytes, frame_x, letterbox, logical_x, memfd,
+    monotonic_ns, pad_to_scale, surface_logical, surface_x,
 };
 
 /// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
@@ -123,7 +125,38 @@ fn content_placement(
 /// height at scale S.  It must not follow the surface box: the invisible
 /// resize margins would make the title bar wider than the window.
 fn header_buffer_size(content: (u16, u16), frame: decor::FrameGeom, scale: u32) -> (u16, u16) {
-    (content.0.max(1), frame_x(frame, scale).header.max(1) as u16)
+    (
+        u16::try_from(pad_to_scale(i32::from(content.0.max(1)), scale).max(1)).unwrap_or(u16::MAX),
+        frame_x(frame, scale).header.max(1) as u16,
+    )
+}
+
+/// Clears the transparent padding of an X-pixel buffer: everything right of
+/// `real_w` on every row and everything below `real_h`.
+fn clear_padding(
+    pixels: &mut [u8],
+    stride: usize,
+    width: u16,
+    height: u16,
+    real_w: u16,
+    real_h: u16,
+) {
+    let width = usize::from(width);
+    let real_w = usize::from(real_w).min(width);
+    let real_h = usize::from(real_h).min(usize::from(height));
+    for y in 0..real_h {
+        let row = y * stride;
+        for x in real_w..width {
+            let at = row + x * 4;
+            if let Some(px) = pixels.get_mut(at..at + 4) {
+                px.fill(0);
+            }
+        }
+    }
+    let below = real_h * stride;
+    if below < pixels.len() {
+        pixels[below..].fill(0);
+    }
 }
 
 /// The header's or the shadow's pixels: their own memfd and two wl_shm
@@ -159,8 +192,11 @@ pub(super) struct Chrome {
     /// The header's buffer is in X pixels (painted at S); the destination is
     /// the logical header size (the content wide, the header high).
     viewport: Option<wp_viewport::WpViewport>,
-    shadow_surface: wl_surface::WlSurface,
-    shadow_subsurface: wl_subsurface::WlSubsurface,
+    pub(super) shadow_surface: wl_surface::WlSurface,
+    pub(super) shadow_subsurface: wl_subsurface::WlSubsurface,
+    /// The shadow's buffer is in X pixels (painted at S); its destination is
+    /// the logical shadow box (the surface box plus the pad).
+    pub(super) shadow_viewport: Option<wp_viewport::WpViewport>,
     pub(super) state: decor::HeaderState,
     pub(super) frame: decor::FrameGeom,
     pub(super) buffers: Option<HeaderBuffers>,
@@ -215,6 +251,9 @@ impl Chrome {
         self.subsurface.destroy();
         self.shadow_subsurface.destroy();
         if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        if let Some(v) = self.shadow_viewport.take() {
             v.destroy();
         }
         self.surface.destroy();
@@ -278,12 +317,17 @@ impl State {
         let empty = compositor.create_region(qh, ());
         shadow_surface.set_input_region(Some(&empty));
         empty.destroy();
+        let shadow_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&shadow_surface, qh, ()));
         Some(Chrome {
             surface,
             subsurface,
             viewport,
             shadow_surface,
             shadow_subsurface,
+            shadow_viewport,
             state: decor::HeaderState {
                 title: self.title(w),
                 active: self.keyboard_on == Some(w),
@@ -377,6 +421,14 @@ impl State {
         // and `i < 2`, so the slice is inside it.
         let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
         painter.paint(pixels, width, height, b.stride, &c.state);
+        clear_padding(
+            &mut pixels[..b.stride * usize::from(height)],
+            b.stride,
+            width,
+            height,
+            s.width,
+            height,
+        );
         // the header the bridge painted must stay premultiplied
         // (wl_shm ARGB8888: r, g, b at most the alpha)
         decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
@@ -436,15 +488,33 @@ impl State {
             return;
         }
         let frame = s.frame;
-        // The shadow surface's buffer is logical: convert the X surface box
-        // once, then add the logical SHADOW_PAD (the subsurface sits at
-        // -SHADOW_PAD logical).
+        // The shadow is painted in X pixels and, with a viewport, shown at
+        // its logical size: the surface box's integer cover plus the logical
+        // pad, times S (exactly the destination times S).  Without a
+        // viewporter it stays the old 1x logical buffer.
         let (sw, sh) = surface_x(s.frame, (s.width, s.height), scale);
         let (lw, lh) = logical_x(i32::from(sw), i32::from(sh), scale);
-        let (width, height) = decor::shadow_size((
-            u16::try_from(lw).unwrap_or(u16::MAX),
-            u16::try_from(lh).unwrap_or(u16::MAX),
-        ));
+        let physical = s
+            .chrome
+            .as_ref()
+            .is_some_and(|c| c.shadow_viewport.is_some());
+        let (width, height, dest, geom, radius) = if physical {
+            let pad = decor::SHADOW_PAD.max(0);
+            let (dw, dh) = (lw.saturating_add(2 * pad), lh.saturating_add(2 * pad));
+            (
+                u16::try_from(dw.saturating_mul(scale as i32)).unwrap_or(u16::MAX),
+                u16::try_from(dh.saturating_mul(scale as i32)).unwrap_or(u16::MAX),
+                (dw, dh),
+                frame_x(frame, scale),
+                radius * f64::from(scale),
+            )
+        } else {
+            let (w, h) = decor::shadow_size((
+                u16::try_from(lw).unwrap_or(u16::MAX),
+                u16::try_from(lh).unwrap_or(u16::MAX),
+            ));
+            (w, h, (i32::from(w), i32::from(h)), frame, radius)
+        };
         let Some(c) = s.chrome.as_mut() else {
             return;
         };
@@ -485,7 +555,13 @@ impl State {
                 // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`,
                 // and `i < 2`, so the slice is inside it.
                 let pixels = unsafe { std::slice::from_raw_parts_mut(b.map.add(i * half), half) };
-                decor::paint_shadow(pixels, width, height, b.stride, active, frame, radius);
+                if c.shadow_viewport.is_some() {
+                    decor::paint_shadow_scaled(
+                        pixels, width, height, b.stride, active, geom, radius, scale,
+                    );
+                } else {
+                    decor::paint_shadow(pixels, width, height, b.stride, active, geom, radius);
+                }
                 // the shadow the bridge painted must stay premultiplied
                 // (wl_shm ARGB8888: r, g, b at most the alpha)
                 decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
@@ -493,6 +569,9 @@ impl State {
                 i
             }
         };
+        if let Some(v) = c.shadow_viewport.as_ref() {
+            v.set_destination(dest.0, dest.1);
+        }
         c.shadow_surface.attach(Some(&b.buffers[i]), 0, 0);
         c.shadow_surface
             .damage_buffer(0, 0, i32::from(width), i32::from(height));
@@ -585,6 +664,7 @@ impl State {
 
     pub(super) fn try_paint(&mut self, w: Window) -> Result<(), AnyError> {
         let shm_global = self.shm.clone().expect("checked at start");
+        let compositor = self.compositor.clone();
         let feedback = self.presentation.clone();
         let feedback_stats = self.present_stats;
         // a transient child's first frame waits for its parent's, so the
@@ -611,8 +691,22 @@ impl State {
         if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
             return Ok(());
         }
+        let scale_now = self.scale();
         let realloc = self.windows.get(&w).is_some_and(|s| {
             let (sw, sh) = self.surface_x(s.frame, (s.width, s.height));
+            // a presented game's buffers are the emulated monitor (its own
+            // CPU/GPU path, below), not padded here: that path composes and
+            // attaches monitor-sized frames itself
+            let (sw, sh) = buffer_x(
+                s.viewport.is_some() && s.present.is_none(),
+                i32::from(sw),
+                i32::from(sh),
+                scale_now,
+            );
+            let (sw, sh) = (
+                u16::try_from(sw).unwrap_or(u16::MAX),
+                u16::try_from(sh).unwrap_or(u16::MAX),
+            );
             s.configured
                 && s.dirty
                 && s.buffers
@@ -631,7 +725,18 @@ impl State {
                 b.pool.destroy();
             }
             let (cw, ch) = (s.width, s.height);
-            let (width, height) = surface_x(s.frame, (cw, ch), scale as u32);
+            let (surf_w, surf_h) = surface_x(s.frame, (cw, ch), scale as u32);
+            let (width, height) = buffer_x(
+                s.viewport.is_some() && s.present.is_none(),
+                i32::from(surf_w),
+                i32::from(surf_h),
+                scale as u32,
+            );
+            let (width, height) = (
+                u16::try_from(width).unwrap_or(u16::MAX),
+                u16::try_from(height).unwrap_or(u16::MAX),
+            );
+            let padded = width != surf_w || height != surf_h;
             let frame = frame_bytes(width, height).ok_or("too big")?;
             let fd = memfd(frame * 2)?;
             // SAFETY: the fd is `frame * 2` bytes; mapped shared for the
@@ -652,8 +757,11 @@ impl State {
             let seg = self.x.generate_id()?;
             shm::attach_fd(&self.x, seg, fd.try_clone()?, false)?;
             // a framed parent has transparent margins, so it needs alpha;
-            // the content is made opaque below for depth-24 clients
-            let format = if s.frame.is_framed() || s.depth == 32 {
+            // the content is made opaque below for depth-24 clients.  An
+            // unframed depth-24 buffer that padding made larger has
+            // transparent padding, which XRGB8888 cannot express: it becomes
+            // ARGB8888 with an opaque region over the content's integer cover.
+            let format = if s.frame.is_framed() || s.depth == 32 || (s.depth == 24 && padded) {
                 wl_shm::Format::Argb8888
             } else {
                 wl_shm::Format::Xrgb8888
@@ -768,6 +876,7 @@ impl State {
         let logical = |v: i32| ((v + scale / 2) / scale).max(1);
         let mut commit_child = false;
         let mut commit_parent = false;
+        let mut opaque_region: Option<wl_region::WlRegion> = None;
         if let Some(p) = s.present.as_mut() {
             let (sw, sh) = (i32::from(b.width), i32::from(b.height));
             // the letterbox keeps the game mode's aspect, not the fullscreen
@@ -911,6 +1020,16 @@ impl State {
                 s.depth != 32,
                 (bl, br),
             );
+            let (real_w, real_h) = fx.surface_size((cw, ch));
+            let padded = b.width != real_w || b.height != real_h;
+            clear_padding(
+                &mut pixels[b.frame * i..][..b.frame],
+                usize::from(b.width) * 4,
+                b.width,
+                b.height,
+                real_w,
+                real_h,
+            );
             // the buffer the bridge composed must stay premultiplied
             // (wl_shm ARGB8888: r, g, b at most the alpha)
             decor::debug_assert_premultiplied(&pixels[b.frame * i..][..b.frame]);
@@ -933,8 +1052,15 @@ impl State {
                 role: &s.role,
             };
             attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
-            s.surface
-                .damage_buffer(damage.0, damage.1, damage.2, damage.3);
+            if padded {
+                // the transparent padding is part of the surface: clear it
+                // every frame with the whole buffer's (padded) damage
+                s.surface
+                    .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+            } else {
+                s.surface
+                    .damage_buffer(damage.0, damage.1, damage.2, damage.3);
+            }
         } else {
             // unframed, maximised, fullscreen, a popup, or the -showscreen
             // window: that one keeps its viewport in its role (`rescale` sets
@@ -946,6 +1072,44 @@ impl State {
                 i32::from(b.height),
                 scale as u32,
             );
+            let padded = b.width != cw || b.height != ch;
+            if padded {
+                // GetImage wrote the content packed at the buffer's start;
+                // move its rows to the padded stride and clear the padding
+                let radius = 0.0;
+                let opaque = s.depth == 24;
+                // SAFETY: `map` is the mmap of `len` bytes made above.
+                let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+                decor::arrange_content(
+                    pixels,
+                    base,
+                    b.width,
+                    (cw, ch),
+                    0,
+                    opaque,
+                    (radius, radius),
+                );
+                clear_padding(
+                    &mut pixels[b.frame * i..][..b.frame],
+                    usize::from(b.width) * 4,
+                    b.width,
+                    b.height,
+                    cw,
+                    ch,
+                );
+                if opaque && let Some(compositor) = compositor.as_ref() {
+                    // the content's integer cover is opaque; the padding
+                    // (outside it) stays transparent and gets no input
+                    let region = compositor.create_region(&self.qh, ());
+                    let (ow, oh) = (
+                        (i32::from(cw) / scale).max(1),
+                        (i32::from(ch) / scale).max(1),
+                    );
+                    region.add(0, 0, ow, oh);
+                    s.surface.set_opaque_region(Some(&region));
+                    opaque_region = Some(region);
+                }
+            }
             let parent = Parent {
                 surface: &s.surface,
                 xdg: &s.xdg_surface,
@@ -982,6 +1146,9 @@ impl State {
         } else {
             request_feedback(feedback.as_ref(), feedback_stats, &self.qh, w, &s.surface);
             s.surface.commit();
+        }
+        if let Some(region) = opaque_region {
+            region.destroy();
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
@@ -1268,10 +1435,11 @@ mod tests {
     }
 
     /// The header buffer is the content wide at every S (the header is the
-    /// content wide, make_chrome): its size must not follow the surface
-    /// box, whose invisible resize margins made the title bar wider than
-    /// the window.  A tiled frame keeps the content width too (its tiled
-    /// edges have no margin at all).
+    /// content wide, make_chrome), rounded up to a whole number of X pixels
+    /// at S so its logical destination is exactly buffer / S: its size must
+    /// not follow the surface box, whose invisible resize margins made the
+    /// title bar wider than the window.  A tiled frame keeps the content
+    /// width too (its tiled edges have no margin at all).
     #[test]
     fn the_header_buffer_is_the_content_wide_at_every_scale() {
         let content = (220u16, 140u16);
@@ -1283,8 +1451,9 @@ mod tests {
             ] {
                 let (w, h) = header_buffer_size(content, frame, s);
                 assert_eq!(
-                    w, content.0,
-                    "S = {s}, {frame:?}: the header is the content wide"
+                    w,
+                    u16::try_from(pad_to_scale(i32::from(content.0), s)).unwrap(),
+                    "S = {s}, {frame:?}: the header is the content wide (padded to S)"
                 );
                 assert_eq!(
                     h,

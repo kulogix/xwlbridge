@@ -46,8 +46,41 @@ enum Kind {
     XdgSurface,
     Toplevel,
     Popup,
-    /// Bound or made, and nothing the fake looks at (wl_shm, wl_subsurface, ...).
+    Shm,
+    ShmPool,
+    ShmBuffer,
+    Viewporter,
+    Viewport,
+    /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
+}
+
+/// A buffer commit as the fake mutter saw it: the surface, the attached
+/// buffer's size, the viewport destination in force at the commit, and the
+/// rectangles of the opaque region in force (surface-local/logical).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Commit {
+    pub surface: u32,
+    pub buffer_id: Option<u32>,
+    pub buffer: Option<(i32, i32)>,
+    pub destination: Option<(i32, i32)>,
+    pub opaque: Option<Vec<(i32, i32, i32, i32)>>,
+}
+
+/// The xdg_positioner state a popup was made with.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PopupSpec {
+    pub parent: u32,
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub offset: (i32, i32),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PositionerState {
+    size: (i32, i32),
+    anchor_rect: (i32, i32, i32, i32),
+    offset: (i32, i32),
 }
 
 /// A toplevel's state as the fake mutter keeps it.
@@ -75,7 +108,27 @@ pub(super) struct Books {
     pub taken: HashSet<u32>,
     /// How many `xdg_surface.get_popup` came.
     pub popups_made: u32,
+    /// Every buffer commit, in protocol order (see [`Commit`]).
+    pub commits: Vec<Commit>,
+    /// Every popup made, with its positioner state (see [`PopupSpec`]).
+    pub popups: Vec<PopupSpec>,
     objects: HashMap<u32, Kind>,
+    /// wl_shm buffers' sizes.
+    buffers: HashMap<u32, (i32, i32)>,
+    /// Each wp_viewport's wl_surface.
+    viewports: HashMap<u32, u32>,
+    /// Each xdg_positioner's latest state.
+    positioners: HashMap<u32, PositionerState>,
+    /// Each wl_region's rectangles.
+    regions: HashMap<u32, Vec<(i32, i32, i32, i32)>>,
+    /// Pending surface state, applied by the next commit.
+    pending_attach: HashMap<u32, u32>,
+    pending_destination: HashMap<u32, (i32, i32)>,
+    pending_opaque: HashMap<u32, u32>,
+    /// Committed surface state.
+    surface_buffer: HashMap<u32, Option<u32>>,
+    surface_destination: HashMap<u32, (i32, i32)>,
+    surface_opaque: HashMap<u32, Option<u32>>,
     /// Each xdg_surface's wl_surface.
     xdg_surface_of: HashMap<u32, u32>,
     /// Each live popup's xdg_surface, and its parent's.
@@ -87,13 +140,14 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 5] = [
+const GLOBALS: [(u32, &str, u32, Kind); 6] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
-    (3, "wl_shm", 1, Kind::Other),
+    (3, "wl_shm", 1, Kind::Shm),
     (4, "xdg_wm_base", 6, Kind::WmBase),
     // mutter's: the bridge does not bind it, it only says that this is mutter
     (5, "gtk_shell1", 6, Kind::Other),
+    (6, "wp_viewporter", 1, Kind::Viewporter),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -231,6 +285,37 @@ impl Books {
                 (_, Some(Kind::Compositor), 1) => {
                     self.objects.insert(arg(0), Kind::Region);
                 }
+                // wl_shm.create_pool(new_id, fd, size)
+                (_, Some(Kind::Shm), 0) => {
+                    self.objects.insert(arg(0), Kind::ShmPool);
+                }
+                // wl_shm_pool.create_buffer(new_id, offset, width, height, stride, format)
+                (_, Some(Kind::ShmPool), 0) => {
+                    self.objects.insert(arg(0), Kind::ShmBuffer);
+                    self.buffers.insert(arg(0), (arg(2) as i32, arg(3) as i32));
+                }
+                (_, Some(Kind::ShmPool), 1) => self.destroyed(id, &mut out),
+                (_, Some(Kind::ShmBuffer), 0) => {
+                    self.buffers.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                // wp_viewporter.get_viewport(new_id, surface)
+                (_, Some(Kind::Viewporter), 1) => {
+                    self.objects.insert(arg(0), Kind::Viewport);
+                    self.viewports.insert(arg(0), arg(1));
+                }
+                // wp_viewport.set_source; set_destination(width, height)
+                (_, Some(Kind::Viewport), 1) => {}
+                (_, Some(Kind::Viewport), 2) => {
+                    if let Some(surface) = self.viewports.get(&id) {
+                        self.pending_destination
+                            .insert(*surface, (arg(0) as i32, arg(1) as i32));
+                    }
+                }
+                (_, Some(Kind::Viewport), 0) => {
+                    self.viewports.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
                 // wl_subcompositor.get_subsurface(new_id, surface, parent)
                 (_, Some(Kind::Subcompositor), 1) => {
                     if self.taken.contains(&arg(1)) {
@@ -276,12 +361,23 @@ impl Books {
                 }
                 // xdg_surface.get_popup(new_id, parent, positioner)
                 (_, Some(Kind::XdgSurface), 2) => {
-                    let (new, parent) = (arg(0), arg(1));
+                    let (new, parent, positioner) = (arg(0), arg(1), arg(2));
                     if parent != 0 && self.objects.get(&parent) != Some(&Kind::XdgSurface) {
                         self.errors.push(format!(
                             "xdg_wm_base: Invalid popup parent window (xdg_surface@{parent})"
                         ));
                     }
+                    let p = self
+                        .positioners
+                        .get(&positioner)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.popups.push(PopupSpec {
+                        parent,
+                        size: p.size,
+                        anchor_rect: p.anchor_rect,
+                        offset: p.offset,
+                    });
                     self.objects.insert(new, Kind::Popup);
                     self.role_xdg.insert(new, id);
                     self.popup_parent.insert(id, parent);
@@ -318,8 +414,43 @@ impl Books {
                     }
                     self.destroyed(id, &mut out);
                 }
+                // wl_surface.attach(buffer, x, y)
+                (_, Some(Kind::Surface), 1) => {
+                    self.pending_attach.insert(id, arg(0));
+                }
+                // wl_surface.set_opaque_region(region)
+                (_, Some(Kind::Surface), 4) => {
+                    self.pending_opaque.insert(id, arg(0));
+                }
                 // wl_surface.commit: a toplevel's first commit is answered
                 (_, Some(Kind::Surface), 6) => {
+                    if let Some(buffer) = self.pending_attach.remove(&id) {
+                        self.surface_buffer
+                            .insert(id, (buffer != 0).then_some(buffer));
+                    }
+                    if let Some(destination) = self.pending_destination.remove(&id) {
+                        self.surface_destination.insert(id, destination);
+                    }
+                    if let Some(region) = self.pending_opaque.remove(&id) {
+                        self.surface_opaque
+                            .insert(id, (region != 0).then_some(region));
+                    }
+                    let buffer_id = self.surface_buffer.get(&id).copied().flatten();
+                    let buffer = buffer_id.and_then(|b| self.buffers.get(&b).copied());
+                    let destination = self.surface_destination.get(&id).copied();
+                    let opaque = self
+                        .surface_opaque
+                        .get(&id)
+                        .copied()
+                        .flatten()
+                        .and_then(|r| self.regions.get(&r).cloned());
+                    self.commits.push(Commit {
+                        surface: id,
+                        buffer_id,
+                        buffer,
+                        destination,
+                        opaque,
+                    });
                     let first = self
                         .toplevels
                         .iter()
@@ -338,7 +469,34 @@ impl Books {
                         }
                     }
                 }
-                (_, Some(Kind::Region | Kind::Positioner), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Region), 1) => {
+                    self.regions.entry(id).or_default().push((
+                        arg(0) as i32,
+                        arg(1) as i32,
+                        arg(2) as i32,
+                        arg(3) as i32,
+                    ));
+                }
+                (_, Some(Kind::Region), 0) => {
+                    self.regions.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Positioner), 1) => {
+                    let p = self.positioners.entry(id).or_default();
+                    p.size = (arg(0) as i32, arg(1) as i32);
+                }
+                (_, Some(Kind::Positioner), 2) => {
+                    let p = self.positioners.entry(id).or_default();
+                    p.anchor_rect = (arg(0) as i32, arg(1) as i32, arg(2) as i32, arg(3) as i32);
+                }
+                (_, Some(Kind::Positioner), 6) => {
+                    let p = self.positioners.entry(id).or_default();
+                    p.offset = (arg(0) as i32, arg(1) as i32);
+                }
+                (_, Some(Kind::Positioner), 0) => {
+                    self.positioners.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
                 _ => {}
             }
             at += size;
@@ -613,6 +771,7 @@ impl Bed {
 mod tests {
     use super::*;
     use surfaces::SURFACE_ID_FLOOR;
+    use wayland_client::Proxy as _;
 
     macro_rules! bed {
         ($mutter:expr, $waiting:expr) => {
@@ -1479,6 +1638,230 @@ mod tests {
             extents(&bed, w),
             None,
             "a maximised window has no frame extents"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+    /// The newest commit of `surface` that attached a buffer.
+    fn buffer_commit(bed: &Bed, surface: u32) -> Commit {
+        bed.mutter
+            .books()
+            .commits
+            .iter()
+            .rev()
+            .find(|c| c.surface == surface && c.buffer.is_some())
+            .cloned()
+            .unwrap_or_else(|| panic!("no buffer commit on surface {surface}"))
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn every_committed_buffer_is_its_viewport_destination_times_s() {
+        // V6: an odd X size at S >= 2 used to leave the buffer one physical
+        // pixel short of destination x S, so mutter sampled it LINEAR. Every
+        // buffer now covers its destination exactly, odd and even, at 1x, 2x
+        // and 3x.
+        for scale in [1u32, 2, 3] {
+            for (w, h) in [(220u16, 140u16), (101, 77), (1, 1), (425, 383)] {
+                let Some(mut bed) = Bed::new(true, []) else {
+                    eprintln!("skipped: no Xvfb here");
+                    return;
+                };
+                set_sync_scale(&mut bed, scale);
+                let win = bed.window((20, 20, w, h), false, &[]);
+                bed.settle();
+                x11rb::protocol::composite::redirect_window(
+                    &bed.state.x,
+                    win,
+                    x11rb::protocol::composite::Redirect::MANUAL,
+                )
+                .unwrap()
+                .check()
+                .unwrap();
+                bed.painted(win);
+                bed.settle();
+                bed.state.paint(win);
+                bed.settle();
+                let surface = bed.state.windows[&win].surface.id().protocol_id();
+                let c = buffer_commit(&bed, surface);
+                let destination = c
+                    .destination
+                    .expect("a shown window at S has a viewport destination");
+                assert_eq!(
+                    c.buffer,
+                    Some((destination.0 * scale as i32, destination.1 * scale as i32)),
+                    "S = {scale}, {w}x{h}: buffer {:?}, destination {destination:?}",
+                    c.buffer
+                );
+                assert_eq!(
+                    c.buffer.unwrap().0 % scale as i32,
+                    0,
+                    "S = {scale}, {w}x{h}: the buffer is a whole number of destination pixels"
+                );
+                assert_eq!(c.buffer.unwrap().1 % scale as i32, 0);
+            }
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_popup_at_an_odd_negative_offset_floors_and_maps_its_first_row_back() {
+        // V6: offsets used to truncate toward zero, so a popup 1 X px left of
+        // its parent (logical -0.5 at S = 2) was positioned at logical 0 and
+        // a click one row down missed the item. The floor rule puts it at
+        // -1, and the compositor's configure moves the X window onto that
+        // integer cover, from where the first row maps back exactly.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let parent = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        bed.painted(parent);
+        bed.settle();
+        // one X pixel left of and one below the parent's content origin:
+        // (-1, +1) X px is (-0.5, +0.5) logical at S = 2
+        let menu = bed.window((19, 21, 100, 60), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(parent));
+        let at = match bed.state.windows[&menu].role {
+            Role::Popup { at, .. } => at,
+            _ => panic!("not a popup"),
+        };
+        assert_eq!(at, (-1, 0), "the odd negative offset is floored");
+        let books = bed.mutter.books();
+        let spec = books.popups.last().expect("the menu's positioner");
+        assert_eq!(spec.offset, (-1, 0), "the positioner offset is floored");
+        assert_eq!(spec.anchor_rect, (0, 0, 1, 1));
+        drop(books);
+        // The compositor places the popup at `at`; that is the X integer
+        // cover of the client's corner, one X pixel left of the parent.
+        let placed = (20 + at.0 * 2, 20 + at.1 * 2);
+        assert_eq!(placed, (18, 20));
+        // A click at the surface-local centre of its first X row maps back to
+        // that row's X pixel centre through the pointer's own conversion.
+        {
+            let s = bed.state.windows.get_mut(&menu).unwrap();
+            (s.x, s.y) = (placed.0 as i16, placed.1 as i16);
+        }
+        let surface_local = (0.25, 0.25);
+        let desk = bed
+            .state
+            .to_desk(menu, surface_local.0, surface_local.1)
+            .unwrap();
+        let back = crate::xvfb::selfdrag::root_position(desk, bed.state.screen, 2.0);
+        assert_eq!(
+            back,
+            (placed.0 as i16, placed.1 as i16),
+            "the first item's X row maps back exactly"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_shadow_is_painted_in_x_pixels_with_a_logical_destination_at_scale_2() {
+        // V6: the shadow used to be a 1x buffer with no viewport, so its ring
+        // was resampled and twice too thin at S = 2. It is now painted at S
+        // in X pixels and shown through a viewport at the logical size.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let (sx, sy) = bed.state.surface_x(s.frame, (s.width, s.height));
+        let (lw, lh) = bed.state.logical_size(i32::from(sx), i32::from(sy));
+        let logical = crate::xvfb::decor::shadow_size((
+            u16::try_from(lw).unwrap(),
+            u16::try_from(lh).unwrap(),
+        ));
+        let c = s.chrome.as_ref().unwrap();
+        let b = c.shadow_buffers.as_ref().unwrap();
+        assert_eq!(
+            (b.width, b.height),
+            (logical.0 * 2, logical.1 * 2),
+            "the shadow buffer is the logical shadow box in X pixels"
+        );
+        let surface = c.shadow_surface.id().protocol_id();
+        let commit = buffer_commit(&bed, surface);
+        assert_eq!(
+            commit.buffer,
+            Some((i32::from(b.width), i32::from(b.height)))
+        );
+        assert_eq!(
+            commit.destination,
+            Some((i32::from(logical.0), i32::from(logical.1))),
+            "the shadow's viewport destination is the logical shadow box"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn padding_pixels_are_transparent_and_the_opaque_region_is_the_content() {
+        // V6: an unframed depth-24 window whose odd X size needs padding
+        // becomes Argb8888; the pad is (0,0,0,0), the content is opaque, and
+        // the opaque region is the content (logical), not the padded cover.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let (cw, ch) = (101u16, 77u16);
+        let w = bed.window((20, 20, cw, ch), false, &[]);
+        bed.settle();
+        x11rb::protocol::composite::redirect_window(
+            &bed.state.x,
+            w,
+            x11rb::protocol::composite::Redirect::MANUAL,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        bed.painted(w);
+        bed.settle();
+        bed.state.paint(w);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        let b = s.buffers.as_ref().unwrap();
+        assert_eq!(
+            (b.width, b.height),
+            (102, 78),
+            "the odd content is padded to a multiple of S"
+        );
+        let surface = s.surface.id().protocol_id();
+        let commit = buffer_commit(&bed, surface);
+        let id = commit.buffer_id.expect("a buffer");
+        let i = (0..2)
+            .find(|&i| b.buffers[i].id().protocol_id() == id)
+            .expect("the attached buffer's index");
+        let half = b.frame;
+        // SAFETY: `map` is the mmap of `len` bytes made in `try_paint`, and
+        // `i < 2`, so the slice is inside it
+        let px = unsafe { std::slice::from_raw_parts(b.map.add(i * half), half) };
+        let stride = usize::from(b.width) * 4;
+        for y in 0..usize::from(ch) {
+            for x in usize::from(cw)..usize::from(b.width) {
+                assert_eq!(
+                    &px[y * stride + x * 4..][..4],
+                    [0, 0, 0, 0],
+                    "right padding at ({x}, {y}) is transparent"
+                );
+            }
+        }
+        for y in usize::from(ch)..usize::from(b.height) {
+            assert!(
+                px[y * stride..(y + 1) * stride].iter().all(|&v| v == 0),
+                "bottom padding row {y} is transparent"
+            );
+        }
+        assert_eq!(px[3], 0xff, "the real content's first pixel is opaque");
+        assert_eq!(
+            commit.opaque,
+            Some(vec![(0, 0, i32::from(cw) / 2, i32::from(ch) / 2)]),
+            "the opaque region is the content, not the padding"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }

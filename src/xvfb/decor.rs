@@ -1321,11 +1321,53 @@ pub fn paint_shadow(
     geom: FrameGeom,
     radius: f64,
 ) {
+    paint_shadow_at(
+        pixels, width, height, stride, active, geom, radius, SHADOW_PAD,
+    );
+}
+
+/// Paints the drop shadow in X pixels at scale `S`: the buffer is the logical
+/// shadow box times S and `geom`/`radius` are in X pixels, so its ring is
+/// crisp under a logical viewport destination (no 1x stretch).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_shadow_scaled(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    stride: usize,
+    active: bool,
+    geom: FrameGeom,
+    radius: f64,
+    scale: u32,
+) {
+    paint_shadow_at(
+        pixels,
+        width,
+        height,
+        stride,
+        active,
+        geom,
+        radius,
+        SHADOW_PAD.saturating_mul(scale.max(1) as i32),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_shadow_at(
+    pixels: &mut [u8],
+    width: u16,
+    height: u16,
+    stride: usize,
+    active: bool,
+    geom: FrameGeom,
+    radius: f64,
+    pad: i32,
+) {
     let (bw, bh) = (width as usize, height as usize);
     if bw == 0 || bh == 0 || stride < bw * 4 || pixels.len() < stride * bh {
         return;
     }
-    let pad = f64::from(SHADOW_PAD);
+    let pad = f64::from(pad);
     let l = f64::from(geom.left.max(0));
     let t = f64::from(geom.top.max(0));
     let r = f64::from(geom.right.max(0));

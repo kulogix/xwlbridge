@@ -13,12 +13,20 @@ the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
   a 640x400 logical desktop at 2x is a 1280x800 X screen; a window GNOME puts
   at 100,50 with a logical size of 300x200 is an X window at 200,100 with a
   size of 600x400.
-- Each shown surface commits a **buffer at S times its logical size** and sets
-  `wp_viewport.set_destination` to the logical size, so the compositor scales
-  it to the monitor (`wp_fractional_scale_v1` is created where the compositor
-  offers it). On a monitor whose scale is S the result is pixel-exact; on a
-  lower-scale monitor of a mixed desktop it is downscaled and slightly soft,
-  exactly as Xwayland shows an X client there.
+- Each shown surface commits a **buffer that is its logical destination times
+  S**, padded on the right and bottom with transparent pixels to a multiple of
+  S when the window's X size is not one; `wp_viewport.set_destination` is the
+  padded size / S (the integer cover of the content), so the compositor scales
+  it to the monitor 1:1 (`wp_fractional_scale_v1` is created where the
+  compositor offers it). An odd X size is therefore not stretched by one
+  physical pixel and blurred under mutter's linear sampling; an unframed
+  depth-24 window that needs padding becomes ARGB8888 with an opaque region
+  over the real content. The header and shadow subsurfaces follow the same
+  rule (their buffers are X pixels at S and their destinations the logical
+  size; the shadow's ring is painted at S, not stretched from 1x). On a
+  monitor whose scale is S the result is pixel-exact; on a lower-scale monitor
+  of a mixed desktop it is downscaled and slightly soft, exactly as Xwayland
+  shows an X client there.
 - Input is converted the other way in one place: a compositor surface-local
   position is logical, so the reverse pointer moves to `origin + local x S` in
   X pixels; touch and tablet events take the same path.
