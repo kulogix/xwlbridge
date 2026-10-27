@@ -1356,10 +1356,14 @@ fn dropped_on_another_client(dnd: &mut Dnd, action: u32, x_drop: bool) {
 /// it) is unmapped at the X source's drop on it, as mutter hides its dnd
 /// windows at the X source's XdndDrop (`meta_xwayland_end_dnd_grab`), not
 /// when the Wayland target is done reading, which may take any time. With
-/// no drop: at the X source's leave, or when the wait for its drop ends;
-/// at the release itself when the X source has no XDND session with P then
-/// (as mutter's release of a drag with no focus). The answer to a drop
-/// still goes when the target is done.
+/// no drop: at the X source's leave, or X_DROP_WAIT after the release; at
+/// the release itself when the X source has no XDND session with P then
+/// (as mutter's release of a drag with no focus). What is owed to the X
+/// source has a deadline of its own: a drop on P, however late before the
+/// target is done, and up to X_DROP_WAIT after, is answered with what the
+/// target did (mutter's Wayland drop is the X source's XdndDrop, so it
+/// answers a late one too); P being unmapped by then changes nothing, as
+/// the drop reaches P's window all the same.
 #[test]
 fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
     // the drop: P goes, and the answer waits for the target as long as it
@@ -1392,18 +1396,67 @@ fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
         vec![Cmd::DestroySource { source: SRC }]
     );
     assert!(dnd.idle());
-    // no word from the X source: P goes when the wait ends, and a drop
-    // after that is refused
+    // no word from the X source: P goes when the wait ends; a slow X
+    // source's drop after that, while the target still reads a move, is
+    // answered when the target is done: DELETE, then XdndFinished(1)
     let mut dnd = Dnd::new(D, false);
-    dropped_on_another_client(&mut dnd, COPY, false);
+    dropped_on_another_client(&mut dnd, MOVE, false);
     assert_eq!(dnd.tick(10 + X_DROP_WAIT), vec![Cmd::UnmapProxy]);
-    assert_eq!(dnd.deadline(), None);
-    assert_eq!(dnd.p_drop(XS, 600), vec![refused()]);
+    assert_eq!(dnd.deadline(), None, "the Wayland target takes its time");
+    assert!(dnd.p_drop(XS, 610).is_empty());
+    assert!(dnd.tick(60_000).is_empty());
     assert_eq!(
-        dnd.source_finished(SRC, 700),
-        vec![Cmd::DestroySource { source: SRC }]
+        dnd.source_finished(SRC, 60_001),
+        vec![
+            Cmd::DestroySource { source: SRC },
+            Cmd::ConvertDelete,
+            Cmd::SendFinished {
+                to: XS,
+                version: 5,
+                accepted: true,
+                action: XAction::Move
+            },
+        ]
     );
     assert!(dnd.idle());
+    // the target is done first (at 20): P still goes X_DROP_WAIT after the
+    // release, and the X source's drop is answered at once up to
+    // X_DROP_WAIT after the target's end, whether P is mapped or not
+    for (drop_at, answered) in [(15, true), (10 + X_DROP_WAIT + 5, true), (600, false)] {
+        let mut dnd = Dnd::new(D, false);
+        dropped_on_another_client(&mut dnd, MOVE, false);
+        assert_eq!(
+            dnd.source_finished(SRC, 20),
+            vec![Cmd::DestroySource { source: SRC }]
+        );
+        assert_eq!(dnd.deadline(), Some(10 + X_DROP_WAIT), "P's wait first");
+        if drop_at > 10 + X_DROP_WAIT {
+            assert_eq!(dnd.tick(10 + X_DROP_WAIT), vec![Cmd::UnmapProxy]);
+            assert_eq!(dnd.deadline(), Some(20 + X_DROP_WAIT), "then the answer's");
+        }
+        if drop_at > 20 + X_DROP_WAIT {
+            assert!(dnd.tick(20 + X_DROP_WAIT).is_empty());
+            assert!(dnd.idle(), "nothing is owed any more");
+        }
+        let mut want = if answered {
+            vec![
+                Cmd::ConvertDelete,
+                Cmd::SendFinished {
+                    to: XS,
+                    version: 5,
+                    accepted: true,
+                    action: XAction::Move,
+                },
+            ]
+        } else {
+            vec![refused()]
+        };
+        if drop_at < 10 + X_DROP_WAIT {
+            want.push(Cmd::UnmapProxy);
+        }
+        assert_eq!(dnd.p_drop(XS, drop_at), want, "a drop at {drop_at}");
+        assert!(dnd.idle());
+    }
     // no XDND session with P at the release (the types were fetched): P
     // goes at once; a drop on P that was on its way is still answered
     let mut dnd = Dnd::new(D, false);
@@ -1424,7 +1477,7 @@ fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
         dnd.source_drop_performed(SRC, 60),
         vec![Cmd::ReleaseButtons, Cmd::UnmapProxy]
     );
-    assert_eq!(dnd.deadline(), Some(60 + X_DROP_WAIT));
+    assert_eq!(dnd.deadline(), None, "P is gone, the target reads");
     assert!(dnd.p_enter(XS, 5, strings(&[URIS])).is_empty());
     assert!(dnd.p_drop(XS, 61).is_empty());
     assert_eq!(dnd.deadline(), None);
@@ -1671,7 +1724,9 @@ fn no_event_order_makes_a_wayland_drag_over_shown_windows_send_a_wrong_request()
 /// the X source losing its selection; the bridge's timeouts; with and
 /// without RECORD's view of the X target. No wrong request, and at rest the
 /// source and every offer destroyed, the X buttons released once, P
-/// unmapped and every drop on P answered once.
+/// unmapped and every drop on P answered once: after a drop on another
+/// client, with what that client did, when it came before the client was
+/// done or within X_DROP_WAIT after.
 #[test]
 fn no_event_order_makes_an_x_drag_send_a_wrong_request() {
     explore_all(
@@ -1901,7 +1956,9 @@ fn the_two_x_drag_world_holds_a_late_answer_to_a_type_fetch() {
 
 /// The same with larger budgets (some 30 minutes; the last seven have two
 /// X drags, the second in the first one's tail): run with
-/// `cargo test --release --features gnome,xvfb -- --ignored deep_`.
+/// `cargo test --release --features gnome,xvfb -- --ignored deep_`. The
+/// largest (the fourth Wayland one) has some 39 M states: the limit leaves
+/// room for model changes.
 #[test]
 #[ignore]
 fn deep_exploration_of_both_directions() {
@@ -1953,7 +2010,7 @@ fn deep_exploration_of_both_directions() {
                 [2, 0, 0, 1, 1, 0, 0, 0, 2, 2, 0, 0, 1, 0, 1, 2],
             ),
         ],
-        40_000_000,
+        50_000_000,
     );
 }
 

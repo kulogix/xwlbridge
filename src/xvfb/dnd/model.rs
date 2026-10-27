@@ -26,14 +26,20 @@
 //! next modifier change reads it). On the X side it fails on what an X app
 //! would get wrong; among others, once the X app's next drag took
 //! `XdndSelection`, anything of its previous drag (a conversion, a
-//! `DELETE`, an XDND message) reaching it, and the bridge's proxy window
-//! left mapped over the X screen after the release with nothing to end it.
+//! `DELETE`, an XDND message) reaching it, the bridge's proxy window left
+//! mapped over the X screen after the release with nothing to end it, and
+//! the X source's drop on that window, after a drop on another client,
+//! answered with anything but what that client did (a `DELETE` and
+//! `XdndFinished(1)` for a move it finished, `XdndFinished(0)` for one it
+//! gave up), when the drop came before the client was done or within
+//! [`X_DROP_WAIT`] after.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
 use super::codec::XAction;
-use super::tables::source_mimes;
+use super::outbound::X_DROP_WAIT;
+use super::tables::{source_mimes, to_x};
 use super::{
     ALL, ASK, COPY, Cmd, Dnd, Enter, Held, MOVE, Millis, NONE, OfferId, SourceId, XTarget, XWindow,
 };
@@ -89,8 +95,12 @@ pub enum Ev {
     Target(SourceId, Option<String>),
     SAction(SourceId, u32),
     Send(SourceId, String),
-    DropPerformed(SourceId),
-    Finished(SourceId),
+    /// `dnd_drop_performed`, and whether the drop was on another client's
+    /// surface (for the model's checks only).
+    DropPerformed(SourceId, bool),
+    /// `dnd_finished`, and the source's action then, the last one the
+    /// bridge was told (for the model's checks only).
+    Finished(SourceId, u32),
     Cancelled(SourceId),
     PointerLeave,
     /// `wl_pointer.enter` on one of the bridge's surfaces.
@@ -316,7 +326,7 @@ impl Comp {
         if let Some(id) = self.srcs[si].ours
             && self.srcs[si].alive
         {
-            self.out.push_back(Ev::Finished(id));
+            self.out.push_back(Ev::Finished(id, self.srcs[si].current));
         }
     }
 
@@ -573,7 +583,8 @@ impl Comp {
                 if let Some(id) = self.srcs[si].ours
                     && self.srcs[si].alive
                 {
-                    self.out.push_back(Ev::DropPerformed(id));
+                    self.out
+                        .push_back(Ev::DropPerformed(id, g.focus == Surf::Foreign));
                 }
             }
             self.srcs[si].in_ask = self.srcs[si].current == ASK;
@@ -1111,6 +1122,20 @@ struct XSide {
     /// The bridge's sources, with the X source's drag (`owned` then) each
     /// was made for.
     src_drag: Vec<(SourceId, u8)>,
+    /// The bridge asked to destroy the source of the X source's current
+    /// drag.
+    src_ended: bool,
+    /// The X source's current drag was dropped on another client's surface
+    /// with the bridge's source still alive: the X source's drop on P is
+    /// owed what that client does.
+    w_drop: bool,
+    /// What that client did, as the bridge was told, and when: finished
+    /// with this action, or (`None`) gave up.
+    w_end: Option<(Option<u32>, Millis)>,
+    /// The X source's drop on P not answered yet is owed that.
+    p_owed: bool,
+    /// `DELETE` was converted in the X source's current drag.
+    deleted: bool,
 }
 
 /// The world: the bridge, the compositor, the X peers, and what is in
@@ -1236,6 +1261,9 @@ impl World {
 
     /// Carries out the bridge's commands.
     fn exec(&mut self, cmds: Vec<Cmd>) -> Result<(), String> {
+        // D takes XdndSelection in the same reaction: no conversion can
+        // reach the X source's data any more, so a drop on P is refused
+        let yields = cmds.contains(&Cmd::OwnSelection);
         for c in cmds {
             if is_wayland(&c) {
                 if let Cmd::CreateSource { source, mimes, .. } = &c {
@@ -1248,6 +1276,11 @@ impl World {
                         ));
                     }
                     self.x.src_drag.push((*source, n));
+                }
+                if let Cmd::DestroySource { source } = &c
+                    && self.drag_of(*source) == self.x.owned
+                {
+                    self.x.src_ended = true;
                 }
                 self.pending.push(c);
                 continue;
@@ -1323,11 +1356,31 @@ impl World {
                         return Err(format!("XdndStatus to {to:#x}"));
                     }
                 }
-                Cmd::SendFinished { to, .. } => {
+                Cmd::SendFinished {
+                    to,
+                    accepted,
+                    action,
+                    ..
+                } => {
                     if to != XS || self.x.p_drops == 0 {
                         return Err("XdndFinished for no drop on P".into());
                     }
                     self.x.p_drops -= 1;
+                    if std::mem::take(&mut self.x.p_owed) && !yields {
+                        let Some((end, _)) = self.x.w_end else {
+                            return Err("the X source's drop on P answered before the Wayland \
+                                 target was done"
+                                .into());
+                        };
+                        let want = end.map_or((false, XAction::None), |a| (true, to_x(a)));
+                        if (accepted, action) != want || self.x.deleted != (end == Some(MOVE)) {
+                            return Err(format!(
+                                "the X source's drop on P answered with {accepted} {action:?} \
+                                 (DELETE: {}), but the Wayland target's end was {end:?}",
+                                self.x.deleted
+                            ));
+                        }
+                    }
                 }
                 Cmd::FetchTypes { owner, fetch } => {
                     if owner != XS || self.x.fetches.iter().any(|(f, _)| *f == fetch) {
@@ -1341,6 +1394,9 @@ impl World {
                             "conversion of XdndSelection while its owner is {:?}, not the X source",
                             self.x.sel
                         ));
+                    }
+                    if c == Cmd::ConvertDelete {
+                        self.x.deleted = true;
                     }
                 }
                 Cmd::RaiseWindow { .. } | Cmd::MovePointer { .. } | Cmd::NudgePointer => {}
@@ -1363,11 +1419,26 @@ impl World {
             Ev::Target(s, _)
             | Ev::SAction(s, _)
             | Ev::Send(s, _)
-            | Ev::DropPerformed(s)
-            | Ev::Finished(s)
+            | Ev::DropPerformed(s, _)
+            | Ev::Finished(s, _)
             | Ev::Cancelled(s) => Some(*s).filter(|s| self.drag_of(*s) < self.x.owned),
             _ => None,
         };
+        // what the X source's drop on P is owed: the Wayland target's end
+        // of a drop on another client the bridge took
+        let current = match &ev {
+            Ev::DropPerformed(s, _) | Ev::Finished(s, _) | Ev::Cancelled(s) => {
+                self.drag_of(*s) == self.x.owned && !self.x.src_ended
+            }
+            _ => false,
+        };
+        let ends = current && self.x.w_drop && self.x.w_end.is_none();
+        match &ev {
+            Ev::DropPerformed(_, true) if current => self.x.w_drop = true,
+            Ev::Finished(_, a) if ends => self.x.w_end = Some((Some(*a), now)),
+            Ev::Cancelled(_) if ends => self.x.w_end = Some((None, now)),
+            _ => {}
+        }
         let cmds = match ev {
             Ev::DataOffer(id) => {
                 self.dnd.data_offer(OfferId(id));
@@ -1418,8 +1489,8 @@ impl World {
                 self.next_key += 1;
                 self.dnd.source_send(s, &m, self.next_key).1
             }
-            Ev::DropPerformed(s) => self.dnd.source_drop_performed(s, now),
-            Ev::Finished(s) => self.dnd.source_finished(s, now),
+            Ev::DropPerformed(s, _) => self.dnd.source_drop_performed(s, now),
+            Ev::Finished(s, _) => self.dnd.source_finished(s, now),
             Ev::Cancelled(s) => self.dnd.source_cancelled(s, now),
             Ev::PointerLeave => {
                 self.x.pointer_on = None;
@@ -1673,7 +1744,7 @@ impl World {
         let r = self.step(s);
         self.flush();
         r?;
-        if self.x.mapped && !self.x.held && self.dnd.deadline().is_none() {
+        if self.x.mapped && !self.x.held && self.dnd.outbound_deadline().is_none() {
             // P is InputOnly over the whole X screen: every X hit test
             // finds it
             return Err("P mapped after the X buttons went up, with nothing to end it".into());
@@ -1839,7 +1910,12 @@ impl World {
                     // for it would reach the new drag)
                     self.x.p_session = false;
                     self.x.p_drops = 0;
+                    self.x.p_owed = false;
                 }
+                self.x.src_ended = false;
+                self.x.w_drop = false;
+                self.x.w_end = None;
+                self.x.deleted = false;
                 self.x.sel = Sel::Xs;
                 self.x.xs_active = true;
                 self.x.owned += 1;
@@ -1859,6 +1935,7 @@ impl World {
                 self.x.p_session = false;
                 // nothing is owed to a source that gave its selection up
                 self.x.p_drops = 0;
+                self.x.p_owed = false;
                 let cmds = self.dnd.selection_owner(None, self.held());
                 self.exec(cmds)?;
             }
@@ -1884,6 +1961,12 @@ impl World {
             Step::PDrop => {
                 self.budget.p_msgs -= 1;
                 self.x.p_session = false;
+                // owed the Wayland target's end: it came before the end, or
+                // within X_DROP_WAIT after
+                self.x.p_owed = self.x.p_drops == 0
+                    && self.x.sel == Sel::Xs
+                    && self.x.w_drop
+                    && self.x.w_end.is_none_or(|(_, at)| now < at + X_DROP_WAIT);
                 self.x.p_drops += 1;
                 let cmds = self.dnd.p_drop(XS, now);
                 self.exec(cmds)?;

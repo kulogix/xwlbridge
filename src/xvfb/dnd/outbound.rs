@@ -49,9 +49,13 @@
 //!   buttons at the parked point, the X source sends `XdndDrop` to P, and P
 //!   is unmapped then (mutter hides its dnd windows at the X source's
 //!   `XdndDrop`), or once the X source left P or did not drop within
-//!   [`X_DROP_WAIT`]; each `send(mime, fd)` converts `XdndSelection` into
-//!   the fd; `dnd_finished` converts `DELETE` for a move and sends
-//!   `XdndFinished(1, action)`.
+//!   [`X_DROP_WAIT`] of the release; each `send(mime, fd)` converts
+//!   `XdndSelection` into the fd; `dnd_finished` converts `DELETE` for a
+//!   move and sends `XdndFinished(1, action)`. A late drop on P (P may be
+//!   unmapped by then) is answered the same way, as long as it comes before
+//!   the Wayland target is done or within [`X_DROP_WAIT`] after (mutter's
+//!   Wayland drop is the X source's `XdndDrop`, so it answers a late one
+//!   too).
 //! - **Cancel** (Escape, a refused drop, a drop on nothing): the X source
 //!   ends its drag through XDND, not a synthetic Escape it may not honour:
 //!   an `XdndStatus` that refuses, then the release, so it sends
@@ -91,8 +95,10 @@ pub const PROBE_WAIT: Millis = 50;
 /// How long a cancel over a shown window waits for the X source's position
 /// on P (to refuse it) before it releases the buttons anyway.
 pub const CANCEL_WAIT: Millis = 100;
-/// How long after the release the X source has to drop on P before nothing
-/// is owed to it any more.
+/// How long P stays mapped after the release for the X source's drop on
+/// it, and how long after the Wayland target is done such a drop is still
+/// answered with what the target did (an X ClientMessage reaches P's
+/// window whether P is mapped or not).
 pub const X_DROP_WAIT: Millis = 500;
 /// With RECORD: how long a drop on a shown window waits for that window's
 /// `XdndFinished`.
@@ -180,8 +186,12 @@ struct Drag {
     /// or it will not drop on P.
     x_answered: bool,
     /// A cancel over a shown window releases at this time; after the
-    /// release, the wait for the X source's drop on P ends at this time.
+    /// release, P is unmapped at this time (the X source did not drop on
+    /// it or leave it by then).
     wait: Option<Millis>,
+    /// With the Wayland side's outcome and no drop on P yet: a drop on P is
+    /// answered until this time, and nothing is owed after it.
+    owed_until: Option<Millis>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -479,6 +489,7 @@ impl Outbound {
             x_dropped: None,
             x_answered: false,
             wait: None,
+            owed_until: None,
         }));
     }
 
@@ -595,9 +606,10 @@ impl Outbound {
         match &mut self.phase {
             // the drop P is owed an answer for: after the release over
             // another client's surface (over a shown window, that window
-            // took the drop), once; P is unmapped now (mutter hides its dnd
-            // windows at the X source's XdndDrop), and the answer goes when
-            // the Wayland target is done
+            // took the drop), once, before the Wayland target is done or
+            // within X_DROP_WAIT after; P is unmapped now (mutter hides its
+            // dnd windows at the X source's XdndDrop), and the answer goes
+            // when the Wayland target is done
             Phase::Drag(d)
                 if d.released
                     && !d.on_own
@@ -932,19 +944,24 @@ impl Outbound {
     /// What is still owed once the X buttons are released, and the end
     /// itself.
     ///
-    /// After the release the X source drops on its target at once, if it
-    /// drops at all: on P, it is waited for up to [`X_DROP_WAIT`] and
-    /// answered when the Wayland side has an outcome. P itself is needed
-    /// only while the X source may still pick it as its target: it is
-    /// unmapped at the X source's drop on P, as mutter hides its dnd windows
-    /// at the X source's `XdndDrop` (`meta_xwayland_end_dnd_grab`, called
-    /// from `meta_xwayland_dnd_handle_client_message`, ends with
-    /// `hide_all_dnd_windows`), at its leave, at the wait's end, or at the
-    /// release itself when it has no XDND session with P then (mutter's
-    /// `drag_xgrab_release` ends its grab and hides them when the drag has
-    /// no focus). A drop on P still in flight is delivered to P's window
-    /// whether P is mapped or not.
+    /// Two things, with a deadline each. The X source's drop on P is owed
+    /// what the Wayland target did: it is answered when the Wayland side
+    /// has an outcome, however late it came before that (mutter's Wayland
+    /// drop is the X source's `XdndDrop`, and `meta_x11_source_drag_finished`
+    /// answers it), and up to [`X_DROP_WAIT`] after the outcome; nothing is
+    /// owed once the X source left P, or that wait passed with no drop. P
+    /// itself is needed only while the X source may still pick it as its
+    /// target: it is unmapped at the X source's drop on P, as mutter hides
+    /// its dnd windows at the X source's `XdndDrop`
+    /// (`meta_xwayland_end_dnd_grab`, called from
+    /// `meta_xwayland_dnd_handle_client_message`, ends with
+    /// `hide_all_dnd_windows`), at its leave, [`X_DROP_WAIT`] after the
+    /// release, or at the release itself when the X source has no XDND
+    /// session with P then (mutter's `drag_xgrab_release` ends its grab and
+    /// hides them when the drag has no focus). A drop on P that comes after
+    /// P is unmapped is delivered to P's window all the same, and answered.
     fn conclude(&mut self, now: Millis, out: &mut Vec<Cmd>) {
+        let mapped = self.mapped;
         let Some(d) = self.drag() else {
             return;
         };
@@ -953,8 +970,8 @@ impl Outbound {
                 // a shown window took the drop and answers the X source
                 // itself
                 d.x_answered = true;
-            } else if let Some(xs) = d.x_dropped {
-                if let Some(outcome) = d.outcome {
+            } else if let Some(outcome) = d.outcome {
+                if let Some(xs) = d.x_dropped {
                     match outcome {
                         Outcome::Finished(a) => {
                             if a == MOVE {
@@ -975,17 +992,23 @@ impl Outbound {
                         }),
                     }
                     d.x_answered = true;
+                } else if d.owed_until.is_none() {
+                    d.owed_until = Some(now + X_DROP_WAIT);
                 }
+            }
+        }
+        if d.x_answered {
+            d.owed_until = None;
+        }
+        // P has done its part
+        let p_done = d.released && (d.x_dropped.is_some() || d.x_answered || d.xs.is_none());
+        if d.released {
+            if p_done || !mapped {
+                d.wait = None;
             } else if d.wait.is_none() {
                 d.wait = Some(now + X_DROP_WAIT);
             }
         }
-        let decided = d.released && (d.x_dropped.is_some() || d.x_answered);
-        if decided {
-            // nothing more to wait for from the X source
-            d.wait = None;
-        }
-        let p_done = decided || (d.released && d.xs.is_none());
         let idle = !d.source_live && d.released && d.x_answered && d.own.is_none();
         if p_done || idle {
             self.unmap(out);
@@ -1013,6 +1036,7 @@ impl Outbound {
                 });
             }
             Phase::Drag(d) => {
+                let mut p_over = false;
                 if let Some(w) = d.wait
                     && now >= w
                 {
@@ -1020,7 +1044,18 @@ impl Outbound {
                     if d.outcome == Some(Outcome::Cancelled) && !d.released {
                         out.push(Cmd::ReleaseButtons);
                         d.released = true;
-                    } else if d.released && d.x_dropped.is_none() {
+                    } else if d.released {
+                        // the X source did not drop on P or leave it in
+                        // time: P goes; a drop of its still reaches P's
+                        // window and is answered
+                        p_over = true;
+                    }
+                }
+                if let Some(w) = d.owed_until
+                    && now >= w
+                {
+                    d.owed_until = None;
+                    if d.released && d.x_dropped.is_none() {
                         // the X source did not drop on P: it will not
                         d.x_answered = true;
                     }
@@ -1028,6 +1063,9 @@ impl Outbound {
                 if let Some(own) = d.own.filter(|o| o.dropped && now >= o.deadline) {
                     d.own = None;
                     offers.destroy(own.offer, out);
+                }
+                if p_over {
+                    self.unmap(out);
                 }
                 self.conclude(now, out);
             }
@@ -1045,7 +1083,7 @@ impl Outbound {
             } => Some(since + PROBE_WAIT),
             Phase::Drag(d) => {
                 let own = d.own.filter(|o| o.dropped).map(|o| o.deadline);
-                d.wait.into_iter().chain(own).min()
+                d.wait.into_iter().chain(d.owed_until).chain(own).min()
             }
             _ => None,
         }

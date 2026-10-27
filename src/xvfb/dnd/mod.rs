@@ -39,7 +39,9 @@
 //! - XFixes notifies of `XdndSelection` and the XDND messages to D and P in
 //!   the X server's order (read on one connection): a new drag's notify
 //!   comes before its XDND, and an old drag's `XdndDrop` before the notify
-//!   of the X source's next drag;
+//!   of the X source's next drag (out of that order, the old drop reaches
+//!   the new drag's machine and is refused with `XdndFinished(0)`: the X
+//!   source sees its old drop fail, and the new drag goes on);
 //! - [`Dnd::window_gone`] whenever the bridge destroys a shown window's
 //!   surfaces, before it does, and the pointer's events
 //!   ([`Dnd::pointer_left`], [`Dnd::pointer_entered`],
@@ -655,6 +657,12 @@ impl Dnd {
     #[cfg(test)]
     pub fn armed(&self) -> bool {
         self.outbound.armed()
+    }
+
+    /// [`outbound::Outbound::deadline`]: the X drag's alone.
+    #[cfg(test)]
+    pub fn outbound_deadline(&self) -> Option<Millis> {
+        self.outbound.deadline()
     }
 
     /// See [`outbound::Outbound::holds_buttons`].
