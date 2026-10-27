@@ -46,9 +46,12 @@
 //!   RECORD, B's `XdndStatus` and `XdndFinished` as the X server saw them;
 //!   without, it accepts a copy.
 //! - **Drop on another client**: `dnd_drop_performed` releases the X
-//!   buttons at the parked point, the X source sends `XdndDrop` to P; each
-//!   `send(mime, fd)` converts `XdndSelection` into the fd; `dnd_finished`
-//!   converts `DELETE` for a move and sends `XdndFinished(1, action)`.
+//!   buttons at the parked point, the X source sends `XdndDrop` to P, and P
+//!   is unmapped then (mutter hides its dnd windows at the X source's
+//!   `XdndDrop`), or once the X source left P or did not drop within
+//!   [`X_DROP_WAIT`]; each `send(mime, fd)` converts `XdndSelection` into
+//!   the fd; `dnd_finished` converts `DELETE` for a move and sends
+//!   `XdndFinished(1, action)`.
 //! - **Cancel** (Escape, a refused drop, a drop on nothing): the X source
 //!   ends its drag through XDND, not a synthetic Escape it may not honour:
 //!   an `XdndStatus` that refuses, then the release, so it sends
@@ -59,9 +62,17 @@
 //!   ([`Outbound::yield_selection`], as mutter cancels an X source's drag
 //!   when a Wayland drag takes the selection), and the origin window going
 //!   away ends the drag as a cancel (mutter's `destroy_data_device_origin`).
+//! - **A new drag**: an X client taking `XdndSelection` with a press held
+//!   arms a new drag whatever the previous owner was, as mutter starts one
+//!   at every such notify. The same window taking it again after the old
+//!   drag's release (Qt and Chromium keep one owner window) is a new drag
+//!   too: what is left of the old one ends first, with nothing more sent to
+//!   the X source ([`Outbound::owner`]).
 //!
 //! Every way out releases the X buttons exactly once, destroys the source
-//! exactly once, and answers each `XdndDrop` P received once.
+//! exactly once, and answers each `XdndDrop` P received once (but one the
+//! X source moved on from). Once the X buttons are released, P stays mapped
+//! only for a bounded wait.
 //!
 //! An offer the compositor left because the bridge destroyed the surface
 //! under the drag is not destroyed at that leave but kept ([`Offers::park`])
@@ -163,13 +174,13 @@ struct Drag {
     /// The drop was on a shown X window: that window answers the X source.
     on_own: bool,
     outcome: Option<Outcome>,
-    /// The X source dropped on P after the release.
-    x_dropped: bool,
+    /// The X source dropped on P after the release, in this session.
+    x_dropped: Option<XSession>,
     /// Nothing more is owed to the X source: its `XdndFinished` was sent,
     /// or it will not drop on P.
     x_answered: bool,
     /// A cancel over a shown window releases at this time; after the
-    /// outcome, the wait for the X source's drop on P ends at this time.
+    /// release, the wait for the X source's drop on P ends at this time.
     wait: Option<Millis>,
 }
 
@@ -184,7 +195,8 @@ enum Phase {
         owner: XWindow,
         held: Held,
         since: Millis,
-        fetching: bool,
+        /// The type fetch asked for, by its number.
+        fetching: Option<u32>,
     },
     /// An X drag with no type a Wayland drag could carry: it stays inside X.
     Declined {
@@ -203,6 +215,7 @@ pub struct Outbound {
     /// P is mapped.
     mapped: bool,
     next_source: u32,
+    next_fetch: u32,
 }
 
 impl Outbound {
@@ -212,6 +225,7 @@ impl Outbound {
             record,
             mapped: false,
             next_source: 1,
+            next_fetch: 1,
         }
     }
 
@@ -306,6 +320,22 @@ impl Outbound {
 
     /// XFixes: `XdndSelection`'s owner is now `owner` (not the bridge's own
     /// window), with `held` the button held on a shown window, if any.
+    ///
+    /// Every such notify with a held press arms a new drag, whatever the
+    /// previous owner was, as mutter starts a new drag at every notify whose
+    /// owner is not its own and that has a candidate device
+    /// (`meta_xwayland_dnd_handle_xfixes_selection_notify`). A notify of the
+    /// same owner during a drag (the X buttons still held for it) is that
+    /// drag's own. One after its release is a new drag of the X source's:
+    /// toolkits that keep one owner window per application (Qt, Chromium)
+    /// take the selection again with the same window. What is left of the
+    /// old drag (the Wayland target still reading, the X source's drop not
+    /// answered yet) ends then, with nothing more sent to the X source:
+    /// `XdndSelection` now holds the new drag's data, so a conversion would
+    /// read it and a `DELETE` would delete it, and an `XdndFinished` would
+    /// reach the new drag. (Mutter keeps the old source and sends both when
+    /// the Wayland target finishes, to the new owner: `dnd->owner` is the
+    /// notify's, read by `meta_x11_source_drag_finished`.)
     pub fn owner(
         &mut self,
         offers: &mut Offers,
@@ -313,14 +343,14 @@ impl Outbound {
         held: Option<Held>,
         out: &mut Vec<Cmd>,
     ) {
-        let same = match &self.phase {
-            Phase::Idle => true,
+        let ends = match &self.phase {
+            Phase::Idle => false,
             Phase::Armed { owner: o, .. }
             | Phase::Probing { owner: o, .. }
-            | Phase::Declined { owner: o, .. } => owner == Some(*o),
-            Phase::Drag(d) => owner == Some(d.owner),
+            | Phase::Declined { owner: o, .. } => owner != Some(*o),
+            Phase::Drag(d) => owner != Some(d.owner) || d.released,
         };
-        if !same {
+        if ends {
             self.abort(offers, out);
         }
         if matches!(self.phase, Phase::Idle)
@@ -342,7 +372,7 @@ impl Outbound {
                 owner,
                 held,
                 since: now,
-                fetching: false,
+                fetching: None,
             };
         }
     }
@@ -446,7 +476,7 @@ impl Outbound {
             dropped: false,
             on_own: false,
             outcome: None,
-            x_dropped: false,
+            x_dropped: None,
             x_answered: false,
             wait: None,
         }));
@@ -472,14 +502,18 @@ impl Outbound {
         }
     }
 
-    /// The fetched types of the probed source (no `XdndEnter` came).
-    pub fn types_fetched(&mut self, names: Vec<String>, out: &mut Vec<Cmd>) {
+    /// The fetched types of the probed source (no `XdndEnter` came), the
+    /// answer to fetch `fetch`. The answer to an earlier one, asked for by
+    /// a probe that ended (its drag released, and the X source's next drag
+    /// probed since), is not this drag's.
+    pub fn types_fetched(&mut self, fetch: u32, names: Vec<String>, out: &mut Vec<Cmd>) {
         if let Phase::Probing {
             owner,
             held,
-            fetching: true,
+            fetching: Some(f),
             ..
         } = self.phase
+            && f == fetch
         {
             self.start(owner, held, names, None, out);
         }
@@ -548,7 +582,7 @@ impl Outbound {
             && d.xs.is_some_and(|x| x.source == source)
         {
             d.xs = None;
-            if d.released {
+            if d.released && d.x_dropped.is_none() {
                 // it ended without dropping on P: nothing owed
                 d.x_answered = true;
             }
@@ -561,15 +595,17 @@ impl Outbound {
         match &mut self.phase {
             // the drop P is owed an answer for: after the release over
             // another client's surface (over a shown window, that window
-            // took the drop), once
+            // took the drop), once; P is unmapped now (mutter hides its dnd
+            // windows at the X source's XdndDrop), and the answer goes when
+            // the Wayland target is done
             Phase::Drag(d)
                 if d.released
                     && !d.on_own
-                    && !d.x_dropped
+                    && d.x_dropped.is_none()
                     && !d.x_answered
                     && d.xs.is_some_and(|x| x.source == source) =>
             {
-                d.x_dropped = true;
+                d.x_dropped = d.xs;
                 self.conclude(now, out);
             }
             // a drop P did not ask for: refused at once
@@ -636,7 +672,7 @@ impl Outbound {
     }
 
     /// `wl_data_source.dnd_drop_performed`.
-    pub fn source_drop_performed(&mut self, source: SourceId, out: &mut Vec<Cmd>) {
+    pub fn source_drop_performed(&mut self, source: SourceId, now: Millis, out: &mut Vec<Cmd>) {
         if let Some(d) = self.live(source) {
             d.confirmed = true;
             d.dropped = true;
@@ -644,6 +680,7 @@ impl Outbound {
                 out.push(Cmd::ReleaseButtons);
                 d.released = true;
             }
+            self.conclude(now, out);
         }
     }
 
@@ -892,21 +929,32 @@ impl Outbound {
         self.conclude(now, out);
     }
 
-    /// What is still owed once the drag has ended, and the end itself.
+    /// What is still owed once the X buttons are released, and the end
+    /// itself.
+    ///
+    /// After the release the X source drops on its target at once, if it
+    /// drops at all: on P, it is waited for up to [`X_DROP_WAIT`] and
+    /// answered when the Wayland side has an outcome. P itself is needed
+    /// only while the X source may still pick it as its target: it is
+    /// unmapped at the X source's drop on P, as mutter hides its dnd windows
+    /// at the X source's `XdndDrop` (`meta_xwayland_end_dnd_grab`, called
+    /// from `meta_xwayland_dnd_handle_client_message`, ends with
+    /// `hide_all_dnd_windows`), at its leave, at the wait's end, or at the
+    /// release itself when it has no XDND session with P then (mutter's
+    /// `drag_xgrab_release` ends its grab and hides them when the drag has
+    /// no focus). A drop on P still in flight is delivered to P's window
+    /// whether P is mapped or not.
     fn conclude(&mut self, now: Millis, out: &mut Vec<Cmd>) {
         let Some(d) = self.drag() else {
             return;
         };
-        if d.released
-            && !d.x_answered
-            && let Some(outcome) = d.outcome
-        {
-            match d.xs {
+        if d.released && !d.x_answered {
+            if d.on_own {
                 // a shown window took the drop and answers the X source
-                // itself; with no session on P no drop on P comes
-                _ if d.on_own => d.x_answered = true,
-                None => d.x_answered = true,
-                Some(xs) if d.x_dropped => {
+                // itself
+                d.x_answered = true;
+            } else if let Some(xs) = d.x_dropped {
+                if let Some(outcome) = d.outcome {
                     match outcome {
                         Outcome::Finished(a) => {
                             if a == MOVE {
@@ -928,15 +976,21 @@ impl Outbound {
                     }
                     d.x_answered = true;
                 }
-                Some(_) => {
-                    if d.wait.is_none() {
-                        d.wait = Some(now + X_DROP_WAIT);
-                    }
-                }
+            } else if d.wait.is_none() {
+                d.wait = Some(now + X_DROP_WAIT);
             }
         }
-        if !d.source_live && d.released && d.x_answered && d.own.is_none() {
+        let decided = d.released && (d.x_dropped.is_some() || d.x_answered);
+        if decided {
+            // nothing more to wait for from the X source
+            d.wait = None;
+        }
+        let p_done = decided || (d.released && d.xs.is_none());
+        let idle = !d.source_live && d.released && d.x_answered && d.own.is_none();
+        if p_done || idle {
             self.unmap(out);
+        }
+        if idle {
             self.phase = Phase::Idle;
         }
     }
@@ -949,9 +1003,14 @@ impl Outbound {
                 since,
                 fetching,
                 ..
-            } if !*fetching && now >= *since + PROBE_WAIT => {
-                *fetching = true;
-                out.push(Cmd::FetchTypes { owner: *owner });
+            } if fetching.is_none() && now >= *since + PROBE_WAIT => {
+                let fetch = self.next_fetch;
+                self.next_fetch = fetch.wrapping_add(1).max(1);
+                *fetching = Some(fetch);
+                out.push(Cmd::FetchTypes {
+                    owner: *owner,
+                    fetch,
+                });
             }
             Phase::Drag(d) => {
                 if let Some(w) = d.wait
@@ -961,7 +1020,8 @@ impl Outbound {
                     if d.outcome == Some(Outcome::Cancelled) && !d.released {
                         out.push(Cmd::ReleaseButtons);
                         d.released = true;
-                    } else if d.released && d.outcome.is_some() {
+                    } else if d.released && d.x_dropped.is_none() {
+                        // the X source did not drop on P: it will not
                         d.x_answered = true;
                     }
                 }
@@ -980,7 +1040,7 @@ impl Outbound {
         match &self.phase {
             Phase::Probing {
                 since,
-                fetching: false,
+                fetching: None,
                 ..
             } => Some(since + PROBE_WAIT),
             Phase::Drag(d) => {
@@ -993,7 +1053,7 @@ impl Outbound {
 
     /// Ends the drag at once: source destroyed, buttons released, own offer
     /// destroyed, P unmapped. Nothing is owed to an X source that lost its
-    /// selection.
+    /// selection, or took it again for a new drag (see [`Outbound::owner`]).
     pub fn abort(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
         if let Phase::Drag(d) = &mut self.phase {
             Self::end_source(d, offers, out);
@@ -1028,7 +1088,7 @@ impl Outbound {
                 Self::send_status(d, false, XAction::None, out);
                 out.push(Cmd::ReleaseButtons);
             }
-            if let Some(xs) = d.xs.filter(|_| d.x_dropped && !d.x_answered) {
+            if let Some(xs) = d.x_dropped.filter(|_| !d.x_answered) {
                 out.push(Cmd::SendFinished {
                     to: xs.source,
                     version: xs.version,
@@ -1041,13 +1101,15 @@ impl Outbound {
         self.phase = Phase::Idle;
     }
 
-    /// X window `window` was destroyed (before the caller destroys its
-    /// surfaces). The origin's: before the drag starts nothing is started
-    /// from it; an open drag ends as a cancel, as mutter ends a drag whose
-    /// origin goes away (`destroy_data_device_origin`). A shown window the
-    /// own offer is on: its surface's leave comes next, and the offer is
-    /// kept then (see the module's last paragraph); one a drop was made on
-    /// (with RECORD) answers nothing any more.
+    /// Shown window `window` goes away: called whenever the bridge destroys
+    /// the window's surfaces (hiding it at UnmapNotify, DestroyNotify,
+    /// ReparentNotify, or removing it), before it does. The origin's: before
+    /// the drag starts nothing is started from it; an open drag ends as a
+    /// cancel, as mutter ends a drag whose origin goes away
+    /// (`destroy_data_device_origin`). A shown window the own offer is on:
+    /// its surface's leave comes next, and the offer is kept then (see the
+    /// module's last paragraph); one a drop was made on (with RECORD)
+    /// answers nothing any more.
     pub fn window_gone(
         &mut self,
         offers: &mut Offers,
@@ -1087,5 +1149,12 @@ impl Outbound {
     /// Nothing is going on.
     pub fn idle(&self) -> bool {
         matches!(self.phase, Phase::Idle) && !self.mapped
+    }
+
+    /// An X client's drag is armed: it becomes a Wayland drag if the
+    /// pointer leaves its window.
+    #[cfg(test)]
+    pub fn armed(&self) -> bool {
+        matches!(self.phase, Phase::Armed { .. })
     }
 }

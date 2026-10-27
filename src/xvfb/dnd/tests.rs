@@ -492,12 +492,20 @@ fn an_x_drag_to_another_client_is_carried_through_the_proxy() {
         vec![status(true, XAction::Copy)]
     );
     assert_eq!(dnd.p_position(XS, 1), vec![status(true, XAction::Copy)]);
-    assert_eq!(dnd.source_drop_performed(SRC), vec![Cmd::ReleaseButtons]);
+    assert_eq!(dnd.source_drop_performed(SRC, 2), vec![Cmd::ReleaseButtons]);
     assert!(!dnd.holds_buttons());
-    assert!(
-        dnd.p_drop(XS, 2).is_empty(),
-        "answered when the target finishes"
+    assert_eq!(
+        dnd.deadline(),
+        Some(2 + X_DROP_WAIT),
+        "the wait for its drop"
     );
+    assert_eq!(
+        dnd.p_drop(XS, 2),
+        vec![Cmd::UnmapProxy],
+        "P goes at the X source's drop (as mutter's dnd windows); the answer \
+         when the target finishes"
+    );
+    assert_eq!(dnd.deadline(), None, "the Wayland target takes its time");
     assert_eq!(
         dnd.source_send(SRC, UTF8, 9),
         (
@@ -518,7 +526,6 @@ fn an_x_drag_to_another_client_is_carried_through_the_proxy() {
                 accepted: true,
                 action: XAction::Copy
             },
-            Cmd::UnmapProxy,
         ]
     );
     assert!(dnd.idle());
@@ -532,7 +539,7 @@ fn a_move_deletes_the_x_sources_data_before_it_is_told() {
     started(&mut dnd);
     dnd.source_target(SRC, Some(URIS));
     dnd.source_action(SRC, MOVE);
-    dnd.source_drop_performed(SRC);
+    dnd.source_drop_performed(SRC, 2);
     // the drop comes after the finish this time
     let cmds = dnd.source_finished(SRC, 3);
     assert_eq!(cmds, vec![Cmd::DestroySource { source: SRC }]);
@@ -759,9 +766,12 @@ fn no_enter_on_the_proxy_means_the_types_are_fetched() {
     assert_eq!(dnd.deadline(), Some(10 + PROBE_WAIT));
     assert_eq!(
         dnd.tick(10 + PROBE_WAIT),
-        vec![Cmd::FetchTypes { owner: XS }]
+        vec![Cmd::FetchTypes {
+            owner: XS,
+            fetch: 1
+        }]
     );
-    let cmds = dnd.types_fetched(strings(&[URIS]));
+    let cmds = dnd.types_fetched(1, strings(&[URIS]));
     assert!(matches!(
         cmds[..],
         [Cmd::CreateSource { .. }, Cmd::StartDrag { .. }]
@@ -1104,7 +1114,7 @@ fn a_wayland_drag_over_a_shown_window_ends_an_x_drags_tail_first() {
     started(&mut dnd);
     dnd.source_target(SRC, Some(URIS));
     dnd.source_action(SRC, COPY);
-    assert_eq!(dnd.source_drop_performed(SRC), vec![Cmd::ReleaseButtons]);
+    assert_eq!(dnd.source_drop_performed(SRC, 4), vec![Cmd::ReleaseButtons]);
     assert_eq!(
         dnd.source_finished(SRC, 5),
         vec![Cmd::DestroySource { source: SRC }]
@@ -1134,16 +1144,15 @@ fn a_wayland_drag_over_a_shown_window_ends_an_x_drags_tail_first() {
     started(&mut dnd);
     dnd.source_target(SRC, Some(URIS));
     dnd.source_action(SRC, COPY);
-    dnd.source_drop_performed(SRC);
-    assert!(dnd.p_drop(XS, 4).is_empty());
+    dnd.source_drop_performed(SRC, 3);
+    assert_eq!(dnd.p_drop(XS, 4), vec![Cmd::UnmapProxy]);
     offered(&mut dnd, OFFER, &[URIS], COPY);
     let cmds = enter(&mut dnd, OFFER, Some(W1), 6);
     assert_eq!(
-        cmds[..4],
+        cmds[..3],
         [
             Cmd::DestroySource { source: SRC },
             refused,
-            Cmd::UnmapProxy,
             Cmd::OwnSelection
         ],
         "{cmds:?}"
@@ -1304,14 +1313,267 @@ fn a_targets_version_is_read_from_the_window_its_messages_go_to() {
     assert_eq!(XTarget::read(40, None, None, aware), None);
 }
 
+// the X drag's tail (review 2)
+
+/// The button of the user's next press, with its own serial.
+fn held2() -> Held {
+    Held {
+        serial: model::SERIAL + 1,
+        ..held()
+    }
+}
+
+/// The source of the X source's next drag.
+const SRC2: SourceId = SourceId(2);
+
+fn refused() -> Cmd {
+    Cmd::SendFinished {
+        to: XS,
+        version: 5,
+        accepted: false,
+        action: XAction::None,
+    }
+}
+
+/// An X drag dropped on another client (the target took `action`), the X
+/// buttons released at 10; `x_drop`: the X source dropped on P at 11; the
+/// Wayland target is still reading.
+fn dropped_on_another_client(dnd: &mut Dnd, action: u32, x_drop: bool) {
+    started(dnd);
+    dnd.source_target(SRC, Some(URIS));
+    dnd.source_action(SRC, action);
+    assert_eq!(
+        dnd.source_drop_performed(SRC, 10),
+        vec![Cmd::ReleaseButtons]
+    );
+    if x_drop {
+        assert_eq!(dnd.p_drop(XS, 11), vec![Cmd::UnmapProxy]);
+    }
+    assert!(dnd.source_send(SRC, UTF8, 9).0);
+}
+
+/// P (InputOnly, raised over the whole X screen, so every X hit test finds
+/// it) is unmapped at the X source's drop on it, as mutter hides its dnd
+/// windows at the X source's XdndDrop (`meta_xwayland_end_dnd_grab`), not
+/// when the Wayland target is done reading, which may take any time. With
+/// no drop: at the X source's leave, or when the wait for its drop ends;
+/// at the release itself when the X source has no XDND session with P then
+/// (as mutter's release of a drag with no focus). The answer to a drop
+/// still goes when the target is done.
+#[test]
+fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
+    // the drop: P goes, and the answer waits for the target as long as it
+    // takes, with nothing else to wait for
+    let mut dnd = Dnd::new(D, false);
+    dropped_on_another_client(&mut dnd, COPY, true);
+    assert_eq!(dnd.deadline(), None);
+    assert!(dnd.tick(60_000).is_empty());
+    assert_eq!(
+        dnd.source_finished(SRC, 60_001),
+        vec![
+            Cmd::DestroySource { source: SRC },
+            Cmd::SendFinished {
+                to: XS,
+                version: 5,
+                accepted: true,
+                action: XAction::Copy
+            },
+        ]
+    );
+    assert!(dnd.idle());
+    // the leave: P goes, and nothing is owed
+    let mut dnd = Dnd::new(D, false);
+    dropped_on_another_client(&mut dnd, COPY, false);
+    assert_eq!(dnd.deadline(), Some(10 + X_DROP_WAIT));
+    assert_eq!(dnd.p_leave(XS, 12), vec![Cmd::UnmapProxy]);
+    assert_eq!(dnd.deadline(), None);
+    assert_eq!(
+        dnd.source_finished(SRC, 13),
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert!(dnd.idle());
+    // no word from the X source: P goes when the wait ends, and a drop
+    // after that is refused
+    let mut dnd = Dnd::new(D, false);
+    dropped_on_another_client(&mut dnd, COPY, false);
+    assert_eq!(dnd.tick(10 + X_DROP_WAIT), vec![Cmd::UnmapProxy]);
+    assert_eq!(dnd.deadline(), None);
+    assert_eq!(dnd.p_drop(XS, 600), vec![refused()]);
+    assert_eq!(
+        dnd.source_finished(SRC, 700),
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert!(dnd.idle());
+    // no XDND session with P at the release (the types were fetched): P
+    // goes at once; a drop on P that was on its way is still answered
+    let mut dnd = Dnd::new(D, false);
+    dnd.selection_owner(Some(XS), Some(held()));
+    dnd.left_origin(0);
+    assert_eq!(
+        dnd.tick(PROBE_WAIT),
+        vec![Cmd::FetchTypes {
+            owner: XS,
+            fetch: 1
+        }]
+    );
+    assert_eq!(dnd.types_fetched(1, strings(&[URIS])).len(), 2);
+    dnd.pointer_left();
+    dnd.source_target(SRC, Some(URIS));
+    dnd.source_action(SRC, COPY);
+    assert_eq!(
+        dnd.source_drop_performed(SRC, 60),
+        vec![Cmd::ReleaseButtons, Cmd::UnmapProxy]
+    );
+    assert_eq!(dnd.deadline(), Some(60 + X_DROP_WAIT));
+    assert!(dnd.p_enter(XS, 5, strings(&[URIS])).is_empty());
+    assert!(dnd.p_drop(XS, 61).is_empty());
+    assert_eq!(dnd.deadline(), None);
+    assert_eq!(
+        dnd.source_finished(SRC, 62),
+        vec![
+            Cmd::DestroySource { source: SRC },
+            Cmd::SendFinished {
+                to: XS,
+                version: 5,
+                accepted: true,
+                action: XAction::Copy
+            },
+        ]
+    );
+    assert!(dnd.idle());
+}
+
+/// A second drag by the same X window during the first one's tail (Qt and
+/// Chromium take XdndSelection with one window per application) is armed
+/// and becomes a Wayland drag of its own, as mutter starts a new drag at
+/// every notify with a press held
+/// (`meta_xwayland_dnd_handle_xfixes_selection_notify`). The first drag's
+/// tail ends first, whichever it is (the Wayland target still reading after
+/// the X source dropped on P, the wait for that drop, or with RECORD the
+/// shown target's finish), with nothing more sent to the X source:
+/// XdndSelection holds the new drag's data now, so no conversion, no
+/// DELETE of a move, and no XdndFinished, which would reach the new drag.
+/// The old source's later events reach nothing.
+#[test]
+fn a_new_drag_of_the_same_x_window_in_the_last_ones_tail_is_a_drag_of_its_own() {
+    for tail in 0..3 {
+        let mut dnd = Dnd::new(D, tail == 2);
+        let mut end = vec![Cmd::DestroySource { source: SRC }];
+        let own = OfferId(0xff00_0003);
+        match tail {
+            0 => dropped_on_another_client(&mut dnd, MOVE, true),
+            1 => {
+                dropped_on_another_client(&mut dnd, MOVE, false);
+                end.push(Cmd::UnmapProxy);
+            }
+            _ => {
+                started(&mut dnd);
+                offered(&mut dnd, own, &[URIS], ALL);
+                enter(&mut dnd, own, Some(W2), 5);
+                dnd.observed_status(W2, XS, true, XAction::Move);
+                dnd.offer_action(own, MOVE, 6);
+                assert_eq!(dnd.drop(9, 7), vec![Cmd::ReleaseButtons]);
+                end.push(Cmd::DestroyOffer { offer: own });
+            }
+        }
+        assert!(!dnd.idle() && !dnd.holds_buttons(), "the tail {tail}");
+        // the user presses in the X app again; its next drag takes
+        // XdndSelection with the same window
+        assert_eq!(
+            dnd.selection_owner(Some(XS), Some(held2())),
+            end,
+            "tail {tail}"
+        );
+        assert!(dnd.armed(), "tail {tail}");
+        assert_eq!(dnd.left_origin(20), vec![Cmd::MapProxy, Cmd::NudgePointer]);
+        assert_eq!(
+            dnd.p_enter(XS, 5, strings(&[URIS])),
+            vec![
+                Cmd::CreateSource {
+                    source: SRC2,
+                    mimes: strings(&[URIS]),
+                    actions: ALL
+                },
+                Cmd::StartDrag {
+                    source: SRC2,
+                    origin: model::ORIGIN,
+                    serial: model::SERIAL + 1
+                },
+            ]
+        );
+        assert!(dnd.holds_buttons());
+        // what the old source and the old target do later reaches nothing
+        assert!(dnd.source_finished(SRC, 30).is_empty(), "tail {tail}");
+        assert!(dnd.source_cancelled(SRC, 31).is_empty());
+        assert_eq!(dnd.source_send(SRC, UTF8, 10), (false, Vec::new()));
+        assert!(
+            dnd.observed_finished(W2, XS, true, XAction::Move, 5, 32)
+                .is_empty()
+        );
+        // the new drag goes on as any drag
+        assert_eq!(
+            dnd.source_target(SRC2, None),
+            vec![status(false, XAction::None)]
+        );
+        assert!(dnd.parks_pointer());
+    }
+}
+
+/// The answer to a type fetch a probe asked for is that probe's drag's
+/// only: a late one, after that drag was released and the X source's next
+/// drag probed, starts nothing (the next drag's own answer does).
+#[test]
+fn a_late_answer_to_a_type_fetch_is_not_the_next_drags() {
+    let mut dnd = Dnd::new(D, false);
+    dnd.selection_owner(Some(XS), Some(held()));
+    dnd.left_origin(0);
+    let fetch = |fetch| Cmd::FetchTypes { owner: XS, fetch };
+    assert_eq!(dnd.tick(PROBE_WAIT), vec![fetch(1)]);
+    assert_eq!(dnd.button_released(), (true, vec![Cmd::UnmapProxy]));
+    // the next drag of the same window, probed, fetches again
+    assert!(dnd.selection_owner(Some(XS), Some(held2())).is_empty());
+    dnd.left_origin(100);
+    assert_eq!(dnd.tick(100 + PROBE_WAIT), vec![fetch(2)]);
+    assert!(dnd.types_fetched(1, strings(&["image/png"])).is_empty());
+    assert_eq!(
+        dnd.types_fetched(2, strings(&[URIS])),
+        vec![
+            Cmd::CreateSource {
+                source: SRC,
+                mimes: strings(&[URIS]),
+                actions: ALL
+            },
+            Cmd::StartDrag {
+                source: SRC,
+                origin: model::ORIGIN,
+                serial: model::SERIAL + 1
+            },
+        ]
+    );
+}
+
+/// The same window taking XdndSelection again while its drag goes on (the
+/// X buttons still held for it) is that drag's own: nothing changes.
+#[test]
+fn the_x_source_taking_its_selection_again_during_its_drag_changes_nothing() {
+    let mut dnd = Dnd::new(D, false);
+    dnd.selection_owner(Some(XS), Some(held()));
+    assert!(dnd.selection_owner(Some(XS), Some(held())).is_empty());
+    assert!(dnd.armed());
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    assert!(dnd.selection_owner(Some(XS), Some(held())).is_empty());
+    assert!(dnd.holds_buttons() && dnd.parks_pointer());
+}
+
 // the exhaustive exploration
 
 /// A budget from its fields, in [`Budget`]'s order: pointer moves, motions,
 /// modifier changes, X statuses, X finished messages, X windows destroyed,
 /// conversions, selection offers, foreign target answers, X source messages
 /// to P, RECORD observations, selection losses, timeouts, shell grabs,
-/// Wayland apps' drags.
-fn budget(b: [u8; 15]) -> Budget {
+/// Wayland apps' drags, X app's drags.
+fn budget(b: [u8; 16]) -> Budget {
     Budget {
         pointer: b[0],
         motion: b[1],
@@ -1328,6 +1590,7 @@ fn budget(b: [u8; 15]) -> Budget {
         ticks: b[12],
         modal: b[13],
         drags: b[14],
+        x_drags: b[15],
     }
 }
 
@@ -1342,7 +1605,7 @@ fn both(actions: u32) -> (Scenario, bool) {
 const OUT: (Scenario, bool) = (Scenario::Outbound, false);
 const OUT_RECORD: (Scenario, bool) = (Scenario::Outbound, true);
 
-fn explore_all(runs: &[((Scenario, bool), [u8; 15])], limit: usize) {
+fn explore_all(runs: &[((Scenario, bool), [u8; 16])], limit: usize) {
     for &((scenario, record), b) in runs {
         let t = std::time::Instant::now();
         let n = model::explore(World::new(scenario, record, budget(b)), limit)
@@ -1372,20 +1635,29 @@ fn no_event_order_makes_a_wayland_drag_over_shown_windows_send_a_wrong_request()
     explore_all(
         &[
             // the drag's own races: pointer, modifiers, status, finish, timeouts
-            (inbound(ALL), [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1]),
+            (
+                inbound(ALL),
+                [2, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 1],
+            ),
             // a target that changes its mind
             (
                 inbound(COPY | MOVE),
-                [1, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1],
+                [1, 1, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1],
             ),
             // destroyed targets and selection offers, a move-only source
-            (inbound(MOVE), [2, 0, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1]),
+            (
+                inbound(MOVE),
+                [2, 0, 0, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1],
+            ),
             // conversions during and after the drag
-            (inbound(ALL), [1, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1]),
+            (
+                inbound(ALL),
+                [1, 1, 0, 1, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 1, 1],
+            ),
             // a second drag while the first drop still finishes
             (
                 inbound(COPY | MOVE),
-                [1, 0, 0, 2, 2, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2],
+                [1, 0, 0, 2, 2, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1],
             ),
         ],
         3_000_000,
@@ -1404,9 +1676,9 @@ fn no_event_order_makes_a_wayland_drag_over_shown_windows_send_a_wrong_request()
 fn no_event_order_makes_an_x_drag_send_a_wrong_request() {
     explore_all(
         &[
-            (OUT, [2, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0]),
-            (OUT, [2, 0, 1, 0, 0, 0, 0, 0, 1, 2, 0, 1, 1, 0, 0]),
-            (OUT_RECORD, [2, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 0, 0]),
+            (OUT, [2, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 1]),
+            (OUT, [2, 0, 1, 0, 0, 0, 0, 0, 1, 2, 0, 1, 1, 0, 0, 1]),
+            (OUT_RECORD, [2, 0, 0, 0, 0, 0, 0, 0, 1, 2, 1, 0, 1, 0, 0, 1]),
         ],
         3_000_000,
     );
@@ -1415,7 +1687,7 @@ fn no_event_order_makes_an_x_drag_send_a_wrong_request() {
 /// The budget of the combined world in CI: both drags, a status and a
 /// finished message of an X target, a foreign target's answer, two messages
 /// of the X source to P, a timeout.
-const BOTH: [u8; 15] = [2, 0, 0, 1, 1, 0, 0, 0, 1, 2, 0, 0, 1, 0, 1];
+const BOTH: [u8; 16] = [2, 0, 0, 1, 1, 0, 0, 0, 1, 2, 0, 0, 1, 0, 1, 1];
 
 /// Every order of both drags in one world: a Wayland app's drag from a
 /// foreign surface over the shown windows, and the user's press on W1 with
@@ -1444,10 +1716,10 @@ fn no_event_order_of_both_drags_in_one_world_makes_a_wrong_request() {
 fn no_event_order_of_a_shell_grab_or_a_window_going_away_makes_a_wrong_request() {
     explore_all(
         &[
-            (OUT, [2, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0]),
-            (OUT_RECORD, [2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 1, 0, 0]),
+            (OUT, [2, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1]),
+            (OUT_RECORD, [2, 0, 0, 0, 0, 1, 0, 0, 0, 2, 1, 0, 1, 0, 0, 1]),
             // the shell grab, then a Wayland app's drag over a shown window
-            (both(ALL), [2, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1]),
+            (both(ALL), [2, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1]),
         ],
         3_000_000,
     );
@@ -1519,39 +1791,137 @@ fn the_combined_world_holds_both_orders() {
     w.settle().and_then(|()| w.check_rest()).unwrap();
 }
 
-/// The same with larger budgets (some 15 minutes): run with
+/// The budget of the two-X-drag world in CI: two presses on W1, each a
+/// drag of the X app's, two pointer moves, two foreign target answers, two
+/// messages of the X source to P, a timeout (the second drag can start
+/// with fetched types, so it can follow the first one's drop on P).
+const TWO_X: [u8; 16] = [2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 1, 0, 0, 2];
+
+/// Every order of two X drags out of W1, one after the other, the second
+/// one starting in the first one's tail: the first one dropped on another
+/// client (the Wayland target still reading, the X source's drop on P
+/// waiting for its answer or not made yet) or, with RECORD, on a shown
+/// window that has not finished; the user's next press and the X source
+/// taking XdndSelection again with the same window at any point of that
+/// tail. Besides the X drag's checks: the new drag is armed (mutter starts
+/// a drag at every such notify), nothing of the old one reaches the X side
+/// once the X source moved on (no conversion, no DELETE, no XdndFinished,
+/// which would reach the new drag), P is unmapped at the X source's drop on
+/// it or its leave after the release, and P is never left mapped over the
+/// X screen after the release with nothing to end it.
+#[test]
+fn no_event_order_of_two_x_drags_one_in_the_others_tail_makes_a_wrong_request() {
+    explore_all(&[(OUT, TWO_X)], 3_000_000);
+}
+
+/// The same with RECORD, the first drag dropped on a shown window: the
+/// second one starts while that window's XdndFinished is awaited.
+#[test]
+fn no_event_order_of_two_x_drags_with_record_makes_a_wrong_request() {
+    explore_all(
+        &[(OUT_RECORD, [2, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1, 0, 0, 2])],
+        3_000_000,
+    );
+}
+
+/// The two-X-drag world's budget holds the order it is for: an X drag
+/// dropped on another client, the X source's drop on P (P unmapped then),
+/// and while the Wayland target still reads, the user's next press and the
+/// X source's next drag from the same window, which is armed and becomes a
+/// Wayland drag of its own (its types fetched); the old target finishes
+/// while settling, and reaches nothing.
+#[test]
+fn the_two_x_drag_world_holds_a_drag_in_the_last_ones_tail() {
+    use model::{Step, Surf};
+    let mut w = World::new(Scenario::Outbound, false, budget(TWO_X));
+    walk(
+        &mut w,
+        &[
+            Step::XOwner,
+            Step::PointerTo(Surf::Foreign),
+            Step::PEnter,
+            Step::ForeignAccept(true),
+            Step::ForeignActions(COPY | MOVE, MOVE),
+            Step::Release,
+            Step::PDrop,
+        ],
+    );
+    assert!(!w.dnd.idle() && !w.dnd.holds_buttons(), "the tail: {w:?}");
+    assert_eq!(w.dnd.deadline(), None, "P is unmapped: {w:?}");
+    walk(&mut w, &[Step::Press, Step::XOwner]);
+    assert!(w.dnd.armed(), "{w:?}");
+    walk(
+        &mut w,
+        &[
+            Step::PointerTo(Surf::Foreign),
+            Step::Tick,
+            Step::TypesFetched,
+        ],
+    );
+    assert!(w.comp.dragging() && w.dnd.holds_buttons(), "{w:?}");
+    w.settle().and_then(|()| w.check_rest()).unwrap();
+}
+
+/// The same with larger budgets (some 30 minutes; the last seven have two
+/// X drags, the second in the first one's tail): run with
 /// `cargo test --release --features gnome,xvfb -- --ignored deep_`.
 #[test]
 #[ignore]
 fn deep_exploration_of_both_directions() {
     explore_all(
         &[
-            (inbound(COPY), [2, 0, 0, 2, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2]),
-            (inbound(ALL), [2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1]),
-            (OUT, [2, 0, 0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 1, 1, 0]),
-            (both(ALL), [2, 0, 1, 1, 1, 0, 0, 0, 0, 2, 0, 0, 1, 0, 1]),
-            (both(ALL), [2, 0, 0, 1, 1, 1, 0, 0, 1, 2, 0, 0, 1, 1, 1]),
+            (
+                inbound(COPY),
+                [2, 0, 0, 2, 1, 0, 1, 0, 0, 0, 0, 0, 1, 0, 2, 1],
+            ),
+            (
+                inbound(ALL),
+                [2, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1],
+            ),
+            (OUT, [2, 0, 0, 0, 0, 1, 0, 0, 1, 2, 0, 0, 1, 1, 0, 1]),
+            (both(ALL), [2, 0, 1, 1, 1, 0, 0, 0, 0, 2, 0, 0, 1, 0, 1, 1]),
+            (both(ALL), [2, 0, 0, 1, 1, 1, 0, 0, 1, 2, 0, 0, 1, 1, 1, 1]),
             (
                 both(COPY | MOVE),
-                [2, 0, 0, 1, 1, 0, 1, 0, 1, 2, 0, 1, 1, 0, 1],
+                [2, 0, 0, 1, 1, 0, 1, 0, 1, 2, 0, 1, 1, 0, 1, 1],
             ),
-            (inbound(ALL), [2, 1, 1, 2, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1]),
+            (
+                inbound(ALL),
+                [2, 1, 1, 2, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 1],
+            ),
             (
                 inbound(COPY | MOVE),
-                [3, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1],
+                [3, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 0, 2, 0, 1, 1],
             ),
-            (inbound(MOVE), [2, 1, 1, 2, 1, 1, 0, 1, 0, 0, 0, 0, 2, 0, 1]),
-            (inbound(MOVE), [3, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1]),
-            (OUT, [2, 1, 1, 0, 0, 0, 0, 0, 2, 3, 0, 1, 2, 0, 0]),
-            (OUT, [3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0]),
-            (OUT_RECORD, [2, 0, 1, 0, 0, 0, 0, 0, 2, 3, 2, 1, 2, 0, 0]),
+            (
+                inbound(MOVE),
+                [2, 1, 1, 2, 1, 1, 0, 1, 0, 0, 0, 0, 2, 0, 1, 1],
+            ),
+            (
+                inbound(MOVE),
+                [3, 1, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 1],
+            ),
+            (OUT, [2, 1, 1, 0, 0, 0, 0, 0, 2, 3, 0, 1, 2, 0, 0, 1]),
+            (OUT, [3, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 1]),
+            (OUT_RECORD, [2, 0, 1, 0, 0, 0, 0, 0, 2, 3, 2, 1, 2, 0, 0, 1]),
+            // two X drags, the second in the first one's tail
+            (OUT, [2, 0, 0, 0, 0, 0, 0, 0, 2, 3, 0, 0, 1, 0, 0, 2]),
+            (OUT, [2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 1, 1, 0, 0, 2]),
+            (OUT, [2, 0, 1, 0, 0, 0, 0, 0, 2, 3, 0, 0, 2, 0, 0, 2]),
+            (OUT_RECORD, [2, 0, 0, 0, 0, 0, 0, 0, 1, 3, 2, 0, 1, 0, 0, 2]),
+            (OUT, [2, 0, 0, 0, 0, 1, 0, 0, 2, 2, 0, 0, 1, 1, 0, 2]),
+            (both(ALL), [2, 0, 0, 0, 1, 0, 0, 0, 2, 3, 0, 0, 1, 0, 1, 2]),
+            (
+                both(COPY | MOVE),
+                [2, 0, 0, 1, 1, 0, 0, 0, 2, 2, 0, 0, 1, 0, 1, 2],
+            ),
         ],
         40_000_000,
     );
 }
 
 fn big_budget() -> Budget {
-    budget([12, 12, 6, 12, 4, 2, 6, 2, 12, 12, 8, 1, 8, 1, 2])
+    budget([12, 12, 6, 12, 4, 2, 6, 2, 12, 12, 8, 1, 8, 1, 2, 2])
 }
 
 /// Deeper than the exhaustive runs: long random paths with large budgets,
@@ -1579,7 +1949,7 @@ fn long_random_event_orders_never_make_a_wrong_request() {
     }
 }
 
-/// For sizing the explorations: `DND_BUDGET` as [`budget`]'s 14 fields,
+/// For sizing the explorations: `DND_BUDGET` as [`budget`]'s 16 fields,
 /// comma-separated, and `DND_SCENARIO=in<actions>|out|outrec|both<actions>`.
 #[test]
 #[ignore]

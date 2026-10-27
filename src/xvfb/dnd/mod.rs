@@ -36,19 +36,26 @@
 //!   flushed together, and X messages handled between dispatches of
 //!   Wayland events, not inside one (the reverse loop's poll-dispatch-drain
 //!   order does both);
-//! - [`Dnd::window_gone`] before the window's surfaces are destroyed, and
-//!   the pointer's events ([`Dnd::pointer_left`], [`Dnd::pointer_entered`],
+//! - XFixes notifies of `XdndSelection` and the XDND messages to D and P in
+//!   the X server's order (read on one connection): a new drag's notify
+//!   comes before its XDND, and an old drag's `XdndDrop` before the notify
+//!   of the X source's next drag;
+//! - [`Dnd::window_gone`] whenever the bridge destroys a shown window's
+//!   surfaces, before it does, and the pointer's events
+//!   ([`Dnd::pointer_left`], [`Dnd::pointer_entered`],
 //!   [`Dnd::button_released`]) as they come: they are what shows that a
 //!   drag of the bridge's is not running.
 //!
 //! What the proofs cover (`tests.rs`), within the budgets they list: one
 //! Wayland app's drag over the shown windows, or two one after the other
 //! (a second drag while the first drop still finishes); one X app's drag
-//! out of a shown window; one of each in one world, in either order (a
-//! drag's tail while the other starts, `XdndSelection` changing hands); a
-//! shell grab taking the pointer while `start_drag` is on its way; shown
-//! windows destroyed, with their surfaces, under a drag, the origin among
-//! them.
+//! out of a shown window, or two one after the other from the same X
+//! window (the second one starting in the first one's tail, while the
+//! Wayland target reads or the X source's drop waits for its answer); one
+//! of each in one world, in either order (a drag's tail while the other
+//! starts, `XdndSelection` changing hands); a shell grab taking the pointer
+//! while `start_drag` is on its way; shown windows destroyed, with their
+//! surfaces, under a drag, the origin among them.
 
 pub mod codec;
 pub mod inbound;
@@ -218,8 +225,8 @@ pub enum Cmd {
     },
     /// Read the X source `owner`'s types: its `XdndTypeList`, else a TARGETS
     /// conversion of `XdndSelection`; the answer goes to
-    /// [`Dnd::types_fetched`].
-    FetchTypes { owner: XWindow },
+    /// [`Dnd::types_fetched`] with `fetch`.
+    FetchTypes { owner: XWindow, fetch: u32 },
     /// Convert `XdndSelection` to X target `target` (with the time it was
     /// taken at) into the fd of the source's `send`.
     Convert { target: String, send: u64 },
@@ -428,9 +435,12 @@ impl Dnd {
         self.inbound.transfer_done(offer, now);
     }
 
-    /// X window `window` was destroyed; called before the caller destroys
-    /// its surfaces (the compositor's leave of a surface under a drag that
-    /// follows must not destroy the offer: see [`offer`]'s `destroy` rule).
+    /// Shown window `window` goes away: called whenever the bridge destroys
+    /// the window's surfaces (hiding it at UnmapNotify, DestroyNotify,
+    /// ReparentNotify, or removing it), before it does (the compositor's
+    /// leave of a surface under a drag that follows must not destroy the
+    /// offer: see [`offer`]'s `destroy` rule; a caller that calls it only at
+    /// DestroyNotify reopens a gnome-shell use after free).
     pub fn window_gone(&mut self, window: XWindow, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
         self.inbound.target_gone(&mut self.offers, window, &mut out);
@@ -512,10 +522,10 @@ impl Dnd {
         out
     }
 
-    /// The answer to `Cmd::FetchTypes`.
-    pub fn types_fetched(&mut self, names: Vec<String>) -> Vec<Cmd> {
+    /// The answer to `Cmd::FetchTypes` number `fetch`.
+    pub fn types_fetched(&mut self, fetch: u32, names: Vec<String>) -> Vec<Cmd> {
         let mut out = Vec::new();
-        self.outbound.types_fetched(names, &mut out);
+        self.outbound.types_fetched(fetch, names, &mut out);
         out
     }
 
@@ -542,9 +552,9 @@ impl Dnd {
     }
 
     /// `wl_data_source.dnd_drop_performed`.
-    pub fn source_drop_performed(&mut self, source: SourceId) -> Vec<Cmd> {
+    pub fn source_drop_performed(&mut self, source: SourceId, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
-        self.outbound.source_drop_performed(source, &mut out);
+        self.outbound.source_drop_performed(source, now, &mut out);
         out
     }
 
@@ -639,6 +649,12 @@ impl Dnd {
     #[cfg(test)]
     pub fn parked_offers(&self) -> Vec<OfferId> {
         self.offers.parked()
+    }
+
+    /// See [`outbound::Outbound::armed`].
+    #[cfg(test)]
+    pub fn armed(&self) -> bool {
+        self.outbound.armed()
     }
 
     /// See [`outbound::Outbound::holds_buttons`].

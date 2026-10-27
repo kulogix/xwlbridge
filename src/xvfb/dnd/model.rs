@@ -23,7 +23,11 @@
 //! Beyond the protocol errors, the model fails on what crashes mutter 50.1:
 //! destroying an offer that is still the current offer of a running drag
 //! (`destroy_data_offer` leaves `source->offer` pointing to it, and the
-//! next modifier change reads it).
+//! next modifier change reads it). On the X side it fails on what an X app
+//! would get wrong; among others, once the X app's next drag took
+//! `XdndSelection`, anything of its previous drag (a conversion, a
+//! `DELETE`, an XDND message) reaching it, and the bridge's proxy window
+//! left mapped over the X screen after the release with nothing to end it.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -90,8 +94,9 @@ pub enum Ev {
     PointerLeave,
     /// `wl_pointer.enter` on one of the bridge's surfaces.
     PointerEnter(Surf),
-    /// `wl_pointer.button` pressed (the bridge presses the X button).
-    ButtonPress,
+    /// `wl_pointer.button` pressed, with its serial (the bridge presses the
+    /// X button).
+    ButtonPress(u32),
     ButtonRelease,
 }
 
@@ -159,8 +164,10 @@ pub struct Comp {
     pub modal: bool,
     /// The shown windows destroyed (their surfaces with them).
     gone: Vec<XWindow>,
-    /// The user pressed on W1 (once).
-    pressed: bool,
+    /// The user's presses on W1 (each a drag of the X app's, at most the
+    /// budget's `x_drags`), and the serial of the last one.
+    presses: u8,
+    press_serial: u32,
     /// The user holds the button (on the origin, before a drag).
     pub button: bool,
     /// The modifiers' user action.
@@ -188,7 +195,8 @@ impl Comp {
             pfocus: None,
             modal: false,
             gone: Vec::new(),
-            pressed: false,
+            presses: 0,
+            press_serial: SERIAL,
             button: false,
             modifier: NONE,
             ours: BTreeMap::new(),
@@ -441,13 +449,15 @@ impl Comp {
         }
     }
 
-    /// The user presses on W1's content (from wherever the pointer was).
+    /// The user presses on W1's content (from wherever the pointer was),
+    /// with a new serial.
     pub fn press(&mut self) {
-        self.pressed = true;
+        self.presses += 1;
+        self.press_serial = SERIAL + u32::from(self.presses) - 1;
         self.under = Surf::Content(W1);
         self.repick();
         self.button = true;
-        self.out.push_back(Ev::ButtonPress);
+        self.out.push_back(Ev::ButtonPress(self.press_serial));
     }
 
     /// A foreign client's drag starts from its own surface.
@@ -883,7 +893,7 @@ impl Comp {
                 if !self.button
                     || self.pfocus != Some(Surf::Content(W1))
                     || *origin != ORIGIN
-                    || *serial != SERIAL
+                    || *serial != self.press_serial
                     || self.grab.is_some()
                 {
                     return Ok(());
@@ -1019,6 +1029,8 @@ pub struct Budget {
     pub modal: u8,
     /// Wayland apps' drags, one after the other.
     pub drags: u8,
+    /// The X app's drags (the user's presses on W1), one after the other.
+    pub x_drags: u8,
 }
 
 /// Which scenario the world plays.
@@ -1074,6 +1086,8 @@ struct XSide {
     // the X drag
     /// The X buttons are down.
     held: bool,
+    /// The serial of the last press the bridge got (and sent to X).
+    press_serial: u32,
     /// The X source's drag goes on (it took XdndSelection, and has not
     /// given it up).
     xs_active: bool,
@@ -1083,12 +1097,19 @@ struct XSide {
     mapped: bool,
     /// XdndDrop messages to P not answered yet.
     p_drops: u8,
-    /// A FetchTypes is unanswered.
-    fetch: bool,
+    /// The FetchTypes not answered yet, oldest first (the answers come in
+    /// that order).
+    fetches: Vec<u32>,
     /// The X source entered P once.
     p_entered: bool,
-    /// The X source took XdndSelection once.
-    owned_once: bool,
+    /// How often the X source took XdndSelection (one drag each).
+    owned: u8,
+    /// The X source saw the X buttons go up since it last took it (its
+    /// drag is over for it: it may start the next one).
+    moved_on: bool,
+    /// The bridge's sources, with the X source's drag (`owned` then) each
+    /// was made for.
+    src_drag: Vec<(SourceId, u8)>,
 }
 
 /// The world: the bridge, the compositor, the X peers, and what is in
@@ -1135,7 +1156,7 @@ impl World {
         if pressed {
             // the button went down on W1's content
             comp.button = true;
-            comp.pressed = true;
+            comp.presses = 1;
             comp.under = Surf::Content(W1);
             comp.pfocus = Some(Surf::Content(W1));
         }
@@ -1149,6 +1170,7 @@ impl World {
             x: XSide {
                 held: pressed,
                 pointer_on: pressed.then_some(W1),
+                press_serial: SERIAL,
                 ..XSide::default()
             },
             now: 0,
@@ -1182,10 +1204,28 @@ impl World {
         }
     }
 
+    /// The X buttons go up: the X source sees its drag's release.
+    fn x_up(&mut self) {
+        self.x.held = false;
+        self.x.moved_on = true;
+    }
+
+    /// The X source's drag the bridge's source `s` was made for.
+    fn drag_of(&self, s: SourceId) -> u8 {
+        self.x
+            .src_drag
+            .iter()
+            .find(|(id, _)| *id == s)
+            .map_or(0, |(_, n)| *n)
+    }
+
     /// Carries out the bridge's commands.
     fn exec(&mut self, cmds: Vec<Cmd>) -> Result<(), String> {
         for c in cmds {
             if is_wayland(&c) {
+                if let Cmd::CreateSource { source, .. } = &c {
+                    self.x.src_drag.push((*source, self.x.owned));
+                }
                 self.pending.push(c);
                 continue;
             }
@@ -1266,11 +1306,11 @@ impl World {
                     }
                     self.x.p_drops -= 1;
                 }
-                Cmd::FetchTypes { owner } => {
-                    if owner != XS || self.x.fetch {
-                        return Err("FetchTypes".into());
+                Cmd::FetchTypes { owner, fetch } => {
+                    if owner != XS || self.x.fetches.contains(&fetch) {
+                        return Err(format!("FetchTypes of {owner:#x}, number {fetch}"));
                     }
-                    self.x.fetch = true;
+                    self.x.fetches.push(fetch);
                 }
                 Cmd::Convert { .. } | Cmd::ConvertDelete => {
                     if self.x.sel != Sel::Xs {
@@ -1285,7 +1325,7 @@ impl World {
                     if !self.x.held {
                         return Err("ReleaseButtons with no button held".into());
                     }
-                    self.x.held = false;
+                    self.x_up();
                 }
                 c => return Err(format!("unexpected {c:?}")),
             }
@@ -1296,6 +1336,15 @@ impl World {
     /// The bridge gets one event.
     fn deliver(&mut self, ev: Ev) -> Result<(), String> {
         let now = self.now;
+        let stale = match &ev {
+            Ev::Target(s, _)
+            | Ev::SAction(s, _)
+            | Ev::Send(s, _)
+            | Ev::DropPerformed(s)
+            | Ev::Finished(s)
+            | Ev::Cancelled(s) => Some(*s).filter(|s| self.drag_of(*s) < self.x.owned),
+            _ => None,
+        };
         let cmds = match ev {
             Ev::DataOffer(id) => {
                 self.dnd.data_offer(OfferId(id));
@@ -1346,7 +1395,7 @@ impl World {
                 self.next_key += 1;
                 self.dnd.source_send(s, &m, self.next_key).1
             }
-            Ev::DropPerformed(s) => self.dnd.source_drop_performed(s),
+            Ev::DropPerformed(s) => self.dnd.source_drop_performed(s, now),
             Ev::Finished(s) => self.dnd.source_finished(s, now),
             Ev::Cancelled(s) => self.dnd.source_cancelled(s, now),
             Ev::PointerLeave => {
@@ -1354,7 +1403,7 @@ impl World {
                 let (release, cmds) = self.dnd.pointer_left();
                 if release {
                     // today's leave handler releases every held button
-                    self.x.held = false;
+                    self.x_up();
                 }
                 cmds
             }
@@ -1366,22 +1415,33 @@ impl World {
                 };
                 self.dnd.pointer_entered()
             }
-            Ev::ButtonPress => {
+            Ev::ButtonPress(serial) => {
                 // the bridge presses the X button on the window it knows
                 // the pointer is on
                 if self.x.pointer_on.is_some() {
                     self.x.held = true;
+                    self.x.press_serial = serial;
                 }
                 Vec::new()
             }
             Ev::ButtonRelease => {
                 let (forward, cmds) = self.dnd.button_released();
                 if forward {
-                    self.x.held = false;
+                    self.x_up();
                 }
                 cmds
             }
         };
+        if let Some(s) = stale
+            && cmds.iter().any(|c| !is_wayland(c))
+        {
+            // XdndSelection holds the X source's new drag's data, and its
+            // XDND is the new drag's
+            return Err(format!(
+                "an event of {s:?}, of an X drag the X source has moved on from, \
+                 reached the X side: {cmds:?}"
+            ));
+        }
         self.exec(cmds)
     }
 
@@ -1483,8 +1543,7 @@ impl World {
             }
         }
         if sc.outbound() {
-            if sc != Scenario::Outbound
-                && !self.comp.pressed
+            if self.comp.presses < b.x_drags
                 && !dragging
                 && !self.comp.button
                 && !self.comp.modal
@@ -1492,9 +1551,15 @@ impl World {
             {
                 v.push(Step::Press);
             }
-            // the X source takes XdndSelection once it has the press
-            if !self.x.owned_once && (sc == Scenario::Outbound || (self.x.held && self.comp.button))
-            {
+            // the X source takes XdndSelection once it has the press (the
+            // first drag's notify may also come late, after a release), a
+            // next drag once its last one's release reached it
+            let late = sc == Scenario::Outbound && self.x.owned == 0;
+            let next = self.x.owned < self.comp.presses
+                && self.x.held
+                && self.comp.button
+                && (self.x.owned == 0 || self.x.moved_on);
+            if late || next {
                 v.push(Step::XOwner);
             }
             if self.x.sel == Sel::Xs && b.owner_lost > 0 {
@@ -1523,7 +1588,7 @@ impl World {
                     }
                 }
             }
-            if self.x.fetch {
+            if !self.x.fetches.is_empty() {
                 v.push(Step::TypesFetched);
             }
             if b.foreign > 0 && self.comp.over_foreign() {
@@ -1561,7 +1626,7 @@ impl World {
         (self.comp.button && self.x.held).then_some(Held {
             window: W1,
             origin: ORIGIN,
-            serial: SERIAL,
+            serial: self.x.press_serial,
             touch: false,
             self_drag: false,
         })
@@ -1584,7 +1649,24 @@ impl World {
     pub fn apply(&mut self, s: &Step) -> Result<(), String> {
         let r = self.step(s);
         self.flush();
-        r
+        r?;
+        if self.x.mapped && !self.x.held && self.dnd.deadline().is_none() {
+            // P is InputOnly over the whole X screen: every X hit test
+            // finds it
+            return Err("P mapped after the X buttons went up, with nothing to end it".into());
+        }
+        Ok(())
+    }
+
+    /// The X source dropped on P or left it after its release: P has done
+    /// its part (mutter hides its dnd windows at the X source's XdndDrop).
+    fn p_gone_after_release(&self, what: &str) -> Result<(), String> {
+        if !self.x.held && self.x.mapped {
+            return Err(format!(
+                "P still mapped after the X source's {what} at its release"
+            ));
+        }
+        Ok(())
     }
 
     fn step(&mut self, s: &Step) -> Result<(), String> {
@@ -1696,7 +1778,7 @@ impl World {
                 if self.x.pointer_on == Some(*w) {
                     self.x.pointer_on = None;
                     if !self.dnd.holds_buttons() {
-                        self.x.held = false;
+                        self.x_up();
                     }
                 }
                 // then the window's surfaces are destroyed
@@ -1728,11 +1810,24 @@ impl World {
                 self.dnd.transfer_done(offer, now);
             }
             Step::XOwner => {
+                if self.x.owned > 0 {
+                    // a new drag: the X source's last one is over for it,
+                    // and nothing of it is owed any more (an XdndFinished
+                    // for it would reach the new drag)
+                    self.x.p_session = false;
+                    self.x.p_drops = 0;
+                }
                 self.x.sel = Sel::Xs;
                 self.x.xs_active = true;
-                self.x.owned_once = true;
-                let cmds = self.dnd.selection_owner(Some(XS), self.held());
+                self.x.owned += 1;
+                self.x.moved_on = false;
+                let held = self.held();
+                let cmds = self.dnd.selection_owner(Some(XS), held);
                 self.exec(cmds)?;
+                if held.is_some() && !self.dnd.armed() {
+                    // mutter starts a drag at every such notify
+                    return Err("an X drag with a press held on a shown window not armed".into());
+                }
             }
             Step::OwnerLost => {
                 self.budget.owner_lost -= 1;
@@ -1741,7 +1836,6 @@ impl World {
                 self.x.p_session = false;
                 // nothing is owed to a source that gave its selection up
                 self.x.p_drops = 0;
-                self.x.fetch = false;
                 let cmds = self.dnd.selection_owner(None, self.held());
                 self.exec(cmds)?;
             }
@@ -1766,6 +1860,7 @@ impl World {
                 self.x.p_session = false;
                 let cmds = self.dnd.p_leave(XS, now);
                 self.exec(cmds)?;
+                self.p_gone_after_release("leave")?;
             }
             Step::PDrop => {
                 self.budget.p_msgs -= 1;
@@ -1773,10 +1868,13 @@ impl World {
                 self.x.p_drops += 1;
                 let cmds = self.dnd.p_drop(XS, now);
                 self.exec(cmds)?;
+                self.p_gone_after_release("drop")?;
             }
             Step::TypesFetched => {
-                self.x.fetch = false;
-                let cmds = self.dnd.types_fetched(vec!["text/uri-list".to_owned()]);
+                let fetch = self.x.fetches.remove(0);
+                let cmds = self
+                    .dnd
+                    .types_fetched(fetch, vec!["text/uri-list".to_owned()]);
                 self.exec(cmds)?;
             }
             Step::ObsStatus(a, act) => {
@@ -1820,7 +1918,7 @@ impl World {
                 self.flush();
             } else if self.comp.foreign_end(true) {
                 self.flush();
-            } else if self.x.fetch {
+            } else if !self.x.fetches.is_empty() {
                 self.apply(&Step::TypesFetched)?;
             } else if !self.x.transfers.is_empty() {
                 self.apply(&Step::TransferDone)?;
