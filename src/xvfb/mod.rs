@@ -108,6 +108,8 @@ mod tray;
 mod wlhost;
 // -showwindows' window sync with the desktop (reverse.rs)
 mod winsync;
+// -showwindows' window-manager state of shown windows: _NET_WM_STATE (reverse.rs)
+mod wmstate;
 pub mod xrelay;
 mod xserver;
 
@@ -4433,7 +4435,7 @@ mod tests {
     /// Where none is installed, the test is skipped; GitHub's Ubuntu runners
     /// have one (and CI installs it), so the test runs there. An Xvfb that is
     /// installed but does not start fails the test: a broken one must not
-    /// look like a missing one.
+    /// look like a missing one. The engine modules' tests use it too.
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,

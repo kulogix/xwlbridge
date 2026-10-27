@@ -18,7 +18,7 @@
 //! events into `Geometry` and does what comes out (a MoveResize to send, or
 //! an X ConfigureWindow plus the synthetic ConfigureNotify of ICCCM 4.1.5).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 /// An X window id.
@@ -965,15 +965,18 @@ pub fn raised_over_desktop(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
 }
 
 /// Keep-above of the shown toplevels (design_x_capability_gaps.md A3, A4):
-/// a window is above when it asks (_NET_WM_STATE_ABOVE, or KDE's
-/// _NET_WM_STATE_STAYS_ON_TOP), or when its transient parent is (a dialog of
-/// an above window must not open behind it: no invisible modal); and what
-/// the desktop was last told.
+/// a window is above when it asks (its window-manager state's keep-above:
+/// `_NET_WM_STATE_ABOVE`, or the desktop's Always on Top), or when its
+/// transient parent is (a dialog of an above window must not open behind
+/// it: no invisible modal); and what the desktop was last told.
 #[derive(Debug, Default)]
 pub struct Layers {
     own: HashMap<Xid, bool>,
     parent: HashMap<Xid, Xid>,
     told: HashMap<Xid, bool>,
+    /// Told above before the desktop side went away: told again at the
+    /// next `changes`, above or not (`retell`).
+    again: HashSet<Xid>,
 }
 
 impl Layers {
@@ -995,6 +998,7 @@ impl Layers {
         self.own.remove(&xid);
         self.parent.remove(&xid);
         self.told.remove(&xid);
+        self.again.remove(&xid);
     }
 
     /// Whether `xid` is above: its own wish or its parent chain's (a cycle
@@ -1014,14 +1018,16 @@ impl Layers {
     }
 
     /// What to tell the desktop (SetAbove), by window: every known window
-    /// whose state differs from what it was told (untold = not above).
+    /// whose state differs from what it was told (untold = not above), and
+    /// every one `retell` marked.
     pub fn changes(&mut self) -> Vec<(Xid, bool)> {
         let mut xids: Vec<Xid> = self.own.keys().copied().collect();
         xids.sort_unstable();
         let mut out = Vec::new();
         for w in xids {
             let on = self.above(w);
-            if self.told.get(&w).copied().unwrap_or(false) != on {
+            let again = self.again.remove(&w);
+            if again || self.told.get(&w).copied().unwrap_or(false) != on {
                 self.told.insert(w, on);
                 out.push((w, on));
             }
@@ -1029,9 +1035,38 @@ impl Layers {
         out
     }
 
-    /// The desktop side came back: tell it again (the next `changes`).
+    /// The desktop side came back: tell it again (the next `changes`). A
+    /// window told above before is told either way: above again, or not
+    /// above when it no longer is (its client asked while the desktop side
+    /// was away, and the desktop kept what it was told).
     pub fn retell(&mut self) {
+        self.again = self
+            .told
+            .iter()
+            .filter(|(_, on)| **on)
+            .map(|(w, _)| *w)
+            .collect();
         self.told.clear();
+    }
+
+    /// Whether the desktop was last told that `xid` is above.
+    pub fn told_above(&self, xid: Xid) -> bool {
+        self.told.get(&xid).copied().unwrap_or(false)
+    }
+
+    /// The desktop's first report of `xid` since it is shown (`on`: above
+    /// there; `StateStamps::seen`). It is never the user's change, since the
+    /// user has not seen the window yet, so it does not become the window's
+    /// wish. When it contradicts what the desktop was told, the telling did
+    /// not reach it (a call can overtake the window's tag, before the
+    /// desktop knows the window: winstate audit C2): true, and the next
+    /// `changes` tells it again.
+    pub fn first_report(&mut self, xid: Xid, on: bool) -> bool {
+        if self.told_above(xid) && !on {
+            self.told.remove(&xid);
+            return true;
+        }
+        false
     }
 
     /// The desktop reports `xid` above (`on`) or not. When that is not what
@@ -1084,19 +1119,21 @@ impl Reach {
     }
 
     /// The parts of the desktop's event `e` that mean something at this
-    /// reach. `Changed` has both: its state bits (window state) and its
-    /// rectangle (geometry). A resync's rectangles (`State`), a MoveResize's
-    /// reply (`Applied`) and the stacking order (`Restacked`) are geometry.
-    /// The rest (the extension coming and going, monitors, the work area, a
-    /// failed request, a window gone) decides the reach itself, or is
-    /// handled on its own terms: always taken.
+    /// reach. `Changed` and `GetState`'s snapshot (`State`) have both: their
+    /// state bits (window state: the snapshot is the desktop's first report
+    /// of a window it had not reported, `StateStamps::snapshot`) and their
+    /// rectangles (geometry: a resync). A MoveResize's reply (`Applied`) and
+    /// the stacking order (`Restacked`) are geometry. The rest (the
+    /// extension coming and going, monitors, the work area, a failed
+    /// request, a window gone) decides the reach itself, or is handled on
+    /// its own terms: always taken.
     pub fn takes(self, e: &Event) -> Parts {
         match e {
-            Event::Changed { .. } => Parts {
+            Event::Changed { .. } | Event::State(..) => Parts {
                 state: self.state,
                 geometry: self.geometry,
             },
-            Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => Parts {
+            Event::Applied { .. } | Event::Restacked(..) => Parts {
                 state: false,
                 geometry: self.geometry,
             },
@@ -1123,6 +1160,9 @@ impl Reach {
 #[derive(Debug, Default)]
 pub struct StateStamps {
     newest: HashMap<Xid, u32>,
+    /// The windows the desktop has reported since they are shown, by this
+    /// extension or one before it (`seen`).
+    reported: HashSet<Xid>,
 }
 
 impl StateStamps {
@@ -1137,17 +1177,65 @@ impl StateStamps {
             Some(&cur) if !serial_newer(stamp, cur) => false,
             _ => {
                 self.newest.insert(xid, stamp);
+                self.reported.insert(xid);
                 true
             }
         }
     }
 
+    /// Whether a state report about `xid` was taken since it is shown,
+    /// whichever extension sent it: when not, the next one is the desktop's
+    /// first report of the window (`Layers::first_report`). The extension's
+    /// return does not make the next report a first one: the extension that
+    /// comes finds every shown window at once (it tags them when it is
+    /// enabled), so nothing told after that can overtake a tag, and its
+    /// first report of a window it already had is often the user's own
+    /// change (its reports of what did not change since went out before the
+    /// bridge was subscribed). A window shown while it was away gets its
+    /// first report from the snapshot asked for when window state syncs
+    /// again (`snapshot`), for the same reason.
+    pub fn seen(&self, xid: Xid) -> bool {
+        self.reported.contains(&xid)
+    }
+
+    /// `GetState`'s report of `xid` (`serial`: the window's `serial` there,
+    /// that of the extension's last `Changed` of it, 0 for none yet;
+    /// `stamp`: the reply's order stamp): true, and taken, when it is the
+    /// desktop's first report of the window. The extension reports each
+    /// window once when it gets it (when it is enabled, or the window's tag
+    /// arrives, once the desktop shows it) and then only what changes, and
+    /// a caller hears its reports only from its first call (other than
+    /// `Version` and `Features`) on. A window shown while the extension was
+    /// away (the lock screen), or before the bridge's first call at its
+    /// start, had that first report go to nobody, so its next `Changed` is a
+    /// change (the user's Always on Top, often), not a first report; the
+    /// snapshot asked for once window state syncs is the desktop's report
+    /// of it, and every `Changed` after it is newer.
+    ///
+    /// Taken only for what the extension declares: a window it reported
+    /// (`serial` not 0) whose report this bridge has not taken (not
+    /// `seen`). With `serial` 0 its first `Changed` is still to come (its
+    /// tag has just arrived, or the desktop has not shown it yet), and that
+    /// one reaches this caller and is the first report: the telling it may
+    /// miss (the tag after the call: winstate audit C2) is still told again
+    /// then, where a snapshot taken first would have it told again before
+    /// that `Changed` and the `Changed` taken as the user's change. A
+    /// window reported already is left to its `Changed`: a snapshot can be
+    /// older than a telling queued while it was asked for (a telling counts
+    /// as told when it is queued), and taken as a report it would undo that
+    /// telling as the user's change.
+    pub fn snapshot(&mut self, xid: Xid, serial: u32, stamp: u32) -> bool {
+        serial != 0 && !self.seen(xid) && self.take(xid, stamp)
+    }
+
     /// The window is no longer shown.
     pub fn forget(&mut self, xid: Xid) {
         self.newest.remove(&xid);
+        self.reported.remove(&xid);
     }
 
-    /// The extension went away: a new one numbers its messages afresh.
+    /// The extension went away: a new one numbers its messages afresh. The
+    /// windows it reported stay reported (`seen`).
     pub fn reset(&mut self) {
         self.newest.clear();
     }
@@ -1225,6 +1313,8 @@ pub fn layout_fits(monitors: &[MonitorInfo], screen: (u16, u16), scale: u32) -> 
 #[derive(Debug, Default)]
 pub struct Attention {
     told: HashMap<Xid, bool>,
+    /// Asked to demand attention since the last `hint` (`ask`).
+    asked: HashSet<Xid>,
 }
 
 impl Attention {
@@ -1233,14 +1323,35 @@ impl Attention {
     }
 
     /// The window's hints ask for attention or not: what to tell the
-    /// desktop (SetDemandsAttention), if anything (untold = no attention).
+    /// desktop (SetDemandsAttention), if anything (untold = no attention):
+    /// a change, or attention again after `ask`.
     pub fn hint(&mut self, xid: Xid, on: bool) -> Option<bool> {
+        let asked = self.asked.remove(&xid);
         let was = self.told.insert(xid, on).unwrap_or(false);
-        (was != on).then_some(on)
+        (was != on || (asked && on)).then_some(on)
+    }
+
+    /// The window manager is asked to make `xid` demand attention (an
+    /// activation the raise gating refused, or the client's
+    /// `_NET_WM_STATE` request): the next `hint` with attention tells the
+    /// desktop again even when it was told so already. mutter decides at
+    /// each request (`meta_window_set_demands_attention`, core/window.c,
+    /// sets its flag only for a window that is covered, minimised or on
+    /// another workspace: "If the window's in full view, there's no point
+    /// setting the flag"), so a window refused in full view and refused
+    /// again once covered demands attention then.
+    pub fn ask(&mut self, xid: Xid) {
+        self.asked.insert(xid);
     }
 
     pub fn forget(&mut self, xid: Xid) {
         self.told.remove(&xid);
+        self.asked.remove(&xid);
+    }
+
+    /// Whether the desktop was last told that `xid` demands attention.
+    pub fn told(&self, xid: Xid) -> bool {
+        self.told.get(&xid).copied().unwrap_or(false)
     }
 
     /// The desktop side came back: the windows to tell again.
@@ -1447,7 +1558,7 @@ pub mod bus {
 ///   scale, primary;
 /// - signals, sent only to the bus names of the process owning the window
 ///   (a caller becomes a recipient with its first call of anything but
-///   `Version` and `Features`: here the `GetMonitors` sent on `Available`):
+///   `Version` and `Features`: here the first call after `Available`):
 ///   `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags,
 ///   u serial)` (coalesced, one per window per main-loop turn, only when
 ///   something differs; the serial is one counter for all), `Restacked(as
@@ -3039,6 +3150,38 @@ mod tests {
     }
 
     #[test]
+    fn the_desktops_first_report_of_a_window_is_never_the_users_change() {
+        // a keep-above told at map that overtook the window's tag (winstate
+        // audit C2): the desktop's first report says "not above"
+        let mut l = Layers::new();
+        l.set(1, true, None);
+        assert_eq!(l.changes(), vec![(1, true)]);
+        assert!(l.told_above(1));
+        assert!(l.first_report(1, false), "the telling was lost");
+        assert!(l.above(1), "still the window's wish");
+        assert_eq!(l.changes(), vec![(1, true)], "told again");
+        // the next report is the desktop's state: a user's change again
+        assert!(!l.desktop(1, true));
+        assert!(l.desktop(1, false), "the user turned it off");
+        // a first report that agrees, or a window never told above: nothing
+        let mut l = Layers::new();
+        l.set(2, true, None);
+        l.changes();
+        assert!(!l.first_report(2, true));
+        assert_eq!(l.changes(), vec![]);
+        l.set(3, false, None);
+        assert!(!l.first_report(3, false));
+        assert!(!l.first_report(3, true), "not told: not a lost telling");
+        assert!(!l.above(3), "and not the window's wish either");
+        // without the guard, the first report became the wish
+        let mut l = Layers::new();
+        l.set(4, true, None);
+        l.changes();
+        assert!(l.desktop(4, false));
+        assert!(!l.above(4));
+    }
+
+    #[test]
     fn a_reset_forgets_what_was_in_flight() {
         let mut g = synced(R0);
         g.x_configured(XID, r(1, 1), 1, t0());
@@ -3569,7 +3712,49 @@ mod tests {
         l.set(2, false, None);
         let _ = l.changes();
         l.retell();
+        assert!(!l.told_above(1), "untold until the next changes");
         assert_eq!(l.changes(), vec![(1, true)], "not-above needs no telling");
+        assert!(l.told_above(1));
+        assert!(l.changes().is_empty(), "told once");
+        // a window told above whose client removed it while the desktop side
+        // was away (the desktop kept it above): told "not above" then
+        l.set(3, true, None);
+        let _ = l.changes();
+        l.set(3, false, None);
+        l.retell();
+        assert_eq!(l.changes(), vec![(1, true), (3, false)]);
+        assert!(l.changes().is_empty());
+        // gone in between: nothing
+        l.retell();
+        l.forget(1);
+        assert!(l.changes().is_empty());
+    }
+
+    #[test]
+    fn attention_asked_for_again_is_told_again() {
+        // mutter decides at every request (meta_window_set_demands_attention
+        // sets its flag only for a covered window): a refusal in full view,
+        // then one once covered, are both told
+        let mut a = Attention::new();
+        a.ask(1);
+        assert_eq!(a.hint(1, true), Some(true), "the first refusal");
+        assert_eq!(a.hint(1, true), None, "a hint alone: on change only");
+        a.ask(1);
+        assert_eq!(a.hint(1, true), Some(true), "refused again: told again");
+        assert_eq!(a.hint(1, true), None, "the ask is used up");
+        // an ask while the window has the keyboard (no attention) tells
+        // nothing, and is not kept for later
+        a.ask(1);
+        assert_eq!(a.hint(1, false), Some(false));
+        a.ask(1);
+        assert_eq!(a.hint(1, false), None);
+        assert_eq!(a.hint(1, true), Some(true));
+        assert_eq!(a.hint(1, true), None);
+        // forgotten with the window
+        a.ask(2);
+        a.forget(2);
+        assert_eq!(a.hint(2, true), Some(true));
+        assert_eq!(a.hint(2, true), None);
     }
 
     #[test]
@@ -3657,8 +3842,10 @@ mod tests {
         for e in one_of_each() {
             let (u, f, none) = (unfit.takes(&e), full.takes(&e), Reach::default().takes(&e));
             match e {
-                // the desktop's Always on Top (state) and its move (geometry)
-                Event::Changed { .. } => {
+                // the desktop's Always on Top (state) and its move (geometry);
+                // the snapshot: the first report of a window the desktop had
+                // not reported (state) and a resync (geometry)
+                Event::Changed { .. } | Event::State(..) => {
                     assert_eq!(
                         u,
                         Parts {
@@ -3677,7 +3864,7 @@ mod tests {
                     );
                 }
                 // X positions are not the desktop's: nothing to apply
-                Event::Applied { .. } | Event::State(..) | Event::Restacked(..) => {
+                Event::Applied { .. } | Event::Restacked(..) => {
                     assert_eq!(
                         u,
                         Parts {
@@ -3702,9 +3889,91 @@ mod tests {
     }
 
     #[test]
+    fn the_desktops_first_report_comes_once_per_shown_window() {
+        let mut s = StateStamps::new();
+        assert!(
+            !s.seen(XID),
+            "shown, not reported yet: the next is the first"
+        );
+        assert!(s.take(XID, 10));
+        assert!(s.seen(XID));
+        // the extension went and came (the lock screen): it numbers afresh,
+        // but its first report of a window it already had is no first report
+        // of the window (the user's own change, often)
+        s.reset();
+        assert!(s.seen(XID), "still reported since shown");
+        assert!(s.take(XID, 3), "the new extension's numbering");
+        // a window shown while it was away: its first report is still to come
+        assert!(!s.seen(XID + 1));
+        // hidden and shown again: the next report is a first one
+        s.forget(XID);
+        assert!(!s.seen(XID));
+        s.reset();
+        assert!(!s.seen(XID));
+        assert!(s.take(XID, 4));
+        assert!(s.seen(XID));
+    }
+
+    #[test]
+    fn a_window_shown_while_the_extension_was_away_is_first_reported_by_the_snapshot() {
+        // the lock screen: XID was shown before it, XID + 1 while the
+        // extension was away; the extension that comes back reports both
+        // when it is enabled, before the bridge is its caller, so neither
+        // report reaches the bridge, and the GetState asked for at the
+        // return lists both
+        let mut s = StateStamps::new();
+        assert!(s.take(XID, 10));
+        s.reset();
+        assert!(
+            s.snapshot(XID + 1, 2, 40),
+            "the desktop's first report of the window"
+        );
+        assert!(s.seen(XID + 1));
+        assert!(
+            s.take(XID + 1, 41),
+            "its next Changed (the user's Always on Top) is a report, not a first one"
+        );
+        assert!(!s.snapshot(XID + 1, 3, 42), "a first report comes once");
+        // a window reported already is left to its Changed: the snapshot is
+        // not taken, and a Changed older than it still is
+        assert!(!s.snapshot(XID, 1, 40));
+        assert!(s.take(XID, 39));
+        // a Changed older than a snapshot that was the first report is stale
+        // (the snapshot says what the desktop had then)
+        assert!(s.snapshot(XID + 2, 4, 50));
+        assert!(!s.take(XID + 2, 49));
+        assert!(s.take(XID + 2, 51));
+        // hidden and shown again: a first report is to come again
+        s.forget(XID + 1);
+        assert!(s.snapshot(XID + 1, 5, 60));
+    }
+
+    #[test]
+    fn a_window_the_extension_has_not_reported_keeps_its_first_changed() {
+        // GetState lists a window with serial 0: its tag has just arrived,
+        // or the desktop has not shown it yet, and the extension's first
+        // Changed of it is still to come (to this caller, which asked):
+        // that Changed, newer than the snapshot, is the first report (the
+        // C2 guard), not a change
+        let mut s = StateStamps::new();
+        assert!(!s.snapshot(XID, 0, 40), "no report of the window yet");
+        assert!(!s.seen(XID), "its first report is still to come");
+        assert!(s.take(XID, 41));
+        assert!(s.seen(XID));
+        // the same at a return of the extension, for a window shown while
+        // it was away whose tag arrives as the snapshot is made
+        s.reset();
+        assert!(!s.snapshot(XID + 1, 0, 70));
+        assert!(!s.seen(XID + 1));
+        assert!(s.snapshot(XID + 1, 6, 72), "reported to nobody before");
+    }
+
+    #[test]
     fn state_reports_are_ordered_among_themselves() {
         let mut s = StateStamps::new();
+        assert!(!s.seen(XID));
         assert!(s.take(XID, 10), "the first report");
+        assert!(s.seen(XID));
         assert!(!s.take(XID, 10), "a repeat");
         assert!(!s.take(XID, 9), "an older one (a signal overtaken)");
         assert!(s.take(XID, 11));

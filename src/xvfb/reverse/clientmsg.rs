@@ -2,15 +2,15 @@
 //! sent to the root (EWMH and ICCCM), for shown windows.
 
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
-use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, PropMode};
-use x11rb::wrapper::ConnectionExt as _;
+use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _};
 
-use super::{Role, State};
+use super::{Role, State, wmstate};
 
 impl State {
-    /// A client's request to the window manager: `_NET_WM_STATE` (maximise,
-    /// fullscreen, hidden) and ICCCM's `WM_CHANGE_STATE` (iconify), for a
-    /// shown toplevel.
+    /// A client's request to the window manager: `_NET_WM_STATE` (as
+    /// mutter's handler applies it: `wmstate::request`), ICCCM's
+    /// `WM_CHANGE_STATE` (iconify) and `_NET_WM_MOVERESIZE`, for a shown
+    /// toplevel.
     pub(super) fn client_message(&mut self, e: ClientMessageEvent) {
         if e.type_ == self.atoms.net_request_frame_extents {
             let d = e.data.as_data32();
@@ -35,14 +35,13 @@ impl State {
                 e.window,
                 d
             );
-            let want = |cur: bool| match d[0] {
-                0 => false,
-                1 => true,
-                _ => !cur,
-            };
-            let props = [d[1], d[2]];
-            if props.contains(&a.net_wm_state_fullscreen) {
-                let on = want(s.fullscreen);
+            // the window manager's state changes as mutter changes it; a
+            // HIDDEN request does nothing (EWMH and mutter leave minimising
+            // to WM_CHANGE_STATE), nor do STAYS_ON_TOP and SHADED, which
+            // mutter does not know
+            let mut wm = s.wm;
+            let asks = wmstate::request(&mut wm, d[0], d[1], d[2], &a.state());
+            if let Some(on) = asks.fullscreen {
                 if on {
                     t.set_fullscreen(None);
                 } else {
@@ -50,30 +49,46 @@ impl State {
                 }
                 // A window manager adds _NET_WM_STATE_FULLSCREEN when it
                 // accepts the request, not only once the compositor has
-                // configured it: a client that changes its RandR mode right
-                // after asking (SDL) then has the fullscreen state the mode
-                // emulation looks for, with no race on re-entry.
-                self.set_net_wm_state(e.window, s.maximized, on);
+                // configured it (mutter does at once): a client that changes
+                // its RandR mode right after asking (SDL) then has the
+                // fullscreen state the mode emulation looks for, with no
+                // race on re-entry.
+                wm.fullscreen = on;
                 crate::log!("-showwindows: {:#x} asks for fullscreen {}", e.window, on);
             }
-            if props.contains(&a.net_wm_state_max_vert) || props.contains(&a.net_wm_state_max_horz)
-            {
-                if want(s.maximized) {
+            if let Some(m) = asks.maximize {
+                // xdg-shell maximises both axes (one-axis maximise is not
+                // carried out: the window is maximised or restored whole)
+                if m.on {
                     t.set_maximized();
                 } else {
                     t.unset_maximized();
                 }
+                let axes = match (m.horz, m.vert) {
+                    (true, true) => "",
+                    (true, false) => " (horizontally only: the desktop does both axes)",
+                    _ => " (vertically only: the desktop does both axes)",
+                };
                 crate::log!(
-                    "-showwindows: {:#x} asks to be maximised {}",
+                    "-showwindows: {:#x} asks to be maximised {}{axes}",
                     e.window,
-                    want(s.maximized)
+                    m.on
                 );
             }
-            if props.contains(&a.net_wm_state_hidden) && want(false) {
-                t.set_minimized();
-                // leave case: minimise restores an emulated mode
-                let _ = self.x.delete_property(e.window, self.atoms.emulated_mode);
+            if let Some(s) = self.windows.get_mut(&e.window) {
+                s.wm = wm;
+                // a request of its own: the state it names is no longer
+                // what was asked at map (`wmstate::Answers::superseded`)
+                s.answers.superseded(&asks);
             }
+            if asks.attention {
+                // told again even when it was (mutter decides afresh)
+                self.ask_attention(e.window);
+            }
+            // keep-above and attention go to the desktop (with the window
+            // sync), and the property follows
+            self.sync_flags(e.window);
+            self.publish_state(e.window);
         } else if e.type_ == a.wm_change_state && d[0] == 3 {
             t.set_minimized();
             let _ = self.x.delete_property(e.window, self.atoms.emulated_mode);
@@ -117,60 +132,13 @@ impl State {
     }
 
     /// With window state synced (the extension, whether or not the layout
-    /// fits): `_NET_ACTIVE_WINDOW` (through the raise gating), and
-    /// `_NET_WM_STATE`'s keep-above and attention (the bridge, as the window
-    /// manager, keeps the property). True: nothing more to do with it.
+    /// fits): `_NET_ACTIVE_WINDOW`, through the raise gating. True: nothing
+    /// more to do with it.
     fn sync_client_message(&mut self, e: &ClientMessageEvent) -> bool {
-        let a = &self.atoms;
-        let (active, state_atom) = (a.net_active_window, a.net_wm_state);
-        let ours = [
-            a.net_wm_state_above,
-            a.net_wm_state_stays_on_top,
-            a.net_wm_state_demands_attention,
-        ];
-        if e.type_ == active {
+        if e.type_ == self.atoms.net_active_window {
             self.raise_request(e.window, "asks to be activated");
             return true;
         }
-        if e.type_ != state_atom {
-            return false;
-        }
-        let d = e.data.as_data32();
-        let props = [d[1], d[2]];
-        if !props.iter().any(|p| ours.contains(p)) {
-            return false;
-        }
-        let mut v = self.net_wm_state(e.window);
-        let mut changed = false;
-        for atom in ours {
-            if !props.contains(&atom) {
-                continue;
-            }
-            let cur = v.contains(&atom);
-            let want = match d[0] {
-                0 => false,
-                1 => true,
-                _ => !cur,
-            };
-            if want != cur {
-                if want {
-                    v.push(atom);
-                } else {
-                    v.retain(|x| *x != atom);
-                }
-                changed = true;
-            }
-        }
-        if changed {
-            let _ = self.x.change_property32(
-                PropMode::REPLACE,
-                e.window,
-                state_atom,
-                AtomEnum::ATOM,
-                &v,
-            );
-        }
-        self.sync_flags(e.window);
-        false // its maximise and fullscreen parts, if any, as before
+        false
     }
 }

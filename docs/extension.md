@@ -94,13 +94,31 @@ While the extension is there:
   little later over D-Bus. An app's raise (XRaiseWindow, seen as its window going over windows the desktop has above it) or
   `_NET_ACTIVE_WINDOW` request activates the window when the app had input (a key or button press on one of its
   windows) in the last 2 s; otherwise the window demands attention instead, at most once per 3 s per window, and
-  X goes back to the desktop's order. `_NET_WM_STATE_ABOVE` and `_NET_WM_STATE_STAYS_ON_TOP` keep a window above
-  (`SetAbove`), and its transient children with it, so a dialog never opens behind its own above parent.
+  X goes back to the desktop's order. `_NET_WM_STATE_ABOVE` keeps a window above (`SetAbove`), and its transient
+  children with it, so a dialog never opens behind its own above parent; as on GNOME's own Xwayland,
+  `_NET_WM_STATE_STAYS_ON_TOP` alone does not (mutter has no such atom; Qt writes both), and a TOGGLE of ABOVE
+  makes a window above unless it demands attention (mutter's rule). A keep-above or attention the desktop missed
+  because it was told before the window reached the desktop (a client that asks for it before its window is
+  mapped) is told again when the desktop first reports the window.
 - **Attention.** WM_HINTS UrgencyHint or `_NET_WM_STATE_DEMANDS_ATTENTION` -> `SetDemandsAttention`. When
   the window gets the keyboard, the bridge removes `_NET_WM_STATE_DEMANDS_ATTENTION` (EWMH makes that the
-  window manager's job).
+  window manager's job). An activation the raise gating turns into attention sets it too, as mutter's refusal
+  does; an urgency hint alone does not (mutter keeps urgency apart from the property). GNOME flags only a
+  window that is covered, minimised or on another workspace, and decides again at each request, so the bridge
+  tells it every refused activation and every `_NET_WM_STATE_DEMANDS_ATTENTION` request, not only the first.
+  The extension does not report GNOME's decision, so the property's `_NET_WM_STATE_DEMANDS_ATTENTION` is what
+  the bridge told: a window in full view that asked has it, where GNOME's own Xwayland leaves it out, and a
+  TOGGLE of ABOVE (which tests it) then removes keep-above from such a window where GNOME's would add it.
 - **Always on Top.** The desktop's "Always on Top" on a shown window becomes its `_NET_WM_STATE_ABOVE`, so the
-  user's choice also survives the lock screen.
+  user's choice also survives the lock screen. `_NET_WM_STATE` is the bridge's, as it is mutter's on GNOME's own
+  Xwayland ([no-split.md](no-split.md#limits-of--showwindows)): keep-above and attention are in it once the
+  desktop was told them, and stay there while the extension is away (the desktop keeps them). The same holds for
+  a window that opened while the extension was away (during the lock screen): the extension that comes back
+  reports each window once, before the bridge hears its signals, so when window state syncs again the bridge
+  reads `GetState` and takes it as the desktop's first report of each window the extension reported before
+  (its `serial` is not 0) and the bridge has no report of; the user's next change on such a window is then the
+  user's. A window the extension has not reported yet (`serial` 0: its tag has just arrived) keeps its first
+  `Changed` as its first report.
 - **Resync.** At start, on `MonitorsChanged` and whenever the extension comes back (the lock screen turns it
   off and on again, as does a shell restart), the bridge reads `GetMonitors` and `GetState` and puts every X
   window where the desktop has it. Replies and signals are put in the desktop's order by their D-Bus message
@@ -222,15 +240,34 @@ process's).
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
-`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|sync-nodecorations|off|nofit]` runs a bridge binary
-with `-showwindows` against this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized, raised
-and flagged from the X side, and from the desktop by a probe extension): the frame around each window (measured on
-both sides and checked against the `_NET_FRAME_EXTENTS` the bridge declares), placement at map, self-moves and the
-clamp, desktop moves, an animation's coalescing, a self-resize, stacking both ways, raise gating, keep-above, the
-extension going and coming back (as at the lock screen) and maximise (25 checks); `sync` runs with the bridge's
-decorations, `sync-nodecorations` with `-nodecorations`; `off` checks the 0.1.2 behaviour with
-`XWLBRIDGE_WINDOWS_EXTENSION=off` (5 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|sync-nodecorations|off|nofit|state]` runs a bridge
+binary with `-showwindows` against this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized,
+raised and flagged from the X side, and from the desktop by a probe extension): the frame around each window
+(measured on both sides and checked against the `_NET_FRAME_EXTENTS` the bridge declares), placement at map,
+self-moves and the clamp, desktop moves, an animation's coalescing, a self-resize, stacking both ways, raise gating,
+keep-above, the extension going and coming back (as at the lock screen) and maximise (25 checks); `sync` runs with
+the bridge's decorations, `sync-nodecorations` with `-nodecorations`; `off` checks the 0.1.2 behaviour with
+`XWLBRIDGE_WINDOWS_EXTENSION=off`, and that without the extension `_NET_WM_STATE_FOCUSED` follows the desktop's
+focus, a window maximised before map opens maximised with its pre-map state replaced at map, and shown windows
+carry ICCCM `WM_STATE`, with the pre-map cases below that need no extension (20 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
-away and came back (23 checks). A held-button drag is not covered: the headless shell has no
+away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
+on GNOME's own Xwayland: FOCUSED follows the desktop's focus, a client's own write after map, HIDDEN and
+STAYS_ON_TOP requests change nothing, mutter's toggle rule and order, a pre-map state read once (keep-above kept,
+SHADED and STAYS_ON_TOP dropped), a window maximised before map that opens maximised (the desktop's first frame
+of it is already the maximised one) and is restored to its own size, `WM_STATE` Normal while a window is shown
+and Withdrawn with its `_NET_WM_STATE` deleted on withdraw, a client that waits for a window manager's
+`WM_STATE`, a pre-map HIDDEN window minimised before it is shown, a GTK 3 window (`gtk3_state_probe.py`) and,
+where PyQt6 is installed, a Qt window (`qt_state_probe.py`) maximised before show that open maximised and never
+read their maximise back as undone (and GTK's goes `:backdrop` while unfocused), an SDL 2-style pre-map
+fullscreen that opens fullscreen and is kept for the mode emulation, a window maximised before map whose client
+restores it right after the map (it ends at its own size), one that opens fullscreen and maximised (FULLSCREEN in
+every property value written until the client leaves fullscreen, then maximised at the work area's size, then
+restored to its own size), a bordered one restored to its outer size, a pre-map fullscreen left right after the
+map (FULLSCREEN never written back), a maximise and restore asked back to back, a refused activation and a client's
+`_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
+again), and after the extension went away and came back a keep-above two clients removed meanwhile (told once,
+with no flap) and the user's next Always on Top change, also on a window that opened while it was away (63
+checks on Xvnc, 66 with PyQt6). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

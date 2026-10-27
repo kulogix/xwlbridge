@@ -34,6 +34,19 @@ if cmd == 'order':  # order FILE TITLE...: those titles bottom to top as the des
     rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
     print(' '.join(r['title'] for r in rows if r['title'] in sys.argv[3:]))
     sys.exit(0)
+if cmd == 'covered':  # covered FILE TITLE: whether a desktop window above TITLE overlaps it (mutter's test in
+    # meta_window_set_demands_attention: True or False)
+    import json
+    rows = [json.loads(l) for l in open(sys.argv[2]) if l.strip()]
+    i = next((n for n, r in enumerate(rows) if r['title'] == sys.argv[3]), None)
+    if i is None:
+        print('none')
+        sys.exit(0)
+    a = rows[i]
+    over = lambda b: a['x'] < b['x'] + b['w'] and b['x'] < a['x'] + a['w'] and a['y'] < b['y'] + b['h'] and \
+        b['y'] < a['y'] + a['h']
+    print(any(over(b) for b in rows[i + 1:]))
+    sys.exit(0)
 if cmd == 'rootatoms':  # rootatoms PROP: the names in the root's ATOM property PROP
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.ATOM)
     print(' '.join(sorted(d.get_atom_name(a) for a in (p.value if p else []))))
@@ -42,6 +55,74 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'waitwm':  # waitwm TITLE: a client that maps a window and waits for a window manager to manage it, as
+    # TeamViewer's GUI check does (ICCCM WM_STATE NormalState on its window); prints the window's id and either
+    # "managed in N ms" or "not managed in 5 s", then waits
+    import select
+    title = sys.argv[2]
+    s = d.screen()
+    w = root.create_window(60, 60, 200, 120, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel, event_mask=X.PropertyChangeMask)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    wm_state = d.intern_atom('WM_STATE')
+
+    def normal():
+        p = w.get_full_property(wm_state, X.AnyPropertyType)
+        return p is not None and p.property_type == wm_state and p.format == 32 and list(p.value) == [1, 0]
+    t0 = time.monotonic()
+    w.map()
+    d.flush()
+    ms = None
+    while time.monotonic() - t0 < 5:
+        if normal():
+            ms = (time.monotonic() - t0) * 1000
+            break
+        select.select([d.fileno()], [], [], 0.05)
+        while d.pending_events():
+            d.next_event()
+    print('%#x %s' % (w.id, 'managed in %d ms' % ms if ms is not None else 'not managed in 5 s'), flush=True)
+    while True:
+        d.next_event()
+def requests(w, steps):
+    # ACTION:ATOM[:ATOM2] ...: _NET_WM_STATE requests (0 remove, 1 add, 2 toggle), in order and in one flush
+    for step in steps:
+        action, *names = step.split(':')
+        a = [d.intern_atom(n) for n in names[:2]] + [0]
+        ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_WM_STATE'),
+                                          data=(32, [int(action), a[0], a[1], 1, 0]))
+        root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+    d.sync()
+
+if cmd in ('premap', 'place'):
+    # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
+    # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
+    # Among the atoms, border:N gives the window an X border of N, and then:ACTION:ATOM[:ATOM2] is a _NET_WM_STATE
+    # request sent right after the map, in the same flush (before the window manager can have answered the map:
+    # Wine restoring a placement right after SW_SHOWMAXIMIZED)
+    from Xlib import Xutil
+    title = sys.argv[2]
+    geo, atoms = ((80, 80, 220, 140), sys.argv[3:]) if cmd == 'premap' else \
+        (tuple(int(v) for v in sys.argv[3:7]), sys.argv[7:])
+    then = [a[len('then:'):] for a in atoms if a.startswith('then:')]
+    bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
+    atoms = [a for a in atoms if not a.startswith(('then:', 'border:'))]
+    s = d.screen()
+    w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    if cmd == 'place':
+        w.set_wm_normal_hints(flags=Xutil.USPosition | Xutil.USSize, x=geo[0], y=geo[1], width=geo[2],
+                              height=geo[3])
+    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in atoms])
+    w.map()
+    if then:
+        requests(w, then)
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
 xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
@@ -77,6 +158,35 @@ elif cmd == 'stack':  # the root's children (bottom to top) that are these xids
 elif cmd == 'extents':  # the frame extents the window's frame declares (_NET_FRAME_EXTENTS): left,right,top,bottom
     p = w.get_full_property(d.intern_atom('_NET_FRAME_EXTENTS'), Xatom.CARDINAL)
     print(','.join(str(v) for v in p.value) if p else 'none')
-elif cmd == 'netstate':
+elif cmd == 'netstate':  # the names in _NET_WM_STATE, in the property's order
     p = w.get_full_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM)
     print(' '.join(d.get_atom_name(a) for a in (p.value if p else [])))
+elif cmd == 'state':  # state ACTION ATOM [ATOM2]: a _NET_WM_STATE request (0 remove, 1 add, 2 toggle)
+    atoms = [d.intern_atom(a) for a in sys.argv[4:6]] + [0]
+    ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_WM_STATE'),
+                                      data=(32, [int(sys.argv[3]), atoms[0], atoms[1], 1, 0]))
+    root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask); d.sync()
+elif cmd == 'requests':  # requests ACTION:ATOM[:ATOM2]...: _NET_WM_STATE requests back to back, in one flush
+    requests(w, sys.argv[3:])
+elif cmd == 'write':  # write ATOM...: the client writes its own _NET_WM_STATE (after map: the window manager's)
+    w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in sys.argv[3:]])
+    d.sync()
+elif cmd == 'wmstate':  # ICCCM WM_STATE (type WM_STATE, format 32): Withdrawn, Normal or Iconic, with " icon ID" when it
+    # names an icon window; "none" when absent, "bad ..." when it is not as ICCCM 4.1.3.1 has it
+    a = d.intern_atom('WM_STATE')
+    p = w.get_full_property(a, X.AnyPropertyType)
+    if p is None:
+        print('none')
+    elif p.property_type != a or p.format != 32 or len(p.value) != 2:
+        print('bad type %s format %d %r' % (d.get_atom_name(p.property_type), p.format, list(p.value)))
+    else:
+        print({0: 'Withdrawn', 1: 'Normal', 3: 'Iconic'}.get(p.value[0], str(p.value[0])) +
+              ('' if p.value[1] == 0 else ' icon %#x' % p.value[1]))
+elif cmd == 'hasprop':  # hasprop PROP: yes when the window has property PROP (of any type, even empty)
+    print('yes' if d.intern_atom(sys.argv[3]) in w.list_properties() else 'no')
+elif cmd == 'withdraw':  # ICCCM 4.1.4 withdraw (XWithdrawWindow): unmap and the synthetic UnmapNotify
+    w.unmap()
+    ev = protocol.event.UnmapNotify(event=root, window=w, from_configure=False)
+    root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask); d.sync()
+elif cmd == 'map':
+    w.map(); d.sync()

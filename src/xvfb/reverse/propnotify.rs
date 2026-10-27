@@ -1,6 +1,9 @@
 //! Property changes of shown windows (PropertyNotify): the title, size
 //! hints, a CSD window's shadow margins, an emulated mode and, with the
-//! window sync, keep-above and attention.
+//! window sync, the urgency hint. `_NET_WM_STATE` is not among them: after
+//! map it is the window manager's (the bridge's), and a client changes its
+//! state by asking (`clientmsg`), as on GNOME's own Xwayland, where mutter
+//! ignores a client's write of the property.
 
 use std::time::Instant;
 
@@ -70,10 +73,9 @@ impl State {
             {
                 self.refresh_presentation(e.window, qh)
             }
-            // with window state synced: keep-above and attention hints
+            // with window state synced: the urgency hint (attention)
             Event::PropertyNotify(e)
-                if (e.atom == self.atoms.net_wm_state
-                    || e.atom == u32::from(AtomEnum::WM_HINTS))
+                if e.atom == u32::from(AtomEnum::WM_HINTS)
                     && self.state_synced_toplevel(e.window) =>
             {
                 self.sync_flags(e.window)

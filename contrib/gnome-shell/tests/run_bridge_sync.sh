@@ -6,12 +6,25 @@
 # window: the desktop's frame rectangle is the content plus the header on top and the resize margin on the other
 # sides, measured from both sides and checked against the _NET_FRAME_EXTENTS the bridge declares); sync-nodecorations
 # runs the same checks with -nodecorations (the desktop window is the X window); off runs with
-# XWLBRIDGE_WINDOWS_EXTENSION=off and checks the 0.1.2 behaviour; nofit plugs a second monitor in after the bridge
-# started on Xvfb, whose X screen cannot grow: the layout no longer fits it, so the geometry sync goes off while
-# window state (keep-above, attention, activation) still follows the desktop. ENGINE picks the engine (xvnc, or
-# xvfb; nofit: xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments.
-# Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool and python3-xlib,
-# never inside your own desktop session (it refuses to run where a gnome-shell already owns org.gnome.Shell):
+# XWLBRIDGE_WINDOWS_EXTENSION=off and checks the 0.1.2 behaviour, and what of the window state needs no extension;
+# nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot grow: the layout no longer
+# fits it, so the geometry sync goes off while window state (keep-above, attention, activation) still follows the
+# desktop, also on a window that opened while the extension was away; state checks that the bridge owns each
+# window's _NET_WM_STATE as mutter does on GNOME's own Xwayland (its pre-map state read once and what the compositor
+# carries out of it asked before the first frame: maximised, fullscreen, minimised, also when the client changes it
+# right after the map, each request answered by its own configure; written in mutter's order, a client's own write
+# after map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw,
+# _NET_WM_STATE_FOCUSED following the desktop's focus), ICCCM WM_STATE (Normal while shown, Withdrawn on withdraw)
+# and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
+# :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
+# again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
+# covered), and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
+# on a window that opened while the extension was away). ENGINE picks the engine (xvnc, or xvfb; nofit always uses
+# xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example -nodecorations for state,
+# off or nofit).
+# Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state)
+# python3-gi with GTK 3 (PyQt6 optional), never inside your own desktop session (it refuses to run where a
+# gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_bridge_sync.sh /xwlbridge sync
@@ -19,8 +32,8 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_bridge_sync.sh /path/to/xwlbridge [sync|sync-nodecorations|off|nofit]}; MODE=${2:-sync}
-case $MODE in sync|off|nofit) DECOR=() ;; sync-nodecorations) DECOR=(-nodecorations) ;;
+BRIDGE=${1:?usage: run_bridge_sync.sh /path/to/xwlbridge [sync|sync-nodecorations|off|nofit|state]}; MODE=${2:-sync}
+case $MODE in sync|off|nofit|state) DECOR=() ;; sync-nodecorations) DECOR=(-nodecorations) ;;
   *) echo "run_bridge_sync.sh: unknown mode $MODE" >&2; exit 2 ;; esac
 MONITORS="--virtual-monitor 1280x720"; ENGINE=${ENGINE:-xvnc}; BRIDGE_ARGS=${BRIDGE_ARGS:-}
 [ "$MODE" = nofit ] && { MONITORS="$MONITORS --virtual-monitor 1024x768"; ENGINE=${ENGINE_NOFIT:-xvfb}; }
@@ -42,13 +55,24 @@ echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shel
 cat >"$EX/probe@test/extension.js" <<J
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+const row = w => { const r = w.get_frame_rect();
+    return JSON.stringify({title: w.get_title(), x: r.x, y: r.y, w: r.width, h: r.height,
+        above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
+        appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen()}); };
 export default class Probe extends Extension {
     enable() {
+        // first.jsonl: each window as the desktop first shows it (its 'shown': the first frame on the desktop)
+        this._first = [];
+        this._created = global.display.connect('window-created', (_d, w) => {
+            const id = w.connect('shown', () => {
+                w.disconnect(id);
+                this._first.push(row(w));
+                GLib.file_set_contents('$OUT/first.jsonl', this._first.join('\n') + '\n');
+            });
+        });
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const wins = global.display.sort_windows_by_stacking(global.get_window_actors().map(a => a.meta_window));
-            GLib.file_set_contents('$OUT/desk.jsonl', wins.map(w => { const r = w.get_frame_rect();
-                return JSON.stringify({title: w.get_title(), x: r.x, y: r.y, w: r.width, h: r.height,
-                    above: w.is_above(), attention: w.demands_attention, focus: w.has_focus()}); }).join('\n') + '\n');
+            GLib.file_set_contents('$OUT/desk.jsonl', wins.map(row).join('\n') + '\n');
             try {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
                 if (ok) {
@@ -58,6 +82,7 @@ export default class Probe extends Extension {
                     if (w && verb === 'move') w.move_frame(true, +a, +b);
                     if (w && verb === 'raise') w.activate(global.get_current_time());
                     if (w && verb === 'max') w.maximize();
+                    if (w && verb === 'unmax') w.unmaximize();
                     if (w && verb === 'above') w.make_above();
                     if (w && verb === 'unabove') w.unmake_above();
                 }
@@ -65,7 +90,7 @@ export default class Probe extends Extension {
             return GLib.SOURCE_CONTINUE;
         });
     }
-    disable() { GLib.source_remove(this._id); }
+    disable() { GLib.source_remove(this._id); global.display.disconnect(this._created); }
 }
 J
 # gnome-shell needs a system bus; an empty private one will do
@@ -83,9 +108,10 @@ export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 [ "$MODE" = off ] && export XWLBRIDGE_WINDOWS_EXTENSION=off
-# nofit: the bridge's Xvfb gets the first monitor's size; a keyboard for the desktop (a headless shell has none,
-# so no window would ever get the keyboard)
-if [ "$MODE" = nofit ]; then
+# nofit and state: a keyboard for the desktop (a headless shell has none, so no window would ever get the
+# keyboard), after a monitor configuration is applied (nofit: the bridge's Xvfb gets the first monitor's size; and
+# without an applied configuration the virtual keyboard never reaches Wayland clients, measured)
+if [ "$MODE" = nofit ] || [ "$MODE" = state ]; then
   env -u WAYLAND_DISPLAY python3 "$HERE/monitors.py" 1 >>"$OUT/run_monitors.log" 2>&1
   env -u WAYLAND_DISPLAY python3 "$HERE/rd_devices.py" >>"$OUT/run_monitors.log" 2>&1 & PIDS="$PIDS $!"
   sleep 1
@@ -99,6 +125,7 @@ for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sle
 export DISPLAY=:20
 X() { env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" "$@"; }
 desk() { X desk "$OUT/desk.jsonl" "$@"; }
+first() { X desk "$OUT/first.jsonl" "$@"; }
 order() { X order "$OUT/desk.jsonl" xlogo xeyes; }
 # a command for the probe, whole (renamed into place: written in place, the probe could read the file between its
 # creation and the write, take it as empty and remove it, and the command was lost)
@@ -117,6 +144,9 @@ xorder() { X stack $L $E | sed "s/$L/xlogo/; s/$E/xeyes/"; }
 sends() { grep -c "moved itself: the desktop follows" "$OUT/bridge.log"; }
 supported() { X rootatoms _NET_SUPPORTED | tr ' ' '\n' | grep -cx "$@"; }
 has_state() { X netstate "$1" | tr ' ' '\n' | grep -cx "$2"; }
+focused() { echo "$(has_state $L _NET_WM_STATE_FOCUSED) $(has_state $E _NET_WM_STATE_FOCUSED)"; }
+# 1 when the desktop reports TITLE's KEY True (what the X property must then say), else 0
+desk01() { [ "$(desk "$1" "$2")" = True ] && echo 1 || echo 0; }
 ext() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m "org.gnome.Shell.Extensions.$1" xwlbridge-windows@xwlbridge >/dev/null; }
 # The frame around a shown window's content, from both sides: the desktop's frame rectangle is the X window less FM
 # on the left and FH (the header) on top, and 2*FM wider and FH+FM taller (all 0 without decorations).
@@ -129,6 +159,54 @@ fr() { echo "$(( $1 - FM )),$(( $2 - FH ))"; }
 ct() { echo "$(( $1 + FM )),$(( $2 + FH ))"; }
 fsize() { echo "$(( $1 + 2 * FM )),$(( $2 + FH + FM ))"; }
 dct() { ct $(desk $1 x y | tr , ' '); }   # the content position the desktop's frame of title $1 means
+# every _NET_WM_STATE the bridge wrote on window ID (its -verbose log, one line per write, in order), up to the
+# first log line that has UNTIL (all of them without), and those after that line
+writes() { awk -v w="$1's _NET_WM_STATE: [" -v u="${2:-}" 'u != "" && index($0, u){exit} index($0, w){print}' "$OUT/bridge.log"; }
+writes_after() { awk -v w="$1's _NET_WM_STATE: [" -v m="$2" 'on && index($0, w){print} index($0, m){on=1}' "$OUT/bridge.log"; }
+MAX2="_NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ"
+UNMAX2="0:_NET_WM_STATE_MAXIMIZED_VERT:_NET_WM_STATE_MAXIMIZED_HORZ"
+# a window maximised before map whose client asks to be restored right after the map, in the same flush (Wine:
+# SW_SHOWMAXIMIZED, then SetWindowPlacement): mutter maximises it at manage and the request restores it to the size
+# it mapped with. The desktop answers both requests in one batch (maximised, then 0x0 "the client decides")
+unmaxnow() {
+  X premap unmaxnow $MAX2 then:$UNMAX2 >"$OUT/unmaxnow.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3; local U; U=$(head -1 "$OUT/unmaxnow.id")
+  check "$1pre-map MAXIMIZED_*, restored right after the map: not maximised, the client's own size" \
+    "$(desk unmaxnow max) $(X geom $U | cut -d, -f3)" "False 220x140"
+  check "$1... and the property says so" \
+    "$(has_state $U _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $U _NET_WM_STATE_MAXIMIZED_HORZ)" 00
+}
+# pre-map FULLSCREEN and MAXIMIZED_* (gtk_window_maximize() and gtk_window_fullscreen() before show, Qt's
+# Maximized|FullScreen): it opens fullscreen and maximised, as mutter keeps both; the desktop answers each request
+# with its own configure, so FULLSCREEN is in every value the bridge writes until the client leaves fullscreen;
+# then it is maximised at the work area's size (that of premap's first frame, maximised before: mutter's answer
+# to leaving fullscreen is a maximised 0x0), and the desktop's restore gives the client's own size
+fullmax() {
+  X premap fullmax _NET_WM_STATE_FULLSCREEN $MAX2 >"$OUT/fullmax.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3; local FX; FX=$(head -1 "$OUT/fullmax.id")
+  check "$1pre-map FULLSCREEN + MAXIMIZED_*: opens fullscreen (its first frame), maximised under it" \
+    "$(first fullmax full) $(desk fullmax full max)" "True True,True"
+  X state $FX 0 _NET_WM_STATE_FULLSCREEN; sleep 1.5
+  local n bad
+  n=$(writes $FX "$FX asks for fullscreen false" | grep -c .)
+  bad=$(writes $FX "$FX asks for fullscreen false" | grep -vc 'MAXIMIZED_HORZ MAXIMIZED_VERT FULLSCREEN')
+  check "$1... FULLSCREEN and both MAXIMIZED_* in every _NET_WM_STATE written until it leaves fullscreen ($n)" \
+    "$bad $([ "$n" -ge 1 ] && echo written)" "0 written"
+  check "$1... and nothing asked at map was taken as not carried out" "$(grep -c "$FX asked before its map" "$OUT/bridge.log")" 0
+  check "$1the client leaves fullscreen: maximised, the X window at the work area's size" \
+    "$(desk fullmax full max) $(X geom $FX | cut -d, -f3)" "False,True $(first premap w h | tr , x)"
+  cmd unmax fullmax; sleep 1
+  check "$1the desktop restores it: the client's own size" "$(desk fullmax max) $(X geom $FX | cut -d, -f3)" "False 220x140"
+}
+# a bordered window (Xaw apps such as xlogo have border 1) maximised before map, restored: the size it mapped
+# with, border included
+bordered() {
+  X premap bordered $MAX2 border:5 >"$OUT/bordered.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; local BD; BD=$(head -1 "$OUT/bordered.id")
+  cmd unmax bordered; sleep 1
+  check "$1a bordered window maximised before map, restored: the size it mapped with (220x140 + 2x5)" \
+    "$(desk bordered max) $(X geom $BD | cut -d, -f3)" "False 230x150"
+}
 if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
   if [ "$MODE" = sync ]; then
@@ -177,6 +255,193 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "extension back: above kept" "$(desk xeyes above)" True
   cmd max xlogo; sleep 0.5
   check "the desktop maximises xlogo: X is the desktop's rectangle" "$(X geom $L | tr x ,)" "$(desk xlogo x y w h)"
+elif [ "$MODE" = state ]; then
+  # the bridge is the X display's window manager, so each shown window's _NET_WM_STATE is the bridge's, as it is
+  # mutter's on GNOME's own Xwayland: read once at map, then written from the bridge's state in mutter's order
+  check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
+  check "_NET_SUPPORTED: _NET_WM_STATE_FOCUSED" "$(supported -e _NET_WM_STATE_FOCUSED)" 1
+  check "_NET_SUPPORTED: no _NET_WM_STATE_HIDDEN, STAYS_ON_TOP or SHADED (not carried out, as on mutter)" \
+    "$(supported -e _NET_WM_STATE_HIDDEN -e _NET_WM_STATE_STAYS_ON_TOP -e _NET_WM_STATE_SHADED)" 0
+  cmd raise xlogo
+  check "the desktop focuses xlogo: _NET_WM_STATE_FOCUSED on xlogo only" "$(focused)" "1 0"
+  check "... as the desktop shows them focused" "$(desk01 xlogo appears) $(desk01 xeyes appears)" "1 0"
+  cmd raise xeyes
+  check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
+  # a client's own write after map is not read (mutter: "we should be the one who set the property")
+  X write $L _NET_WM_STATE_ABOVE _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ; sleep 1
+  check "xlogo writes ABOVE and MAXIMIZED_* into its property: not above, not maximised" "$(desk xlogo above max)" "False,False"
+  cmd raise xlogo
+  check "... and the next state change writes the bridge's state over it" "$(X netstate $L)" "_NET_WM_STATE_FOCUSED"
+  X state $E 1 _NET_WM_STATE_HIDDEN; sleep 1
+  check "a _NET_WM_STATE_HIDDEN request does not minimise (EWMH, mutter: that is WM_CHANGE_STATE)" "$(desk xeyes minimized)" False
+  X state $E 1 _NET_WM_STATE_STAYS_ON_TOP; sleep 1
+  check "_NET_WM_STATE_STAYS_ON_TOP alone: not above (mutter has no such atom)" "$(desk xeyes above)" False
+  X state $E 2 _NET_WM_STATE_ABOVE; sleep 1; X state $E 2 _NET_WM_STATE_ABOVE; sleep 1
+  check "ABOVE toggled twice: still above (mutter's toggle tests demands-attention)" "$(desk xeyes above)" True
+  X state $E 0 _NET_WM_STATE_ABOVE; sleep 1
+  check "ABOVE removed: no longer above, and out of the property" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "False 0"
+  # xlogo has the keyboard; xeyes asks for modal, above and attention: one property, in mutter's order
+  X state $E 1 _NET_WM_STATE_DEMANDS_ATTENTION; X state $E 1 _NET_WM_STATE_ABOVE; X state $E 1 _NET_WM_STATE_MODAL; sleep 1
+  check "MODAL, ABOVE, DEMANDS_ATTENTION: written in mutter's order" "$(X netstate $E)" \
+    "_NET_WM_STATE_MODAL _NET_WM_STATE_ABOVE _NET_WM_STATE_DEMANDS_ATTENTION"
+  cmd raise xeyes
+  check "xeyes gets the keyboard: its attention ends, FOCUSED is last" "$(X netstate $E)" \
+    "_NET_WM_STATE_MODAL _NET_WM_STATE_ABOVE _NET_WM_STATE_FOCUSED"
+  # a client that writes its state before map (winstate audit C3): Qt's keep-above, GTK's maximise, and what
+  # mutter does not know
+  X premap premap _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_SHADED \
+    _NET_WM_STATE_STAYS_ON_TOP _NET_WM_STATE_ABOVE >"$OUT/premap.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; P=$(head -1 "$OUT/premap.id")
+  check "pre-map ABOVE: above on the desktop" "$(desk premap above)" True
+  # mutter applies a pre-map maximise at manage: the window opens maximised, and its first frame on the desktop is
+  # already the maximised one (never the client's own size first)
+  check "pre-map MAXIMIZED_*: the desktop opens it maximised (its first frame, at the maximised size)" \
+    "$(first premap max w h)" "True,$(desk premap w h)"
+  check "pre-map MAXIMIZED_*: the property says what the desktop shows" \
+    "$(has_state $P _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $P _NET_WM_STATE_MAXIMIZED_HORZ)" \
+    "$(desk01 premap max)$(desk01 premap max)"
+  check "... maximised: the X window is the desktop's rectangle" "$(X geom $P | tr x ,)" "$(desk premap x y w h)"
+  check "pre-map SHADED and STAYS_ON_TOP: dropped, as mutter drops them" \
+    "$(has_state $P _NET_WM_STATE_SHADED)$(has_state $P _NET_WM_STATE_STAYS_ON_TOP)" "00"
+  # ICCCM WM_STATE: the window manager's, Normal while the window is managed
+  check "a shown window: WM_STATE Normal" "$(X wmstate $P) $(X wmstate $L)" "Normal Normal"
+  cmd unmax premap; sleep 1
+  check "the desktop restores the window that opened maximised: X gets the client's own size back" \
+    "$(desk premap max) $(X geom $P | cut -d, -f3)" "False 220x140"
+  X withdraw $P; sleep 1
+  check "withdrawn: its _NET_WM_STATE is deleted" "$(X hasprop $P _NET_WM_STATE)" no
+  check "withdrawn: WM_STATE Withdrawn (ICCCM: the withdraw is done)" "$(X wmstate $P)" Withdrawn
+  X map $P; sleep 2
+  check "mapped again: nothing kept from the first map" "$(desk premap above) $(has_state $P _NET_WM_STATE_ABOVE)" "False 0"
+  check "mapped again: WM_STATE Normal" "$(X wmstate $P)" Normal
+  # a client that waits for a window manager before it goes on (TeamViewer's GUI check: WM_STATE on its window)
+  X waitwm wmcheck >"$OUT/waitwm.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  check "a client that waits for a window manager to manage its window: managed ($(cut -d' ' -f3- "$OUT/waitwm.id"))" \
+    "$(cut -d' ' -f2 "$OUT/waitwm.id")" managed
+  # a pre-map HIDDEN: mutter minimises the window at placement, before it is ever shown (no 'shown' report)
+  X premap hidden _NET_WM_STATE_HIDDEN >"$OUT/hidden.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; H=$(head -1 "$OUT/hidden.id")
+  check "pre-map _NET_WM_STATE_HIDDEN: minimised, never shown first (mutter: minimised after placement)" \
+    "$(first hidden minimized) $(desk hidden minimized)" "None True"
+  # (mutter's WM_STATE is Iconic then; the bridge keeps Normal until the window extension reports a minimise and
+  # its restore)
+  check "... managed: WM_STATE Normal" "$(X wmstate $H)" Normal
+  # GTK 3 reads _NET_WM_STATE back
+  env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
+    --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"
+  for i in $(seq 50); do [ -s "$OUT/gtk.jsonl" ] && [ -n "$(desk gtkprobe title)" ] && break; sleep 0.2; done; sleep 2
+  G() { X desk "$OUT/gtk.jsonl" gtkprobe "$@"; }
+  check "GTK 3 gtk_window_maximize() before show: the desktop opens it maximised (its first frame)" \
+    "$(first gtkprobe max)" True
+  check "GTK 3, maximised before show: GTK takes it as the desktop shows it" "$(G maximized)" "$(desk gtkprobe max)"
+  check "... and GTK never read its maximise back as undone" "$(G history)" "[True]"
+  check "... and its maximise button says so (no restore button on a normal window)" "$(G button)" \
+    "$([ "$(desk gtkprobe max)" = True ] && echo window-restore-symbolic || echo window-maximize-symbolic)"
+  # Qt's showMaximized(), where PyQt6 is installed
+  if python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then
+    env -u WAYLAND_DISPLAY QT_QPA_PLATFORM=xcb python3 "$HERE/qt_state_probe.py" "$OUT/qt.jsonl" qtprobe \
+      --maximized >"$OUT/qt.log" 2>&1 & PIDS="$PIDS $!"
+    for i in $(seq 50); do [ -s "$OUT/qt.jsonl" ] && [ -n "$(desk qtprobe title)" ] && break; sleep 0.2; done; sleep 2
+    Q() { X desk "$OUT/qt.jsonl" qtprobe "$@"; }
+    QW=$(printf '%#x' "$(env -u WAYLAND_DISPLAY xdotool search --name '^qtprobe$' | head -1)")
+    check "Qt showMaximized(): the desktop opens it maximised (its first frame)" "$(first qtprobe max)" True
+    check "... Qt takes it as maximised, and never read it back as undone" "$(Q maximized history)" "True,[True]"
+    check "... WM_STATE Normal, so Qt takes it as not minimised" "$(X wmstate $QW) $(Q minimized)" "Normal False"
+  else
+    echo "skip Qt showMaximized() checks: no PyQt6 here"
+  fi
+  cmd raise xlogo
+  check "GTK 3 unfocused: :backdrop" "$(G backdrop) $(desk01 gtkprobe appears)" "True 0"
+  cmd raise gtkprobe
+  check "GTK 3 focused again: no :backdrop" "$(G backdrop) $(desk01 gtkprobe appears)" "False 1"
+  # SDL 2 maps a fullscreen game with _NET_WM_STATE_FULLSCREEN, changes the X mode, and only then asks for
+  # fullscreen: the pre-map atom is kept as an accepted request, so the bridge's mode emulation finds the game
+  X premap sdlfs _NET_WM_STATE_FULLSCREEN >"$OUT/sdlfs.id" 2>&1 & FS=$!; PIDS="$PIDS $FS"
+  sleep 2; SD=$(head -1 "$OUT/sdlfs.id")
+  check "pre-map FULLSCREEN: the desktop opens it fullscreen (its first frame)" "$(first sdlfs full)" True
+  check "pre-map FULLSCREEN: kept as an accepted request" "$(has_state $SD _NET_WM_STATE_FULLSCREEN)" 1
+  if [ "$ENGINE" = xvnc ]; then
+    xr() { env -u WAYLAND_DISPLAY xrandr "$@"; }
+    OUTPUT=$(xr | awk '/ connected/{print $1; exit}')
+    SMALL=$(xr | awk '/^ +[0-9]+x[0-9]+/{split($1, m, "x"); if (m[1] < 1280 && m[2] < 720) {print $1; exit}}')
+    xr --output "$OUTPUT" --mode "$SMALL" >"$OUT/xrandr.log" 2>&1; sleep 1
+    check "... so its mode change before the request is emulated for it ($SMALL)" \
+      "$(grep -c "$SD switched CRTC .* emulating the mode" "$OUT/bridge.log")" 1
+  fi
+  kill $FS 2>/dev/null; sleep 1
+  unmaxnow ""
+  fullmax ""
+  bordered ""
+  # a pre-map FULLSCREEN window whose client leaves fullscreen right after the map: the request takes effect at
+  # once, as mutter's does, and the desktop's answer to the at-map request, which predates it, does not bring
+  # FULLSCREEN back into the property
+  X premap fullout _NET_WM_STATE_FULLSCREEN then:0:_NET_WM_STATE_FULLSCREEN >"$OUT/fullout.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3; FO=$(head -1 "$OUT/fullout.id")
+  check "pre-map FULLSCREEN, left right after the map: not fullscreen, the client's own size" \
+    "$(desk fullout full) $(X geom $FO | cut -d, -f3)" "False 220x140"
+  check "... and no _NET_WM_STATE written after the request has FULLSCREEN" \
+    "$(writes_after $FO "$FO asks for fullscreen false" | grep -c FULLSCREEN)" 0
+  # maximise and restore asked back to back at run time: the desktop answers both in one batch, and the restore
+  # gives back the size the window had (each configure is worked in its own state, against what X was told last)
+  X premap backtoback >"$OUT/b2b.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; BB=$(head -1 "$OUT/b2b.id")
+  X requests $BB 1:${UNMAX2#0:} $UNMAX2; sleep 2
+  check "maximise and restore asked back to back: not maximised, its own size" \
+    "$(desk backtoback max) $(X geom $BB | cut -d, -f3)" "False 220x140"
+  # a refused activation: mutter decides at every refusal whether the window demands attention, and sets it only
+  # for a covered window (meta_window_set_demands_attention: "in full view, there's no point setting the flag")
+  X place att1 40 560 200 100 >"$OUT/att1.id" 2>&1 & PIDS="$PIDS $!"
+  X place att2 320 560 200 100 >"$OUT/att2.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; A2=$(head -1 "$OUT/att2.id")
+  cmd raise att2; cmd raise att1
+  check "att2 next to the focused att1: in full view" "$(X covered "$OUT/desk.jsonl" att2) $(desk att1 focus)" "False True"
+  X activate $A2; sleep 1
+  check "att2 asks to be activated without input, in full view: the desktop flags nothing (mutter)" \
+    "$(desk att2 attention)" False
+  cmd move att1 $(dpos att2 | tr , ' '); sleep 0.5
+  check "the desktop moves att1 over att2: att2 is covered" "$(X covered "$OUT/desk.jsonl" att2)" True
+  sleep 2.5  # past the raise gating's 3 s since the first request
+  X activate $A2; sleep 1
+  check "att2 asks again, covered: it demands attention on the desktop now" "$(desk att2 attention)" True
+  # the same for a client's own request (Qt's QApplication::alert): mutter's _NET_WM_STATE handler decides at each
+  # ADD of DEMANDS_ATTENTION, so a request repeated once the window is covered flags it, although the bridge's
+  # state did not change
+  A1=$(head -1 "$OUT/att1.id")
+  cmd raise att2; cmd move att1 40 560; sleep 0.5
+  check "att1 next to the focused att2: in full view" "$(X covered "$OUT/desk.jsonl" att1) $(desk att2 focus)" "False True"
+  X state $A1 1 _NET_WM_STATE_DEMANDS_ATTENTION; sleep 1
+  check "att1 asks DEMANDS_ATTENTION in full view: the desktop flags nothing (mutter)" "$(desk att1 attention)" False
+  cmd move att2 $(dpos att1 | tr , ' '); sleep 0.5
+  check "the desktop moves att2 over att1: att1 is covered" "$(X covered "$OUT/desk.jsonl" att1)" True
+  X state $A1 1 _NET_WM_STATE_DEMANDS_ATTENTION; sleep 1
+  check "att1 asks DEMANDS_ATTENTION again, covered: it demands attention on the desktop now" \
+    "$(desk att1 attention)" True
+  # the extension goes and comes back (as at every unlock): keep-above is told again as each window has it (two
+  # windows whose client removed ABOVE meanwhile: whichever the bridge comes to second would flap if it were told
+  # from the state before), and the desktop's next report is the user's change, not a first report of the window,
+  # also for a window that opened while the extension was away (an app's window that opens during the lock screen)
+  X state $L 1 _NET_WM_STATE_ABOVE; X state $A1 1 _NET_WM_STATE_ABOVE; sleep 1
+  check "xlogo and att1 ask ABOVE: above on the desktop" "$(desk xlogo above) $(desk att1 above)" "True True"
+  ext DisableExtension; sleep 1
+  X state $L 0 _NET_WM_STATE_ABOVE; X state $A1 0 _NET_WM_STATE_ABOVE
+  X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; AW=$(head -1 "$OUT/away.id")
+  ext EnableExtension; sleep 3
+  check "extension back: the ABOVE xlogo and att1 removed while it was away is gone on the desktop too" \
+    "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE) $(desk att1 above) $(has_state $A1 _NET_WM_STATE_ABOVE)" \
+    "False 0 False 0"
+  flaps() { awk -v w="$1 stays above other windows" '/window state no longer follows the desktop/{n=0} index($0, w){n++} END{print n+0}' "$OUT/bridge.log"; }
+  check "... and neither was told above on the way (no flap)" "$(flaps $L) $(flaps $A1)" "0 0"
+  check "extension back: xeyes still above" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "True 1"
+  cmd unabove xeyes; sleep 1
+  check "the user turns Always on Top off after the extension came back: off, and out of the property" \
+    "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "False 0"
+  check "a window that opened while the extension was away: not above" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "False 0"
+  cmd above away; sleep 1
+  check "the user's first Always on Top on it after the extension came back: above, and in its property" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways
@@ -216,9 +481,16 @@ elif [ "$MODE" = nofit ]; then
   ext DisableExtension; sleep 1
   check "extension away: _NET_SUPPORTED is 0.1.2's" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 0
   check "extension away: no _NET_ACTIVE_WINDOW" "$(X rootwin _NET_ACTIVE_WINDOW)" none
+  # a window that opens while the extension is away (the lock screen); with geometry off, no resync asks for the
+  # desktop's state when it comes back: window state asks for it itself
+  X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; AW=$(head -1 "$OUT/away.id")
   ext EnableExtension; sleep 2
   check "extension back: _NET_SUPPORTED again" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 2
   check "extension back: above kept" "$(desk xeyes above)" True
+  cmd above away
+  check "the user's first Always on Top on a window that opened while it was away: in its _NET_WM_STATE" \
+    "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
   check "geometry off throughout: no MoveResize" "$(sends)" 0
 else
   check "extension=off: no sync" "$(grep -c 'window sync with the desktop is off' "$OUT/bridge.log")" 1
@@ -228,6 +500,29 @@ else
   X0=$(xpos $E); cmd move xeyes 600 400
   check "extension=off: a desktop move does not reach X (0.1.2)" "$(xpos $E)" "$X0"
   check "extension=off: no MoveResize" "$(sends)" 0
+  # the desktop's focus needs no extension: xdg_toplevel's activated state
+  check "extension=off: _NET_SUPPORTED has _NET_WM_STATE_FOCUSED" "$(supported -e _NET_WM_STATE_FOCUSED)" 1
+  cmd raise xlogo
+  check "extension=off: the desktop focuses xlogo: FOCUSED on xlogo only" "$(focused)" "1 0"
+  cmd raise xeyes
+  check "extension=off: FOCUSED moves to xeyes" "$(focused)" "0 1"
+  X above $E; sleep 1
+  check "extension=off: ABOVE is not carried out, so not in the property" "$(has_state $E _NET_WM_STATE_ABOVE)" 0
+  # the property is the bridge's from the map on, also without the extension, and a pre-map maximise is carried
+  # out by the compositor alone (xdg-shell)
+  X premap premap _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_SHADED \
+    >"$OUT/premap.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; P=$(head -1 "$OUT/premap.id")
+  M=$(has_state $P _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $P _NET_WM_STATE_MAXIMIZED_HORZ)
+  check "extension=off: pre-map MAXIMIZED_*: opens maximised, and says so; SHADED dropped" \
+    "$(first premap max) $(desk01 premap max) $M$(has_state $P _NET_WM_STATE_SHADED)" "True 1 110"
+  # ICCCM WM_STATE needs no extension either: the bridge is the display's window manager
+  check "extension=off: WM_STATE Normal on shown windows" "$(X wmstate $L) $(X wmstate $P)" "Normal Normal"
+  unmaxnow "extension=off: "
+  fullmax "extension=off: "
+  bordered "extension=off: "
+  X withdraw $P; sleep 1
+  check "extension=off: withdrawn: WM_STATE Withdrawn" "$(X wmstate $P)" Withdrawn
 fi
 echo "run_bridge_sync.sh ($MODE): $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ] || { echo "--- bridge log (tail)"; tail -40 "$OUT/bridge.log"; }
