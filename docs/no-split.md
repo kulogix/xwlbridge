@@ -149,7 +149,10 @@ the bridge on GNOME:
   is the whole surface box while framed; winsync converts every rectangle at
   its boundary, so the client area still lands exactly where it would without
   a frame plus the header, and the header/margins take input. Maximised or
-  fullscreen the geometry becomes the content (the header is detached).
+  fullscreen the geometry becomes the content (the header is detached). The
+  geometry goes with the commit of the buffer it describes, never on a commit
+  without one (mutter would cut it to nothing and warn "invalid window
+  geometry"), as GTK and libdecor send it.
   `_NET_FRAME_EXTENTS` = `0,0,header,0` and `_NET_REQUEST_FRAME_EXTENTS` are
   published as EWMH asks;
 - the client-side drop shadow GTK draws around a CSD window, outside the

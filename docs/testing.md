@@ -71,6 +71,15 @@ inside your own desktop session). Besides the window extension's (see [extension
   umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
   keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
   reaches a running `xev` and GTK entry (20 checks).
+- `run_window_geometry.sh BRIDGE [xvnc|xvfb|xwayland]`: the window geometry of decorated shown windows, with the
+  bridge under `WAYLAND_DEBUG=client`. Windows are mapped, resized by their client and by the desktop, maximised
+  and restored, unmapped and mapped again at desktop scale 1, then at scale 2 (one window shown across the change),
+  and on Xvnc a fullscreen window's mode change is presented on its emulated mode. GNOME Shell's log must hold no
+  `invalid window geometry` warning, and `window_geometry_check.py` reads the bridge's protocol log: every
+  `xdg_surface.set_window_geometry` must go with a commit that has a buffer and lie within the surface that commit
+  makes, and the geometry in force must lie within every later commit's surface. The frame (6 px margin, 46 px
+  header, logical) and where windows open, maximise and restore are checked too, and screenshots of the frame are
+  kept (`shot.*.png` in `OUT`) for comparisons between builds (37 checks on Xvnc).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
