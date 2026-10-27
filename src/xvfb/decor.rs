@@ -679,8 +679,9 @@ impl Painter {
     }
 
     /// Paints a header of `width`x`height` into `pixels` (ARGB8888,
-    /// premultiplied, `stride` bytes per row). `height` is normally
-    /// [`HEADER_HEIGHT`].
+    /// premultiplied, `stride` bytes per row), clearing the slice first so a
+    /// repaint of the same state paints byte-identical pixels. `height` is
+    /// normally [`HEADER_HEIGHT`].
     pub fn paint(
         &self,
         pixels: &mut [u8],
@@ -693,9 +694,20 @@ impl Painter {
         // `width`/`height` are the buffer's physical (X) pixels; all drawing
         // below is in logical pixels, scaled up by the cairo transform.
         let (w, h) = (f64::from(width) / scale, f64::from(height) / scale);
-        if w <= 0.0 || h <= 0.0 || stride < width as usize * 4 {
+        if w <= 0.0
+            || h <= 0.0
+            || stride < width as usize * 4
+            || pixels.len() < stride * usize::from(height)
+        {
             return;
         }
+        // The buffers are reused (two per header), and the paint must not
+        // read the previous one: the SOURCE fill replaces only what its path
+        // covers, and the OVER strokes, buttons and text blend with what is
+        // there, so partly covered pixels (the rounded top corners first)
+        // drift toward opaque repaint after repaint. Cleared, a repaint of
+        // the same state paints byte-identical pixels.
+        pixels[..stride * usize::from(height)].fill(0);
         let m = if st.dark == self.dark {
             self.metrics
         } else {
@@ -1061,9 +1073,14 @@ pub fn arrange_content(
 }
 
 /// Rounds the bottom corners of the content buffer (the window's own bottom
-/// corners, as an Adwaita window has them) by making the pixels outside the
-/// radius transparent. `pixels` is the content region, `origin` its offset in
-/// the surface buffer and `stride` the surface stride.
+/// corners, as an Adwaita window has them) with the shape's pixel coverage:
+/// a pixel outside the rounded rectangle is fully transparent and one it
+/// partly covers is scaled down on *all four* bytes. The buffer is
+/// premultiplied ARGB8888, so alpha and colour go together — cutting the
+/// alpha alone (0.3.x) left the client's colour at full strength over
+/// nothing, which the compositor added to the wallpaper as coloured corners,
+/// and the cut was binary (jagged). `pixels` is the content region, `origin`
+/// its offset in the surface buffer and `stride` the surface stride.
 pub fn round_bottom(
     pixels: &mut [u8],
     width: u16,
@@ -1077,23 +1094,49 @@ pub fn round_bottom(
     if r == 0 || w < 2 * r || h < r || stride < w * 4 {
         return;
     }
+    // one corner pixel: its coverage of the rounded shape (the signed
+    // distance the shadow uses, negative inside) as a linear ramp over the
+    // pixel, then all four bytes scaled by it
+    let cover = |pixels: &mut [u8], x: usize, y: usize| {
+        let d = rounded_sdf(x as f64 + 0.5, y as f64 + 0.5, w as f64, h as f64, r as f64);
+        let c = (0.5 - d).clamp(0.0, 1.0);
+        if c >= 1.0 {
+            return;
+        }
+        let px = (origin.1 + y) * stride + (origin.0 + x) * 4;
+        if px + 4 > pixels.len() {
+            return;
+        }
+        for b in &mut pixels[px..px + 4] {
+            *b = (f64::from(*b) * c).round() as u8;
+        }
+    };
     for y in h - r..h {
-        let dy = (h - 1 - y) as f64 + 0.5;
-        let inset = r as f64
-            - (r as f64 * r as f64 - (r as f64 - dy) * (r as f64 - dy))
-                .max(0.0)
-                .sqrt();
-        let n = inset.round() as usize;
-        for x in 0..n.min(w) {
-            if let Some(px) = pixels.get_mut((origin.1 + y) * stride + (origin.0 + x) * 4 + 3) {
-                *px = 0;
-            }
+        for x in 0..r.min(w) {
+            cover(pixels, x, y);
         }
-        for x in w.saturating_sub(n)..w {
-            if let Some(px) = pixels.get_mut((origin.1 + y) * stride + (origin.0 + x) * 4 + 3) {
-                *px = 0;
-            }
+        for x in w.saturating_sub(r)..w {
+            cover(pixels, x, y);
         }
+    }
+}
+
+/// The debug invariant of every ARGB8888 buffer the bridge composes itself
+/// (the masked content, the header, the shadow, the letterbox, the cursor):
+/// wl_shm ARGB8888 is *premultiplied* — each of r, g, b is at most the alpha
+/// (the bytes are b, g, r, a). A straight-alpha byte is what the compositor
+/// adds to the wallpaper as a colour of its own. Release builds skip the
+/// scan.
+pub fn debug_assert_premultiplied(pixels: &[u8]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    for (i, px) in pixels.chunks_exact(4).enumerate() {
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        debug_assert!(
+            r <= a && g <= a && b <= a,
+            "pixel {i} not premultiplied: r {r}, g {g}, b {b} over a {a}"
+        );
     }
 }
 
@@ -1422,13 +1465,123 @@ mod tests {
     }
 
     #[test]
-    fn opaque_and_corners() {
-        let mut px = vec![0xffu8; 10 * 5 * 4];
-        // rounded bottom corners clear exactly the outside pixels
-        round_bottom(&mut px, 10, 5, 40, (0, 0), 2.0);
-        assert_eq!(px[(4 * 40) + 3], 0, "bottom-left corner");
-        assert_eq!(px[(4 * 40) + 9 * 4 + 3], 0, "bottom-right corner");
-        assert_eq!(px[(4 * 40) + 5 * 4 + 3], 0xff, "middle bottom");
+    fn round_bottom_scales_whole_pixels_by_the_coverage() {
+        let mut px = vec![0xffu8; 10 * 6 * 4];
+        // the bottom corners take the rounded shape's coverage: outside it
+        // every byte is 0 (not the colour over a zero alpha, which the
+        // compositor adds to the wallpaper), a partly covered pixel scales
+        // all four bytes together, an inside one keeps them
+        round_bottom(&mut px, 10, 6, 40, (0, 0), 3.0);
+        let at =
+            |x: usize, y: usize| -> [u8; 4] { px[(y * 40) + x * 4..][..4].try_into().unwrap() };
+        assert_eq!(at(0, 5), [0, 0, 0, 0], "bottom-left corner, coverage 0");
+        assert_eq!(at(9, 5), [0, 0, 0, 0], "bottom-right corner, coverage 0");
+        assert_eq!(at(5, 5), [0xff; 4], "middle bottom, coverage 1");
+        assert_eq!(at(1, 4), [0xff; 4], "inside the corner, coverage 1");
+        for (x, y) in [(0usize, 4usize), (1usize, 5usize)] {
+            let px = at(x, y);
+            assert!(
+                0 < px[0] && px[0] < 0xff,
+                "({x},{y}) is partly covered: {px:?}"
+            );
+            assert_eq!(
+                &px[1..],
+                &px[..3],
+                "({x},{y}) all four bytes scale together"
+            );
+        }
+    }
+
+    /// 1000 random client frames through the masking (`arrange_content`),
+    /// each depth and buffer scale: the buffer the bridge composes stays
+    /// premultiplied (no channel over the alpha), and a corner pixel the
+    /// shape does not cover at all is exactly nothing, all four bytes.
+    #[test]
+    fn arranged_content_is_premultiplied_at_every_depth_and_scale() {
+        let radius = Metrics::adwaita(50, false).radius;
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for _ in 0..1000 {
+            for depth in [24u8, 32] {
+                for s in [1u32, 2] {
+                    // the framed surface box in X pixels: the content plus
+                    // the margin on three sides and the header above, the
+                    // radius in X pixels too
+                    let r = (radius * f64::from(s)) as usize;
+                    let m = usize::try_from(RESIZE_MARGIN).unwrap_or(0) * s as usize;
+                    let hh = usize::try_from(HEADER_HEIGHT).unwrap_or(0) * s as usize;
+                    let cw = (2 * r + 1 + (next() % 24) as usize) as u16;
+                    let ch = (r + 1 + (next() % 24) as usize) as u16;
+                    let sw = usize::from(cw) + 2 * m;
+                    let sh = usize::from(ch) + hh + m;
+                    let (sstride, cstride) = (sw * 4, usize::from(cw) * 4);
+                    let base = (hh * sw + m) * 4;
+                    let mut buf = vec![0u8; sstride * sh];
+                    // the client's frame as GetImage writes it: packed rows
+                    // at `base`. Depth 32 is premultiplied; depth 24 can be
+                    // anything (its fourth byte is the server's padding,
+                    // which arrange_content makes opaque)
+                    for px in buf[base..base + usize::from(ch) * cstride].chunks_exact_mut(4) {
+                        if depth == 32 {
+                            let a = (next() % 256) as u8;
+                            px[3] = a;
+                            for b in &mut px[..3] {
+                                *b = (next() % (u64::from(a) + 1)) as u8;
+                            }
+                        } else {
+                            for b in px.iter_mut() {
+                                *b = (next() % 256) as u8;
+                            }
+                        }
+                    }
+                    arrange_content(
+                        &mut buf,
+                        base,
+                        sw as u16,
+                        (cw, ch),
+                        m as u16,
+                        depth != 32,
+                        radius * f64::from(s),
+                    );
+                    for (i, px) in buf.chunks_exact(4).enumerate() {
+                        assert!(
+                            px[0] <= px[3] && px[1] <= px[3] && px[2] <= px[3],
+                            "depth {depth}, S {s}, {cw}x{ch}: pixel {i} not premultiplied: {px:?}"
+                        );
+                    }
+                    // a corner pixel fully outside the shape is exactly
+                    // nothing, all four bytes
+                    let bottom = hh + usize::from(ch) - 1;
+                    for cx in [m, m + usize::from(cw) - 1] {
+                        let px = &buf[(bottom * sw + cx) * 4..][..4];
+                        assert_eq!(px, [0, 0, 0, 0], "depth {depth}, S {s}, corner at x {cx}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_premultiplied_invariant_holds_on_valid_buffers() {
+        debug_assert_premultiplied(&[]);
+        debug_assert_premultiplied(&[0, 0, 0, 0]);
+        // b, g, r at most the alpha (b, g, r, a byte order)
+        debug_assert_premultiplied(&[0x10, 0x20, 0x40, 0x80]);
+        debug_assert_premultiplied(&[0xff, 0xff, 0xff, 0xff]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn the_premultiplied_invariant_rejects_straight_alpha() {
+        // r 0x40 over a 0x10: what a corner cut that zeroed only the alpha
+        // byte left behind
+        debug_assert_premultiplied(&[0x10, 0x20, 0x40, 0x10]);
     }
 
     fn shadow_alpha(px: &[u8], stride: usize, x: usize, y: usize) -> u8 {
@@ -1529,6 +1682,29 @@ mod tests {
             "title ends at row {}",
             dark.last().unwrap()
         );
+    }
+
+    #[test]
+    fn header_repaints_are_byte_identical() {
+        let Ok(p) = Painter::load(false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        let (w, h, stride) = (720u16, 46u16, 720usize * 4);
+        let mut px = vec![0u8; stride * usize::from(h)];
+        let st = HeaderState {
+            title: "xterm".into(),
+            ..HeaderState::default()
+        };
+        p.paint(&mut px, w, h, stride, &st);
+        let first = px.clone();
+        // the header buffers are reused: a repaint of the same state must
+        // not read the previous paint, or the SOURCE fill and the OVER
+        // strokes, buttons and text blend with it and the partly covered
+        // top corners drift toward opaque
+        for n in 1..10 {
+            p.paint(&mut px, w, h, stride, &st);
+            assert_eq!(px, first, "repaint {n} differs from the first paint");
+        }
     }
 
     #[test]

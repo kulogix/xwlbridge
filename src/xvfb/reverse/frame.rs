@@ -350,6 +350,9 @@ impl State {
         // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`.
         let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
         painter.paint(pixels, width, height, b.stride, &c.state);
+        // the header the bridge painted must stay premultiplied
+        // (wl_shm ARGB8888: r, g, b at most the alpha)
+        decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
         // the logical header size (width / S, header px)
         let lw = logical_x(i32::from(width), 1, scale).0;
         if let Some(v) = c.viewport.as_ref() {
@@ -440,6 +443,9 @@ impl State {
         // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`.
         let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
         decor::paint_shadow(pixels, width, height, b.stride, c.state.active, radius);
+        // the shadow the bridge painted must stay premultiplied
+        // (wl_shm ARGB8888: r, g, b at most the alpha)
+        decor::debug_assert_premultiplied(&pixels[..b.stride * usize::from(b.height)]);
         c.shadow_surface.attach(Some(&b.buffers[i]), 0, 0);
         c.shadow_surface
             .damage_buffer(0, 0, i32::from(width), i32::from(height));
@@ -686,6 +692,10 @@ impl State {
             return Err(e.into());
         }
         let (bw, bh) = (b.width, b.height);
+        // the composed letterbox is checked against the premultiplied
+        // invariant only for a depth-32 game's ARGB buffer: a depth-24
+        // frame's fourth byte is the X server's padding, not alpha
+        let depth = s.depth;
         // The game's frame goes either through the CPU composition (the
         // measured fallback) or to the compositor on a scaled subsurface.
         // HiDPI: the emulated mode and its letterbox are X pixels; the
@@ -751,6 +761,11 @@ impl State {
                                 out[di..di + 4].copy_from_slice(&game[si..si + 4]);
                             }
                         }
+                    }
+                    // a depth-32 game's letterbox must stay premultiplied
+                    // (wl_shm ARGB8888: r, g, b at most the alpha)
+                    if depth == 32 {
+                        decor::debug_assert_premultiplied(out);
                     }
                     let Some(j) = (0..2).find(|&j| !busy[j]) else {
                         return Ok(()); // the compositor holds both; repaint on release
@@ -828,6 +843,9 @@ impl State {
                 s.depth != 32,
                 radius,
             );
+            // the buffer the bridge composed must stay premultiplied
+            // (wl_shm ARGB8888: r, g, b at most the alpha)
+            decor::debug_assert_premultiplied(&pixels[b.frame * i..][..b.frame]);
             // The window geometry is the whole surface box, with this buffer
             // (the chrome takes input there; while maximised/fullscreen
             // `s.frame` is NONE and the other branch shows the content).

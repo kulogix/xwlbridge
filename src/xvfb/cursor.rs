@@ -215,6 +215,7 @@ impl CursorSync {
         if width == 0 || height == 0 || image.len() < usize::from(width) * usize::from(height) {
             return Err("bad sprite size".into());
         }
+        debug_assert_premultiplied(&image[..usize::from(width) * usize::from(height)]);
         let argb = &self.argb;
         let pix = conn.generate_id()?;
         conn.create_pixmap(32, pix, self.root, width, height)?;
@@ -280,6 +281,18 @@ fn argb_bytes(image: &[u32], big_endian: bool) -> Vec<u8> {
         .collect()
 }
 
+/// Debug-only: the sprite reaches this premultiplied (the desktop sends 0xAARRGGBB, each of r, g, b at
+/// most the alpha — a straight byte would show its colour over transparent pixels). The one invariant
+/// every buffer the bridge composes keeps (`decor::debug_assert_premultiplied`), on the sprite's bytes in
+/// the same b, g, r, a order.
+fn debug_assert_premultiplied(image: &[u32]) {
+    if !cfg!(debug_assertions) {
+        return;
+    }
+    let px: Vec<u8> = image.iter().flat_map(|p| p.to_le_bytes()).collect();
+    super::decor::debug_assert_premultiplied(&px);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +322,21 @@ mod tests {
             argb_bytes(&[0x8040_2010], true),
             vec![0x80, 0x40, 0x20, 0x10]
         );
+    }
+
+    #[test]
+    fn a_premultiplied_sprite_passes_the_invariant() {
+        debug_assert_premultiplied(&[]);
+        // b, g, r at most the alpha; a fully transparent pixel is nothing
+        debug_assert_premultiplied(&[0, 0x8040_2010]);
+        debug_assert_premultiplied(&[0xffff_ffff]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn a_straight_alpha_sprite_trips_the_invariant() {
+        // r 0x40 over a 0x10: a sprite the backend passed through unmixed
+        debug_assert_premultiplied(&[0x1040_2010]);
     }
 }

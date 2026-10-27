@@ -7,7 +7,8 @@
 //! - A 24- or 32-bit icon is opaque: its alpha is 255 everywhere (a 32-bit icon's fourth byte is not an
 //!   alpha channel in the X protocol, and the tray's background does not show through an opaque icon);
 //! - an icon with an alpha channel (a 32-bit ARGB visual, which is how GTK's and Qt's tray icons are drawn:
-//!   they clear themselves to transparent) keeps it;
+//!   they clear themselves to transparent) keeps it, un-premultiplied: the icon window holds premultiplied
+//!   ARGB (X's ARGB32), the StatusNotifierItem field is read as straight alpha;
 //! - a 1-bit icon (a bitmap the app draws into) draws in the foreground colour on a transparent background:
 //!   its zero bits are "nothing drawn", not black.
 //!
@@ -58,7 +59,19 @@ impl Image {
                 }
                 for p in self.data.chunks_exact(4).take(w * h) {
                     let a = if self.depth == 32 { p[3] } else { 255 };
-                    out.extend_from_slice(&[a, p[2], p[1], p[0]]);
+                    // a 32-bit icon window holds premultiplied ARGB (X's ARGB32); the
+                    // StatusNotifierItem field is read as straight alpha, so the colour
+                    // comes back out of the alpha (a 24-bit icon is opaque already)
+                    let (r, g, b) = if self.depth == 32 {
+                        (
+                            straight_alpha(p[2], a),
+                            straight_alpha(p[1], a),
+                            straight_alpha(p[0], a),
+                        )
+                    } else {
+                        (p[2], p[1], p[0])
+                    };
+                    out.extend_from_slice(&[a, r, g, b]);
                 }
             }
             _ => return None,
@@ -71,6 +84,16 @@ impl Image {
 /// black square).
 pub fn pixmaps(image: Option<&Image>, foreground: [u8; 3]) -> Vec<Pixmap> {
     image.and_then(|i| i.argb(foreground)).into_iter().collect()
+}
+
+/// The straight-alpha colour byte behind a premultiplied one: `c * 255 / a`, rounded; a fully transparent
+/// pixel has no colour at all (0), and a colour byte over its own alpha (a client that never premultiplied)
+/// stays within 255.
+fn straight_alpha(c: u8, a: u8) -> u8 {
+    if a == 0 {
+        return 0;
+    }
+    ((u16::from(c) * 255 + u16::from(a) / 2) / u16::from(a)).min(255) as u8
 }
 
 #[cfg(test)]
@@ -92,14 +115,43 @@ mod tests {
     }
 
     #[test]
-    fn a_32_bit_icon_keeps_its_alpha() {
+    fn a_32_bit_icon_goes_out_straight_alpha() {
         let img = Image {
             width: 1,
             height: 1,
             depth: 32,
             data: vec![0x10, 0x20, 0x30, 0x80],
         };
-        assert_eq!(img.argb([0; 3]).unwrap().2, vec![0x80, 0x30, 0x20, 0x10]);
+        // premultiplied r 0x30 over a 0x80 is straight r 0x60 (0x30 * 255 / 0x80), g 0x20 -> 0x40,
+        // b 0x10 -> 0x20
+        assert_eq!(img.argb([0; 3]).unwrap().2, vec![0x80, 0x60, 0x40, 0x20]);
+    }
+
+    #[test]
+    fn a_premultiplied_icon_is_un_premultiplied() {
+        // premultiplied (64, 0, 0, 128) is straight (128, 0, 0, 128) +-1
+        let img = Image {
+            width: 1,
+            height: 1,
+            depth: 32,
+            data: vec![0, 0, 64, 128],
+        };
+        let (_, _, px) = img.argb([0; 3]).unwrap();
+        assert_eq!(px[0], 128, "alpha");
+        assert!((127..=129).contains(&px[1]), "straight r {}", px[1]);
+        assert_eq!(px[2], 0, "g");
+        assert_eq!(px[3], 0, "b");
+    }
+
+    #[test]
+    fn a_transparent_icon_pixel_is_nothing() {
+        let img = Image {
+            width: 1,
+            height: 1,
+            depth: 32,
+            data: vec![0x11, 0x22, 0x33, 0],
+        };
+        assert_eq!(img.argb([0; 3]).unwrap().2, vec![0, 0, 0, 0]);
     }
 
     #[test]
