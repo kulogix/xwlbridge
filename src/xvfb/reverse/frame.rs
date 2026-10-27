@@ -95,6 +95,29 @@ fn request_feedback(
     presentation.feedback(surface, qh, FeedbackMark { window: w, at_ns });
 }
 
+/// Where a framed window's content goes in one of its X-pixel surface
+/// buffers: the offset of its first pixel (`arrange_content`'s `base`,
+/// before the offset of the second buffer of the pair), the damage
+/// rectangle in buffer coordinates, and the frame's margin and header in X
+/// pixels (`arrange_content`'s margin, the surface box).  `FrameGeom` is
+/// logical (decor.rs) and the buffer is in X pixels, so the frame is
+/// converted once here (`frame_x`); the pointer subtracts the *logical*
+/// origin (pointer.rs) and stays logical, which the shown buffer matches:
+/// its X pixel at `(margin*S, header*S)` is the surface point
+/// `(margin, header)`.
+fn content_placement(
+    frame: decor::FrameGeom,
+    content: (u16, u16),
+    scale: u32,
+) -> (usize, (i32, i32, i32, i32), (i32, i32)) {
+    let fx = frame_x(frame, scale);
+    let (ox, oy) = fx.content_origin();
+    let sw = usize::from(fx.surface_size(content).0);
+    let base = (oy as usize * sw + ox as usize) * 4;
+    let damage = (ox, oy, i32::from(content.0), i32::from(content.1));
+    (base, damage, (fx.margin.max(0), fx.header.max(0)))
+}
+
 /// The header's or the shadow's pixels: their own memfd and two wl_shm
 /// buffers, painted only when the title/focus/size changes (never per frame).
 pub(super) struct HeaderBuffers {
@@ -629,9 +652,16 @@ impl State {
         let s = self.windows.get_mut(&w).expect("checked");
         let b = s.buffers.as_mut().expect("checked");
         s.dirty = false;
-        let (ox, oy) = s.frame.content_origin();
         let (cw, ch) = (s.width, s.height);
-        let base = (b.frame * i) + ((oy as usize) * (b.width as usize) + (ox as usize)) * 4;
+        // `FrameGeom` is logical (decor.rs) and the buffer is in X pixels:
+        // the frame becomes X pixels once here (`content_placement`), for
+        // the content origin of the GetImage below, `arrange_content`'s
+        // margin and the damage rectangle.  The pointer path keeps the
+        // logical frame (pointer.rs), which the shown buffer matches.
+        let (_, damage, (mx, mh)) = content_placement(s.frame, (cw, ch), scale as u32);
+        // the offset at the stride of the buffer actually attached
+        let base =
+            (b.frame * i) + ((damage.1 as usize) * (b.width as usize) + (damage.0 as usize)) * 4;
         let reply = shm::get_image(
             &self.x,
             source,
@@ -782,10 +812,9 @@ impl State {
                 }
             }
         } else if s.frame.is_framed() {
-            // `FrameGeom` is logical (decor.rs): its margin and radius become
-            // X pixels once here, for the X-sized buffer.
-            let (mx, mh) = (s.frame.margin.max(0), s.frame.header.max(0));
-            let (mx, mh) = (mx * scale, mh * scale);
+            // the frame is X pixels here (`content_placement` above), like
+            // the buffer and the radius: `arrange_content` clears the
+            // margins around the content in buffer pixels.
             let radius =
                 self.decor.as_ref().map_or(12.0, |p| p.metrics().radius) * f64::from(scale);
             // SAFETY: `map` is the mmap of `len` bytes made above.
@@ -814,7 +843,7 @@ impl State {
             };
             attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
             s.surface
-                .damage_buffer(ox, oy, i32::from(cw), i32::from(ch));
+                .damage_buffer(damage.0, damage.1, damage.2, damage.3);
         } else {
             // unframed, maximised, fullscreen, a popup, or the -showscreen
             // window: that one keeps its viewport in its role (`rescale` sets
@@ -1031,4 +1060,155 @@ fn shadow_buffers(
         map: map.cast::<u8>(),
         len: len * 2,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame path's placement (try_paint's GetImage, `arrange_content`
+    /// and the damage rectangle): the buffer is the surface box in X pixels,
+    /// so the content's first pixel sits at `(margin*S, header*S)` — the
+    /// X-pixel frame (`frame_x`), not the logical one.  `FrameGeom` is
+    /// logical (decor.rs); with the logical origin in the X-pixel buffer the
+    /// content hid its top band under the header and left a see-through
+    /// band at the bottom at S >= 2.  At S = 1 both origins are the same.
+    #[test]
+    fn content_is_painted_at_the_x_pixel_frame_origin() {
+        let content = (32u16, 24u16); // the X window, X pixels
+        for s in [1u32, 2, 3] {
+            let (sw, sh) = surface_x(decor::FrameGeom::ADWAITA, content, s);
+            let (base, damage, (mx, mh)) = content_placement(decor::FrameGeom::ADWAITA, content, s);
+            let (ox, oy) = (mx as usize, mh as usize);
+            // the X-pixel frame, stated outright (not taken from the code under test)
+            let want = (
+                (decor::RESIZE_MARGIN as u32 * s) as usize,
+                (decor::HEADER_HEIGHT as u32 * s) as usize,
+            );
+            assert_eq!(
+                (ox, oy),
+                want,
+                "S = {s}: the content origin is (margin*S, header*S)"
+            );
+            assert_eq!(
+                base,
+                (oy * usize::from(sw) + ox) * 4,
+                "S = {s}: the content's first pixel's offset"
+            );
+            // the damage rectangle is in buffer (X) pixels
+            assert_eq!(
+                damage,
+                (
+                    ox as i32,
+                    oy as i32,
+                    i32::from(content.0),
+                    i32::from(content.1)
+                ),
+                "S = {s}: damage"
+            );
+            // the buffer as try_paint makes it: the GetImage writes the
+            // packed content at `base` (rows of the content's width), then
+            // `arrange_content` lays it out at the surface stride
+            let mut buf = vec![0u8; usize::from(sw) * usize::from(sh) * 4];
+            for y in 0..usize::from(content.1) {
+                for x in 0..usize::from(content.0) {
+                    let px = &mut buf[base + (y * usize::from(content.0) + x) * 4..][..4];
+                    px.copy_from_slice(&[x as u8, y as u8, 7, 0xff]);
+                }
+            }
+            decor::arrange_content(&mut buf, base, sw, content, mx as u16, false, 0.0);
+            let at = |x: usize, y: usize| -> [u8; 4] {
+                buf[(y * usize::from(sw) + x) * 4..][..4]
+                    .try_into()
+                    .unwrap()
+            };
+            assert_eq!(
+                at(ox, oy),
+                [0, 0, 7, 0xff],
+                "S = {s}: the content's first pixel at (margin*S, header*S)"
+            );
+            assert_eq!(
+                at(ox + 31, oy + 23),
+                [31, 23, 7, 0xff],
+                "S = {s}: the content's last pixel"
+            );
+            // the header band above the content belongs to the header's own
+            // subsurface: transparent here (it was never written)
+            for y in 0..oy {
+                assert!(
+                    buf[y * usize::from(sw) * 4..][..usize::from(sw) * 4]
+                        .iter()
+                        .all(|&b| b == 0),
+                    "S = {s}: header row {y}"
+                );
+            }
+            // the side margins of every content row are transparent
+            for y in oy..oy + usize::from(content.1) {
+                let row = y * usize::from(sw) * 4;
+                assert!(
+                    buf[row..row + ox * 4].iter().all(|&b| b == 0)
+                        && buf[row + (ox + usize::from(content.0)) * 4..row + usize::from(sw) * 4]
+                            .iter()
+                            .all(|&b| b == 0),
+                    "S = {s}: side margins of row {y}"
+                );
+            }
+            // the rows under the content (the bottom margin) are never
+            // written: with the logical origin they stayed see-through
+            for y in oy + usize::from(content.1)..usize::from(sh) {
+                assert!(
+                    buf[y * usize::from(sw) * 4..][..usize::from(sw) * 4]
+                        .iter()
+                        .all(|&b| b == 0),
+                    "S = {s}: bottom margin row {y}"
+                );
+            }
+        }
+    }
+
+    /// A click at the visible centre of the content maps to the X point the
+    /// paint put there.  The pointer subtracts the *logical* content origin
+    /// (pointer.rs) and ends in X pixels times S (`motion`: `to_desk` keeps
+    /// the desktop point logical, `root_position` scales it); the paint
+    /// draws the content at the X-pixel origin (`frame_x`,
+    /// `content_placement`), shown at the surface point X / S.  Both agree
+    /// within 1 X px at every S; with the logical origin in the X-pixel
+    /// buffer the click landed S-1 header heights above its target.
+    #[test]
+    fn pointer_and_paint_use_the_same_content_origin() {
+        let content = (101u16, 61u16); // the X window, X pixels (odd: the centre rounds)
+        for s in [1u32, 2, 3] {
+            let (_, damage, _) = content_placement(decor::FrameGeom::ADWAITA, content, s);
+            let (ox, oy) = (damage.0, damage.1); // the paint's X-pixel origin
+            assert_eq!(
+                (ox, oy),
+                (
+                    decor::RESIZE_MARGIN * s as i32,
+                    decor::HEADER_HEIGHT * s as i32
+                ),
+                "S = {s}: the paint's origin is the X-pixel frame's"
+            );
+            let (oxl, oyl) = decor::FrameGeom::ADWAITA.content_origin();
+            // the click: the content's visible centre on the surface (the
+            // content is content / S logical, from the logical origin)
+            let click = (
+                f64::from(oxl) + f64::from(content.0) / (2.0 * f64::from(s)),
+                f64::from(oyl) + f64::from(content.1) / (2.0 * f64::from(s)),
+            );
+            // the pointer's X point for it (the window's own origin cancels)
+            let at = (
+                ((click.0 - f64::from(oxl)) * f64::from(s)).round(),
+                ((click.1 - f64::from(oyl)) * f64::from(s)).round(),
+            );
+            // the X point the paint shows under that surface point
+            let under = (
+                (click.0 * f64::from(s) - f64::from(ox)).round(),
+                (click.1 * f64::from(s) - f64::from(oy)).round(),
+            );
+            assert!(
+                (at.0 - under.0).abs() <= 1.0 && (at.1 - under.1).abs() <= 1.0,
+                "S = {s}: the click at {click:?} maps to {at:?}, but the paint shows {under:?} there"
+            );
+        }
+    }
 }
