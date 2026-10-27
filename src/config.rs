@@ -43,7 +43,7 @@ define_config! {
         nodecorations: bool = flag,
         /// with -showwindows: use this GNOME button layout (e.g. ":minimize,maximize,close") instead of the desktop's live button-layout setting
         windowbuttons: Option<String> = value("layout"),
-        /// with -showwindows: HiDPI/mixed-DPI scaling on (the default): the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), apps learn S through RandR/Xft.dpi/XSETTINGS, and each shown surface is scaled to its logical size; -nohidpi keeps the old behaviour (X pixels = logical pixels, scaled layouts turn the sync off)
+        /// with -showwindows: HiDPI/mixed-DPI scaling on (the default): the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), apps learn S through RandR/Xft.dpi/XSETTINGS, and each shown surface is scaled to its logical size; -nohidpi keeps the old behaviour (X pixels = logical pixels; on a scaled layout window positions and sizes are not synced, window state still is)
         hidpi: bool = noflag,
         /// let clients change the resolution (RealVNC also needs the dynres hook); on GNOME, one of the monitor's own modes, temporarily: the layout it replaced comes back once the viewers have gone and at exit
         dynres: bool = flag,
@@ -547,5 +547,42 @@ mod tests {
         assert_eq!(c.backend, BackendType::Gnome);
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(c.command, ["cmd", "-engine"].map(std::ffi::OsString::from));
+    }
+
+    /// HiDPI off on a scaled desktop keeps only the geometry sync off: window state still follows the desktop
+    /// (`xvfb::winsync::Reach`, tested there). The texts that tell the user so must not say that the whole
+    /// window sync goes off: the -help line, the settings file the package installs and docs/hidpi.md.
+    #[test]
+    fn the_hidpi_off_texts_say_that_only_positions_and_sizes_stop_syncing() {
+        let help = Config::help("xwlbridge");
+        let line = help
+            .lines()
+            .find(|l| l.starts_with("-hidpi") || l.starts_with("-nohidpi"))
+            .expect("a -hidpi line");
+        let conf = include_str!("../packaging/xwlbridge.conf");
+        let conf = &conf[conf.find("# HiDPI").expect("the hidpi setting")..];
+        let conf = &conf[..conf.find("hidpi=").unwrap()];
+        let doc = include_str!("../docs/hidpi.md");
+        let doc = &doc[doc
+            .find("With HiDPI off")
+            .expect("the opting-out paragraph")..];
+        let doc = &doc[..doc.find("\n\n").unwrap()];
+        for (what, text) in [
+            ("-help", line),
+            ("xwlbridge.conf", conf),
+            ("docs/hidpi.md", doc),
+        ] {
+            let text = text.replace("\n# ", " ").replace('\n', " ").to_lowercase();
+            assert!(
+                text.contains("window state") && text.contains("still"),
+                "{what}: {text}"
+            );
+            assert!(
+                !text.contains("turn the sync off")
+                    && !text.contains("turns the window sync off")
+                    && !text.contains("keeps the window sync off"),
+                "{what}: {text}"
+            );
+        }
     }
 }

@@ -14,6 +14,15 @@
 #   keymap_probe.py xev FILE            xev's KeyPress events in FILE, one per line as
 #                                       "state keycode keysym name lookup", lookup being what XmbLookupString
 #                                       gave (or "-" for nothing, a dead key's press).
+#   keymap_probe.py proxy FIFO READY    on $DISPLAY (the bridge's, with -reverseinput): types as the desktop-side
+#                                       proxy (tools/x11-a11y-proxy) does. It makes the bridge's reverse master its
+#                                       own ClientPointer and, at its CreateNotify, every new top-level's client's
+#                                       too; creates READY, then runs the lines written to FIFO:
+#                                         focus TITLE         XISetFocus on the reverse keyboard for that window
+#                                         key CODE[+CODE...]  XTest through the reverse master: evdev CODE + 8,
+#                                                             pressed in order, released in reverse
+#                                         sleep SECS | mark FILE | quit
+#   keymap_probe.py keysym FILE KEY     the first keysym of key <KEY> (e.g. AB01) in an xkbcomp dump FILE.
 import os
 import re
 import sys
@@ -84,6 +93,115 @@ def gtk(title, out):
     Gtk.main()
 
 
+def proxy(fifo, ready):
+    import select
+    from Xlib import X, display as xdisplay
+    from Xlib.ext import xinput, xtest
+    from Xlib.protocol import rq
+
+    class SetClientPointer(rq.Request):
+        _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(44), rq.RequestLength(),
+                             rq.Card32('window'), rq.Card16('deviceid'), rq.Pad(2))
+
+    class SetFocus(rq.Request):
+        _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(49), rq.RequestLength(),
+                             rq.Card32('focus'), rq.Card32('time'), rq.Card16('deviceid'), rq.Pad(2))
+
+    d = xdisplay.Display()
+    xi = d.display.get_extension_major('XInputExtension')
+    xinput.XIQueryVersion(display=d.display, opcode=xi, major_version=2, minor_version=2)
+    devs = {(i.name.decode() if isinstance(i.name, bytes) else i.name): i.deviceid
+            for i in d.xinput_query_device(xinput.AllDevices).devices}
+    ptr, kbd = devs['xwlbridge-reverse pointer'], devs['xwlbridge-reverse keyboard']
+    root = d.screen().root
+    root.change_attributes(event_mask=X.SubstructureNotifyMask)
+    SetClientPointer(display=d.display, opcode=xi, window=0, deviceid=ptr)
+    d.sync()
+    print(f'proxy: reverse pointer {ptr}, keyboard {kbd}', flush=True)
+
+    def title(w):
+        for prop in (d.intern_atom('_NET_WM_NAME'), d.intern_atom('WM_NAME')):
+            try:
+                v = w.get_full_property(prop, X.AnyPropertyType)
+            except Exception:
+                v = None
+            if v and v.value:
+                return v.value.decode() if isinstance(v.value, bytes) else str(v.value)
+        return ''
+
+    def find(name, w=None):
+        w = w or root
+        for c in w.query_tree().children:
+            if title(c) == name:
+                return c
+            hit = find(name, c)
+            if hit:
+                return hit
+        return None
+
+    def events():
+        while d.pending_events():
+            ev = d.next_event()
+            # as the proxy: a new top-level's client gets the reverse master as its ClientPointer before it maps
+            if ev.type == X.CreateNotify and ev.parent.id == root.id and not ev.override:
+                SetClientPointer(display=d.display, opcode=xi, window=ev.window.id, deviceid=ptr)
+                d.flush()
+                print(f'proxy: adopted the client of {ev.window.id:#x}', flush=True)
+
+    open(ready, 'w').close()
+    with open(fifo) as f:
+        buf = ''
+        while True:
+            r, _, _ = select.select([d.fileno(), f], [], [], 0.2)
+            events()
+            if f not in r:
+                continue
+            chunk = os.read(f.fileno(), 4096).decode()
+            if not chunk:
+                break
+            buf += chunk
+            while '\n' in buf:
+                line, buf = buf.split('\n', 1)
+                words = line.split()
+                if not words:
+                    continue
+                if words[0] == 'focus':
+                    w = find(' '.join(words[1:]))
+                    if w is None:
+                        print(f'proxy: no window {words[1:]}', flush=True)
+                        continue
+                    SetFocus(display=d.display, opcode=xi, focus=w.id, time=X.CurrentTime, deviceid=kbd)
+                    d.sync()
+                    print(f'proxy: focused {w.id:#x}', flush=True)
+                elif words[0] == 'key':
+                    codes = [int(c) + 8 for c in words[1].split('+')]
+                    for c in codes:
+                        xtest.fake_input(d, X.KeyPress, c)
+                        d.sync()
+                        time.sleep(0.03)
+                    for c in reversed(codes):
+                        xtest.fake_input(d, X.KeyRelease, c)
+                        d.sync()
+                        time.sleep(0.03)
+                    time.sleep(0.05)
+                elif words[0] == 'sleep':
+                    time.sleep(float(words[1]))
+                elif words[0] == 'mark':
+                    open(words[1], 'w').close()
+                elif words[0] == 'quit':
+                    return
+                events()
+
+
+def keysym(path, key):
+    text = open(path, encoding='utf-8', errors='replace').read()
+    m = re.search(r'key <' + re.escape(key) + r'>\s*\{(.*?)\};', text, re.S)
+    # its first group's list: symbols[Group1]= [...], or the bare [...] of a key with one group (not type[...])
+    syms = m and (re.search(r'symbols\[Group1\]\s*=\s*\[\s*([^],\s]+)', m.group(1))
+                  or re.search(r'(?<![A-Za-z_])\[\s*([^],\s]+)', m.group(1)))
+    print(syms.group(1) if syms else '-')
+
+
 PRESS = re.compile(r'KeyPress event.*?state (0x[0-9a-f]+), keycode (\d+) \(keysym (0x[0-9a-f]+), ([^)]*)\)'
                    r'.*?XmbLookupString gives (\d+) bytes: (?:\([0-9a-f ]*\) "(.*?)")?\n', re.S)
 
@@ -103,5 +221,9 @@ if __name__ == '__main__':
         gtk(sys.argv[2], sys.argv[3])
     elif cmd == 'xev':
         xev(sys.argv[2])
+    elif cmd == 'proxy':
+        proxy(sys.argv[2], sys.argv[3])
+    elif cmd == 'keysym':
+        keysym(sys.argv[2], sys.argv[3])
     else:
         sys.exit(f'keymap_probe: unknown command {cmd!r}')

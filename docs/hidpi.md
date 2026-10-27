@@ -169,8 +169,10 @@ xwlbridge-ctl config set hidpi on             # back on
 XWLBRIDGE_HIDPI=off xwlbridge ...             # environment
 ```
 
-With HiDPI off, X pixels are GNOME logical pixels again and a scaled desktop
-keeps the window sync off (as in 0.2.0); the log says which monitor is scaled.
+With HiDPI off, X pixels are GNOME logical pixels again, and a scaled desktop
+keeps the geometry sync off: window positions and sizes, the stacking order and
+the work area keep the 0.2.0 behaviour. Window state (keep-above, attention,
+activation) still follows the desktop. The log says which monitor is scaled.
 
 ## Troubleshooting
 

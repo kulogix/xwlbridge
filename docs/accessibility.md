@@ -87,6 +87,7 @@ The engine's core pointer and keyboard carry the display clients' input (VNC vie
 - The agent creates an XInput2 master device `xwlbridge-reverse` (pointer and keyboard, each with an XTest slave).
 - The input shield stays down. Instead the agent holds an XInput2 grab of the core pointer. It focuses the core keyboard on an input-only window of its own, re-asserted every 500 ms. The core devices still reach no X window.
 - Raw events from the reverse master are never forwarded to the desktop, because they are the desktop's own input coming back. `XWLBRIDGE_REVERSE_ECHO=1` turns that off for testing.
+- The reverse master's keyboards get the core keyboard's keymap (the desktop's active input source), and get it again whenever the desktop's changes. An app the proxy types into reads its keys with the reverse master's keymap, so the person's keys give the characters of the desktop's layout (AltGr, umlauts, dead keys), as on GNOME's own Xwayland. With `-showwindows` the bridge loads the desktop's whole keymap there instead ([no-split.md](no-split.md)).
 
 A client drives it by making the reverse master its ClientPointer (XISetClientPointer with window None) and using core XTest. It focuses an app's window with XISetFocus on the reverse keyboard. The engine needs Composite (Xvfb and TigerVNC's Xvnc have it). Otherwise the shield stays and a warning is logged.
 

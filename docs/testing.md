@@ -70,7 +70,12 @@ inside your own desktop session). Besides the window extension's (see [extension
   keycode, keysym, composed text) and the entry's text must equal Xwayland's, for the y/z or a/q swap, AltGr,
   umlauts and accented letters, and dead keys. The reverse keyboards must hold the desktop's keymap and the core
   keyboard the active layout alone; the same keymap sent again is not loaded again, and a change of input source
-  reaches a running `xev` and GTK entry (20 checks).
+  reaches a running `xev` and GTK entry (20 checks). `REVERSEINPUT=1` runs the bridge with `-reverseinput` instead,
+  and B's keys come as the accessibility proxy types them (XTest through the reverse master, the client on that
+  master): they must equal R's too (18 checks). `SHELL_EXTERNAL=1` uses a gnome-shell in another container, for
+  GNOME 46, whose keymaps name no components (its libxkbcommon 1.6 writes "(unnamed)") and so reach the X server
+  only as their text; without an Xwayland there, B is checked against the layout's own keysyms and text (15 checks;
+  13 with `REVERSEINPUT=1`).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

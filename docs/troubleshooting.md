@@ -166,10 +166,19 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
 - `-showwindows: loaded the desktop's keymap (pc+de+us:2+inet(evdev)) into the reverse keyboards [11, 9]`: the
   keymap GNOME sent is on the keyboards shown windows type with (the reverse master keyboard and its XTest
   keyboard), at the start and after each change of input sources. The X server compiles it from the components
-  the keymap names (XkbGetKbdByName); one without component names, or one the server refuses, is compiled with
-  `xkbcomp -i` instead (`with xkbcomp`). `can't load the desktop's keymap ...` means shown windows may type with
-  the X server's default (US) layout: check that the engine's X server finds its keyboard data
-  (`/usr/share/X11/xkb`) and `xkbcomp`.
+  the keymap names (XkbGetKbdByName). Names the request can't carry, or a keymap the server refuses, go to
+  `xkbcomp -i` with the same components (`with xkbcomp`), and then with GNOME's own keymap text, as GNOME's
+  Xwayland compiles it (`from its text with xkbcomp`). That last way also loads a layout the X server's keyboard
+  data lacks, such as one in `~/.config/xkb` that only GNOME finds, and it is the only way on GNOME 46, whose
+  keymaps name no components (`a keymap without component names`). With `-verbose` the bridge says which way
+  failed before. `can't load the desktop's keymap ...` means every way failed, and shown windows keep typing the
+  layout they had (at the start, the X server's default, US): the reason follows, and `xkbcomp` and the engine's
+  keyboard data (`/usr/share/X11/xkb`) must be there. The core keyboard (the line `xvfb: uploaded the compositor
+  keymap`) has no such fallback: a layout the X server's data lacks gives `xvfb: can't upload the compositor
+  keymap` there, and engine-side tools type US.
+- `xvfb: -reverseinput: loaded the core keyboard's keymap (pc+de+inet(evdev)) into the reverse keyboards [11, 9]`:
+  with `-reverseinput` and without `-showwindows`, the reverse master's keyboards, which the accessibility proxy
+  types through, get the core keyboard's keymap (the desktop's active layout) each time the core keyboard does.
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
 what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped

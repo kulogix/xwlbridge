@@ -949,6 +949,13 @@ doctor_windows_extension() {
   local system=0; [ -n "$sysdir" ] && [ "$dir" = "$sysdir" ] && system=1
   # a marker that settles it: the user's choice since (not a start that is enabling it, or one that was interrupted)
   local kept=""; [ -n "$mst" ] && [ "$mst" != enabling ] && [ "$mst" != interrupted ] && kept=1
+  # nothing settled yet (no marker, or an interrupted first start) and the user had turned it off (the UUID in
+  # disabled-extensions): the next start settles that as the user's choice and leaves it off (ext_ensure,
+  # found-disabled), so it is kept as well. A GNOME Shell that would not load it says so instead.
+  if [ "$enabled" = no ] && [ $system = 1 ] && [ -z "$kept" ] && [ "$mst" != enabling ] && [ -z "$unfit" ] &&
+     gs_has disabled-extensions; then
+    kept=1; mst=turned-off
+  fi
   local lockmsg="an administrator locked GNOME's list of enabled extensions (gsettings writable org.gnome.shell enabled-extensions: false)"
   if [ "${CFG[extension]}" = off ]; then
     local use="To use it: $PROG config set extension auto, run install.sh again, then log out and in once."
@@ -979,6 +986,7 @@ doctor_windows_extension() {
   elif [ "$enabled" = no ] && [ $system = 1 ] && [ -n "$kept" ]; then
     local why="turned off after it was enabled${mdate:+ on $mdate}"
     [ "$mst" = found-disabled ] && why="it was off when the service first ran${mdate:+ ($mdate)}"
+    [ "$mst" = turned-off ] && why="it is in GNOME's list of disabled extensions, so the service's first start leaves it off"
     report info gnome.windows_extension "$what is installed ($dir) and turned off for $(id -un), which the service keeps ($why)" \
       "$without" "To turn it on: the Extensions app, or gnome-extensions enable $WINDOWS_EXT"
   elif [ "$enabled" = no ] && [ $system = 1 ] && [ -n "$unfit" ]; then

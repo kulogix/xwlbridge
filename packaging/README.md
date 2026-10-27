@@ -370,7 +370,7 @@ before, on a GNOME Shell it is not for, and when `install.sh` put its own copy i
 `~/.local/share/gnome-shell/extensions/` ([docs/extension.md](../docs/extension.md)).
 When GNOME's settings did not keep the change, or an administrator locked
 `org.gnome.shell enabled-extensions`, it says so, records nothing, and the next start
-tries again; `xwlbridge-ctl doctor` says why.
+tries again; for a lock, `xwlbridge-ctl doctor` says so too.
 
 Before removing the package, each user who enabled the service runs `systemctl
 --user disable --now xwlbridge-realvnc xwlbridge` (and may delete `~/.config/xwlbridge`,

@@ -254,4 +254,93 @@ mod tests {
         }));
         assert!(panicked.is_err());
     }
+
+    /// Every request `clippy.toml` forbids, named here as a path the compiler resolves. A path there that names
+    /// nothing (a typo, or a protocol crate that moved a module, as a staging protocol's does when it becomes
+    /// stable) is only a warning line for clippy, which exits 0 even with `-D warnings`: the lint is then off for
+    /// that request, and an unguarded call compiles. Each path is therefore also written here, where one that names
+    /// nothing does not compile, and the test checks that the two lists are the same.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // named, not called
+    fn every_request_clippy_forbids_is_a_path_that_exists() {
+        macro_rules! resolved {
+            ($($p:path),* $(,)?) => {{
+                $(let _ = $p;)*
+                // the path without the type arguments a request that makes an object needs to be named
+                vec![$(stringify!($p).split_whitespace().collect::<String>().split("::<").next().unwrap().to_owned()),*]
+            }};
+        }
+        // the state a request that makes an object is named with (its new object's events go nowhere)
+        struct Named;
+        use wayland_client::delegate_noop;
+        use wayland_client::protocol::wl_surface;
+        use wayland_protocols::xdg::foreign::{
+            zv1::client::zxdg_imported_v1, zv2::client::zxdg_imported_v2,
+        };
+        use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1;
+        delegate_noop!(Named: ignore wl_surface::WlSurface);
+        delegate_noop!(Named: ignore zxdg_imported_v1::ZxdgImportedV1);
+        delegate_noop!(Named: ignore zxdg_imported_v2::ZxdgImportedV2);
+        delegate_noop!(Named: ignore zwlr_layer_surface_v1::ZwlrLayerSurfaceV1);
+        let here = resolved![
+            wayland_client::protocol::wl_data_source::WlDataSource::offer,
+            wayland_client::protocol::wl_data_offer::WlDataOffer::accept,
+            wayland_client::protocol::wl_data_offer::WlDataOffer::receive,
+            wayland_client::protocol::wl_shell_surface::WlShellSurface::set_title,
+            wayland_client::protocol::wl_shell_surface::WlShellSurface::set_class,
+            wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel::set_title,
+            wayland_protocols::xdg::shell::client::xdg_toplevel::XdgToplevel::set_app_id,
+            wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1::activate,
+            wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::XdgActivationTokenV1::set_app_id,
+            wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1::set_toplevel_tag,
+            wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1::set_toplevel_description,
+            wayland_protocols::xdg::toplevel_icon::v1::client::xdg_toplevel_icon_v1::XdgToplevelIconV1::set_name,
+            wayland_protocols::xdg::foreign::zv1::client::zxdg_importer_v1::ZxdgImporterV1::import::<(), Named>,
+            wayland_protocols::xdg::foreign::zv2::client::zxdg_importer_v2::ZxdgImporterV2::import_toplevel::<(), Named>,
+            wayland_protocols::ext::data_control::v1::client::ext_data_control_source_v1::ExtDataControlSourceV1::offer,
+            wayland_protocols::ext::data_control::v1::client::ext_data_control_offer_v1::ExtDataControlOfferV1::receive,
+            wayland_protocols::ext::workspace::v1::client::ext_workspace_group_handle_v1::ExtWorkspaceGroupHandleV1::create_workspace,
+            wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_source_v1::ZwpPrimarySelectionSourceV1::offer,
+            wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::ZwpPrimarySelectionOfferV1::receive,
+            wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_sandbox_engine,
+            wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_app_id,
+            wayland_protocols::wp::security_context::v1::client::wp_security_context_v1::WpSecurityContextV1::set_instance_id,
+            wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1::set_surrounding_text,
+            wayland_protocols::wp::text_input::zv1::client::zwp_text_input_v1::ZwpTextInputV1::set_preferred_language,
+            wayland_protocols::wp::text_input::zv3::client::zwp_text_input_v3::ZwpTextInputV3::set_surrounding_text,
+            wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::commit_string,
+            wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::preedit_string,
+            wayland_protocols::wp::input_method::zv1::client::zwp_input_method_context_v1::ZwpInputMethodContextV1::language,
+            wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_v2::ZwpTabletPadV2::set_feedback,
+            wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2::set_feedback,
+            wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2::set_feedback,
+            wayland_protocols::wp::tablet::zv2::client::zwp_tablet_pad_dial_v2::ZwpTabletPadDialV2::set_feedback,
+            wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_source_v1::ZwlrDataControlSourceV1::offer,
+            wayland_protocols_wlr::data_control::v1::client::zwlr_data_control_offer_v1::ZwlrDataControlOfferV1::receive,
+            wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::ZwlrLayerShellV1::get_layer_surface::<(), Named>,
+            wayland_protocols_misc::gtk_primary_selection::client::gtk_primary_selection_source::GtkPrimarySelectionSource::offer,
+            wayland_protocols_misc::gtk_primary_selection::client::gtk_primary_selection_offer::GtkPrimarySelectionOffer::receive,
+            wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::commit_string,
+            wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::set_preedit_string,
+            wayland_client::protocol::wl_compositor::WlCompositor::create_surface::<(), Named>,
+        ];
+        let toml = include_str!("../../clippy.toml");
+        let listed: Vec<String> = toml
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .filter_map(|l| l.split("path = \"").nth(1))
+            .map(|rest| rest.split('"').next().unwrap().to_owned())
+            .collect();
+        assert_eq!(
+            listed.len(),
+            toml.matches("path = ").count(),
+            "every entry read"
+        );
+        let (mut a, mut b) = (listed.clone(), here.clone());
+        a.sort();
+        b.sort();
+        a.dedup();
+        assert_eq!(a.len(), listed.len(), "no path twice in clippy.toml");
+        assert_eq!(a, b, "clippy.toml's paths and this list");
+    }
 }
