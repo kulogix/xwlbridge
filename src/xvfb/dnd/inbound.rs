@@ -3,22 +3,26 @@
 //! display, from its window D, as mutter is for its own Xwayland
 //! (`meta_x11_drag_dest_*`, `xdnd_send_*` in `meta-xwayland-dnd.c`):
 //!
-//! - `enter` on a shown window's content: D takes `XdndSelection`, then
-//!   `XdndEnter` with the offer's types verbatim (more than three: in
-//!   `XdndTypeList`) in the version both speak (the lower of 5 and the
-//!   target's `XdndAware`; mutter always says 5), sent to the target's
-//!   proxy if it has a valid one; then the first `XdndPosition`. The offer's
-//!   actions are set to the source's, with no preference, so the
-//!   compositor's choice (the user's modifier, else copy before move before
-//!   ask) is the action each `XdndPosition` asks for, as mutter asks for
-//!   the user's action or else the source's (`xdnd_send_position`).
+//! - `enter` on a shown window's content: D takes `XdndSelection` unless it
+//!   has it, the window is raised in X (the X stacking need not be the
+//!   desktop's, and a target that hit-tests the point, as Tk's
+//!   `winfo containing` does, must find itself), then `XdndEnter` with the
+//!   offer's types verbatim (more than three: in `XdndTypeList`) in the
+//!   version both speak (the lower of 5 and the target's `XdndAware`;
+//!   mutter always says 5), sent to the target's proxy if it has a valid
+//!   one; then the first `XdndPosition`. The offer's actions are the
+//!   source's, with no preference, for the whole drag: the compositor's
+//!   choice is then exactly what mutter's `xdnd_send_position` asks for
+//!   (the user's action when the source offers it, else copy before move
+//!   before ask), and each `XdndPosition` asks for it; when it changes (the
+//!   user pressed or let go of Shift, Ctrl or Alt), a position is sent
+//!   again at once, as mutter's `drag_grab_key` does.
 //! - `motion`: `XdndPosition`, one at a time: while one waits for its
 //!   `XdndStatus` the newest position waits (XDND's flow), at most
 //!   [`STATUS_WAIT`].
 //! - `XdndStatus` from the target: `accept` with the source's first type
 //!   (or none when the target refuses, or accepts with no action or link,
-//!   which mutter's `atom_to_action` makes no action either), and the
-//!   target's action as the preferred one.
+//!   which mutter's `atom_to_action` makes no action either).
 //! - `drop`: `XdndDrop` when the target's last status accepted and the
 //!   offer is accepted, with the X server time the caller passes (mutter's
 //!   `meta_display_get_current_time_roundtrip`), else `XdndLeave` and the
@@ -30,6 +34,11 @@
 //! - A conversion of `XdndSelection` ([`Inbound::request`]) goes to the drag
 //!   whose `XdndDrop` time it names, else the drag under the pointer (an
 //!   earlier drop's target may still be reading while a new drag goes on).
+//! - D keeps `XdndSelection` once it has it, as mutter keeps it for its own
+//!   window (it is mutter's at rest on GNOME's Xwayland): it is never given
+//!   up, only taken by an X client (an X source at the start of its drag),
+//!   which XFixes reports ([`Inbound::lost_selection`]). A disown could
+//!   only clear the ownership of a client that took it since.
 //!
 //! The header and shadow surfaces of a shown window are no drop target (a
 //! title bar takes no drop on GNOME's Xwayland either: its target refuses
@@ -40,7 +49,7 @@
 use super::codec::XAction;
 use super::offer::{Offers, final_action};
 use super::tables::{Serve, enter_types, serve, to_wl, to_x};
-use super::{ALL, Cmd, Millis, NONE, OfferId, XTarget, XWindow};
+use super::{ALL, Cmd, Enter, Millis, NONE, OfferId, XTarget, XWindow};
 
 /// How long an `XdndPosition` waits for its `XdndStatus` before the newest
 /// position goes anyway: XDND has the source wait, which would freeze the
@@ -56,6 +65,12 @@ pub const MAX_FINISHING: usize = 4;
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Drag {
     offer: OfferId,
+    /// The shown window whose surface the drag is on (content, header or
+    /// shadow).
+    on: Option<XWindow>,
+    /// That window went away: the compositor's leave is its surface's
+    /// destruction, and the offer is kept then ([`Offers::park`]).
+    gone: bool,
     /// The X target, `None` over a header, a shadow or a window that does
     /// not speak XDND.
     to: Option<XTarget>,
@@ -65,6 +80,8 @@ struct Drag {
     waiting: Option<Millis>,
     /// The newest position not sent yet, and its time.
     pending: Option<((i16, i16), u32)>,
+    /// The last `XdndPosition` sent: its point, time and action.
+    sent: Option<((i16, i16), u32, XAction)>,
     /// The target's last `XdndStatus`: whether it takes the drop, and its
     /// action.
     status: Option<(bool, XAction)>,
@@ -92,25 +109,28 @@ impl Inbound {
         self.active.is_some() || !self.finishing.is_empty()
     }
 
-    /// `wl_data_device.enter` with `offer` (introduced, not named yet) on a
-    /// surface whose X target is `to` (see the module's rules for `None`),
-    /// at root position `root` and compositor time `time` (ms).
-    #[allow(clippy::too_many_arguments)]
+    /// D owns `XdndSelection` (as far as the machine was told).
+    pub fn owns_selection(&self) -> bool {
+        self.owned
+    }
+
+    /// `wl_data_device.enter` `e` (its offer introduced, not named yet) on a
+    /// surface whose X target is `to` (see the module's rules for `None`).
     pub fn enter(
         &mut self,
         offers: &mut Offers,
-        offer: OfferId,
-        serial: u32,
+        e: &Enter,
         to: Option<XTarget>,
-        root: (i16, i16),
-        time: u32,
         now: Millis,
         out: &mut Vec<Cmd>,
     ) {
         // the compositor leaves before it enters again; if not, this is that
         // leave
         self.leave(offers, out);
-        if !offers.entered(offer, serial) {
+        let Some(offer) = e.offer else {
+            return;
+        };
+        if !offers.entered(offer, e.serial) {
             return;
         }
         let (types, source_actions) = offers
@@ -120,10 +140,13 @@ impl Inbound {
         let to = to.filter(|_| !types.is_empty() && source_actions & ALL != 0);
         let mut d = Drag {
             offer,
+            on: e.window,
+            gone: e.destroyed,
             to,
             entered: false,
             waiting: None,
             pending: None,
+            sent: None,
             status: None,
             drop_time: None,
             deadline: 0,
@@ -134,17 +157,20 @@ impl Inbound {
                 self.owned = true;
                 out.push(Cmd::OwnSelection);
             }
+            out.push(Cmd::RaiseWindow { window: t.window });
             out.push(Cmd::SendEnter { to: t, types });
             d.entered = true;
             offers.set_actions(offer, source_actions & ALL, NONE, out);
-            Self::position(&mut d, offers, root, time, now, out);
+            Self::position(&mut d, offers, e.root, e.time, now, out);
         }
         self.active = Some(d);
     }
 
-    /// The action an `XdndPosition` asks for: the compositor's choice, or
-    /// before it made one, the source's actions' first (mutter's
-    /// `action_to_atom` of them).
+    /// The action an `XdndPosition` asks for: the compositor's choice (with
+    /// the offer's actions the source's and no preference: the user's action
+    /// if the source offers it, else the first of copy, move and ask the
+    /// source offers, which is what mutter asks for), or before it made one,
+    /// the same from the source's actions (mutter's `action_to_atom`).
     fn requested(offers: &Offers, offer: OfferId) -> XAction {
         let Some(o) = offers.get(offer) else {
             return XAction::None;
@@ -172,12 +198,14 @@ impl Inbound {
             d.pending = Some((root, time));
             return;
         }
+        let action = Self::requested(offers, d.offer);
         out.push(Cmd::SendPosition {
             to,
             root,
             time,
-            action: Self::requested(offers, d.offer),
+            action,
         });
+        d.sent = Some((root, time, action));
         d.waiting = Some(now);
     }
 
@@ -191,6 +219,28 @@ impl Inbound {
         out: &mut Vec<Cmd>,
     ) {
         if let Some(d) = self.active.as_mut() {
+            Self::position(d, offers, root, time, now, out);
+        }
+    }
+
+    /// `wl_data_offer.action` of `offer` (already recorded): when it is the
+    /// drag under the pointer's and changes what a position asks for (a
+    /// modifier pressed or let go), the last position goes again with it,
+    /// without a motion, as mutter's `drag_grab_key` sends one at once.
+    pub fn action_changed(
+        &mut self,
+        offers: &Offers,
+        offer: OfferId,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
+        let Some(d) = self.active.as_mut().filter(|d| d.offer == offer) else {
+            return;
+        };
+        let Some((root, time, asked)) = d.sent else {
+            return;
+        };
+        if d.pending.is_none() && Self::requested(offers, offer) != asked {
             Self::position(d, offers, root, time, now, out);
         }
     }
@@ -215,14 +265,10 @@ impl Inbound {
             return;
         };
         d.waiting = None;
-        let wl = to_wl(action);
-        let takes = accept && wl != NONE;
+        let takes = accept && to_wl(action) != NONE;
         d.status = Some((takes, action));
         if takes {
             offers.accept_any(d.offer, out);
-            let source = offers.get(d.offer).map_or(NONE, |o| o.source_actions) & ALL;
-            let preferred = if source & wl != 0 { wl } else { NONE };
-            offers.set_actions(d.offer, source, preferred, out);
         } else {
             offers.accept(d.offer, None, out);
         }
@@ -239,9 +285,12 @@ impl Inbound {
             if let (true, Some(to)) = (d.entered, d.to) {
                 out.push(Cmd::SendLeave { to });
             }
-            offers.destroy(d.offer, out);
+            if d.gone {
+                offers.park(d.offer);
+            } else {
+                offers.destroy(d.offer, out);
+            }
         }
-        self.release_selection(out);
     }
 
     /// `wl_data_device.drop`, with `x_time` the engine's server time now.
@@ -270,7 +319,6 @@ impl Inbound {
                     out.push(Cmd::SendLeave { to });
                 }
                 offers.destroy(d.offer, out);
-                self.release_selection(out);
             }
         }
     }
@@ -306,7 +354,6 @@ impl Inbound {
             }
             None => offers.destroy(d.offer, out),
         }
-        self.release_selection(out);
     }
 
     /// A SelectionRequest on D's `XdndSelection` for target `name` with time
@@ -362,18 +409,30 @@ impl Inbound {
         }
     }
 
-    /// Window `window` is gone: no more XDND to it.
+    /// The drag under the pointer has no X target any more: no XDND to it,
+    /// and its offer accepts nothing (it stays until the compositor's leave
+    /// or drop ends it).
+    fn untarget(d: &mut Drag, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        d.to = None;
+        d.entered = false;
+        d.waiting = None;
+        d.pending = None;
+        d.sent = None;
+        d.status = None;
+        offers.accept(d.offer, None, out);
+    }
+
+    /// Window `window` is gone (before the caller destroys its surfaces): no
+    /// more XDND to it, and if the drag is on one of its surfaces, that
+    /// surface's leave comes next.
     pub fn target_gone(&mut self, offers: &mut Offers, window: XWindow, out: &mut Vec<Cmd>) {
-        if let Some(d) = self
-            .active
-            .as_mut()
-            .filter(|d| d.to.is_some_and(|t| t.window == window))
-        {
-            d.to = None;
-            d.entered = false;
-            d.waiting = None;
-            d.pending = None;
-            offers.accept(d.offer, None, out);
+        if let Some(d) = self.active.as_mut() {
+            if d.to.is_some_and(|t| t.window == window) {
+                Self::untarget(d, offers, out);
+            }
+            if d.on == Some(window) {
+                d.gone = true;
+            }
         }
         let mut i = 0;
         while i < self.finishing.len() {
@@ -384,7 +443,21 @@ impl Inbound {
                 i += 1;
             }
         }
-        self.release_selection(out);
+    }
+
+    /// XFixes: another client took `XdndSelection` from D. Nothing gives it
+    /// up later. The drag under the pointer cannot give its data to an X
+    /// target any more (a conversion now reaches the new owner), so its XDND
+    /// session ends; dropped ones whose targets still read keep going, as
+    /// they do on GNOME's Xwayland.
+    pub fn lost_selection(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        self.owned = false;
+        if let Some(d) = self.active.as_mut()
+            && let (true, Some(to)) = (d.entered, d.to)
+        {
+            out.push(Cmd::SendLeave { to });
+            Self::untarget(d, offers, out);
+        }
     }
 
     /// Timeouts at `now`.
@@ -407,7 +480,6 @@ impl Inbound {
                 i += 1;
             }
         }
-        self.release_selection(out);
     }
 
     /// The next time [`Inbound::tick`] has something to do.
@@ -426,20 +498,22 @@ impl Inbound {
         a.into_iter().chain(f).min()
     }
 
-    /// Ends every drag: `XdndLeave` to the one under the pointer, every offer
-    /// destroyed.
-    pub fn reset(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
-        self.leave(offers, out);
+    /// Ends every drag on the X side: `XdndLeave` to the target under the
+    /// pointer, the dropped offers destroyed. The offer under the pointer
+    /// (returned) accepts nothing and is kept: it is still the compositor's
+    /// current offer until its leave or drop (which destroy it), and
+    /// destroying it now would leave mutter 50.1 pointing to freed memory
+    /// (see the offer module's `destroy` rule).
+    pub fn reset(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) -> Option<OfferId> {
+        if let Some(d) = self.active.as_mut() {
+            if let (true, Some(to)) = (d.entered, d.to) {
+                out.push(Cmd::SendLeave { to });
+            }
+            Self::untarget(d, offers, out);
+        }
         for d in std::mem::take(&mut self.finishing) {
             offers.destroy(d.offer, out);
         }
-        self.release_selection(out);
-    }
-
-    fn release_selection(&mut self, out: &mut Vec<Cmd>) {
-        if self.owned && !self.busy() {
-            self.owned = false;
-            out.push(Cmd::DisownSelection);
-        }
+        self.active.as_ref().map(|d| d.offer)
     }
 }

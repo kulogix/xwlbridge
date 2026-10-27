@@ -7,11 +7,11 @@
 //! is sent to its proxy) for the source's messages, and the *source* window
 //! for the target's. `data.l` per message (XDND specification, version 5):
 //!
-//! | message      | l[0]   | l[1]                                       | l[2]          | l[3]        | l[4]   |
+//! | message      | `l[0]` | `l[1]`                                     | `l[2]`        | `l[3]`      | `l[4]` |
 //! |--------------|--------|--------------------------------------------|---------------|-------------|--------|
 //! | XdndEnter    | source | bit 0: more than 3 types; bits 24-31: version | type 1     | type 2      | type 3 |
-//! | XdndPosition | source | reserved                                   | x << 16 \| y (root) | time  | action |
-//! | XdndStatus   | target | bit 0: accept; bit 1: want positions inside the rectangle | x << 16 \| y | w << 16 \| h | action (None if refused) |
+//! | XdndPosition | source | reserved                                   | `x << 16 \| y` (root) | time | action |
+//! | XdndStatus   | target | bit 0: accept; bit 1: want positions inside the rectangle | `x << 16 \| y` | `w << 16 \| h` | action (None if refused) |
 //! | XdndLeave    | source | reserved                                   |               |             |        |
 //! | XdndDrop     | source | reserved                                   | time          |             |        |
 //! | XdndFinished | target | bit 0: accepted and performed (version 5)  | action (version 5) |        |        |
@@ -183,9 +183,9 @@ pub enum Xdnd {
     },
     Finished {
         target: XWindow,
-        /// Bit 0 of l[1]: meaningful from version 5 on (see [`Xdnd::succeeded`]).
+        /// Bit 0 of `l[1]`: meaningful from version 5 on (see [`Xdnd::succeeded`]).
         accepted: bool,
-        /// l[2], the action performed (version 5).
+        /// `l[2]`, the action performed (version 5).
         action: XAction,
     },
 }

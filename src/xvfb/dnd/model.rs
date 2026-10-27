@@ -19,6 +19,11 @@
 //! loop iteration, and the bridge dispatches what it read before it handles
 //! an X message). Between flushes, anything: the user's input, the X peers'
 //! messages, the bridge's timeouts.
+//!
+//! Beyond the protocol errors, the model fails on what crashes mutter 50.1:
+//! destroying an offer that is still the current offer of a running drag
+//! (`destroy_data_offer` leaves `source->offer` pointing to it, and the
+//! next modifier change reads it).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
@@ -67,7 +72,11 @@ pub enum Ev {
     Mime(u32, String),
     SourceActions(u32, u32),
     Action(u32, u32),
-    Enter { serial: u32, offer: u32, surf: Surf },
+    Enter {
+        serial: u32,
+        offer: u32,
+        surf: Surf,
+    },
     Motion,
     Leave,
     Drop,
@@ -79,6 +88,10 @@ pub enum Ev {
     Finished(SourceId),
     Cancelled(SourceId),
     PointerLeave,
+    /// `wl_pointer.enter` on one of the bridge's surfaces.
+    PointerEnter(Surf),
+    /// `wl_pointer.button` pressed (the bridge presses the X button).
+    ButtonPress,
     ButtonRelease,
 }
 
@@ -138,6 +151,16 @@ pub struct Comp {
     dnd_selection: Option<usize>,
     grab: Option<Grab>,
     pub under: Surf,
+    /// The bridge's surface that has the `wl_pointer` focus, if one has: the
+    /// origin while the button is held (the implicit grab), none during a
+    /// drag (mutter's drag grab gives the pointer no focus) or a shell grab.
+    pub pfocus: Option<Surf>,
+    /// A shell grab (the lock screen, the overview) holds the pointer.
+    pub modal: bool,
+    /// The shown windows destroyed (their surfaces with them).
+    gone: Vec<XWindow>,
+    /// The user pressed on W1 (once).
+    pressed: bool,
     /// The user holds the button (on the origin, before a drag).
     pub button: bool,
     /// The modifiers' user action.
@@ -162,6 +185,10 @@ impl Comp {
             dnd_selection: None,
             grab: None,
             under: Surf::Nothing,
+            pfocus: None,
+            modal: false,
+            gone: Vec::new(),
+            pressed: false,
             button: false,
             modifier: NONE,
             ours: BTreeMap::new(),
@@ -171,6 +198,30 @@ impl Comp {
 
     pub fn dragging(&self) -> bool {
         self.grab.is_some()
+    }
+
+    /// The surface exists (its shown window was not destroyed).
+    pub fn alive(&self, s: Surf) -> bool {
+        match s {
+            Surf::Content(w) | Surf::Header(w) => !self.gone.contains(&w),
+            Surf::Foreign | Surf::Nothing => true,
+        }
+    }
+
+    /// The pointer focus follows the pointer (no grab holds it): a leave of
+    /// the bridge's surface it had, an enter of the one under the pointer.
+    fn repick(&mut self) {
+        let s = Some(self.under).filter(|s| s.ours() && self.alive(*s));
+        if self.pfocus == s {
+            return;
+        }
+        if self.pfocus.is_some() {
+            self.out.push_back(Ev::PointerLeave);
+        }
+        if let Some(s) = s {
+            self.out.push_back(Ev::PointerEnter(s));
+        }
+        self.pfocus = s;
     }
 
     fn cancel(&mut self, si: usize) {
@@ -338,6 +389,11 @@ impl Comp {
     fn end_grab(&mut self) {
         self.set_focus(Surf::Nothing, false, false);
         self.grab = None;
+        // detaching the drag's event handler gives the pointer its focus
+        // back (meta_wayland_input_detach_event_handler)
+        if !self.modal {
+            self.repick();
+        }
     }
 
     /// A foreign client starts a drag from its own surface.
@@ -380,6 +436,77 @@ impl Comp {
         self.under = surf;
         if self.grab.is_some() {
             self.set_focus(surf, false, true);
+        } else if !self.modal && !self.button {
+            self.repick();
+        }
+    }
+
+    /// The user presses on W1's content (from wherever the pointer was).
+    pub fn press(&mut self) {
+        self.pressed = true;
+        self.under = Surf::Content(W1);
+        self.repick();
+        self.button = true;
+        self.out.push_back(Ev::ButtonPress);
+    }
+
+    /// A foreign client's drag starts from its own surface.
+    pub fn foreign_drag_from_foreign(&mut self, mimes: Vec<String>, actions: u32) {
+        self.under = Surf::Foreign;
+        self.repick();
+        self.foreign_drag(mimes, actions);
+    }
+
+    /// A shell grab takes the pointer while the button is held: the focus
+    /// goes, with a leave (mutter's pointer then refuses start_drag: its
+    /// focus is no longer the origin).
+    pub fn modal_grab(&mut self) {
+        self.modal = true;
+        if self.pfocus.take().is_some() {
+            self.out.push_back(Ev::PointerLeave);
+        }
+    }
+
+    /// The shell grab ends (the button was let go during it, which the
+    /// shell got).
+    pub fn modal_end(&mut self) {
+        self.modal = false;
+        self.repick();
+    }
+
+    /// Shown window `w`'s surfaces are destroyed (the bridge did it after
+    /// its window_gone).
+    pub fn surfaces_gone(&mut self, w: XWindow) {
+        self.gone.push(w);
+        let of_w = |s: Surf| matches!(s, Surf::Content(x) | Surf::Header(x) if x == w);
+        if of_w(self.under) {
+            self.under = Surf::Nothing;
+        }
+        if self.pfocus.is_some_and(of_w) {
+            // no leave for a destroyed surface; the bridge's destroy path
+            // forgets it
+            self.pfocus = None;
+        }
+        let Some(g) = self.grab.clone() else {
+            return;
+        };
+        let si = g.src;
+        if w == W1 && self.srcs[si].ours.is_some() {
+            // destroy_data_device_origin: the drag's origin is W1's content
+            self.dnd_source = None;
+            if self.dnd_selection == Some(si) {
+                self.dnd_selection = None;
+                self.cancel(si);
+            }
+            self.srcs[si].current_offer = None;
+            self.end_grab();
+        } else if of_w(g.focus) {
+            // on_drag_focus_destroyed: a leave, and the source keeps its
+            // current offer
+            self.out.push_back(Ev::Leave);
+            let g = self.grab.as_mut().unwrap();
+            g.focus = Surf::Nothing;
+            g.focus_offer = None;
         }
     }
 
@@ -413,7 +540,10 @@ impl Comp {
     pub fn release(&mut self) {
         self.button = false;
         let Some(g) = self.grab.clone() else {
-            self.out.push_back(Ev::ButtonRelease);
+            // to the pointer's focus; during a shell grab, to the shell
+            if !self.modal && self.pfocus.is_some() {
+                self.out.push_back(Ev::ButtonRelease);
+            }
             return;
         };
         let si = g.src;
@@ -486,15 +616,16 @@ impl Comp {
         self.out.push_back(Ev::Selection(id));
     }
 
-    /// The foreign client's offer under the pointer, if any.
+    /// The foreign client's offer under the pointer, if any, of the
+    /// bridge's drag.
     fn foreign_offer(&self) -> Option<u32> {
         self.grab
             .as_ref()
-            .filter(|g| g.focus == Surf::Foreign)
+            .filter(|g| g.focus == Surf::Foreign && self.srcs[g.src].ours.is_some())
             .and_then(|g| g.focus_offer)
     }
 
-    /// The drag is over a foreign client's surface.
+    /// The bridge's drag is over a foreign client's surface.
     pub fn over_foreign(&self) -> bool {
         self.foreign_offer().is_some()
     }
@@ -681,9 +812,20 @@ impl Comp {
                 self.notify_finish(si);
             }
             Cmd::DestroyOffer { offer } => {
-                match self.offers.get(&offer.0) {
-                    Some(o) if o.ours => {}
+                let src = match self.offers.get(&offer.0) {
+                    Some(o) if o.ours => o.src,
                     _ => return Err(format!("destroy of offer {:#x}, not live", offer.0)),
+                };
+                if let Some(si) = src
+                    && self.srcs[si].current_offer == Some(offer.0)
+                    && self.grab.as_ref().is_some_and(|g| g.src == si)
+                {
+                    return Err(format!(
+                        "destroy of offer {:#x} while it is the current offer of a running \
+                         drag (mutter 50.1 keeps pointing to it: the next modifier change \
+                         reads freed memory)",
+                        offer.0
+                    ));
                 }
                 self.destroy_offer(offer.0);
             }
@@ -732,13 +874,24 @@ impl Comp {
                     return Err("used_source: start_drag twice".into());
                 }
                 self.ours.insert(*source, (si, false, true));
-                // meta_wayland_seat_get_grab_info: the press still held on
-                // the origin; else the request is ignored
-                if !self.button || *origin != ORIGIN || *serial != SERIAL || self.grab.is_some() {
+                if *origin == ORIGIN && !self.alive(Surf::Content(W1)) {
+                    return Err("start_drag from a destroyed surface".into());
+                }
+                // meta_wayland_seat_get_grab_info: the press still held,
+                // with the pointer's focus on the origin
+                // (pointer_can_grab_surface); else the request is ignored
+                if !self.button
+                    || self.pfocus != Some(Surf::Content(W1))
+                    || *origin != ORIGIN
+                    || *serial != SERIAL
+                    || self.grab.is_some()
+                {
                     return Ok(());
                 }
                 self.srcs[si].started = true;
                 self.srcs[si].user = self.modifier;
+                // the drag grab gives the pointer no focus
+                self.pfocus = None;
                 self.out.push_back(Ev::PointerLeave);
                 self.begin(si);
             }
@@ -771,12 +924,13 @@ impl Comp {
         Ok(())
     }
 
-    /// What is left at the end: the bridge's live offers and sources.
-    pub fn leftovers(&self) -> Vec<String> {
+    /// What is left at the end: the bridge's live offers (but `kept`) and
+    /// sources.
+    pub fn leftovers(&self, kept: &[OfferId]) -> Vec<String> {
         let mut v: Vec<String> = self
             .offers
             .iter()
-            .filter(|(_, o)| o.ours)
+            .filter(|(id, o)| o.ours && !kept.contains(&OfferId(**id)))
             .map(|(id, _)| format!("offer {id:#x} never destroyed"))
             .collect();
         for (id, (_, destroyed, _)) in &self.ours {
@@ -813,11 +967,16 @@ pub enum Step {
     Tick,
     // the compositor's side
     ForeignDrag,
+    /// The user presses on W1 (the combined world).
+    Press,
     PointerTo(Surf),
     Motion,
     Modifiers(u32),
     Release,
     Escape,
+    /// A shell grab takes the pointer while the button is held.
+    ModalGrab,
+    ModalEnd,
     SelectionOffer,
     ForeignAccept(bool),
     ForeignActions(u32, u32),
@@ -825,7 +984,8 @@ pub enum Step {
     // an X drop target of a Wayland drag
     XStatus(XWindow, bool, XAction),
     XFinished(XWindow, bool, XAction),
-    XGone(XWindow),
+    /// A shown window is destroyed, its surfaces with it.
+    WindowGone(XWindow),
     XRequest(&'static str, bool),
     TransferDone,
     // the X source of an X drag
@@ -856,6 +1016,9 @@ pub struct Budget {
     pub observed: u8,
     pub owner_lost: u8,
     pub ticks: u8,
+    pub modal: u8,
+    /// Wayland apps' drags, one after the other.
+    pub drags: u8,
 }
 
 /// Which scenario the world plays.
@@ -865,13 +1028,41 @@ pub enum Scenario {
     Inbound { actions: u32 },
     /// An X app's drag out of shown window W1.
     Outbound,
+    /// Both, in one world, in either order: a Wayland app's drag (from a
+    /// foreign surface) and the user's press on W1 and an X app's drag.
+    Combined { actions: u32 },
+}
+
+impl Scenario {
+    fn inbound(self) -> bool {
+        matches!(self, Scenario::Inbound { .. } | Scenario::Combined { .. })
+    }
+
+    fn outbound(self) -> bool {
+        matches!(self, Scenario::Outbound | Scenario::Combined { .. })
+    }
+}
+
+/// Who owns `XdndSelection` on the X server.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+enum Sel {
+    #[default]
+    Nobody,
+    /// The bridge's window D.
+    D,
+    /// The X source of an X drag.
+    Xs,
 }
 
 /// The X side as the bridge left it.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 struct XSide {
-    /// D owns XdndSelection.
-    owned: bool,
+    /// `XdndSelection`'s owner.
+    sel: Sel,
+    /// The shown windows destroyed.
+    gone: Vec<XWindow>,
+    /// The shown window the bridge's pointer is on (its last enter).
+    pointer_on: Option<XWindow>,
     /// The target the bridge's XDND session is with.
     entered: Option<XWindow>,
     /// Drops sent to targets and not finished by them.
@@ -883,8 +1074,9 @@ struct XSide {
     // the X drag
     /// The X buttons are down.
     held: bool,
-    /// The X source took XdndSelection.
-    owner: bool,
+    /// The X source's drag goes on (it took XdndSelection, and has not
+    /// given it up).
+    xs_active: bool,
     /// The X source's session with P (entered, not left).
     p_session: bool,
     /// P is mapped.
@@ -908,12 +1100,15 @@ pub struct World {
     /// The bridge's requests in flight, one batch per flush (a client
     /// flushes what one dispatch made at once, and mutter processes what
     /// it reads of a client's in one go).
-    c2s: VecDeque<Vec<Cmd>>,
+    c2s: VecDeque<Batch>,
     /// The compositor's events in flight, one batch per flush (the bridge
     /// dispatches what it read before it handles an X message).
     s2c: VecDeque<Vec<Ev>>,
     /// The requests of the step being taken.
     pending: Vec<Cmd>,
+    /// The shown window whose surfaces the step destroyed, after its
+    /// requests.
+    pending_gone: Option<XWindow>,
     x: XSide,
     pub now: Millis,
     budget: Budget,
@@ -925,13 +1120,24 @@ pub struct World {
 
 const MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
 
+/// One flush of the bridge's: its requests, then the surfaces of a window
+/// it destroyed after them.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Batch {
+    cmds: Vec<Cmd>,
+    gone: Option<XWindow>,
+}
+
 impl World {
     pub fn new(scenario: Scenario, record: bool, budget: Budget) -> World {
         let mut comp = Comp::new();
-        if scenario == Scenario::Outbound {
+        let pressed = scenario == Scenario::Outbound;
+        if pressed {
             // the button went down on W1's content
             comp.button = true;
+            comp.pressed = true;
             comp.under = Surf::Content(W1);
+            comp.pfocus = Some(Surf::Content(W1));
         }
         World {
             dnd: Dnd::new(D, record),
@@ -939,8 +1145,10 @@ impl World {
             c2s: VecDeque::new(),
             s2c: VecDeque::new(),
             pending: Vec::new(),
+            pending_gone: None,
             x: XSide {
-                held: scenario == Scenario::Outbound,
+                held: pressed,
+                pointer_on: pressed.then_some(W1),
                 ..XSide::default()
             },
             now: 0,
@@ -983,20 +1191,15 @@ impl World {
             }
             match c {
                 Cmd::OwnSelection => {
-                    if self.x.owned {
+                    if self.x.sel == Sel::D {
                         return Err("XdndSelection taken twice".into());
                     }
-                    self.x.owned = true;
-                }
-                Cmd::DisownSelection => {
-                    if !self.x.owned {
-                        return Err("XdndSelection given up while not owned".into());
-                    }
-                    self.x.owned = false;
+                    // an X source that had it loses it
+                    self.x.sel = Sel::D;
                 }
                 Cmd::SendEnter { to, types } => {
-                    if !self.x.owned {
-                        return Err("XdndEnter before XdndSelection is taken".into());
+                    if self.x.sel != Sel::D {
+                        return Err("XdndEnter while D does not own XdndSelection".into());
                     }
                     if let Some(w) = self.x.entered {
                         return Err(format!("XdndEnter while in a session with {w:#x}"));
@@ -1004,9 +1207,17 @@ impl World {
                     if types.is_empty() || Self::target_of(to.window) != Some(to) {
                         return Err(format!("XdndEnter {to:?} {types:?}"));
                     }
+                    if self.x.mapped {
+                        // P over the whole screen hides the target from a
+                        // target that hit-tests the point
+                        return Err("XdndEnter while P is mapped".into());
+                    }
                     self.x.entered = Some(to.window);
                 }
                 Cmd::SendPosition { to, .. } => {
+                    if self.x.mapped {
+                        return Err("XdndPosition while P is mapped".into());
+                    }
                     if self.x.entered != Some(to.window) {
                         return Err(format!(
                             "XdndPosition to {:#x} outside a session",
@@ -1032,6 +1243,9 @@ impl World {
                 Cmd::MapProxy => {
                     if self.x.mapped {
                         return Err("P mapped twice".into());
+                    }
+                    if let Some(w) = self.x.entered {
+                        return Err(format!("P mapped during an XDND session with {w:#x}"));
                     }
                     self.x.mapped = true;
                 }
@@ -1059,8 +1273,11 @@ impl World {
                     self.x.fetch = true;
                 }
                 Cmd::Convert { .. } | Cmd::ConvertDelete => {
-                    if !self.x.owner {
-                        return Err("conversion with no X source".into());
+                    if self.x.sel != Sel::Xs {
+                        return Err(format!(
+                            "conversion of XdndSelection while its owner is {:?}, not the X source",
+                            self.x.sel
+                        ));
                     }
                 }
                 Cmd::RaiseWindow { .. } | Cmd::MovePointer { .. } | Cmd::NudgePointer => {}
@@ -1092,17 +1309,14 @@ impl World {
                 self.dnd.offer_source_actions(OfferId(id), a);
                 Vec::new()
             }
-            Ev::Action(id, a) => {
-                self.dnd.offer_action(OfferId(id), a);
-                Vec::new()
-            }
+            Ev::Action(id, a) => self.dnd.offer_action(OfferId(id), a, now),
             Ev::Enter {
                 serial,
                 offer,
                 surf,
             } => {
                 let window = match surf {
-                    Surf::Content(w) => Some(w),
+                    Surf::Content(w) | Surf::Header(w) => Some(w),
                     _ => None,
                 };
                 self.dnd.enter(
@@ -1110,6 +1324,8 @@ impl World {
                         serial,
                         offer: Some(OfferId(offer)),
                         window,
+                        content: matches!(surf, Surf::Content(_)),
+                        destroyed: window.is_some_and(|w| self.x.gone.contains(&w)),
                         root: (10, 10),
                         time: 1,
                     },
@@ -1134,12 +1350,29 @@ impl World {
             Ev::Finished(s) => self.dnd.source_finished(s, now),
             Ev::Cancelled(s) => self.dnd.source_cancelled(s, now),
             Ev::PointerLeave => {
+                self.x.pointer_on = None;
                 let (release, cmds) = self.dnd.pointer_left();
                 if release {
                     // today's leave handler releases every held button
                     self.x.held = false;
                 }
                 cmds
+            }
+            Ev::PointerEnter(surf) => {
+                // a surface the bridge destroyed already is no window of its
+                self.x.pointer_on = match surf {
+                    Surf::Content(w) | Surf::Header(w) if !self.x.gone.contains(&w) => Some(w),
+                    _ => None,
+                };
+                self.dnd.pointer_entered()
+            }
+            Ev::ButtonPress => {
+                // the bridge presses the X button on the window it knows
+                // the pointer is on
+                if self.x.pointer_on.is_some() {
+                    self.x.held = true;
+                }
+                Vec::new()
             }
             Ev::ButtonRelease => {
                 let (forward, cmds) = self.dnd.button_released();
@@ -1165,8 +1398,9 @@ impl World {
         if b.ticks > 0 && self.dnd.deadline().is_some() {
             v.push(Step::Tick);
         }
+        let sc = self.scenario;
         let dragging = self.comp.dragging();
-        if b.pointer > 0 && (dragging || self.scenario == Scenario::Outbound) {
+        if b.pointer > 0 && (dragging || sc.outbound()) {
             for s in [
                 Surf::Content(W1),
                 Surf::Content(W2),
@@ -1174,7 +1408,7 @@ impl World {
                 Surf::Foreign,
                 Surf::Nothing,
             ] {
-                if s != self.comp.under {
+                if s != self.comp.under && self.comp.alive(s) {
                     v.push(Step::PointerTo(s));
                 }
             }
@@ -1192,115 +1426,130 @@ impl World {
         if b.selection > 0 {
             v.push(Step::SelectionOffer);
         }
-        match self.scenario {
-            Scenario::Inbound { .. } => {
-                if !dragging && self.comp.srcs.is_empty() {
-                    v.push(Step::ForeignDrag);
-                }
-                if dragging {
-                    v.push(Step::Release);
-                    v.push(Step::Escape);
-                }
-                // what an X target says, from the target the bridge's session
-                // is with (a message from another window is dropped by the
-                // machines' first check, which the unit tests cover)
-                if b.x_status > 0
-                    && let Some(w) = self.x.entered
-                {
-                    for (a, act) in [
-                        (true, XAction::Copy),
-                        (true, XAction::Move),
-                        (true, XAction::Ask),
-                        (true, XAction::Link),
-                        (false, XAction::None),
-                    ] {
-                        v.push(Step::XStatus(w, a, act));
-                    }
-                }
-                if b.x_finished > 0 {
-                    let mut ws = self.x.dropped_on.clone();
-                    ws.extend(self.x.entered);
-                    ws.dedup();
-                    for w in ws {
-                        for (a, act) in [
-                            (true, XAction::Copy),
-                            (true, XAction::Move),
-                            (false, XAction::None),
-                        ] {
-                            v.push(Step::XFinished(w, a, act));
-                        }
-                    }
-                }
-                if b.x_gone > 0 {
-                    let mut ws = self.x.dropped_on.clone();
-                    ws.extend(self.x.entered);
-                    ws.dedup();
-                    for w in ws {
-                        v.push(Step::XGone(w));
-                    }
-                }
-                if b.x_request > 0 && self.x.owned {
-                    v.push(Step::XRequest("UTF8_STRING", true));
-                    v.push(Step::XRequest("UTF8_STRING", false));
-                    v.push(Step::XRequest("image/png", false));
-                }
-                if !self.x.transfers.is_empty() {
-                    v.push(Step::TransferDone);
+        if dragging || (sc.outbound() && self.comp.button) {
+            v.push(Step::Release);
+        }
+        if dragging {
+            v.push(Step::Escape);
+        }
+        if b.x_gone > 0 {
+            for w in [W1, W2] {
+                if !self.x.gone.contains(&w) {
+                    v.push(Step::WindowGone(w));
                 }
             }
-            Scenario::Outbound => {
-                if !self.x.owner && !self.x.owned_once {
-                    v.push(Step::XOwner);
+        }
+        if sc.inbound() {
+            if b.drags > 0 && !dragging && !self.comp.button && !self.comp.modal {
+                v.push(Step::ForeignDrag);
+            }
+            // what an X target says, from the target the bridge's session
+            // is with (a message from another window is dropped by the
+            // machines' first check, which the unit tests cover)
+            if b.x_status > 0
+                && let Some(w) = self.x.entered
+            {
+                for (a, act) in [
+                    (true, XAction::Copy),
+                    (true, XAction::Move),
+                    (true, XAction::Ask),
+                    (true, XAction::Link),
+                    (false, XAction::None),
+                ] {
+                    v.push(Step::XStatus(w, a, act));
                 }
-                if self.x.owner && b.owner_lost > 0 {
-                    v.push(Step::OwnerLost);
-                }
-                if self.comp.button || dragging {
-                    v.push(Step::Release);
-                }
-                if dragging {
-                    v.push(Step::Escape);
-                }
-                if b.p_msgs > 0 && self.x.owner {
-                    if self.x.mapped && !self.x.p_session {
-                        v.push(Step::PEnter);
-                    }
-                    if self.x.p_session {
-                        v.push(Step::PPosition);
-                        v.push(Step::PLeave);
-                        if !self.x.held {
-                            v.push(Step::PDrop);
-                        }
-                    }
-                }
-                if self.x.fetch {
-                    v.push(Step::TypesFetched);
-                }
-                if b.foreign > 0 && self.comp.over_foreign() {
-                    v.push(Step::ForeignAccept(true));
-                    v.push(Step::ForeignAccept(false));
-                    v.push(Step::ForeignActions(COPY | MOVE, MOVE));
-                    v.push(Step::ForeignActions(ALL, ASK));
-                    v.push(Step::ForeignActions(NONE, NONE));
-                }
-                if b.foreign > 0 && !dragging {
-                    v.push(Step::ForeignEnd(true));
-                    v.push(Step::ForeignEnd(false));
-                }
-                // RECORD: the shown window under the pointer answers the X
-                // source while the drag is on it, and finishes after a drop
-                if self.record && b.observed > 0 {
+            }
+            if b.x_finished > 0 {
+                let mut ws = self.x.dropped_on.clone();
+                ws.extend(self.x.entered);
+                ws.dedup();
+                for w in ws {
                     for (a, act) in [
                         (true, XAction::Copy),
                         (true, XAction::Move),
                         (false, XAction::None),
                     ] {
-                        if dragging && matches!(self.comp.under, Surf::Content(_)) {
-                            v.push(Step::ObsStatus(a, act));
-                        }
-                        if !dragging && self.x.owner {
-                            v.push(Step::ObsFinished(a, act));
-                        }
+                        v.push(Step::XFinished(w, a, act));
+                    }
+                }
+            }
+            if b.x_request > 0 && self.x.sel == Sel::D {
+                v.push(Step::XRequest("UTF8_STRING", true));
+                v.push(Step::XRequest("UTF8_STRING", false));
+                v.push(Step::XRequest("image/png", false));
+            }
+            if !self.x.transfers.is_empty() {
+                v.push(Step::TransferDone);
+            }
+        }
+        if sc.outbound() {
+            if sc != Scenario::Outbound
+                && !self.comp.pressed
+                && !dragging
+                && !self.comp.button
+                && !self.comp.modal
+                && self.comp.alive(Surf::Content(W1))
+            {
+                v.push(Step::Press);
+            }
+            // the X source takes XdndSelection once it has the press
+            if !self.x.owned_once && (sc == Scenario::Outbound || (self.x.held && self.comp.button))
+            {
+                v.push(Step::XOwner);
+            }
+            if self.x.sel == Sel::Xs && b.owner_lost > 0 {
+                v.push(Step::OwnerLost);
+            }
+            if b.modal > 0
+                && self.comp.button
+                && !dragging
+                && !self.comp.modal
+                && self.comp.pfocus.is_some()
+            {
+                v.push(Step::ModalGrab);
+            }
+            if self.comp.modal && !self.comp.button {
+                v.push(Step::ModalEnd);
+            }
+            if b.p_msgs > 0 {
+                if self.x.xs_active && self.x.mapped && !self.x.p_session {
+                    v.push(Step::PEnter);
+                }
+                if self.x.p_session {
+                    v.push(Step::PPosition);
+                    v.push(Step::PLeave);
+                    if !self.x.held {
+                        v.push(Step::PDrop);
+                    }
+                }
+            }
+            if self.x.fetch {
+                v.push(Step::TypesFetched);
+            }
+            if b.foreign > 0 && self.comp.over_foreign() {
+                v.push(Step::ForeignAccept(true));
+                v.push(Step::ForeignAccept(false));
+                v.push(Step::ForeignActions(COPY | MOVE, MOVE));
+                v.push(Step::ForeignActions(ALL, ASK));
+                v.push(Step::ForeignActions(NONE, NONE));
+            }
+            if b.foreign > 0 && !dragging {
+                v.push(Step::ForeignEnd(true));
+                v.push(Step::ForeignEnd(false));
+            }
+            // RECORD: the shown window under the pointer answers the X
+            // source while the drag is on it, and finishes after a drop
+            if self.record && b.observed > 0 {
+                for (a, act) in [
+                    (true, XAction::Copy),
+                    (true, XAction::Move),
+                    (false, XAction::None),
+                ] {
+                    if dragging && matches!(self.comp.under, Surf::Content(_)) {
+                        v.push(Step::ObsStatus(a, act));
+                    }
+                    if !dragging && self.x.xs_active {
+                        v.push(Step::ObsFinished(a, act));
                     }
                 }
             }
@@ -1320,8 +1569,11 @@ impl World {
 
     /// What one step made goes on the wire, a batch each way.
     fn flush(&mut self) {
-        if !self.pending.is_empty() {
-            self.c2s.push_back(std::mem::take(&mut self.pending));
+        if !self.pending.is_empty() || self.pending_gone.is_some() {
+            self.c2s.push_back(Batch {
+                cmds: std::mem::take(&mut self.pending),
+                gone: self.pending_gone.take(),
+            });
         }
         if !self.comp.out.is_empty() {
             self.s2c.push_back(self.comp.out.drain(..).collect());
@@ -1339,8 +1591,12 @@ impl World {
         let now = self.now;
         match s {
             Step::Process => {
-                for c in self.c2s.pop_front().unwrap() {
-                    self.comp.process(&c)?;
+                let b = self.c2s.pop_front().unwrap();
+                for c in &b.cmds {
+                    self.comp.process(c)?;
+                }
+                if let Some(w) = b.gone {
+                    self.comp.surfaces_gone(w);
                 }
             }
             Step::Deliver => {
@@ -1355,17 +1611,24 @@ impl World {
                 self.exec(cmds)?;
             }
             Step::ForeignDrag => {
-                let actions = match self.scenario {
-                    Scenario::Inbound { actions } => actions,
-                    Scenario::Outbound => ALL,
-                };
-                self.comp
-                    .foreign_drag(MIMES.iter().map(|m| (*m).to_owned()).collect(), actions);
+                self.budget.drags -= 1;
+                let mimes = MIMES.iter().map(|m| (*m).to_owned()).collect();
+                match self.scenario {
+                    Scenario::Inbound { actions } => self.comp.foreign_drag(mimes, actions),
+                    Scenario::Combined { actions } => {
+                        self.comp.foreign_drag_from_foreign(mimes, actions)
+                    }
+                    Scenario::Outbound => unreachable!(),
+                }
             }
+            Step::Press => self.comp.press(),
             Step::PointerTo(surf) => {
                 self.budget.pointer -= 1;
+                let implicit = self.comp.button
+                    && !self.comp.dragging()
+                    && self.comp.pfocus == Some(Surf::Content(W1));
                 self.comp.pointer_to(*surf);
-                if self.scenario == Scenario::Outbound && !self.comp.dragging() && self.x.held {
+                if self.scenario.outbound() && implicit && self.x.held {
                     // the implicit grab: the bridge sees the pointer leave
                     // the origin window's geometry
                     if *surf != Surf::Content(W1) && *surf != Surf::Header(W1) {
@@ -1374,6 +1637,11 @@ impl World {
                     }
                 }
             }
+            Step::ModalGrab => {
+                self.budget.modal -= 1;
+                self.comp.modal_grab();
+            }
+            Step::ModalEnd => self.comp.modal_end(),
             Step::Motion => {
                 self.budget.motion -= 1;
                 self.comp.motion();
@@ -1413,15 +1681,26 @@ impl World {
                 let cmds = self.dnd.finished(*w, *a, *act);
                 self.exec(cmds)?;
             }
-            Step::XGone(w) => {
+            Step::WindowGone(w) => {
                 self.budget.x_gone -= 1;
+                self.x.gone.push(*w);
                 if self.x.entered == Some(*w) {
                     // a destroyed window's session is over
                     self.x.entered = None;
                 }
                 self.x.dropped_on.retain(|d| d != w);
-                let cmds = self.dnd.window_gone(*w);
+                let cmds = self.dnd.window_gone(*w, now);
                 self.exec(cmds)?;
+                // the bridge's destroy path: the pointer's window gone, its
+                // held buttons are released unless a drag holds them
+                if self.x.pointer_on == Some(*w) {
+                    self.x.pointer_on = None;
+                    if !self.dnd.holds_buttons() {
+                        self.x.held = false;
+                    }
+                }
+                // then the window's surfaces are destroyed
+                self.pending_gone = Some(*w);
             }
             Step::XRequest(name, at_drop) => {
                 self.budget.x_request -= 1;
@@ -1449,14 +1728,16 @@ impl World {
                 self.dnd.transfer_done(offer, now);
             }
             Step::XOwner => {
-                self.x.owner = true;
+                self.x.sel = Sel::Xs;
+                self.x.xs_active = true;
                 self.x.owned_once = true;
                 let cmds = self.dnd.selection_owner(Some(XS), self.held());
                 self.exec(cmds)?;
             }
             Step::OwnerLost => {
                 self.budget.owner_lost -= 1;
-                self.x.owner = false;
+                self.x.sel = Sel::Nobody;
+                self.x.xs_active = false;
                 self.x.p_session = false;
                 // nothing is owed to a source that gave its selection up
                 self.x.p_drops = 0;
@@ -1529,6 +1810,11 @@ impl World {
                 self.apply(&Step::Process)?;
             } else if !self.s2c.is_empty() {
                 self.apply(&Step::Deliver)?;
+            } else if self.comp.modal {
+                // the user lets go during the shell grab, which ends
+                self.comp.button = false;
+                self.comp.modal_end();
+                self.flush();
             } else if self.comp.dragging() || self.comp.button {
                 self.comp.release();
                 self.flush();
@@ -1543,6 +1829,18 @@ impl World {
                 let cmds = self.dnd.tick(self.now);
                 self.exec(cmds)?;
                 self.flush();
+            } else if self.dnd.holds_buttons() && self.comp.pfocus.is_none() {
+                // the user comes back to a shown window: the pointer enters
+                // it (until then an X drag whose start the compositor never
+                // took keeps the X buttons down: nothing tells the bridge)
+                let Some(s) = [Surf::Content(W2), Surf::Content(W1)]
+                    .into_iter()
+                    .find(|s| self.comp.alive(*s))
+                else {
+                    return Ok(());
+                };
+                self.comp.pointer_to(s);
+                self.flush();
             } else {
                 return Ok(());
             }
@@ -1552,15 +1850,20 @@ impl World {
 
     /// What must hold once everything settled.
     pub fn check_rest(&self) -> Result<(), String> {
-        let left = self.comp.leftovers();
+        // an offer kept for the compositor's sake goes at the next enter
+        let left = self.comp.leftovers(&self.dnd.parked_offers());
         if !left.is_empty() {
             return Err(left.join("; "));
         }
         if !self.dnd.idle() {
             return Err(format!("the bridge is not idle: {:?}", self.dnd));
         }
-        if self.x.owned {
-            return Err("XdndSelection still owned".into());
+        if self.dnd.owns_selection() != (self.x.sel == Sel::D) {
+            return Err(format!(
+                "the bridge thinks D owns XdndSelection: {}, but its owner is {:?}",
+                self.dnd.owns_selection(),
+                self.x.sel
+            ));
         }
         if let Some(w) = self.x.entered {
             return Err(format!("XDND session with {w:#x} never ended"));
@@ -1596,16 +1899,19 @@ impl World {
         match s {
             Step::Process
             | Step::ForeignDrag
+            | Step::Press
             | Step::Motion
             | Step::Modifiers(_)
             | Step::Release
             | Step::Escape
+            | Step::ModalGrab
+            | Step::ModalEnd
             | Step::SelectionOffer
             | Step::ForeignAccept(_)
             | Step::ForeignActions(..)
             | Step::ForeignEnd(_) => Side::Comp,
             // before the drag the bridge sees the pointer leave the origin
-            Step::PointerTo(_) if self.scenario == Scenario::Outbound => Side::Both,
+            Step::PointerTo(_) if self.scenario.outbound() => Side::Both,
             Step::PointerTo(_) => Side::Comp,
             // these read the compositor's button and pointer
             Step::XOwner | Step::OwnerLost | Step::ObsStatus(..) | Step::ObsFinished(..) => {
@@ -1615,7 +1921,7 @@ impl World {
             | Step::Tick
             | Step::XStatus(..)
             | Step::XFinished(..)
-            | Step::XGone(_)
+            | Step::WindowGone(_)
             | Step::XRequest(..)
             | Step::TransferDone
             | Step::PEnter

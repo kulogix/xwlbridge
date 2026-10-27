@@ -31,7 +31,18 @@
 //!   bridge made before the drop reaches the compositor only after it. The
 //!   offer is destroyed right after (wayland.xml: no other request after
 //!   `finish`).
-//! - `destroy()`: once.
+//! - `destroy()`: once, and never while the compositor may still read the
+//!   offer: mutter 50.1 keeps a plain pointer to a drag's current offer
+//!   (`meta_wayland_data_source_set_current_offer`), clears it when the drag
+//!   moves on (`meta_wayland_drag_grab_set_focus`) but not when the surface
+//!   under the drag is destroyed (`on_drag_focus_destroyed` only sends
+//!   leave), and `destroy_data_offer` clears it only for a source that is no
+//!   longer the drag's; the next modifier change then reads the freed offer
+//!   (`meta_wayland_data_source_set_user_action`). So an offer whose leave
+//!   came from the bridge destroying the surface under it is kept
+//!   ([`Offers::park`]) until the compositor let go of it: the next enter
+//!   (the focus change that made it cleared the pointer first), or its
+//!   source destroyed.
 //!
 //! A selection offer is destroyed at once: while `-clipboard`'s relay runs,
 //! the clipboard is mutter's and Xwayland's business, not the reverse
@@ -69,6 +80,9 @@ pub struct Offer {
     actions: Option<(u32, u32)>,
     /// `wl_data_device.drop` came for it.
     dropped: bool,
+    /// Kept for the compositor's sake, nothing requested on it any more
+    /// ([`Offers::park`]).
+    parked: bool,
 }
 
 /// The live offers: introduced and not destroyed yet.
@@ -89,8 +103,9 @@ impl Offers {
         self.live.get(&id)
     }
 
+    /// No offer is held (offers kept for the compositor's sake aside).
     pub fn is_empty(&self) -> bool {
-        self.live.is_empty()
+        self.live.values().all(|o| o.parked)
     }
 
     /// `wl_data_device.data_offer`: a new offer. An id still live is the
@@ -107,6 +122,7 @@ impl Offers {
                 accepted: None,
                 actions: None,
                 dropped: false,
+                parked: false,
             },
         );
     }
@@ -173,7 +189,7 @@ impl Offers {
         let Kind::Dnd { serial } = o.kind else {
             return;
         };
-        if o.dropped || o.accepted.as_deref() == mime {
+        if o.dropped || o.parked || o.accepted.as_deref() == mime {
             return;
         }
         if let Some(m) = mime
@@ -205,7 +221,7 @@ impl Offers {
         let Some(o) = self.live.get_mut(&id) else {
             return;
         };
-        if !matches!(o.kind, Kind::Dnd { .. }) || o.dropped {
+        if !matches!(o.kind, Kind::Dnd { .. }) || o.dropped || o.parked {
             return;
         }
         Self::set(id, o, actions, preferred, out);
@@ -235,6 +251,7 @@ impl Offers {
             return false;
         };
         if !matches!(o.kind, Kind::Dnd { .. })
+            || o.parked
             || !o.mimes.iter().any(|t| t == mime)
             || wire::ident(mime, wire::RECEIVE).is_none()
         {
@@ -289,9 +306,51 @@ impl Offers {
         }
     }
 
-    /// Destroys every live offer.
-    pub fn destroy_all(&mut self, out: &mut Vec<Cmd>) {
-        let ids: Vec<OfferId> = self.live.keys().copied().collect();
+    /// Keeps `id` (still live) without making any request on it: its leave
+    /// came because the bridge destroyed the surface under the drag, and the
+    /// compositor still points to it as the drag's current offer (see the
+    /// module's `destroy` rule). [`Offers::release_parked`] destroys it.
+    pub fn park(&mut self, id: OfferId) {
+        if let Some(o) = self.live.get_mut(&id) {
+            o.parked = true;
+        }
+    }
+
+    /// Destroys the kept offers: the compositor let go of them (it entered
+    /// a surface since, which clears its pointer first).
+    pub fn release_parked(&mut self, out: &mut Vec<Cmd>) {
+        let ids: Vec<OfferId> = self
+            .live
+            .iter()
+            .filter(|(_, o)| o.parked)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.destroy(id, out);
+        }
+    }
+
+    /// The offers kept for the compositor's sake.
+    #[cfg(test)]
+    pub fn parked(&self) -> Vec<OfferId> {
+        self.live
+            .iter()
+            .filter(|(_, o)| o.parked)
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Destroys every live offer that is no longer the compositor's current
+    /// one for sure: not `keep` (the one under the pointer), not kept, and
+    /// named by an enter or a selection (one only introduced may be the
+    /// offer of an enter still to come).
+    pub fn destroy_settled(&mut self, keep: Option<OfferId>, out: &mut Vec<Cmd>) {
+        let ids: Vec<OfferId> = self
+            .live
+            .iter()
+            .filter(|(id, o)| Some(**id) != keep && !o.parked && o.kind != Kind::New)
+            .map(|(id, _)| *id)
+            .collect();
         for id in ids {
             self.destroy(id, out);
         }

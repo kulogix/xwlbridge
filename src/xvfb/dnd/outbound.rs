@@ -22,7 +22,16 @@
 //!   `start_drag` (mutter's fixed set for X sources), from A's surface with
 //!   the press' serial. The compositor's `wl_pointer.leave` that follows
 //!   must not release the X buttons ([`Outbound::holds_buttons`]): the X
-//!   source's drag goes on until the Wayland one ends.
+//!   source's drag goes on until the Wayland one ends. The drag counts as
+//!   running only once the compositor says so: a taken `start_drag` sends
+//!   the source a `target` event at once (mutter's drag grab sets its first
+//!   focus), and before every enter of the bridge's own offer; a leave
+//!   proves nothing (a shell grab such as the lock screen sends one and makes
+//!   mutter ignore the `start_drag`). Proof that no drag of the bridge's
+//!   runs ends it as if it never started: a button release still delivered
+//!   to the pointer (mutter's drag grab takes every button event while it
+//!   runs), a `wl_pointer.enter` (it sends none either), another drag's
+//!   enter (one drag at a time).
 //! - **Over another client's surface** (or none): P stays mapped and the X
 //!   pointer parked on it. Each `XdndPosition` to P is answered with an
 //!   `XdndStatus` saying what the Wayland target says (accept: the source
@@ -45,15 +54,25 @@
 //!   an `XdndStatus` that refuses, then the release, so it sends
 //!   `XdndLeave` (over B the pointer first goes to P, whose next answer
 //!   refuses). A drop it made on P anyway gets `XdndFinished(0)`.
-//! - The X source losing `XdndSelection` ends everything at once.
+//! - The X source losing `XdndSelection` ends everything at once; so does
+//!   the bridge's window D taking it for a Wayland drag over a shown window
+//!   ([`Outbound::yield_selection`], as mutter cancels an X source's drag
+//!   when a Wayland drag takes the selection), and the origin window going
+//!   away ends the drag as a cancel (mutter's `destroy_data_device_origin`).
 //!
 //! Every way out releases the X buttons exactly once, destroys the source
 //! exactly once, and answers each `XdndDrop` P received once.
+//!
+//! An offer the compositor left because the bridge destroyed the surface
+//! under the drag is not destroyed at that leave but kept ([`Offers::park`])
+//! until the source is gone: mutter 50.1 still points to it as the drag's
+//! current offer then, and would read the freed offer on the next modifier
+//! change.
 
 use super::codec::{VERSION, XAction};
 use super::offer::{Offers, final_action};
 use super::tables::{source_mimes, to_wl, to_x, x_target};
-use super::{ALL, COPY, Cmd, MOVE, Millis, NONE, OfferId, SourceId, XWindow};
+use super::{ALL, COPY, Cmd, Enter, MOVE, Millis, NONE, OfferId, SourceId, XWindow};
 
 /// How long the X source has to answer P with an `XdndEnter` before its
 /// types are fetched.
@@ -104,6 +123,11 @@ struct Own {
     offer: OfferId,
     /// The shown window whose content it is, `None` for a header or shadow.
     window: Option<XWindow>,
+    /// The shown window whose surface it is (content, header or shadow).
+    on: Option<XWindow>,
+    /// That window went away: the compositor's next leave is its surface's
+    /// destruction.
+    gone: bool,
     /// That window's last `XdndStatus` action, seen through RECORD.
     status: XAction,
     dropped: bool,
@@ -114,14 +138,19 @@ struct Own {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct Drag {
     owner: XWindow,
+    /// The shown window the button went down on (the drag's origin).
+    origin: XWindow,
     source: SourceId,
     /// The X source's type names.
     names: Vec<String>,
     xs: Option<XSession>,
-    /// The compositor showed the drag runs (the origin's pointer leave, an
-    /// event of the source, an enter).
+    /// The compositor showed the drag runs: an event of the source (the
+    /// first comes as the drag starts), and so an enter of the own offer.
     confirmed: bool,
     own: Option<Own>,
+    /// An own offer kept after its surface went away under the drag, until
+    /// the source is destroyed (see the module's last paragraph).
+    parked: Option<OfferId>,
     /// The source's last `target` named a type.
     has_target: bool,
     /// The source's last `action`.
@@ -160,6 +189,7 @@ enum Phase {
     /// An X drag with no type a Wayland drag could carry: it stays inside X.
     Declined {
         owner: XWindow,
+        origin: XWindow,
     },
     Drag(Box<Drag>),
 }
@@ -220,10 +250,53 @@ impl Outbound {
     }
 
     /// `wl_data_device` events belong to this drag (the bridge's own offer):
-    /// it runs and has not dropped.
+    /// it runs (the compositor said so: the source's `target` event comes
+    /// before every enter of the own offer) and has not dropped.
     pub fn routes_own(&self) -> bool {
         matches!(&self.phase, Phase::Drag(d)
-            if d.source_live && d.outcome.is_none() && !d.dropped)
+            if d.confirmed && d.source_live && d.outcome.is_none() && !d.dropped)
+    }
+
+    /// The drag has not ended (no outcome, no drop: the X buttons are still
+    /// held for it), so the compositor's drag of the source may run.
+    fn open(d: &Drag) -> bool {
+        d.outcome.is_none() && !d.dropped && !d.released
+    }
+
+    /// Destroys the source, once, and an own offer kept for mutter's sake
+    /// with it (with the source gone, no compositor state points to it).
+    fn end_source(d: &mut Drag, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        if d.source_live {
+            d.source_live = false;
+            out.push(Cmd::DestroySource { source: d.source });
+        }
+        if let Some(p) = d.parked.take() {
+            offers.destroy(p, out);
+        }
+    }
+
+    /// Proof that no drag of the bridge's source runs (see the module doc):
+    /// an open drag ends as if it never started. The source is destroyed
+    /// (which also ends a drag the compositor took and then stopped telling
+    /// about), P refuses the X source, and `release` releases the X buttons
+    /// (false: the caller sends the user's release to X itself).
+    pub fn no_drag_runs(&mut self, offers: &mut Offers, release: bool, out: &mut Vec<Cmd>) {
+        let Phase::Drag(d) = &mut self.phase else {
+            return;
+        };
+        if !Self::open(d) {
+            return;
+        }
+        Self::end_source(d, offers, out);
+        if let Some(own) = d.own.take() {
+            offers.destroy(own.offer, out);
+        }
+        Self::send_status(d, false, XAction::None, out);
+        if release {
+            out.push(Cmd::ReleaseButtons);
+        }
+        self.unmap(out);
+        self.phase = Phase::Idle;
     }
 
     /// The bridge's own offer is entered and not dropped.
@@ -244,7 +317,7 @@ impl Outbound {
             Phase::Idle => true,
             Phase::Armed { owner: o, .. }
             | Phase::Probing { owner: o, .. }
-            | Phase::Declined { owner: o } => owner == Some(*o),
+            | Phase::Declined { owner: o, .. } => owner == Some(*o),
             Phase::Drag(d) => owner == Some(d.owner),
         };
         if !same {
@@ -276,7 +349,7 @@ impl Outbound {
 
     /// `wl_pointer.button` released the last button: whether the release
     /// goes to X now (false: the drag releases the buttons itself).
-    pub fn button_released(&mut self, out: &mut Vec<Cmd>) -> bool {
+    pub fn button_released(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) -> bool {
         match &mut self.phase {
             Phase::Idle => true,
             Phase::Armed { .. } | Phase::Declined { .. } => {
@@ -288,27 +361,33 @@ impl Outbound {
                 self.phase = Phase::Idle;
                 true
             }
-            // the pointer still had its focus: start_drag was not taken
-            // (a stale serial), and the X source sees the release itself
-            Phase::Drag(d) if !d.confirmed => {
-                if d.source_live {
-                    out.push(Cmd::DestroySource { source: d.source });
-                }
-                self.unmap(out);
-                self.phase = Phase::Idle;
+            // a release the pointer still gets: no drag grab runs (mutter's
+            // takes every button event), so start_drag was not taken (a
+            // stale serial, a shell grab that took the focus first), and
+            // the X source sees the release itself
+            Phase::Drag(d) if Self::open(d) => {
+                self.no_drag_runs(offers, false, out);
                 true
             }
             Phase::Drag(d) => d.released,
         }
     }
 
-    /// `wl_pointer.leave`: whether it may release the X buttons.
+    /// `wl_pointer.enter`: no drag grab runs (mutter's sends the pointer no
+    /// focus while it does), so an open drag of the bridge's never started
+    /// or ended unseen; it ends and the X buttons its leave kept are
+    /// released, at the enter as Xwayland releases held buttons.
+    pub fn pointer_entered(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        self.no_drag_runs(offers, true, out);
+    }
+
+    /// `wl_pointer.leave`: whether it may release the X buttons. The leave
+    /// a taken `start_drag` causes must not; nor may one that comes while
+    /// `start_drag` is still on its way, as there is no telling the two
+    /// apart yet (what ends such a drag: [`Outbound::no_drag_runs`]).
     pub fn pointer_left(&mut self, out: &mut Vec<Cmd>) -> bool {
         match &mut self.phase {
-            Phase::Drag(d) if !d.released => {
-                d.confirmed = true;
-                false
-            }
+            Phase::Drag(d) if !d.released => false,
             Phase::Drag(_) | Phase::Idle => true,
             Phase::Armed { .. } | Phase::Declined { .. } => {
                 self.phase = Phase::Idle;
@@ -333,7 +412,10 @@ impl Outbound {
         let mimes = source_mimes(&names);
         if mimes.is_empty() {
             self.unmap(out);
-            self.phase = Phase::Declined { owner };
+            self.phase = Phase::Declined {
+                owner,
+                origin: held.window,
+            };
             return;
         }
         let source = SourceId(self.next_source);
@@ -350,11 +432,13 @@ impl Outbound {
         });
         self.phase = Phase::Drag(Box::new(Drag {
             owner,
+            origin: held.window,
             source,
             names,
             xs,
             confirmed: false,
             own: None,
+            parked: None,
             has_target: false,
             action: NONE,
             source_live: true,
@@ -564,13 +648,19 @@ impl Outbound {
     }
 
     /// `wl_data_source.dnd_finished`.
-    pub fn source_finished(&mut self, source: SourceId, now: Millis, out: &mut Vec<Cmd>) {
+    pub fn source_finished(
+        &mut self,
+        offers: &mut Offers,
+        source: SourceId,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
         let Some(d) = self.live(source) else {
             return;
         };
+        d.confirmed = true;
         d.outcome = Some(Outcome::Finished(d.action));
-        d.source_live = false;
-        out.push(Cmd::DestroySource { source });
+        Self::end_source(d, offers, out);
         if !d.released {
             // a drop the compositor took for the desktop itself
             // (application/x-rootwindow-drop) comes without
@@ -593,8 +683,7 @@ impl Outbound {
             return;
         };
         d.outcome = Some(Outcome::Cancelled);
-        d.source_live = false;
-        out.push(Cmd::DestroySource { source });
+        Self::end_source(d, offers, out);
         let over_own = !d.released && d.own.and_then(|o| o.window).is_some();
         if let Some(own) = d.own.take() {
             offers.destroy(own.offer, out);
@@ -615,21 +704,14 @@ impl Outbound {
         self.conclude(now, out);
     }
 
-    /// `wl_data_device.enter` with the bridge's own `offer`, on the content
-    /// of shown window `window` (`None`: a header or shadow), at `root`;
-    /// `aware`: the window speaks XDND (`XdndAware` 3 or later).
-    #[allow(clippy::too_many_arguments)]
-    pub fn own_enter(
-        &mut self,
-        offers: &mut Offers,
-        offer: OfferId,
-        serial: u32,
-        window: Option<XWindow>,
-        aware: bool,
-        root: (i16, i16),
-        out: &mut Vec<Cmd>,
-    ) {
+    /// `wl_data_device.enter` `e` with the bridge's own offer; `aware`: the
+    /// shown window whose content it is speaks XDND (`XdndAware` 3 or
+    /// later).
+    pub fn own_enter(&mut self, offers: &mut Offers, e: &Enter, aware: bool, out: &mut Vec<Cmd>) {
         let record = self.record;
+        let Some(offer) = e.offer else {
+            return;
+        };
         let Some(d) = self.drag() else {
             offers.destroy(offer, out);
             return;
@@ -638,12 +720,16 @@ impl Outbound {
         if let Some(old) = d.own.take() {
             offers.destroy(old.offer, out);
         }
-        if !offers.entered(offer, serial) {
+        if !offers.entered(offer, e.serial) {
             return;
         }
+        let window = e.window.filter(|_| e.content && !e.destroyed);
+        let root = e.root;
         d.own = Some(Own {
             offer,
             window,
+            on: e.window,
+            gone: e.destroyed,
             status: XAction::None,
             dropped: false,
             deadline: 0,
@@ -691,7 +777,16 @@ impl Outbound {
         };
         d.own = None;
         let park = !d.released && d.outcome.is_none();
-        offers.destroy(own.offer, out);
+        if own.gone && d.source_live {
+            // the leave of a surface the bridge destroyed: mutter still
+            // points to the offer as the source's current one
+            offers.park(own.offer);
+            if let Some(old) = d.parked.replace(own.offer) {
+                offers.destroy(old, out);
+            }
+        } else {
+            offers.destroy(own.offer, out);
+        }
         if park {
             self.map(out);
             out.push(Cmd::NudgePointer);
@@ -901,10 +996,7 @@ impl Outbound {
     /// selection.
     pub fn abort(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
         if let Phase::Drag(d) = &mut self.phase {
-            if d.source_live {
-                d.source_live = false;
-                out.push(Cmd::DestroySource { source: d.source });
-            }
+            Self::end_source(d, offers, out);
             if !d.released {
                 d.released = true;
                 out.push(Cmd::ReleaseButtons);
@@ -915,6 +1007,81 @@ impl Outbound {
         }
         self.unmap(out);
         self.phase = Phase::Idle;
+    }
+
+    /// The bridge's window D takes `XdndSelection` for a Wayland drag over a
+    /// shown window, so the X source loses it: what is left of its drag (a
+    /// drag ends in Wayland before the X source's own end) ends at once, as
+    /// mutter cancels an X source's drag when a Wayland drag takes the
+    /// selection: the source destroyed, P refusing and the buttons released
+    /// if they are still held, a drop on P still waiting for its answer
+    /// refused (no conversion can reach the X source's data any more), P
+    /// unmapped.
+    pub fn yield_selection(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        if let Phase::Drag(d) = &mut self.phase {
+            Self::end_source(d, offers, out);
+            if let Some(own) = d.own.take() {
+                offers.destroy(own.offer, out);
+            }
+            if !d.released {
+                d.released = true;
+                Self::send_status(d, false, XAction::None, out);
+                out.push(Cmd::ReleaseButtons);
+            }
+            if let Some(xs) = d.xs.filter(|_| d.x_dropped && !d.x_answered) {
+                out.push(Cmd::SendFinished {
+                    to: xs.source,
+                    version: xs.version,
+                    accepted: false,
+                    action: XAction::None,
+                });
+            }
+        }
+        self.unmap(out);
+        self.phase = Phase::Idle;
+    }
+
+    /// X window `window` was destroyed (before the caller destroys its
+    /// surfaces). The origin's: before the drag starts nothing is started
+    /// from it; an open drag ends as a cancel, as mutter ends a drag whose
+    /// origin goes away (`destroy_data_device_origin`). A shown window the
+    /// own offer is on: its surface's leave comes next, and the offer is
+    /// kept then (see the module's last paragraph); one a drop was made on
+    /// (with RECORD) answers nothing any more.
+    pub fn window_gone(
+        &mut self,
+        offers: &mut Offers,
+        window: XWindow,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
+        match &mut self.phase {
+            Phase::Armed { held, .. } if held.window == window => self.phase = Phase::Idle,
+            Phase::Declined { origin, .. } if *origin == window => self.phase = Phase::Idle,
+            Phase::Probing { held, .. } if held.window == window => {
+                self.unmap(out);
+                self.phase = Phase::Idle;
+            }
+            Phase::Drag(d) => {
+                if d.origin == window && Self::open(d) {
+                    let source = d.source;
+                    self.source_cancelled(offers, source, now, out);
+                    return;
+                }
+                let Some(own) = d.own.as_mut().filter(|o| o.on == Some(window)) else {
+                    return;
+                };
+                if own.dropped {
+                    let offer = own.offer;
+                    d.own = None;
+                    offers.destroy(offer, out);
+                    self.conclude(now, out);
+                } else {
+                    own.gone = true;
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Nothing is going on.

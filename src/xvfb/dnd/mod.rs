@@ -35,7 +35,20 @@
 //! - the model's unit of interleaving: the Wayland requests of one dispatch
 //!   flushed together, and X messages handled between dispatches of
 //!   Wayland events, not inside one (the reverse loop's poll-dispatch-drain
-//!   order does both).
+//!   order does both);
+//! - [`Dnd::window_gone`] before the window's surfaces are destroyed, and
+//!   the pointer's events ([`Dnd::pointer_left`], [`Dnd::pointer_entered`],
+//!   [`Dnd::button_released`]) as they come: they are what shows that a
+//!   drag of the bridge's is not running.
+//!
+//! What the proofs cover (`tests.rs`), within the budgets they list: one
+//! Wayland app's drag over the shown windows, or two one after the other
+//! (a second drag while the first drop still finishes); one X app's drag
+//! out of a shown window; one of each in one world, in either order (a
+//! drag's tail while the other starts, `XdndSelection` changing hands); a
+//! shell grab taking the pointer while `start_drag` is on its way; shown
+//! windows destroyed, with their surfaces, under a drag, the origin among
+//! them.
 
 pub mod codec;
 pub mod inbound;
@@ -80,12 +93,38 @@ pub struct SourceId(pub u32);
 
 /// An X drop target for a Wayland drag: the shown window, where its
 /// messages go (its valid `XdndProxy`, else itself: [`codec::send_to`]) and
-/// the version both speak ([`codec::negotiate`]).
+/// the version both speak ([`codec::negotiate`] of the `XdndAware` of the
+/// window the messages go to: [`XTarget::read`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct XTarget {
     pub window: XWindow,
     pub dest: XWindow,
     pub version: u8,
+}
+
+impl XTarget {
+    /// The target shown window `window` is, from its properties: `proxy`
+    /// its `XdndProxy` ([`codec::window_prop`]), `proxy_of_proxy` that
+    /// window's own `XdndProxy`, and `aware_of(w)` the `XdndAware` version
+    /// of window `w` ([`codec::aware`]), asked of the window the messages go
+    /// to: the proxy when it is valid (XDND: the proxy "should be checked
+    /// for XdndAware and ... receive all the client messages", as GTK's
+    /// `xdnd_check_dest` does), else `window`. `None`: not XDND-aware, or
+    /// older than version 3.
+    pub fn read(
+        window: XWindow,
+        proxy: Option<XWindow>,
+        proxy_of_proxy: Option<XWindow>,
+        aware_of: impl FnOnce(XWindow) -> Option<u32>,
+    ) -> Option<XTarget> {
+        let dest = codec::send_to(window, proxy, proxy_of_proxy);
+        let version = codec::negotiate(aware_of(dest))?;
+        Some(XTarget {
+            window,
+            dest,
+            version,
+        })
+    }
 }
 
 /// What the machines ask for, in order.
@@ -135,10 +174,12 @@ pub enum Cmd {
     DestroySource { source: SourceId },
 
     // XDND with the bridge as the source, from its window D
-    /// D takes `XdndSelection`.
+    /// D takes `XdndSelection` (mutter takes it with `CurrentTime`; a
+    /// TIMESTAMP conversion answers the time it was taken at). It is never
+    /// given up, as mutter never gives its own up: an X client takes it
+    /// (XFixes tells [`Dnd::selection_owner`]), and a disown could only clear
+    /// the ownership of a client that took it since.
     OwnSelection,
-    /// D gives `XdndSelection` up.
-    DisownSelection,
     /// `XdndEnter` (D's `XdndTypeList` first when there are more than three
     /// types).
     SendEnter { to: XTarget, types: Vec<String> },
@@ -202,9 +243,16 @@ pub enum Cmd {
 pub struct Enter {
     pub serial: u32,
     pub offer: Option<OfferId>,
-    /// The shown window whose content surface it is; `None` for a header,
-    /// a shadow, or a surface that is no shown window's.
+    /// The shown window whose surface it is (its content, header or
+    /// shadow); `None` for a surface that is no shown window's.
     pub window: Option<XWindow>,
+    /// The surface is that window's content (a drop target), not its header
+    /// or shadow.
+    pub content: bool,
+    /// The bridge destroyed that surface already ([`Dnd::window_gone`]
+    /// came, and the compositor's enter crossed the destroy request): no
+    /// drop target, and the leave that follows is the destruction's.
+    pub destroyed: bool,
     /// The pointer in root coordinates (`to_desk` and `root_position`).
     pub root: (i16, i16),
     /// The compositor's time of the last pointer event, ms.
@@ -249,14 +297,19 @@ impl Dnd {
         self.offers.source_actions(offer, actions);
     }
 
-    /// `wl_data_offer.action`.
-    pub fn offer_action(&mut self, offer: OfferId, action: u32) {
+    /// `wl_data_offer.action`: a changed choice of the compositor's (the
+    /// user's modifiers) is sent to the X target at once.
+    pub fn offer_action(&mut self, offer: OfferId, action: u32, now: Millis) -> Vec<Cmd> {
+        let mut out = Vec::new();
         self.offers.action(offer, action);
+        self.inbound
+            .action_changed(&self.offers, offer, now, &mut out);
+        out
     }
 
     /// `wl_data_device.enter`. `target_of` finds a shown window's XDND
-    /// target (its `XdndAware` and `XdndProxy`), `None` for a window that
-    /// does not speak XDND.
+    /// target ([`XTarget::read`]), `None` for a window that does not speak
+    /// XDND.
     pub fn enter(
         &mut self,
         e: Enter,
@@ -264,35 +317,34 @@ impl Dnd {
         target_of: impl FnOnce(XWindow) -> Option<XTarget>,
     ) -> Vec<Cmd> {
         let mut out = Vec::new();
+        // the compositor let go of its previous offer before it made this
+        // one (meta_wayland_drag_grab_set_focus): offers kept for its sake go
+        self.offers.release_parked(&mut out);
         self.offers.destroy_new(e.offer, &mut out);
+        let content = e.window.filter(|_| e.content && !e.destroyed);
         if self.outbound.routes_own() {
-            if let Some(offer) = e.offer {
-                let aware = e.window.and_then(target_of).is_some();
-                self.outbound.own_enter(
-                    &mut self.offers,
-                    offer,
-                    e.serial,
-                    e.window,
-                    aware,
-                    e.root,
-                    &mut out,
-                );
-            }
-        } else if let Some(offer) = e.offer {
-            let to = e.window.and_then(target_of);
-            self.inbound.enter(
-                &mut self.offers,
-                offer,
-                e.serial,
-                to,
-                e.root,
-                e.time,
-                now,
-                &mut out,
-            );
-        } else {
-            self.inbound.leave(&mut self.offers, &mut out);
+            let aware = content.and_then(target_of).is_some();
+            self.outbound
+                .own_enter(&mut self.offers, &e, aware, &mut out);
+            return out;
         }
+        // another drag's enter: one of the bridge's does not run (one drag
+        // at a time, and an enter of the own offer comes after the source's
+        // target event, which routes_own needs)
+        self.outbound.no_drag_runs(&mut self.offers, true, &mut out);
+        if e.offer.is_none() {
+            self.inbound.leave(&mut self.offers, &mut out);
+            return out;
+        }
+        let to = content.and_then(target_of);
+        let mut cmds = Vec::new();
+        self.inbound.enter(&mut self.offers, &e, to, now, &mut cmds);
+        if cmds.contains(&Cmd::OwnSelection) {
+            // D takes XdndSelection from the X source of a drag that has
+            // ended on the Wayland side: what is left of that drag ends first
+            self.outbound.yield_selection(&mut self.offers, &mut out);
+        }
+        out.extend(cmds);
         out
     }
 
@@ -376,10 +428,14 @@ impl Dnd {
         self.inbound.transfer_done(offer, now);
     }
 
-    /// X window `window` was destroyed.
-    pub fn window_gone(&mut self, window: XWindow) -> Vec<Cmd> {
+    /// X window `window` was destroyed; called before the caller destroys
+    /// its surfaces (the compositor's leave of a surface under a drag that
+    /// follows must not destroy the offer: see [`offer`]'s `destroy` rule).
+    pub fn window_gone(&mut self, window: XWindow, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
         self.inbound.target_gone(&mut self.offers, window, &mut out);
+        self.outbound
+            .window_gone(&mut self.offers, window, now, &mut out);
         out
     }
 
@@ -388,9 +444,15 @@ impl Dnd {
     pub fn selection_owner(&mut self, owner: Option<XWindow>, held: Option<Held>) -> Vec<Cmd> {
         let mut out = Vec::new();
         if owner != Some(self.d) {
+            self.inbound.lost_selection(&mut self.offers, &mut out);
             self.outbound.owner(&mut self.offers, owner, held, &mut out);
         }
         out
+    }
+
+    /// D owns `XdndSelection`, as the machine was told.
+    pub fn owns_selection(&self) -> bool {
+        self.inbound.owns_selection()
     }
 
     /// The pointer left the window its button went down on.
@@ -401,11 +463,18 @@ impl Dnd {
     }
 
     /// `wl_pointer.button` released the last button: whether to send the
-    /// release to X now.
+    /// release to X now (after the commands).
     pub fn button_released(&mut self) -> (bool, Vec<Cmd>) {
         let mut out = Vec::new();
-        let forward = self.outbound.button_released(&mut out);
+        let forward = self.outbound.button_released(&mut self.offers, &mut out);
         (forward, out)
+    }
+
+    /// `wl_pointer.enter`.
+    pub fn pointer_entered(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.pointer_entered(&mut self.offers, &mut out);
+        out
     }
 
     /// `wl_pointer.leave`: whether it may release the X buttons.
@@ -482,7 +551,8 @@ impl Dnd {
     /// `wl_data_source.dnd_finished`.
     pub fn source_finished(&mut self, source: SourceId, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
-        self.outbound.source_finished(source, now, &mut out);
+        self.outbound
+            .source_finished(&mut self.offers, source, now, &mut out);
         out
     }
 
@@ -550,13 +620,25 @@ impl Dnd {
             .min()
     }
 
-    /// Ends everything (the connection or the agent goes away).
+    /// Ends every drag (the agent goes away): the X side as
+    /// [`inbound::Inbound::reset`] and [`outbound::Outbound::abort`] end it,
+    /// every offer the compositor no longer reads destroyed. An offer it may
+    /// still read is kept until its event comes (the leave or drop of the
+    /// drag under the pointer, the next enter for one kept already): the
+    /// machine is idle then. When the Wayland connection itself goes away
+    /// the machine is simply dropped.
     pub fn reset(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
-        self.inbound.reset(&mut self.offers, &mut out);
+        let keep = self.inbound.reset(&mut self.offers, &mut out);
         self.outbound.abort(&mut self.offers, &mut out);
-        self.offers.destroy_all(&mut out);
+        self.offers.destroy_settled(keep, &mut out);
         out
+    }
+
+    /// The offers kept for the compositor's sake ([`offer::Offers::park`]).
+    #[cfg(test)]
+    pub fn parked_offers(&self) -> Vec<OfferId> {
+        self.offers.parked()
     }
 
     /// See [`outbound::Outbound::holds_buttons`].
@@ -569,7 +651,8 @@ impl Dnd {
         self.outbound.parks_pointer()
     }
 
-    /// Nothing is held: no offer, no drag either way.
+    /// Nothing is held: no offer (but one kept for the compositor's sake),
+    /// no drag either way.
     pub fn idle(&self) -> bool {
         self.offers.is_empty() && !self.inbound.busy() && self.outbound.idle()
     }
