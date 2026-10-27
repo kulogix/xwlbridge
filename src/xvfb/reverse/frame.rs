@@ -1,0 +1,1034 @@
+//! The frame path of a shown window: its header and drop shadow
+//! subsurfaces, their buffers and their paints, and the commit of the
+//! content's frames that shows them (`try_paint`).
+
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::time::Instant;
+
+use wayland_client::QueueHandle;
+use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_subsurface, wl_surface};
+use wayland_protocols::wp::presentation_time::client::wp_presentation;
+use wayland_protocols::wp::viewporter::client::wp_viewport;
+use x11rb::connection::Connection;
+use x11rb::protocol::xproto::{ConnectionExt as _, Window};
+use x11rb::protocol::{composite, shm};
+
+use super::decor;
+use super::{
+    AnyError, BufferMark, Buffers, FeedbackMark, Fence, Parent, PresentKind, Role, State, Target,
+    attach_parent, frame_bytes, frame_x, letterbox, logical_x, memfd, monotonic_ns,
+    surface_logical, surface_x,
+};
+
+/// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
+/// `max` pixels (at 0 if it can't be).
+/// Reads `len` bytes at `offset` from `fd` (a memfd frame) into a Vec.
+fn pread_all(fd: &OwnedFd, offset: usize, len: usize) -> std::io::Result<Vec<u8>> {
+    let mut out = vec![0u8; len];
+    let mut got = 0;
+    while got < len {
+        let n = unsafe {
+            libc::pread(
+                fd.as_raw_fd(),
+                out[got..].as_mut_ptr().cast(),
+                len - got,
+                (offset + got) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short frame",
+            ));
+        }
+        got += n as usize;
+    }
+    Ok(out)
+}
+
+/// Writes `data` at `offset` into `fd`.
+fn pwrite_all(fd: &OwnedFd, offset: usize, data: &[u8]) -> std::io::Result<()> {
+    let mut put = 0;
+    while put < data.len() {
+        let n = unsafe {
+            libc::pwrite(
+                fd.as_raw_fd(),
+                data[put..].as_ptr().cast(),
+                data.len() - put,
+                (offset + put) as libc::off_t,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        put += n as usize;
+    }
+    Ok(())
+}
+
+/// Asks wp_presentation for the commit-to-presentation time of `w`'s next
+/// commit of `surface` (only with XWLBRIDGE_PRESENT_STATS).
+fn request_feedback(
+    presentation: Option<&wp_presentation::WpPresentation>,
+    enabled: bool,
+    qh: &QueueHandle<State>,
+    w: Window,
+    surface: &wl_surface::WlSurface,
+) {
+    if !enabled {
+        return;
+    }
+    let (Some(presentation), Some(at_ns)) = (presentation, monotonic_ns()) else {
+        return;
+    };
+    presentation.feedback(surface, qh, FeedbackMark { window: w, at_ns });
+}
+
+/// The header's or the shadow's pixels: their own memfd and two wl_shm
+/// buffers, painted only when the title/focus/size changes (never per frame).
+pub(super) struct HeaderBuffers {
+    pool: wl_shm_pool::WlShmPool,
+    buffers: [wl_buffer::WlBuffer; 2],
+    pub(super) busy: [bool; 2],
+    width: u16,
+    height: u16,
+    stride: usize,
+    map: *mut u8,
+    len: usize,
+}
+
+impl Drop for HeaderBuffers {
+    fn drop(&mut self) {
+        // SAFETY: `map` is the mmap of `len` bytes made in `paint_header`.
+        unsafe { libc::munmap(self.map.cast(), self.len) };
+    }
+}
+
+/// A framed window's header and drop shadow: two `wl_subsurface`s of the
+/// content surface.  The header is above the parent, the shadow below it; the
+/// shadow extends [`decor::SHADOW_PAD`] px outside the window geometry, where
+/// the compositor sends no input.
+pub(super) struct Chrome {
+    surface: wl_surface::WlSurface,
+    subsurface: wl_subsurface::WlSubsurface,
+    /// The header's buffer is in X pixels (painted at S); the destination is
+    /// the logical header size (header logical px wide, the surface / S).
+    viewport: Option<wp_viewport::WpViewport>,
+    shadow_surface: wl_surface::WlSurface,
+    shadow_subsurface: wl_subsurface::WlSubsurface,
+    pub(super) state: decor::HeaderState,
+    pub(super) frame: decor::FrameGeom,
+    pub(super) buffers: Option<HeaderBuffers>,
+    pub(super) shadow_buffers: Option<HeaderBuffers>,
+    pub(super) dirty: bool,
+    /// The shadow's size/focus/scheme changed: repaint it with the header.
+    pub(super) shadow_dirty: bool,
+    /// The header surface has a buffer committed (not while maximised or
+    /// fullscreen, where the design removes it).
+    shown: bool,
+    /// The logical width its input region was set for: the region follows
+    /// the header's width (a resize, a change of S).
+    input_width: i32,
+}
+
+impl Chrome {
+    /// Drops the header's and the shadow's buffers (a fresh allocation on the
+    /// next paint; a detached surface gets no buffer releases, so stale busy
+    /// flags must not survive a hide/restore).
+    pub(super) fn drop_buffers(&mut self) {
+        if let Some(b) = self.buffers.take() {
+            for buf in &b.buffers {
+                buf.destroy();
+            }
+            b.pool.destroy();
+        }
+        self.drop_shadow_buffers();
+    }
+
+    fn drop_shadow_buffers(&mut self) {
+        if let Some(b) = self.shadow_buffers.take() {
+            for buf in &b.buffers {
+                buf.destroy();
+            }
+            b.pool.destroy();
+        }
+    }
+
+    pub(super) fn destroy(mut self) {
+        if let Some(b) = self.buffers {
+            for buf in &b.buffers {
+                buf.destroy();
+            }
+            b.pool.destroy();
+        }
+        if let Some(b) = self.shadow_buffers {
+            for buf in &b.buffers {
+                buf.destroy();
+            }
+            b.pool.destroy();
+        }
+        self.subsurface.destroy();
+        self.shadow_subsurface.destroy();
+        if let Some(v) = self.viewport.take() {
+            v.destroy();
+        }
+        self.surface.destroy();
+        self.shadow_surface.destroy();
+    }
+}
+
+impl State {
+    /// The header subsurface of a framed window: above the content, at the
+    /// surface origin, full surface width and header height.
+    pub(super) fn make_chrome(
+        &self,
+        w: Window,
+        parent: &wl_surface::WlSurface,
+        qh: &QueueHandle<State>,
+        frame: decor::FrameGeom,
+        decision: decor::Decision,
+        content: (u16, u16),
+    ) -> Option<Chrome> {
+        let sub = self.subcompositor.as_ref()?;
+        let compositor = self.compositor.as_ref()?;
+        let surface = self.surfaces.create(compositor, qh, Target::Header(w));
+        let subsurface = sub.get_subsurface(&surface, parent, qh, ());
+        subsurface.set_position(0, 0);
+        // the header repaints on its own (title, focus, settings), so its
+        // commits must not wait for a parent commit: desynchronized
+        subsurface.set_desync();
+        // a new sub-surface is already at the top of the stack (above the
+        // parent); `place_above(parent)` is not portable across mutter
+        // versions and put it under the parent on GNOME 50.1
+        // The header is outside the xdg window geometry (content only); say
+        // explicitly that the whole header band takes input, or the
+        // compositor clips it to the window geometry.  wl_region is in the
+        // parent surface's logical coordinates (frame is logical, the X
+        // surface is content + frame / S).
+        let (sw, _) = surface_x(frame, content, self.scale());
+        let lw = self.logical_size(i32::from(sw), 1).0;
+        let region = compositor.create_region(qh, ());
+        region.add(0, 0, lw, frame.header.max(0));
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        // the header is painted into an X-pixel buffer at buffer scale S
+        // (sharp at 2x); its viewport destination is the logical header size
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&surface, qh, ()));
+        if let Some(v) = viewport.as_ref() {
+            v.set_destination(lw, frame.header.max(1));
+        }
+        // The drop shadow is its own surface *below* the parent: it extends
+        // SHADOW_PAD px outside the window geometry, which is visual only
+        // (empty input region), exactly where GNOME clips pointer input.  It
+        // is painted once per size/focus/scheme change, never per frame.
+        let shadow_surface = self.surfaces.create(compositor, qh, Target::Shadow(w));
+        let shadow_subsurface = sub.get_subsurface(&shadow_surface, parent, qh, ());
+        shadow_subsurface.set_position(-decor::SHADOW_PAD, -decor::SHADOW_PAD);
+        shadow_subsurface.set_desync();
+        shadow_subsurface.place_below(parent);
+        let empty = compositor.create_region(qh, ());
+        shadow_surface.set_input_region(Some(&empty));
+        empty.destroy();
+        Some(Chrome {
+            surface,
+            subsurface,
+            viewport,
+            shadow_surface,
+            shadow_subsurface,
+            state: decor::HeaderState {
+                title: self.title(w),
+                active: self.keyboard_on == Some(w),
+                dark: self.dark,
+                layout: self.button_layout.allowed(&decision),
+                hover: None,
+                pressed: None,
+                font: self.title_font.clone(),
+            },
+            frame,
+            buffers: None,
+            shadow_buffers: None,
+            dirty: true,
+            shadow_dirty: true,
+            shown: false,
+            input_width: lw,
+        })
+    }
+
+    /// Paints a dirty header into its own buffer and commits its surface.
+    pub(super) fn paint_header(&mut self, w: Window) {
+        let Some(painter) = self.decor.as_ref() else {
+            return;
+        };
+        let shm = self.shm.clone().expect("checked at start");
+        let qh = self.qh.clone();
+        let (dirty, shadow_dirty) = match self.windows.get(&w).and_then(|s| s.chrome.as_ref()) {
+            Some(c) => (c.dirty, c.shadow_dirty),
+            None => return,
+        };
+        if !dirty && !shadow_dirty {
+            return;
+        }
+        if !dirty {
+            // only the shadow changed (focus, scheme, size): no title repaint
+            self.paint_shadow(w);
+            return;
+        }
+        let scale = self.scale();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Some(c) = s.chrome.as_mut() else {
+            return;
+        };
+        // HeaderBuffers are X pixels, painted at buffer scale S; the
+        // content origin and header are converted from logical once here.
+        let (ox, _) = frame_x(c.frame, scale).content_origin();
+        let width = (i32::from(s.width) + 2 * ox).max(1) as u16;
+        let height = frame_x(c.frame, scale).header.max(1) as u16;
+        let realloc = c
+            .buffers
+            .as_ref()
+            .is_none_or(|b| (b.width, b.height) != (width, height));
+        if realloc {
+            if let Some(b) = c.buffers.take() {
+                for buf in &b.buffers {
+                    buf.destroy();
+                }
+                b.pool.destroy();
+            }
+            match header_buffers(&shm, &qh, w, width, height) {
+                Ok(b) => c.buffers = Some(b),
+                Err(e) => {
+                    crate::vlog!("-showwindows: can't allocate {w:#x}'s header: {e}");
+                    return;
+                }
+            }
+        }
+        let Some(b) = c.buffers.as_mut() else {
+            return;
+        };
+        let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
+            return;
+        };
+        // SAFETY: `map` is the mmap of `len` bytes made by `header_buffers`.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+        painter.paint(pixels, width, height, b.stride, &c.state);
+        // the logical header size (width / S, header px)
+        let lw = logical_x(i32::from(width), 1, scale).0;
+        if let Some(v) = c.viewport.as_ref() {
+            v.set_destination(lw, c.frame.header.max(1));
+        }
+        if lw != c.input_width
+            && let Some(compositor) = self.compositor.as_ref()
+        {
+            // the whole header band takes input (make_chrome), at its width
+            // now: a region narrower than the header left its right end
+            // (the close button) without input after a change of S or a
+            // resize
+            let region = compositor.create_region(&qh, ());
+            region.add(0, 0, lw, c.frame.header.max(0));
+            c.surface.set_input_region(Some(&region));
+            region.destroy();
+            c.input_width = lw;
+        }
+        c.surface.attach(Some(&b.buffers[i]), 0, 0);
+        c.surface
+            .damage_buffer(0, 0, i32::from(width), i32::from(height));
+        c.surface.commit();
+        b.busy[i] = true;
+        c.dirty = false;
+        c.shown = true;
+        crate::vlog!(
+            "-showwindows: {w:#x} header painted into buffer {i} ({}x{})",
+            width,
+            height
+        );
+        if let Some(t) = self.title_changed_at.take() {
+            crate::vlog!(
+                "-showwindows: {w:#x} header repainted {} ms after its title changed",
+                t.elapsed().as_millis()
+            );
+        }
+        self.paint_shadow(w);
+    }
+
+    /// Paints the window's drop shadow once per size/focus/scheme change into
+    /// its own subsurface below the parent (never per client frame).
+    fn paint_shadow(&mut self, w: Window) {
+        let shm = self.shm.clone().expect("checked at start");
+        let qh = self.qh.clone();
+        let radius = self.decor_metrics().radius;
+        let scale = self.scale();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.maximized || s.fullscreen || s.tiled || !s.frame.is_framed() {
+            return;
+        }
+        // The shadow surface's buffer is logical: convert the X surface box
+        // once, then add the logical SHADOW_PAD (the subsurface sits at
+        // -SHADOW_PAD logical).
+        let (sw, sh) = surface_x(s.frame, (s.width, s.height), scale);
+        let (lw, lh) = logical_x(i32::from(sw), i32::from(sh), scale);
+        let (width, height) = decor::shadow_size((
+            u16::try_from(lw).unwrap_or(u16::MAX),
+            u16::try_from(lh).unwrap_or(u16::MAX),
+        ));
+        let Some(c) = s.chrome.as_mut() else {
+            return;
+        };
+        if !c.shadow_dirty {
+            return;
+        }
+        let realloc = c
+            .shadow_buffers
+            .as_ref()
+            .is_none_or(|b| (b.width, b.height) != (width, height));
+        if realloc {
+            c.drop_shadow_buffers();
+            match shadow_buffers(&shm, &qh, w, width, height) {
+                Ok(b) => c.shadow_buffers = Some(b),
+                Err(e) => {
+                    crate::vlog!("-showwindows: can't allocate {w:#x}'s shadow: {e}");
+                    return;
+                }
+            }
+        }
+        let Some(b) = c.shadow_buffers.as_mut() else {
+            return;
+        };
+        let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
+            return;
+        };
+        // SAFETY: `map` is the mmap of `len` bytes made by `shadow_buffers`.
+        let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+        decor::paint_shadow(pixels, width, height, b.stride, c.state.active, radius);
+        c.shadow_surface.attach(Some(&b.buffers[i]), 0, 0);
+        c.shadow_surface
+            .damage_buffer(0, 0, i32::from(width), i32::from(height));
+        c.shadow_surface.commit();
+        b.busy[i] = true;
+        c.shadow_dirty = false;
+        crate::vlog!(
+            "-showwindows: {w:#x} shadow painted into buffer {i} ({}x{}, {})",
+            width,
+            height,
+            if c.state.active { "active" } else { "backdrop" }
+        );
+    }
+
+    /// Shows or hides the header with the compositor's maximised/fullscreen
+    /// state (the design removes it there; the geometry stays content).
+    pub(super) fn update_header(&mut self, w: Window) {
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Some(c) = s.chrome.as_mut() else {
+            return;
+        };
+        let want = !s.maximized && !s.fullscreen;
+        let shadow = want && !s.tiled;
+        crate::vlog!(
+            "-showwindows: {w:#x} header want {want}, shown {}, maximized {} fullscreen {} tiled {}",
+            c.shown,
+            s.maximized,
+            s.fullscreen,
+            s.tiled
+        );
+        if want && !c.shown {
+            c.drop_buffers();
+            c.dirty = true;
+            c.shadow_dirty = true;
+        } else if !want && c.shown {
+            c.surface.attach(None, 0, 0);
+            c.surface.commit();
+            c.shadow_surface.attach(None, 0, 0);
+            c.shadow_surface.commit();
+            c.shown = false;
+            c.drop_buffers();
+        }
+        // The shadow follows the same rule, except that a tiled window keeps
+        // its header but not the shadow.
+        if !shadow {
+            if c.shadow_buffers.is_some() {
+                c.shadow_surface.attach(None, 0, 0);
+                c.shadow_surface.commit();
+                c.drop_shadow_buffers();
+            }
+            c.shadow_dirty = false;
+        } else if c.shadow_buffers.is_none() || c.shadow_dirty {
+            c.shadow_dirty = true;
+        }
+        // The window geometry follows the surface (whole surface while the
+        // header is drawn, content while maximised/fullscreen, because
+        // `s.frame` is NONE there and the buffer is content-sized).  It is
+        // not sent here but by `try_paint`, with the commit of the buffer
+        // it describes (`geometry_update`): the state change that brought
+        // us here marked the window dirty.  Do not commit here either: an
+        // empty commit consumes the pending xdg_surface.ack_configure, and
+        // mutter then never matches the ack to its configure.  The
+        // configure stays pending, and when a maximise comes `save_rect`
+        // takes the saved rectangle from that stale configure (which has
+        // no position, so x/y stay 0): a decorated window unmaximised to
+        // the work-area origin instead of where it was.  The buffer commit
+        // in `try_paint` carries the ack instead.
+        self.paint_shadow(w);
+    }
+
+    pub(super) fn try_paint(&mut self, w: Window) -> Result<(), AnyError> {
+        let shm_global = self.shm.clone().expect("checked at start");
+        let feedback = self.presentation.clone();
+        let feedback_stats = self.present_stats;
+        // a transient child's first frame waits for its parent's, so the
+        // compositor can place it on the parent (review F4)
+        if let Some(s) = self.windows.get(&w)
+            && s.frames == 0
+            && let Some(p) = s.parent
+            && self.windows.get(&p).is_some_and(|p| p.frames == 0)
+        {
+            return Ok(());
+        }
+        // a first frame that waits for the size the first configure gave the
+        // X window (`Shown::first_size`)
+        if self
+            .windows
+            .get(&w)
+            .is_some_and(|s| s.frames == 0 && s.first_size)
+        {
+            return Ok(());
+        }
+        // X is being resized for a configure: the commit that answers it
+        // waits for X's answer, which comes within this main-loop turn
+        // (configack.rs); one now would answer it with the old size
+        if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
+            return Ok(());
+        }
+        let realloc = self.windows.get(&w).is_some_and(|s| {
+            let (sw, sh) = self.surface_x(s.frame, (s.width, s.height));
+            s.configured
+                && s.dirty
+                && s.buffers
+                    .as_ref()
+                    .is_none_or(|b| (b.width, b.height) != (sw, sh))
+        });
+        if realloc {
+            // (re)allocate for the current surface size (content + frame)
+            let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+            let s = self.windows.get_mut(&w).expect("checked");
+            if let Some(b) = s.buffers.take() {
+                let _ = shm::detach(&self.x, b.seg);
+                for buf in &b.buffers {
+                    buf.destroy();
+                }
+                b.pool.destroy();
+            }
+            let (cw, ch) = (s.width, s.height);
+            let (width, height) = surface_x(s.frame, (cw, ch), scale as u32);
+            let frame = frame_bytes(width, height).ok_or("too big")?;
+            let fd = memfd(frame * 2)?;
+            // SAFETY: the fd is `frame * 2` bytes; mapped shared for the
+            // packed-row rearrangement, unmapped by `Buffers::drop`.
+            let map = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    frame * 2,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    fd.as_raw_fd(),
+                    0,
+                )
+            };
+            if map == libc::MAP_FAILED {
+                return Err(std::io::Error::last_os_error().into());
+            }
+            let seg = self.x.generate_id()?;
+            shm::attach_fd(&self.x, seg, fd.try_clone()?, false)?;
+            // a framed parent has transparent margins, so it needs alpha;
+            // the content is made opaque below for depth-24 clients
+            let format = if s.frame.is_framed() || s.depth == 32 {
+                wl_shm::Format::Argb8888
+            } else {
+                wl_shm::Format::Xrgb8888
+            };
+            let qh = self.qh.clone();
+            let pool = shm_global.create_pool(fd.as_fd(), (frame * 2) as i32, &qh, ());
+            let mk = |i: usize| {
+                pool.create_buffer(
+                    (frame * i) as i32,
+                    width as i32,
+                    height as i32,
+                    width as i32 * 4,
+                    format,
+                    &qh,
+                    (w, i),
+                )
+            };
+            let buffers = [mk(0), mk(1)];
+            s.buffers = Some(Buffers {
+                seg,
+                fd,
+                pool,
+                buffers,
+                busy: [false; 2],
+                width,
+                height,
+                frame,
+                map: map.cast::<u8>(),
+                len: frame * 2,
+            });
+            // (the window geometry for these buffers goes with the commit
+            // that attaches one, below: a commit before that, or none, must
+            // not carry it)
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return Ok(());
+        };
+        // the first commit at a new S does not wait for the frame callback
+        // of the last one: the surface goes to the new S within a frame
+        // (livescale.rs; an occluded window's callback may come much later)
+        let committed = s.scales.committed();
+        let rescale = committed != 0 && committed != self.scale();
+        if !s.configured || !s.dirty || (s.frame_pending && !rescale) {
+            return Ok(());
+        }
+        let Some(b) = s.buffers.as_ref() else {
+            return Ok(());
+        };
+        let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
+            return Ok(()); // the compositor holds both; repaint on release
+        };
+        let named = s.pixmap;
+        let source = if w == self.root {
+            self.compose()?
+        } else {
+            match named {
+                Some(p) => p,
+                None => {
+                    let p = self.x.generate_id()?;
+                    composite::name_window_pixmap(&self.x, w, p)?.check()?;
+                    self.windows.get_mut(&w).expect("checked").pixmap = Some(p);
+                    p
+                }
+            }
+        };
+        let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+        let s = self.windows.get_mut(&w).expect("checked");
+        let b = s.buffers.as_mut().expect("checked");
+        s.dirty = false;
+        let (ox, oy) = s.frame.content_origin();
+        let (cw, ch) = (s.width, s.height);
+        let base = (b.frame * i) + ((oy as usize) * (b.width as usize) + (ox as usize)) * 4;
+        let reply = shm::get_image(
+            &self.x,
+            source,
+            0,
+            0,
+            cw,
+            ch,
+            !0,
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP.into(),
+            b.seg,
+            base as u32,
+        )?
+        .reply();
+        if let Err(e) = reply {
+            // a pixmap of the old size (resized since); name it again next time
+            if w != self.root
+                && let Some(p) = s.pixmap.take()
+            {
+                let _ = self.x.free_pixmap(p);
+            }
+            s.dirty = true;
+            return Err(e.into());
+        }
+        let (bw, bh) = (b.width, b.height);
+        // The game's frame goes either through the CPU composition (the
+        // measured fallback) or to the compositor on a scaled subsurface.
+        // HiDPI: the emulated mode and its letterbox are X pixels; the
+        // Wayland destinations are logical (X / S), converted once here.
+        let logical = |v: i32| ((v + scale / 2) / scale).max(1);
+        let mut commit_child = false;
+        let mut commit_parent = false;
+        if let Some(p) = s.present.as_mut() {
+            let (sw, sh) = (i32::from(b.width), i32::from(b.height));
+            // the letterbox keeps the game mode's aspect, not the fullscreen
+            // toplevel's (which may be the monitor at 2x)
+            let (dw0, dh0) = letterbox(p.game, p.monitor);
+            p.dest = (dw0, dh0);
+            p.offset = ((p.monitor.0 - dw0) / 2, (p.monitor.1 - dh0) / 2);
+            if let Some(v) = s.viewport.as_ref() {
+                // the parent is the whole monitor, in X pixels
+                v.set_destination(logical(p.monitor.0), logical(p.monitor.1));
+            }
+            if !p.painted {
+                p.painted = true;
+                crate::log!(
+                    "-showwindows: {w:#x}'s first emulated-mode frame {bw}x{bh} -> {}x{} at {},{} ({:.1} ms after the mode)",
+                    p.dest.0,
+                    p.dest.1,
+                    p.offset.0,
+                    p.offset.1,
+                    monotonic_ns().map_or(0.0, |n| n.saturating_sub(p.enter_ns) as f64 / 1e6)
+                );
+            }
+            match &mut p.kind {
+                PresentKind::Cpu {
+                    fd,
+                    pool: _,
+                    buffers,
+                    busy,
+                    out,
+                    frame,
+                } => {
+                    let started = Instant::now();
+                    let game = match pread_all(&b.fd, b.frame * i, b.frame) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            s.dirty = true;
+                            return Err(e.into());
+                        }
+                    };
+                    let (mw, mh) = (p.monitor.0 as usize, p.monitor.1 as usize);
+                    let (dw, dh) = (p.dest.0 as usize, p.dest.1 as usize);
+                    let (ox, oy) = (p.offset.0.max(0) as usize, p.offset.1.max(0) as usize);
+                    // the bars are black every frame: an earlier, larger game
+                    // frame must not leave its pixels there after a resize
+                    out.fill(0);
+                    if sw > 0 && sh > 0 && dw > 0 && dh > 0 && mw > 0 && mh > 0 {
+                        let (usw, ush) = (sw as usize, sh as usize);
+                        for dy in 0..dh.min(mh.saturating_sub(oy)) {
+                            let sy = dy * ush / dh;
+                            let src = sy * usw * 4;
+                            let dst = ((oy + dy) * mw + ox) * 4;
+                            for dx in 0..dw.min(mw.saturating_sub(ox)) {
+                                let sx = dx * usw / dw;
+                                let si = src + sx * 4;
+                                let di = dst + dx * 4;
+                                out[di..di + 4].copy_from_slice(&game[si..si + 4]);
+                            }
+                        }
+                    }
+                    let Some(j) = (0..2).find(|&j| !busy[j]) else {
+                        return Ok(()); // the compositor holds both; repaint on release
+                    };
+                    if let Err(e) = pwrite_all(fd, *frame * j, out) {
+                        s.dirty = true;
+                        return Err(e.into());
+                    }
+                    busy[j] = true;
+                    // the parent is the monitor: so is its window geometry
+                    let size = surface_logical(
+                        s.viewport.is_some(),
+                        p.monitor.0,
+                        p.monitor.1,
+                        scale as u32,
+                    );
+                    // (its viewport destination is set above, for every
+                    // presentation frame)
+                    let parent = Parent {
+                        surface: &s.surface,
+                        xdg: &s.xdg_surface,
+                        viewport: None,
+                        role: &s.role,
+                    };
+                    attach_parent(&parent, &mut s.window_geometry, &buffers[j], size);
+                    s.surface.damage_buffer(0, 0, p.monitor.0, p.monitor.1);
+                    p.cpu_ns = p.cpu_ns.saturating_add(started.elapsed().as_nanos() as u64);
+                    p.comp_frames += 1;
+                    if p.comp_frames % 120 == 0 {
+                        crate::log!(
+                            "-showwindows: {w:#x} CPU composition over {} frames: {:.0} us/frame ({}x{} -> {}x{})",
+                            p.comp_frames,
+                            p.cpu_ns as f64 / p.comp_frames as f64 / 1000.0,
+                            bw,
+                            bh,
+                            p.dest.0,
+                            p.dest.1
+                        );
+                    }
+                }
+                PresentKind::Gpu {
+                    child,
+                    subsurface,
+                    viewport,
+                    sync,
+                    ..
+                } => {
+                    if let Some(v) = viewport {
+                        // the child's buffer is the game in X pixels; its
+                        // destination and position are surface-local logical
+                        v.set_source(0.0, 0.0, f64::from(b.width), f64::from(b.height));
+                        v.set_destination(logical(p.dest.0), logical(p.dest.1));
+                    }
+                    subsurface.set_position(p.offset.0 / scale, p.offset.1 / scale);
+                    child.attach(Some(&b.buffers[i]), 0, 0);
+                    child.damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+                    commit_child = true;
+                    commit_parent = *sync;
+                }
+            }
+        } else if s.frame.is_framed() {
+            // `FrameGeom` is logical (decor.rs): its margin and radius become
+            // X pixels once here, for the X-sized buffer.
+            let (mx, mh) = (s.frame.margin.max(0), s.frame.header.max(0));
+            let (mx, mh) = (mx * scale, mh * scale);
+            let radius =
+                self.decor.as_ref().map_or(12.0, |p| p.metrics().radius) * f64::from(scale);
+            // SAFETY: `map` is the mmap of `len` bytes made above.
+            let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+            decor::arrange_content(
+                pixels,
+                base,
+                b.width,
+                (cw, ch),
+                mx as u16,
+                s.depth != 32,
+                radius,
+            );
+            // The window geometry is the whole surface box, with this buffer
+            // (the chrome takes input there; while maximised/fullscreen
+            // `s.frame` is NONE and the other branch shows the content).
+            // The protocol geometry is logical (X / S), the viewport's
+            // destination.
+            let (sw, sh) = (i32::from(cw) + 2 * mx, i32::from(ch) + mh + mx);
+            let size = surface_logical(s.viewport.is_some(), sw, sh, scale as u32);
+            let parent = Parent {
+                surface: &s.surface,
+                xdg: &s.xdg_surface,
+                viewport: s.viewport.as_ref(),
+                role: &s.role,
+            };
+            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
+            s.surface
+                .damage_buffer(ox, oy, i32::from(cw), i32::from(ch));
+        } else {
+            // unframed, maximised, fullscreen, a popup, or the -showscreen
+            // window: that one keeps its viewport in its role (`rescale` sets
+            // the destination), so `size` here is its buffer and serves no
+            // geometry: it declares none (`declares_geometry`)
+            let size = surface_logical(
+                s.viewport.is_some(),
+                i32::from(b.width),
+                i32::from(b.height),
+                scale as u32,
+            );
+            let parent = Parent {
+                surface: &s.surface,
+                xdg: &s.xdg_surface,
+                viewport: s.viewport.as_ref(),
+                role: &s.role,
+            };
+            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
+            s.surface
+                .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+        }
+        // the configure this commit answers (configack.rs): acked with it
+        let answers = s.ack.take();
+        if let Some(serial) = answers {
+            s.xdg_surface.ack_configure(serial);
+        }
+        if !commit_child && self.throttle {
+            s.surface.frame(&self.qh, w);
+            s.frame_pending = true;
+        }
+        if commit_child {
+            // the parent is the monitor's black surface: already mapped, and
+            // in sync mode it carries the child's state for this frame
+            if commit_parent {
+                s.surface.commit();
+            }
+            if let Some(PresentKind::Gpu { child, .. }) = s.present.as_ref().map(|p| &p.kind) {
+                request_feedback(feedback.as_ref(), feedback_stats, &self.qh, w, child);
+                child.commit();
+                if self.throttle {
+                    child.frame(&self.qh, w);
+                    s.frame_pending = true;
+                }
+            }
+        } else {
+            request_feedback(feedback.as_ref(), feedback_stats, &self.qh, w, &s.surface);
+            s.surface.commit();
+        }
+        s.committed_at = Some(std::time::Instant::now());
+        s.frames += 1;
+        // a commit of a new S or window geometry, or one that answers a
+        // configure: fenced, so what the compositor says about the state
+        // before it is read in that state's terms (livescale.rs)
+        let was = s.scales.committed();
+        // (the -showscreen window declares none: its buffer, the X screen)
+        let geometry = s
+            .window_geometry
+            .map_or((i32::from(b.width), i32::from(b.height)), |g| (g.2, g.3));
+        if let Some(fence) = s.scales.commit(scale as u32, geometry, answers.is_some()) {
+            let showing = s.scales.generation();
+            self.wl_display.sync(
+                &self.qh,
+                Fence {
+                    window: w,
+                    showing,
+                    fence,
+                },
+            );
+            if was != 0 && was != scale as u32 {
+                let (lw, lh) = (
+                    (i32::from(b.width) + scale / 2) / scale,
+                    (i32::from(b.height) + scale / 2) / scale,
+                );
+                crate::log!(
+                    "-showwindows: {w:#x} at S = {scale} (was {was}): buffer {}x{} X pixels, viewport destination {lw}x{lh} logical, window geometry {}x{}",
+                    b.width,
+                    b.height,
+                    geometry.0,
+                    geometry.1
+                );
+            }
+        }
+        let framed = s.frame.is_framed();
+        if s.frames == 1 {
+            let (lw, lh) = (
+                (i32::from(b.width) + scale / 2) / scale,
+                (i32::from(b.height) + scale / 2) / scale,
+            );
+            crate::log!(
+                "-showwindows: first frame of {w:#x} on the desktop (buffer {}x{} X pixels, viewport destination {lw}x{lh} logical, S = {scale})",
+                b.width,
+                b.height
+            );
+            if s.iconic
+                && let Role::Toplevel(t) = &s.role
+            {
+                // it asked to start iconic: minimised (review F2)
+                t.set_minimized();
+                crate::log!("-showwindows: {w:#x} asked to start iconic: minimised");
+            }
+        }
+        if framed {
+            self.paint_header(w);
+        }
+        Ok(())
+    }
+}
+
+/// The header surface's pixel pool: an anonymous memfd, mapped here and
+/// attached to the compositor as two `wl_shm` ARGB8888 buffers.
+fn header_buffers(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    w: Window,
+    width: u16,
+    height: u16,
+) -> Result<HeaderBuffers, AnyError> {
+    let stride = width as usize * 4;
+    let len = stride
+        .checked_mul(height as usize)
+        .ok_or("header too big")?;
+    let fd = memfd(len * 2)?;
+    // SAFETY: `fd` is `len * 2` bytes (ftruncate in `memfd`), mapped shared,
+    // and unmapped by `HeaderBuffers::drop`.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let pool = shm.create_pool(fd.as_fd(), (len * 2) as i32, qh, ());
+    let buffers = {
+        let mk = |i: usize| {
+            pool.create_buffer(
+                (len * i) as i32,
+                i32::from(width),
+                i32::from(height),
+                stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                BufferMark::Header(w, i),
+            )
+        };
+        [mk(0), mk(1)]
+    };
+    Ok(HeaderBuffers {
+        pool,
+        buffers,
+        busy: [false; 2],
+        width,
+        height,
+        stride,
+        map: map.cast::<u8>(),
+        len: len * 2,
+    })
+}
+
+fn shadow_buffers(
+    shm: &wl_shm::WlShm,
+    qh: &QueueHandle<State>,
+    w: Window,
+    width: u16,
+    height: u16,
+) -> Result<HeaderBuffers, AnyError> {
+    let stride = width as usize * 4;
+    let len = stride
+        .checked_mul(height as usize)
+        .ok_or("shadow too big")?;
+    let fd = memfd(len * 2)?;
+    // SAFETY: `fd` is `len * 2` bytes (ftruncate in `memfd`), mapped shared,
+    // and unmapped by `HeaderBuffers::drop`.
+    let map = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            len * 2,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_SHARED,
+            fd.as_raw_fd(),
+            0,
+        )
+    };
+    if map == libc::MAP_FAILED {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let pool = shm.create_pool(fd.as_fd(), (len * 2) as i32, qh, ());
+    let buffers = {
+        let mk = |i: usize| {
+            pool.create_buffer(
+                (len * i) as i32,
+                i32::from(width),
+                i32::from(height),
+                stride as i32,
+                wl_shm::Format::Argb8888,
+                qh,
+                BufferMark::Shadow(w, i),
+            )
+        };
+        [mk(0), mk(1)]
+    };
+    Ok(HeaderBuffers {
+        pool,
+        buffers,
+        busy: [false; 2],
+        width,
+        height,
+        stride,
+        map: map.cast::<u8>(),
+        len: len * 2,
+    })
+}
