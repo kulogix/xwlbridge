@@ -1293,7 +1293,8 @@ impl<T> LayoutGate<T> {
         self.held.clear();
     }
 
-    #[allow(dead_code)] // tests
+    /// How many reports wait for the new layout.
+    #[cfg(test)]
     pub fn waiting(&self) -> usize {
         self.held.len()
     }

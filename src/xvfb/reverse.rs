@@ -102,6 +102,8 @@ use crate::util::wire;
 // Parts of this module that most changes touch, in files of their own:
 // the X client's requests to the window manager (ClientMessage),
 mod clientmsg;
+// when a shown toplevel acks the compositor's configure,
+mod configack;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap on
@@ -1390,6 +1392,9 @@ struct Shown {
     window_geometry: (i32, i32, i32, i32),
     /// Its S as committed and as the compositor has it (`livescale`).
     scales: livescale::SurfaceScale,
+    /// The configure it has not acked yet (`configack`): a toplevel's ack
+    /// goes with the commit that answers it.
+    ack: configack::ConfigureAck,
 }
 
 /// `-showscreen`: a window of the X screen, composited onto the canvas.
@@ -3610,6 +3615,7 @@ impl State {
                 (0, 0, lw, lh)
             },
             scales,
+            ack: configack::ConfigureAck::default(),
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -3953,6 +3959,7 @@ impl State {
                 chrome: None,
                 window_geometry: (0, 0, i32::from(width), i32::from(height)),
                 scales,
+                ack: configack::ConfigureAck::default(),
             },
         );
         self.popups.push(w);
@@ -4182,6 +4189,9 @@ impl State {
                     .and_then(|sync| sync.geo.desk(e.window).map(|d| sync.geo.space().to_x(d)));
                 let mut restacked = false;
                 if let Some(s) = self.windows.get_mut(&e.window) {
+                    // X's answer to a resize the compositor asked for: the
+                    // commit below may ack that configure (configack.rs)
+                    s.ack.x_answered(seq);
                     // a restack (or nothing): the same geometry, or a new
                     // sibling below (an XRaiseWindow keeps the sibling when
                     // the window that was on top is the one below it now)
@@ -4251,6 +4261,101 @@ impl State {
         }
     }
 
+    /// The compositor's configure of `w` asked for `width` x `height` (X
+    /// pixels, the window geometry's box): configure X to it (its content,
+    /// the frame subtracted). The ConfigureWindow's sequence number when X
+    /// was asked for a size (the configure's ack waits for X's answer to it,
+    /// configack.rs); None when not (X has that size, it is too big, or the
+    /// window is in an emulated mode).
+    fn resize_x(&mut self, w: Window, width: i32, height: i32) -> Option<u64> {
+        if self.windows.get(&w).is_some_and(|s| s.present.is_some()) {
+            return None;
+        }
+        if let Some(s) = self.windows.get(&w)
+            && width > 0
+            && height > 0
+            && (width as u16, height as u16) != (s.width, s.height)
+            && frame_bytes(width as u16, height as u16).is_some()
+        {
+            let synced = self.synced_toplevel(w);
+            // the configure is a window-geometry size; a normally framed
+            // window's geometry is the whole surface, a maximised one's
+            // is the content (the header is detached). Its states are
+            // this configure's: the window's newest (`superseded`), and
+            // each configure queues one entry of states.
+            let pending = self
+                .states
+                .iter()
+                .rev()
+                .find(|(x, ..)| *x == w)
+                .map(|(_, m, f, _)| (*m, *f));
+            let (max, full) = pending.unwrap_or((s.maximized, s.fullscreen));
+            // The restore configure of an unmaximised toplevel carries the
+            // *surface* size (the pre-maximise window geometry), not the
+            // content size, even though `s.frame` is NONE while maximised.
+            // A configure smaller than the screen while the window still
+            // says maximised is that restore; add the chrome's frame back
+            // (without this the content came back 12x52 too large).
+            let chrome_frame = s
+                .chrome
+                .as_ref()
+                .map(|c| c.frame)
+                .unwrap_or(decor::FrameGeom::NONE);
+            let restoring = (s.maximized || s.fullscreen)
+                && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
+            let use_frame = if !max && !full {
+                // a restore configure arrives while `s.frame` is still
+                // NONE (the maximised state was cleared just before):
+                // the chrome's frame is the one to subtract
+                if restoring || !s.frame.is_framed() {
+                    chrome_frame
+                } else {
+                    s.frame
+                }
+            } else {
+                decor::FrameGeom::NONE
+            };
+            // `width`/`height` are the surface box in X pixels; the
+            // frame is logical, so subtract its X size (once)
+            let (gw, gh) = if use_frame.is_framed() {
+                configure_content(use_frame, width, height, self.scale())
+            } else {
+                (width, height)
+            };
+            crate::vlog!(
+                "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
+                s.frame
+            );
+            // with the sync the size is the window geometry's, border
+            // included (0.1.2 sets it as the size inside the border)
+            let (iw, ih) = if synced || s.frame.is_framed() {
+                winsync::inner_size(gw, gh, s.border)
+            } else {
+                (gw as u32, gh as u32)
+            };
+            let at = s.at;
+            let cookie = self
+                .x
+                .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih));
+            let seq = cookie.ok().map(|c| c.sequence_number());
+            // the desktop's resize: its notification is not the client's
+            // (unless a move of the client's waits to go out: then the
+            // notification carries that move to the desktop, size and all)
+            if synced
+                && let Some(seq) = seq
+                && let Some(sync) = self.sync.as_mut()
+                && !sync.geo.pending(w)
+            {
+                // winsync keeps content coordinates: what X was just
+                // configured to, not the window geometry
+                let r = Rect::new(i32::from(at.0), i32::from(at.1), gw, gh);
+                sync.geo.x_sent(w, r, seq);
+            }
+            return seq;
+        }
+        None
+    }
+
     /// Work the Wayland handlers queued.
     fn after_dispatch(&mut self, qh: &QueueHandle<State>) {
         self.poll_settings();
@@ -4302,87 +4407,14 @@ impl State {
             if superseded(&resize, i) {
                 continue;
             }
-            if self.windows.get(&w).is_some_and(|s| s.present.is_some()) {
-                continue;
-            }
-            if let Some(s) = self.windows.get(&w)
-                && width > 0
-                && height > 0
-                && (width as u16, height as u16) != (s.width, s.height)
-                && frame_bytes(width as u16, height as u16).is_some()
-            {
-                let synced = self.synced_toplevel(w);
-                // the configure is a window-geometry size; a normally framed
-                // window's geometry is the whole surface, a maximised one's
-                // is the content (the header is detached). Its states are
-                // this configure's: the window's newest (`superseded`), and
-                // each configure queues one entry of states.
-                let pending = self
-                    .states
-                    .iter()
-                    .rev()
-                    .find(|(x, ..)| *x == w)
-                    .map(|(_, m, f, _)| (*m, *f));
-                let (max, full) = pending.unwrap_or((s.maximized, s.fullscreen));
-                // The restore configure of an unmaximised toplevel carries the
-                // *surface* size (the pre-maximise window geometry), not the
-                // content size, even though `s.frame` is NONE while maximised.
-                // A configure smaller than the screen while the window still
-                // says maximised is that restore; add the chrome's frame back
-                // (without this the content came back 12x52 too large).
-                let chrome_frame = s
-                    .chrome
-                    .as_ref()
-                    .map(|c| c.frame)
-                    .unwrap_or(decor::FrameGeom::NONE);
-                let restoring = (s.maximized || s.fullscreen)
-                    && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
-                let use_frame = if !max && !full {
-                    // a restore configure arrives while `s.frame` is still
-                    // NONE (the maximised state was cleared just before):
-                    // the chrome's frame is the one to subtract
-                    if restoring || !s.frame.is_framed() {
-                        chrome_frame
-                    } else {
-                        s.frame
-                    }
-                } else {
-                    decor::FrameGeom::NONE
-                };
-                // `width`/`height` are the surface box in X pixels; the
-                // frame is logical, so subtract its X size (once)
-                let (gw, gh) = if use_frame.is_framed() {
-                    configure_content(use_frame, width, height, self.scale())
-                } else {
-                    (width, height)
-                };
-                crate::vlog!(
-                    "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
-                    s.frame
-                );
-                // with the sync the size is the window geometry's, border
-                // included (0.1.2 sets it as the size inside the border)
-                let (iw, ih) = if synced || s.frame.is_framed() {
-                    winsync::inner_size(gw, gh, s.border)
-                } else {
-                    (gw as u32, gh as u32)
-                };
-                let at = s.at;
-                let cookie = self
-                    .x
-                    .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih));
-                // the desktop's resize: its notification is not the client's
-                // (unless a move of the client's waits to go out: then the
-                // notification carries that move to the desktop, size and all)
-                if synced
-                    && let Ok(c) = cookie
-                    && let Some(sync) = self.sync.as_mut()
-                    && !sync.geo.pending(w)
-                {
-                    // winsync keeps content coordinates: what X was just
-                    // configured to, not the window geometry
-                    let r = Rect::new(i32::from(at.0), i32::from(at.1), gw, gh);
-                    sync.geo.x_sent(w, r, c.sequence_number());
+            // the window's newest configure of the dispatch decides whether
+            // X is resized; the ack waits for X's answer if it is
+            // (configack.rs)
+            let resized = self.resize_x(w, width, height);
+            if let Some(s) = self.windows.get_mut(&w) {
+                match resized {
+                    Some(seq) => s.ack.resizing(seq),
+                    None => s.ack.decided(),
                 }
             }
         }
@@ -4473,6 +4505,27 @@ impl State {
                 self.set_net_wm_state(w, maximized, fullscreen);
                 self.publish_frame_extents(w);
                 self.update_header(w);
+            }
+        }
+        // X was resized for a configure: its ack goes with the commit of X's
+        // answer (configack.rs). One reply puts every ConfigureNotify of
+        // those resizes in the queue; each one frees its window, whose
+        // commit (in the ConfigureNotify, or with the dirty windows below)
+        // then has the new size and the states just applied
+        if self.windows.values().any(|s| s.ack.waits_for_x()) {
+            let answer: Result<(), AnyError> = self
+                .x
+                .get_input_focus()
+                .map_err(AnyError::from)
+                .and_then(|c| c.reply().map(drop).map_err(AnyError::from));
+            if let Err(e) = answer {
+                crate::vlog!("-showwindows: no X answer to the resize: {e}");
+            }
+            while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
+                self.x_event(ev, seq, qh);
+            }
+            for s in self.windows.values_mut() {
+                s.ack.x_done();
             }
         }
         for w in std::mem::take(&mut self.popup_done) {
@@ -4608,6 +4661,12 @@ impl State {
             && let Some(p) = s.parent
             && self.windows.get(&p).is_some_and(|p| p.frames == 0)
         {
+            return Ok(());
+        }
+        // X is being resized for a configure: the commit that answers it
+        // waits for X's answer, which comes within this main-loop turn
+        // (configack.rs); one now would answer it with the old size
+        if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
             return Ok(());
         }
         let realloc = self.windows.get(&w).is_some_and(|s| {
@@ -4925,6 +4984,11 @@ impl State {
             s.surface
                 .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
         }
+        // the configure this commit answers (configack.rs): acked with it
+        let answers = s.ack.take();
+        if let Some(serial) = answers {
+            s.xdg_surface.ack_configure(serial);
+        }
         if !commit_child && self.throttle {
             s.surface.frame(&self.qh, w);
             s.frame_pending = true;
@@ -4949,12 +5013,12 @@ impl State {
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
-        // a commit of a new S or window geometry: fenced, so what the
-        // compositor says about the state before it is read in that state's
-        // terms (livescale.rs)
+        // a commit of a new S or window geometry, or one that answers a
+        // configure: fenced, so what the compositor says about the state
+        // before it is read in that state's terms (livescale.rs)
         let was = s.scales.committed();
         let geometry = (s.window_geometry.2, s.window_geometry.3);
-        if let Some(fence) = s.scales.commit(scale as u32, geometry) {
+        if let Some(fence) = s.scales.commit(scale as u32, geometry, answers.is_some()) {
             let showing = s.scales.generation();
             self.wl_display.sync(
                 &self.qh,
@@ -4964,7 +5028,7 @@ impl State {
                     fence,
                 },
             );
-            if was != scale as u32 {
+            if was != 0 && was != scale as u32 {
                 let (lw, lh) = (
                     (i32::from(b.width) + scale / 2) / scale,
                     (i32::from(b.height) + scale / 2) / scale,
@@ -7646,6 +7710,7 @@ impl State {
                 chrome: None,
                 window_geometry: (0, 0, i32::from(sw), i32::from(sh)),
                 scales,
+                ack: configack::ConfigureAck::default(),
             },
         );
         Ok(())
@@ -8170,11 +8235,23 @@ impl Dispatch<xdg_surface::XdgSurface, Window> for State {
         _: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event {
-            xdg_surface.ack_configure(serial);
-            if let Some(s) = state.windows.get_mut(w) {
-                s.configured = true;
-                // an ack must be followed by a commit; a fresh frame does it
-                s.dirty = true;
+            let root = *w == state.root;
+            match state.windows.get_mut(w) {
+                // a toplevel shown from its own buffers acks with the commit
+                // that answers the configure: the next one, after X's answer
+                // when the configure asked X for a size (configack.rs)
+                Some(s) if !root && matches!(s.role, Role::Toplevel(_)) && s.present.is_none() => {
+                    s.ack.configured(serial);
+                    s.configured = true;
+                    s.dirty = true;
+                }
+                Some(s) => {
+                    xdg_surface.ack_configure(serial);
+                    s.configured = true;
+                    // an ack must be followed by a commit; a fresh frame does it
+                    s.dirty = true;
+                }
+                None => xdg_surface.ack_configure(serial),
             }
         }
     }
@@ -8196,39 +8273,50 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                 height,
                 states,
             } => {
-                // surface-local (logical) pixels; X is logical x S. The
-                // compositor repeats the current logical size on every
-                // configure (including a move), so converting here is what
-                // keeps an X window from shrinking by S each time. A
-                // configure of a geometry the bridge committed (the last
-                // one, or one from before an S change or resize that the
-                // compositor may still have) only repeats it, unless a
-                // configure was taken as a request since: that is no size it
-                // asks for (livescale.rs).
-                let repeats = state
+                // surface-local (logical) pixels; X is logical x S. What the
+                // size is, as mutter makes it (livescale.rs): a copy of the
+                // configure before it (a state change while that one is not
+                // answered), an echo of a geometry the bridge committed (the
+                // compositor repeats the window's size on every configure),
+                // or a size it asks for. Only that last one resizes X;
+                // converting it here is what keeps an X window from
+                // shrinking by S each time.
+                use livescale::Configure;
+                let kind = state
                     .windows
-                    .get(w)
-                    .is_some_and(|s| s.scales.repeats(width, height));
-                if repeats {
-                    crate::vlog!(
+                    .get_mut(w)
+                    .map_or(Configure::Request, |s| s.scales.configure(width, height));
+                match kind {
+                    Configure::Copy => crate::vlog!(
+                        "-showwindows: configure {w:#x}: {width}x{height} as the configure before it, not answered yet when it was sent: nothing new"
+                    ),
+                    Configure::Repeat => crate::vlog!(
                         "-showwindows: configure {w:#x}: {width}x{height} repeats the committed geometry: X keeps its size"
-                    );
-                } else if width > 0
-                    && height > 0
-                    && let Some(s) = state.windows.get_mut(w)
-                {
-                    // the compositor asked for a size: a later configure of
-                    // a geometry committed before it is a request too (a
-                    // restore right after a maximise)
-                    s.scales.requested(width, height);
+                    ),
+                    Configure::NoSize | Configure::Request => {}
                 }
-                let (width, height) = if repeats {
-                    (0, 0)
+                let size = winsync::Space::new(state.scale()).configure_size(width, height);
+                if *w == state.root {
+                    // -showscreen fits the X screen into the size; its own
+                    // geometry repeated is the full size (scale 1)
+                    let size = if kind == Configure::Repeat {
+                        (0, 0)
+                    } else {
+                        size
+                    };
+                    state.resize.push((*w, size.0, size.1));
                 } else {
-                    winsync::Space::new(state.scale()).configure_size(width, height)
-                };
-                state.resize.push((*w, width, height));
-                if *w != state.root {
+                    // a copy or an echo asks for no size: it does not queue
+                    // one, so it cannot undo a request of the same dispatch
+                    // (`superseded` takes a window's newest)
+                    if matches!(kind, Configure::NoSize | Configure::Request) {
+                        state.resize.push((*w, size.0, size.1));
+                    }
+                    if kind == Configure::Request
+                        && let Some(s) = state.windows.get_mut(w)
+                    {
+                        s.ack.request();
+                    }
                     let (m, f, t) = toplevel_states(&states);
                     state.states.push((*w, m, f, t));
                 }
