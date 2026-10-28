@@ -2912,6 +2912,28 @@ mod tests {
         assert!(books.errors[0].ends_with("already has a different role"));
     }
 
+    /// An override-redirect window of the client, created but not yet mapped,
+    /// for properties that must be there at map.
+    fn unmapped_or_window(bed: &Bed, (x, y, w, h): (i16, i16, u16, u16)) -> Window {
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                x,
+                y,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+        id
+    }
+
     /// A window of the client, created but not yet mapped, for properties
     /// that must be there at map.
     fn unmapped_window(bed: &Bed, (x, y, w, h): (i16, i16, u16, u16)) -> Window {
@@ -3060,6 +3082,318 @@ mod tests {
         assert_eq!(bed.parent_of(near), Some(w));
         assert!(bed.popups_touch_their_parents());
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// Every window-extension feature an override-redirect toplevel uses.
+    #[cfg(feature = "gnome")]
+    const OR_FEATURES: [&str; 7] = [
+        "initial-position",
+        "move-resize",
+        "initial-state",
+        "window-type",
+        "skip-taskbar",
+        "map-focus",
+        "stick",
+    ];
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_parentless_override_redirect_window_is_a_borderless_toplevel_at_its_position() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        // (the testbed's Xvfb screen is 640x480: a fully off-screen window is
+        // a helper and is not shown, so this one is just inside its edge)
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        let s = bed.state.windows.get(&w).expect("shown");
+        assert!(matches!(s.role, Role::Toplevel(_)), "not a popup");
+        assert!(s.or_toplevel);
+        assert_eq!(s.frame, crate::xvfb::decor::FrameGeom::NONE);
+        assert_eq!(bed.mutter.books().popups_made, 0);
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 400,
+                    y: 30,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: true,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                    user_time: None,
+                    no_input: Some(true),
+                },
+                Request::Stick { xid: w, on: true },
+            ],
+            "position, initial state and stick, in that order, before the first frame"
+        );
+        // the first frame is the window's own size, with no frame
+        redirect(&bed, w);
+        bed.painted(w);
+        bed.settle();
+        bed.state.paint(w);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let c = buffer_commit(&bed, surface);
+        assert_eq!(c.buffer, Some((200, 100)), "first commit is 200x100");
+        assert_eq!(c.destination, Some((200, 100)), "no frame margin");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_notification_of_a_client_with_a_shown_window_is_a_toplevel_not_a_popup_of_it() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let n = unmapped_or_window(&bed, (20, 20, 100, 60));
+        set_window_type(&bed, n, &[b"_NET_WM_WINDOW_TYPE_NOTIFICATION"]);
+        bed.client.map_window(n).unwrap();
+        bed.settle();
+        let s = bed.state.windows.get(&n).expect("shown");
+        assert!(matches!(s.role, Role::Toplevel(_)), "not a popup of {w:#x}");
+        assert!(s.or_toplevel);
+        assert_eq!(bed.mutter.books().popups_made, 0);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_untyped_override_redirect_menu_on_a_shown_window_is_still_a_popup() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let menu = bed.window((200, 60, 100, 60), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(w));
+        assert!(matches!(bed.state.windows[&menu].role, Role::Popup { .. }));
+        assert!(!bed.state.windows[&menu].or_toplevel);
+        assert_eq!(bed.mutter.books().popups_made, 1);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_moves_with_x_and_ignores_the_same_report_back() {
+        use crate::xvfb::winsync::{Rect, Request};
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        // the desktop showed it where it was asked
+        bed.state
+            .desktop_geometry(w, Rect::new(400, 30, 200, 100), 0, 1);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(700).y(40))
+            .unwrap();
+        bed.settle();
+        let moves: Vec<Request> = bed
+            .state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|r| matches!(r, Request::MoveResize { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            moves,
+            [Request::MoveResize {
+                xid: w,
+                rect: Rect::new(700, 40, 200, 100),
+                flags: 0,
+            }]
+        );
+        // its reply, then the desktop reporting the position it already has
+        let sync = bed.state.sync.as_mut().unwrap();
+        sync.geo.applied(
+            w,
+            Rect::new(700, 40, 200, 100),
+            Rect::new(700, 40, 200, 100),
+            Some(2),
+        );
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state
+            .desktop_geometry(w, Rect::new(700, 40, 200, 100), 0, 3);
+        bed.settle();
+        assert!(
+            bed.state.sync.as_ref().unwrap().sent.is_empty(),
+            "the desktop's own position is no move: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+        // the desktop reports a position of its own (mutter's constraint):
+        // X stays at the client's position, and the report is recorded
+        bed.state
+            .desktop_geometry(w, Rect::new(700, 50, 200, 100), 0, 4);
+        bed.settle();
+        assert!(
+            bed.state.sync.as_ref().unwrap().sent.is_empty(),
+            "the desktop never moves X: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().geo.desk(w),
+            Some(Rect::new(700, 50, 200, 100))
+        );
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.x, g.y), (700, 40), "X keeps the client's position");
+        // the client moves it again: exactly one MoveResize (past the
+        // per-frame pacing of a window that is not painting)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(710).y(40))
+            .unwrap();
+        bed.settle();
+        let moves: Vec<Request> = bed
+            .state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|r| matches!(r, Request::MoveResize { .. }))
+            .cloned()
+            .collect();
+        assert_eq!(
+            moves,
+            [Request::MoveResize {
+                xid: w,
+                rect: Rect::new(710, 40, 200, 100),
+                flags: 0,
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_initial_position_an_override_redirect_toplevel_is_not_shown() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &[
+                "move-resize",
+                "initial-state",
+                "window-type",
+                "skip-taskbar",
+                "map-focus",
+                "stick",
+            ],
+        );
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "not shown, as before");
+        assert_eq!(bed.mutter.books().popups_made, 0);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn unmapping_an_override_redirect_toplevel_destroys_it() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w));
+        assert!(
+            bed.mutter.books().destroys.contains(&surface),
+            "the toplevel's wl_surface was destroyed"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn keyboard_entering_an_override_redirect_toplevel_leaves_the_x_focus_alone() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(a);
+        let b = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        assert!(bed.state.windows[&b].or_toplevel);
+        bed.client
+            .change_window_attributes(
+                a,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+            )
+            .unwrap();
+        bed.state.focus_x(a);
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.set_active(Some(a));
+        bed.settle();
+        assert_eq!(
+            root_windows(&bed, b"_NET_ACTIVE_WINDOW"),
+            [a],
+            "A is the active window before the enter"
+        );
+
+        // mutter gives the override-redirect toplevel the keyboard (it never
+        // focuses one on its own Xwayland): wl_keyboard.enter on B
+        let sb = bed.state.windows[&b].surface.id().protocol_id();
+        let keyboard = bed
+            .state
+            .keyboard
+            .as_ref()
+            .expect("the bridge has a keyboard")
+            .id()
+            .protocol_id();
+        let mut args = 701u32.to_ne_bytes().to_vec();
+        args.extend_from_slice(&sb.to_ne_bytes());
+        args.extend_from_slice(&0u32.to_ne_bytes());
+        bed.mutter.send_event(keyboard, 1, &args);
+        bed.settle();
+        assert_eq!(
+            bed.state.keyboard_on,
+            Some(b),
+            "the keyboard bookkeeping moved"
+        );
+        assert_eq!(bed.state.x_focus, Some(a), "no X focus on the OR window");
+        assert_eq!(
+            root_windows(&bed, b"_NET_ACTIVE_WINDOW"),
+            [a],
+            "_NET_ACTIVE_WINDOW did not move"
+        );
+
+        // a key now reaches the window that already had the X focus
+        bed.state.key(30, true);
+        let press = wait_for_event(&bed.client, 1000, |ev| {
+            matches!(ev, x11rb::protocol::Event::KeyPress(_))
+        })
+        .expect("the key is delivered");
+        assert!(
+            matches!(press, x11rb::protocol::Event::KeyPress(e) if e.event == a),
+            "{press:?}"
+        );
     }
 
     #[test]

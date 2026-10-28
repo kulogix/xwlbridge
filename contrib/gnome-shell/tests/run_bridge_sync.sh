@@ -61,6 +61,7 @@ const row = w => { const r = w.get_frame_rect();
         above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
         appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen(),
         skip: w.skip_taskbar === true,
+        sticky: typeof w.is_on_all_workspaces === 'function' ? w.is_on_all_workspaces() : false,
         type: typeof w.get_window_type === 'function' ? w.get_window_type() : -1}); };
 export default class Probe extends Extension {
     enable() {
@@ -138,7 +139,7 @@ cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 1; }
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 xpos() { X geom $1 | cut -d, -f1,2; }
-dpos() { desk $1 x y; }
+dpos() { desk "$1" x y; }
 # (low enough that a decorated frame clears the top bar)
 env -u WAYLAND_DISPLAY xlogo -geometry 210x190+50+100 >/dev/null 2>&1 & PIDS="$PIDS $!"
 env -u WAYLAND_DISPLAY xeyes -geometry 150x100 >/dev/null 2>&1 & PIDS="$PIDS $!"
@@ -306,6 +307,27 @@ elif [ "$MODE" = state ]; then
   cmd raise xlogo
   check "the desktop focuses xlogo: _NET_WM_STATE_FOCUSED on xlogo only" "$(focused)" "1 0"
   check "... as the desktop shows them focused" "$(desk01 xlogo appears) $(desk01 xeyes appears)" "1 0"
+  # E13: an override-redirect notification with no window of its own is a borderless toplevel at its X position,
+  # above normal windows, on every workspace, out of the window list, and it does not take the keyboard
+  OT='or-window _NET_WM_WINDOW_TYPE_NOTIFICATION'
+  X or-window --type _NET_WM_WINDOW_TYPE_NOTIFICATION 600 40 200 100 >"$OUT/ornotify.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  echo "override-redirect notification measured at $(dpos "$OT")"
+  check "an override-redirect notification at 600,40 is on the desktop at its X position" "$(dpos "$OT")" "600,40"
+  check "... above normal windows" "$(desk "$OT" above)" True
+  check "... on all workspaces" "$(desk "$OT" sticky)" True
+  check "... out of the taskbar and Alt+Tab" "$(desk "$OT" skip)" True
+  check "... and it did not take the keyboard from xlogo" "$(desk01 xlogo focus) $(desk01 "$OT" focus)" "1 0"
+  X or-window 0 0 120 80 >"$OUT/orplain.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  OP=$(dpos or-window)
+  echo "plain override-redirect window measured at $OP (asked for 0,0)"
+  check "a plain override-redirect window at 0,0 is shown" "$(desk or-window title)" "or-window"
+  # mutter keeps a toplevel's top edge out of the top bar (a constraint it never applies to a real
+  # override-redirect window): 0,0 or just below the top bar, and X keeps the client's 0,0 either way
+  case "$OP" in 0,0|0,32) OPPOS=ok ;; *) OPPOS=$OP ;; esac
+  check "a plain override-redirect window at 0,0 is shown at 0,0 or just below the top bar" "$OPPOS" "ok"
+  check "... and X keeps the client's position" "$(xpos "$(head -1 "$OUT/orplain.id")")" "0,0"
   # E2/BL-3: a palette that maps does not take the keyboard (mutter never focuses a UTILITY on map), and its
   # type forces skip-taskbar (out of Alt+Tab and the dash) with no hint from the client
   X premap palette type:_NET_WM_WINDOW_TYPE_UTILITY >"$OUT/palette.id" 2>&1 & PIDS="$PIDS $!"

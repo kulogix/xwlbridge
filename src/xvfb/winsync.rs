@@ -299,6 +299,9 @@ struct Win {
     x_echo: Option<(u64, Rect)>,
     /// A button is held on the window: X is authoritative for it.
     held: bool,
+    /// An override-redirect toplevel: mutter never constrains it to the work
+    /// area, so its X -> desktop moves carry no clamp.
+    free: bool,
     /// When the last user-initiated desktop change came.
     user_at: Option<Instant>,
     /// The user has a grab on it on the desktop (`st::USER` in its latest
@@ -421,6 +424,14 @@ impl Geometry {
     /// A toplevel is shown, at X rectangle `x`.
     pub fn track(&mut self, xid: Xid, x: Rect) {
         self.wins.entry(xid).or_default().x = x;
+    }
+
+    /// The toplevel is an override-redirect window, which mutter never
+    /// constrains to the work area: its moves go out unclamped.
+    pub fn set_free(&mut self, xid: Xid, free: bool) {
+        if let Some(w) = self.wins.get_mut(&xid) {
+            w.free = free;
+        }
     }
 
     /// The toplevel is gone (unmapped, destroyed, or the desktop's
@@ -550,6 +561,9 @@ impl Geometry {
         if held || !was || w.pending.is_some() || w.in_flight.is_some() {
             return None;
         }
+        if w.free {
+            return None; // never moved by the desktop
+        }
         // released with X's last move landed: the desktop is authoritative
         // again, and a change it made meanwhile stands
         w.desk.map(|d| follow(space, d, w.x)).filter(|d| *d != w.x)
@@ -572,9 +586,16 @@ impl Geometry {
         w.in_flight = Some(rect);
         w.late = None;
         // a held-button move is the client's own drag: mutter's user-move
-        // constraints apply (it may cross monitors); otherwise it stays in
-        // the work area of the monitor it goes to
-        let flags = if w.held { mr::USER } else { mr::CLAMP };
+        // constraints apply (it may cross monitors); an override-redirect
+        // toplevel is never constrained at all; anything else stays in the
+        // work area of the monitor it goes to
+        let flags = if w.held {
+            mr::USER
+        } else if w.free {
+            0
+        } else {
+            mr::CLAMP
+        };
         Some(MoveResize {
             rect: desk,
             flags: flags | extra,
@@ -608,7 +629,7 @@ impl Geometry {
             // the desktop reported a newer state before this reply came in
             // (the client's threads do not keep the desktop's order): that
             // state stands, and X follows it unless it moved on itself
-            if w.pending.is_some() || w.held {
+            if w.pending.is_some() || w.held || w.free {
                 return None;
             }
             let desk = at_desk(space.to_x(w.desk?), w.x);
@@ -630,6 +651,9 @@ impl Geometry {
         }
         if w.pending.is_some() {
             return None; // X moved on: the next request settles it
+        }
+        if w.free {
+            return None; // its X position is the client's, whatever the desktop did
         }
         // clamped at an edge or a size limit: X goes back, as under an X WM
         let applied_x = space.to_x(applied);
@@ -673,6 +697,9 @@ impl Geometry {
         let prev = w.desk.replace(rect);
         w.grab = flags & st::USER != 0;
         w.put_backs = 0;
+        if w.free {
+            return None; // its position is the client's X position, not the desktop's
+        }
         if w.held {
             return None; // X is authoritative while a button is held
         }
@@ -747,6 +774,9 @@ impl Geometry {
         w.grab = flags & st::USER != 0;
         w.put_backs = 0;
         w.late = None;
+        if w.free {
+            return None; // its position is the client's X position, not the desktop's
+        }
         if w.held {
             // X rules while held: push X's rectangle instead
             if follow(space, rect, w.x) != w.x {
@@ -771,6 +801,7 @@ impl Geometry {
             *w = Win {
                 x,
                 held: w.held,
+                free: w.free,
                 ..Win::default()
             };
         }
@@ -2685,6 +2716,55 @@ mod tests {
         g.reply(XID, r(300, 100));
         g.x_configured(XID, r(310, 100), 2, t0());
         assert_eq!(g.frame(XID).map(|m| m.flags), Some(mr::CLAMP));
+    }
+
+    #[test]
+    fn a_free_window_moves_without_a_work_area_clamp() {
+        let mut g = synced(R0);
+        g.track(7, R0);
+        g.resync(7, R0, 0, 10);
+        g.set_free(7, true);
+        let t = t0();
+        g.x_configured(XID, r(300, 20), 1, t);
+        // (the free windows are independent: this also shows the ordinary
+        // one keeps its clamp in the same frame)
+        g.x_configured(7, r(310, 20), 2, t);
+        assert_eq!(g.frame(7).map(|m| m.flags), Some(0));
+        assert_eq!(g.frame(XID).map(|m| m.flags), Some(mr::CLAMP));
+    }
+
+    #[test]
+    fn a_free_window_never_follows_the_desktop() {
+        let mut g = synced(R0);
+        g.set_free(XID, true);
+        let t = t0();
+        // the client moves it: X -> desktop
+        g.x_configured(XID, r(0, 32), 1, t);
+        assert_eq!(g.frame(XID).map(|m| m.rect), Some(r(0, 32)));
+        assert_eq!(g.reply(XID, r(0, 32)), None);
+        // the desktop reports a different position (its own constraint): the
+        // X window stays where the client put it, and the desktop's rectangle
+        // is recorded for echo suppression
+        assert_eq!(g.changed(XID, r(0, 0), 0, 11, t), None);
+        assert_eq!(g.desk(XID), Some(r(0, 0)));
+        assert_eq!(g.frame(XID), None, "no X configure, no reply to send");
+        // the same report again sends nothing either
+        assert_eq!(g.changed(XID, r(0, 0), 0, 12, t), None);
+        assert_eq!(g.frame(XID), None);
+        // a resync (the extension came back) records the desktop's rectangle
+        // too, and still does not move X
+        assert_eq!(g.resync(XID, r(0, 50), 0, 13), None);
+        assert_eq!(g.desk(XID), Some(r(0, 50)));
+        assert_eq!(g.frame(XID), None);
+        // the flag survives the extension going away and coming back
+        g.reset();
+        assert_eq!(g.resync(XID, r(0, 60), 0, 14), None);
+        assert_eq!(g.desk(XID), Some(r(0, 60)));
+        assert_eq!(g.frame(XID), None);
+        // the client moves it again: exactly one MoveResize
+        g.x_configured(XID, r(10, 20), 2, t);
+        assert_eq!(g.frame(XID).map(|m| m.rect), Some(r(10, 20)));
+        assert_eq!(g.frame(XID), None);
     }
 
     #[test]

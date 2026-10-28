@@ -38,14 +38,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.kbd_state.reset();
                 state.kbd_state.set_held(held);
                 state.focus_left = None;
-                state.set_active(Some(w));
-                state.sync_focused(w);
-                if w == state.root {
-                    if let Some(f) = state.canvas.as_ref().and_then(|c| c.focus) {
-                        state.focus_x(f);
-                    }
+                // mutter never gives an override-redirect window the focus
+                // on its own Xwayland: the X focus stays where it was, and
+                // keys still go into the engine, where an X keyboard grab
+                // (rofi, dmenu) redirects them
+                if state.windows.get(&w).is_some_and(|s| s.or_toplevel) {
+                    crate::vlog!(
+                        "-showwindows: keyboard entered {w:#x} (override-redirect toplevel): X focus stays"
+                    );
                 } else {
-                    state.focus_x(w);
+                    state.set_active(Some(w));
+                    state.sync_focused(w);
+                    if w == state.root {
+                        if let Some(f) = state.canvas.as_ref().and_then(|c| c.focus) {
+                            state.focus_x(f);
+                        }
+                    } else {
+                        state.focus_x(w);
+                    }
                 }
             }
             // at get_keyboard and on every change of the desktop's keymap

@@ -926,6 +926,30 @@ fn focus_actions(input: bool, protocols: &[u32], take_focus: u32) -> (bool, bool
     (input || take, take)
 }
 
+/// Whether an override-redirect window is a popup of a shown window or a
+/// toplevel of its own on the desktop (an override-redirect layer window, as
+/// mutter shows every mapped override-redirect X window).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrRole {
+    Popup,
+    Toplevel,
+}
+
+/// The role of an override-redirect window of type `kind` (`window_type`'s
+/// name): splash screens, notifications, docks, desktops, toolbars, utility
+/// windows, explicitly normal windows and dialogs are never menus of another
+/// window, so they are toplevels; the rest (untyped windows, menus, popup and
+/// dropdown menus, tooltips, combo lists) are popups when their client has a
+/// shown window to put them on, and toplevels when it has none.
+fn or_role(kind: &str, has_parent: bool) -> OrRole {
+    match kind {
+        "splash" | "notification" | "dock" | "desktop" | "toolbar" | "utility" | "normal"
+        | "dialog" => OrRole::Toplevel,
+        _ if has_parent => OrRole::Popup,
+        _ => OrRole::Toplevel,
+    }
+}
+
 /// Whether an override-redirect window is a toolkit's invisible helper (off
 /// the screen, or at most 2x2) rather than something to show.
 fn helper_window(x: i32, y: i32, w: i32, h: i32, screen: (u16, u16)) -> bool {
@@ -2006,6 +2030,10 @@ struct Shown {
     #[allow(dead_code)]
     fractional: Option<wp_fractional_scale_v1::WpFractionalScaleV1>,
     role: Role,
+    /// An override-redirect X window shown as a borderless toplevel of its
+    /// own: never focusable on the desktop, so later code (such as an
+    /// input-false click) must not give it the keyboard.
+    or_toplevel: bool,
     configured: bool,
     buffers: Option<Buffers>,
     dirty: bool,
@@ -4927,6 +4955,7 @@ impl State {
             viewport,
             fractional,
             role: Role::Toplevel(toplevel),
+            or_toplevel: false,
             configured: false,
             buffers: None,
             dirty: true,
@@ -5321,6 +5350,36 @@ impl State {
         }
     }
 
+    /// Whether the window extension can carry an override-redirect window as
+    /// a toplevel: it has the position, move and resize calls this needs.
+    fn or_toplevel_supported(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|s| s.available && s.has("initial-position") && s.has("move-resize"))
+    }
+
+    /// Says why an override-redirect toplevel cannot be shown as one (the
+    /// extension is missing, or lacks a required feature).
+    fn log_or_toplevel_unsupported(&self, w: Window) {
+        let Some(sync) = self.sync.as_ref() else {
+            crate::vlog!(
+                "-showwindows: {w:#x} is an override-redirect toplevel but there is no window extension: not shown as a toplevel"
+            );
+            return;
+        };
+        let mut missing: Vec<&str> = Vec::new();
+        if !sync.has("initial-position") {
+            missing.push("initial-position");
+        }
+        if !sync.has("move-resize") {
+            missing.push("move-resize");
+        }
+        crate::vlog!(
+            "-showwindows: {w:#x} is an override-redirect toplevel but the window extension lacks {}: not shown as a toplevel",
+            missing.join(" and ")
+        );
+    }
+
     /// An override-redirect window (menu, tooltip, combo list) as an
     /// xdg_popup on a shown window of the same client: the last popup it has
     /// up (a submenu), else its window under the pointer or with the
@@ -5388,7 +5447,18 @@ impl State {
                 candidates.push(c);
             }
         }
+        let role = or_role(&kind, !candidates.is_empty());
+        let toplevel_ok = self.or_toplevel_supported();
+        if role == OrRole::Toplevel {
+            if toplevel_ok {
+                return self.show_or_toplevel(w, qh, &kind);
+            }
+            self.log_or_toplevel_unsupported(w);
+        }
         if candidates.is_empty() {
+            if toplevel_ok {
+                return self.show_or_toplevel(w, qh, &kind);
+            }
             crate::vlog!(
                 "-showwindows: {w:#x} is override-redirect with no shown window of its client: not shown"
             );
@@ -5412,6 +5482,9 @@ impl State {
             }
         }
         let Some((parent, origin, rel)) = parent else {
+            if toplevel_ok {
+                return self.show_or_toplevel(w, qh, &kind);
+            }
             crate::vlog!(
                 "-showwindows: {w:#x} (override-redirect, {gw}x{gh}+{}+{}) touches no shown window of its client: not shown",
                 g.x,
@@ -5524,6 +5597,7 @@ impl State {
                     parent,
                     at: rel,
                 },
+                or_toplevel: false,
                 configured: false,
                 buffers: None,
                 dirty: true,
@@ -5594,6 +5668,191 @@ impl State {
         let _ = self
             .x
             .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        Ok(())
+    }
+
+    /// An override-redirect window as a borderless xdg_toplevel of its own:
+    /// at its exact X position, above normal windows, on every workspace,
+    /// never in the taskbar and never given the keyboard, as mutter shows an
+    /// override-redirect X window.
+    fn show_or_toplevel(
+        &mut self,
+        w: Window,
+        qh: &QueueHandle<State>,
+        kind: &str,
+    ) -> Result<(), AnyError> {
+        let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
+        let shape = self.window_shape(w, (width, height), border);
+        let frame = decor::FrameGeom::NONE;
+        let decision = self.frame_decision(w, true);
+        let auto_empty = kind == "tooltip" || kind == "notification";
+        let declared = self.declared_kind(w);
+        let type_ = declared.map_or(0, wmstate::initial_type);
+        let (has_state, has_type, has_skip, has_focus, has_stick) =
+            self.sync
+                .as_ref()
+                .map_or((false, false, false, false, false), |s| {
+                    (
+                        s.has("initial-state"),
+                        s.has("window-type"),
+                        s.has("skip-taskbar"),
+                        s.has("map-focus"),
+                        s.has("stick"),
+                    )
+                });
+        let compositor = self.compositor.clone().expect("checked at start");
+        let wm_base = self.wm_base.clone().expect("checked at start");
+        let surface = self.surfaces.create(&compositor, qh, w);
+        let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
+        let toplevel = xdg_surface.get_toplevel(qh, w);
+        let viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(&surface, qh, ()));
+        let fractional = self
+            .fractional_manager
+            .as_ref()
+            .map(|m| m.get_fractional_scale(&surface, qh, ()));
+        let (lw, lh) = self.logical_size(i32::from(width), i32::from(height));
+        let (lw, lh) = (lw.max(1), lh.max(1));
+        if let Some(v) = viewport.as_ref() {
+            v.set_destination(lw, lh);
+        }
+        // mutter neither resizes nor tiles it: its size is the X window's
+        toplevel.set_min_size(lw, lh);
+        toplevel.set_max_size(lw, lh);
+        self.tag(&toplevel, w);
+        let title = self.title(w);
+        send_title(&toplevel, &title);
+        if auto_empty {
+            let region = compositor.create_region(qh, ());
+            surface.set_input_region(Some(&region));
+            region.destroy();
+        }
+        // what the desktop is told before the first frame, as mutter applies
+        // an X window's initial state at manage
+        if let Some(sync) = self.sync.as_mut() {
+            let desk = sync
+                .geo
+                .space()
+                .to_desk(Rect::new(i32::from(x), i32::from(y), 1, 1));
+            sync.tell(Request::SetInitialPosition {
+                xid: w,
+                x: desk.x,
+                y: desk.y,
+            });
+            if has_state {
+                sync.tell(Request::SetInitialState {
+                    xid: w,
+                    above: true,
+                    attention: false,
+                    type_: if has_type { type_ } else { 0 },
+                    skip_taskbar: has_skip.then_some(true),
+                    user_time: None,
+                    no_input: has_focus.then_some(true),
+                });
+            }
+            if has_stick {
+                sync.tell(Request::Stick { xid: w, on: true });
+            }
+        }
+        surface.commit();
+        let scales = self.next_scales();
+        let commit_now = (self.commit_clock)();
+        let client = self.client_of(w);
+        self.windows.insert(
+            w,
+            Shown {
+                x,
+                y,
+                width,
+                height,
+                at: (x, y),
+                border,
+                above: None,
+                depth,
+                shape,
+                input: None,
+                input_shaped: false,
+                auto_empty,
+                damage: dmg,
+                pixmap: None,
+                surface,
+                xdg_surface,
+                viewport,
+                fractional,
+                role: Role::Toplevel(toplevel),
+                or_toplevel: true,
+                configured: false,
+                buffers: None,
+                dirty: true,
+                damage_rects: Vec::new(),
+                frames: 0,
+                frame_pending: false,
+                committed_at: None,
+                client,
+                client_leader: None,
+                app_id: String::new(),
+                gtk_surface: None,
+                gtk_props: gtkshell::Properties::default(),
+                iconic: false,
+                parent: None,
+                dialog: None,
+                maximized: false,
+                fullscreen: false,
+                tiles: 0,
+                resizing: false,
+                wm: wmstate::WinState::default(),
+                visible: None,
+                kind: declared.unwrap_or(wmstate::Type::Normal),
+                skip_taskbar: true,
+                skip_pager: true,
+                property: wmstate::Property::default(),
+                answers: wmstate::Answers::default(),
+                fullscreen_due: Vec::new(),
+                first_size: false,
+                own_size: None,
+                resized: None,
+                state_sizes: StateSizes::default(),
+                p1_grouped: false,
+                p1_waiting: false,
+                p2_moves: 0,
+                present: None,
+                frame,
+                decision,
+                csd: None,
+                press_serial: 0,
+                chrome: None,
+                window_geometry: None,
+                may_grab_keyboard: None,
+                shortcuts: None,
+                scales,
+                ack: configack::ConfigureAck::default(),
+                commit_hold: {
+                    let mut h = CommitHold::default();
+                    h.hold((width, height), commit_now, true);
+                    if drawn {
+                        h.damaged();
+                    }
+                    h
+                },
+            },
+        );
+        if let Some(sync) = self.sync.as_mut() {
+            let r = Rect::new(
+                i32::from(x),
+                i32::from(y),
+                i32::from(width),
+                i32::from(height),
+            );
+            sync.geo.track(w, r);
+            sync.geo.set_free(w, true);
+        }
+        self.refresh_input_region(w, qh);
+        self.resolve_pending_keyboard_grabs();
+        crate::log!(
+            "-showwindows: showing {w:#x} (override-redirect {kind}) as a borderless toplevel at {x},{y} {width}x{height}"
+        );
         Ok(())
     }
 
@@ -5923,6 +6182,7 @@ impl State {
                     .and_then(|sync| sync.geo.desk(e.window).map(|d| sync.geo.space().to_x(d)));
                 let mut restacked = false;
                 let hold_now = (self.commit_clock)();
+                let scale = self.scale();
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     // X's answer to a resize the compositor asked for: the
                     // commit below may ack that configure (configack.rs)
@@ -5978,6 +6238,14 @@ impl State {
                         // before it, so its hold starts here.
                         let first = s.frames == 0;
                         s.commit_hold.x_configured((w, h), hold_now, first);
+                        if s.or_toplevel
+                            && let Role::Toplevel(t) = &s.role
+                        {
+                            // its own size is now the one mutter must keep
+                            let (lw, lh) = logical_x(i32::from(w), i32::from(h), scale);
+                            t.set_min_size(lw.max(1), lh.max(1));
+                            t.set_max_size(lw.max(1), lh.max(1));
+                        }
                         // before the commit of the new size (a popup's, or
                         // its parent's) that mutter would check
                         self.keep_popups_on(e.window, qh);
@@ -10560,6 +10828,7 @@ impl State {
                 viewport: None,
                 fractional: None,
                 role: Role::Screen { toplevel, viewport },
+                or_toplevel: false,
                 configured: false,
                 buffers: None,
                 dirty: true,
@@ -13540,6 +13809,46 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn or_role_classifies_override_redirect_toplevels_and_popups() {
+        for kind in [
+            "notification",
+            "splash",
+            "dock",
+            "desktop",
+            "toolbar",
+            "utility",
+            "normal",
+            "dialog",
+        ] {
+            assert_eq!(
+                or_role(kind, true),
+                OrRole::Toplevel,
+                "{kind} with a parent"
+            );
+            assert_eq!(
+                or_role(kind, false),
+                OrRole::Toplevel,
+                "{kind} without a parent"
+            );
+        }
+        for kind in [
+            "untyped",
+            "menu",
+            "popup_menu",
+            "dropdown_menu",
+            "tooltip",
+            "combo",
+        ] {
+            assert_eq!(or_role(kind, true), OrRole::Popup, "{kind} with a parent");
+            assert_eq!(
+                or_role(kind, false),
+                OrRole::Toplevel,
+                "{kind} without a parent"
+            );
+        }
+    }
 
     #[test]
     fn add_master_length_counts_header_and_padding() {

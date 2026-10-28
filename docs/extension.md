@@ -160,8 +160,15 @@ only what 0.1.2 carries out). The log says which: `window sync with the desktop:
 follows the desktop`.
 
 HiDPI scaling is handled by the bridge itself (`Space`, [hidpi.md](hidpi.md)); the extension receives and returns
-logical coordinates. Not yet supported: workspaces, sticky, minimise through the extension, keep-below (mutter has
-no call for it).
+logical coordinates. An override-redirect X window that is not a popup of a shown window (a splash screen,
+notification, dock, OSD, rofi/dmenu) is a borderless xdg_toplevel of its own, and the bridge uses the existing
+`SetInitialPosition` (its exact X position), `SetInitialState` (`above`, `skip_taskbar`, `no_input`, and `type`
+where `window-type` is there), `Stick` (all workspaces) and `MoveResize` (when the client moves or resizes it,
+without the work-area clamp other windows get) calls for it; no new methods
+were added. That needs `initial-position` and `move-resize`; without them such a
+window is not shown, as before. Not yet supported: workspaces, sticky for ordinary toplevels (the extension's
+`Stick` is used for override-redirect toplevels), minimise through the extension, keep-below (mutter has no call
+for it).
 
 The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own connection (the owner of
 `org.gnome.Shell`): the name is free while the screen is locked, and another process could take it.

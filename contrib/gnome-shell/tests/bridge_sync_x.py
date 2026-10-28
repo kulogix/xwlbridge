@@ -177,6 +177,27 @@ if cmd == 'menu':  # menu TITLE X Y W H: a window TITLE (WxH at X,Y) and, of the
     print('%#x %#x' % (top.id, menu.id), flush=True)
     while True:
         d.next_event()
+if cmd == 'or-window':  # or-window [--type T] X Y W H: a parentless override-redirect window (with
+    # _NET_WM_WINDOW_TYPE T when given) that stays mapped, at its X position, until killed; prints its id
+    args = sys.argv[2:]
+    typ = None
+    if args[:1] == ['--type']:
+        typ, args = args[1], args[2:]
+    x, y, ww, hh = (int(v) for v in args[:4])
+    title = 'or-window' + ((' ' + typ) if typ else '')
+    s = d.screen()
+    w = root.create_window(x, y, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel, override_redirect=True)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    if typ:
+        atom = typ if typ.startswith('_NET_WM_WINDOW_TYPE_') else '_NET_WM_WINDOW_TYPE_' + typ
+        w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32, [d.intern_atom(atom)])
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
 xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
