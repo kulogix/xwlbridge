@@ -152,7 +152,7 @@ The GNOME remote-desktop session runs on demand. It runs while an X client watch
 | `-warm secs\|always` | keep the session this long after the last activity (default 10 s) |
 | `-linger secs` | keep it this long after an X client that read the screen (a screenshot tool) went away (default 30 s) |
 | `-alwayson` | same as `-warm always` |
-| `-coldconnect none\|start` | stock engines: a client that connects while the session is stopped starts it at once (default `start`) |
+| `-coldconnect none\|start` | stock engines: what a client that connects while the session is stopped does: `none` starts nothing (only its screen reads and input start the session), `start` starts it at once (default `none` under `-showwindows`, so X apps that just start cost no session and GNOME's sharing indicator does not flash for them; `start` otherwise) |
 | `-coldwait ms` | builtin: a screen read may wait this long while the session starts (default 2000) |
 
 One-shot caveat on the stock engines: a fast one-shot screen read right after connecting, while the session is stopped, can be black. xwd, import, scrot, maim and PyAutoGUI read within about 30 ms of connecting. In the release test 14 to 17 of 32 one-shot captures were correct on xvnc and xvfb (the others black); Java Robot, Wine and ffmpeg got the current desktop. The builtin engine waits for the session (32 of 32 correct). Remedy: run with `-alwayson` on hosts that need instant one-shot captures (GNOME's sharing indicator then stays up), or take a throw-away first shot.

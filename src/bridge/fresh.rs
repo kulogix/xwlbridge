@@ -35,6 +35,10 @@ struct State {
     /// The epoch in which a wait ran out: later readers in the same epoch don't
     /// wait again (one stall per failed start, not one per read).
     timed_out: Option<u64>,
+    /// A connection the session was not started for (see
+    /// [`Freshness::set_connected`]), and when it was marked (ms on the
+    /// marking side's clock).
+    connected: Option<u64>,
 }
 
 /// How a wait for a fresh frame ended.
@@ -82,6 +86,37 @@ impl Freshness {
         }
     }
 
+    /// A client connected while capture was stopped, without starting it
+    /// (`-coldconnect none`): it may read the screen a moment from now, and
+    /// every X client of a stock engine waits for the slide in by its reads
+    /// and its reads alone. So a capture that is live, or on its way (started
+    /// by another client or by a read), is kept for such a connection: a
+    /// client that connects while one starts would otherwise find it stopped
+    /// again under it (xwd, 30 ms after connecting: black). See
+    /// [`Freshness::take_connected`]. `now_ms` is the marking side's clock;
+    /// the backend reads it back on the same one.
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // kept by the gnome backend
+    pub fn set_connected(&self, now_ms: impl FnOnce() -> u64) {
+        self.state().connected = Some(now_ms());
+        self.wake_backend_raw();
+    }
+
+    /// When a connection was marked by [`Freshness::set_connected`] and it is
+    /// no older than `keep` (`now` on the same clock); the mark then goes.
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // asked by the gnome backend
+    pub fn take_connected(&self, now: u64, keep: Duration) -> bool {
+        let mut st = self.state();
+        let recent = || {
+            st.connected
+                .is_some_and(|at| now.saturating_sub(at) <= keep.as_millis() as u64)
+        };
+        if recent() {
+            return true;
+        }
+        st.connected = None;
+        false
+    }
+
     pub fn is_live(&self) -> bool {
         self.state().live
     }
@@ -93,6 +128,10 @@ impl Freshness {
     }
 
     pub fn wake_backend(&self) {
+        self.wake_backend_raw();
+    }
+
+    fn wake_backend_raw(&self) {
         if let Some(w) = self
             .waker
             .lock()

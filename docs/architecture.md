@@ -57,7 +57,7 @@ With the gnome backend the remote-desktop session runs on demand. It starts whil
 | `-warm secs\|always` | Keep the session after the last activity. Default 10 s. |
 | `-linger secs` | Keep it after an X client that read the screen (a screenshot tool) went away. Default 30 s. |
 | `-alwayson` | Same as `-warm always`. |
-| `-coldconnect none\|start` | Stock engines. Default `start`: a client that connects while the session is stopped starts it at once. |
+| `-coldconnect none\|start` | Stock engines. Default `none` under `-showwindows` (a client that connects starts nothing; only its reads and input start the session, as with GNOME's own Xwayland), `start` otherwise (it starts it at once). |
 | `-coldwait ms` | Builtin. A screen read may wait this long while the session starts. Default 2000. |
 
 `-reclaim` recreates the session after the user stopped it from GNOME's indicator.
