@@ -326,6 +326,10 @@ elif [ "$MODE" = state ]; then
     "$(desk01 xlogo focus) $(desk01 noinput focus)" "1 0"
   cmd raise xeyes
   check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
+  # E4: an X client's lower is carried out by the desktop, and X follows
+  X lower $E; sleep 1
+  check "xeyes lowers itself: the desktop lowers it" "$(order)" "xeyes xlogo"
+  check "... X's stacking follows" "$(xorder)" "xeyes xlogo"
   # E5: an X client's XSetInputFocus between its own two shown windows moves the desktop's keyboard with it
   X twowin xftwoa xftwob "$OUT/xf.go" >"$OUT/xftwo.id" 2>&1 & PIDS="$PIDS $!"
   sleep 3

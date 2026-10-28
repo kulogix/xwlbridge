@@ -295,6 +295,7 @@ def main():
           all(f in feats for f in ('move-resize', 'initial-position', 'initial-state', 'state')), feats)
     check('Features() lists window-type and skip-taskbar (E2)',
           all(f in feats for f in ('window-type', 'skip-taskbar')), feats)
+    check('Features() lists restack (E4)', 'restack' in feats, feats)
     mons = ext.call('GetMonitors')[0]
     check('GetMonitors(): two virtual monitors, one primary', len(mons) == 2 and sum(1 for m in mons if m[4]) == 1, mons)
     print('     monitors:', mons)
@@ -572,6 +573,18 @@ def main():
     pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_d, tag_a])([a[0] for n, a in ext.signals if n == 'Restacked']))
     restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
     check('Activate(A) -> Restacked [D, A]', bool(restacks) and restacks[-1] == [tag_d, tag_a], restacks[-3:])
+    # -- E4: a raise without focus by GNOME's rule and a client's lower
+    ext.call('Lower', '(s)', tag_a)
+    pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_a, tag_d])([a[0] for n, a in ext.signals if n == 'Restacked']))
+    restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
+    check('Lower(A) -> Restacked [A, D]', bool(restacks) and restacks[-1] == [tag_a, tag_d], restacks[-3:])
+    ext.call('RaiseIf', '(su)', tag_a, now_ms())
+    pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_d, tag_a])([a[0] for n, a in ext.signals if n == 'Restacked']))
+    restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
+    check('RaiseIf(A, now) while A has the keyboard -> Restacked [D, A]',
+          bool(restacks) and restacks[-1] == [tag_d, tag_a], restacks[-3:])
+    out = other_process('--call', 'RaiseIf', tag_a, str(now_ms() - 60000))
+    check('RaiseIf from another pid with an old time -> refused', 'NoSuchWindow' in out, out)
     # -- a window that is not showing goes below every showing one (it stays mapped in X)
     ext.call('Minimize', '(sb)', tag_a, True)
     # wait for the signal itself (a fixed 2 s wait flaked under load)
@@ -717,7 +730,7 @@ def helper_call(method, *args):
     params = None
     if method == 'MoveResize':
         params = GLib.Variant('(siiiiu)', (args[0], 0, 0, 100, 100, 0))
-    elif method in ('Activate', 'Focus'):
+    elif method in ('Activate', 'Focus', 'RaiseIf'):
         params = GLib.Variant('(su)', (args[0], int(args[1])))
     try:
         r = bus.call_sync(BUS_NAME, PATH, IFACE, method, params, None, Gio.DBusCallFlags.NONE, 5000, None)

@@ -999,8 +999,9 @@ pub fn restack_event(
 /// Whether X's order `x` (after a client restacked `xid`) has `xid` above a
 /// window the desktop has above it (`desktop`, bottom to top): the client
 /// raised it (XRaiseWindow, a restack to Above or TopIf), which is a request
-/// for the raise gating, not a fact. A lower is never a request: X just goes
-/// back to the desktop's order.
+/// for the raise gating, not a fact. `at_desktop_top` then says whether the
+/// raise reached the top of the shown windows (a sibling-relative raise in
+/// the middle is X-internal).
 pub fn raised_over_desktop(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
     let (Some(d), Some(xi)) = (
         desktop.iter().position(|&w| w == xid),
@@ -1011,6 +1012,50 @@ pub fn raised_over_desktop(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
     desktop[d + 1..]
         .iter()
         .any(|v| x.iter().position(|u| u == v).is_some_and(|p| p < xi))
+}
+
+/// Whether X's order `x` (after a client restacked `xid`) has `xid` below
+/// every window the desktop has below it (`desktop`, bottom to top): the
+/// client lowered it (XLowerWindow, a restack to Below or BottomIf), which
+/// is a request for the desktop. `at_desktop_bottom` then says whether the lower
+/// reached the bottom of the shown windows (a sibling-relative lower in the
+/// middle is X-internal).
+pub fn lowered_below_desktop(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
+    let (Some(d), Some(xi)) = (
+        desktop.iter().position(|&w| w == xid),
+        x.iter().position(|&w| w == xid),
+    ) else {
+        return false;
+    };
+    let below = &desktop[..d];
+    !below.is_empty()
+        && below
+            .iter()
+            .all(|v| x.iter().position(|u| u == v).is_some_and(|p| p > xi))
+}
+
+/// Whether `xid` is the topmost of the desktop's shown windows in X's order
+/// `x` (the desktop's windows not in X are left out).
+pub fn at_desktop_top(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
+    let Some(xi) = x.iter().position(|&w| w == xid) else {
+        return false;
+    };
+    desktop
+        .iter()
+        .filter(|&&d| d != xid)
+        .all(|d| x.iter().position(|u| u == d).is_none_or(|p| p < xi))
+}
+
+/// Whether `xid` is the bottommost of the desktop's shown windows in X's
+/// order `x` (the desktop's windows not in X are left out).
+pub fn at_desktop_bottom(xid: Xid, desktop: &[Xid], x: &[Xid]) -> bool {
+    let Some(xi) = x.iter().position(|&w| w == xid) else {
+        return false;
+    };
+    desktop
+        .iter()
+        .filter(|&&d| d != xid)
+        .all(|d| x.iter().position(|u| u == d).is_none_or(|p| p > xi))
 }
 
 /// Keep-above of the shown toplevels (design_x_capability_gaps.md A3, A4):
@@ -1613,6 +1658,17 @@ pub enum Request {
     Raise {
         xid: Xid,
     },
+    /// A raise by GNOME's rule, when the extension has `restack`: raise only
+    /// while the keyboard is on the requesting process, or when `timestamp`
+    /// (the window's user time in compositor time) is not older than the
+    /// focused window's.
+    RaiseIf {
+        xid: Xid,
+        timestamp: u32,
+    },
+    Lower {
+        xid: Xid,
+    },
     SetAbove {
         xid: Xid,
         on: bool,
@@ -1652,6 +1708,8 @@ impl Request {
             Request::Activate { .. } => "Activate",
             Request::Focus { .. } => "Focus",
             Request::Raise { .. } => "Raise",
+            Request::RaiseIf { .. } => "RaiseIf",
+            Request::Lower { .. } => "Lower",
             Request::SetAbove { .. } => "SetAbove",
             Request::SetSkipTaskbar { .. } => "SetSkipTaskbar",
             Request::SetDemandsAttention { .. } => "SetDemandsAttention",
@@ -1672,6 +1730,8 @@ impl Request {
             | Request::Activate { xid, .. }
             | Request::Focus { xid, .. }
             | Request::Raise { xid }
+            | Request::RaiseIf { xid, .. }
+            | Request::Lower { xid }
             | Request::SetAbove { xid, .. }
             | Request::SetSkipTaskbar { xid, .. }
             | Request::SetDemandsAttention { xid, .. }
@@ -1820,8 +1880,8 @@ pub mod bus {
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`),
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
-///   `Raise(s tag)`, `SetAbove(s tag, b)`,
-///   `SetDemandsAttention(s tag, b)`,
+///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
+///   `SetAbove(s tag, b)`, `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
 ///   `Minimize(s tag, b)`;
 /// - `GetState() -> a(sa{sv})`: the caller's windows bottom to top, each
@@ -2332,7 +2392,12 @@ pub mod bus {
                 Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
                 }
-                Request::Raise { xid } => proxy.call(method, &(t(xid),)).map(none),
+                Request::Raise { xid } | Request::Lower { xid } => {
+                    proxy.call(method, &(t(xid),)).map(none)
+                }
+                Request::RaiseIf { xid, timestamp } => {
+                    proxy.call(method, &(t(xid), timestamp)).map(none)
+                }
                 Request::SetAbove { xid, on }
                 | Request::SetSkipTaskbar { xid, on }
                 | Request::SetDemandsAttention { xid, on }
@@ -4109,6 +4174,47 @@ mod tests {
             "not on the desktop yet"
         );
         assert!(!raised_over_desktop(a, &desk, &[b, c]), "not in X");
+    }
+
+    #[test]
+    fn only_a_lower_below_the_desktops_order_is_a_request() {
+        let (a, b, c) = (1, 2, 3);
+        let desk = [a, b, c];
+        assert!(lowered_below_desktop(c, &desk, &[c, a, b]), "XLowerWindow");
+        assert!(lowered_below_desktop(b, &desk, &[b, a, c]), "below a");
+        assert!(
+            !lowered_below_desktop(a, &desk, &[a, b, c]),
+            "on the bottom already"
+        );
+        assert!(
+            !lowered_below_desktop(c, &desk, &[a, c, b]),
+            "below b only: a stays below it"
+        );
+        assert!(!lowered_below_desktop(b, &desk, &[a, b, c]), "unchanged");
+        assert!(
+            !lowered_below_desktop(7, &desk, &[7, a, b, c]),
+            "not on the desktop yet"
+        );
+        assert!(!lowered_below_desktop(c, &desk, &[a, b]), "not in X");
+    }
+
+    #[test]
+    fn a_restack_counts_only_at_the_top_or_bottom_of_the_shown_windows() {
+        let (a, b, c) = (1, 2, 3);
+        let desk = [a, b, c];
+        assert!(at_desktop_top(c, &desk, &[a, b, c]));
+        assert!(!at_desktop_top(c, &desk, &[c, a, b]));
+        assert!(at_desktop_top(b, &desk, &[a, c, b]));
+        assert!(at_desktop_bottom(a, &desk, &[a, b, c]));
+        assert!(at_desktop_bottom(c, &desk, &[c, a, b]));
+        assert!(!at_desktop_bottom(c, &desk, &[a, c, b]));
+        // another window above the topmost on the X screen does not count
+        assert!(at_desktop_top(c, &desk, &[99, a, b, c]));
+        assert!(at_desktop_bottom(a, &desk, &[a, b, c, 99]));
+        // a desktop window not in X is left out
+        assert!(at_desktop_top(b, &desk, &[a, b]));
+        assert!(at_desktop_bottom(b, &desk, &[b, c]));
+        assert!(!at_desktop_top(7, &desk, &[a, b, c]));
     }
 
     #[test]

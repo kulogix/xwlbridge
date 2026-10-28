@@ -206,6 +206,8 @@ elif cmd == 'urgent':
     w.set_wm_hints(flags=flags, input=1); d.sync()
 elif cmd == 'raise':
     w.configure(stack_mode=X.Above); d.sync()
+elif cmd == 'lower':  # XLowerWindow / ConfigureWindow stack_mode Below
+    w.configure(stack_mode=X.Below); d.sync()
 elif cmd == 'activate':
     ev = protocol.event.ClientMessage(window=w, client_type=d.intern_atom('_NET_ACTIVE_WINDOW'),
                                       data=(32, [1, 0, 0, 0, 0]))
