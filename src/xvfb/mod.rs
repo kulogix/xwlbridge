@@ -107,6 +107,8 @@ mod idle;
 mod identity;
 // the session's IBus address file for X clients (-showwindows)
 pub(crate) mod ime;
+// a shown GApplication's _GTK_* identity through gtk_shell1 (reverse.rs)
+pub(crate) mod gtkshell;
 mod motion;
 mod record;
 mod reverse;

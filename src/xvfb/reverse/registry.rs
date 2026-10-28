@@ -31,6 +31,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 "wl_subcompositor" => state.subcompositor = Some(registry.bind(name, 1, qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                // set_dbus_properties is version 1, release version 4
+                "gtk_shell1" => state.gtk_shell = Some(registry.bind(name, version.min(4), qh, ())),
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(2), &state.ping_qh, ()))
                 }

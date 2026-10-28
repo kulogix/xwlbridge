@@ -99,6 +99,10 @@ use super::decor;
 #[cfg(feature = "gnome")]
 use super::decor_settings;
 use super::grabpolicy;
+use super::gtkshell::{
+    self,
+    gtk_shell::{gtk_shell1, gtk_surface1},
+};
 use super::identity;
 use super::selfdrag;
 use super::settings;
@@ -1419,6 +1423,15 @@ struct Atoms {
     /// composited X server drops its CSD shadow margins (a window is 50 px
     /// smaller in each direction than on Xwayland).
     gtk_frame_extents: u32,
+    /// A GApplication's identity, as mutter reads it from an X window on
+    /// GNOME's own Xwayland and GNOME Shell matches the window's app by
+    /// (`gtkshell`).
+    gtk_application_id: u32,
+    gtk_unique_bus_name: u32,
+    gtk_application_object_path: u32,
+    gtk_window_object_path: u32,
+    gtk_app_menu_object_path: u32,
+    gtk_menubar_object_path: u32,
     net_active_window: u32,
     /// EWMH's client lists: the managed shown toplevels in management order
     /// and bottom to top.
@@ -1915,6 +1928,11 @@ struct Shown {
     /// The `xdg_toplevel` app id last sent to the compositor (empty until a
     /// toplevel gets one, and for popups and the screen).
     app_id: String,
+    /// The toplevel's `gtk_surface1`, once its GApplication identity has been
+    /// sent (`gtkshell`); at most one per `wl_surface`.
+    gtk_surface: Option<gtk_surface1::GtkSurface1>,
+    /// The six D-Bus values last sent through it, to send only changes.
+    gtk_props: gtkshell::Properties,
     /// Asked to start iconic: minimise once the first frame is up.
     iconic: bool,
     /// The transient parent whose first frame ours waits for.
@@ -2632,6 +2650,9 @@ struct State {
     activation: Option<xdg_activation_v1::XdgActivationV1>,
     /// Tokens asked for but not yet done (kept alive until their `done`).
     activation_tokens: Vec<xdg_activation_token_v1::XdgActivationTokenV1>,
+    /// gtk_shell1, when the compositor announces it (mutter): shown
+    /// toplevels' GApplication identity goes to GNOME Shell through it.
+    gtk_shell: Option<gtk_shell1::GtkShell1>,
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
@@ -2949,6 +2970,12 @@ fn new_state(
         net_supporting_wm_check: atom(b"_NET_SUPPORTING_WM_CHECK")?,
         net_wm_cm_s0: atom(b"_NET_WM_CM_S0")?,
         gtk_frame_extents: atom(b"_GTK_FRAME_EXTENTS")?,
+        gtk_application_id: atom(b"_GTK_APPLICATION_ID")?,
+        gtk_unique_bus_name: atom(b"_GTK_UNIQUE_BUS_NAME")?,
+        gtk_application_object_path: atom(b"_GTK_APPLICATION_OBJECT_PATH")?,
+        gtk_window_object_path: atom(b"_GTK_WINDOW_OBJECT_PATH")?,
+        gtk_app_menu_object_path: atom(b"_GTK_APP_MENU_OBJECT_PATH")?,
+        gtk_menubar_object_path: atom(b"_GTK_MENUBAR_OBJECT_PATH")?,
         net_active_window: atom(b"_NET_ACTIVE_WINDOW")?,
         net_client_list: atom(b"_NET_CLIENT_LIST")?,
         net_client_list_stacking: atom(b"_NET_CLIENT_LIST_STACKING")?,
@@ -3016,6 +3043,7 @@ fn new_state(
         tags: None,
         activation: None,
         activation_tokens: Vec::new(),
+        gtk_shell: None,
         display,
         windows: HashMap::new(),
         desktop_index: None,
@@ -4440,6 +4468,8 @@ impl State {
             committed_at: None,
             client,
             app_id,
+            gtk_surface: None,
+            gtk_props: gtkshell::Properties::default(),
             iconic,
             parent,
             dialog,
@@ -4490,6 +4520,7 @@ impl State {
             sync.geo.track(w, r);
         }
         self.windows.insert(w, shown);
+        self.gtk_sync(w, qh);
         self.refresh_input_region(w, qh);
         self.client_list.shown(w);
         self.publish_client_list();
@@ -4949,6 +4980,8 @@ impl State {
                 committed_at: None,
                 client,
                 app_id: String::new(),
+                gtk_surface: None,
+                gtk_props: gtkshell::Properties::default(),
                 iconic: false,
                 parent: None,
                 dialog: None,
@@ -5112,6 +5145,15 @@ impl State {
         }
         if let Some(d) = s.dialog {
             d.destroy();
+        }
+        // The gtk_surface1 goes before the wl_surface it is for (version 4's
+        // release; an older compositor has no release, the object goes with
+        // the surface): a request on it after that is a protocol error that
+        // would end every shown window's one connection.
+        if let Some(g) = s.gtk_surface.take()
+            && g.version() >= 4
+        {
+            g.release();
         }
         // The toplevel role goes first, the chrome after it: GNOME's close
         // animation plays on the role and keeps the header (a subsurface of
@@ -6442,6 +6484,54 @@ impl State {
     fn wm_class(&self, w: Window) -> (String, String) {
         let wm = grabs::read_wm_class(&self.x, w);
         (wm.res_name, wm.res_class)
+    }
+
+    /// `w`'s GApplication identity, in `set_dbus_properties`' order.
+    fn gtk_properties(&self, w: Window) -> gtkshell::Properties {
+        let a = &self.atoms;
+        gtkshell::Properties::new(gtkshell::properties(
+            &self.x,
+            w,
+            [
+                a.gtk_application_id,
+                a.gtk_app_menu_object_path,
+                a.gtk_menubar_object_path,
+                a.gtk_window_object_path,
+                a.gtk_application_object_path,
+                a.gtk_unique_bus_name,
+            ],
+            a.utf8_string,
+        ))
+    }
+
+    /// Sends `w`'s GApplication identity through gtk_shell1, making its
+    /// `gtk_surface1` the first time any of the six properties is set, and
+    /// again only when the values differ from the ones last sent. Popups and
+    /// `-showscreen`'s canvas have no gtk_surface1.
+    fn gtk_sync(&mut self, w: Window, qh: &QueueHandle<State>) {
+        let Some(shell) = self.gtk_shell.clone() else {
+            return;
+        };
+        let props = self.gtk_properties(w);
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        if s.gtk_surface.is_none() {
+            if props.is_empty() {
+                return;
+            }
+            // mutter refuses a second gtk_surface1 for one wl_surface
+            s.gtk_surface = Some(shell.get_gtk_surface(&s.surface, qh, ()));
+        }
+        if s.gtk_props != props {
+            if let Some(g) = &s.gtk_surface {
+                props.send(g);
+            }
+            s.gtk_props = props;
+        }
     }
 
     fn transient_for(&self, w: Window) -> Option<Window> {
@@ -9328,6 +9418,8 @@ impl State {
                 committed_at: None,
                 client: 0,
                 app_id: String::new(),
+                gtk_surface: None,
+                gtk_props: gtkshell::Properties::default(),
                 iconic: false,
                 parent: None,
                 dialog: None,
@@ -10187,6 +10279,8 @@ impl Dispatch<wl_surface::WlSurface, Target> for State {
     }
 }
 
+wayland_client::delegate_noop!(State: ignore gtk_shell1::GtkShell1);
+wayland_client::delegate_noop!(State: ignore gtk_surface1::GtkSurface1);
 wayland_client::delegate_noop!(State: ignore wl_compositor::WlCompositor);
 wayland_client::delegate_noop!(State: ignore wl_subcompositor::WlSubcompositor);
 wayland_client::delegate_noop!(State: ignore wl_subsurface::WlSubsurface);

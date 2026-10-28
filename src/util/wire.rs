@@ -49,6 +49,13 @@ pub const SET_TOPLEVEL_TAG: usize = max_str(4);
 /// `xdg_activation_v1.activate(token, surface)`.
 #[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
 pub const ACTIVATE_TOKEN: usize = max_str(4);
+/// `gtk_surface1.set_dbus_properties`: the most bytes its six strings may
+/// take together after the eight-byte header: each string's 4-byte length (a
+/// `None`'s too) and its bytes and NUL padded to 4. A value that does not fit
+/// is sent as `None`; none is cut (an id cut short names another
+/// application).
+#[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
+pub const GTK_DBUS_PROPERTIES: usize = MAX_MESSAGE - 8;
 /// A data source's `offer(mime_type)` (`wl_data_source`, ext and wlr data
 /// control).
 pub const OFFER: usize = max_str(0);
@@ -334,6 +341,15 @@ mod tests {
             wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::set_preedit_string,
             wayland_client::protocol::wl_compositor::WlCompositor::create_surface::<(), Named>,
         ];
+        // the reverse path's gtk-shell request exists only with its feature
+        #[cfg(feature = "xvfb")]
+        let here = {
+            let mut here = here;
+            here.extend(resolved![
+                crate::xvfb::gtkshell::gtk_shell::gtk_surface1::GtkSurface1::set_dbus_properties
+            ]);
+            here
+        };
         let toml = include_str!("../../clippy.toml");
         let listed: Vec<String> = toml
             .lines()
@@ -341,11 +357,21 @@ mod tests {
             .filter_map(|l| l.split("path = \"").nth(1))
             .map(|rest| rest.split('"').next().unwrap().to_owned())
             .collect();
-        assert_eq!(
-            listed.len(),
-            toml.matches("path = ").count(),
-            "every entry read"
-        );
+        #[cfg(not(feature = "xvfb"))]
+        let listed: Vec<String> = listed
+            .into_iter()
+            .filter(|p| !p.contains("gtkshell::gtk_shell"))
+            .collect();
+        // (the reverse path's entry is filtered out above without its feature)
+        #[cfg(not(feature = "xvfb"))]
+        let entries = toml.matches("path = ").count()
+            - toml
+                .lines()
+                .filter(|l| l.contains("gtkshell::gtk_shell"))
+                .count();
+        #[cfg(feature = "xvfb")]
+        let entries = toml.matches("path = ").count();
+        assert_eq!(listed.len(), entries, "every entry read");
         let (mut a, mut b) = (listed.clone(), here.clone());
         a.sort();
         b.sort();

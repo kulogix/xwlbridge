@@ -52,6 +52,8 @@ disallowed-methods = [
     { path = "wayland_protocols_misc::gtk_primary_selection::client::gtk_primary_selection_offer::GtkPrimarySelectionOffer::receive", reason = "send strings through util::wire" },
     { path = "wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::commit_string", reason = "send strings through util::wire" },
     { path = "wayland_protocols_misc::zwp_input_method_v2::client::zwp_input_method_v2::ZwpInputMethodV2::set_preedit_string", reason = "send strings through util::wire" },
+    # gtk-shell (protocols/gtk-shell.xml)
+    { path = "crate::xvfb::gtkshell::gtk_shell::gtk_surface1::GtkSurface1::set_dbus_properties", reason = "send strings through util::wire (xvfb::gtkshell Properties::send)" },
     # surfaces
     { path = "wayland_client::protocol::wl_compositor::WlCompositor::create_surface", reason = "make surfaces with surfaces::create_surface (mutter's Xwayland surface association)" },
 ]
