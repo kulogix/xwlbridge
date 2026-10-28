@@ -41,8 +41,9 @@
 //!   locked (pointer-constraints) and its unaccelerated relative motion is
 //!   injected as relative XTest motion, as Xwayland emulates warps.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -1355,6 +1356,7 @@ pub fn spawn_once(
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
+    desktop_files: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) {
     if SPAWNED.swap(true, Ordering::SeqCst) {
@@ -1371,6 +1373,7 @@ pub fn spawn_once(
                 decorations,
                 windowbuttons,
                 hidpi,
+                desktop_files,
                 report_group,
             ) {
                 crate::warning!("-showwindows: stopped: {e}");
@@ -2662,6 +2665,17 @@ struct State {
     /// When the index was last checked for staleness (rebuilt at most every
     /// two seconds).
     desktop_index_checked: Option<Instant>,
+    /// `-showwindows`: write hidden entries for unmatched X apps
+    /// (`-nodesktopfiles` turns it off).
+    desktop_files: bool,
+    /// Where those entries go (the `xwlbridge` directory under the user's
+    /// applications directory); a test may set it.
+    desktop_files_dir: Option<PathBuf>,
+    /// Files without the generated marker seen already: logged once.
+    desktop_files_not_ours: HashSet<PathBuf>,
+    /// App ids to send again at a deadline: GNOME Shell rescans its app
+    /// directories asynchronously.
+    desktop_resends: Vec<(Window, String, Instant)>,
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
@@ -2888,6 +2902,7 @@ fn new_state(
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
+    desktop_files: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
@@ -3048,6 +3063,10 @@ fn new_state(
         windows: HashMap::new(),
         desktop_index: None,
         desktop_index_checked: None,
+        desktop_files,
+        desktop_files_dir: None,
+        desktop_files_not_ours: HashSet::new(),
+        desktop_resends: Vec::new(),
         adopted_damage: HashMap::new(),
         paint_stats: PaintStats::default(),
         #[cfg(test)]
@@ -3154,6 +3173,7 @@ fn run(
     decorations: bool,
     windowbuttons: Option<String>,
     hidpi: bool,
+    desktop_files: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<(), AnyError> {
     let (x, screen) = super::connect(display, auth)?;
@@ -3179,9 +3199,29 @@ fn run(
         decorations,
         windowbuttons,
         hidpi,
+        desktop_files,
         report_group,
     )?;
     let root = state.root;
+    // one background sweep of entries earlier runs wrote: the first window
+    // must not wait on the filesystem
+    if desktop_files
+        && !screen_mode
+        && let Some(dir) = state.generated_desktop_dir()
+    {
+        let _ = std::thread::Builder::new()
+            .name("xvfb-desktop-clean".into())
+            .spawn(move || match identity::clean_generated(&dir) {
+                Ok(n) => crate::vlog!(
+                    "-showwindows: removed {n} stale generated desktop entry(s) from {}",
+                    dir.display()
+                ),
+                Err(e) => crate::vlog!(
+                    "-showwindows: can't clean generated desktop entries in {}: {e}",
+                    dir.display()
+                ),
+            });
+    }
     wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
     wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
     if state.compositor.is_none() || state.shm.is_none() || state.wm_base.is_none() {
@@ -3336,6 +3376,7 @@ fn run(
             state.sync_poll();
         }
         state.update_settings();
+        state.desktop_resends_due();
         // (and armed: an event the ping thread reads for this queue from
         // here on wakes the poll below)
         wake.dispatch_pending(&mut queue, &mut state)?;
@@ -3401,6 +3442,7 @@ fn run(
             .sync_timeout_ms()
             .into_iter()
             .chain(state.commit_timeout_ms())
+            .chain(state.desktop_resend_timeout_ms())
             .min()
             .unwrap_or(1000);
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
@@ -4286,9 +4328,13 @@ impl State {
         send_title(&toplevel, &title);
         let (instance, class) = self.wm_class(w);
         let app_id = identity::app_id(self.desktop_index(), &instance, &class);
+        let matched = self.desktop_index().resolve(&instance, &class).is_some();
         // no WM_CLASS at all: no app id, as before (GNOME then goes by the pid)
         if !app_id.is_empty() {
             send_app_id(&toplevel, &app_id);
+            if !matched {
+                self.ensure_generated_desktop(w, &app_id, &class);
+            }
         }
         let mut parent = None;
         if let Some(p) = self.transient_for(w)
@@ -6454,6 +6500,134 @@ impl State {
     /// `w`'s title as mutter would show it ([`read_title`]).
     fn title(&self, w: Window) -> String {
         read_title(&self.x, self.atoms.net_wm_name, self.atoms.utf8_string, w)
+    }
+
+    /// Where a hidden entry for an unmatched X app goes:
+    /// `$XDG_DATA_HOME/applications/xwlbridge` (the default
+    /// `~/.local/share`). Tests may point [`State::desktop_files_dir`] at a
+    /// temporary directory.
+    fn generated_desktop_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.desktop_files_dir {
+            return Some(dir.clone());
+        }
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })?;
+        Some(data_home.join("applications").join("xwlbridge"))
+    }
+
+    /// The first `/proc/<pid>/cmdline` field of `w`'s X client, through
+    /// X-Resource (None for a remote client or no cmdline).
+    fn client_argv0(&self, w: Window) -> Option<String> {
+        let client = self
+            .windows
+            .get(&w)
+            .map_or_else(|| self.client_of(w), |s| s.client);
+        let pid = crate::xvfb::attrib::client_pid(&self.x, client)?;
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let first = cmdline.split(|&b| b == 0).next()?;
+        (!first.is_empty()).then(|| String::from_utf8_lossy(first).into_owned())
+    }
+
+    /// Writes (or refreshes) the hidden `.desktop` entry that makes an X app
+    /// no installed entry matches its own app in GNOME Shell. A file without
+    /// the generated marker is never changed; after a write the index is
+    /// rebuilt and the app id is sent again after 1 s and 3 s, when the shell
+    /// has rescanned its application directories.
+    fn ensure_generated_desktop(&mut self, w: Window, app_id: &str, class: &str) {
+        if !self.desktop_files || self.screen_mode() || w == self.root || app_id.is_empty() {
+            return;
+        }
+        if app_id == SCREEN_APP_ID {
+            return;
+        }
+        let Some(name) = identity::generated_file_name(app_id) else {
+            return;
+        };
+        let Some(dir) = self.generated_desktop_dir() else {
+            crate::vlog!("-showwindows: no data directory for a desktop entry of {app_id:?}");
+            return;
+        };
+        let exec_bin = std::env::current_exe()
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "xwlbridge".to_owned());
+        let argv0 = self.client_argv0(w);
+        let shown_name = if class.is_empty() { app_id } else { class };
+        let contents = identity::generated_entry(app_id, shown_name, &exec_bin, argv0.as_deref());
+        let path = dir.join(format!("{name}.desktop"));
+        match identity::write_generated(&path, &contents) {
+            Ok(identity::WriteOutcome::Created | identity::WriteOutcome::Rewritten) => {
+                crate::log!(
+                    "-showwindows: wrote {} so {app_id:?} is its own app on the desktop",
+                    path.display()
+                );
+                // the next resolve must see the new entry
+                self.desktop_index = None;
+                self.desktop_index_checked = None;
+                let now = Instant::now();
+                self.desktop_resends
+                    .push((w, app_id.to_owned(), now + Duration::from_secs(1)));
+                self.desktop_resends
+                    .push((w, app_id.to_owned(), now + Duration::from_secs(3)));
+            }
+            Ok(identity::WriteOutcome::Unchanged) => {}
+            Ok(identity::WriteOutcome::NotOurs) => {
+                if self.desktop_files_not_ours.insert(path.clone()) {
+                    crate::vlog!(
+                        "-showwindows: {} exists without the generated marker: left alone",
+                        path.display()
+                    );
+                }
+            }
+            Err(e) => crate::warning!(
+                "-showwindows: can't write the desktop entry {}: {e}",
+                path.display()
+            ),
+        }
+    }
+
+    /// Sends the app id again for the windows whose 1 s or 3 s deadline has
+    /// passed (only while they are still shown with that id).
+    fn desktop_resends_due(&mut self) {
+        if self.desktop_resends.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut due = Vec::new();
+        self.desktop_resends.retain(|(w, app_id, at)| {
+            if *at <= now {
+                due.push((*w, app_id.clone()));
+                false
+            } else {
+                true
+            }
+        });
+        for (w, app_id) in due {
+            if let Some(s) = self.windows.get(&w)
+                && s.app_id == app_id
+                && let Role::Toplevel(t) = &s.role
+            {
+                send_app_id(t, &app_id);
+            }
+        }
+    }
+
+    /// How long the main loop may sleep before an app id resend is due.
+    fn desktop_resend_timeout_ms(&self) -> Option<i32> {
+        let now = Instant::now();
+        let next = self.desktop_resends.iter().map(|(_, _, at)| *at).min()?;
+        Some(
+            next.saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(1000) as i32,
+        )
     }
 
     /// The installed applications' identity index, built at the first

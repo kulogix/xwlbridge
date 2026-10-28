@@ -30,14 +30,21 @@ impl State {
             {
                 let (instance, class) = self.wm_class(e.window);
                 let app_id = crate::xvfb::identity::app_id(self.desktop_index(), &instance, &class);
-                if let Some(s) = self.windows.get_mut(&e.window)
-                    && s.app_id != app_id
-                    && !app_id.is_empty()
-                {
-                    if let Role::Toplevel(t) = &s.role {
-                        super::send_app_id(t, &app_id);
+                let matched = self.desktop_index().resolve(&instance, &class).is_some();
+                let changed = self
+                    .windows
+                    .get(&e.window)
+                    .is_some_and(|s| s.app_id != app_id && !app_id.is_empty());
+                if changed {
+                    if let Some(s) = self.windows.get_mut(&e.window) {
+                        if let Role::Toplevel(t) = &s.role {
+                            super::send_app_id(t, &app_id);
+                        }
+                        s.app_id = app_id.clone();
                     }
-                    s.app_id = app_id;
+                    if !matched {
+                        self.ensure_generated_desktop(e.window, &app_id, &class);
+                    }
                 }
             }
             // A GApplication identity changed: GNOME Shell attributes the

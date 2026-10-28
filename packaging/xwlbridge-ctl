@@ -49,11 +49,11 @@ die() { local rc=$1; shift; say "$*"; exit "$rc"; }
 
 # ---------------------------------------------------------------- configuration
 
-CONFIG_KEYS=(engine capture uidisplay server rfb_port server_log server_args log bridge_args xvnc xvfb backend bridge display extension tray decorations windowbuttons hidpi)
+CONFIG_KEYS=(engine capture uidisplay server rfb_port server_log server_args log bridge_args xvnc xvfb backend bridge display extension tray decorations desktopfiles windowbuttons hidpi)
 declare -A CFG=(
   [engine]=auto [capture]=area [uidisplay]=auto [server]=vncserver-x11 [rfb_port]=5900
   [server_log]=30 [server_args]="" [log]=normal [bridge_args]="" [xvnc]=auto [xvfb]=auto
-  [backend]=gnome [bridge]=auto [display]=auto [extension]=auto [tray]=on [decorations]=on [windowbuttons]="" [hidpi]=on
+  [backend]=gnome [bridge]=auto [display]=auto [extension]=auto [tray]=on [decorations]=on [desktopfiles]=on [windowbuttons]="" [hidpi]=on
 )
 # the GNOME Shell extension for -showwindows' window integration (install.sh installs it; setting `extension`)
 WINDOWS_EXT=xwlbridge-windows@xwlbridge
@@ -111,6 +111,7 @@ cfg_validate() {
   case ${CFG[extension]} in auto|off) ;; *) CFG_ERRORS+=("extension: '${CFG[extension]}' is not auto or off");; esac
   case ${CFG[tray]} in on|off) ;; *) CFG_ERRORS+=("tray: '${CFG[tray]}' is not on or off");; esac
   case ${CFG[decorations]} in on|off) ;; *) CFG_ERRORS+=("decorations: '${CFG[decorations]}' is not on or off");; esac
+  case ${CFG[desktopfiles]} in on|off) ;; *) CFG_ERRORS+=("desktopfiles: '${CFG[desktopfiles]}' is not on or off");; esac
   case ${CFG[hidpi]} in on|off) ;; *) CFG_ERRORS+=("hidpi: '${CFG[hidpi]}' is not on or off");; esac
   if [ -n "${CFG[rfb_port]}" ] && [ "${CFG[rfb_port]}" != realvnc ]; then
     if [[ ! ${CFG[rfb_port]} =~ ^[0-9]{1,5}$ ]] || (( 10#${CFG[rfb_port]} < 1 || 10#${CFG[rfb_port]} > 65535 )); then
@@ -330,6 +331,7 @@ build_command() {
     CMD+=("${hidpi_args[@]}")
     [ -n "${CFG[windowbuttons]}" ] && CMD+=(-windowbuttons "${CFG[windowbuttons]}")
     [ "${CFG[decorations]}" = off ] && CMD+=(-nodecorations)
+    [ "${CFG[desktopfiles]}" = off ] && CMD+=(-nodesktopfiles)
     CMD+=("${BRIDGE_ARGS[@]}")
     CMD+=(-nowrap)
     return 0
@@ -377,6 +379,7 @@ build_command() {
   CMD+=("${hidpi_args[@]}")
   [ -n "${CFG[windowbuttons]}" ] && CMD+=(-windowbuttons "${CFG[windowbuttons]}")
   [ "${CFG[decorations]}" = off ] && CMD+=(-nodecorations)
+  [ "${CFG[desktopfiles]}" = off ] && CMD+=(-nodesktopfiles)
   CMD+=("${BRIDGE_ARGS[@]}")
 
   # Under NoNewPrivileges (the service's hardening) RealVNC's set-uid launcher
@@ -754,7 +757,7 @@ ensure_config_file() {
 
 default_of() {
   case $1 in
-    engine|xvnc|xvfb|uidisplay|bridge|display|extension) echo auto;; capture) echo area;; server) echo vncserver-x11;; hidpi|tray) echo on;;
+    engine|xvnc|xvfb|uidisplay|bridge|display|extension) echo auto;; capture) echo area;; server) echo vncserver-x11;; hidpi|tray|desktopfiles) echo on;;
     rfb_port) echo 5900;; server_log) echo 30;; log) echo normal;; backend) echo gnome;; *) echo "";;
   esac
 }
@@ -803,6 +806,23 @@ session_env() {
   v=$(t5 systemctl --user show-environment 2>/dev/null | sed -n "s/^$name=//p" | tail -1)
   [ -n "$v" ] || v=${!name:-}
   printf '%s' "$v"
+}
+
+# the hidden entries the bridge writes for unmatched X apps (-showwindows)
+generated_entries_dir() {
+  local d; d=$(session_env XDG_DATA_HOME)
+  [ -n "$d" ] || d=$HOME/.local/share
+  printf '%s/applications/xwlbridge\n' "$d"
+}
+
+generated_entries_count() {
+  local dir=$1 n=0 f
+  [ -d "$dir" ] && [ ! -L "$dir" ] || { printf '0\n'; return; }
+  for f in "$dir"/*.desktop; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qxF 'X-Xwlbridge-Generated=true' "$f" && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
 }
 
 bus_has() { t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$1" 2>/dev/null | grep -q 'true'; }
@@ -1135,6 +1155,20 @@ cmd_doctor() {
     else
       report ok bridge.config "settings: ${CFG_FILE:-built-in defaults} (engine=${CFG[engine]} capture=${CFG[capture]} uidisplay=${CFG[uidisplay]} rfb_port=${CFG[rfb_port]:-(empty)})"
     fi
+  fi
+
+  local de_dir de_n
+  de_dir=$(generated_entries_dir)
+  de_n=$(generated_entries_count "$de_dir")
+  if [ "$de_n" -gt 0 ]; then
+    if [ "${CFG[desktopfiles]}" = off ]; then
+      report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir" \
+        "desktopfiles=off: these are left from an earlier run; uninstall.sh removes them, or delete $de_dir"
+    else
+      report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir"
+    fi
+  else
+    report info bridge.desktop_entries "desktop entries: none in $de_dir"
   fi
 
   # -------------------------------------------------------------- engines

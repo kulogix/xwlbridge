@@ -41,6 +41,8 @@ define_config! {
         showscreen: bool = flag,
         /// with -showwindows: draw no decorations (title bar, buttons, resize edges) around X windows
         nodecorations: bool = flag,
+        /// with -showwindows: write a hidden .desktop entry for an X app that no installed entry matches, so GNOME Shell gives it its own dash icon and Alt+Tab group (in ~/.local/share/applications/xwlbridge/, marked as generated); -nodesktopfiles turns it off
+        desktopfiles: bool = noflag,
         /// with -showwindows: use this GNOME button layout (e.g. ":minimize,maximize,close") instead of the desktop's live button-layout setting
         windowbuttons: Option<String> = value("layout"),
         /// with -showwindows: HiDPI/mixed-DPI scaling on (the default): the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), apps learn S through RandR/Xft.dpi/XSETTINGS, and each shown surface is scaled to its logical size; -nohidpi keeps the old behaviour (X pixels = logical pixels; on a scaled layout window positions and sizes are not synced, window state still is)
@@ -602,6 +604,18 @@ mod tests {
                 "{what}: {text}"
             );
         }
+    }
+
+    #[test]
+    fn desktop_files_are_on_and_nodesktopfiles_turns_them_off() {
+        let parse = |args: &[&str]| {
+            let mut v = argv(args);
+            v.push("-nowrap".into());
+            Config::parse_args("xwlbridge", &v).unwrap().0
+        };
+        assert!(parse(&["-engine", "xvfb", "-showwindows"]).desktopfiles);
+        assert!(!parse(&["-engine", "xvfb", "-showwindows", "-nodesktopfiles"]).desktopfiles);
+        assert!(!parse(&["-nodesktopfiles"]).desktopfiles);
     }
 
     /// V16 (UX-08): under -showwindows on a stock engine no connection starts the session (every X app launch there is
