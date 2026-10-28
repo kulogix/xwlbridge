@@ -105,9 +105,11 @@ mod gsettings;
 mod idle;
 // the session's IBus address file for X clients (-showwindows)
 pub(crate) mod ime;
+// the distribution's Xwayland-session.d scripts for the engine display (-showwindows)
 mod motion;
 mod record;
 mod reverse;
+pub(crate) mod sessiond;
 // Xvnc's RFB SetDesktopSize: one RandR output per desktop monitor (rfb.rs)
 mod rfb;
 // the HiDPI XSETTINGS manager and Xft resources (settings.rs)

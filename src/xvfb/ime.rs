@@ -13,7 +13,8 @@
 //! GTK, Qt and SDL clients reach the session's daemon, its engines (Anthy,
 //! Pinyin, Hangul, m17n, typing-booster, the emoji picker), its compose file
 //! and GNOME Shell's candidate popup, without any environment change. (The
-//! XIM path, `ibus-x11` for Xt/Motif/Tk/Java apps, is a later task.)
+//! XIM path, `ibus-x11` for Xt/Motif/Tk/Java apps, comes from the
+//! Xwayland-session.d scripts in `sessiond.rs`.)
 //!
 //! The mirror names itself in its first line (`# xwlbridge <pid> <start>`,
 //! which ibus's parsers skip like any `#` comment) so that another bridge, or
@@ -24,7 +25,7 @@
 //! It is removed at exit, and only while it is still ours.
 
 use std::env;
-use std::ffi::{CString, OsStr, OsString};
+use std::ffi::{CStr, CString, OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -422,6 +423,18 @@ fn watch(mirror: Mirror, dir: PathBuf, name: OsString, stop: &'static AtomicBool
     }
     // SAFETY: ours
     unsafe { libc::close(fd) };
+}
+
+/// Whether the mirror target file (this display's IBus address file) exists:
+/// the sessiond runner restarts `10-ibus-x11` only while it is still mirrored.
+pub fn mirror_exists() -> bool {
+    let p = PATH.load(Ordering::Acquire);
+    if p.is_null() {
+        return false;
+    }
+    // SAFETY: a leaked C string from start, never freed while set
+    let path = unsafe { CStr::from_ptr(p) };
+    Path::new(OsStr::from_bytes(path.to_bytes())).exists()
 }
 
 /// Removes the mirror at exit, only while its first line is still ours.

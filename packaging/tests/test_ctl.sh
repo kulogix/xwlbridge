@@ -320,6 +320,12 @@ check "  ...no VNC server and no -uidisplay (RealVNC not needed)" bash -c '! gre
 conf "engine=builtin" "display=auto"
 out=$(PATH="$T/empty:$SYS" "$C" --display command 2>/dev/null)
 check "--display with display=auto: the bridge picks the number" bash -c 'grep -q -- "-engine builtin -nowrap\$" <<<"$1" && ! grep -q -- "-display" <<<"$1"' _ "$out"
+conf "engine=builtin" "sessionscripts=off"
+out=$(PATH="$T/empty:$SYS" "$C" --display command 2>/dev/null)
+check "sessionscripts=off -> -sessionscripts off" bash -c 'grep -q -- "-sessionscripts off " <<<"$1"' _ "$out"
+conf "engine=builtin" "sessionscripts=default"
+out=$(PATH="$T/empty:$SYS" "$C" --display command 2>/dev/null)
+check "sessionscripts=default -> no -sessionscripts" bash -c '! grep -q -- "-sessionscripts" <<<"$1"' _ "$out"
 conf "display=0x" "engine=builtin"
 PATH="$T/empty:$SYS" "$C" --display command >/dev/null 2>"$T/err"; rc=$?
 check "display=0x -> exit 78" bash -c '[ $1 -eq 78 ] && grep -qF "display: '"'"'0x'"'"' is not auto or a display number" "$2"' _ $rc "$T/err"

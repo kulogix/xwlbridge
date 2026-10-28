@@ -45,6 +45,8 @@ define_config! {
         windowbuttons: Option<String> = value("layout"),
         /// with -showwindows: HiDPI/mixed-DPI scaling on (the default): the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), apps learn S through RandR/Xft.dpi/XSETTINGS, and each shown surface is scaled to its logical size; -nohidpi keeps the old behaviour (X pixels = logical pixels; on a scaled layout window positions and sizes are not synced, window state still is)
         hidpi: bool = noflag,
+        /// with -showwindows: run the distribution's Xwayland-session.d scripts on the engine display as GNOME runs them for its Xwayland (IBus for XIM apps through ibus-x11, ~/.Xresources through 00-xrdb); "all" runs 00-pulseaudio-x11 too, "off" runs none
+        sessionscripts: SessionScripts = choice("default"),
         /// let clients change the resolution (RealVNC also needs the dynres hook); on GNOME, one of the monitor's own modes, temporarily: the layout it replaced comes back once the viewers have gone and at exit
         dynres: bool = flag,
         /// with -dynres on GNOME, keep the resolution X clients set when the viewers leave and at exit, instead of restoring the layout it replaced
@@ -239,6 +241,30 @@ impl std::str::FromStr for Warm {
     }
 }
 
+/// `-sessionscripts`: which of the distribution's Xwayland-session.d scripts
+/// the bridge runs on the engine display with `-showwindows`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SessionScripts {
+    /// GNOME's list, minus 00-pulseaudio-x11 (and 00-at-spi under -a11ybus).
+    Default,
+    /// Every script (still minus 00-at-spi under -a11ybus).
+    All,
+    /// None.
+    Off,
+}
+
+impl ArgEnum for SessionScripts {
+    const VARIANTS: &'static [&'static str] = &["default", "all", "off"];
+    fn from_arg(s: &str) -> Option<Self> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "default" => Self::Default,
+            "all" => Self::All,
+            "off" => Self::Off,
+            _ => return None,
+        })
+    }
+}
+
 /// `-coldconnect`: what a client connecting to a stock engine while the
 /// session is stopped does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -425,6 +451,12 @@ impl Config {
     #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
     pub fn coldconnect(&self) -> ColdConnect {
         self.coldconnect.unwrap_or(ColdConnect::Start)
+    }
+
+    /// `-sessionscripts`, with its default.
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+    pub fn sessionscripts(&self) -> SessionScripts {
+        self.sessionscripts
     }
 
     /// `-coldwait`, with its default.
