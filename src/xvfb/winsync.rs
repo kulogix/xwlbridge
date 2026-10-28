@@ -1678,6 +1678,12 @@ pub enum Request {
         /// has `map-focus`.
         no_input: Option<bool>,
     },
+    /// Whether the window is never focusable on the desktop (an on-screen keyboard, or an
+    /// override-redirect toplevel): a click may raise it but leaves the keyboard where it was.
+    SetNoFocus {
+        xid: Xid,
+        on: bool,
+    },
     Activate {
         xid: Xid,
         timestamp: u32,
@@ -1736,6 +1742,7 @@ impl Request {
             Request::MoveResize { .. } => "MoveResize",
             Request::SetInitialPosition { .. } => "SetInitialPosition",
             Request::SetInitialState { .. } => "SetInitialState",
+            Request::SetNoFocus { .. } => "SetNoFocus",
             Request::Activate { .. } => "Activate",
             Request::Focus { .. } => "Focus",
             Request::Raise { .. } => "Raise",
@@ -1758,6 +1765,7 @@ impl Request {
             Request::MoveResize { xid, .. }
             | Request::SetInitialPosition { xid, .. }
             | Request::SetInitialState { xid, .. }
+            | Request::SetNoFocus { xid, .. }
             | Request::Activate { xid, .. }
             | Request::Focus { xid, .. }
             | Request::Raise { xid }
@@ -1910,6 +1918,7 @@ pub mod bus {
 /// - `SetInitialPosition(s tag, i x, i y)`,
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`),
+///   `SetNoFocus(s tag, b on)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
 ///   `SetAbove(s tag, b)`, `SetDemandsAttention(s tag, b)`,
@@ -2423,6 +2432,7 @@ pub mod bus {
                 Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
                 }
+                Request::SetNoFocus { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
                 Request::Raise { xid } | Request::Lower { xid } => {
                     proxy.call(method, &(t(xid),)).map(none)
                 }
@@ -4771,6 +4781,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="SetInitialPosition"><arg type="s" direction="in"/><arg type="i" direction="in"/>
   <arg type="i" direction="in"/></method>
  <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+ <method name="SetNoFocus"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Focus"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Raise"><arg type="s" direction="in"/></method>
@@ -4844,6 +4855,11 @@ const windows = {
         if (state.no_input !== undefined)
             text += `,no_input=${b(state.no_input)}`;
         calls.push(`SetInitialState ${tag} ${text}`);
+        if (mine(tag, inv))
+            inv.return_value(null);
+    },
+    SetNoFocusAsync([tag, on], inv) {
+        calls.push(`SetNoFocus ${tag} ${on}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },
@@ -5189,6 +5205,10 @@ new GLib.MainLoop(null, false).run();
                 user_time: Some(0),
                 no_input: Some(false),
             },
+            Request::SetNoFocus {
+                xid: mine,
+                on: true,
+            },
             Request::SetSkipTaskbar {
                 xid: mine,
                 on: true,
@@ -5261,6 +5281,7 @@ new GLib.MainLoop(null, false).run();
                 format!("SetInitialState {t} true,false"),
                 format!("SetInitialState {t} false,false,type=1,skip=true"),
                 format!("SetInitialState {t} false,false,user_time=0,no_input=false"),
+                format!("SetNoFocus {t} true"),
                 format!("SetSkipTaskbar {t} true"),
                 format!("Activate {t} 1234"),
                 format!("SetAbove {t} true"),

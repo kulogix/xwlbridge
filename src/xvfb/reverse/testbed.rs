@@ -2421,6 +2421,20 @@ mod tests {
             .unwrap();
     }
 
+    /// Sets `w`'s WM_HINTS input bit (InputHint always present).
+    #[cfg(feature = "gnome")]
+    fn set_wm_hints_input(bed: &Bed, w: Window, input: bool) {
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, u32::from(input), 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn a_window_with_user_time_zero_is_told_not_to_take_the_focus() {
@@ -2614,6 +2628,154 @@ mod tests {
                 no_input: Some(false),
             }),
             "WM_TAKE_FOCUS: the window takes input"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_input_false_window_with_no_focus_is_told_it_never_takes_the_keyboard() {
+        use crate::xvfb::winsync::Request;
+
+        // E14: SetNoFocus before the first frame, so a click never gives it the keyboard
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["no-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_input(&bed, w, false);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetNoFocus { xid: w, on: true }],
+            "WM_HINTS input false without WM_TAKE_FOCUS is no-focus"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_input_false_window_with_take_focus_is_not_told_no_focus() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["no-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_input(&bed, w, false);
+        let take_focus = bed.atom(b"WM_TAKE_FOCUS");
+        let protocols = bed.atom(b"WM_PROTOCOLS");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                protocols,
+                AtomEnum::ATOM,
+                &[take_focus],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .all(|r| !matches!(r, Request::SetNoFocus { .. })),
+            "WM_TAKE_FOCUS: the window takes input"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_is_told_it_never_takes_the_keyboard() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &[
+                "initial-position",
+                "move-resize",
+                "initial-state",
+                "window-type",
+                "skip-taskbar",
+                "map-focus",
+                "stick",
+                "no-focus",
+            ],
+        );
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetNoFocus { xid: w, on: true }),
+            "an override-redirect toplevel is never focused"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_shown_no_focus_window_whose_input_turns_on_is_told_it_takes_the_keyboard() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["no-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_input(&bed, w, false);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetNoFocus { xid: w, on: true }]
+        );
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        set_wm_hints_input(&bed, w, true);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetNoFocus { xid: w, on: false }],
+            "WM_HINTS input true after map: the window takes the keyboard again"
+        );
+        // a WM_HINTS change that leaves the input bit alone (an urgency toggle) tells nothing
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        set_wm_hints_input(&bed, w, true);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [],
+            "an unchanged no-focus value is not sent again"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_no_focus_feature_an_input_false_window_is_not_told() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_input(&bed, w, false);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .all(|r| !matches!(r, Request::SetNoFocus { .. })),
+            "an old extension gets no SetNoFocus"
         );
     }
 
@@ -3393,6 +3555,68 @@ mod tests {
         assert!(
             matches!(press, x11rb::protocol::Event::KeyPress(e) if e.event == a),
             "{press:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn keyboard_entering_a_no_focus_window_leaves_the_x_focus_alone() {
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["no-focus"]);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(a);
+        let b = unmapped_window(&bed, (400, 30, 200, 100));
+        set_wm_hints_input(&bed, b, false);
+        bed.client.map_window(b).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows[&b].or_toplevel);
+        assert!(bed.state.no_focus_window(b));
+        bed.client
+            .change_window_attributes(
+                a,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+            )
+            .unwrap();
+        bed.state.focus_x(a);
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.set_active(Some(a));
+        bed.settle();
+        assert_eq!(
+            root_windows(&bed, b"_NET_ACTIVE_WINDOW"),
+            [a],
+            "A is the active window before the enter"
+        );
+
+        let sb = bed.state.windows[&b].surface.id().protocol_id();
+        let keyboard = bed
+            .state
+            .keyboard
+            .as_ref()
+            .expect("the bridge has a keyboard")
+            .id()
+            .protocol_id();
+        let mut args = 701u32.to_ne_bytes().to_vec();
+        args.extend_from_slice(&sb.to_ne_bytes());
+        args.extend_from_slice(&0u32.to_ne_bytes());
+        bed.mutter.send_event(keyboard, 1, &args);
+        bed.settle();
+        assert_eq!(
+            bed.state.keyboard_on,
+            Some(b),
+            "the keyboard bookkeeping moved"
+        );
+        assert_eq!(
+            bed.state.x_focus,
+            Some(a),
+            "no X focus on the no-focus window"
+        );
+        assert_eq!(
+            root_windows(&bed, b"_NET_ACTIVE_WINDOW"),
+            [a],
+            "_NET_ACTIVE_WINDOW did not move"
         );
     }
 

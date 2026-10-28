@@ -64,5 +64,9 @@ if [ -n "$errs" ]; then
   echo "--- extension lines in the gnome-shell log:"; printf '%s\n' "$errs"
   grep -qE "JS ERROR" <<<"$errs" && { echo "FAIL JS errors in the gnome-shell log"; rc=1; }
 fi
+# E14: the no-focus hand-back never focuses a window mutter is unmanaging
+if grep -q "meta_window_is_focusable: assertion '!window->unmanaging' failed" "$LOG"; then
+  echo "FAIL a window being unmanaged was focused (meta_window_is_focusable critical)"; rc=1
+fi
 if [ $rc -ne 0 ] || [ $VERBOSE = 1 ]; then echo "--- gnome-shell log (tail)"; tail -60 "$LOG"; fi
 exit $rc

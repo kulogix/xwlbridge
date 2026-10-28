@@ -66,13 +66,13 @@ const SIZE_LIMIT = 1 << 16;     // width, height
 const MAX_SUBSCRIBERS = 64;     // bus names that get signals
 const MAX_SUBSCRIBERS_PER_PID = 4;
 const USER_TIME_SLACK_MS = 200;  // E3: translated user times compared with this much slack
-const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState entries waiting for their window
+const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState/SetNoFocus entries waiting for their window
 const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'focus', 'raise', 'restack',
-    'above', 'demands-attention', 'map-focus',
+    'above', 'demands-attention', 'map-focus', 'no-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
@@ -105,6 +105,10 @@ const IFACE_XML = `
     <method name="SetInitialState">
       <arg type="s" name="tag" direction="in"/>
       <arg type="a{sv}" name="state" direction="in"/>
+    </method>
+    <method name="SetNoFocus">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="on" direction="in"/>
     </method>
     <method name="Activate">
       <arg type="s" name="tag" direction="in"/>
@@ -251,6 +255,9 @@ export default class XwlbridgeWindows extends Extension {
         this._lastStack = new Map();    // pid -> tags bottom-to-top, joined with '\n'
         this._lastTrueStack = new Map(); // pid -> tags in the desktop's true order (Stacking)
         this._grabWindow = null;
+        this._prevFocus = null;
+        this._prevFocusId = 0;
+        this._restoreId = 0;
         this._serial = 0;
         this._flushId = 0;
 
@@ -275,6 +282,7 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(display, 'restacked', () => this._queueRestack());
         this._connect(display, 'grab-op-begin', (_d, win) => this._grabChanged(win));
         this._connect(display, 'grab-op-end', () => this._grabChanged(null));
+        this._connect(display, 'notify::focus-window', () => this._focusChanged());
         this._connect(display, 'workareas-changed', () => this._queueMonitors());
         this._connect(global.backend.get_monitor_manager(), 'monitors-changed', () => this._queueMonitors());
         // what is showing changes the order (windows that are not showing go to the bottom) and each window's
@@ -286,12 +294,16 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(display, 'showing-desktop-changed', () => this._markAllDirty());
         for (const win of display.list_all_windows())
             this._watchWindow(win);
+        this._setPrevFocus(display.focus_window);
     }
 
     disable() {
         if (this._flushId)
             GLib.source_remove(this._flushId);
         this._flushId = 0;
+        if (this._restoreId)
+            GLib.source_remove(this._restoreId);
+        this._restoreId = 0;
         for (const [obj, id] of this._handlers)
             obj.disconnect(id);
         this._handlers = [];
@@ -306,6 +318,7 @@ export default class XwlbridgeWindows extends Extension {
         this._lastStack.clear();
         this._lastTrueStack.clear();
         this._grabWindow = null;
+        this._setPrevFocus(null);
         if (this._nameId)
             Gio.bus_unown_name(this._nameId);
         this._nameId = 0;
@@ -357,7 +370,7 @@ export default class XwlbridgeWindows extends Extension {
         const pid = win.get_pid();
         if (!(pid > 0))
             return;
-        const tracked = {tag, pid, ids: [], shown: false, last: null};
+        const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false};
         entry.tracked = tracked;
         const dirty = () => this._markDirty(win);
         for (const signal of ['position-changed', 'size-changed', 'workspace-changed',
@@ -436,6 +449,61 @@ export default class XwlbridgeWindows extends Extension {
             this._markDirty(old);
         if (this._grabWindow)
             this._markDirty(this._grabWindow);
+        // a no-focus window may have taken the focus while it was dragged or resized: restore it now
+        if (!this._grabWindow)
+            this._queueRestoreNoFocus();
+    }
+
+    // A no-focus window is one mutter would not focus on its own Xwayland (an on-screen keyboard, or an
+    // override-redirect toplevel): a click may raise it, but the keyboard stays where it was.
+    _isNoFocus(win) {
+        return this._windows.get(win)?.tracked?.noFocus === true;
+    }
+
+    _focusChanged() {
+        const win = global.display.focus_window;
+        if (!win)
+            return;
+        if (this._isNoFocus(win)) {
+            this._queueRestoreNoFocus();
+            return;
+        }
+        this._setPrevFocus(win);
+    }
+
+    // The hand-back runs from the main loop, not inside mutter's focus change: mutter moves the focus while
+    // it unmanages the window that had it, before that window's 'unmanaged' (so the remembered window could
+    // be the one going away), and focusing from inside 'notify::focus-window' re-enters mutter's focus code.
+    _queueRestoreNoFocus() {
+        if (this._restoreId)
+            return;
+        this._restoreId = GLib.idle_add(GLib.PRIORITY_DEFAULT, () => {
+            this._restoreId = 0;
+            this._restoreNoFocus();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
+    // The last focus window that was not no-focus (any window: native, ours or GNOME's own Xwayland's),
+    // forgotten when it is unmanaged.
+    _setPrevFocus(win) {
+        if (this._prevFocus === win)
+            return;
+        if (this._prevFocusId)
+            this._prevFocus.disconnect(this._prevFocusId);
+        this._prevFocus = win;
+        this._prevFocusId = win ? win.connect('unmanaged', () => this._setPrevFocus(null)) : 0;
+    }
+
+    // Give the keyboard back to the last window that was not no-focus (no raise, no activate). During a
+    // grab op the no-focus window keeps it until 'grab-op-end'.
+    _restoreNoFocus(win = global.display.focus_window) {
+        if (!win || !this._isNoFocus(win) || this._grabWindow)
+            return;
+        const prev = this._prevFocus;
+        if (!prev || prev === win || this._isNoFocus(prev) || prev.minimized)
+            return;
+        prev.focus(global.display.get_current_time_roundtrip());
     }
 
     _state(win) {
@@ -478,10 +546,14 @@ export default class XwlbridgeWindows extends Extension {
             this._pending.delete(key);
             return;
         }
-        if (!p.state)
-            return;
-        this._applyInitialState(win, p.state, tracked);
-        delete p.state;
+        if (p.noFocus !== undefined) {
+            this._setTrackedNoFocus(win, tracked, p.noFocus);
+            delete p.noFocus;
+        }
+        if (p.state) {
+            this._applyInitialState(win, p.state, tracked);
+            delete p.state;
+        }
         if (p.x === undefined)
             this._pending.delete(key);
     }
@@ -496,6 +568,10 @@ export default class XwlbridgeWindows extends Extension {
             return;
         // the state at map first, if it is still waiting (normally applied at track time); unlike the
         // position, a fullscreen/maximised window keeps it
+        if (p.noFocus !== undefined) {
+            this._setTrackedNoFocus(win, tracked, p.noFocus);
+            delete p.noFocus;
+        }
         if (p.state)
             this._applyInitialState(win, p.state, tracked);
         if (p.x === undefined)
@@ -569,6 +645,44 @@ export default class XwlbridgeWindows extends Extension {
         }
         this._storePending(pid, tag, {state: parsed});
         return null;
+    }
+
+    _setNoFocus(pid, [tag, on]) {
+        checkTag(tag);
+        if (typeof on !== 'boolean')
+            throw new DBusError(ERR_INVALID_ARGS, `no-focus needs a boolean: ${String(on)}`);
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (!t || t.tag !== tag)
+                continue;
+            // another process's window with this tag is "no such window" too; only the
+            // caller's own untracked tag waits for its window
+            if (t.pid !== pid)
+                throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+            this._setTrackedNoFocus(win, t, on);
+            const key = `${pid}\n${tag}`;
+            const p = this._pending.get(key);
+            if (p) {
+                delete p.noFocus;
+                if (p.x === undefined && !p.state)
+                    this._pending.delete(key);
+            }
+            return null;
+        }
+        this._storePending(pid, tag, {noFocus: on});
+        return null;
+    }
+
+    _setTrackedNoFocus(win, tracked, on) {
+        if (tracked.noFocus === on)
+            return;
+        tracked.noFocus = on;
+        if (on) {
+            if (win.has_focus())
+                this._restoreNoFocus();
+        } else if (win.has_focus()) {
+            this._setPrevFocus(win);
+        }
     }
 
     _applyInitialState(win, state, tracked = null) {
@@ -941,6 +1055,7 @@ export default class XwlbridgeWindows extends Extension {
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);
         add('SetInitialState', this._setInitialState);
+        add('SetNoFocus', this._setNoFocus);
         add('Activate', (pid, [tag, timestamp]) => {
             const win = this._find(tag, pid);
             // 0 would be "now", which mutter does not check for focus stealing

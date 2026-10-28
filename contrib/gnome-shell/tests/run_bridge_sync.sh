@@ -340,14 +340,26 @@ elif [ "$MODE" = state ]; then
   # (an on-screen keyboard) takes no keyboard: the extension gives it back to the window that had it
   X premap usertime0 usertime:0 >"$OUT/usertime0.id" 2>&1 & PIDS="$PIDS $!"
   sleep 2
+  U=$(head -1 "$OUT/usertime0.id")
   check "a window with _NET_WM_USER_TIME 0 that maps leaves the keyboard on xlogo" \
     "$(desk01 xlogo focus) $(desk01 usertime0 focus)" "1 0"
   X premap noinput input:false >"$OUT/noinput.id" 2>&1 & PIDS="$PIDS $!"
   sleep 2
   check "a window with WM_HINTS input false that maps leaves the keyboard on xlogo" \
     "$(desk01 xlogo focus) $(desk01 noinput focus)" "1 0"
-  cmd raise xeyes
-  check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
+  # E14: clicking an on-screen keyboard (WM_HINTS input false, no WM_TAKE_FOCUS) raises it but leaves
+  # the keyboard where it was, as on GNOME's own Xwayland: the desktop's focus, X focus and
+  # _NET_ACTIVE_WINDOW all stay on xlogo
+  X noinput noinput-click >"$OUT/noinputclick.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  cmd raise noinput-click
+  check "clicking an input-false window leaves the keyboard on xlogo" \
+    "$(desk01 xlogo focus) $(desk01 noinput-click focus)" "1 0"
+  check "... X focus and _NET_ACTIVE_WINDOW stay on xlogo" \
+    "$(X inputfocus) $(X rootwin _NET_ACTIVE_WINDOW)" "$L $L"
+  cmd raise usertime0
+  check "the desktop focuses usertime0: FOCUSED moves with it" \
+    "$(has_state $L _NET_WM_STATE_FOCUSED) $(has_state $U _NET_WM_STATE_FOCUSED)" "0 1"
   # E4: an X client's lower is carried out by the desktop, and X follows
   X lower $E; sleep 1
   check "xeyes lowers itself: the desktop lowers it" "$(order)" "xeyes xlogo"
@@ -377,9 +389,9 @@ elif [ "$MODE" = state ]; then
   X state $E 1 _NET_WM_STATE_DEMANDS_ATTENTION; X state $E 1 _NET_WM_STATE_ABOVE; X state $E 1 _NET_WM_STATE_MODAL; sleep 1
   check "MODAL, ABOVE, DEMANDS_ATTENTION: written in mutter's order" "$(X netstate $E)" \
     "_NET_WM_STATE_MODAL _NET_WM_STATE_ABOVE _NET_WM_STATE_DEMANDS_ATTENTION"
-  cmd raise xeyes
-  check "xeyes gets the keyboard: its attention ends, FOCUSED is last" "$(X netstate $E)" \
-    "_NET_WM_STATE_MODAL _NET_WM_STATE_ABOVE _NET_WM_STATE_FOCUSED"
+  cmd raise usertime0
+  check "usertime0 gets the keyboard: its attention ends, FOCUSED is last" "$(X netstate $U)" \
+    "_NET_WM_STATE_FOCUSED"
   # a client that writes its state before map (winstate audit C3): Qt's keep-above, GTK's maximise, and what
   # mutter does not know
   X premap premap _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_SHADED \

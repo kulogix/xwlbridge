@@ -38,13 +38,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.kbd_state.reset();
                 state.kbd_state.set_held(held);
                 state.focus_left = None;
-                // mutter never gives an override-redirect window the focus
-                // on its own Xwayland: the X focus stays where it was, and
-                // keys still go into the engine, where an X keyboard grab
+                // mutter never gives an override-redirect window (or, with the extension's
+                // `no-focus`, an on-screen keyboard) the focus on its own Xwayland: the X focus
+                // stays where it was, and keys still go into the engine, where an X keyboard grab
                 // (rofi, dmenu) redirects them
-                if state.windows.get(&w).is_some_and(|s| s.or_toplevel) {
+                if state.no_focus_window(w) {
                     crate::vlog!(
-                        "-showwindows: keyboard entered {w:#x} (override-redirect toplevel): X focus stays"
+                        "-showwindows: keyboard entered {w:#x} (never focusable): X focus stays"
                     );
                 } else {
                     state.set_active(Some(w));

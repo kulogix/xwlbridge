@@ -432,6 +432,52 @@ def main():
     pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
     ext.signals.clear()
 
+    # -- E14/no-focus: a click on a window that never takes the keyboard (an on-screen keyboard) leaves
+    # the keyboard where it was, as on GNOME's own Xwayland; the click still raises it
+    tag_nf = 'xwlbridge:99:0x40000a'
+    fn = Toplevel(wl, tag_nf, size=(220, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_nf)) is not None and s['shown'])
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    ext.signals.clear()
+    ext.call('SetNoFocus', '(sb)', tag_nf, True)
+    ext.call('Activate', '(su)', tag_nf, now_ms())
+    ok = pump(wl, 4, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    check('a no-focus window activated while A is focused: A keeps the keyboard', ok,
+          (state_of(ext, tag_a), state_of(ext, tag_nf)))
+    check('  ...and the no-focus window did not stay focused', not state_of(ext, tag_nf)['focused'],
+          state_of(ext, tag_nf))
+    check('  ...and the hand-back did not raise A over it',
+          state_of(ext, tag_a)['stack'] < state_of(ext, tag_nf)['stack'],
+          (state_of(ext, tag_a), state_of(ext, tag_nf)))
+    ext.call('SetNoFocus', '(sb)', tag_nf, False)
+    ext.call('Activate', '(su)', tag_nf, now_ms())
+    ok = pump(wl, 4, lambda: state_of(ext, tag_nf) is not None and state_of(ext, tag_nf)['focused'])
+    check('SetNoFocus(false) then activated: the window keeps the keyboard', ok,
+          (state_of(ext, tag_a), state_of(ext, tag_nf)))
+    # the window that had the keyboard closes and mutter gives it to the no-focus window: there is nothing to
+    # give it back to (the remembered window is forgotten when it is unmanaged), so the no-focus window keeps it
+    tag_t = 'xwlbridge:99:0x40000b'
+    ft = Toplevel(wl, tag_t, size=(200, 120))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_t)) is not None and s['shown'])
+    ext.call('Activate', '(su)', tag_t, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_t) is not None and state_of(ext, tag_t)['focused'])
+    ext.call('SetNoFocus', '(sb)', tag_nf, True)
+    pump(wl, 1)
+    ft.destroy()
+    ok = pump(wl, 4, lambda: state_of(ext, tag_nf) is not None and state_of(ext, tag_nf)['focused'])
+    check('the focused window closes: the no-focus window mutter focuses next keeps the keyboard', ok,
+          (state_of(ext, tag_a), state_of(ext, tag_nf)))
+    ext.call('SetNoFocus', '(sb)', tag_nf, False)
+    ext.signals.clear()
+    out = other_process('--call', 'SetNoFocus', tag_a, 'True')
+    check('SetNoFocus for another process\'s window -> NoSuchWindow', 'NoSuchWindow' in out, out)
+    # the activation may still have a configure on the way: drain it before destroying the surface
+    pump(wl, 1)
+    fn.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_nf for n, a_ in ext.signals))
+    ext.signals.clear()
+
     ext.call('Minimize', '(sb)', tag_a, True)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 2)
     check('Minimize(true) -> minimized (2)', ok, last_changed(ext, tag_a))
@@ -732,6 +778,8 @@ def helper_call(method, *args):
         params = GLib.Variant('(siiiiu)', (args[0], 0, 0, 100, 100, 0))
     elif method in ('Activate', 'Focus', 'RaiseIf'):
         params = GLib.Variant('(su)', (args[0], int(args[1])))
+    elif method == 'SetNoFocus':
+        params = GLib.Variant('(sb)', (args[0], args[1].lower() == 'true'))
     try:
         r = bus.call_sync(BUS_NAME, PATH, IFACE, method, params, None, Gio.DBusCallFlags.NONE, 5000, None)
         print(r.unpack() if r is not None else '()')

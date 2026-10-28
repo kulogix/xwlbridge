@@ -154,14 +154,24 @@ impl State {
             {
                 self.refresh_skips(e.window)
             }
-            // with window state synced, or xdg_activation_v1 bound: the
-            // urgency hint (attention)
+            // E14: the WM_HINTS input bit or WM_PROTOCOLS changed: whether the
+            // window is never focusable (an on-screen keyboard) follows
             Event::PropertyNotify(e)
-                if e.atom == u32::from(AtomEnum::WM_HINTS)
-                    && (self.state_synced_toplevel(e.window)
-                        || self.activation_toplevel(e.window)) =>
+                if (e.atom == u32::from(AtomEnum::WM_HINTS)
+                    || e.atom == self.atoms.wm_protocols)
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
             {
-                self.sync_flags(e.window)
+                self.sync_no_focus(e.window);
+                // with window state synced, or xdg_activation_v1 bound: the
+                // urgency hint (attention)
+                if e.atom == u32::from(AtomEnum::WM_HINTS)
+                    && (self.state_synced_toplevel(e.window) || self.activation_toplevel(e.window))
+                {
+                    self.sync_flags(e.window);
+                }
             }
             _ => {}
         }

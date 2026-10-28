@@ -55,6 +55,37 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'inputfocus':  # inputfocus: the window with the X input focus, on the bridge's reverse keyboard
+    # (GetInputFocus reads the core keyboard, which the agent keeps on its own focus window)
+    from Xlib.protocol import rq
+    from Xlib.ext import xinput as xi
+
+    class XIGetFocus(rq.ReplyRequest):
+        _request = rq.Struct(
+            rq.Card8('opcode'),
+            rq.Opcode(50),  # XIGetFocus
+            rq.RequestLength(),
+            xi.DEVICEID('deviceid'),
+            rq.Pad(2),
+        )
+        _reply = rq.Struct(
+            rq.ReplyCode(),
+            rq.Pad(1),
+            rq.Card16('sequence_number'),
+            rq.ReplyLength(),
+            rq.Card32('focus'),
+            rq.Pad(20),
+        )
+
+    devs = d.xinput_query_device(xi.AllDevices).devices
+    rev = next((dev.deviceid for dev in devs if dev.name == 'xwlbridge-reverse keyboard'), None)
+    if rev is None:
+        print('%#x' % d.get_input_focus().focus.id)
+        sys.exit(0)
+    opcode = d.query_extension('XInputExtension').major_opcode
+    focus = XIGetFocus(display=d.display, opcode=opcode, deviceid=rev).focus
+    print('%#x' % focus)
+    sys.exit(0)
 if cmd == 'waitwm':  # waitwm TITLE: a client that maps a window and waits for a window manager to manage it, as
     # TeamViewer's GUI check does (ICCCM WM_STATE NormalState on its window); prints the window's id and either
     # "managed in N ms" or "not managed in 5 s", then waits
@@ -175,6 +206,20 @@ if cmd == 'menu':  # menu TITLE X Y W H: a window TITLE (WxH at X,Y) and, of the
     menu.change_property(Xatom.WM_TRANSIENT_FOR, Xatom.WINDOW, 32, [top.id])
     d.sync()
     print('%#x %#x' % (top.id, menu.id), flush=True)
+    while True:
+        d.next_event()
+if cmd == 'noinput':  # noinput TITLE: a 200x100 window with WM_HINTS input false and no WM_TAKE_FOCUS
+    # (an on-screen keyboard), mapped until killed; prints its id
+    title = sys.argv[2]
+    s = d.screen()
+    w = root.create_window(80, 80, 200, 100, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    w.change_property(Xatom.WM_HINTS, Xatom.WM_HINTS, 32, [1, 0, 0, 0, 0, 0, 0, 0, 0])
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
     while True:
         d.next_event()
 if cmd == 'or-window':  # or-window [--type T] X Y W H: a parentless override-redirect window (with

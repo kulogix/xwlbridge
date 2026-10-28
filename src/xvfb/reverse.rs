@@ -2034,6 +2034,9 @@ struct Shown {
     /// own: never focusable on the desktop, so later code (such as an
     /// input-false click) must not give it the keyboard.
     or_toplevel: bool,
+    /// The last never-focusable value the desktop was told (`SetNoFocus`, E14): a WM_HINTS or
+    /// WM_PROTOCOLS change sends it again only when it changes (urgency toggles WM_HINTS too).
+    no_focus_told: bool,
     configured: bool,
     buffers: Option<Buffers>,
     dirty: bool,
@@ -4838,6 +4841,12 @@ impl State {
                 sync.attention.mark_told(w, attention);
             }
         }
+        // E14: a window whose WM_HINTS input is false and that has no WM_TAKE_FOCUS is never
+        // focusable on GNOME's own Xwayland: a click may raise it, but the keyboard stays where it was
+        let no_focus_told = no_input && self.has_no_focus();
+        if no_focus_told && let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetNoFocus { xid: w, on: true });
+        }
         // the header, its own subsurface of the content surface
         let chrome = if frame.is_framed() {
             self.make_chrome(w, &surface, qh, frame, decision, (width, height))
@@ -4956,6 +4965,7 @@ impl State {
             fractional,
             role: Role::Toplevel(toplevel),
             or_toplevel: false,
+            no_focus_told,
             configured: false,
             buffers: None,
             dirty: true,
@@ -5598,6 +5608,7 @@ impl State {
                     at: rel,
                 },
                 or_toplevel: false,
+                no_focus_told: false,
                 configured: false,
                 buffers: None,
                 dirty: true,
@@ -5756,6 +5767,12 @@ impl State {
                 sync.tell(Request::Stick { xid: w, on: true });
             }
         }
+        // E14: mutter never focuses an override-redirect window: a click raises it, but the
+        // keyboard stays where it was
+        let no_focus_told = self.has_no_focus();
+        if no_focus_told && let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetNoFocus { xid: w, on: true });
+        }
         surface.commit();
         let scales = self.next_scales();
         let commit_now = (self.commit_clock)();
@@ -5783,6 +5800,7 @@ impl State {
                 fractional,
                 role: Role::Toplevel(toplevel),
                 or_toplevel: true,
+                no_focus_told,
                 configured: false,
                 buffers: None,
                 dirty: true,
@@ -8888,6 +8906,12 @@ impl State {
         self.activation_bound() && self.is_toplevel(w)
     }
 
+    /// The window extension has `no-focus` (`SetNoFocus`): a window that never takes the keyboard
+    /// can keep a click from moving it.
+    fn has_no_focus(&self) -> bool {
+        self.sync.as_ref().is_some_and(|s| s.has("no-focus"))
+    }
+
     /// The geometry sync is on: the extension is there and compatible, and
     /// the X screen holds the desktop's layout (`Sync::on`), so X positions
     /// are the desktop's.
@@ -8905,6 +8929,13 @@ impl State {
         self.windows
             .get(&w)
             .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+    }
+
+    /// Whether `w` never takes the keyboard: an override-redirect toplevel, or (with the extension's
+    /// `no-focus`) a window whose WM_HINTS input is false and that has no WM_TAKE_FOCUS.
+    fn no_focus_window(&self, w: Window) -> bool {
+        self.windows.get(&w).is_some_and(|s| s.or_toplevel)
+            || (self.has_no_focus() && self.takes_no_input(w))
     }
 
     /// `w`'s frame (`NONE` when unframed).
@@ -10638,6 +10669,29 @@ impl State {
         }
     }
 
+    /// Tells the desktop whether shown toplevel `w` is never focusable (E14): an
+    /// override-redirect toplevel, or a window whose WM_HINTS input is false and that has no
+    /// WM_TAKE_FOCUS. Sent again when the hints change after map.
+    fn sync_no_focus(&mut self, w: Window) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let told = s.no_focus_told;
+        let on = s.or_toplevel || self.takes_no_input(w);
+        if on == told || !self.has_no_focus() {
+            return;
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetNoFocus { xid: w, on });
+        }
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.no_focus_told = on;
+        }
+    }
+
     /// Keep-above and attention of shown toplevel `w`, from the window
     /// manager's state (`Shown::wm`: what the client asked, the desktop's
     /// Always on Top) and WM_HINTS urgency, told to the desktop on change (a
@@ -10829,6 +10883,7 @@ impl State {
                 fractional: None,
                 role: Role::Screen { toplevel, viewport },
                 or_toplevel: false,
+                no_focus_told: false,
                 configured: false,
                 buffers: None,
                 dirty: true,
