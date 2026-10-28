@@ -103,6 +103,8 @@ mod grabpolicy;
 mod gsettings;
 // XScreenSaverSuspend as GNOME's idle inhibitor (wmfacts, reverse.rs)
 mod idle;
+// shown windows' app identity, as GNOME Shell matches WM_CLASS (reverse.rs)
+mod identity;
 mod motion;
 mod record;
 mod reverse;
