@@ -73,6 +73,7 @@ use wayland_protocols::wp::tablet::zv2::client::{
     zwp_tablet_v2,
 };
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols::xdg::activation::v1::client::{xdg_activation_token_v1, xdg_activation_v1};
 use wayland_protocols::xdg::dialog::v1::client::{xdg_dialog_v1, xdg_wm_dialog_v1};
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
@@ -1280,6 +1281,21 @@ fn send_tag(
     true
 }
 
+/// `xdg_activation_v1.activate`, with the whole token or not at all (a cut
+/// token names another activation, or none); whether it was sent.
+fn send_activate(
+    activation: &xdg_activation_v1::XdgActivationV1,
+    token: &str,
+    surface: &wl_surface::WlSurface,
+) -> bool {
+    let Some(token) = wire::ident(token, wire::ACTIVATE_TOKEN) else {
+        return false;
+    };
+    #[allow(clippy::disallowed_methods)] // the guarded sender
+    activation.activate(token.to_owned(), surface);
+    true
+}
+
 /// Gives the client of `w`, a top-level window just created, the reverse
 /// master `pointer` as its ClientPointer, over `x`, before the window is mapped
 /// and before the client reads its keyboard: some clients pick their XInput
@@ -2346,6 +2362,9 @@ enum Needs {
     /// (`Reach::state`, whether or not the layout fits: winstate audit C1)
     /// and has this feature.
     Extension(&'static str),
+    /// The extension has this feature, or xdg_activation_v1 carries it when
+    /// the extension is absent or disabled.
+    Activation(&'static str),
     /// The work-area properties, while they are published (geometry:
     /// `publish_work_area` keeps them only while the geometry sync is on).
     WorkArea,
@@ -2359,6 +2378,8 @@ struct Carries<'a> {
     /// The extension's features (`Features`), as it last came.
     features: &'a [String],
     work_area: bool,
+    /// xdg_activation_v1 is bound.
+    activation: bool,
 }
 
 impl Carries<'_> {
@@ -2367,6 +2388,9 @@ impl Carries<'_> {
             Needs::Bridge => true,
             Needs::Decorations => self.decorations,
             Needs::Extension(f) => self.reach.state && self.features.iter().any(|x| x == f),
+            Needs::Activation(f) => {
+                self.activation || (self.reach.state && self.features.iter().any(|x| x == f))
+            }
             Needs::WorkArea => self.work_area,
         }
     }
@@ -2379,7 +2403,7 @@ impl Carries<'_> {
 /// announces what nothing carries out (an extension feature that is absent,
 /// for a 0.4 bridge on an older extension, leaves its hints out).
 fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
-    use Needs::{Bridge, Decorations, Extension, WorkArea};
+    use Needs::{Activation, Bridge, Decorations, Extension, WorkArea};
     vec![
         (a.net_supported, Bridge),
         (a.net_supporting_wm_check, Bridge),
@@ -2399,7 +2423,7 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_state_focused, Bridge),
         (a.net_frame_extents, Decorations),
         (a.net_request_frame_extents, Decorations),
-        (a.net_active_window, Extension("activate")),
+        (a.net_active_window, Activation("activate")),
         // W12: both lists and the pager's close/restack requests are the
         // bridge's own; the lists are truthful even without the extension
         // (X's own stacking), the restack waits for the desktop's authority
@@ -2410,7 +2434,7 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_state_above, Extension("above")),
         (
             a.net_wm_state_demands_attention,
-            Extension("demands-attention"),
+            Activation("demands-attention"),
         ),
         // p2/int publishes the per-monitor D0 variant; keep the old name
         // advertised too (both are work-area atoms)
@@ -2524,6 +2548,15 @@ struct PaintStats {
     frames: u64,
 }
 
+/// An `xdg_activation_token_v1` asked for a shown window: the surface it
+/// will activate, and the X window to check is still shown when its `done`
+/// comes (a token used on a destroyed surface is a protocol error, and one
+/// connection carries every window).
+struct ActivationTarget {
+    window: Window,
+    surface: wl_surface::WlSurface,
+}
+
 struct State {
     x: RustConnection,
     root: Window,
@@ -2586,6 +2619,11 @@ struct State {
     /// `xwlbridge:<display>:<xid>` (`winsync::tag`), the name the desktop
     /// side of the window sync finds it by.
     tags: Option<xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1>,
+    /// xdg_activation_v1: activation and attention when the window extension
+    /// is absent or disabled.
+    activation: Option<xdg_activation_v1::XdgActivationV1>,
+    /// Tokens asked for but not yet done (kept alive until their `done`).
+    activation_tokens: Vec<xdg_activation_token_v1::XdgActivationTokenV1>,
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
@@ -2755,6 +2793,9 @@ struct State {
     /// The last user input the bridge knows of, with its paired X server
     /// time (`activation::Input`): the clock mutter's activation rule uses.
     last_input: Option<activation::Input>,
+    /// Demands-attention told through xdg_activation when the window
+    /// extension is not there (it cannot be withdrawn once shown).
+    xdg_attention: winsync::Attention,
     /// Compositor times of injected key/button presses whose X server time
     /// has not come back as a raw event yet.
     pending_x: VecDeque<u32>,
@@ -2963,6 +3004,8 @@ fn new_state(
         master_keyboards: None,
         shortcuts_missing_logged: false,
         tags: None,
+        activation: None,
+        activation_tokens: Vec::new(),
         display,
         windows: HashMap::new(),
         desktop_index: None,
@@ -3039,6 +3082,7 @@ fn new_state(
         work_area: false,
         input_time: 0,
         last_input: None,
+        xdg_attention: winsync::Attention::new(),
         pending_x: VecDeque::new(),
         x_offset: None,
         decorations,
@@ -6824,6 +6868,7 @@ impl State {
                 reach,
                 features,
                 work_area: self.work_area,
+                activation: self.activation.is_some(),
             },
         )
     }
@@ -6932,12 +6977,20 @@ impl State {
     /// while the extension is away (the lock screen), so that changes
     /// nothing here.
     fn carried(&self, w: Window) -> wmstate::Carried {
-        self.sync
+        let extension = self
+            .sync
             .as_ref()
             .map_or_else(wmstate::Carried::default, |s| wmstate::Carried {
                 above: s.has("above") && s.layers.told_above(w),
                 attention: s.has("demands-attention") && s.attention.told(w),
-            })
+            });
+        wmstate::Carried {
+            attention: extension.attention
+                || (!self.state_synced()
+                    && self.activation_toplevel(w)
+                    && self.xdg_attention.told(w)),
+            ..extension
+        }
     }
 
     fn query_pointer(&self) -> Option<(i16, i16)> {
@@ -7491,6 +7544,17 @@ impl State {
     /// Window state syncs and `w` is a shown toplevel.
     fn state_synced_toplevel(&self, w: Window) -> bool {
         self.state_synced() && self.is_toplevel(w)
+    }
+
+    /// xdg_activation_v1 is bound: activation and attention have a path that
+    /// needs no window extension.
+    fn activation_bound(&self) -> bool {
+        self.activation.is_some()
+    }
+
+    /// `w` is a shown toplevel that xdg_activation can act on.
+    fn activation_toplevel(&self, w: Window) -> bool {
+        self.activation_bound() && self.is_toplevel(w)
     }
 
     /// The geometry sync is on: the extension is there and compatible, and
@@ -8608,7 +8672,7 @@ impl State {
             AtomEnum::ATOM,
             &v,
         );
-        if self.state_synced() {
+        if self.state_synced() || self.activation_bound() {
             self.set_active(self.keyboard_on);
         } else {
             let _ = self
@@ -8682,12 +8746,10 @@ impl State {
     /// shown toplevel with the desktop's keyboard (None while it is
     /// elsewhere), as EWMH asks of a window manager that announces it.
     fn set_active(&self, w: Option<Window>) {
-        if !self.wm_announced || !self.state_synced() {
+        if !self.wm_announced || !(self.state_synced() || self.activation_bound()) {
             return;
         }
-        let w = w
-            .filter(|w| self.state_synced_toplevel(*w))
-            .unwrap_or(x11rb::NONE);
+        let w = w.filter(|w| self.is_toplevel(*w)).unwrap_or(x11rb::NONE);
         let _ = self.x.change_property32(
             PropMode::REPLACE,
             self.root,
@@ -8858,10 +8920,100 @@ impl State {
         self.apply_activation(w, d, why)
     }
 
-    /// Carries an activation decision out against the desktop.
+    /// The shown window that has the input (and the serial an xdg_activation
+    /// token can name): the keyboard's focus window with its enter serial
+    /// (valid for as long as that focus lasts), else the pointer's window
+    /// with the last button press serial. None: no input a token could claim,
+    /// so GNOME shows the window is ready (attention) instead.
+    fn activation_input(&self) -> Option<(Window, u32)> {
+        if !self.keyboard_away
+            && let Some(f) = self.keyboard_on
+            && self.windows.contains_key(&f)
+        {
+            return Some((f, self.keyboard_enter_serial));
+        }
+        if self.press_serial != 0
+            && let Some(p) = self.pointer_on
+            && self.windows.contains_key(&p)
+        {
+            return Some((p, self.press_serial));
+        }
+        None
+    }
+
+    /// Asks xdg_activation for a token for shown toplevel `w`, with the input
+    /// the activation claims (`activation_input`: the surface with the input
+    /// and its serial) or without one (attention: GNOME shows the window is
+    /// ready instead of focusing it). The target surface is only named in the
+    /// `activate` that uses the token: mutter checks the token's surface and
+    /// serial against the surface that has the input. `ActivationTarget`
+    /// keeps the X window to check it is still shown, and the token is used
+    /// once and destroyed.
+    fn request_activation_token(
+        &mut self,
+        w: Window,
+        input: Option<(Window, u32)>,
+        why: &str,
+    ) -> bool {
+        let Some(activation) = self.activation.clone() else {
+            return false;
+        };
+        let Some(surface) = self.windows.get(&w).map(|s| s.surface.clone()) else {
+            return false;
+        };
+        let token = activation.get_activation_token(
+            &self.qh,
+            ActivationTarget {
+                window: w,
+                surface: surface.clone(),
+            },
+        );
+        let named = input.and_then(|(source, serial)| {
+            let source = self.windows.get(&source)?;
+            Some((source.surface.clone(), serial, self.seat.clone()?))
+        });
+        let with_serial = named.is_some();
+        if let Some((source, serial, seat)) = named {
+            token.set_serial(serial, &seat);
+            token.set_surface(&source);
+        }
+        token.commit();
+        self.activation_tokens.push(token);
+        crate::vlog!(
+            "-showwindows: {w:#x} {why}: asked xdg_activation for a token{}",
+            if with_serial {
+                " with the input's surface and serial"
+            } else {
+                " without a serial (attention)"
+            }
+        );
+        true
+    }
+
+    /// Carries an activation decision out against the desktop. With window
+    /// state synced the extension is the path; otherwise xdg_activation is
+    /// (a granted activation activates, a refusal demands attention).
     fn apply_activation(&mut self, w: Window, d: Do, why: &str) -> Do {
         match d {
             Do::Activate(timestamp) => {
+                if !self.state_synced() {
+                    if !self.activation_bound() {
+                        return Do::Nothing;
+                    }
+                    // Already focused: there is nothing GNOME could show.
+                    if self.keyboard_on == Some(w) {
+                        crate::vlog!("-showwindows: {w:#x} {why}: already focused");
+                        return Do::Nothing;
+                    }
+                    let input = self.activation_input();
+                    if self.request_activation_token(w, input, why) {
+                        crate::vlog!(
+                            "-showwindows: {w:#x} {why}: activation token asked (timestamp {timestamp})"
+                        );
+                        return Do::Activate(timestamp);
+                    }
+                    return Do::Nothing;
+                }
                 // Already focused: raising is enough, and only if something
                 // is above it (calling Activate again would cost a roundtrip
                 // for nothing).
@@ -8886,6 +9038,9 @@ impl State {
             }
             Do::RaiseOnly => {
                 let Some(sync) = self.sync.as_mut() else {
+                    crate::vlog!(
+                        "-showwindows: {w:#x} {why}: no extension, a raise alone is not carried out"
+                    );
                     return Do::Nothing;
                 };
                 sync.client.send(Request::Raise { xid: w });
@@ -8893,6 +9048,24 @@ impl State {
                 Do::RaiseOnly
             }
             Do::DemandAttention => {
+                if !self.state_synced() {
+                    if !self.activation_bound() {
+                        crate::vlog!(
+                            "-showwindows: {w:#x} {why}: no extension or xdg_activation, ignored"
+                        );
+                        return Do::Nothing;
+                    }
+                    crate::vlog!(
+                        "-showwindows: {w:#x} {why}: refused by GNOME's rule, it demands attention instead"
+                    );
+                    // the window manager's own demands-attention, as mutter
+                    // sets it for an activation it refuses
+                    if let Some(s) = self.windows.get_mut(&w) {
+                        s.wm.attention = true;
+                    }
+                    self.sync_flags(w);
+                    return Do::DemandAttention;
+                }
                 let forward = self
                     .sync
                     .as_mut()
@@ -8936,8 +9109,11 @@ impl State {
     /// Always on Top) and WM_HINTS urgency, told to the desktop on change (a
     /// transient child of an above window is above too: `winsync::Layers`);
     /// what the desktop then carries out is published in `_NET_WM_STATE`.
+    /// Without the extension an attention request asks xdg_activation for a
+    /// token without a serial (it cannot be withdrawn once GNOME shows it).
     fn sync_flags(&mut self, w: Window) {
-        if !self.state_synced_toplevel(w) {
+        let synced = self.state_synced_toplevel(w);
+        if !synced && !self.activation_toplevel(w) {
             return;
         }
         let focused = self.keyboard_on == Some(w);
@@ -8952,6 +9128,14 @@ impl State {
         }
         let (parent, above) = (s.parent, s.wm.above);
         let attention = !focused && (s.wm.attention || urgent);
+        if !synced {
+            let told = self.xdg_attention.hint(w, attention);
+            if told == Some(true) {
+                self.request_activation_token(w, None, "demands attention");
+            }
+            self.publish_state(w);
+            return;
+        }
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
@@ -8994,6 +9178,7 @@ impl State {
         if self.held_on == Some(w) {
             self.held_on = None;
         }
+        self.xdg_attention.forget(w);
         let state = self.state_synced();
         let Some(sync) = self.sync.as_mut() else {
             return;
@@ -9927,6 +10112,44 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for State {
     }
 }
 
+/// xdg_activation_v1's tokens: its `done` carries the token that activates
+/// the surface once. A token asked for a window that went in the meantime is
+/// not used (a request on a destroyed surface is a protocol error, and one
+/// connection carries every shown window); either way it is destroyed.
+impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ActivationTarget> for State {
+    fn event(
+        state: &mut Self,
+        token: &xdg_activation_token_v1::XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        target: &ActivationTarget,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let xdg_activation_token_v1::Event::Done {
+            token: activation_token,
+        } = event
+        else {
+            return;
+        };
+        let id = token.id();
+        state.activation_tokens.retain(|t| t.id() != id);
+        let live = state
+            .windows
+            .get(&target.window)
+            .is_some_and(|s| s.surface.id() == target.surface.id());
+        if live
+            && let Some(activation) = state.activation.as_ref()
+            && send_activate(activation, &activation_token, &target.surface)
+        {
+            crate::vlog!(
+                "-showwindows: {:#x}: xdg_activation token used",
+                target.window
+            );
+        }
+        token.destroy();
+    }
+}
+
 impl Dispatch<wl_surface::WlSurface, Target> for State {
     fn event(
         _: &mut Self,
@@ -10037,6 +10260,7 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FeedbackMark> fo
 }
 
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
+wayland_client::delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
 wayland_client::delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
 wayland_client::delegate_noop!(State: ignore zwp_pointer_constraints_v1::ZwpPointerConstraintsV1);
 wayland_client::delegate_noop!(State: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
@@ -10420,6 +10644,7 @@ mod tests {
             reach,
             features: &features,
             work_area,
+            activation: false,
         };
         // no extension: what 0.1.2 carries out
         let v = super::supported(&a, at(false, winsync::Reach::default(), false));
@@ -10436,6 +10661,44 @@ mod tests {
         // the extension went (the lock screen) while the layout still fits
         let v = super::supported(&a, at(false, winsync::Reach::new(false, true), false));
         assert!(none(&v, &state));
+    }
+
+    #[test]
+    fn xdg_activation_announces_activation_and_attention_without_the_extension() {
+        // A2: xdg_activation alone carries both, so their hints are
+        // announced even when no extension is there.
+        let a = super::Atoms {
+            net_supported: 1,
+            net_active_window: 10,
+            net_wm_state_demands_attention: 12,
+            ..Default::default()
+        };
+        let no_features: Vec<String> = Vec::new();
+        let at = |activation| super::Carries {
+            decorations: false,
+            reach: winsync::Reach::default(),
+            features: &no_features,
+            work_area: false,
+            activation,
+        };
+        let v = super::supported(&a, at(true));
+        assert!(v.contains(&10) && v.contains(&12), "{v:?}");
+        let v = super::supported(&a, at(false));
+        assert!(!v.contains(&10) && !v.contains(&12), "{v:?}");
+        // an extension without the feature does not take it away when
+        // xdg_activation is bound
+        let less = vec!["above".to_owned()];
+        let v = super::supported(
+            &a,
+            super::Carries {
+                decorations: false,
+                reach: winsync::Reach::new(true, false),
+                features: &less,
+                work_area: false,
+                activation: true,
+            },
+        );
+        assert!(v.contains(&10) && v.contains(&12), "{v:?}");
     }
 
     /// The 0.3.0 extension's `Features`.
@@ -10490,6 +10753,7 @@ mod tests {
                     reach,
                     features,
                     work_area: false,
+                    activation: false,
                 },
             )
         };

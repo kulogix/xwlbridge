@@ -37,7 +37,9 @@ impl State {
             self.net_restack_window(&e);
             return;
         }
-        if self.state_synced_toplevel(e.window) && self.sync_client_message(&e) {
+        if (self.state_synced_toplevel(e.window) || self.activation_toplevel(e.window))
+            && self.sync_client_message(&e)
+        {
             return;
         }
         let d = e.data.as_data32();
@@ -241,9 +243,9 @@ impl State {
     }
 
     /// With window state synced (the extension, whether or not the layout
-    /// fits): `_NET_ACTIVE_WINDOW`, by GNOME's activation rule (the request's
-    /// source indication and timestamp; `activation::decide`). True: nothing
-    /// more to do with it.
+    /// fits) or xdg_activation_v1 bound: `_NET_ACTIVE_WINDOW`, by GNOME's
+    /// activation rule (the request's source indication and timestamp;
+    /// `activation::decide`). True: nothing more to do with it.
     fn sync_client_message(&mut self, e: &ClientMessageEvent) -> bool {
         if e.type_ == self.atoms.net_active_window {
             let d = e.data.as_data32();

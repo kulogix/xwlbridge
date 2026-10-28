@@ -46,6 +46,9 @@ pub const SET_APP_ID: usize = max_str(0);
 /// `xdg_toplevel_tag_manager_v1.set_toplevel_tag(toplevel, tag)`.
 #[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
 pub const SET_TOPLEVEL_TAG: usize = max_str(4);
+/// `xdg_activation_v1.activate(token, surface)`.
+#[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // -showwindows' only
+pub const ACTIVATE_TOKEN: usize = max_str(4);
 /// A data source's `offer(mime_type)` (`wl_data_source`, ext and wlr data
 /// control).
 pub const OFFER: usize = max_str(0);
@@ -215,6 +218,7 @@ mod tests {
         assert_eq!(RECEIVE, 4083);
         // the toplevel's object id takes 4 more, as does accept's serial
         assert_eq!(SET_TOPLEVEL_TAG, 4079);
+        assert_eq!(ACTIVATE_TOKEN, 4079);
         assert_eq!(ACCEPT, 4079);
         for others in [0, 4, 8, 12] {
             let n = max_str(others);

@@ -503,8 +503,11 @@ elif [ "$MODE" = nofit ]; then
   check "_NET_WM_STATE_ABOVE removed: no longer above on the desktop" "$(desk xeyes above)" False
   X above $E; sleep 1
   ext DisableExtension; sleep 1
-  check "extension away: _NET_SUPPORTED is 0.1.2's" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 0
-  check "extension away: no _NET_ACTIVE_WINDOW" "$(X rootwin _NET_ACTIVE_WINDOW)" none
+  # A2: _NET_ACTIVE_WINDOW stays: xdg_activation carries activation without the extension
+  check "extension away: _NET_SUPPORTED: no ABOVE (0.1.2's), _NET_ACTIVE_WINDOW kept (xdg_activation)" \
+    "$(supported -e _NET_WM_STATE_ABOVE) $(supported -e _NET_ACTIVE_WINDOW)" "0 1"
+  check "extension away: _NET_ACTIVE_WINDOW still published (xdg_activation)" \
+    "$([ "$(X rootwin _NET_ACTIVE_WINDOW)" != none ] && echo yes)" yes
   # a window that opens while the extension is away (the lock screen); with geometry off, no resync asks for the
   # desktop's state when it comes back: window state asks for it itself
   X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
@@ -530,6 +533,12 @@ else
   check "extension=off: the desktop focuses xlogo: FOCUSED on xlogo only" "$(focused)" "1 0"
   cmd raise xeyes
   check "extension=off: FOCUSED moves to xeyes" "$(focused)" "0 1"
+  # A2: without the extension an activation goes through xdg_activation: one token, used once (mutter decides)
+  X activate $L; sleep 1
+  check "extension=off: _NET_ACTIVE_WINDOW asks xdg_activation for a token, used once" \
+    "$(grep -c 'asked xdg_activation for a token' "$OUT/bridge.log") $(grep -c 'xdg_activation token used' "$OUT/bridge.log")" "1 1"
+  check "extension=off: _NET_SUPPORTED has _NET_ACTIVE_WINDOW (xdg_activation)" "$(supported -e _NET_ACTIVE_WINDOW)" 1
+  check "extension=off: no Wayland protocol error" "$(grep -ciE 'protocol error' "$OUT/bridge.log")" 0
   X above $E; sleep 1
   check "extension=off: ABOVE is not carried out, so not in the property" "$(has_state $E _NET_WM_STATE_ABOVE)" 0
   # the property is the bridge's from the map on, also without the extension, and a pre-map maximise is carried
