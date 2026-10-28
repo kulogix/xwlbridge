@@ -5,13 +5,13 @@ use wayland_client::{Connection as WlConnection, Proxy as _};
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
 use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _};
 
-use super::{FullscreenMark, Role, State, wmstate};
+use super::{FullscreenMark, Role, State, menu_surface_point, wmstate};
 
 impl State {
     /// A client's request to the window manager: `_NET_WM_STATE` (as
     /// mutter's handler applies it: `wmstate::request`), ICCCM's
-    /// `WM_CHANGE_STATE` (iconify) and `_NET_WM_MOVERESIZE`, for a shown
-    /// toplevel.
+    /// `WM_CHANGE_STATE` (iconify), `_NET_WM_MOVERESIZE` and
+    /// `_GTK_SHOW_WINDOW_MENU`, for a shown toplevel.
     pub(super) fn client_message(&mut self, e: ClientMessageEvent) {
         if e.type_ == self.atoms.net_request_frame_extents {
             let d = e.data.as_data32();
@@ -104,9 +104,46 @@ impl State {
             t.set_minimized();
             let _ = self.x.delete_property(e.window, self.atoms.emulated_mode);
             crate::log!("-showwindows: {:#x} iconifies itself: minimised", e.window);
+        } else if e.type_ == a.gtk_show_window_menu {
+            // [device, x_root, y_root]: GTK 3's client-side title bar press
+            // asks for GNOME's window menu at the pointer, as on Xwayland.
+            // mutter checks the press's input serial, so use the last one on
+            // this window's surface, not another window's.
+            let serial = s.press_serial;
+            if serial == 0 {
+                crate::vlog!(
+                    "-showwindows: {:#x} asks for the window menu but no press serial is held for it",
+                    e.window
+                );
+                return;
+            }
+            let p = menu_surface_point(
+                (s.x, s.y),
+                s.frame.content_origin(),
+                (d[1] as i32, d[2] as i32),
+                self.scale(),
+            );
+            crate::log!(
+                "-showwindows: {:#x} asks for GNOME's window menu at {},{} (serial {serial})",
+                e.window,
+                p.0.round() as i32,
+                p.1.round() as i32
+            );
+            self.show_window_menu(t, serial, p);
         } else if e.type_ == a.net_wm_moveresize {
             // [x_root, y_root, direction, button, source]: an interactive move
             // or resize for the press that is down now, as the desktop does it
+            if d[2] == 11 {
+                // _NET_WM_MOVERESIZE_CANCEL: mutter ends its own drag (a
+                // private operation), but the bridge's moves and resizes are
+                // mutter's grabs, so there is nothing here to cancel; a
+                // no-op, as documented in no-split.md.
+                crate::vlog!(
+                    "-showwindows: {:#x} asks to cancel the interactive move/resize: nothing to cancel (the desktop owns the drag)",
+                    e.window
+                );
+                return;
+            }
             let Some(seat) = self.seat.as_ref() else {
                 return;
             };

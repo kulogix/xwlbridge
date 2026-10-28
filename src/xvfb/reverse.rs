@@ -1270,6 +1270,9 @@ struct Atoms {
     motif_wm_hints: u32,
     wm_change_state: u32,
     net_wm_moveresize: u32,
+    /// `_GTK_SHOW_WINDOW_MENU`: a GTK 3 client-side-decorated window's title
+    /// bar press asks for the window menu (mutter shows it on Xwayland).
+    gtk_show_window_menu: u32,
     net_supported: u32,
     net_supporting_wm_check: u32,
     /// The compositing-manager selection: the bridge is the engine display's
@@ -1513,6 +1516,23 @@ fn csd_edge_at(
         (_, _, _, true) => Some(decor::Edge::South),
         _ => None,
     }
+}
+
+/// A `_GTK_SHOW_WINDOW_MENU` point (X root pixels) in the surface-local
+/// logical coordinates `xdg_toplevel.show_window_menu` takes. `origin` is the
+/// X content origin (`Shown::x`/`y`); the content sits at `content_origin`
+/// inside the surface when the bridge draws a frame there (logical).
+fn menu_surface_point(
+    origin: (i16, i16),
+    content_origin: (i32, i32),
+    p: (i32, i32),
+    scale: u32,
+) -> (f64, f64) {
+    let s = f64::from(scale.max(1));
+    (
+        (f64::from(p.0) - f64::from(origin.0)) / s + f64::from(content_origin.0),
+        (f64::from(p.1) - f64::from(origin.1)) / s + f64::from(content_origin.1),
+    )
 }
 
 /// The xdg_toplevel resize edge for a decor edge (a CSD shadow border or a
@@ -1800,6 +1820,9 @@ struct Shown {
     /// the pointer-motion edge cursor does not make an X round-trip per
     /// motion; refreshed on the property's PropertyNotify.
     csd: Option<[i32; 4]>,
+    /// The serial of the last wl_pointer button press on this window's
+    /// surface: `_GTK_SHOW_WINDOW_MENU` needs the press's input serial.
+    press_serial: u32,
     /// The header, when framed (its own `wl_subsurface`).
     chrome: Option<frame::Chrome>,
     /// The window geometry last sent (always the whole parent surface, see
@@ -2207,6 +2230,7 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.gtk_frame_extents, Bridge),
         (a.net_wm_name, Bridge),
         (a.net_wm_moveresize, Bridge),
+        (a.gtk_show_window_menu, Bridge),
         (a.net_wm_state, Bridge),
         (a.net_wm_state_max_vert, Bridge),
         (a.net_wm_state_max_horz, Bridge),
@@ -2645,6 +2669,7 @@ fn new_state(
         motif_wm_hints: atom(b"_MOTIF_WM_HINTS")?,
         wm_change_state: atom(b"WM_CHANGE_STATE")?,
         net_wm_moveresize: atom(b"_NET_WM_MOVERESIZE")?,
+        gtk_show_window_menu: atom(b"_GTK_SHOW_WINDOW_MENU")?,
         net_supported: atom(b"_NET_SUPPORTED")?,
         net_supporting_wm_check: atom(b"_NET_SUPPORTING_WM_CHECK")?,
         net_wm_cm_s0: atom(b"_NET_WM_CM_S0")?,
@@ -4020,6 +4045,7 @@ impl State {
             frame,
             decision,
             csd,
+            press_serial: 0,
             chrome,
             window_geometry: None,
             may_grab_keyboard: None,
@@ -4522,6 +4548,7 @@ impl State {
                     maximize: false,
                 },
                 csd: None,
+                press_serial: 0,
                 chrome: None,
                 window_geometry: None,
                 may_grab_keyboard: None,
@@ -6234,7 +6261,7 @@ impl State {
         }
         self.wm_announced = true;
         crate::log!(
-            "-showwindows: announced _NET_WM_MOVERESIZE, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS{} to clients",
+            "-showwindows: announced _NET_WM_MOVERESIZE, _GTK_SHOW_WINDOW_MENU, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS{} to clients",
             if self.decorations {
                 " and _NET_FRAME_EXTENTS/_NET_REQUEST_FRAME_EXTENTS (decorations)"
             } else {
@@ -8380,6 +8407,7 @@ impl State {
                     maximize: false,
                 },
                 csd: None,
+                press_serial: 0,
                 chrome: None,
                 window_geometry: None,
                 may_grab_keyboard: None,
@@ -9636,6 +9664,7 @@ mod tests {
             gtk_workareas_d0: 22,
             net_frame_extents: 30,
             net_request_frame_extents: 31,
+            gtk_show_window_menu: 40,
             ..Default::default()
         };
         let state = [10, 11, 12];
@@ -9651,7 +9680,7 @@ mod tests {
         };
         // no extension: what 0.1.2 carries out
         let v = super::supported(&a, at(false, winsync::Reach::default(), false));
-        assert!(has(&v, &[1, 2]) && none(&v, &state) && none(&v, &area) && none(&v, &[30, 31]));
+        assert!(has(&v, &[1, 2, 40]) && none(&v, &state) && none(&v, &area) && none(&v, &[30, 31]));
         // the extension, the layout does not fit (C1): activation, keep-above
         // and attention are carried out, so they are announced; no work area
         let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
@@ -10763,6 +10792,28 @@ mod tests {
         // a fullscreen game on the second monitor adds its X origin once
         let p = present_game_point((236.25, 156.25), (1920, 0), game, dest, offset, 2.0);
         assert_eq!(selfdrag::root_position(p, (3840, 1200), 2.0), (2120, 200));
+    }
+
+    #[test]
+    fn a_gtk_window_menu_point_is_surface_local_at_1x_and_2x() {
+        // a CSD window at X 40,60 gets the menu where the pointer is (X root)
+        assert_eq!(
+            menu_surface_point((40, 60), (0, 0), (140, 120), 1),
+            (100.0, 60.0)
+        );
+        // at S = 2 the same logical point is twice as far in X root
+        assert_eq!(
+            menu_surface_point((80, 120), (0, 0), (280, 320), 2),
+            (100.0, 100.0)
+        );
+        // a bridge-drawn frame shifts the content into the surface
+        let frame = decor::FrameGeom::ADWAITA;
+        let (ox, oy) = frame.content_origin();
+        assert!(ox > 0 && oy > 0);
+        assert_eq!(
+            menu_surface_point((40, 60), (ox, oy), (140, 120), 1),
+            (100.0 + f64::from(ox), 60.0 + f64::from(oy))
+        );
     }
 
     #[test]

@@ -46,6 +46,7 @@ enum Kind {
     XdgSurface,
     Toplevel,
     Popup,
+    Seat,
     Shm,
     ShmPool,
     ShmBuffer,
@@ -138,6 +139,8 @@ pub(super) struct Books {
     pub destroys: Vec<u32>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
     pub popups: Vec<PopupSpec>,
+    /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
+    pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
     /// Every live wl_shm_pool's current size in bytes.
@@ -172,7 +175,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 6] = [
+const GLOBALS: [(u32, &str, u32, Kind); 7] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -180,6 +183,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 6] = [
     // mutter's: the bridge does not bind it, it only says that this is mutter
     (5, "gtk_shell1", 6, Kind::Other),
     (6, "wp_viewporter", 1, Kind::Viewporter),
+    (7, "wl_seat", 5, Kind::Seat),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -350,6 +354,14 @@ impl Books {
                         .find(|g| g.0 == name)
                         .map_or(Kind::Other, |g| g.3);
                     self.objects.insert(new, kind);
+                    if kind == Kind::Seat {
+                        // pointer, keyboard and touch, as mutter's seat has
+                        out.extend(message(new, 0, &7u32.to_ne_bytes()));
+                    }
+                }
+                // wl_seat.get_pointer/get_keyboard/get_touch
+                (_, Some(Kind::Seat), 0..=2) => {
+                    self.objects.insert(arg(0), Kind::Other);
                 }
                 (_, Some(Kind::Compositor), 0) => {
                     let new = arg(0);
@@ -512,6 +524,10 @@ impl Books {
                     self.parent_goes(xdg, "the xdg_toplevel");
                     self.toplevels.remove(&id);
                     self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Toplevel), 4) => {
+                    self.show_window_menus
+                        .push((id, arg(0), arg(1), arg(2) as i32, arg(3) as i32));
                 }
                 (_, Some(Kind::Toplevel), op @ 9..=12) => {
                     let t = self.toplevels.get_mut(&id).expect("a toplevel");
@@ -899,6 +915,44 @@ impl Bed {
             w,
             self.atom(b"_NET_WM_STATE"),
             [action, first, second, 1, 0],
+        );
+        self.client
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .unwrap();
+    }
+
+    /// The client's `_GTK_SHOW_WINDOW_MENU` for `w` (GTK 3's CSD title bar),
+    /// at X root `(x_root, y_root)`.
+    pub(super) fn gtk_show_window_menu(&self, w: Window, x_root: i32, y_root: i32) {
+        let ev = ClientMessageEvent::new(
+            32,
+            w,
+            self.atom(b"_GTK_SHOW_WINDOW_MENU"),
+            [0, x_root as u32, y_root as u32, 0, 0],
+        );
+        self.client
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .unwrap();
+    }
+
+    /// The client's `_NET_WM_MOVERESIZE` request for `w`, with `direction`
+    /// (`11` is `_NET_WM_MOVERESIZE_CANCEL`).
+    pub(super) fn moveresize(&self, w: Window, direction: u32, button: u32) {
+        let ev = ClientMessageEvent::new(
+            32,
+            w,
+            self.atom(b"_NET_WM_MOVERESIZE"),
+            [10, 10, direction, button, 1],
         );
         self.client
             .send_event(
@@ -3291,5 +3345,50 @@ mod tests {
             bed.state.x.poll_for_event().unwrap().is_none(),
             "nothing waits in the queue for the poll"
         );
+    }
+    #[test]
+    fn a_gtk_csd_titlebar_press_opens_gnomes_window_menu_at_the_pointer() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((40, 60, 300, 200), false, &[]);
+        bed.settle();
+        let toplevel = match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        let seat = bed.state.seat.as_ref().expect("a seat").id().protocol_id();
+        // the press GTK saw on this window; a later press on another surface
+        // must not supply its serial
+        bed.state.press_serial = 999;
+        bed.state.windows.get_mut(&w).unwrap().press_serial = 1234;
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.gtk_show_window_menu(w, 140, 120);
+            bed.settle();
+        });
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(
+            books.show_window_menus,
+            vec![(toplevel, seat, 1234, 100, 60)],
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn _net_wm_moveresize_cancel_is_a_logged_no_op() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((40, 60, 300, 200), false, &[]);
+        bed.settle();
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.moveresize(w, 11, 1);
+            bed.settle();
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.contains("cancel") && l.contains("nothing to cancel")),
+            "{lines:?}"
+        );
+        assert!(bed.mutter.books().show_window_menus.is_empty());
+        assert!(bed.mutter.books().errors.is_empty());
     }
 }
