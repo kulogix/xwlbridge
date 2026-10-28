@@ -1433,8 +1433,7 @@ mod tests {
         // ux/commit-hold defect 1: a maximise switched the frame while
         // width/height were still the old X size. That commit's rectangle was
         // neither the old framed surface nor the new content.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         use_fake_clock(&mut bed);
@@ -1604,8 +1603,7 @@ mod tests {
         // SHM attach for the content, the header and the shadow (3 pools per
         // step).  The pools now carry headroom and grow in place, so a run of
         // small interactive steps allocates almost none.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -1635,8 +1633,7 @@ mod tests {
         // growth's new slot 0 covered the old slot 1 while the compositor
         // could still read it (a torn resize frame).  With slot 1 busy, the
         // grown pair must not touch any byte of that old slot.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -1719,6 +1716,32 @@ mod tests {
         .unwrap()
         .check()
         .unwrap();
+    }
+
+    /// Whether the decoration painter can load here (cairo/pango), asked
+    /// through the product's loader. `XWLBRIDGE_TEST_NO_DECOR` forces it off,
+    /// so the skip path can be exercised where the libraries exist.
+    fn decor_available() -> bool {
+        if std::env::var_os("XWLBRIDGE_TEST_NO_DECOR").is_some() {
+            return false;
+        }
+        crate::xvfb::decor::Painter::load(false).is_ok()
+    }
+
+    /// [`Bed::framed`], or None with the reason logged: no Xvfb, or no
+    /// cairo/pango for the decoration painter.
+    fn framed_bed(mutter: bool) -> Option<Bed> {
+        if !decor_available() {
+            eprintln!("skipped: no cairo/pango here");
+            return None;
+        }
+        match Bed::framed(mutter) {
+            Some(bed) => Some(bed),
+            None => {
+                eprintln!("skipped: no Xvfb here");
+                None
+            }
+        }
     }
 
     /// A framed window, shown and settled: its header is attached.
@@ -1808,8 +1831,7 @@ mod tests {
     #[test]
     fn a_maximised_window_gets_no_header_attach_after_its_configure() {
         // U3: maximise detaches the header; the X resize's ConfigureNotify then must not re-attach it
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
@@ -1845,8 +1867,7 @@ mod tests {
     #[test]
     fn a_fullscreen_window_gets_no_header_attach_after_its_configure() {
         // U3, fullscreen: the same sequence as maximise
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
@@ -1878,8 +1899,7 @@ mod tests {
         // frame is still framed (the state flag set, the frame not yet NONE). `configure_states` sets the two
         // together, so the flow never has that; this test sets the flag alone, then delivers the X resize's
         // ConfigureNotify (which marks the chrome dirty), so that only paint_header's own check keeps the header off.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         for state in ["maximised", "fullscreen"] {
@@ -1920,8 +1940,7 @@ mod tests {
     #[test]
     fn restoring_a_maximised_window_attaches_its_header_once() {
         // U3: the header comes back when the state ends, exactly once
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
@@ -1949,8 +1968,7 @@ mod tests {
     #[test]
     fn two_header_paints_in_a_turn_attach_the_second_paint() {
         // U4: with buffer 0 held by the compositor, the second paint goes into buffer 1 and is what is attached
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -1988,8 +2006,7 @@ mod tests {
     fn a_shadow_paint_with_its_first_buffer_held_attaches_the_second_paint() {
         // U4, the shadow: with shadow buffer 0 held by the compositor, a repaint goes into buffer 1 and is what is
         // attached (the bytes equal a fresh paint of that focus state)
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2043,8 +2060,7 @@ mod tests {
         // U14: a focus change re-attaches the cached shadow; a move paints none. Each change is a toplevel
         // configure (`configure_states`), as the desktop sends it: `activated` follows the focus, the state
         // stays the same
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let a = shown_framed(&mut bed);
@@ -2121,8 +2137,7 @@ mod tests {
         // U1: the header is the content wide and sits at the left margin
         // (make_chrome): its buffer must not follow the surface box, whose
         // invisible resize margins made the title bar wider than the window
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2148,8 +2163,7 @@ mod tests {
     fn a_header_buffer_is_the_content_wide_at_scale_2() {
         // U1 at S = 2: the header stays the content's X size (the margins do
         // not scale it up) and is painted at the buffer scale
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         set_sync_scale(&mut bed, 2);
@@ -2179,8 +2193,7 @@ mod tests {
         // U3: the xdg_toplevel tiled_left/tiled_right states drop the margin
         // on the tiled edge and square the corners that touch it, as a
         // native tiled window's frame is; the other edges keep theirs
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let r = bed.state.decor_metrics().radius;
@@ -2296,8 +2309,7 @@ mod tests {
         // are laid out on the content width, so a press 3 logical px inside
         // the header's left edge is the title bar (a move), not a button and
         // not a resize
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2342,8 +2354,7 @@ mod tests {
         // the EWMH frame extents the client sees (the header band only: the
         // invisible resize margins are not frame) stay consistent with the
         // frame the pointer maps against, through tiling and maximise
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let atom = bed.atom(b"_NET_FRAME_EXTENTS");
@@ -2433,8 +2444,7 @@ mod tests {
         // that commit, not in an earlier or later one: during a resize the
         // header's right edge can no longer be at the new size while the
         // content still shows the old one.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2479,8 +2489,7 @@ mod tests {
         // V9: a title change repaints only the header. Its synchronized
         // state still needs a parent commit; that commit must not carry the
         // pending configure's ack (the next content commit does).
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2539,8 +2548,7 @@ mod tests {
         // V9 protocol order: both chrome subsurfaces are synchronized exactly
         // once at creation, and a header commit is cached, not applied, until
         // the parent commits (the fake models wl_subsurface as mutter does).
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2627,8 +2635,7 @@ mod tests {
         // V9: GNOME's close animation plays on the toplevel role; the header
         // (and shadow) must still exist when the role is destroyed, and the
         // wl_surfaces stay until that destruction is committed.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
@@ -2682,8 +2689,7 @@ mod tests {
         // V9: at 125 % the compositor samples the header/content boundary
         // half a physical pixel off. The header gains one logical row, drawn
         // in header pixels, so the wallpaper cannot bleed through the seam.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         set_sync_scale(&mut bed, 2);
@@ -2845,8 +2851,7 @@ mod tests {
         // V6: the shadow used to be a 1x buffer with no viewport, so its ring
         // was resampled and twice too thin at S = 2. It is now painted at S
         // in X pixels and shown through a viewport at the logical size.
-        let Some(mut bed) = Bed::framed(true) else {
-            eprintln!("skipped: no Xvfb here or no painter");
+        let Some(mut bed) = framed_bed(true) else {
             return;
         };
         set_sync_scale(&mut bed, 2);

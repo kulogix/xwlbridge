@@ -170,7 +170,8 @@ inside your own desktop session). Besides the window extension's (see [extension
   on the desktop, and the shell still running (9 checks, 10 with `REF`). `XWLBRIDGE_SURFACE_ID_FLOOR=0` turns the
   bridge's surface numbering off, to see the error it prevents. The same rules are wired into `cargo test`:
   `src/xvfb/reverse/testbed.rs` runs the window thread's own state on a real Xvfb against a fake mutter that keeps
-  mutter's surface association, its popup rules and its answers to window state requests.
+  mutter's surface association, its popup rules and its answers to window state requests. Its decoration tests skip
+  where the cairo/pango painter cannot be loaded (`XWLBRIDGE_TEST_NO_DECOR=1` forces that path where it can).
   The shell runs under gdb where gdb is installed (`GDB=0` turns it off): a crash of the shell leaves a backtrace in
   its log instead of a core dump on the host.
 - `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see
