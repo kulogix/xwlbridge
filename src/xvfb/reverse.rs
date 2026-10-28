@@ -4676,9 +4676,17 @@ impl State {
             // before the first show, so the desktop applies them as mutter
             // applies an X window's type at manage (a UTILITY palette opens
             // without taking the keyboard)
-            let (has_type, has_skip) = self.sync.as_ref().map_or((false, false), |s| {
-                (s.has("window-type"), s.has("skip-taskbar"))
-            });
+            let (has_type, has_skip, map_focus) =
+                self.sync.as_ref().map_or((false, false, false), |s| {
+                    (
+                        s.has("window-type"),
+                        s.has("skip-taskbar"),
+                        s.has("map-focus"),
+                    )
+                });
+            let map_user_time = map_focus
+                .then(|| activation::map_user_time(self.user_time(w), self.last_input))
+                .flatten();
             if let Some(sync) = self.sync.as_mut() {
                 sync.tell(Request::SetInitialState {
                     xid: w,
@@ -4690,6 +4698,8 @@ impl State {
                         0
                     },
                     skip_taskbar: has_skip.then_some(skip_taskbar),
+                    user_time: map_user_time,
+                    no_input: map_focus.then_some(no_input),
                 });
                 // sync_flags at map finds the window told already: no second
                 // SetAbove/SetDemandsAttention for it

@@ -1570,6 +1570,12 @@ pub enum Request {
         type_: u32,
         /// Skip-taskbar at map, when the extension has the feature.
         skip_taskbar: Option<bool>,
+        /// The window's `_NET_WM_USER_TIME` in compositor time (0: an
+        /// explicit zero), when the extension has `map-focus`.
+        user_time: Option<u32>,
+        /// WM_HINTS input false and no WM_TAKE_FOCUS, when the extension
+        /// has `map-focus`.
+        no_input: Option<bool>,
     },
     Activate {
         xid: Xid,
@@ -1780,7 +1786,8 @@ pub mod bus {
 ///   rectangle applied (after clamping; a new size is the one asked for
 ///   until the client has drawn it);
 /// - `SetInitialPosition(s tag, i x, i y)`,
-///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`),
+///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
+///   `type`, `skip_taskbar`, `user_time`, `no_input`),
 ///   `Activate(s tag, u timestamp)`, `Raise(s tag)`, `SetAbove(s tag, b)`,
 ///   `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
@@ -2268,6 +2275,8 @@ pub mod bus {
                     attention,
                     type_,
                     skip_taskbar,
+                    user_time,
+                    no_input,
                 } => {
                     let mut state = HashMap::new();
                     state.insert("above", zbus::zvariant::Value::from(above));
@@ -2279,6 +2288,12 @@ pub mod bus {
                     }
                     if let Some(on) = skip_taskbar {
                         state.insert("skip_taskbar", zbus::zvariant::Value::from(on));
+                    }
+                    if let Some(time) = user_time {
+                        state.insert("user_time", zbus::zvariant::Value::from(time));
+                    }
+                    if let Some(no_input) = no_input {
+                        state.insert("no_input", zbus::zvariant::Value::from(no_input));
                     }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
@@ -4569,6 +4584,10 @@ const windows = {
             text += `,type=${u(state.type)}`;
         if (state.skip_taskbar !== undefined)
             text += `,skip=${b(state.skip_taskbar)}`;
+        if (state.user_time !== undefined)
+            text += `,user_time=${u(state.user_time)}`;
+        if (state.no_input !== undefined)
+            text += `,no_input=${b(state.no_input)}`;
         calls.push(`SetInitialState ${tag} ${text}`);
         if (mine(tag, inv))
             inv.return_value(null);
@@ -4891,6 +4910,8 @@ new GLib.MainLoop(null, false).run();
                 attention: false,
                 type_: 0,
                 skip_taskbar: None,
+                user_time: None,
+                no_input: None,
             },
             // E2: only what is set is on the wire, as keys of the same a{sv}
             Request::SetInitialState {
@@ -4899,6 +4920,18 @@ new GLib.MainLoop(null, false).run();
                 attention: false,
                 type_: 1,
                 skip_taskbar: Some(true),
+                user_time: None,
+                no_input: None,
+            },
+            // E3: the map-focus keys, absent when not asked
+            Request::SetInitialState {
+                xid: mine,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: Some(0),
+                no_input: Some(false),
             },
             Request::SetSkipTaskbar {
                 xid: mine,
@@ -4971,6 +5004,7 @@ new GLib.MainLoop(null, false).run();
                 format!("SetInitialPosition {t} 40,-30"),
                 format!("SetInitialState {t} true,false"),
                 format!("SetInitialState {t} false,false,type=1,skip=true"),
+                format!("SetInitialState {t} false,false,user_time=0,no_input=false"),
                 format!("SetSkipTaskbar {t} true"),
                 format!("Activate {t} 1234"),
                 format!("SetAbove {t} true"),

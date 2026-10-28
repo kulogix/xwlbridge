@@ -310,6 +310,16 @@ elif [ "$MODE" = state ]; then
   check "... the desktop has it as UTILITY and out of the window list" \
     "$(desk palette type) $(desk palette skip)" "7 True"
   check "... the bridge's property says SKIP_TASKBAR" "$(has_state $(head -1 "$OUT/palette.id") _NET_WM_STATE_SKIP_TASKBAR)" 1
+  # W11/E3: a window that maps with _NET_WM_USER_TIME 0 (show-without-activating) or WM_HINTS input false
+  # (an on-screen keyboard) takes no keyboard: the extension gives it back to the window that had it
+  X premap usertime0 usertime:0 >"$OUT/usertime0.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  check "a window with _NET_WM_USER_TIME 0 that maps leaves the keyboard on xlogo" \
+    "$(desk01 xlogo focus) $(desk01 usertime0 focus)" "1 0"
+  X premap noinput input:false >"$OUT/noinput.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  check "a window with WM_HINTS input false that maps leaves the keyboard on xlogo" \
+    "$(desk01 xlogo focus) $(desk01 noinput focus)" "1 0"
   cmd raise xeyes
   check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
   # a client's own write after map is not read (mutter: "we should be the one who set the property")

@@ -107,8 +107,10 @@ if cmd in ('premap', 'place'):
         (tuple(int(v) for v in sys.argv[3:7]), sys.argv[7:])
     then = [a[len('then:'):] for a in atoms if a.startswith('then:')]
     types = [a[len('type:'):] for a in atoms if a.startswith('type:')]
+    usertime = next((int(a[len('usertime:'):]) for a in atoms if a.startswith('usertime:')), None)
+    noinput = 'input:false' in atoms
     bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
-    atoms = [a for a in atoms if not a.startswith(('then:', 'border:', 'type:'))]
+    atoms = [a for a in atoms if not a.startswith(('then:', 'border:', 'type:', 'usertime:', 'input:'))]
     s = d.screen()
     w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=s.white_pixel)
@@ -121,6 +123,11 @@ if cmd in ('premap', 'place'):
     if types:
         w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
                           [d.intern_atom(t) for t in types])
+    if usertime is not None:
+        w.change_property(d.intern_atom('_NET_WM_USER_TIME'), Xatom.CARDINAL, 32, [usertime])
+    if noinput:
+        # InputHint, input False (ICCCM's No Input model)
+        w.change_property(Xatom.WM_HINTS, Xatom.WM_HINTS, 32, [1, 0, 0, 0, 0, 0, 0, 0, 0])
     w.map()
     if then:
         requests(w, then)

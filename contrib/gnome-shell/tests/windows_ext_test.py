@@ -484,6 +484,48 @@ def main():
     pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_u for n, a_ in ext.signals))
     ext.signals.clear()
 
+    # -- E3/W11: focus on map follows GNOME's own Xwayland: an input-less window (an on-screen
+    # keyboard) and a user time of 0 (show-without-activating) do not take the keyboard
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    tag_b = 'xwlbridge:99:0x400006'
+    ext.call('SetInitialState', '(sa{sv})', tag_b, {'no_input': GLib.Variant('b', True)})
+    fb = Toplevel(wl, tag_b, size=(220, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_b)) is not None and s['shown'])
+    pump(wl, 1)
+    sb = state_of(ext, tag_b)
+    check('an input-less window that maps does not take the keyboard',
+          state_of(ext, tag_a)['focused'] and not sb['focused'], (state_of(ext, tag_a), sb))
+    fb.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_b for n, a_ in ext.signals))
+    ext.signals.clear()
+
+    tag_c = 'xwlbridge:99:0x400007'
+    ext.call('SetInitialPosition', '(sii)', tag_c, 250, 260)
+    ext.call('SetInitialState', '(sa{sv})', tag_c, {'user_time': GLib.Variant('u', 0)})
+    fc = Toplevel(wl, tag_c, size=(420, 320))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_c)) is not None and s['shown'])
+    pump(wl, 1)
+    sc = state_of(ext, tag_c)
+    check('a window with _NET_WM_USER_TIME 0 that maps does not take the keyboard',
+          state_of(ext, tag_a)['focused'] and not sc['focused'], (state_of(ext, tag_a), sc))
+    check('  ...and it demands attention', sc['demands_attention'] is True, sc)
+    fc.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_c for n, a_ in ext.signals))
+    ext.signals.clear()
+
+    tag_e = 'xwlbridge:99:0x400008'
+    fe = Toplevel(wl, tag_e, size=(220, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_e)) is not None and s['shown'])
+    pump(wl, 2, lambda: state_of(ext, tag_e)['focused'])
+    # informational: whether a plain new window is focused on map is mutter's own policy in this headless shell;
+    # what matters is that the map-focus code left it alone (no attention)
+    print('info a window without map-focus keys: focused =', state_of(ext, tag_e)['focused'])
+    check('a window without map-focus keys is left alone (no attention)', not state_of(ext, tag_e)['demands_attention'], state_of(ext, tag_e))
+    fe.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_e for n, a_ in ext.signals))
+    ext.signals.clear()
+
     # -- second window of ours: stacking
     tag_d = 'xwlbridge:99:0x400002'
     d = Toplevel(wl, tag_d, size=(200, 150))
