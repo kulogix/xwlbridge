@@ -44,6 +44,7 @@ impl State {
                         }
                         What::ScreenSaverSuspend { suspend: false } => idle::unsuspend(f.client),
                         What::ClientGone => idle::gone(f.client),
+                        What::WarpPointer { .. } | What::XiWarpPointer { .. } => self.warp_fact(&f),
                         _ => {}
                     }
                     self.keyboard_grab_fact(&f);

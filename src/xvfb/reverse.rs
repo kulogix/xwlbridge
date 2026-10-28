@@ -142,6 +142,8 @@ mod repeat;
 mod registry;
 // the rules of mutter's that the shown windows' surfaces keep,
 mod surfaces;
+// a client's warp of the reverse pointer, from the RECORD facts,
+mod warps;
 // and the waits on a Wayland queue that another thread's reads also fill.
 mod wlwait;
 // Tests of the wiring: this module's state on a real X server and a fake mutter.
@@ -6484,6 +6486,9 @@ impl State {
     /// Moves the reverse pointer to surface-local `(sx, sy)` of `w` (an event
     /// of compositor time `time`, ms).
     fn motion(&mut self, w: Window, sx: f64, sy: f64, time: Option<u32>) {
+        // a warp RECORD already reported is carried out by its fact first, so
+        // the inference below is the fallback for one not drained yet
+        self.wm_facts();
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
             // the held self-drag's (a tablet tool's or a touch point's:
             // wl_pointer's frames go through `drag_parts`)
