@@ -752,35 +752,15 @@ impl Geometry {
     }
 }
 
-/// How recent a client's own input on one of its shown windows must be for
-/// its raise or activation request to be honoured (the X equivalent of an
-/// xdg_activation token from that input).
-pub const RECENT_INPUT: Duration = Duration::from_secs(2);
-
-/// An ungated raise or activation request of a window is forwarded (as
+/// A refused raise or activation request of a window is forwarded (as
 /// demands-attention) at most once per this long: no raise loop can flicker
-/// or nag.
+/// or nag. The activation decision itself follows mutter's rule
+/// (`activation.rs`); this is only the loop guard.
 pub const UNGATED_INTERVAL: Duration = Duration::from_secs(3);
 
-/// What becomes of an X client's raise or activation request
-/// (XRaiseWindow, a ConfigureWindow restack to Above/TopIf,
-/// _NET_RESTACK_WINDOW, _NET_ACTIVE_WINDOW): design_x_capability_gaps.md
-/// rule A2.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Raise {
-    /// Recent user input in that client: activate (raise and focus).
-    Activate,
-    /// No recent input: the window demands attention instead.
-    DemandAttention,
-    /// An ungated request again within `UNGATED_INTERVAL`: nothing.
-    Ignore,
-}
-
-/// Raise gating: the clients' latest input on their shown windows, and each
-/// window's last ungated request.
+/// The loop guard: when a window's last refused request was forwarded.
 #[derive(Debug, Default)]
 pub struct RaiseGate {
-    input: HashMap<u32, Instant>,
     ungated: HashMap<Xid, Instant>,
 }
 
@@ -789,45 +769,20 @@ impl RaiseGate {
         RaiseGate::default()
     }
 
-    /// The user pressed a key or button on a shown window of `client` (an X
-    /// resource base).
-    pub fn input(&mut self, client: u32, now: Instant) {
-        let t = self.input.entry(client).or_insert(now);
-        *t = (*t).max(now);
-    }
-
-    /// The desktop's keyboard went to something that is not `client`'s:
-    /// its earlier input no longer vouches for a raise (the user is busy
-    /// elsewhere).
-    pub fn left(&mut self, client: u32) {
-        self.input.remove(&client);
-    }
-
-    /// Window `xid` of `client` asks to be raised or activated.
-    pub fn request(&mut self, xid: Xid, client: u32, now: Instant) -> Raise {
-        let recent = self
-            .input
-            .get(&client)
-            .is_some_and(|t| now.saturating_duration_since(*t) <= RECENT_INPUT);
-        if recent {
-            return Raise::Activate;
-        }
+    /// Window `xid`'s request was refused: whether it may be forwarded as
+    /// demands-attention now (one per window per `UNGATED_INTERVAL`).
+    pub fn refuse(&mut self, xid: Xid, now: Instant) -> bool {
         match self.ungated.get(&xid) {
-            Some(t) if now.saturating_duration_since(*t) < UNGATED_INTERVAL => Raise::Ignore,
+            Some(t) if now.saturating_duration_since(*t) < UNGATED_INTERVAL => false,
             _ => {
                 self.ungated.insert(xid, now);
-                Raise::DemandAttention
+                true
             }
         }
     }
 
     pub fn forget_window(&mut self, xid: Xid) {
         self.ungated.remove(&xid);
-    }
-
-    #[allow(dead_code)] // no client-gone signal reaches the reverse thread yet
-    pub fn forget_client(&mut self, client: u32) {
-        self.input.remove(&client);
     }
 }
 
@@ -3626,66 +3581,20 @@ mod tests {
         assert_eq!(x, desk, "X and the desktop agree");
     }
 
-    // ---- raise gating ----
+    // ---- the loop guard ----
 
     #[test]
-    fn a_raise_after_input_in_that_client_activates() {
+    fn a_refused_request_is_forwarded_once_per_window_per_interval() {
         let mut g = RaiseGate::new();
         let t = t0();
-        g.input(1, t);
-        assert_eq!(g.request(XID, 1, ms(t, 500)), Raise::Activate);
-        assert_eq!(g.request(XID, 1, ms(t, 2000)), Raise::Activate);
-        assert_eq!(g.request(XID, 1, ms(t, 600)), Raise::Activate, "repeatable");
-    }
-
-    #[test]
-    fn a_raise_without_input_demands_attention_once_per_interval() {
-        let mut g = RaiseGate::new();
-        let t = t0();
-        assert_eq!(g.request(XID, 1, t), Raise::DemandAttention);
-        assert_eq!(g.request(XID, 1, ms(t, 100)), Raise::Ignore);
-        assert_eq!(g.request(XID, 1, ms(t, 2999)), Raise::Ignore);
-        assert_eq!(g.request(XID, 1, ms(t, 3000)), Raise::DemandAttention);
-        // per window: another window of the client gets its own attempt
-        assert_eq!(g.request(7, 1, ms(t, 3001)), Raise::DemandAttention);
-    }
-
-    #[test]
-    fn input_vouches_only_for_its_own_client_and_only_while_recent() {
-        let mut g = RaiseGate::new();
-        let t = t0();
-        g.input(1, t);
-        assert_eq!(
-            g.request(XID, 2, ms(t, 10)),
-            Raise::DemandAttention,
-            "another client"
-        );
-        assert_eq!(
-            g.request(9, 1, ms(t, 2001)),
-            Raise::DemandAttention,
-            "too old"
-        );
-        // newer input renews it; an older report does not roll it back
-        g.input(1, ms(t, 5000));
-        g.input(1, ms(t, 4000));
-        assert_eq!(g.request(9, 1, ms(t, 6500)), Raise::Activate);
-    }
-
-    #[test]
-    fn leaving_the_client_withdraws_its_input() {
-        let mut g = RaiseGate::new();
-        let t = t0();
-        g.input(1, t);
-        g.left(1);
-        assert_eq!(g.request(XID, 1, ms(t, 10)), Raise::DemandAttention);
-        g.input(1, t);
-        g.forget_client(1);
-        g.forget_window(XID);
-        assert_eq!(
-            g.request(XID, 1, ms(t, 20)),
-            Raise::DemandAttention,
-            "forgotten"
-        );
+        assert!(g.refuse(XID, t), "first refusal");
+        assert!(!g.refuse(XID, ms(t, 100)), "again: ignored");
+        assert!(!g.refuse(XID, ms(t, 2999)), "still within 3 s");
+        assert!(g.refuse(XID, ms(t, 3000)), "one interval later");
+        // per window: another window gets its own attempt
+        assert!(g.refuse(7, ms(t, 3001)));
+        g.forget_window(7);
+        assert!(g.refuse(7, ms(t, 3002)), "forgotten");
     }
 
     #[test]
@@ -3693,9 +3602,7 @@ mod tests {
         // a timer re-raising every 50 ms for a minute, nobody touching it
         let mut g = RaiseGate::new();
         let t = t0();
-        let forwarded = (0..1200)
-            .filter(|i| g.request(XID, 1, ms(t, i * 50)) != Raise::Ignore)
-            .count();
+        let forwarded = (0..1200).filter(|i| g.refuse(XID, ms(t, i * 50))).count();
         assert_eq!(forwarded, 20, "one per 3 s");
     }
 

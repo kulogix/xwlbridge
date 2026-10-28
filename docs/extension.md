@@ -99,9 +99,14 @@ While the extension is there:
   order, hidden windows first). The window the
   desktop's pointer enters is also raised in X right away (as in 0.1.2), since the desktop's order arrives a
   little later over D-Bus. An app's raise (XRaiseWindow, seen as its window going over windows the desktop has above it) or
-  `_NET_ACTIVE_WINDOW` request activates the window when the app had input (a key or button press on one of its
-  windows) in the last 2 s; otherwise the window demands attention instead, at most once per 3 s per window, and
-  X goes back to the desktop's order. `_NET_WM_STATE_ABOVE` keeps a window above (`SetAbove`), and its transient
+  `_NET_ACTIVE_WINDOW` request follows GNOME's own rule (`src/core/window.c`, `meta_window_activate_full`): the
+  app holding the keyboard activates its own windows at any time; another app's request is honoured when its
+  timestamp, translated from X server time with the last input's paired X/compositor times, is not older than
+  the last user input desktop-wide. A pager (source indication 2: `xdotool windowactivate`, `wmctrl -a`) is
+  trusted like the keyboard's owner. Only a refused request is repeated as attention at most once per 3 s per
+  window (the loop guard), and X goes back to the desktop's order. With a native GNOME window holding the
+  keyboard, or across applications with a timestamp of 0, the window demands attention instead: the one
+  deliberate deviation from mutter's X11 focus-stealing hole. `_NET_WM_STATE_ABOVE` keeps a window above (`SetAbove`), and its transient
   children with it, so a dialog never opens behind its own above parent; as on GNOME's own Xwayland,
   `_NET_WM_STATE_STAYS_ON_TOP` alone does not (mutter has no such atom; Qt writes both), and a TOGGLE of ABOVE
   makes a window above unless it demands attention (mutter's rule). A keep-above or attention the desktop missed
@@ -109,7 +114,7 @@ While the extension is there:
   mapped) is told again when the desktop first reports the window.
 - **Attention.** WM_HINTS UrgencyHint or `_NET_WM_STATE_DEMANDS_ATTENTION` -> `SetDemandsAttention`. When
   the window gets the keyboard, the bridge removes `_NET_WM_STATE_DEMANDS_ATTENTION` (EWMH makes that the
-  window manager's job). An activation the raise gating turns into attention sets it too, as mutter's refusal
+  window manager's job). An activation GNOME's rule refuses sets it too, as mutter's refusal
   does; an urgency hint alone does not (mutter keeps urgency apart from the property). GNOME flags only a
   window that is covered, minimised or on another workspace, and decides again at each request, so the bridge
   tells it every refused activation and every `_NET_WM_STATE_DEMANDS_ATTENTION` request, not only the first.
@@ -139,7 +144,7 @@ While the extension is there:
   positions are the desktop's, and the pointer reaches only the X screen). With HiDPI off on a scaled desktop, or
   while a fixed-size X screen (Xvfb, after a monitor is plugged in or grows) is smaller than the monitors, window
   positions and sizes keep the 0.1.2 behaviour, and the log says why. Window state does not wait for the layout:
-  keep-above, attention, the desktop's Always on Top, `_NET_ACTIVE_WINDOW` (requests, through the raise gating,
+  keep-above, attention, the desktop's Always on Top, `_NET_ACTIVE_WINDOW` (requests, by GNOME's activation rule,
   and the root property) and the keyboard going back to a closed transient's parent need no coordinates, so they
   follow the desktop whenever the extension is there, and `_NET_SUPPORTED` announces them then.
 

@@ -18,11 +18,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, keys, .. } => {
+            wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+                ..
+            } => {
                 let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {
                     return;
                 };
-                crate::vlog!("-showwindows: keyboard entered {w:#x}");
+                crate::vlog!("-showwindows: keyboard entered {w:#x} (serial {serial})");
+                state.keyboard_enter_serial = serial;
+                state.keyboard_away = false;
                 on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
                 // keys and modifiers already held: latch the modifiers for the next key or button, as Xwayland
                 // marks the held keys down when the keyboard comes (XTest would deliver a KeyPress instead)
@@ -77,14 +84,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     let _ = state.x.delete_property(w, state.atoms.emulated_mode);
                 }
                 state.focus_left = had.map(|w| (w, Instant::now()));
+                state.keyboard_away = true;
                 on_keyboard_leave(&mut state.keyboard_left, &mut state.keyboard_on);
-                // its client's earlier input no longer vouches for a raise
-                if let Some(w) = had {
-                    let client = state.windows.get(&w).map(|s| s.client);
-                    if let (Some(sync), Some(c)) = (state.sync.as_mut(), client) {
-                        sync.gate.left(c);
-                    }
-                }
                 state.dismiss_menus();
             }
             wl_keyboard::Event::Key {
