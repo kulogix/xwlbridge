@@ -237,6 +237,12 @@ pub(super) struct Books {
     pub data_offers: Vec<u32>,
     /// Every `wl_data_offer.destroy` the bridge made, in order.
     pub offer_destroys: Vec<u32>,
+    /// Every `wl_data_offer.accept`: (offer, serial, mime).
+    pub offer_accepts: Vec<(u32, u32, Option<String>)>,
+    /// Every `wl_data_offer.set_actions`: (offer, actions, preferred).
+    pub offer_actions: Vec<(u32, u32, u32)>,
+    /// Every `wl_data_offer.finish`.
+    pub offer_finishes: Vec<u32>,
     /// The offers introduced and not destroyed yet.
     pub live_offers: HashSet<u32>,
     /// The offers whose destroy the bridge made (a request after that is an error).
@@ -1024,21 +1030,24 @@ impl Books {
                         self.errors.push(format!(
                             "wl_data_offer@{id}: request {opcode} after destroy"
                         ));
-                    } else if opcode != 2 {
-                        let what = match opcode {
-                            0 => "accept",
-                            1 => "receive",
-                            3 => "finish",
-                            4 => "set_actions",
-                            _ => "request",
-                        };
-                        self.errors
-                            .push(format!("wl_data_offer@{id}: {what} in DND-0"));
-                    } else {
+                    } else if opcode == 2 {
                         self.live_offers.remove(&id);
                         self.dead_offers.insert(id);
                         self.offer_destroys.push(id);
                         self.destroyed(id, &mut out);
+                    } else if opcode == 0 {
+                        let (mime, _) = read_string(data, at + 8 + 4);
+                        let serial = arg(0);
+                        self.offer_accepts
+                            .push((id, serial, (!mime.is_empty()).then_some(mime)));
+                    } else if opcode == 3 {
+                        self.offer_finishes.push(id);
+                    } else if opcode == 4 {
+                        self.offer_actions.push((id, arg(0), arg(1)));
+                    } else {
+                        let what = if opcode == 1 { "receive" } else { "request" };
+                        self.errors
+                            .push(format!("wl_data_offer@{id}: {what} in D5"));
                     }
                 }
                 // wl_data_source.offer/destroy (none is made in DND-0)
@@ -1448,6 +1457,7 @@ impl Bed {
             self.state.x_event(ev, seq, &self.qh);
         }
         self.state.first_frames_sized();
+        self.state.dnd_tick();
         // (as the loop: what its reads pulled in is worked before the flush,
         // which is where the poll would wait)
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -5825,5 +5835,270 @@ mod tests {
         assert_eq!(books.offer_destroys.len(), 100);
         assert!(books.live_offers.is_empty());
         assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// A shown window whose client set `XdndAware` to `version`.
+    fn aware_window(bed: &Bed, geom: (i16, i16, u16, u16), version: u32) -> Window {
+        let w = bed.window(geom, false, &[]);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"XdndAware"),
+                AtomEnum::ATOM,
+                &[version],
+            )
+            .unwrap();
+        w
+    }
+
+    /// The ClientMessages the client received since the last call, after a
+    /// round trip that flushes both connections.
+    fn client_messages(bed: &Bed) -> Vec<ClientMessageEvent> {
+        bed.client.sync().unwrap();
+        let mut v = Vec::new();
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            if let x11rb::protocol::Event::ClientMessage(e) = ev {
+                v.push(e);
+            }
+        }
+        v
+    }
+
+    fn message_of<'a>(
+        messages: &'a [ClientMessageEvent],
+        bed: &Bed,
+        name: &[u8],
+    ) -> Vec<&'a ClientMessageEvent> {
+        let t = bed.atom(name);
+        messages.iter().filter(|m| m.type_ == t).collect()
+    }
+
+    /// The target answers `XdndStatus` with `accept` and `action`.
+    fn x_status(bed: &Bed, target: Window, accept: bool, action: &[u8]) {
+        let ev = ClientMessageEvent::new(
+            32,
+            bed.state.dnd_window,
+            bed.atom(b"XdndStatus"),
+            [target, u32::from(accept), 0, 0, bed.atom(action)],
+        );
+        bed.client
+            .send_event(false, bed.state.dnd_window, EventMask::NO_EVENT, ev)
+            .unwrap();
+    }
+
+    /// DND-1: a Wayland drag over a shown X window speaks XDND to it, and
+    /// the X target's accept reaches the offer.
+    #[test]
+    fn a_wayland_drag_over_a_shown_window_speaks_xdnd_to_it() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/uri-list");
+        bed.mutter.offer_mime(offer, "text/plain");
+        bed.mutter.offer_source_actions(offer, 3);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter.enter(device, 11, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+
+        let messages = client_messages(&bed);
+        let enters = message_of(&messages, &bed, b"XdndEnter");
+        assert_eq!(enters.len(), 1, "{messages:?}");
+        let e = enters[0].data.as_data32();
+        assert_eq!(enters[0].window, w);
+        assert_eq!(e[0], bed.state.dnd_window, "the source is D");
+        assert_eq!(e[1] >> 24, 5, "version 5 with the target");
+        assert_eq!(e[2], bed.atom(b"text/uri-list"));
+        assert_eq!(e[3], bed.atom(b"text/plain"));
+
+        let positions = message_of(&messages, &bed, b"XdndPosition");
+        assert_eq!(positions.len(), 1, "{messages:?}");
+        let p = positions[0].data.as_data32();
+        assert_eq!(positions[0].window, w);
+        assert_eq!(p[2] >> 16, 24, "root x");
+        assert_eq!(p[2] & 0xffff, 25, "root y");
+        assert_eq!(p[4], bed.atom(b"XdndActionCopy"));
+
+        x_status(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert!(
+            books
+                .offer_accepts
+                .contains(&(offer, 11, Some("text/uri-list".to_owned()))),
+            "{:?}",
+            books.offer_accepts
+        );
+        assert!(
+            books.offer_actions.contains(&(offer, 3, 0)),
+            "the source's actions, no preference at enter: {:?}",
+            books.offer_actions
+        );
+        assert!(
+            books.offer_actions.contains(&(offer, 3, 1)),
+            "the target's copy preferred: {:?}",
+            books.offer_actions
+        );
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+        assert!(books.live_offers.contains(&offer), "the drag goes on");
+    }
+
+    /// DND-1: leaving the window sends XdndLeave, and the offer is destroyed
+    /// exactly once.
+    #[test]
+    fn leaving_a_shown_window_sends_xdnd_leave_and_destroys_the_offer() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let offer = drag_offer(&bed, device);
+        bed.mutter.enter(device, 12, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+        bed.mutter.leave(device);
+        bed.settle();
+
+        let messages = client_messages(&bed);
+        let leaves = message_of(&messages, &bed, b"XdndLeave");
+        assert_eq!(leaves.len(), 1, "{messages:?}");
+        assert_eq!(leaves[0].window, w);
+        assert_eq!(leaves[0].data.as_data32()[0], bed.state.dnd_window);
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![offer]);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: the drop reaches the X target; a conversion of XdndSelection
+    /// is refused (property None, data is D6), and the target's
+    /// XdndFinished(0) ends the offer once, without a protocol error.
+    #[test]
+    fn a_drop_reaches_the_target_and_a_conversion_is_refused_for_now() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/uri-list");
+        bed.mutter.offer_source_actions(offer, 3);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter.enter(device, 13, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+        x_status(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        bed.mutter.drop_offer(device);
+        bed.settle();
+
+        let messages = client_messages(&bed);
+        let drops = message_of(&messages, &bed, b"XdndDrop");
+        assert_eq!(drops.len(), 1, "{messages:?}");
+        assert_eq!(drops[0].window, w);
+        let drop_time = drops[0].data.as_data32()[2];
+
+        // the target reads its data: D has none yet, so it refuses with
+        // property None (and the target takes the drop as failed)
+        let property = bed.atom(b"_XWLBRIDGE_TEST_DND");
+        bed.client
+            .convert_selection(
+                w,
+                bed.atom(b"XdndSelection"),
+                bed.atom(b"text/uri-list"),
+                property,
+                drop_time,
+            )
+            .unwrap();
+        bed.settle();
+        let selection = bed.atom(b"XdndSelection");
+        let targets = bed.atom(b"text/uri-list");
+        bed.client.sync().unwrap();
+        let mut notify = None;
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            if let x11rb::protocol::Event::SelectionNotify(e) = ev
+                && e.requestor == w
+                && e.selection == selection
+                && e.target == targets
+            {
+                notify = Some(e);
+            }
+        }
+        let notify = notify.expect("a SelectionNotify for the refused conversion");
+        assert_eq!(notify.property, x11rb::NONE);
+
+        let ev = ClientMessageEvent::new(
+            32,
+            bed.state.dnd_window,
+            bed.atom(b"XdndFinished"),
+            [w, 0, 0, 0, 0],
+        );
+        bed.client
+            .send_event(false, bed.state.dnd_window, EventMask::NO_EVENT, ev)
+            .unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![offer]);
+        assert!(books.offer_finishes.is_empty(), "the drop failed");
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: a shown window destroyed under the drag is gone first: the
+    /// offer is kept (the compositor's leave of the destroyed surface must
+    /// not destroy it), and nothing is sent to the destroyed window.
+    #[test]
+    fn a_shown_window_destroyed_under_the_drag_keeps_the_offer() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let offer = drag_offer(&bed, device);
+        bed.mutter.enter(device, 14, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        // the compositor's leave of the surface the bridge destroyed
+        bed.mutter.leave(device);
+        bed.settle();
+
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, Vec::<u32>::new());
+        assert!(books.live_offers.contains(&offer));
+        assert_eq!(
+            bed.state.dnd.parked_offers(),
+            vec![crate::xvfb::dnd::OfferId(offer)]
+        );
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: D is only the source window: never shown, adopted, listed or
+    /// watched with DAMAGE.
+    #[test]
+    fn the_drag_source_window_is_never_shown_adopted_listed_or_damaged() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let d = bed.state.dnd_window;
+        assert_ne!(d, 0);
+        assert_ne!(d, w);
+        assert_ne!(d, bed.root);
+        let attrs = bed
+            .client
+            .get_window_attributes(d)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(attrs.class, WindowClass::INPUT_ONLY);
+        assert_eq!(attrs.map_state, x11rb::protocol::xproto::MapState::UNMAPPED);
+        assert!(attrs.override_redirect);
+        assert!(!bed.state.windows.contains_key(&d));
+        assert!(!bed.state.adopted_damage.contains_key(&d));
+        bed.state.announce_wm().unwrap();
+        assert!(!root_windows(&bed, b"_NET_CLIENT_LIST").contains(&d));
+        assert!(!root_windows(&bed, b"_NET_CLIENT_LIST_STACKING").contains(&d));
     }
 }

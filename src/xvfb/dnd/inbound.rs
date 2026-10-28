@@ -11,18 +11,22 @@
 //!   version both speak (the lower of 5 and the target's `XdndAware`;
 //!   mutter always says 5), sent to the target's proxy if it has a valid
 //!   one; then the first `XdndPosition`. The offer's actions are the
-//!   source's, with no preference, for the whole drag: the compositor's
+//!   source's, with no preference until the first status; the compositor's
 //!   choice is then exactly what mutter's `xdnd_send_position` asks for
 //!   (the user's action when the source offers it, else copy before move
 //!   before ask), and each `XdndPosition` asks for it; when it changes (the
 //!   user pressed or let go of Shift, Ctrl or Alt), a position is sent
-//!   again at once, as mutter's `drag_grab_key` does.
+//!   again at once, as mutter's `drag_grab_key` does. A status that accepts
+//!   makes the target's action the offer's preference (`set_actions`), so
+//!   the source sees the target's answer as mutter does.
 //! - `motion`: `XdndPosition`, one at a time: while one waits for its
 //!   `XdndStatus` the newest position waits (XDND's flow), at most
 //!   [`STATUS_WAIT`].
 //! - `XdndStatus` from the target: `accept` with the source's first type
 //!   (or none when the target refuses, or accepts with no action or link,
-//!   which mutter's `atom_to_action` makes no action either).
+//!   which mutter's `atom_to_action` makes no action either), and
+//!   `set_actions` with the source's actions and the target's action
+//!   preferred when the source offers it (else no preference).
 //! - `drop`: `XdndDrop` when the target's last status accepted and the
 //!   offer is accepted, with the X server time the caller passes (mutter's
 //!   `meta_display_get_current_time_roundtrip`), else `XdndLeave` and the
@@ -269,6 +273,16 @@ impl Inbound {
         d.status = Some((takes, action));
         if takes {
             offers.accept_any(d.offer, out);
+            // the target's preferred action, when the source offers it (one
+            // it does not is no preference, never an invalid request)
+            let source = offers.get(d.offer).map_or(NONE, |o| o.source_actions);
+            let preferred = to_wl(action);
+            let preferred = if preferred != NONE && source & preferred != 0 {
+                preferred
+            } else {
+                NONE
+            };
+            offers.set_actions(d.offer, source & ALL, preferred, out);
         } else {
             offers.accept(d.offer, None, out);
         }

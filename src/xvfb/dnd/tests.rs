@@ -134,6 +134,7 @@ fn a_wayland_drag_over_a_shown_window_speaks_xdnd_as_mutter_does() {
         dnd.status(W1, true, XAction::Copy, 7),
         vec![
             accept(URIS),
+            set(COPY | MOVE, COPY),
             Cmd::SendPosition {
                 to: w1(),
                 root: (102, 52),
@@ -279,6 +280,7 @@ fn an_ask_drop_ends_with_the_action_the_target_performed() {
         dnd.status(W1, true, XAction::Copy, 1),
         vec![
             accept(URIS),
+            set(ALL, COPY),
             Cmd::SendPosition {
                 to: w1(),
                 root: (100, 50),
@@ -287,7 +289,7 @@ fn an_ask_drop_ends_with_the_action_the_target_performed() {
             }
         ]
     );
-    assert!(dnd.status(W1, true, XAction::Ask, 2).is_empty());
+    assert_eq!(dnd.status(W1, true, XAction::Ask, 2), vec![set(ALL, ASK)]);
     dnd.drop(9, 3);
     assert_eq!(
         dnd.finished(W1, true, XAction::Move),
@@ -1173,7 +1175,10 @@ fn a_modifier_change_reaches_the_x_target_without_a_motion() {
     enter(&mut dnd, OFFER, Some(W1), 0);
     assert!(dnd.offer_action(OFFER, COPY, 1).is_empty());
     // a target that answers move when asked for copy
-    assert_eq!(dnd.status(W1, true, XAction::Move, 2), vec![accept(URIS)]);
+    assert_eq!(
+        dnd.status(W1, true, XAction::Move, 2),
+        vec![accept(URIS), set(COPY | MOVE, MOVE)]
+    );
     let pos = |action| Cmd::SendPosition {
         to: w1(),
         root: (100, 50),
@@ -1185,10 +1190,16 @@ fn a_modifier_change_reaches_the_x_target_without_a_motion() {
     assert!(dnd.status(W1, true, XAction::Move, 4).is_empty());
     // let go: the default again, not what the target said
     assert_eq!(dnd.offer_action(OFFER, COPY, 5), vec![pos(XAction::Copy)]);
-    assert!(dnd.status(W1, true, XAction::Copy, 6).is_empty());
+    assert_eq!(
+        dnd.status(W1, true, XAction::Copy, 6),
+        vec![set(COPY | MOVE, COPY)]
+    );
     // Shift, and the drop without a motion
     assert_eq!(dnd.offer_action(OFFER, MOVE, 7), vec![pos(XAction::Move)]);
-    assert!(dnd.status(W1, true, XAction::Move, 8).is_empty());
+    assert_eq!(
+        dnd.status(W1, true, XAction::Move, 8),
+        vec![set(COPY | MOVE, MOVE)]
+    );
     dnd.drop(9, 9);
     assert_eq!(
         dnd.finished(W1, true, XAction::Move),
@@ -1223,6 +1234,7 @@ fn a_modifier_held_at_enter_reaches_the_x_target() {
         dnd.status(W1, true, XAction::Copy, 2),
         vec![
             accept(URIS),
+            set(COPY | MOVE, COPY),
             Cmd::SendPosition {
                 to: w1(),
                 root: (100, 50),

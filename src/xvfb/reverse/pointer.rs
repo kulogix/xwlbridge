@@ -44,6 +44,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if w == 0 {
                     return; // the cursor surface
                 }
+                // a pointer focus means no drag grab of the bridge's runs
+                let cmds = state.dnd.pointer_entered();
+                state.dnd_apply(cmds);
                 state.pointer_s = Some((sx, sy));
                 state.pointer_on = Some(w);
                 state.pointer_entered = true;
@@ -95,7 +98,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.apply_cursor();
             }
             wl_pointer::Event::Leave { .. } => {
-                state.release_buttons();
+                let (release, cmds) = state.dnd.pointer_left();
+                state.dnd_apply(cmds);
+                if release {
+                    state.release_buttons();
+                }
                 // a header press owns its release even if a compositor grab
                 // (move/resize) moves the pointer off our surfaces first
                 state.clear_header_pressed();
@@ -193,7 +200,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     state.header_button = None;
                     state.clear_header_pressed();
                 } else {
-                    state.button(button, false);
+                    let (forward, cmds) = state.dnd.button_released();
+                    state.dnd_apply(cmds);
+                    if forward {
+                        state.button(button, false);
+                    }
                 }
             }
             wl_pointer::Event::AxisSource {
