@@ -18,14 +18,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
                 let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {
                     return;
                 };
                 crate::vlog!("-showwindows: keyboard entered {w:#x}");
                 on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
+                // keys and modifiers already held: latch the modifiers for the next key or button, as Xwayland
+                // marks the held keys down when the keyboard comes (XTest would deliver a KeyPress instead)
+                let held = held_latches(&state.x, state.devs.keyboard, &keys);
                 // mutter's modifiers follow: set and report all of them again (latches, layout)
                 state.kbd_state.reset();
+                state.kbd_state.set_held(held);
                 state.focus_left = None;
                 state.set_active(Some(w));
                 state.sync_focused(w);
@@ -58,8 +62,12 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 locked: mods_locked,
                 group,
             }),
+            // GNOME's key repeat rate and delay: onto the reverse keyboards, as Xwayland puts them onto its
+            // seat keyboard and that keyboard's master
+            wl_keyboard::Event::RepeatInfo { rate, delay } => state.desktop_repeat(rate, delay),
             wl_keyboard::Event::Leave { .. } => {
                 state.release_keys();
+                state.kbd_state.clear_held();
                 let had = state.keyboard_on;
                 // leave case (Alt+Tab, another desktop window taking the
                 // keyboard): the emulated mode is restored through the agent
@@ -85,6 +93,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state: WEnum::Value(ks),
                 ..
             } if state.keyboard_on.is_some() => {
+                state.kbd_state.clear_held();
                 let pressed = ks == wl_keyboard::KeyState::Pressed;
                 if pressed {
                     state.input_time = time;
@@ -93,6 +102,24 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.key(key, pressed);
             }
             _ => {}
+        }
+    }
+}
+
+/// The real modifiers of the keys held at `enter`, or none if the X server's modifier map cannot be read (logged:
+/// the next key is plain, as before).
+fn held_latches(x: &x11rb::rust_connection::RustConnection, device: u16, keys: &[u8]) -> u8 {
+    let keys: Vec<u32> = keys
+        .chunks_exact(4)
+        .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+        .collect();
+    match super::kbdstate::held_modifiers(x, device, &keys) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::vlog!(
+                "-showwindows: can't read the reverse keyboard's modifier map for held keys: {e}"
+            );
+            0
         }
     }
 }

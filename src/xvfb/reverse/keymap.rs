@@ -616,6 +616,8 @@ impl State {
             t0.elapsed().as_millis()
         );
         self.keymap.loaded = Some((plan, keyboards));
+        // a keymap load resets the keyboard's controls: GNOME's repeat rate and delay go on again
+        self.reapply_repeat();
     }
 
     /// The reverse master keyboard and the keyboards attached to it, as the X server lists them now.
@@ -1349,6 +1351,66 @@ pub(super) mod tests {
                 }
             }
             got
+        }
+
+        /// XTest holds `keycode` down on the reverse master for `hold`, as the desktop does, and returns how many
+        /// KeyPress events (the first one and its repeats) the shown client got.
+        pub(in crate::xvfb::reverse) fn hold_key_count(
+            &self,
+            keycode: u8,
+            hold: std::time::Duration,
+        ) -> usize {
+            use x11rb::connection::Connection as _;
+            use x11rb::protocol::xproto::{
+                ChangeWindowAttributesAux, ConnectionExt as _, EventMask,
+            };
+            use x11rb::protocol::{Event, xtest};
+            let master = *self.keyboards.last().unwrap();
+            self.shown
+                .change_window_attributes(
+                    self.window,
+                    &ChangeWindowAttributesAux::new().event_mask(EventMask::KEY_PRESS),
+                )
+                .unwrap();
+            self.shown.get_input_focus().unwrap().reply().unwrap();
+            self.reverse
+                .xinput_xi_set_focus(self.window, x11rb::CURRENT_TIME, master)
+                .unwrap()
+                .check()
+                .unwrap();
+            xtest::fake_input(
+                &self.reverse,
+                crate::bridge::input::KEY_PRESS,
+                keycode,
+                0,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            self.reverse.get_input_focus().unwrap().reply().unwrap();
+            std::thread::sleep(hold);
+            xtest::fake_input(
+                &self.reverse,
+                crate::bridge::input::KEY_RELEASE,
+                keycode,
+                0,
+                x11rb::NONE,
+                0,
+                0,
+                0,
+            )
+            .unwrap();
+            self.reverse.get_input_focus().unwrap().reply().unwrap();
+            self.shown.get_input_focus().unwrap().reply().unwrap();
+            let mut count = 0;
+            while let Some(ev) = self.shown.poll_for_event().unwrap() {
+                if let Event::KeyPress(_) = ev {
+                    count += 1;
+                }
+            }
+            count
         }
 
         /// A key pressed and released the way the reverse thread types (XTest through the reverse master's XTest

@@ -129,6 +129,8 @@ mod livescale;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
+// GNOME's key repeat rate and delay on the reverse keyboards,
+mod repeat;
 // the compositor's globals,
 mod registry;
 // the rules of mutter's that the shown windows' surfaces keep,
@@ -2358,6 +2360,10 @@ struct State {
     keymap: keymap::Keymaps,
     /// The desktop's layout group and lock state on them (`kbdstate`).
     kbd_state: kbdstate::KbdState,
+    /// The desktop's key repeat rate and delay on them (`repeat`), as last heard.
+    repeat: Option<repeat::Repeat>,
+    /// A key-repeat request failed once (warned; later failures are only logged with -verbose).
+    repeat_failed: bool,
     /// Where the desktop's active layout goes when it changes (the backend,
     /// whose core keyboard holds that layout alone).
     report_group: Box<dyn Fn(u32) + Send>,
@@ -2683,6 +2689,8 @@ fn new_state(
         keyboard: None,
         keymap: keymaps,
         kbd_state: kbdstate::KbdState::default(),
+        repeat: None,
+        repeat_failed: false,
         report_group,
         constraints: None,
         relative_manager: None,
@@ -6477,6 +6485,7 @@ impl State {
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
+        self.kbd_state.clear_held();
         let Some(b) = injectable_button(button) else {
             if !self.dropped_button_logged {
                 self.dropped_button_logged = true;
@@ -6558,6 +6567,7 @@ impl State {
     }
 
     fn key(&mut self, key: u32, pressed: bool) {
+        self.kbd_state.clear_held();
         let Ok(kc) = u8::try_from(key + 8) else {
             return;
         };
