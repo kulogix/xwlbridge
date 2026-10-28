@@ -47,8 +47,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use wayland_client::protocol::{
-    wl_buffer, wl_callback, wl_compositor, wl_display, wl_keyboard, wl_output, wl_pointer,
-    wl_region, wl_seat, wl_shm, wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
+    wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+    wl_data_source, wl_display, wl_keyboard, wl_output, wl_pointer, wl_region, wl_seat, wl_shm,
+    wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface, wl_touch,
 };
 use wayland_client::{Connection as WlConnection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
 use wayland_protocols::wp::cursor_shape::v1::client::{
@@ -2765,6 +2766,16 @@ struct State {
     /// proximity).
     tablet_manager: Option<zwp_tablet_manager_v2::ZwpTabletManagerV2>,
     tablet_seat: Option<zwp_tablet_seat_v2::ZwpTabletSeatV2>,
+    /// wl_data_device_manager and the one data device of our seat (DND-0: the
+    /// foundation only, no drag is accepted, no source made).
+    data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+    data_device: Option<wl_data_device::WlDataDevice>,
+    /// Every wl_data_offer's lifecycle (`dnd::offer`), and the objects behind
+    /// it. The current drag offer is the one an enter named (selection offers
+    /// are destroyed at once: the clipboard relay owns it).
+    dnd_offers: super::dnd::offer::Offers,
+    dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
+    dnd_drag: Option<super::dnd::OfferId>,
     /// The tablet tool in proximity of a shown window (one at a time drives
     /// the pointer): its id and window, the buttons it holds (BTN_* codes),
     /// and its frame's motion and presses so far.
@@ -3071,6 +3082,11 @@ fn new_state(
         touch_down: 0,
         tablet_manager: None,
         tablet_seat: None,
+        data_device_manager: None,
+        data_device: None,
+        dnd_offers: super::dnd::offer::Offers::default(),
+        dnd_offer_objects: HashMap::new(),
+        dnd_drag: None,
         tool_on: None,
         tool_buttons: Vec::new(),
         tool_motion: None,
@@ -10264,6 +10280,167 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FeedbackMark> fo
     }
 }
 
+impl State {
+    /// `wl_data_device_manager.get_data_device`: the one data device of our
+    /// seat exists (`registry`).
+    fn data_device_bound(&self) {
+        crate::vlog!("dnd: data device bound");
+    }
+
+    /// Applies the offer commands the data-device events leave: DND-0 only
+    /// ever destroys.
+    fn dnd_apply(&mut self, cmds: Vec<super::dnd::Cmd>) {
+        for cmd in cmds {
+            if let super::dnd::Cmd::DestroyOffer { offer } = cmd
+                && let Some(object) = self.dnd_offer_objects.remove(&offer)
+            {
+                object.destroy();
+            }
+        }
+    }
+
+    fn dnd_destroy(&mut self, offer: super::dnd::OfferId) {
+        let mut out = Vec::new();
+        self.dnd_offers.destroy(offer, &mut out);
+        self.dnd_apply(out);
+    }
+
+    /// The shown window a surface is, if any.
+    fn surface_window(&self, surface: &wl_surface::WlSurface) -> Option<Window> {
+        if let Some(w) = surface.data::<Window>() {
+            return Some(*w);
+        }
+        match surface.data::<Target>() {
+            Some(Target::Content(w) | Target::Header(w) | Target::Shadow(w)) => Some(*w),
+            None => None,
+        }
+    }
+}
+
+impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_data_device::WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::DataOffer { id } => {
+                let offer = super::dnd::OfferId(id.id().protocol_id());
+                state.dnd_offers.introduce(offer);
+                state.dnd_offer_objects.insert(offer, id);
+                // an earlier offer no enter or selection named would leak
+                let mut out = Vec::new();
+                state.dnd_offers.destroy_new(Some(offer), &mut out);
+                state.dnd_apply(out);
+            }
+            wl_data_device::Event::Enter {
+                serial,
+                surface,
+                x: _,
+                y: _,
+                id,
+            } => {
+                let offer = id.map(|o| super::dnd::OfferId(o.id().protocol_id()));
+                // an earlier drag's offer (no leave came) goes first
+                if state.dnd_drag != offer
+                    && let Some(old) = state.dnd_drag.take()
+                {
+                    state.dnd_destroy(old);
+                }
+                let Some(offer) = offer else {
+                    crate::vlog!("dnd: drag entered other surface with no offer");
+                    return;
+                };
+                if !state.dnd_offers.entered(offer, serial) {
+                    return;
+                }
+                state.dnd_drag = Some(offer);
+                let where_ = match state.surface_window(&surface) {
+                    Some(w) => format!("window {w:#x}"),
+                    None => "other surface".to_owned(),
+                };
+                let mimes = state
+                    .dnd_offers
+                    .get(offer)
+                    .map(|o| o.mimes.join(", "))
+                    .unwrap_or_default();
+                crate::vlog!("dnd: drag entered {where_} with types [{mimes}]");
+            }
+            wl_data_device::Event::Leave => {
+                if let Some(offer) = state.dnd_drag.take() {
+                    state.dnd_destroy(offer);
+                }
+                // offers introduced but never named by an enter or selection
+                let mut out = Vec::new();
+                state.dnd_offers.destroy_new(None, &mut out);
+                state.dnd_apply(out);
+                crate::vlog!("dnd: drag left");
+            }
+            wl_data_device::Event::Motion { .. } => {}
+            wl_data_device::Event::Drop => {
+                // no accept was made: the drag is not taken; drop and leave
+                // may both come, and the offer is destroyed once
+                if let Some(offer) = state.dnd_drag.take() {
+                    state.dnd_destroy(offer);
+                }
+            }
+            wl_data_device::Event::Selection { id: Some(id) } => {
+                // the Xwayland clipboard relay owns the clipboard: selection
+                // offers are destroyed at once (CLP-5 may fall back to them)
+                let offer = super::dnd::OfferId(id.id().protocol_id());
+                let mut out = Vec::new();
+                state.dnd_offers.destroy(offer, &mut out);
+                state.dnd_apply(out);
+            }
+            wl_data_device::Event::Selection { id: None } => {}
+            _ => {}
+        }
+    }
+
+    wayland_client::event_created_child!(State, wl_data_device::WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (wl_data_offer::WlDataOffer, ()),
+    ]);
+}
+
+impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
+    fn event(
+        state: &mut Self,
+        offer: &wl_data_offer::WlDataOffer,
+        event: wl_data_offer::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        let id = super::dnd::OfferId(offer.id().protocol_id());
+        match event {
+            wl_data_offer::Event::Offer { mime_type } => state.dnd_offers.mime(id, mime_type),
+            wl_data_offer::Event::SourceActions { source_actions } => {
+                state.dnd_offers.source_actions(id, source_actions.into())
+            }
+            wl_data_offer::Event::Action { dnd_action } => {
+                state.dnd_offers.action(id, dnd_action.into())
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_data_source::WlDataSource, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_data_source::WlDataSource,
+        _: wl_data_source::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        // no wl_data_source is made in DND-0 (a later task wires them)
+    }
+}
+
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore xdg_activation_v1::XdgActivationV1);
 wayland_client::delegate_noop!(State: ignore xdg_positioner::XdgPositioner);
@@ -10276,6 +10453,7 @@ wayland_client::delegate_noop!(State: ignore wp_viewport::WpViewport);
 wayland_client::delegate_noop!(State: ignore wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1);
 wayland_client::delegate_noop!(State: ignore wp_fractional_scale_v1::WpFractionalScaleV1);
 wayland_client::delegate_noop!(State: ignore zwp_tablet_manager_v2::ZwpTabletManagerV2);
+wayland_client::delegate_noop!(State: ignore wl_data_device_manager::WlDataDeviceManager);
 wayland_client::delegate_noop!(State: ignore zwp_tablet_pad_ring_v2::ZwpTabletPadRingV2);
 wayland_client::delegate_noop!(State: ignore zwp_tablet_pad_strip_v2::ZwpTabletPadStripV2);
 

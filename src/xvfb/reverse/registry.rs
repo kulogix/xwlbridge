@@ -75,6 +75,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "zwp_tablet_manager_v2" => {
                     state.tablet_manager = Some(registry.bind(name, 1, qh, ()))
                 }
+                "wl_data_device_manager" => {
+                    state.data_device_manager = Some(registry.bind(name, version.min(3), qh, ()))
+                }
                 _ => {}
             }
             // tablets: a tool's events come only to a client that has a
@@ -84,6 +87,15 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 && let (Some(m), Some(seat)) = (state.tablet_manager.as_ref(), state.seat.as_ref())
             {
                 state.tablet_seat = Some(m.get_tablet_seat(seat, qh, ()));
+            }
+            // the data device too: the seat and the manager may arrive in
+            // either order
+            if state.data_device.is_none()
+                && let (Some(m), Some(seat)) =
+                    (state.data_device_manager.as_ref(), state.seat.as_ref())
+            {
+                state.data_device = Some(m.get_data_device(seat, qh, ()));
+                state.data_device_bound();
             }
         }
     }
