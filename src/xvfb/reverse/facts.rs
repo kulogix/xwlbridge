@@ -6,8 +6,10 @@
 //! (`record fact: ...`), which is how the container test sees that they
 //! arrive.
 
-use super::State;
+use super::{Role, State};
+use crate::xvfb::activation;
 use crate::xvfb::idle;
+use crate::xvfb::winsync::Request;
 use crate::xvfb::wmfacts::{self, Notice, What};
 
 impl State {
@@ -47,6 +49,7 @@ impl State {
                         What::ScreenSaverSuspend { suspend: false } => idle::unsuspend(f.client),
                         What::ClientGone => idle::gone(f.client),
                         What::WarpPointer { .. } | What::XiWarpPointer { .. } => self.warp_fact(&f),
+                        What::SetInputFocus { .. } => self.set_input_focus_fact(&f),
                         _ => {}
                     }
                     self.keyboard_grab_fact(&f);
@@ -54,6 +57,62 @@ impl State {
                 }
             }
         }
+    }
+
+    /// A client moved the X focus with XSetInputFocus (E5): when the target is
+    /// a shown toplevel of the client that has the keyboard on another of its
+    /// windows, ask the desktop to move its keyboard there too, without a
+    /// raise. A focus move to a child, the root, None or another client's
+    /// window stays inside X; a native window's keyboard is never taken.
+    pub(super) fn set_input_focus_fact(&mut self, f: &wmfacts::Fact) {
+        let What::SetInputFocus { focus, .. } = f.what else {
+            return;
+        };
+        let Some(target) = self.windows.get(&focus) else {
+            return;
+        };
+        if target.client != f.client || !matches!(target.role, Role::Toplevel(_)) {
+            return;
+        }
+        let Some(k) = self.keyboard_on else {
+            return;
+        };
+        if k == focus || self.keyboard_away {
+            return;
+        }
+        let Some(on) = self.windows.get(&k) else {
+            return;
+        };
+        if on.client != f.client {
+            return;
+        }
+        // the desktop must have the extension's Focus method
+        if !self.state_synced() || !self.sync.as_ref().is_some_and(|s| s.has("focus")) {
+            return;
+        }
+        let facts = self.activation_facts(f.client);
+        let activation::Do::FocusOnly(now) =
+            activation::decide(&activation::Request::Focus, &facts)
+        else {
+            return;
+        };
+        // the RECORD time is the X server's (the request's own may be
+        // CurrentTime); translate it as A1 does
+        let timestamp = if f.time == 0 {
+            now
+        } else {
+            self.last_input
+                .map_or(now, |input| activation::translate(f.time, input))
+        };
+        if let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::Focus {
+                xid: focus,
+                timestamp,
+            });
+        }
+        crate::log!(
+            "-showwindows: {focus:#x} X focus moved within its client: the desktop follows (timestamp {timestamp})"
+        );
     }
 }
 

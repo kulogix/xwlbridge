@@ -2739,6 +2739,142 @@ mod tests {
         assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"), [w1, w2]);
     }
 
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_lower_of_its_shown_window_is_sent_to_the_desktop() {
+        use crate::xvfb::winsync::Request;
+
+        // E4: XLowerWindow (ConfigureWindow Below without a sibling) of a
+        // window the desktop has above another is a lower request.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let b = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let a = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        sync_features(&mut bed, &["restack"]);
+        // the desktop's order, bottom to top: a is on top of b
+        bed.state.sync.as_mut().unwrap().order = vec![b, a];
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.client
+            .configure_window(a, &ConfigureWindowAux::new().stack_mode(StackMode::BELOW))
+            .unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::Lower { xid: a }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_raise_of_its_shown_window_is_a_raise_if_by_gnomes_rule() {
+        use crate::xvfb::winsync::Request;
+
+        // E4: the app holds the keyboard, so A1 decides RaiseOnly; with
+        // `restack` the bridge sends RaiseIf with the user time translated
+        // through the last input's paired clocks.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let b = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        sync_features(&mut bed, &["restack"]);
+        // the desktop's order, bottom to top: b is on top of a
+        bed.state.sync.as_mut().unwrap().order = vec![a, b];
+        let client = bed.state.windows[&a].client;
+        set_user_time(&bed, a, 5_000);
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: client,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.client
+            .configure_window(a, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::RaiseIf {
+                xid: a,
+                timestamp: 10_000,
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_raise_without_the_restack_feature_keeps_todays_request() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let b = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        sync_features(&mut bed, &["raise"]);
+        bed.state.sync.as_mut().unwrap().order = vec![a, b];
+        let client = bed.state.windows[&a].client;
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: client,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.client
+            .configure_window(a, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::Raise { xid: a }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_sibling_relative_restack_in_the_middle_sends_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        // E4: A above sibling B is still below C, which the desktop has
+        // above A: the restack stays X-internal.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let b = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        let c = bed.window((60, 60, 200, 150), false, &[]);
+        bed.settle();
+        sync_features(&mut bed, &["restack"]);
+        // the desktop's order, bottom to top: A, B, C
+        bed.state.sync.as_mut().unwrap().order = vec![a, b, c];
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.client
+            .configure_window(
+                a,
+                &ConfigureWindowAux::new()
+                    .sibling(b)
+                    .stack_mode(StackMode::ABOVE),
+            )
+            .unwrap();
+        bed.settle();
+        assert_eq!(bed.state.sync.as_ref().unwrap().sent, Vec::<Request>::new());
+    }
+
     #[test]
     fn mutters_globals_put_every_surface_of_a_shown_window_above_the_floor() {
         // GNOME's Xwayland waits on every number below the floor: the registry's gtk_shell1 is all that tells the
@@ -5623,6 +5759,184 @@ mod tests {
         let sa = bed.state.windows[&a].surface.id().protocol_id();
         let sb = bed.state.windows[&b].surface.id().protocol_id();
         (a, b, sa, sb)
+    }
+
+    #[cfg(feature = "gnome")]
+    fn input_focus_fact(client: u32, time: u32, focus: Window) -> crate::xvfb::wmfacts::Fact {
+        crate::xvfb::wmfacts::Fact {
+            client,
+            time,
+            what: crate::xvfb::wmfacts::What::SetInputFocus {
+                focus,
+                revert_to: 2,
+                focus_time: 0,
+            },
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_between_its_own_shown_windows_moves_the_desktop_keyboard() {
+        // E5: the client's X focus goes from its window A to its B while the
+        // desktop's keyboard is on A: one Focus request, at the translated X
+        // time, without a raise or an activation.
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["activate", "focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: client,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::Focus {
+                xid: b,
+                timestamp: 10_500,
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_to_another_clients_window_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, _, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        // a window of another X client (another connection)
+        let other = bed._xvfb.connect();
+        let id = other.generate_id().unwrap();
+        other
+            .create_window(
+                0,
+                id,
+                bed.root,
+                700,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        other.map_window(id).unwrap();
+        bed.settle();
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, id));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "never another client's window"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_without_the_desktop_keyboard_on_the_client_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        // a native window has the keyboard: none of ours does
+        bed.state.keyboard_on = None;
+        bed.state.keyboard_away = true;
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "A1: the app must hold the keyboard"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_to_a_child_subwindow_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, _, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                a,
+                5,
+                5,
+                40,
+                30,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, child));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "a child is X-internal focus"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_without_the_focus_feature_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["activate"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "an old extension: no Focus method"
+        );
     }
 
     #[test]

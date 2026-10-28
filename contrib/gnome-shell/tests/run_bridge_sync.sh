@@ -326,6 +326,18 @@ elif [ "$MODE" = state ]; then
     "$(desk01 xlogo focus) $(desk01 noinput focus)" "1 0"
   cmd raise xeyes
   check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
+  # E4: an X client's lower is carried out by the desktop, and X follows
+  X lower $E; sleep 1
+  check "xeyes lowers itself: the desktop lowers it" "$(order)" "xeyes xlogo"
+  check "... X's stacking follows" "$(xorder)" "xeyes xlogo"
+  # E5: an X client's XSetInputFocus between its own two shown windows moves the desktop's keyboard with it
+  X twowin xftwoa xftwob "$OUT/xf.go" >"$OUT/xftwo.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3
+  cmd raise xftwoa
+  touch "$OUT/xf.go"
+  sleep 1.5
+  check "XSetInputFocus from a client's window A to its own B: the desktop focuses B" \
+    "$(desk01 xftwoa focus) $(desk01 xftwob focus)" "0 1"
   # a client's own write after map is not read (mutter: "we should be the one who set the property")
   X write $L _NET_WM_STATE_ABOVE _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ; sleep 1
   check "xlogo writes ABOVE and MAXIMIZED_* into its property: not above, not maximised" "$(desk xlogo above max)" "False,False"

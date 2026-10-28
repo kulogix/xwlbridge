@@ -71,8 +71,8 @@ const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
-    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'raise', 'above',
-    'demands-attention', 'map-focus',
+    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'focus', 'raise', 'restack',
+    'above', 'demands-attention', 'map-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
@@ -110,7 +110,18 @@ const IFACE_XML = `
       <arg type="s" name="tag" direction="in"/>
       <arg type="u" name="timestamp" direction="in"/>
     </method>
+    <method name="Focus">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="u" name="timestamp" direction="in"/>
+    </method>
     <method name="Raise">
+      <arg type="s" name="tag" direction="in"/>
+    </method>
+    <method name="RaiseIf">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="u" name="timestamp" direction="in"/>
+    </method>
+    <method name="Lower">
       <arg type="s" name="tag" direction="in"/>
     </method>
     <method name="SetAbove">
@@ -945,8 +956,39 @@ export default class XwlbridgeWindows extends Extension {
             win.activate(timestamp);
             return null;
         });
+        add('Focus', (pid, [tag, timestamp]) => {
+            const win = this._find(tag, pid);
+            if (!timestamp)
+                throw new DBusError(ERR_INVALID_ARGS, 'Focus needs the timestamp of the user input it follows');
+            // like Activate, only from the keyboard's own process; unlike Activate, a refusal is not an
+            // activation and does not demand attention
+            const focus = global.display.focus_window;
+            if (focus && focus !== win && focus.get_pid() !== pid)
+                return null;
+            if (focus !== win)
+                win.focus(timestamp);
+            return null;
+        });
         add('Raise', (pid, [tag]) => {
             this._find(tag, pid).raise();
+            return null;
+        });
+        add('RaiseIf', (pid, [tag, timestamp]) => {
+            const win = this._find(tag, pid);
+            const focus = global.display.focus_window;
+            // mutter's X11 ConfigureRequest rule: the keyboard's own process
+            // raises freely; another process only with a user time not older
+            // than the focus window's (wrap-safe, as XSERVER_TIME_IS_BEFORE)
+            if (focus && focus !== win && focus.get_pid() !== pid) {
+                const focusTime = typeof focus.get_user_time === 'function' ? focus.get_user_time() : 0;
+                if (((timestamp - focusTime) | 0) < 0)
+                    return null;
+            }
+            win.raise();
+            return null;
+        });
+        add('Lower', (pid, [tag]) => {
+            this._find(tag, pid).lower();
             return null;
         });
         add('SetAbove', (pid, [tag, above]) => {

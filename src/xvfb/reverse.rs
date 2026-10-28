@@ -9972,17 +9972,35 @@ impl State {
     }
 
     /// The client restacked its own toplevel `w`. A raise over what the
-    /// desktop has above it is a request for the raise gating, and X goes
-    /// back to the desktop's order.
+    /// desktop has above it is a request for the raise gating, and a lower
+    /// below what the desktop has below it is a request to lower it. A
+    /// sibling-relative restack in the middle of the shown windows is
+    /// X-internal: it is no request to the desktop.
     fn x_restacked(&mut self, w: Window) {
-        let Some(sync) = self.sync.as_ref() else {
+        let Some((order, restack)) = self
+            .sync
+            .as_ref()
+            .map(|sync| (sync.order.clone(), sync.has("restack")))
+        else {
             return;
         };
         let Ok(Ok(tree)) = self.x.query_tree(self.root).map(|c| c.reply()) else {
             return;
         };
-        if winsync::raised_over_desktop(w, &sync.order, &tree.children) {
+        let raise = winsync::raised_over_desktop(w, &order, &tree.children)
+            && winsync::at_desktop_top(w, &order, &tree.children);
+        let lower = winsync::lowered_below_desktop(w, &order, &tree.children)
+            && winsync::at_desktop_bottom(w, &order, &tree.children);
+        if raise {
             self.raise_request(w, "raises itself");
+        } else if lower && restack {
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::Lower { xid: w });
+            }
+            crate::vlog!("-showwindows: {w:#x} lowers itself: the desktop is asked to lower it");
+            // X already has it lowered: the desktop's Restacked brings the
+            // order back, without raising it again meanwhile
+            return;
         }
         // back to the desktop's order even when the raise activates the
         // window: the desktop may keep something above it (a keep-above
@@ -10063,6 +10081,39 @@ impl State {
         let facts = self.activation_facts(app);
         let d = activation::decide(&ActRequest::Raise { user_time }, &facts);
         self.apply_activation(w, d, why)
+    }
+
+    /// `w`'s user time as the extension's `RaiseIf` compares it: in
+    /// compositor time, translated through the last input's paired clocks
+    /// as A1 translates an activation's X timestamp. Without a user time
+    /// (or without a pair to translate it with) it is now, which is what
+    /// A1 uses then.
+    fn raise_timestamp(&self, w: Window) -> u32 {
+        let now = monotonic_ms()
+            .or_else(|| self.last_input.map(|i| i.c_ms))
+            .unwrap_or(0);
+        match self.user_time(w) {
+            Some(0) => 0,
+            Some(time) => self
+                .last_input
+                .map_or(now, |input| activation::translate(time, input)),
+            None => now,
+        }
+    }
+
+    /// Tells the desktop to raise `w` without taking the focus: `RaiseIf`
+    /// with its user time when the extension has `restack` (mutter's rule
+    /// against the real focus window, native or not), else the old `Raise`.
+    fn send_raise(&mut self, w: Window) {
+        let timestamp = self.raise_timestamp(w);
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if sync.has("restack") {
+            sync.tell(Request::RaiseIf { xid: w, timestamp });
+        } else {
+            sync.tell(Request::Raise { xid: w });
+        }
     }
 
     /// Uses the tray's GNOME activation token for `w`'s client, if there is
@@ -10240,9 +10291,7 @@ impl State {
                         crate::vlog!("-showwindows: {w:#x} {why}: already focused");
                         return Do::Nothing;
                     }
-                    if let Some(sync) = self.sync.as_mut() {
-                        sync.tell(Request::Raise { xid: w });
-                    }
+                    self.send_raise(w);
                     crate::vlog!("-showwindows: {w:#x} {why}: already focused, raised");
                     return Do::RaiseOnly;
                 }
@@ -10254,13 +10303,13 @@ impl State {
                 Do::Activate(timestamp)
             }
             Do::RaiseOnly => {
-                let Some(sync) = self.sync.as_mut() else {
+                if self.sync.is_none() {
                     crate::vlog!(
                         "-showwindows: {w:#x} {why}: no extension, a raise alone is not carried out"
                     );
                     return Do::Nothing;
-                };
-                sync.tell(Request::Raise { xid: w });
+                }
+                self.send_raise(w);
                 crate::vlog!("-showwindows: {w:#x} {why}: raised");
                 Do::RaiseOnly
             }
