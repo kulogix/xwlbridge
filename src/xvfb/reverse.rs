@@ -2958,20 +2958,36 @@ struct State {
     /// proximity).
     tablet_manager: Option<zwp_tablet_manager_v2::ZwpTabletManagerV2>,
     tablet_seat: Option<zwp_tablet_seat_v2::ZwpTabletSeatV2>,
-    /// wl_data_device_manager and the one data device of our seat (DND-0: the
-    /// foundation only, no drag is accepted, no source made).
+    /// wl_data_device_manager and the one data device of our seat.
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
     /// The drag-and-drop machines (`dnd`): every offer, the Wayland -> X
-    /// drags from D, and the X -> Wayland ones from P (unwired for now).
+    /// drags from D, and the X -> Wayland ones from P.
     dnd: super::dnd::Dnd,
     /// The atoms XDND uses, and the bridge's XDND source window D (InputOnly,
     /// never mapped).
     dnd_atoms: super::dnd::codec::Atoms,
     dnd_window: Window,
+    /// P: the XDND target for an X source's drag that left a shown window
+    /// (InputOnly, override-redirect, unmapped until then).
+    dnd_proxy: Window,
+    /// The bridge's `wl_data_source`s for X -> Wayland drags.
+    dnd_sources: HashMap<super::dnd::SourceId, wl_data_source::WlDataSource>,
+    /// The fds a `wl_data_source.send` gave us, by the machine's key.
+    dnd_sends: HashMap<u64, OwnedFd>,
+    /// The key of the next `wl_data_source.send`.
+    dnd_send_seq: u64,
+    /// Outbound conversions: the engine's read id to the machine's send key.
+    dnd_send_reads: HashMap<u64, u64>,
+    /// The number of the next property an outbound conversion uses.
+    dnd_send_props: u64,
+    /// TARGETS conversions of a probed X source's types, by the engine's id.
+    dnd_fetches: HashMap<u64, (u32, OwnedFd)>,
     /// When D took XdndSelection, from its XFixes owner notify (the time a
     /// conversion or drop names).
     dnd_owned_at: u32,
+    /// When the X source took XdndSelection (an outbound conversion's time).
+    dnd_source_owned_at: u32,
     /// The objects behind the offers the compositor gave us.
     dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
     /// The surface the current drag's `enter` named.
@@ -3225,6 +3241,29 @@ fn new_state(
         0,
         &x11rb::protocol::xproto::CreateWindowAux::new().override_redirect(1),
     )?;
+    // P, the proxy target an X source talks to once its drag leaves its shown
+    // window: XdndAware 5, unmapped at -1,-1 1x1 until then.
+    let dnd_proxy = x.generate_id()?;
+    x.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        dnd_proxy,
+        root,
+        -1,
+        -1,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &x11rb::protocol::xproto::CreateWindowAux::new().override_redirect(1),
+    )?;
+    x.change_property32(
+        PropMode::REPLACE,
+        dnd_proxy,
+        dnd_atoms.aware,
+        AtomEnum::ATOM,
+        &[u32::from(super::dnd::codec::VERSION)],
+    )?;
     // Owner changes of XdndSelection, the drags' and the X sources' hand-offs
     x.xfixes_select_selection_input(
         dnd_window,
@@ -3355,7 +3394,15 @@ fn new_state(
         dnd: super::dnd::Dnd::new(dnd_window, false),
         dnd_atoms,
         dnd_window,
+        dnd_proxy,
+        dnd_sources: HashMap::new(),
+        dnd_sends: HashMap::new(),
+        dnd_send_seq: 0,
+        dnd_send_reads: HashMap::new(),
+        dnd_send_props: 0,
+        dnd_fetches: HashMap::new(),
         dnd_owned_at: 0,
+        dnd_source_owned_at: 0,
         dnd_offer_objects: HashMap::new(),
         dnd_surface: None,
         xsel,
@@ -6009,6 +6056,8 @@ impl State {
             }
             // the X target's answer to a Wayland drag (to D)
             Event::ClientMessage(e) if e.window == self.dnd_window => self.dnd_client_message(e),
+            // an X source's XDND messages to the proxy P
+            Event::ClientMessage(e) if e.window == self.dnd_proxy => self.dnd_proxy_message(e),
             // a client asking the window manager (EWMH / ICCCM requests to the root)
             Event::ClientMessage(e) if e.format == 32 => self.client_message(e),
             // XdndSelection's owner changed: an X source took it from D
@@ -6018,8 +6067,14 @@ impl State {
                 } else {
                     0
                 };
+                self.dnd_source_owned_at = if e.owner != x11rb::NONE && e.owner != self.dnd_window {
+                    e.selection_timestamp
+                } else {
+                    0
+                };
                 let owner = (e.owner != x11rb::NONE).then_some(e.owner);
-                let cmds = self.dnd.selection_owner(owner, None);
+                let held = self.dnd_held();
+                let cmds = self.dnd.selection_owner(owner, held);
                 self.dnd_apply(cmds);
             }
             Event::SelectionRequest(e) if e.owner == self.dnd_window => {
@@ -11415,6 +11470,293 @@ impl State {
         }
     }
 
+    /// The machine's id of a `wl_data_source` object, one of the bridge's
+    /// X -> Wayland drags: the protocol id it has is not the machine's.
+    fn dnd_source_id(&self, object: &wl_data_source::WlDataSource) -> Option<super::dnd::SourceId> {
+        self.dnd_sources
+            .iter()
+            .find(|(_, o)| o.id() == object.id())
+            .map(|(&id, _)| id)
+    }
+
+    /// The button held on a shown window, for an X source taking
+    /// `XdndSelection` (the outbound machine's [`super::dnd::Held`]).
+    fn dnd_held(&self) -> Option<super::dnd::Held> {
+        if self.buttons_down.is_empty() {
+            return None;
+        }
+        let window = self.held_on?;
+        let s = self.windows.get(&window)?;
+        Some(super::dnd::Held {
+            window,
+            origin: s.surface.id().protocol_id(),
+            serial: if s.press_serial != 0 {
+                s.press_serial
+            } else {
+                self.press_serial
+            },
+            touch: self.touch_emulating.is_some() || self.touch_down > 0,
+            self_drag: self.drag.is_some(),
+        })
+    }
+
+    /// The pointer left the window its button went down on: the outbound
+    /// machine maps P (if it is still only armed) and nudges the X pointer so
+    /// the X source talks XDND to it.
+    fn dnd_origin_left(&mut self) {
+        let cmds = self.dnd.left_origin(monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    /// The type names of an X source's `XdndTypeList`.
+    fn dnd_source_types(&self, owner: Window) -> Option<Vec<String>> {
+        let (t, f, v) = self.dnd_prop(
+            owner,
+            self.dnd_atoms.type_list,
+            u32::from(AtomEnum::ATOM),
+            256,
+        )?;
+        let atoms = super::dnd::codec::type_list(t, f, &v)?;
+        Some(self.dnd_atom_names(&atoms))
+    }
+
+    /// The names of `atoms`, as the X server has them.
+    fn dnd_atom_names(&self, atoms: &[u32]) -> Vec<String> {
+        let mut names = Vec::with_capacity(atoms.len());
+        for &a in atoms {
+            if a == 0 {
+                continue;
+            }
+            if let Ok(c) = self.x.get_atom_name(a)
+                && let Ok(r) = c.reply()
+            {
+                names.push(String::from_utf8_lossy(&r.name).into_owned());
+            }
+        }
+        names
+    }
+
+    /// Reads the probed X source's types: its `XdndTypeList`, else a TARGETS
+    /// conversion of `XdndSelection` (the answer comes to
+    /// [`super::dnd::Dnd::types_fetched`]).
+    fn dnd_fetch_types(&mut self, owner: Window, fetch: u32) {
+        if let Some(names) = self.dnd_source_types(owner) {
+            let cmds = self.dnd.types_fetched(fetch, names);
+            self.dnd_apply(cmds);
+            return;
+        }
+        let target = match self.x.intern_atom(false, b"TARGETS") {
+            Ok(c) => c.reply().ok().map(|r| r.atom),
+            Err(e) => {
+                crate::vlog!("dnd: can't intern TARGETS: {e}");
+                None
+            }
+        };
+        let Some(target) = target else {
+            let cmds = self.dnd.types_fetched(fetch, Vec::new());
+            self.dnd_apply(cmds);
+            return;
+        };
+        let Ok((rd, wr)) = std::io::pipe() else {
+            crate::warning!("dnd: can't make a pipe for a TARGETS conversion");
+            let cmds = self.dnd.types_fetched(fetch, Vec::new());
+            self.dnd_apply(cmds);
+            return;
+        };
+        match self.xsel.start_read(
+            &self.x,
+            self.dnd_atoms.selection,
+            target,
+            self.dnd_atoms.type_list,
+            self.dnd_window,
+            self.dnd_owned_at,
+            OwnedFd::from(wr),
+        ) {
+            Ok(id) => {
+                self.dnd_fetches.insert(id.0, (fetch, OwnedFd::from(rd)));
+            }
+            Err(e) => {
+                crate::warning!("dnd: can't ask for the X source's TARGETS: {e}");
+                let cmds = self.dnd.types_fetched(fetch, Vec::new());
+                self.dnd_apply(cmds);
+            }
+        }
+    }
+
+    /// An atom by name, on the bridge's X connection.
+    fn dnd_intern(&self, name: &str) -> Result<u32, AnyError> {
+        let c = self.x.intern_atom(false, name.as_bytes())?;
+        Ok(c.reply()?.atom)
+    }
+
+    /// A fresh property atom for one outbound conversion (several run at
+    /// once for one drop).
+    fn dnd_conversion_property(&mut self) -> Option<u32> {
+        let name = format!("_XWLBRIDGE_DND_SEND_{}", self.dnd_send_props);
+        self.dnd_send_props = self.dnd_send_props.wrapping_add(1);
+        match self.dnd_intern(&name) {
+            Ok(atom) => Some(atom),
+            Err(e) => {
+                crate::warning!("dnd: can't intern {name}: {e}");
+                None
+            }
+        }
+    }
+
+    /// The time an outbound conversion names: when the X source took
+    /// XdndSelection.
+    fn dnd_source_time(&self) -> u32 {
+        if self.dnd_source_owned_at == 0 {
+            x11rb::CURRENT_TIME
+        } else {
+            self.dnd_source_owned_at
+        }
+    }
+
+    /// An outbound conversion ended without a transfer (the target or the
+    /// property could not be made): the machine is told so its drop can
+    /// finish.
+    fn dnd_send_failed(&mut self, send: u64) {
+        let cmds = self.dnd.source_send_done(send, monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    /// `wl_data_source.send`: convert the X source's `XdndSelection` to
+    /// `target` and stream it into the fd the machine kept under `send`.
+    fn dnd_convert(&mut self, target: &str, send: u64) {
+        let Some(fd) = self.dnd_sends.remove(&send) else {
+            crate::warning!("dnd: conversion {send} has no fd");
+            return;
+        };
+        let target = match self.dnd_intern(target) {
+            Ok(atom) => atom,
+            Err(e) => {
+                crate::warning!("dnd: can't intern a conversion target: {e}");
+                drop(fd);
+                self.dnd_send_failed(send);
+                return;
+            }
+        };
+        let Some(property) = self.dnd_conversion_property() else {
+            drop(fd);
+            self.dnd_send_failed(send);
+            return;
+        };
+        match self.xsel.start_read(
+            &self.x,
+            self.dnd_atoms.selection,
+            target,
+            property,
+            self.dnd_proxy,
+            self.dnd_source_time(),
+            fd,
+        ) {
+            Ok(id) => {
+                self.dnd_send_reads.insert(id.0, send);
+            }
+            Err(e) => {
+                crate::warning!("dnd: can't convert XdndSelection: {e}");
+                self.dnd_send_failed(send);
+            }
+        }
+    }
+
+    /// `Cmd::ConvertDelete`: the source deletes a move's data; its
+    /// SelectionNotify is only consumed (no transfer).
+    fn dnd_convert_delete(&mut self) {
+        let target = match self.dnd_intern("DELETE") {
+            Ok(atom) => atom,
+            Err(e) => {
+                crate::warning!("dnd: can't intern DELETE: {e}");
+                return;
+            }
+        };
+        let Some(property) = self.dnd_conversion_property() else {
+            return;
+        };
+        if let Err(e) = self.x.convert_selection(
+            self.dnd_proxy,
+            self.dnd_atoms.selection,
+            target,
+            property,
+            self.dnd_source_time(),
+        ) {
+            crate::warning!("dnd: can't convert XdndSelection to DELETE: {e}");
+        }
+    }
+
+    /// A TARGETS conversion of a probed X source's types ended.
+    fn dnd_fetch_done(&mut self, id: u64, result: Result<(), AnyError>) {
+        let Some((fetch, rd)) = self.dnd_fetches.remove(&id) else {
+            return;
+        };
+        let mut names = Vec::new();
+        if result.is_ok() {
+            use std::io::Read as _;
+            let mut bytes = Vec::new();
+            let mut file = std::fs::File::from(rd);
+            if let Err(e) = file.read_to_end(&mut bytes) {
+                crate::vlog!("dnd: can't read an X source's TARGETS: {e}");
+            }
+            let atoms: Vec<u32> = bytes
+                .chunks_exact(4)
+                .map(|b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]))
+                .collect();
+            names = self.dnd_atom_names(&atoms);
+        }
+        let cmds = self.dnd.types_fetched(fetch, names);
+        self.dnd_apply(cmds);
+    }
+
+    /// `XdndEnter`, `XdndPosition`, `XdndLeave` and `XdndDrop` to P from an X
+    /// source.
+    fn dnd_proxy_message(&mut self, e: ClientMessageEvent) {
+        use super::dnd::codec::{Message, Xdnd};
+        let m = Message {
+            window: e.window,
+            type_: e.type_,
+            format: e.format,
+            data: e.data.as_data32(),
+        };
+        match Xdnd::decode(&self.dnd_atoms, &m) {
+            Some(Xdnd::Enter {
+                source,
+                version,
+                more_types,
+                types,
+            }) => {
+                let atoms = if more_types {
+                    self.dnd_prop(
+                        source,
+                        self.dnd_atoms.type_list,
+                        u32::from(AtomEnum::ATOM),
+                        256,
+                    )
+                    .and_then(|(t, f, v)| super::dnd::codec::type_list(t, f, &v))
+                    .unwrap_or_default()
+                } else {
+                    types.into_iter().filter(|&a| a != 0).collect()
+                };
+                let names = self.dnd_atom_names(&atoms);
+                let cmds = self.dnd.p_enter(source, version, names);
+                self.dnd_apply(cmds);
+            }
+            Some(Xdnd::Position { source, .. }) => {
+                let cmds = self.dnd.p_position(source, monotonic_millis());
+                self.dnd_apply(cmds);
+            }
+            Some(Xdnd::Leave { source }) => {
+                let cmds = self.dnd.p_leave(source, monotonic_millis());
+                self.dnd_apply(cmds);
+            }
+            Some(Xdnd::Drop { source, .. }) => {
+                let cmds = self.dnd.p_drop(source, monotonic_millis());
+                self.dnd_apply(cmds);
+            }
+            _ => {}
+        }
+    }
+
     /// Applies the machines' commands, in order.
     #[allow(clippy::disallowed_methods)] // the guarded sender (wire::text)
     fn dnd_apply(&mut self, cmds: Vec<super::dnd::Cmd>) {
@@ -11509,6 +11851,107 @@ impl State {
                         crate::warning!("dnd: can't take XdndSelection: {e}");
                     }
                 }
+                Cmd::CreateSource {
+                    source,
+                    mimes,
+                    actions,
+                } => {
+                    let Some(manager) = self.data_device_manager.as_ref() else {
+                        crate::warning!("dnd: no wl_data_device_manager for an X source");
+                        return;
+                    };
+                    let object = manager.create_data_source(&self.qh, ());
+                    for mime in mimes {
+                        match wire::ident(&mime, wire::OFFER) {
+                            Some(m) => object.offer(m.to_owned()),
+                            None => crate::vlog!("dnd: X type {mime:?} cannot be offered"),
+                        }
+                    }
+                    use wl_data_device_manager::DndAction;
+                    object.set_actions(DndAction::from_bits_retain(actions));
+                    self.dnd_sources.insert(source, object);
+                }
+                Cmd::StartDrag {
+                    source,
+                    origin,
+                    serial,
+                } => {
+                    let Some(object) = self.dnd_sources.get(&source) else {
+                        crate::warning!("dnd: start_drag of unknown source {}", source.0);
+                        return;
+                    };
+                    let surface = self
+                        .windows
+                        .values()
+                        .find(|s| s.surface.id().protocol_id() == origin)
+                        .map(|s| s.surface.clone());
+                    let Some(surface) = surface else {
+                        crate::warning!("dnd: start_drag from unknown surface {origin}");
+                        return;
+                    };
+                    let Some(device) = self.data_device.as_ref() else {
+                        crate::warning!("dnd: no wl_data_device for start_drag");
+                        return;
+                    };
+                    device.start_drag(Some(object), &surface, None, serial);
+                }
+                Cmd::DestroySource { source } => {
+                    if let Some(object) = self.dnd_sources.remove(&source) {
+                        object.destroy();
+                    }
+                }
+                Cmd::MapProxy => {
+                    let _ = self.x.configure_window(
+                        self.dnd_proxy,
+                        &ConfigureWindowAux::new()
+                            .x(0)
+                            .y(0)
+                            .width(u32::from(self.screen.0))
+                            .height(u32::from(self.screen.1))
+                            .stack_mode(StackMode::ABOVE),
+                    );
+                    let _ = self.x.map_window(self.dnd_proxy);
+                }
+                Cmd::UnmapProxy => {
+                    let _ = self.x.unmap_window(self.dnd_proxy);
+                }
+                Cmd::SendStatus {
+                    to,
+                    version,
+                    accept,
+                    action,
+                } => self.dnd_send(
+                    to,
+                    Xdnd::Status {
+                        target: self.dnd_proxy,
+                        accept,
+                        want_position: true,
+                        rect: super::dnd::codec::Rect::default(),
+                        action,
+                    }
+                    .encode(&self.dnd_atoms, to, version),
+                ),
+                Cmd::SendFinished {
+                    to,
+                    version,
+                    accepted,
+                    action,
+                } => self.dnd_send(
+                    to,
+                    Xdnd::Finished {
+                        target: self.dnd_proxy,
+                        accepted,
+                        action,
+                    }
+                    .encode(&self.dnd_atoms, to, version),
+                ),
+                Cmd::FetchTypes { owner, fetch } => self.dnd_fetch_types(owner, fetch),
+                Cmd::Convert { target, send } => {
+                    self.dnd_convert(&target, send);
+                }
+                Cmd::ConvertDelete => {
+                    self.dnd_convert_delete();
+                }
                 Cmd::SendEnter { to, types } => self.dnd_send_enter(to, &types),
                 Cmd::SendPosition {
                     to,
@@ -11568,8 +12011,6 @@ impl State {
                     }
                 }
                 Cmd::ReleaseButtons => self.release_buttons(),
-                // the X -> Wayland direction is a later task (D7)
-                other => crate::vlog!("dnd: command not wired yet: {other:?}"),
             }
         }
     }
@@ -11892,8 +12333,20 @@ impl State {
     /// `XdndFinished` waited for it).
     fn xsel_done(&mut self, done: Vec<super::xsel::Done>) {
         for d in done {
-            let super::xsel::Done::Write(super::xsel::WriteId(id), result) = d else {
-                continue;
+            let id = d.id();
+            let result = match d {
+                super::xsel::Done::Read(_, result) => {
+                    if self.dnd_fetches.contains_key(&id) {
+                        self.dnd_fetch_done(id, result);
+                    } else if let Some(send) = self.dnd_send_reads.remove(&id) {
+                        if let Err(e) = &result {
+                            crate::vlog!("dnd: an X -> Wayland conversion ended: {e:?}");
+                        }
+                        self.dnd_send_failed(send);
+                    }
+                    continue;
+                }
+                super::xsel::Done::Write(_, result) => result,
             };
             if result.is_err() {
                 crate::vlog!("dnd: a conversion of XdndSelection ended: {result:?}");
@@ -11997,14 +12450,53 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
 
 impl Dispatch<wl_data_source::WlDataSource, ()> for State {
     fn event(
-        _: &mut Self,
-        _: &wl_data_source::WlDataSource,
-        _: wl_data_source::Event,
+        state: &mut Self,
+        source: &wl_data_source::WlDataSource,
+        event: wl_data_source::Event,
         _: &(),
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
-        // no wl_data_source is made in D5 (a later task wires them)
+        let Some(id) = state.dnd_source_id(source) else {
+            crate::vlog!(
+                "dnd: event {:?} of an unknown wl_data_source {}",
+                event,
+                source.id().protocol_id()
+            );
+            return;
+        };
+        match event {
+            wl_data_source::Event::Target { mime_type } => {
+                let cmds = state.dnd.source_target(id, mime_type.as_deref());
+                state.dnd_apply(cmds);
+            }
+            wl_data_source::Event::Send { mime_type, fd } => {
+                let send = state.dnd_send_seq;
+                state.dnd_send_seq += 1;
+                let (started, cmds) = state.dnd.source_send(id, &mime_type, send);
+                if started {
+                    state.dnd_sends.insert(send, fd);
+                }
+                state.dnd_apply(cmds);
+            }
+            wl_data_source::Event::Cancelled => {
+                let cmds = state.dnd.source_cancelled(id, monotonic_millis());
+                state.dnd_apply(cmds);
+            }
+            wl_data_source::Event::DndDropPerformed => {
+                let cmds = state.dnd.source_drop_performed(id, monotonic_millis());
+                state.dnd_apply(cmds);
+            }
+            wl_data_source::Event::DndFinished => {
+                let cmds = state.dnd.source_finished(id, monotonic_millis());
+                state.dnd_apply(cmds);
+            }
+            wl_data_source::Event::Action { dnd_action } => {
+                let cmds = state.dnd.source_action(id, dnd_action.into());
+                state.dnd_apply(cmds);
+            }
+            _ => {}
+        }
     }
 }
 

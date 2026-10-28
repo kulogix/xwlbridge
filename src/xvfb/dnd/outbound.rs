@@ -172,6 +172,9 @@ struct Drag {
     has_target: bool,
     /// The source's last `action`.
     action: u32,
+    /// The caller's keys of the conversions it started and that have not
+    /// finished yet: the X source is told the drop's end only after them.
+    sends: Vec<u64>,
     source_live: bool,
     released: bool,
     /// Dropped: `dnd_drop_performed`, or a drop on one of the bridge's
@@ -264,6 +267,13 @@ impl Outbound {
     /// must not release them, the drag does when it ends.
     pub fn holds_buttons(&self) -> bool {
         matches!(&self.phase, Phase::Drag(d) if !d.released)
+    }
+
+    /// A `wl_pointer.leave` while the probe is out (P is mapped and the X
+    /// source has not answered yet) must not release the X buttons either:
+    /// the Wayland drag starts from the answer.
+    pub fn leave_keeps_buttons(&self) -> bool {
+        self.holds_buttons() || matches!(&self.phase, Phase::Probing { .. })
     }
 
     /// The X pointer is parked on P: the compositor's drag is over another
@@ -481,6 +491,7 @@ impl Outbound {
             parked: None,
             has_target: false,
             action: NONE,
+            sends: Vec::new(),
             source_live: true,
             released: false,
             dropped: false,
@@ -676,11 +687,29 @@ impl Outbound {
         let Some(d) = self.live(source) else {
             return false;
         };
+        d.sends.push(send);
         out.push(Cmd::Convert {
             target: x_target(&d.names, mime).to_owned(),
             send,
         });
         true
+    }
+
+    /// The conversion of the source's `send` is over (its data went into the
+    /// fd, or it failed): when it was the last one, what the Wayland target
+    /// did is answered to the X source.
+    pub fn source_send_done(&mut self, send: u64, now: Millis, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(pos) = d.sends.iter().position(|s| *s == send) else {
+            return;
+        };
+        d.sends.remove(pos);
+        let done = d.sends.is_empty();
+        if done {
+            self.conclude(now, out);
+        }
     }
 
     /// `wl_data_source.dnd_drop_performed`.
@@ -972,26 +1001,31 @@ impl Outbound {
                 d.x_answered = true;
             } else if let Some(outcome) = d.outcome {
                 if let Some(xs) = d.x_dropped {
-                    match outcome {
-                        Outcome::Finished(a) => {
-                            if a == MOVE {
-                                out.push(Cmd::ConvertDelete);
+                    // the Wayland target's conversions run first: the X
+                    // source hears how the drop ended only once they are
+                    // all done
+                    if d.sends.is_empty() {
+                        match outcome {
+                            Outcome::Finished(a) => {
+                                if a == MOVE {
+                                    out.push(Cmd::ConvertDelete);
+                                }
+                                out.push(Cmd::SendFinished {
+                                    to: xs.source,
+                                    version: xs.version,
+                                    accepted: true,
+                                    action: to_x(a),
+                                });
                             }
-                            out.push(Cmd::SendFinished {
+                            Outcome::Cancelled => out.push(Cmd::SendFinished {
                                 to: xs.source,
                                 version: xs.version,
-                                accepted: true,
-                                action: to_x(a),
-                            });
+                                accepted: false,
+                                action: XAction::None,
+                            }),
                         }
-                        Outcome::Cancelled => out.push(Cmd::SendFinished {
-                            to: xs.source,
-                            version: xs.version,
-                            accepted: false,
-                            action: XAction::None,
-                        }),
+                        d.x_answered = true;
                     }
-                    d.x_answered = true;
                 } else if d.owed_until.is_none() {
                     d.owed_until = Some(now + X_DROP_WAIT);
                 }

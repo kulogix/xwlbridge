@@ -556,6 +556,14 @@ impl Dnd {
         (started, out)
     }
 
+    /// The conversion of the source's `send` ended (the outbound counterpart
+    /// of [`Dnd::transfer_done`]).
+    pub fn source_send_done(&mut self, send: u64, now: Millis) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.source_send_done(send, now, &mut out);
+        out
+    }
+
     /// `wl_data_source.dnd_drop_performed`.
     pub fn source_drop_performed(&mut self, source: SourceId, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
@@ -671,6 +679,11 @@ impl Dnd {
     /// See [`outbound::Outbound::holds_buttons`].
     pub fn holds_buttons(&self) -> bool {
         self.outbound.holds_buttons()
+    }
+
+    /// See [`outbound::Outbound::leave_keeps_buttons`].
+    pub fn leave_keeps_buttons(&self) -> bool {
+        self.outbound.leave_keeps_buttons()
     }
 
     /// See [`outbound::Outbound::parks_pointer`].
