@@ -22,6 +22,7 @@ jobs:
       # or a private session bus use Xvfb and dbus-daemon (skipped without them)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends
           pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev xvfb dbus-daemon
+          libcairo2 libpango-1.0-0 libpangocairo-1.0-0 fonts-dejavu-core
       # the toolchain pinned in rust-toolchain.toml, with clippy and rustfmt
       - run: rustup toolchain install
       - run: cargo fmt --check
@@ -31,7 +32,7 @@ jobs:
       - run: cargo test --features gnome,xvfb
       - run: cargo build --release --features gnome,xvfb
       # exhaustive proofs that a debug build skips (they take minutes unoptimised)
-      - run: cargo test --release --features gnome,xvfb -- --ignored no_event_order_of_two_x_drags_one_in_the_others_tail_makes_a_wrong_request
+      - run: cargo test --release --features gnome,xvfb -- no_event_order_of_two_x_drags_one_in_the_others_tail_makes_a_wrong_request
       - run: target/release/xwlbridge -version
 
   scripts:
