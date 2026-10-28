@@ -172,6 +172,51 @@ pub fn serial_newer(a: u32, b: u32) -> bool {
     (a.wrapping_sub(b) as i32) > 0
 }
 
+/// The managed shown toplevels in management order: appended when a window
+/// is shown, removed when it is hidden or destroyed. A window shown again is
+/// managed afresh and goes to the end, as mutter lists it (`_NET_CLIENT_LIST`
+/// in management order).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ClientList {
+    windows: Vec<Xid>,
+}
+
+impl ClientList {
+    pub fn new() -> ClientList {
+        ClientList::default()
+    }
+
+    /// `xid` is shown and managed: it goes to the end if it is not in the
+    /// list already.
+    pub fn shown(&mut self, xid: Xid) {
+        if !self.windows.contains(&xid) {
+            self.windows.push(xid);
+        }
+    }
+
+    /// `xid` is no longer shown (hidden, withdrawn or destroyed).
+    pub fn gone(&mut self, xid: Xid) -> bool {
+        let before = self.windows.len();
+        self.windows.retain(|w| *w != xid);
+        before != self.windows.len()
+    }
+
+    #[allow(dead_code)] // the list's maintenance is tested on its own too
+    pub fn contains(&self, xid: Xid) -> bool {
+        self.windows.contains(&xid)
+    }
+
+    /// The windows in management order.
+    pub fn as_slice(&self) -> &[Xid] {
+        &self.windows
+    }
+
+    #[allow(dead_code)] // the list's maintenance is tested on its own too
+    pub fn is_empty(&self) -> bool {
+        self.windows.is_empty()
+    }
+}
+
 /// How long after a user-initiated desktop change the desktop stays
 /// authoritative over the X client's own moves of that window (as it is for
 /// the whole of the user's grab): an X move then is put back rather than
@@ -1146,18 +1191,20 @@ impl Reach {
     /// reach. `Changed` and `GetState`'s snapshot (`State`) have both: their
     /// state bits (window state: the snapshot is the desktop's first report
     /// of a window it had not reported, `StateStamps::snapshot`) and their
-    /// rectangles (geometry: a resync). A MoveResize's reply (`Applied`) and
-    /// the stacking order (`Restacked`) are geometry. The rest (the
-    /// extension coming and going, monitors, the work area, a failed
-    /// request, a window gone) decides the reach itself, or is handled on
-    /// its own terms: always taken.
+    /// rectangles (geometry: a resync). A MoveResize's reply (`Applied`) is
+    /// geometry. The stacking order (`Restacked`, `Stacking`) is always
+    /// taken: `_NET_CLIENT_LIST_STACKING` follows the desktop even while X
+    /// positions do not (only X's own restacking waits for the layout). The
+    /// rest (the extension coming and going, monitors, the work area, a
+    /// failed request, a window gone) decides the reach itself, or is
+    /// handled on its own terms: always taken.
     pub fn takes(self, e: &Event) -> Parts {
         match e {
             Event::Changed { .. } | Event::State(..) => Parts {
                 state: self.state,
                 geometry: self.geometry,
             },
-            Event::Applied { .. } | Event::Restacked(..) => Parts {
+            Event::Applied { .. } => Parts {
                 state: false,
                 geometry: self.geometry,
             },
@@ -1168,7 +1215,9 @@ impl Reach {
             | Event::MonitorsFailed
             | Event::WindowGone(_)
             | Event::Monitors(_)
-            | Event::WorkArea(_) => Parts {
+            | Event::WorkArea(_)
+            | Event::Restacked(..)
+            | Event::Stacking(..) => Parts {
                 state: true,
                 geometry: true,
             },
@@ -1636,6 +1685,9 @@ pub enum Event {
     },
     /// Our display's windows, bottom to top, and the order stamp.
     Restacked(Vec<Xid>, u32),
+    /// Our display's windows in the desktop's true stacking order (hidden
+    /// windows at their real position, not first), and the order stamp.
+    Stacking(Vec<Xid>, u32),
     /// The monitors or work areas changed (and the order stamp: the reports
     /// after it are in the new layout, `LayoutGate`).
     MonitorsChanged(u32),
@@ -1713,7 +1765,8 @@ pub mod bus {
 ///   `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags,
 ///   u serial)` (coalesced, one per window per main-loop turn, only when
 ///   something differs; the serial is one counter for all), `Restacked(as
-///   tags)` (bottom to top), `MonitorsChanged()`, `WindowGone(s tag)`;
+///   tags)` (bottom to top), `Stacking(as tags)` (the true order, hidden
+///   windows at their real position), `MonitorsChanged()`, `WindowGone(s tag)`;
 /// - errors: `org.xwlbridge.Windows1.Error.NoSuchWindow` for a tag that is
 ///   not a window of the caller's process.
 #[cfg(feature = "gnome")]
@@ -2286,6 +2339,14 @@ pub mod bus {
             "Restacked" => Some(restacked_event(
                 display,
                 body.deserialize::<Vec<String>>().ok()?,
+                stamp,
+            )),
+            "Stacking" => Some(Event::Stacking(
+                body.deserialize::<Vec<String>>()
+                    .ok()?
+                    .iter()
+                    .filter_map(|t| tag_window(t, display))
+                    .collect(),
                 stamp,
             )),
             "MonitorsChanged" => Some(Event::MonitorsChanged(stamp)),
@@ -3833,6 +3894,28 @@ mod tests {
         assert_eq!(send_due(None, Some(t), ms(t, 40)), Due::Now);
     }
 
+    #[test]
+    fn the_client_list_keeps_management_order_and_a_reshown_window_goes_last() {
+        // W12: _NET_CLIENT_LIST is mutter's management order, not stacking
+        let mut l = ClientList::new();
+        assert!(l.is_empty());
+        l.shown(10);
+        l.shown(20);
+        l.shown(30);
+        assert_eq!(l.as_slice(), &[10, 20, 30]);
+        // showing one already managed changes nothing
+        l.shown(20);
+        assert_eq!(l.as_slice(), &[10, 20, 30]);
+        // hiding removes it; a re-show manages it afresh at the end
+        assert!(l.gone(20));
+        assert!(!l.gone(20), "already gone");
+        assert_eq!(l.as_slice(), &[10, 30]);
+        l.shown(20);
+        assert_eq!(l.as_slice(), &[10, 30, 20]);
+        assert!(l.contains(30));
+        assert!(!l.contains(40));
+    }
+
     /// Applies `restack_plan`'s operations to a whole X stack.
     fn restacked(stack: &[Xid], ops: &[(Xid, Stack)]) -> Vec<Xid> {
         let mut s = stack.to_vec();
@@ -4127,6 +4210,7 @@ mod tests {
                 wire: 8,
             },
             Event::Restacked(vec![XID], 9),
+            Event::Stacking(vec![XID], 9),
             Event::MonitorsChanged(11),
             Event::MonitorsFailed,
             Event::WindowGone(XID),
@@ -4190,7 +4274,7 @@ mod tests {
                     );
                 }
                 // X positions are not the desktop's: nothing to apply
-                Event::Applied { .. } | Event::Restacked(..) => {
+                Event::Applied { .. } => {
                     assert_eq!(
                         u,
                         Parts {
@@ -4208,7 +4292,8 @@ mod tests {
                         "{e:?}"
                     );
                 }
-                // the reach's own inputs, and what is handled on its own terms
+                // the reach's own inputs, and what is handled on its own
+                // terms (the client lists' order does not need the layout)
                 _ => assert!(u == both && f == both && none == both, "{e:?}"),
             }
         }
@@ -4424,6 +4509,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <signal name="Changed"><arg type="s"/><arg type="(iiii)"/><arg type="i"/><arg type="i"/>
   <arg type="u"/><arg type="u"/></signal>
  <signal name="Restacked"><arg type="as"/></signal>
+ <signal name="Stacking"><arg type="as"/></signal>
  <signal name="MonitorsChanged"/>
  <signal name="WindowGone"><arg type="s"/></signal>
 </interface></node>`;
@@ -4507,6 +4593,7 @@ const test = {
         e('Changed', '(s(iiii)iiuu)', ['xwlbridge:6:0x400001', [1, 1, 1, 1], 0, 0, 0, 102]);
         e('Changed', '(s(iiii)iiuu)', [MINE, [50, 60, 300, 200], 1, -1, 1, 103]);
         e('Restacked', '(as)', [['xwlbridge:5:0x1', 'xwlbridge:6:0x2', 'xwlbridge:5:0x3']]);
+        e('Stacking', '(as)', [['xwlbridge:5:0x3', 'xwlbridge:6:0x4', 'xwlbridge:5:0x1']]);
         e('MonitorsChanged', null, null);
         e('WindowGone', '(s)', [MINE]);
         inv.return_value(null);
@@ -4670,6 +4757,7 @@ new GLib.MainLoop(null, false).run();
                 wire: 0,
             },
             Event::Restacked(o, _) => Event::Restacked(o, 0),
+            Event::Stacking(o, _) => Event::Stacking(o, 0),
             Event::State(s, _) => Event::State(s, 0),
             Event::MonitorsChanged(_) => Event::MonitorsChanged(0),
             e => e,
@@ -4871,14 +4959,13 @@ new GLib.MainLoop(null, false).run();
             .filter_map(|e| match e {
                 Event::Changed { wire, .. }
                 | Event::Restacked(_, wire)
+                | Event::Stacking(_, wire)
                 | Event::MonitorsChanged(wire) => Some(*wire),
                 _ => None,
             })
             .collect();
         assert!(
-            stamps.len() == 3
-                && serial_newer(stamps[1], stamps[0])
-                && serial_newer(stamps[2], stamps[1]),
+            stamps.len() == 4 && stamps.windows(2).all(|w| serial_newer(w[1], w[0])),
             "stamps in the extension's order: {stamps:?}"
         );
         assert_eq!(
@@ -4894,6 +4981,7 @@ new GLib.MainLoop(null, false).run();
                     wire: 0,
                 },
                 Event::Restacked(vec![1, 3], 0),
+                Event::Stacking(vec![3, 1], 0),
                 Event::MonitorsChanged(0),
                 Event::WindowGone(mine),
             ],

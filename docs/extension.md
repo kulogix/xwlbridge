@@ -93,7 +93,10 @@ While the extension is there:
   position (`SetInitialPosition`); other windows are placed by GNOME and the X window follows.
 - **Stacking.** GNOME is the only stacking authority: X's stacking order of the shown windows follows
   `Restacked`, which lists the windows that are not showing (minimised, on another workspace) at the bottom:
-  they stay mapped in X, and must not take the pointer of a window above them on the desktop. The window the
+  they stay mapped in X, and must not take the pointer of a window above them on the desktop. `Stacking` carries
+  the same windows in GNOME's true stack, hidden ones included at their real position, for the root's
+  `_NET_CLIENT_LIST_STACKING` (with an extension that has no `stacking` feature that list uses `Restacked`'s
+  order, hidden windows first). The window the
   desktop's pointer enters is also raised in X right away (as in 0.1.2), since the desktop's order arrives a
   little later over D-Bus. An app's raise (XRaiseWindow, seen as its window going over windows the desktop has above it) or
   `_NET_ACTIVE_WINDOW` request activates the window when the app had input (a key or button press on one of its
@@ -189,7 +192,7 @@ rectangle.
 | method | |
 |---|---|
 | `Version() -> u` | API version: 1 |
-| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `activate`, `raise`, `above`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `pointer`; empty on a mutter without window tags |
+| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `activate`, `raise`, `above`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `pointer`; empty on a mutter without window tags |
 | `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)` | Moves and resizes. `w` or `h` 0 keeps the size. Flags: 1 = clamp into the work area of the monitor the rectangle is (mostly) on (shrinking it to fit; a rectangle that is exactly a monitor is left alone), 2 = user-initiated (mutter's user-action constraints). Returns the rectangle applied: a move is applied at once and the reply is mutter's result; a new size waits for the app to draw it, so the reply is the rectangle asked for after the clamp, and `Changed` carries the final one. A maximized or fullscreen window is not changed; the reply is its rectangle. |
 | `SetInitialPosition(s tag, i x, i y)` | Where the window opens. Before the window exists it waits (up to 60 s) and is applied when GNOME first shows it, after GNOME's own placement and before the first frame is drawn, so the window appears there without a jump. For a window already shown, it moves it now. |
 | `Activate(s tag, u timestamp)` | Raises, focuses and switches to the window's workspace, if the keyboard is on no window or on one of the caller's; otherwise the window demands attention. `timestamp` is compositor time in ms (the time of the input event that led to it, e.g. a `wl_pointer`/`wl_keyboard` event); 0 is refused (`InvalidArgs`). GNOME's focus-stealing prevention applies to old timestamps. |
@@ -207,6 +210,7 @@ rectangle.
 |---|---|
 | `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags, u serial)` | The window moved, was resized or changed state. Flags: 1 = a user grab (interactive move or resize) is active on it, 2 minimized, 4 maximized, 8 fullscreen, 16 above, 32 focused. Changes are coalesced (one per window per main-loop turn, only when something differs); `serial` grows with every `Changed`. Sent from the first show on. |
 | `Restacked(as tags)` | The stacking order of the caller's windows changed (bottom to top; windows that are not showing - minimised, on another workspace - first). |
+| `Stacking(as tags)` | The caller's windows in GNOME's true stacking order, bottom to top, hidden windows at their real position (the root's `_NET_CLIENT_LIST_STACKING`). |
 | `MonitorsChanged()` | Monitors or work areas changed: call `GetMonitors`. It comes before the `Changed` of the windows the change moved (the same main-loop turn's signals), so a `Changed` after it is in the new layout. |
 | `WindowGone(s tag)` | The window was closed or lost its tag. |
 

@@ -274,7 +274,7 @@ Report vulnerabilities privately through GitHub's private vulnerability reportin
 - X clients never see the local user's input (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work.
 - Stock engines do not follow GNOME's pointer position.
 - Characters outside the current keyboard layout are not typed.
-- GNOME's windows are not X windows: wmctrl and `xdotool search` find nothing.
+- GNOME's Wayland windows are not X windows: wmctrl and `xdotool search` see only the windows `-showwindows` shows (through `_NET_CLIENT_LIST`), never native Wayland ones.
 - Xvnc gets one RandR output per monitor; Xvfb has a fixed screen and one output for the whole desktop.
 - Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock.
 - A restart of the bridge ends every X client on its display.
