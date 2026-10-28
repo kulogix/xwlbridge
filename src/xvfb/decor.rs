@@ -670,16 +670,24 @@ unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, St
 impl Painter {
     /// Loads cairo/pango and picks the Adwaita metrics.
     pub fn load(dark: bool) -> Result<Painter, String> {
-        // SAFETY: the libraries are opened for the whole life of `Painter`
-        // (declared after them in the struct, so they are dropped last), and
-        // every use below goes through the function pointers resolved here.
+        // SAFETY: the libraries are opened with RTLD_NODELETE, so they stay
+        // mapped for the life of the process: GLib, pango and fontconfig are
+        // not safe to unload (they leave thread-exit destructors and caches
+        // that point into their code; on Ubuntu 24.04's pango 1.52 a thread
+        // exiting after a Painter was dropped jumped into unmapped code).
+        // Every use below goes through the function pointers resolved here.
         unsafe {
-            let cairo = libloading::Library::new("libcairo.so.2")
-                .map_err(|e| format!("libcairo.so.2: {e}"))?;
-            let pango = libloading::Library::new("libpangocairo-1.0.so.0")
-                .map_err(|e| format!("libpangocairo-1.0.so.0: {e}"))?;
-            let gobject = libloading::Library::new("libgobject-2.0.so.0")
-                .map_err(|e| format!("libgobject-2.0.so.0: {e}"))?;
+            let open = |name: &str| -> Result<libloading::Library, String> {
+                libloading::os::unix::Library::open(
+                    Some(name),
+                    libc::RTLD_NOW | libc::RTLD_LOCAL | libc::RTLD_NODELETE,
+                )
+                .map(libloading::Library::from)
+                .map_err(|e| format!("{name}: {e}"))
+            };
+            let cairo = open("libcairo.so.2")?;
+            let pango = open("libpangocairo-1.0.so.0")?;
+            let gobject = open("libgobject-2.0.so.0")?;
             Ok(Painter {
                 metrics: Metrics::adwaita(50, dark),
                 dark,
