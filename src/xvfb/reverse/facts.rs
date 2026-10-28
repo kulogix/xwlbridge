@@ -1,8 +1,10 @@
 //! The facts the RECORD thread reads from what clients ask of the window
 //! manager (see `wmfacts`), taken in by the reverse loop when their eventfd
-//! wakes it. Screensaver suspends become GNOME idle inhibitors (`idle`); the
-//! rest are logged with `-verbose` (`record fact: ...`), which is how the
-//! container test sees that they arrive.
+//! wakes it. Screensaver suspends become GNOME idle inhibitors (`idle`); an
+//! active keyboard grab a shown window is granted makes a keyboard-shortcuts
+//! inhibitor on its surface (`grabs`); the rest are logged with `-verbose`
+//! (`record fact: ...`), which is how the container test sees that they
+//! arrive.
 
 use super::State;
 use crate::xvfb::idle;
@@ -13,10 +15,15 @@ impl State {
     pub(super) fn wm_facts(&mut self) {
         for n in wmfacts::drain() {
             match n {
-                Notice::Started => crate::vlog!(
-                    "-showwindows: record facts: following the clients' grabs, warps, drag-and-drop messages, \
-                     cursor hiding and screen-saver requests"
-                ),
+                Notice::Started => {
+                    crate::vlog!(
+                        "-showwindows: record facts: following the clients' grabs, warps, drag-and-drop messages, \
+                         cursor hiding and screen-saver requests"
+                    );
+                    // what came before is unknown: no grab of that time is
+                    // still inhibited on the strength of it
+                    self.keyboard_grabs_clear("RECORD started following the clients");
+                }
                 Notice::Stopped => {
                     crate::vlog!(
                         "-showwindows: record facts: stopped (the agent's RECORD thread ended); none until it runs again"
@@ -24,6 +31,7 @@ impl State {
                     // no client's end can be reported now: don't leave an
                     // inhibitor holding the desktop awake for ever
                     idle::clear();
+                    self.keyboard_grabs_clear("RECORD stopped following the clients");
                 }
                 Notice::Lost(n) => crate::warning!(
                     "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
@@ -38,6 +46,7 @@ impl State {
                         What::ClientGone => idle::gone(f.client),
                         _ => {}
                     }
+                    self.keyboard_grab_fact(&f);
                 }
             }
         }

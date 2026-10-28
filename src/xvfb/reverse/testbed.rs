@@ -53,6 +53,9 @@ enum Kind {
     Viewporter,
     Viewport,
     Subsurface,
+    /// zwp_keyboard_shortcuts_inhibit_manager_v1 and its inhibitors.
+    InhibitManager,
+    Inhibitor,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
 }
@@ -141,6 +144,10 @@ pub(super) struct Books {
     pub popups: Vec<PopupSpec>,
     /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
     pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
+    /// Every keyboard-shortcuts inhibitor made: its number to (surface, seat).
+    pub inhibitors: HashMap<u32, (u32, u32)>,
+    /// Every `inhibit_shortcuts` request in protocol order (inhibitor, surface, seat).
+    pub inhibits: Vec<(u32, u32, u32)>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
     /// Every live wl_shm_pool's current size in bytes.
@@ -175,7 +182,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 7] = [
+const GLOBALS: [(u32, &str, u32, Kind); 8] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -184,6 +191,12 @@ const GLOBALS: [(u32, &str, u32, Kind); 7] = [
     (5, "gtk_shell1", 6, Kind::Other),
     (6, "wp_viewporter", 1, Kind::Viewporter),
     (7, "wl_seat", 5, Kind::Seat),
+    (
+        8,
+        "zwp_keyboard_shortcuts_inhibit_manager_v1",
+        1,
+        Kind::InhibitManager,
+    ),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -658,6 +671,18 @@ impl Books {
                             self.configure(top, &mut out);
                         }
                     }
+                }
+                // zwp_keyboard_shortcuts_inhibit_manager_v1.inhibit_shortcuts(new_id, surface, seat)
+                (_, Some(Kind::InhibitManager), 1) => {
+                    let (new, surface, seat) = (arg(0), arg(1), arg(2));
+                    self.objects.insert(new, Kind::Inhibitor);
+                    self.inhibitors.insert(new, (surface, seat));
+                    self.inhibits.push((new, surface, seat));
+                }
+                (_, Some(Kind::InhibitManager), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Inhibitor), 0) => {
+                    self.inhibitors.remove(&id);
+                    self.destroyed(id, &mut out);
                 }
                 (_, Some(Kind::Region), 1) => {
                     self.regions.entry(id).or_default().push((

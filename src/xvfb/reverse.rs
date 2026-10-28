@@ -57,6 +57,9 @@ use wayland_protocols::wp::cursor_shape::v1::client::{
 use wayland_protocols::wp::fractional_scale::v1::client::{
     wp_fractional_scale_manager_v1, wp_fractional_scale_v1,
 };
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1, zwp_keyboard_shortcuts_inhibitor_v1,
+};
 use wayland_protocols::wp::pointer_constraints::zv1::client::{
     zwp_locked_pointer_v1, zwp_pointer_constraints_v1,
 };
@@ -1915,6 +1918,9 @@ struct Shown {
     /// `xwayland-may-grab-keyboard`, for as long as the window is shown),
     /// None before the first.
     may_grab_keyboard: Option<bool>,
+    /// The keyboard-shortcuts inhibitor on this surface (`grabs`): one per
+    /// surface and seat, while a granted active keyboard grab holds it.
+    shortcuts: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
     /// Its S as committed and as the compositor has it (`livescale`).
     scales: livescale::SurfaceScale,
     /// The configure it has not acked yet (`configack`): a toplevel's ack
@@ -2498,6 +2504,16 @@ struct State {
     /// `wp_fractional_scale_manager_v1` (the compositor may not offer it).
     fractional_manager: Option<wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1>,
     dialogs: Option<xdg_wm_dialog_v1::XdgWmDialogV1>,
+    /// zwp_keyboard_shortcuts_inhibit_manager_v1: an active keyboard grab a
+    /// shown window is granted makes an inhibitor on its surface (`grabs`).
+    shortcuts_manager:
+        Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
+    /// The active keyboard grabs of the X clients, one per client (`grabs`).
+    keyboard_grabs: grabs::KeyboardGrabs,
+    /// The master keyboards, from one XIQueryDevice (`grabs`); None: not asked.
+    master_keyboards: Option<std::collections::HashSet<u16>>,
+    /// Warned that the compositor has no keyboard-shortcuts-inhibit manager.
+    shortcuts_missing_logged: bool,
     /// xdg_toplevel_tag_v1: every shown toplevel is tagged
     /// `xwlbridge:<display>:<xid>` (`winsync::tag`), the name the desktop
     /// side of the window sync finds it by.
@@ -2829,6 +2845,10 @@ fn new_state(
         present_latency: HashMap::new(),
         fractional_manager: None,
         dialogs: None,
+        shortcuts_manager: None,
+        keyboard_grabs: grabs::KeyboardGrabs::default(),
+        master_keyboards: None,
+        shortcuts_missing_logged: false,
         tags: None,
         display,
         windows: HashMap::new(),
@@ -4155,6 +4175,7 @@ impl State {
             chrome,
             window_geometry: None,
             may_grab_keyboard: None,
+            shortcuts: None,
             scales,
             ack: configack::ConfigureAck::default(),
             commit_hold: {
@@ -4179,6 +4200,7 @@ impl State {
         self.client_list.shown(w);
         self.publish_client_list();
         self.note_grab_verdict(w);
+        self.resolve_pending_keyboard_grabs();
         if frame.is_framed() {
             self.publish_frame_extents(w);
         }
@@ -4661,6 +4683,7 @@ impl State {
                 chrome: None,
                 window_geometry: None,
                 may_grab_keyboard: None,
+                shortcuts: None,
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: {
@@ -4674,6 +4697,7 @@ impl State {
             },
         );
         self.popups.push(w);
+        self.resolve_pending_keyboard_grabs();
         // it is on top on the X screen too, where the reverse pointer goes
         let _ = self
             .x
@@ -4727,6 +4751,7 @@ impl State {
 
     /// `hide`'s work for `w` and the popups on it; the popups to show again.
     fn hide_one(&mut self, w: Window, qh: &QueueHandle<State>) -> Vec<Window> {
+        self.keyboard_grab_window_gone(w);
         if self.screen_mode() {
             self.remove_member(w);
             return Vec::new();
@@ -5109,6 +5134,7 @@ impl State {
     fn after_dispatch(&mut self, qh: &QueueHandle<State>) {
         self.poll_settings();
         self.poll_grab_rules();
+        self.refresh_keyboard_grabs();
         for w in std::mem::take(&mut self.frame_done) {
             if let Some(s) = self.windows.get_mut(&w) {
                 s.frame_pending = false;
@@ -8647,11 +8673,13 @@ impl State {
                 chrome: None,
                 window_geometry: None,
                 may_grab_keyboard: None,
+                shortcuts: None,
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: CommitHold::default(),
             },
         );
+        self.resolve_pending_keyboard_grabs();
         Ok(())
     }
 
