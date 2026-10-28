@@ -571,9 +571,22 @@ mod tests {
         total: Duration,
         max: usize,
     ) -> (PendingReceive, Answer) {
+        receiving_at(rx, Instant::now(), idle, total, max)
+    }
+
+    /// As [`receiving`], but starting from `start`. The budget tests pass a
+    /// fixed epoch and then move the clock by hand, so no wall-clock reading
+    /// in the test can make a correct transfer look stalled.
+    fn receiving_at(
+        rx: PipeReader,
+        start: Instant,
+        idle: Duration,
+        total: Duration,
+        max: usize,
+    ) -> (PendingReceive, Answer) {
         let answer: Answer = Arc::default();
         let slot = answer.clone();
-        let now = Instant::now();
+        let now = start;
         let r = PendingReceive {
             fd: OwnedFd::from(rx),
             sel: Sel::Clipboard,
@@ -598,10 +611,15 @@ mod tests {
     /// pipe rather than on wall-clock steps: a loaded host may deschedule the
     /// writer for a while, but a correct transfer still completes as soon as
     /// it runs. The deadline only turns a hung transfer into a failure.
+    ///
+    /// The clock passed to `pump` is held at the last progress, so neither
+    /// budget can cut short a transfer that has not ended yet: these tests are
+    /// about reading a pipe to its end, and the poll deadline is what catches
+    /// a real hang.
     fn until_done(r: &mut PendingReceive) -> ReadEnd {
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            if let Some(end) = r.pump(Instant::now()) {
+            if let Some(end) = r.pump(r.progress_at) {
                 return end;
             }
             let now = Instant::now();
@@ -705,17 +723,21 @@ mod tests {
         // longer than it: a slow-but-progressing source must not be cut off.
         // The chunks and the clock are the test's, not the host's.
         let (rx, mut tx) = std::io::pipe().unwrap();
-        let (mut r, _a) = receiving(rx, SHORT, LONG, usize::MAX);
+        let epoch = Instant::now();
+        let (mut r, _a) = receiving_at(rx, epoch, SHORT, LONG, usize::MAX);
         // the transfer's own clock, so no gap before it started can skew the
         // budgets the test moves by hand
-        let mut at = r.since;
+        let mut at = epoch;
         for _ in 0..6 {
             at += Duration::from_millis(100);
             tx.write_all(b"x").unwrap();
             assert_eq!(r.pump(at), None, "a progressing transfer was cut short");
         }
+        // Wait for the EOF rather than reading it in the same step: another
+        // test forking at the wrong moment can hold a copy of the write end
+        // for an instant, which would otherwise show up as one more idle tick.
         drop(tx);
-        assert_eq!(r.pump(at + Duration::from_millis(100)), Some(ReadEnd::Eof));
+        assert_eq!(until_done(&mut r), ReadEnd::Eof);
         assert_eq!(r.buf, b"xxxxxx");
     }
 
