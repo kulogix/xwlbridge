@@ -64,7 +64,7 @@ pub struct ReadId(u64);
 
 /// A value served to a requestor, fd -> X.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WriteId(u64);
+pub struct WriteId(pub u64);
 
 /// A finished transfer. Its fd has been closed.
 #[derive(Debug)]
@@ -134,19 +134,17 @@ struct Write {
 }
 
 /// Selection transfer engine on a caller-owned connection.
-pub struct Engine<'a> {
-    conn: &'a RustConnection,
+pub struct Engine {
     atoms: Atoms,
     reads: Vec<Read>,
     writes: Vec<Write>,
     next_id: u64,
-    clock: Box<dyn Fn() -> Instant + 'a>,
+    clock: Box<dyn Fn() -> Instant>,
 }
 
-impl<'a> Engine<'a> {
-    pub fn new(conn: &'a RustConnection, atoms: Atoms) -> Engine<'a> {
+impl Engine {
+    pub fn new(atoms: Atoms) -> Engine {
         Engine {
-            conn,
             atoms,
             reads: Vec::new(),
             writes: Vec::new(),
@@ -167,8 +165,10 @@ impl<'a> Engine<'a> {
 
     /// Asks the owner of `selection` for `target` into `property` on
     /// `requestor`, and writes what it answers to `fd`.
+    #[allow(clippy::too_many_arguments)]
     pub fn start_read(
         &mut self,
+        conn: &RustConnection,
         selection: Atom,
         target: Atom,
         property: Atom,
@@ -177,13 +177,12 @@ impl<'a> Engine<'a> {
         fd: OwnedFd,
     ) -> Result<ReadId, AnyError> {
         nonblocking(fd.as_raw_fd())?;
-        self.conn.change_window_attributes(
+        conn.change_window_attributes(
             requestor,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
         )?;
-        self.conn
-            .convert_selection(requestor, selection, target, property, time)?;
-        self.conn.flush()?;
+        conn.convert_selection(requestor, selection, target, property, time)?;
+        conn.flush()?;
         let id = ReadId(self.id());
         self.reads.push(Read {
             id,
@@ -201,6 +200,7 @@ impl<'a> Engine<'a> {
     /// Answers `request` by reading `fd`, as the owner of the selection.
     pub fn answer(
         &mut self,
+        conn: &RustConnection,
         request: &SelectionRequestEvent,
         fd: OwnedFd,
     ) -> Result<WriteId, AnyError> {
@@ -211,7 +211,7 @@ impl<'a> Engine<'a> {
         } else {
             request.property
         };
-        let limit = self.conn.maximum_request_bytes().saturating_sub(HEADER);
+        let limit = conn.maximum_request_bytes().saturating_sub(HEADER);
         let id = WriteId(self.id());
         self.writes.push(Write {
             id,
@@ -274,50 +274,50 @@ impl<'a> Engine<'a> {
     }
 
     /// Drops transfers that made no progress for [`TIMEOUT`].
-    pub fn on_deadline(&mut self, now: Instant) -> Vec<Done> {
+    pub fn on_deadline(&mut self, conn: &RustConnection, now: Instant) -> Vec<Done> {
         let mut done = Vec::new();
         for idx in (0..self.reads.len()).rev() {
             if now.saturating_duration_since(self.reads[idx].since) >= TIMEOUT {
-                done.push(self.finish_read(idx, Err(timeout("read"))));
+                done.push(self.finish_read(conn, idx, Err(timeout("read"))));
             }
         }
         for idx in (0..self.writes.len()).rev() {
             if now.saturating_duration_since(self.writes[idx].since) >= TIMEOUT {
-                done.push(self.finish_write(idx, Err(timeout("write"))));
+                done.push(self.finish_write(conn, idx, Err(timeout("write"))));
             }
         }
         done
     }
 
     /// Feeds one X event. Finished transfers are returned.
-    pub fn on_event(&mut self, event: &Event) -> Vec<Done> {
+    pub fn on_event(&mut self, conn: &RustConnection, event: &Event) -> Vec<Done> {
         match event {
-            Event::SelectionNotify(e) => self.selection_notify(e),
+            Event::SelectionNotify(e) => self.selection_notify(conn, e),
             Event::PropertyNotify(e) if e.state == Property::NEW_VALUE => {
-                self.property_new_value(e.window, e.atom)
+                self.property_new_value(conn, e.window, e.atom)
             }
             Event::PropertyNotify(e) if e.state == Property::DELETE => {
-                self.property_delete(e.window, e.atom)
+                self.property_delete(conn, e.window, e.atom)
             }
-            Event::DestroyNotify(e) => self.requestor_gone(e.window),
-            Event::Error(e) => self.x_error(e.bad_value),
+            Event::DestroyNotify(e) => self.requestor_gone(conn, e.window),
+            Event::Error(e) => self.x_error(conn, e.bad_value),
             _ => Vec::new(),
         }
     }
 
     /// The caller saw `fd` ready: makes as much progress as it can without
     /// blocking.
-    pub fn on_ready(&mut self, fd: RawFd) -> Vec<Done> {
+    pub fn on_ready(&mut self, conn: &RustConnection, fd: RawFd) -> Vec<Done> {
         if let Some(idx) = self.reads.iter().position(|r| r.fd.as_raw_fd() == fd) {
-            return self.reader_write(idx).into_iter().collect();
+            return self.reader_write(conn, idx).into_iter().collect();
         }
         if let Some(idx) = self.writes.iter().position(|w| w.fd.as_raw_fd() == fd) {
-            return self.write_pump(idx).into_iter().collect();
+            return self.write_pump(conn, idx).into_iter().collect();
         }
         Vec::new()
     }
 
-    fn selection_notify(&mut self, e: &SelectionNotifyEvent) -> Vec<Done> {
+    fn selection_notify(&mut self, conn: &RustConnection, e: &SelectionNotifyEvent) -> Vec<Done> {
         let Some(idx) = self.reads.iter().position(|r| {
             r.requestor == e.requestor
                 && r.selection == e.selection
@@ -326,7 +326,6 @@ impl<'a> Engine<'a> {
         }) else {
             return Vec::new();
         };
-        let conn = self.conn;
         let now = self.now();
         let words = (conn.maximum_request_bytes() / 4) as u32;
         let step = {
@@ -354,13 +353,18 @@ impl<'a> Engine<'a> {
             }
             Ok(Some(data)) => {
                 self.reads[idx].phase = ReadPhase::Whole { data, offset: 0 };
-                self.reader_write(idx).into_iter().collect()
+                self.reader_write(conn, idx).into_iter().collect()
             }
-            Err(e) => vec![self.finish_read(idx, Err(e))],
+            Err(e) => vec![self.finish_read(conn, idx, Err(e))],
         }
     }
 
-    fn property_new_value(&mut self, window: Window, property: Atom) -> Vec<Done> {
+    fn property_new_value(
+        &mut self,
+        conn: &RustConnection,
+        window: Window,
+        property: Atom,
+    ) -> Vec<Done> {
         let Some(idx) = self.reads.iter().position(|r| {
             r.requestor == window
                 && r.property == property
@@ -368,20 +372,19 @@ impl<'a> Engine<'a> {
         }) else {
             return Vec::new();
         };
-        let conn = self.conn;
         let now = self.now();
         let words = (conn.maximum_request_bytes() / 4) as u32;
         let p = match conn.get_property(false, window, property, AtomEnum::ANY, 0, words) {
-            Err(e) => return vec![self.finish_read(idx, Err(e.into()))],
+            Err(e) => return vec![self.finish_read(conn, idx, Err(e.into()))],
             Ok(c) => match c.reply() {
                 Ok(p) => p,
-                Err(e) => return vec![self.finish_read(idx, Err(e.into()))],
+                Err(e) => return vec![self.finish_read(conn, idx, Err(e.into()))],
             },
         };
         if p.bytes_after > 0 {
             // A chunk bigger than one request cannot be read whole: the owner
             // is not following INCR.
-            return vec![self.finish_read(idx, Err(refused()))];
+            return vec![self.finish_read(conn, idx, Err(refused()))];
         }
         let value = p.value;
         self.reads[idx].since = now;
@@ -389,15 +392,20 @@ impl<'a> Engine<'a> {
             // The final, zero-length step.
             let _ = conn.delete_property(window, property);
             let _ = conn.flush();
-            return vec![self.finish_read(idx, Ok(()))];
+            return vec![self.finish_read(conn, idx, Ok(()))];
         }
         if let ReadPhase::Incr { data, .. } = &mut self.reads[idx].phase {
             data.extend_from_slice(&value);
         }
-        self.reader_write(idx).into_iter().collect()
+        self.reader_write(conn, idx).into_iter().collect()
     }
 
-    fn property_delete(&mut self, window: Window, property: Atom) -> Vec<Done> {
+    fn property_delete(
+        &mut self,
+        conn: &RustConnection,
+        window: Window,
+        property: Atom,
+    ) -> Vec<Done> {
         let Some(idx) = self.writes.iter().position(|w| {
             w.requestor == window
                 && w.property == property
@@ -410,42 +418,41 @@ impl<'a> Engine<'a> {
             *waiting = false;
         }
         self.writes[idx].since = now;
-        self.write_pump(idx).into_iter().collect()
+        self.write_pump(conn, idx).into_iter().collect()
     }
 
-    fn requestor_gone(&mut self, window: Window) -> Vec<Done> {
+    fn requestor_gone(&mut self, conn: &RustConnection, window: Window) -> Vec<Done> {
         let mut done = Vec::new();
         for idx in (0..self.writes.len()).rev() {
             if self.writes[idx].requestor == window {
-                done.push(self.finish_write(idx, Err(gone())));
+                done.push(self.finish_write(conn, idx, Err(gone())));
             }
         }
         for idx in (0..self.reads.len()).rev() {
             if self.reads[idx].requestor == window {
-                done.push(self.finish_read(idx, Err(gone())));
+                done.push(self.finish_read(conn, idx, Err(gone())));
             }
         }
         done
     }
 
-    fn x_error(&mut self, bad_value: u32) -> Vec<Done> {
+    fn x_error(&mut self, conn: &RustConnection, bad_value: u32) -> Vec<Done> {
         let mut done = Vec::new();
         for idx in (0..self.writes.len()).rev() {
             if self.writes[idx].requestor == bad_value {
-                done.push(self.finish_write(idx, Err(gone())));
+                done.push(self.finish_write(conn, idx, Err(gone())));
             }
         }
         for idx in (0..self.reads.len()).rev() {
             if self.reads[idx].requestor == bad_value {
-                done.push(self.finish_read(idx, Err(gone())));
+                done.push(self.finish_read(conn, idx, Err(gone())));
             }
         }
         done
     }
 
     /// Writes what a read has for its fd, as far as the fd takes it.
-    fn reader_write(&mut self, idx: usize) -> Option<Done> {
-        let conn = self.conn;
+    fn reader_write(&mut self, conn: &RustConnection, idx: usize) -> Option<Done> {
         let now = self.now();
         let result: Result<bool, AnyError> = {
             let r = &mut self.reads[idx];
@@ -462,7 +469,7 @@ impl<'a> Engine<'a> {
                     match write_all(raw, data, offset) {
                         Ok(()) => {}
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => return None,
-                        Err(e) => return Some(self.finish_read(idx, Err(e.into()))),
+                        Err(e) => return Some(self.finish_read(conn, idx, Err(e.into()))),
                     }
                     if data.is_empty() {
                         Ok(false)
@@ -484,33 +491,32 @@ impl<'a> Engine<'a> {
             }
         };
         match result {
-            Ok(true) => Some(self.finish_read(idx, Ok(()))),
+            Ok(true) => Some(self.finish_read(conn, idx, Ok(()))),
             Ok(false) => None,
-            Err(e) => Some(self.finish_read(idx, Err(e))),
+            Err(e) => Some(self.finish_read(conn, idx, Err(e))),
         }
     }
 
     /// Serves more of a write's fd to its requestor.
-    fn write_pump(&mut self, idx: usize) -> Option<Done> {
+    fn write_pump(&mut self, conn: &RustConnection, idx: usize) -> Option<Done> {
         let now = self.now();
         self.writes[idx].since = now;
         let probing = matches!(self.writes[idx].phase, WritePhase::Probe { .. });
         let result = if probing {
-            self.pump_probe(idx)
+            self.pump_probe(conn, idx)
         } else {
-            self.pump_incr(idx)
+            self.pump_incr(conn, idx)
         };
         match result {
-            Ok(true) => Some(self.finish_write(idx, Ok(()))),
+            Ok(true) => Some(self.finish_write(conn, idx, Ok(()))),
             Ok(false) => None,
-            Err(e) => Some(self.finish_write(idx, Err(e))),
+            Err(e) => Some(self.finish_write(conn, idx, Err(e))),
         }
     }
 
     /// Reads a probe until the value is known to fit one request, or to be
     /// too large. `Ok(true)` means the whole value was sent.
-    fn pump_probe(&mut self, idx: usize) -> Result<bool, AnyError> {
-        let conn = self.conn;
+    fn pump_probe(&mut self, conn: &RustConnection, idx: usize) -> Result<bool, AnyError> {
         let mut eof = false;
         let mut whole = None;
         {
@@ -559,15 +565,14 @@ impl<'a> Engine<'a> {
             WritePhase::Incr { .. } => false,
         };
         if too_big {
-            self.start_incr(idx, eof)?;
+            self.start_incr(conn, idx, eof)?;
         }
         Ok(false)
     }
 
     /// Switches a probe to INCR once the value is known not to fit one
     /// request; the bytes read so far are its lower-bound size and first data.
-    fn start_incr(&mut self, idx: usize, eof: bool) -> Result<(), AnyError> {
-        let conn = self.conn;
+    fn start_incr(&mut self, conn: &RustConnection, idx: usize, eof: bool) -> Result<(), AnyError> {
         let data = {
             let w = &mut self.writes[idx];
             let WritePhase::Probe { out, .. } = &mut w.phase else {
@@ -601,8 +606,7 @@ impl<'a> Engine<'a> {
 
     /// Serves the next INCR step. `Ok(true)` means the final zero-length step
     /// went out.
-    fn pump_incr(&mut self, idx: usize) -> Result<bool, AnyError> {
-        let conn = self.conn;
+    fn pump_incr(&mut self, conn: &RustConnection, idx: usize) -> Result<bool, AnyError> {
         let w = &mut self.writes[idx];
         let WritePhase::Incr {
             out,
@@ -663,30 +667,41 @@ impl<'a> Engine<'a> {
         Ok(false)
     }
 
-    fn finish_read(&mut self, idx: usize, result: Result<(), AnyError>) -> Done {
+    fn finish_read(
+        &mut self,
+        conn: &RustConnection,
+        idx: usize,
+        result: Result<(), AnyError>,
+    ) -> Done {
+        let _ = conn;
         let r = self.reads.remove(idx);
         Done::Read(r.id, result)
     }
 
-    fn finish_write(&mut self, idx: usize, result: Result<(), AnyError>) -> Done {
+    fn finish_write(
+        &mut self,
+        conn: &RustConnection,
+        idx: usize,
+        result: Result<(), AnyError>,
+    ) -> Done {
         let w = self.writes.remove(idx);
-        self.release(w.requestor);
+        self.release(conn, w.requestor);
         Done::Write(w.id, result)
     }
 
     /// Leaves the requestor's window's event mask as we found it, unless
     /// another transfer still watches that window.
-    fn release(&self, window: Window) {
+    fn release(&self, conn: &RustConnection, window: Window) {
         if self.reads.iter().any(|r| r.requestor == window)
             || self.writes.iter().any(|w| w.requestor == window)
         {
             return;
         }
-        let _ = self.conn.change_window_attributes(
+        let _ = conn.change_window_attributes(
             window,
             &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
         );
-        let _ = self.conn.flush();
+        let _ = conn.flush();
     }
 }
 
@@ -870,13 +885,13 @@ mod tests {
         }
     }
 
-    fn engine_step(engine: &mut Engine<'_>, conn: &RustConnection) -> Vec<Done> {
+    fn engine_step(engine: &mut Engine, conn: &RustConnection) -> Vec<Done> {
         let mut done = Vec::new();
         while let Some(ev) = conn.poll_for_event().unwrap() {
-            done.extend(engine.on_event(&ev));
+            done.extend(engine.on_event(conn, &ev));
         }
         for (fd, _) in engine.fds() {
-            done.extend(engine.on_ready(fd));
+            done.extend(engine.on_ready(conn, fd));
         }
         done
     }
@@ -1031,9 +1046,17 @@ mod tests {
         let requestor = window(&engine_conn);
         let (rd, wr) = pipe();
         set_nonblocking(rd.as_raw_fd());
-        let mut engine = Engine::new(&engine_conn, atoms);
+        let mut engine = Engine::new(atoms);
         let id = engine
-            .start_read(selection, target, property, requestor, CURRENT_TIME, wr)
+            .start_read(
+                &engine_conn,
+                selection,
+                target,
+                property,
+                requestor,
+                CURRENT_TIME,
+                wr,
+            )
             .unwrap();
         assert_eq!(id.0, 1);
         assert!(engine.next_deadline().is_some());
@@ -1157,7 +1180,7 @@ mod tests {
         let requestor = window(&peer);
         let (rd, wr) = pipe();
         set_nonblocking(wr.as_raw_fd());
-        let mut engine = Engine::new(&engine_conn, atoms);
+        let mut engine = Engine::new(atoms);
         let mut requester = Requester {
             window: requestor,
             property,
@@ -1184,15 +1207,15 @@ mod tests {
                 match ev {
                     Event::SelectionRequest(e) => {
                         let fd = read_end.take().expect("one selection request");
-                        engine.answer(&e, fd).unwrap();
+                        engine.answer(&engine_conn, &e, fd).unwrap();
                     }
                     _ => {
-                        engine.on_event(&ev);
+                        engine.on_event(&engine_conn, &ev);
                     }
                 }
             }
             for (fd, _) in engine.fds() {
-                engine.on_ready(fd);
+                engine.on_ready(&engine_conn, fd);
             }
             while let Some(ev) = peer.poll_for_event().unwrap() {
                 requester.on_event(&peer, &ev);
@@ -1267,7 +1290,7 @@ mod tests {
         set_nonblocking(wr.as_raw_fd());
         let raw_write = wr.as_raw_fd();
         let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
-        let mut engine = Engine::new(&engine_conn, atoms);
+        let mut engine = Engine::new(atoms);
         let clock = now.clone();
         engine.clock = Box::new(move || clock.get());
         let mut requester = Requester {
@@ -1297,18 +1320,18 @@ mod tests {
                 match ev {
                     Event::SelectionRequest(e) if result.is_none() && read_end.is_some() => {
                         let fd = read_end.take().unwrap();
-                        engine.answer(&e, fd).unwrap();
+                        engine.answer(&engine_conn, &e, fd).unwrap();
                     }
                     _ => {
                         if result.is_none() {
-                            result = engine.on_event(&ev).into_iter().next();
+                            result = engine.on_event(&engine_conn, &ev).into_iter().next();
                         }
                     }
                 }
             }
             for (fd, _) in engine.fds() {
                 if result.is_none() {
-                    result = engine.on_ready(fd).into_iter().next();
+                    result = engine.on_ready(&engine_conn, fd).into_iter().next();
                 }
             }
             while let Some(ev) = peer.poll_for_event().unwrap() {
@@ -1325,7 +1348,7 @@ mod tests {
                     // No DestroyNotify handled: a real deadline still ends it,
                     // but as a timeout rather than as the requestor going away.
                     result = engine
-                        .on_deadline(now.get() + TIMEOUT + Duration::from_secs(1))
+                        .on_deadline(&engine_conn, now.get() + TIMEOUT + Duration::from_secs(1))
                         .into_iter()
                         .next();
                 }
@@ -1377,11 +1400,19 @@ mod tests {
         let (rd, wr) = pipe();
         let raw_read = rd.as_raw_fd();
         let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
-        let mut engine = Engine::new(&engine_conn, atoms);
+        let mut engine = Engine::new(atoms);
         let clock = now.clone();
         engine.clock = Box::new(move || clock.get());
         engine
-            .start_read(selection, target, property, requestor, CURRENT_TIME, wr)
+            .start_read(
+                &engine_conn,
+                selection,
+                target,
+                property,
+                requestor,
+                CURRENT_TIME,
+                wr,
+            )
             .unwrap();
         let start = Instant::now();
         while owner.property == 0 {
@@ -1396,7 +1427,7 @@ mod tests {
         }
         assert!(engine.next_deadline().is_some());
         let deadline = now.get() + TIMEOUT + Duration::from_secs(1);
-        let done = engine.on_deadline(deadline);
+        let done = engine.on_deadline(&engine_conn, deadline);
         assert_eq!(done.len(), 1);
         assert!(!done[0].is_ok());
         let _ = done[0].id();
@@ -1435,12 +1466,28 @@ mod tests {
         let (rd_b, wr_b) = pipe();
         set_nonblocking(rd_a.as_raw_fd());
         set_nonblocking(rd_b.as_raw_fd());
-        let mut engine = Engine::new(&engine_conn, atoms);
+        let mut engine = Engine::new(atoms);
         let id_a = engine
-            .start_read(sel_a, target, property, req_a, CURRENT_TIME, wr_a)
+            .start_read(
+                &engine_conn,
+                sel_a,
+                target,
+                property,
+                req_a,
+                CURRENT_TIME,
+                wr_a,
+            )
             .unwrap();
         let id_b = engine
-            .start_read(sel_b, target, property, req_b, CURRENT_TIME, wr_b)
+            .start_read(
+                &engine_conn,
+                sel_b,
+                target,
+                property,
+                req_b,
+                CURRENT_TIME,
+                wr_b,
+            )
             .unwrap();
         assert_ne!(id_a, id_b);
         let (mut got_a, mut got_b) = (Vec::new(), Vec::new());

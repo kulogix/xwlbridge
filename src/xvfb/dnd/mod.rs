@@ -433,8 +433,11 @@ impl Dnd {
     }
 
     /// A conversion (`Cmd::Receive`) of `offer` ended.
-    pub fn transfer_done(&mut self, offer: OfferId, now: Millis) {
-        self.inbound.transfer_done(offer, now);
+    pub fn transfer_done(&mut self, offer: OfferId, now: Millis) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.inbound
+            .transfer_done(&mut self.offers, offer, now, &mut out);
+        out
     }
 
     /// Shown window `window` goes away: called whenever the bridge destroys

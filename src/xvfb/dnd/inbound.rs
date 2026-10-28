@@ -95,6 +95,10 @@ struct Drag {
     deadline: Millis,
     /// Conversions of its data running.
     transfers: u32,
+    /// The target's `XdndFinished`, held while a conversion of its data still
+    /// runs (the target may report before the bridge has served the last
+    /// chunk).
+    finished: Option<(bool, XAction)>,
 }
 
 /// The Wayland -> X drags: the one under the pointer, and dropped ones whose
@@ -155,6 +159,7 @@ impl Inbound {
             drop_time: None,
             deadline: 0,
             transfers: 0,
+            finished: None,
         };
         if let Some(t) = to {
             if !self.owned {
@@ -338,7 +343,10 @@ impl Inbound {
     }
 
     /// An `XdndFinished` to D from window `from`: `accepted` and `action` as
-    /// the message has them (they count from version 5 on).
+    /// the message has them (they count from version 5 on). A conversion of
+    /// the drop's data still running holds it: the offer is finished once
+    /// the last one is done, as the target may report before the bridge has
+    /// served the final chunk.
     pub fn finished(
         &mut self,
         offers: &mut Offers,
@@ -356,7 +364,16 @@ impl Inbound {
         else {
             return;
         };
+        if self.finishing[i].transfers > 0 {
+            self.finishing[i].finished = Some((accepted, action));
+            return;
+        }
         let d = self.finishing.remove(i);
+        Self::finish(offers, d, accepted, action, out);
+    }
+
+    /// Ends a dropped drag with what its target said.
+    fn finish(offers: &mut Offers, d: Drag, accepted: bool, action: XAction, out: &mut Vec<Cmd>) {
         let version = d.to.map_or(5, |t| t.version);
         let succeeded = version < 5 || accepted;
         let performed = if version >= 5 { to_wl(action) } else { NONE };
@@ -411,14 +428,41 @@ impl Inbound {
         }
     }
 
-    /// A conversion `Receive` started for `offer` is over.
-    pub fn transfer_done(&mut self, offer: OfferId, now: Millis) {
-        for d in self.active.iter_mut().chain(self.finishing.iter_mut()) {
-            if d.offer == offer && d.transfers > 0 {
-                d.transfers -= 1;
-                if d.drop_time.is_some() {
-                    d.deadline = now + FINISH_TIMEOUT;
-                }
+    /// A conversion `Receive` started for `offer` is over. If the target's
+    /// `XdndFinished` waited for it, the commands that end the drop.
+    pub fn transfer_done(
+        &mut self,
+        offers: &mut Offers,
+        offer: OfferId,
+        now: Millis,
+        out: &mut Vec<Cmd>,
+    ) {
+        if let Some(d) = self.active.as_mut()
+            && d.offer == offer
+            && d.transfers > 0
+        {
+            d.transfers -= 1;
+            if d.drop_time.is_some() {
+                d.deadline = now + FINISH_TIMEOUT;
+            }
+        }
+        let mut i = 0;
+        while i < self.finishing.len() {
+            let d = &mut self.finishing[i];
+            if d.offer != offer || d.transfers == 0 {
+                i += 1;
+                continue;
+            }
+            d.transfers -= 1;
+            if d.drop_time.is_some() {
+                d.deadline = now + FINISH_TIMEOUT;
+            }
+            if d.transfers == 0 && d.finished.is_some() {
+                let d = self.finishing.remove(i);
+                let (accepted, action) = d.finished.unwrap();
+                Self::finish(offers, d, accepted, action, out);
+            } else {
+                i += 1;
             }
         }
     }

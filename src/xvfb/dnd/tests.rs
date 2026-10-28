@@ -165,7 +165,7 @@ fn a_wayland_drag_over_a_shown_window_speaks_xdnd_as_mutter_does() {
             request: 1
         }]
     );
-    dnd.transfer_done(OFFER, 20);
+    assert!(dnd.transfer_done(OFFER, 20).is_empty());
     assert_eq!(
         dnd.finished(W1, true, XAction::Copy),
         vec![
@@ -326,7 +326,7 @@ fn a_target_that_never_finishes_is_given_up_once_no_conversion_runs() {
     assert_eq!(cmds.len(), 1);
     assert_eq!(dnd.deadline(), None, "a conversion runs");
     assert!(dnd.tick(100 + FINISH_TIMEOUT).is_empty());
-    dnd.transfer_done(OFFER, 20_000);
+    assert!(dnd.transfer_done(OFFER, 20_000).is_empty());
     assert_eq!(dnd.deadline(), Some(20_000 + FINISH_TIMEOUT));
     assert_eq!(
         dnd.tick(20_000 + FINISH_TIMEOUT),
