@@ -8,8 +8,8 @@
 //! confinement and warp emulation), the drag-and-drop messages that clients
 //! send each other (XDND routing), and screen-saver suspension. They come
 //! from the agent's one RECORD context, whose ranges (record.rs) carry:
-//! - the core requests SendEvent through UngrabKey (25-34), WarpPointer (41)
-//!   and ForceScreenSaver (115);
+//! - the core requests SendEvent through UngrabKey (25-34), WarpPointer (41),
+//!   SetInputFocus (42) and ForceScreenSaver (115);
 //! - XInput's XIWarpPointer (41), XIGrabDevice and XIUngrabDevice (51-52),
 //!   XIPassiveGrabDevice and XIPassiveUngrabDevice (54-55);
 //! - XFIXES' HideCursor and ShowCursor (29-30), and MIT-SCREEN-SAVER's
@@ -65,6 +65,7 @@ pub const UNGRAB_KEYBOARD: u8 = 32;
 pub const GRAB_KEY: u8 = 33;
 pub const UNGRAB_KEY: u8 = 34;
 pub const WARP_POINTER: u8 = 41;
+pub const SET_INPUT_FOCUS: u8 = 42;
 pub const FORCE_SCREEN_SAVER: u8 = 115;
 /// XInput's minor opcodes.
 pub const XI_WARP_POINTER: u8 = 41;
@@ -259,6 +260,13 @@ pub enum What {
         dst_x: i16,
         dst_y: i16,
     },
+    /// XSetInputFocus: `focus` (0 None, 1 PointerRoot), the revert-to mode and
+    /// the request's own timestamp (0 is CurrentTime).
+    SetInputFocus {
+        focus: u32,
+        revert_to: u8,
+        focus_time: u32,
+    },
     /// ForceScreenSaver: Activate (true) or Reset (false).
     ForceScreenSaver {
         activate: bool,
@@ -357,6 +365,7 @@ impl What {
             What::GrabKey { .. } => "GrabKey",
             What::UngrabKey { .. } => "UngrabKey",
             What::WarpPointer { .. } => "WarpPointer",
+            What::SetInputFocus { .. } => "SetInputFocus",
             What::ForceScreenSaver { .. } => "ForceScreenSaver",
             What::ClientMessage { .. } => "SendEvent(ClientMessage)",
             What::XiWarpPointer { .. } => "XIWarpPointer",
@@ -491,6 +500,14 @@ impl fmt::Display for Fact {
             } => write!(
                 f,
                 ": src {src:#x} ({src_x},{src_y} {src_width}x{src_height}) dst {dst:#x} {dst_x},{dst_y}"
+            ),
+            What::SetInputFocus {
+                focus,
+                revert_to,
+                focus_time,
+            } => write!(
+                f,
+                ": focus {focus:#x} revert_to {revert_to} time {focus_time}"
             ),
             What::ForceScreenSaver { activate } => {
                 write!(f, ": {}", if *activate { "Activate" } else { "Reset" })
@@ -991,6 +1008,13 @@ pub fn parse(
             src_height: w16(14),
             dst_x: i16_(16),
             dst_y: i16_(18),
+        },
+        // the focus window, then the request's own timestamp (0 is
+        // CurrentTime); revert_to is the header's second byte
+        SET_INPUT_FOCUS if size(8) => What::SetInputFocus {
+            focus: w32(0),
+            revert_to: minor,
+            focus_time: w32(4),
         },
         // ScreenSaverReset 0, ScreenSaverActive 1; any other mode is a BadValue
         FORCE_SCREEN_SAVER if size(0) && minor <= 1 => What::ForceScreenSaver {
@@ -1535,6 +1559,15 @@ mod tests {
                         src_height: 4,
                         dst_x: -5,
                         dst_y: 600,
+                    },
+                    false,
+                ),
+                (
+                    req(little, SET_INPUT_FOCUS, 2, &[L(0x3dd), L(1234)]),
+                    What::SetInputFocus {
+                        focus: 0x3dd,
+                        revert_to: 2,
+                        focus_time: 1234,
                     },
                     false,
                 ),

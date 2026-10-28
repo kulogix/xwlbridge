@@ -5625,6 +5625,184 @@ mod tests {
         (a, b, sa, sb)
     }
 
+    #[cfg(feature = "gnome")]
+    fn input_focus_fact(client: u32, time: u32, focus: Window) -> crate::xvfb::wmfacts::Fact {
+        crate::xvfb::wmfacts::Fact {
+            client,
+            time,
+            what: crate::xvfb::wmfacts::What::SetInputFocus {
+                focus,
+                revert_to: 2,
+                focus_time: 0,
+            },
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_between_its_own_shown_windows_moves_the_desktop_keyboard() {
+        // E5: the client's X focus goes from its window A to its B while the
+        // desktop's keyboard is on A: one Focus request, at the translated X
+        // time, without a raise or an activation.
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["activate", "focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: client,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::Focus {
+                xid: b,
+                timestamp: 10_500,
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_to_another_clients_window_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, _, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        // a window of another X client (another connection)
+        let other = bed._xvfb.connect();
+        let id = other.generate_id().unwrap();
+        other
+            .create_window(
+                0,
+                id,
+                bed.root,
+                700,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        other.map_window(id).unwrap();
+        bed.settle();
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, id));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "never another client's window"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_without_the_desktop_keyboard_on_the_client_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        // a native window has the keyboard: none of ours does
+        bed.state.keyboard_on = None;
+        bed.state.keyboard_away = true;
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "A1: the app must hold the keyboard"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_to_a_child_subwindow_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["focus"]);
+        bed.state.announce_wm().unwrap();
+        let (a, _, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                a,
+                5,
+                5,
+                40,
+                30,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, child));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "a child is X-internal focus"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xsetinputfocus_without_the_focus_feature_does_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["activate"]);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let client = bed.state.windows[&a].client;
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        bed.state
+            .set_input_focus_fact(&input_focus_fact(client, 5_500, b));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            Vec::<Request>::new(),
+            "an old extension: no Focus method"
+        );
+    }
+
     #[test]
     fn xdg_activation_uses_the_input_surface_and_its_enter_serial() {
         // A2: the token's surface is the requesting (keyboard-focused) one,

@@ -71,7 +71,7 @@ const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
-    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'raise', 'above',
+    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'focus', 'raise', 'above',
     'demands-attention', 'map-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
@@ -107,6 +107,10 @@ const IFACE_XML = `
       <arg type="a{sv}" name="state" direction="in"/>
     </method>
     <method name="Activate">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="u" name="timestamp" direction="in"/>
+    </method>
+    <method name="Focus">
       <arg type="s" name="tag" direction="in"/>
       <arg type="u" name="timestamp" direction="in"/>
     </method>
@@ -943,6 +947,19 @@ export default class XwlbridgeWindows extends Extension {
                 return null;
             }
             win.activate(timestamp);
+            return null;
+        });
+        add('Focus', (pid, [tag, timestamp]) => {
+            const win = this._find(tag, pid);
+            if (!timestamp)
+                throw new DBusError(ERR_INVALID_ARGS, 'Focus needs the timestamp of the user input it follows');
+            // like Activate, only from the keyboard's own process; unlike Activate, a refusal is not an
+            // activation and does not demand attention
+            const focus = global.display.focus_window;
+            if (focus && focus !== win && focus.get_pid() !== pid)
+                return null;
+            if (focus !== win)
+                win.focus(timestamp);
             return null;
         });
         add('Raise', (pid, [tag]) => {

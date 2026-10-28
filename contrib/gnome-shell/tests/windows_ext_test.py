@@ -405,6 +405,32 @@ def main():
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 32)
     check('Activate -> focused (32)', ok, last_changed(ext, tag_a))
 
+    # -- E5: Focus moves the keyboard only between windows of the process that has it
+    tag_f = 'xwlbridge:99:0x400009'
+    ff = Toplevel(wl, tag_f, size=(220, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_f)) is not None and s['shown'])
+    check('Focus(timestamp 0) -> InvalidArgs', ext.error('Focus', '(su)', tag_f, 0) ==
+          'org.freedesktop.DBus.Error.InvalidArgs')
+    ext.call('Focus', '(su)', tag_f, now_ms())
+    ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_f)) is not None and c[4] & 32)
+    check('Focus(B) while the caller\'s A has the keyboard -> B focused', ok,
+          (last_changed(ext, tag_f), state_of(ext, tag_a), state_of(ext, tag_f)))
+    check('  ...A no longer has it', not state_of(ext, tag_a)['focused'], state_of(ext, tag_a))
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    # another process (whose window did not take the keyboard at map) asks Focus for its own window: while
+    # our A has the keyboard it is refused, and A keeps it
+    tag_h = 'xwlbridge:97:0x500002'
+    out = other_process('--windowcall', tag_h, 'Focus', tag_h, str(now_ms()))
+    check('Focus from another pid while our A has the keyboard -> accepted without error', out == '()', out)
+    pump(wl, 1)
+    check('  ...and A still has the keyboard', state_of(ext, tag_a)['focused'], state_of(ext, tag_a))
+    ff.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_f for n, a_ in ext.signals))
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    ext.signals.clear()
+
     ext.call('Minimize', '(sb)', tag_a, True)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 2)
     check('Minimize(true) -> minimized (2)', ok, last_changed(ext, tag_a))
@@ -655,13 +681,23 @@ def helper_window(tag):
         wl.dispatch(0.1)
 
 
-def helper_window_call(tag, method):
+def helper_window_call(tag, method, *args):
+    # an input-less window: it must not take the keyboard from the caller's A when it maps
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    bus.call_sync(BUS_NAME, PATH, IFACE, 'SetInitialState',
+                  GLib.Variant('(sa{sv})', (tag, {'no_input': GLib.Variant('b', True)})),
+                  None, Gio.DBusCallFlags.NONE, 5000, None)
     wl = Wayland()
     Toplevel(wl, tag, title='other process')
     end = time.time() + 1.5
     while time.time() < end:
         wl.dispatch(0.05)
-    helper_call(method)
+    helper_call(method, *args)
+    # keep the window (and its focus) up while the caller checks a refused Focus
+    if method == 'Activate':
+        end = time.time() + 5
+        while time.time() < end:
+            wl.dispatch(0.05)
 
 
 def helper_listen(seconds):
@@ -681,6 +717,8 @@ def helper_call(method, *args):
     params = None
     if method == 'MoveResize':
         params = GLib.Variant('(siiiiu)', (args[0], 0, 0, 100, 100, 0))
+    elif method in ('Activate', 'Focus'):
+        params = GLib.Variant('(su)', (args[0], int(args[1])))
     try:
         r = bus.call_sync(BUS_NAME, PATH, IFACE, method, params, None, Gio.DBusCallFlags.NONE, 5000, None)
         print(r.unpack() if r is not None else '()')

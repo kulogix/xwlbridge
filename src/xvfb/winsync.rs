@@ -1606,6 +1606,10 @@ pub enum Request {
         xid: Xid,
         timestamp: u32,
     },
+    Focus {
+        xid: Xid,
+        timestamp: u32,
+    },
     Raise {
         xid: Xid,
     },
@@ -1646,6 +1650,7 @@ impl Request {
             Request::SetInitialPosition { .. } => "SetInitialPosition",
             Request::SetInitialState { .. } => "SetInitialState",
             Request::Activate { .. } => "Activate",
+            Request::Focus { .. } => "Focus",
             Request::Raise { .. } => "Raise",
             Request::SetAbove { .. } => "SetAbove",
             Request::SetSkipTaskbar { .. } => "SetSkipTaskbar",
@@ -1665,6 +1670,7 @@ impl Request {
             | Request::SetInitialPosition { xid, .. }
             | Request::SetInitialState { xid, .. }
             | Request::Activate { xid, .. }
+            | Request::Focus { xid, .. }
             | Request::Raise { xid }
             | Request::SetAbove { xid, .. }
             | Request::SetSkipTaskbar { xid, .. }
@@ -1813,7 +1819,8 @@ pub mod bus {
 /// - `SetInitialPosition(s tag, i x, i y)`,
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`),
-///   `Activate(s tag, u timestamp)`, `Raise(s tag)`, `SetAbove(s tag, b)`,
+///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
+///   `Raise(s tag)`, `SetAbove(s tag, b)`,
 ///   `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
 ///   `Minimize(s tag, b)`;
@@ -2322,7 +2329,7 @@ pub mod bus {
                     }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
-                Request::Activate { xid, timestamp } => {
+                Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
                 }
                 Request::Raise { xid } => proxy.call(method, &(t(xid),)).map(none),
@@ -4579,6 +4586,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
   <arg type="i" direction="in"/></method>
  <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
+ <method name="Focus"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Raise"><arg type="s" direction="in"/></method>
  <method name="SetAbove"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="SetSkipTaskbar"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
@@ -4654,6 +4662,7 @@ const windows = {
             inv.return_value(null);
     },
     ActivateAsync: plain('Activate'),
+    FocusAsync: plain('Focus'),
     RaiseAsync: plain('Raise'),
     SetAboveAsync: plain('SetAbove'),
     SetSkipTaskbarAsync: plain('SetSkipTaskbar'),

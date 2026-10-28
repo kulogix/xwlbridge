@@ -2,7 +2,7 @@
 # X side of run_bridge_sync.sh: an X client of the bridge's engine display (DISPLAY) that moves, resizes,
 # raises and flags windows the way their own clients would. Needs python3-xlib.
 # SPDX-License-Identifier: MIT
-import sys, time
+import os, sys, time
 from Xlib import display, X, Xatom, protocol
 d = display.Display()
 root = d.screen().root
@@ -133,6 +133,27 @@ if cmd in ('premap', 'place'):
         requests(w, then)
     d.sync()
     print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
+if cmd == 'twowin':  # twowin TITLEA TITLEB TRIGGER: two shown windows of one client; prints their ids, and once
+    # TRIGGER exists sets the X focus to the second from this same client (XSetInputFocus), then waits
+    title_a, title_b, trigger = sys.argv[2:5]
+    s = d.screen()
+    a = root.create_window(80, 80, 220, 140, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    b = root.create_window(380, 80, 220, 140, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    for w, title in ((a, title_a), (b, title_b)):
+        w.set_wm_name(title)
+        w.set_wm_class(title, title)
+        w.map()
+    d.sync()
+    print('%#x %#x' % (a.id, b.id), flush=True)
+    while not os.path.exists(trigger):
+        time.sleep(0.1)
+    d.set_input_focus(b, X.RevertToParent, X.CurrentTime)
+    d.sync()
+    print('focused', flush=True)
     while True:
         d.next_event()
 if cmd == 'menu':  # menu TITLE X Y W H: a window TITLE (WxH at X,Y) and, of the same client, an override-redirect
