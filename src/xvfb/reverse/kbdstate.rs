@@ -19,8 +19,12 @@
 //! - the latched modifiers, when they changed since the last request (and after `enter` or a keymap load). The X
 //!   server latches through its key-action filters, and a latch request also resets those, so it is not repeated
 //!   for nothing on every Shift press.
-//! - not the depressed modifiers: no request sets them, and the X server has them from the keys it was sent (keys
-//!   already held when the keyboard comes are KBD-3's).
+//! - not the depressed modifiers: no request sets them, and the X server has them from the keys it was sent.
+//!   Keys and modifiers already held when the keyboard comes are in `wl_keyboard.enter`'s keys; XTest cannot set
+//!   them down without a KeyPress (an Alt held across Alt+Tab would open menu mnemonics), so they are latched
+//!   instead, as Xwayland's own enter does: the next key or button carries them, and the X server clears the
+//!   latch after it. A long hold is honoured only for that first event, unlike Xwayland. The latches are cleared
+//!   on leave and after the first key or button (`clear_held`).
 //!
 //! x11rb's LatchLockState has no `latchMods` (xcb-proto has a pad byte there), so the request is encoded here.
 //!
@@ -39,7 +43,7 @@
 use std::io::IoSlice;
 
 use x11rb::connection::{Connection as _, RequestConnection as _};
-use x11rb::protocol::xkb;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::rust_connection::RustConnection;
 
 use super::State;
@@ -83,6 +87,8 @@ fn group(index: u32) -> u8 {
 pub(super) struct KbdState {
     /// The latched modifiers last set; `None`: none since the keyboard came, or the keymap was loaded.
     latched: Option<u8>,
+    /// The real modifiers of the keys held when the keyboard came, latched for the first key or button.
+    held: u8,
     /// The locked group and modifiers last set (for the log).
     last: Option<(u8, u8)>,
     /// The desktop's layout last reported to the backend; `None`: none since the keyboard came.
@@ -94,13 +100,30 @@ pub(super) struct KbdState {
 impl KbdState {
     /// The request that puts the desktop's state `m` on the reverse keyboards; remembers what it sets.
     pub fn next(&mut self, m: Modifiers) -> LatchLock {
-        let latches = real(m.latched);
+        let latches = real(m.latched) | self.held;
         let changed = self.latched != Some(latches);
         self.latched = Some(latches);
         LatchLock {
             locks: real(m.locked),
             group: group(m.group),
             latches: changed.then_some(latches),
+        }
+    }
+
+    /// The modifiers of the keys held when the keyboard came (`wl_keyboard.enter`): latched with the desktop's
+    /// own latches for the next key or button.
+    pub fn set_held(&mut self, mods: u8) {
+        self.held = mods;
+        self.latched = None;
+    }
+
+    /// The first key or button after the keyboard came has carried the held modifiers, or the keyboard left: the
+    /// X server cleared its latches with that event, so the next `next` sets them again (the desktop's own
+    /// sticky latches included, if mutter reports them still).
+    pub fn clear_held(&mut self) {
+        if self.held != 0 {
+            self.held = 0;
+            self.latched = None;
         }
     }
 
@@ -237,11 +260,64 @@ impl State {
     }
 }
 
+/// The real modifiers the held `keys` (evdev keycodes from `wl_keyboard.enter`) depress, according to the X
+/// keyboard's modifier map `modmap` (keycode, real modifiers). Keys with no modifier mapping contribute nothing;
+/// so does a keycode the X keymap cannot have.
+pub(super) fn latch_mask(keys: &[u32], modmap: &[(u8, u8)]) -> u8 {
+    let mods = |kc: u8| {
+        modmap
+            .iter()
+            .find_map(|&(k, m)| (k == kc).then_some(m))
+            .unwrap_or(0)
+    };
+    keys.iter().fold(0, |mask, &key| {
+        let kc = key.checked_add(8).and_then(|k| u8::try_from(k).ok());
+        kc.map_or(mask, |kc| mask | mods(kc))
+    })
+}
+
+/// The modifier map of keyboard `device` over `x` (XKB on), and the latches for `keys` ([`latch_mask`]).
+pub(super) fn held_modifiers(
+    x: &RustConnection,
+    device: u16,
+    keys: &[u32],
+) -> Result<u8, AnyError> {
+    let map = x
+        .xkb_get_map(
+            device,
+            xkb::MapPart::MODIFIER_MAP,
+            xkb::MapPart::default(),
+            0,           // first_type
+            0,           // n_types
+            0,           // first_key_sym
+            0,           // n_key_syms
+            0,           // first_key_action
+            0,           // n_key_actions
+            0,           // first_key_behavior
+            0,           // n_key_behaviors
+            0u16.into(), // virtual_mods
+            0,           // first_key_explicit
+            0,           // n_key_explicit
+            0,           // first_mod_map_key
+            0,           // n_mod_map_keys
+            0,           // first_v_mod_map_key
+            0,           // n_v_mod_map_keys
+        )?
+        .reply()?
+        .map;
+    let modmap: Vec<(u8, u8)> = map
+        .modmap_rtrn
+        .unwrap_or_default()
+        .iter()
+        .map(|m| (m.keycode, u16::from(m.mods) as u8))
+        .collect();
+    Ok(latch_mask(keys, &modmap))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::xvfb::reverse::keymap::tests::{Bed, components};
-    use x11rb::protocol::xkb::ConnectionExt as _;
     use x11rb::protocol::xproto::ConnectionExt as _;
 
     #[test]
@@ -286,6 +362,41 @@ mod tests {
             ..Modifiers::default()
         });
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn held_keys_latch_only_their_modifiers_for_the_first_event() {
+        // Shift_L, Control_L and Alt_L (evdev 42, 29, 56; X keycodes 50, 37, 64) in the modifier map
+        let modmap = [(50, 1), (62, 1), (37, 4), (105, 4), (64, 8), (108, 8)];
+        // Shift held with an ordinary key: only Shift is latched
+        assert_eq!(latch_mask(&[42, 38], &modmap), 1);
+        // Shift and Control held: both
+        assert_eq!(latch_mask(&[42, 29], &modmap), 5);
+        // a key with no modifier mapping, and a keycode X cannot have: nothing
+        assert_eq!(latch_mask(&[38], &modmap), 0);
+        assert_eq!(latch_mask(&[u32::MAX], &modmap), 0);
+    }
+
+    #[test]
+    fn held_modifiers_are_latched_with_the_desktops_own_and_cleared_after_it() {
+        let mut k = KbdState::default();
+        let desktop = Modifiers {
+            latched: 0x04,
+            ..Modifiers::default()
+        };
+        // the keyboard came with Shift held (1) while the desktop has Control latched (4)
+        k.set_held(0x01);
+        assert_eq!(k.next(desktop).latches, Some(0x05));
+        // mutter repeats its state (every Shift press): the held latch is not sent again
+        assert_eq!(k.next(desktop).latches, None);
+        // the first key or button carried both; the X server cleared its latches, so the desktop's own go on again
+        k.clear_held();
+        assert_eq!(k.next(desktop).latches, Some(0x04));
+        assert_eq!(k.next(desktop).latches, None);
+        // a keymap load resets the tracking but not the keys still held
+        k.set_held(0x02);
+        k.reset();
+        assert_eq!(k.next(Modifiers::default()).latches, Some(0x02));
     }
 
     #[test]
@@ -430,6 +541,35 @@ mod tests {
     const SHIFT: u16 = 0x01;
     const LOCK: u8 = 0x02;
     const MOD2: u8 = 0x10;
+
+    #[test]
+    fn a_real_x_server_maps_the_keys_held_at_enter_to_real_modifiers() {
+        let Some(bed) = Bed::new() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let set = components("pc+us+inet(evdev)");
+        for &k in &bed.keyboards {
+            super::super::keymap::load_by_name(&bed.reverse, k, &set).unwrap();
+        }
+        let master = *bed.keyboards.last().unwrap();
+        // Shift_L, Control_L and Alt_L are held when the keyboard enters
+        assert_eq!(
+            held_modifiers(&bed.reverse, master, &[42, 29, 56]).unwrap(),
+            0x01 | 0x04 | 0x08
+        );
+        // an ordinary key held alone latches nothing
+        assert_eq!(held_modifiers(&bed.reverse, master, &[38]).unwrap(), 0);
+        // and the latches carry into the next key, which the X server then clears
+        let mut k = KbdState::default();
+        k.set_held(held_modifiers(&bed.reverse, master, &[42]).unwrap());
+        let s = k.next(Modifiers::default());
+        apply(&bed.reverse, master, &s, true).unwrap();
+        assert_eq!(state_of(&bed.agent, master).2, 0x01);
+        let (_, state) = bed.type_key_state(KEY_A);
+        assert_eq!(state & SHIFT, SHIFT, "{state:#x}");
+        assert_eq!(state_of(&bed.agent, master).2, 0);
+    }
 
     #[test]
     fn a_real_x_server_takes_the_desktops_layout_and_locks_on_the_reverse_keyboards_only() {
