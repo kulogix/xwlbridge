@@ -160,6 +160,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 let pressed = bs == wl_pointer::ButtonState::Pressed;
                 if pressed {
                     state.press_serial = serial;
+                    if let Some(w) = state.pointer_on
+                        && let Some(s) = state.windows.get_mut(&w)
+                    {
+                        s.press_serial = serial;
+                    }
                     state.input_time = time;
                     let p = state.pointer_s.unwrap_or((0.0, 0.0));
                     // wl_pointer gives Linux BTN_* codes; the header's
