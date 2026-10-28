@@ -1762,13 +1762,20 @@ impl Connection {
             );
             drop(keymap);
             if let Some(events) = events {
-                for (down, kc) in events {
-                    let type_ = if down {
-                        xproto::KEY_PRESS_EVENT
-                    } else {
-                        xproto::KEY_RELEASE_EVENT
-                    };
-                    input.fake_input(self.id, type_, kc, 0, 0);
+                for ev in events {
+                    match ev {
+                        crate::bridge::keymap::KeyEvent::Keycode { press, kc } => {
+                            let type_ = if press {
+                                xproto::KEY_PRESS_EVENT
+                            } else {
+                                xproto::KEY_RELEASE_EVENT
+                            };
+                            input.fake_input(self.id, type_, kc, 0, 0);
+                        }
+                        crate::bridge::keymap::KeyEvent::Keysym { press, sym } => {
+                            input.fake_keysym(self.id, press, sym);
+                        }
+                    }
                 }
                 return;
             }

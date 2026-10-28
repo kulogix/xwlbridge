@@ -341,18 +341,21 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
 - **Spare keycodes** (ones the layout leaves empty) take keysyms with `ChangeKeyboardMapping`, as xdotool, x11vnc,
   pynput and RealVNC Server do for a keysym they find nowhere else. Pressing such a keycode types its keysym where
   the current layout has it, at any level: the bridge presses that key with the modifiers its level needs (Shift,
-  ISO_Level3_Shift for AltGr), and lets the modifiers go before the client's next key. The stock engines
-  (`-engine xvfb`/`xvnc`) do the same with the keysyms their X server shows on those keycodes.
+  ISO_Level3_Shift for AltGr), and lets the modifiers go before the client's next key. A keysym the active layout
+  cannot produce is injected with mutter RemoteDesktop's `NotifyKeyboardKeysym` (GNOME 46+), and released as that
+  keysym even if the keymap changed meanwhile; an older mutter still drops it. An AltGr latch from the client
+  (`ISO_Level3_Shift`) presses the keymap's own level-3 key. The stock engines (`-engine xvfb`/`xvnc`) do the
+  same with the keysyms their X server shows on those keycodes.
 - **Shortcuts with a non-Latin layout active** (Ctrl+C, Ctrl+V, Ctrl+Z, ... with `ru`, `uk`, `el`, `he`, `ar`):
   with Control, Alt or Super held, a keysym the current layout lacks but another layout of the compositor's
   keymap has is typed on that layout's key, pressed as it is. The compositor applies its current layout there
   (Ctrl + Cyrillic_es), and GTK, Qt and GNOME match the shortcut on that key, exactly as for a local user. GNOME
-  keeps a Latin layout in every keymap for this. Without such a modifier the keysym is not typed (it would come
-  out as the current layout's character on that key).
-- **Characters that the current layout does not have cannot be typed from X**: `xdotool type 'é'` on a
-  `us` layout types nothing for the `é` and still **exits 0** (the bridge logs the keysym once per client). Scripts
-  that check xdotool's exit code will not notice; type only what the layout has, or switch the compositor layout
-  first. Levels reachable only through a locking modifier (keypad digits with NumLock off) are not typed either.
+  keeps a Latin layout in every keymap for this. Without such a modifier the keysym is injected as a keysym
+  (GNOME 46+), so it types that character rather than the current layout's character on its key.
+- **Characters that the current layout does not have**: `xdotool type 'é'` on a `us` layout is injected with
+  `NotifyKeyboardKeysym` on GNOME 46+ (and types nothing on an older mutter, while still **exiting 0**; the bridge
+  logs the keysym once per client). Levels reachable only through a locking modifier (keypad digits with NumLock
+  off) are not typed either.
 - The core keyboard mapping (`GetKeyboardMapping`, `xmodmap -pke`) is laid out as Xorg's: levels 1 and 2 in
   columns 0 and 1, AltGr levels in columns 4 and 5 (7 keysyms per keycode), so tools that pick modifiers by column
   (xte, x11vnc) press ISO_Level3_Shift for AltGr characters. Unlike Xorg, columns 2 and 3 (group 2) are left empty

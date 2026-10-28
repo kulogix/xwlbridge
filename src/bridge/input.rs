@@ -81,6 +81,13 @@ pub trait VirtualKeyboard: Send + Sync {
     fn keymap(&self, format: u32, fd: BorrowedFd, size: u32);
     fn key(&self, time: u32, key: u32, state: u32);
     fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32);
+    /// Injects a keysym the keymap cannot produce (`mutter`'s
+    /// `NotifyKeyboardKeysym`). Returns whether the backend has it; the
+    /// default (Wayland virtual keyboards, wlr) does not, so callers fall
+    /// back to dropping the key as before.
+    fn keysym(&self, _keysym: u32, _state: u32) -> bool {
+        false
+    }
 }
 
 // XTest/core input event types (X.h)
@@ -213,7 +220,18 @@ enum Pending {
     /// The client disconnected after the input above, having been connected
     /// for `lived`: what it still holds once that is replayed is released
     /// (or lingers, see [`ONE_SHOT`]).
-    Gone { client: u32, lived: Duration },
+    /// A keysym injection that waits for devices the same way, with its
+    /// press/release pairing already decided.
+    Keysym {
+        at: Instant,
+        client: u32,
+        sym: u32,
+        press: bool,
+    },
+    Gone {
+        client: u32,
+        lived: Duration,
+    },
 }
 
 #[derive(Default)]
@@ -241,7 +259,7 @@ impl OnDemand {
             .queue
             .iter()
             .filter_map(|p| match p {
-                Pending::Event { at, client, .. }
+                Pending::Event { at, client, .. } | Pending::Keysym { at, client, .. }
                     if now.saturating_duration_since(*at) > PENDING_MAX_AGE =>
                 {
                     Some(*client)
@@ -254,7 +272,9 @@ impl OnDemand {
         }
         let (mut gone, mut dropped) = (Vec::new(), 0);
         self.queue.retain(|p| match p {
-            Pending::Event { client, at, .. } if stale.contains(client) => {
+            Pending::Event { client, at, .. } | Pending::Keysym { client, at, .. }
+                if stale.contains(client) =>
+            {
                 let last = self.cut.entry(*client).or_insert(*at);
                 *last = (*last).max(*at);
                 dropped += 1;
@@ -277,7 +297,7 @@ impl OnDemand {
     /// dropped (see [`expire`](Self::expire)): then it is dropped too, except
     /// a release, which is let through (it may end a press made before the
     /// burst; one of a dropped press does nothing).
-    fn cut_off(&mut self, client: u32, type_: u8, now: Instant) -> bool {
+    fn cut_off(&mut self, client: u32, demand: bool, now: Instant) -> bool {
         let Some(last) = self.cut.get_mut(&client) else {
             return false;
         };
@@ -286,7 +306,7 @@ impl OnDemand {
             return false;
         }
         *last = now;
-        matches!(type_, KEY_PRESS | BUTTON_PRESS | MOTION_NOTIFY)
+        demand
     }
 }
 
@@ -326,6 +346,9 @@ impl Default for InputPolicy {
 struct Held {
     keys: [u64; 4],
     buttons: u16, // bit = index into BUTTON_CODES
+    /// Keysyms injected for this client (a keysym can come twice, on two
+    /// spare keycodes): how many of its presses it still holds.
+    keysyms: HashMap<u32, u16>,
 }
 
 struct InputState {
@@ -346,6 +369,8 @@ struct InputState {
     /// press on 0->1 and a release on 1->0.
     key_count: [u8; 256],
     btn_count: [u8; 16],
+    /// The same for keysym-injected keys.
+    sym_count: HashMap<u32, u16>,
     /// The client dragging, and when it last sent pointer input.
     owner: Option<u32>,
     owner_last: Instant,
@@ -360,6 +385,7 @@ impl Default for InputState {
             btn_left: [None; BUTTON_CODES.len()],
             key_count: [0; 256],
             btn_count: [0; 16],
+            sym_count: HashMap::new(),
             owner: None,
             owner_last: Instant::now(),
         }
@@ -705,6 +731,12 @@ impl Input {
                     self.inject(client, type_, detail, x, y);
                     replayed += 1;
                 }
+                Pending::Keysym {
+                    client, sym, press, ..
+                } => {
+                    self.inject_keysym(client, press, sym);
+                    replayed += 1;
+                }
                 Pending::Gone { client, lived } => self.departed(client, lived),
             }
         }
@@ -743,7 +775,7 @@ impl Input {
         let mut dropped = 0;
         for p in queue {
             match p {
-                Pending::Event { .. } => dropped += 1,
+                Pending::Event { .. } | Pending::Keysym { .. } => dropped += 1,
                 Pending::Gone { client, lived } => self.departed(client, lived),
             }
         }
@@ -779,7 +811,11 @@ impl Input {
         for (c, lived) in gone {
             self.departed(c, lived);
         }
-        if od.cut_off(client, type_, self.now()) {
+        if od.cut_off(
+            client,
+            matches!(type_, KEY_PRESS | BUTTON_PRESS | MOTION_NOTIFY),
+            self.now(),
+        ) {
             return true;
         }
         if od.queue.is_empty()
@@ -832,6 +868,55 @@ impl Input {
                 x,
                 y,
                 sym,
+            });
+        }
+        if let Some(hook) = od.hook.as_ref() {
+            hook();
+        }
+        true
+    }
+
+    /// Queues a keysym injection for devices still to come (see
+    /// [`wait_for_devices`](Self::wait_for_devices)); a release only waits
+    /// when its press did.
+    fn wait_for_keysym(&self, client: u32, press: bool, sym: u32) -> bool {
+        let mut od = lock(&self.on_demand);
+        if od.hook.is_none() {
+            return false;
+        }
+        let (gone, stale) = od.expire(self.now());
+        if stale > 0 {
+            crate::vlog!(
+                "dropped {stale} input event(s) of a burst that waited too long for devices"
+            );
+        }
+        for (c, lived) in gone {
+            self.departed(c, lived);
+        }
+        if od.cut_off(client, press, self.now()) {
+            return true;
+        }
+        if od.queue.is_empty()
+            && self
+                .backend
+                .read()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some()
+        {
+            return false;
+        }
+        if od.refused || (!press && od.queue.is_empty()) {
+            if let Some(hook) = od.hook.as_ref() {
+                hook();
+            }
+            return true;
+        }
+        if !press || od.queue.len() < PENDING_MAX {
+            od.queue.push_back(Pending::Keysym {
+                at: self.now(),
+                client,
+                sym,
+                press,
             });
         }
         if let Some(hook) = od.hook.as_ref() {
@@ -1070,10 +1155,12 @@ impl Input {
         {
             let mut od = lock(&self.on_demand);
             od.cut.remove(&client);
-            let queued = od
-                .queue
-                .iter()
-                .any(|p| matches!(p, Pending::Event { client: c, .. } if *c == client));
+            let queued = od.queue.iter().any(|p| match p {
+                Pending::Event { client: c, .. } | Pending::Keysym { client: c, .. } => {
+                    *c == client
+                }
+                Pending::Gone { .. } => false,
+            });
             if queued {
                 od.queue.push_back(Pending::Gone { client, lived });
                 return;
@@ -1096,8 +1183,8 @@ impl Input {
             return;
         }
         lock(&self.moved).retain(|&(c, _), _| c != client);
-        let mut st = lock(&self.state);
-        let st = &mut *st;
+        let mut state = lock(&self.state);
+        let st = &mut *state;
         if st.owner == Some(client) {
             st.owner = None;
         }
@@ -1107,6 +1194,17 @@ impl Input {
         let Some(h) = st.clients.remove(&client) else {
             return;
         };
+        // keysym injections are not physical keys to keep as orphans: let
+        // them go now, so -xtestpersist/-xtestgrace can't leave one stuck
+        let mut syms_up = Vec::new();
+        for &sym in h.keysyms.keys() {
+            let all = st.sym_count.entry(sym).or_insert(0);
+            *all = all.saturating_sub(1);
+            if *all == 0 {
+                st.sym_count.remove(&sym);
+                syms_up.push(sym);
+            }
+        }
         let mut kept = 0;
         for (w, &word) in h.keys.iter().enumerate() {
             let dup = st.orphan.keys[w] & word;
@@ -1147,6 +1245,16 @@ impl Input {
             );
             self.linger_cv.notify_all();
         }
+        drop(state);
+        if !syms_up.is_empty() {
+            let guard = self.backend.read().unwrap_or_else(PoisonError::into_inner);
+            if let Some(b) = guard.as_ref() {
+                for sym in syms_up {
+                    b.keyboard.keysym(sym, 0);
+                }
+                (b.flush)();
+            }
+        }
     }
 
     /// Releases everything `client` held, as [`client_gone`](Self::client_gone)
@@ -1186,6 +1294,18 @@ impl Input {
             if held.buttons & (1 << i) != 0 && self.drop_button_count(i) {
                 b.pointer.button(self.time(), code, ButtonState::Released);
                 b.pointer.frame();
+                released += 1;
+            }
+        }
+        for &sym in held.keysyms.keys() {
+            let last = {
+                let mut st = lock(&self.state);
+                let all = st.sym_count.entry(sym).or_insert(0);
+                *all = all.saturating_sub(1);
+                *all == 0
+            };
+            if last {
+                b.keyboard.keysym(sym, 0);
                 released += 1;
             }
         }
@@ -1263,6 +1383,73 @@ impl Input {
             return;
         }
         self.inject(client, type_, detail, x, y);
+    }
+
+    /// Injects a keysym the compositor keymap can't produce (a character
+    /// outside the layout, or an AltGr character when the layout has one).
+    /// Used by [`keymap::Synth`](crate::bridge::keymap::Synth).
+    #[allow(dead_code)] // only the gnome backend's keyboard can inject keysyms
+    pub fn fake_keysym(&self, client: u32, press: bool, sym: u32) {
+        if self.policy.view_only {
+            return;
+        }
+        let now_ms = self.elapsed().as_millis() as u64 + 1;
+        if press {
+            self.last_demand_ms.store(now_ms, Ordering::Relaxed);
+        }
+        self.last_input_ms.store(now_ms, Ordering::Relaxed);
+        if self.wait_for_keysym(client, press, sym) {
+            return;
+        }
+        self.inject_keysym(client, press, sym);
+    }
+
+    /// Handles a keysym the compositor's keymap can't produce: its virtual
+    /// keyboard may inject it directly (`NotifyKeyboardKeysym`); a backend
+    /// without that drops it, as before. Presses and releases are paired by
+    /// the caller (keymap::Synth), so a keymap change can't mismatch them.
+    fn inject_keysym(&self, client: u32, press: bool, sym: u32) {
+        let send = {
+            let mut st = lock(&self.state);
+            let st = &mut *st;
+            if press {
+                let held = st.clients.entry(client).or_default();
+                let count = held.keysyms.entry(sym).or_insert(0);
+                if *count > 0 {
+                    return; // autorepeat
+                }
+                *count = 1;
+                let all = st.sym_count.entry(sym).or_insert(0);
+                *all = all.saturating_add(1);
+                *all == 1
+            } else {
+                let mut dropped = 0;
+                if let Some(held) = st.clients.get_mut(&client)
+                    && let Some(count) = held.keysyms.get_mut(&sym)
+                    && *count > 0
+                {
+                    *count -= 1;
+                    dropped += 1;
+                    if *count == 0 {
+                        held.keysyms.remove(&sym);
+                    }
+                }
+                if dropped == 0 {
+                    return; // not this client's to release
+                }
+                let all = st.sym_count.entry(sym).or_insert(0);
+                *all = all.saturating_sub(dropped);
+                *all == 0
+            }
+        };
+        if !send {
+            return;
+        }
+        let guard = self.backend.read().unwrap_or_else(PoisonError::into_inner);
+        let Some(b) = guard.as_ref() else { return };
+        if b.keyboard.keysym(sym, press as u32) {
+            (b.flush)();
+        }
     }
 
     fn inject(&self, client: u32, type_: u8, detail: u8, x: i16, y: i16) {
@@ -1452,6 +1639,22 @@ mod tests {
             self.0.0.lock().unwrap().push(format!("k{key}{s}"));
         }
         fn modifiers(&self, _: u32, _: u32, _: u32, _: u32) {}
+        fn keysym(&self, keysym: u32, state: u32) -> bool {
+            let s = if state != 0 { "+" } else { "-" };
+            self.0.0.lock().unwrap().push(format!("s{keysym:x}{s}"));
+            true
+        }
+    }
+    /// A keyboard without `NotifyKeyboardKeysym` (Wayland virtual keyboards,
+    /// old mutter): the trait's default drops a keysym.
+    struct NoKeysym(Log);
+    impl VirtualKeyboard for NoKeysym {
+        fn keymap(&self, _: u32, _: BorrowedFd, _: u32) {}
+        fn key(&self, _: u32, key: u32, state: u32) {
+            let s = if state != 0 { "+" } else { "-" };
+            self.0.0.lock().unwrap().push(format!("k{key}{s}"));
+        }
+        fn modifiers(&self, _: u32, _: u32, _: u32, _: u32) {}
     }
 
     fn input(policy: InputPolicy) -> (Input, Log) {
@@ -1485,6 +1688,65 @@ mod tests {
         assert_eq!(log.take(), vec!["k30+"]);
         i.fake_input(B, KEY_RELEASE, KC, 0, 0);
         assert_eq!(log.take(), vec!["k30-"]);
+    }
+
+    #[test]
+    fn keysym_injection_records_presses_and_releases_in_pairs() {
+        let (i, log) = input(InputPolicy::default());
+        i.fake_keysym(A, true, 0xe9);
+        i.fake_keysym(A, false, 0xe9);
+        assert_eq!(log.take(), vec!["se9+", "se9-"]);
+        // a release after the keymap changed still names the pressed keysym
+        i.fake_keysym(A, true, 0x20ac);
+        i.fake_keysym(A, false, 0x20ac);
+        assert_eq!(log.take(), vec!["s20ac+", "s20ac-"]);
+    }
+
+    #[test]
+    fn disconnect_releases_a_keysym_injection_and_foreign_releases_are_dropped() {
+        let (i, log) = input(InputPolicy::default());
+        i.fake_keysym(A, true, 0xe9);
+        log.take();
+        i.fake_keysym(B, false, 0xe9); // not B's
+        assert!(log.take().is_empty());
+        i.client_gone(A, LONG);
+        assert_eq!(log.take(), vec!["se9-"]);
+    }
+
+    #[test]
+    fn a_held_keysym_is_released_even_with_persist_or_linger() {
+        let (i, log) = persist();
+        i.fake_keysym(A, true, 0xe9);
+        log.take();
+        i.client_gone(A, LONG);
+        assert_eq!(log.take(), vec!["se9-"], "not kept as an orphan");
+    }
+
+    #[test]
+    fn keysym_falls_back_to_dropping_without_notify_keyboard_keysym() {
+        let log = Log::default();
+        let i = Input::new(100, 100, InputPolicy::default());
+        i.set_devices(
+            Box::new(|| {}),
+            Box::new(Ptr(log.clone())),
+            Box::new(NoKeysym(log.clone())),
+        );
+        let null = std::fs::File::open("/dev/null").unwrap();
+        use std::os::fd::AsFd;
+        i.set_keymap(1, null.as_fd(), 0);
+        i.fake_keysym(A, true, 0xe9);
+        i.fake_keysym(A, false, 0xe9);
+        assert!(log.take().is_empty(), "dropped, as before the fix");
+    }
+
+    #[test]
+    fn keysyms_wait_for_devices_and_replay_in_order() {
+        let (i, log, _) = on_demand();
+        i.fake_keysym(A, true, 0xe9);
+        i.fake_keysym(A, false, 0xe9);
+        install(&i, &log);
+        i.replay_pending();
+        assert_eq!(log.take(), vec!["se9+", "se9-"]);
     }
 
     #[test]

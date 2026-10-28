@@ -2180,14 +2180,21 @@ impl Agent {
         drop(keymap);
         match events {
             Some(events) => {
-                for (down, k) in events {
-                    input.fake_input(
-                        AGENT_CLIENT,
-                        if down { KEY_PRESS } else { KEY_RELEASE },
-                        k,
-                        0,
-                        0,
-                    );
+                for ev in events {
+                    match ev {
+                        crate::bridge::keymap::KeyEvent::Keycode { press, kc } => {
+                            input.fake_input(
+                                AGENT_CLIENT,
+                                if press { KEY_PRESS } else { KEY_RELEASE },
+                                kc,
+                                0,
+                                0,
+                            );
+                        }
+                        crate::bridge::keymap::KeyEvent::Keysym { press, sym } => {
+                            input.fake_keysym(AGENT_CLIENT, press, sym);
+                        }
+                    }
                 }
             }
             None => input.fake_input(

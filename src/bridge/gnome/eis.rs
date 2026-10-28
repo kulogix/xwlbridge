@@ -252,6 +252,8 @@ pub struct Shared {
     origin: Mutex<(i32, i32)>,
     /// The session's recorded streams, for matching regions to the layout.
     areas: Vec<StreamArea>,
+    /// `NotifyKeyboardKeysym`, when this mutter has it.
+    keysym: Option<super::dbus::KeysymInjector>,
     /// Events on their way out (lock order: `devices` before `out`).
     out: Mutex<Outbox<Device>>,
     /// Wakes the backend thread to flush on `POLLOUT` or at a pacing deadline.
@@ -281,6 +283,7 @@ impl Eis {
         fd: OwnedFd,
         origin: (i32, i32),
         areas: Vec<StreamArea>,
+        keysym: Option<super::dbus::KeysymInjector>,
         wake: Arc<Wake>,
     ) -> std::io::Result<Eis> {
         let batch = outbox::batch_for(set_sndbuf(&fd, SNDBUF));
@@ -300,6 +303,7 @@ impl Eis {
                 devices: Mutex::new(Devices::default()),
                 origin: Mutex::new(origin),
                 areas,
+                keysym,
                 out: Mutex::new(Outbox::new(batch)),
                 wake,
                 invalid: AtomicU64::new(0),
@@ -816,6 +820,13 @@ impl VirtualKeyboard for GnomeKeyboard {
             });
             self.0.push(Op::Frame { dev: dev.clone() });
         }
+    }
+
+    fn keysym(&self, keysym: u32, state: u32) -> bool {
+        self.0
+            .keysym
+            .as_ref()
+            .is_some_and(|inject| inject(keysym, state != 0))
     }
 }
 

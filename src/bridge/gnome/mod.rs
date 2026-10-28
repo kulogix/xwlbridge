@@ -1305,8 +1305,9 @@ impl Backend {
                         })
                     })
                     .collect();
+                let keysym = session.keysym_injector();
                 let eis = session.eis.take().and_then(|fd| {
-                    Eis::new(fd, self.logical_origin(), areas, self.wake.clone())
+                    Eis::new(fd, self.logical_origin(), areas, keysym, self.wake.clone())
                         .map_err(|e| crate::warning!("gnome: EIS socket: {e}"))
                         .ok()
                 });
