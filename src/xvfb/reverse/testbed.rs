@@ -70,6 +70,7 @@ pub(super) struct Commit {
     pub buffer: Option<(i32, i32)>,
     pub destination: Option<(i32, i32)>,
     pub opaque: Option<Vec<(i32, i32, i32, i32)>>,
+    pub input: Option<Vec<(i32, i32, i32, i32)>>,
     /// The parent commit that applied this state (a synchronized subsurface's
     /// commit is deferred until then; see [`Books::batch`]).
     pub batch: u64,
@@ -113,6 +114,9 @@ struct Top {
     /// The state requests asked before the first commit (their opcodes), answered at it.
     pending: Vec<u16>,
 }
+
+/// A wl_region's rectangles as the fake mutter saw them.
+type RegionRects = Vec<(i32, i32, i32, i32)>;
 
 /// The fake mutter's books.
 #[derive(Debug, Default)]
@@ -162,15 +166,19 @@ pub(super) struct Books {
     /// Each xdg_positioner's latest state.
     positioners: HashMap<u32, PositionerState>,
     /// Each wl_region's rectangles.
-    regions: HashMap<u32, Vec<(i32, i32, i32, i32)>>,
+    regions: HashMap<u32, RegionRects>,
     /// Pending surface state, applied by the next commit.
     pending_attach: HashMap<u32, u32>,
     pending_destination: HashMap<u32, (i32, i32)>,
     pending_opaque: HashMap<u32, u32>,
+    /// set_input_region's region rectangles as they were at the request (the
+    /// region may be destroyed at once); None is the request's NULL.
+    pending_input: HashMap<u32, Option<RegionRects>>,
     /// Committed surface state.
     surface_buffer: HashMap<u32, Option<u32>>,
     surface_destination: HashMap<u32, (i32, i32)>,
     surface_opaque: HashMap<u32, Option<u32>>,
+    surface_input: HashMap<u32, Option<RegionRects>>,
     /// Each xdg_surface's wl_surface.
     xdg_surface_of: HashMap<u32, u32>,
     /// Each live popup's xdg_surface, and its parent's.
@@ -581,6 +589,14 @@ impl Books {
                 (_, Some(Kind::Surface), 4) => {
                     self.pending_opaque.insert(id, arg(0));
                 }
+                // wl_surface.set_input_region(region): snapshot the region,
+                // which the client may destroy before the commit
+                (_, Some(Kind::Surface), 5) => {
+                    let region = arg(0);
+                    let rects = (region != 0)
+                        .then(|| self.regions.get(&region).cloned().unwrap_or_default());
+                    self.pending_input.insert(id, rects);
+                }
                 // wl_surface.commit: a toplevel's first commit is answered
                 (_, Some(Kind::Surface), 6) => {
                     if let Some(buffer) = self.pending_attach.remove(&id) {
@@ -593,6 +609,9 @@ impl Books {
                     if let Some(region) = self.pending_opaque.remove(&id) {
                         self.surface_opaque
                             .insert(id, (region != 0).then_some(region));
+                    }
+                    if let Some(input) = self.pending_input.remove(&id) {
+                        self.surface_input.insert(id, input);
                     }
                     let buffer_id = self.surface_buffer.get(&id).copied().flatten();
                     if let Some(b) = buffer_id
@@ -615,12 +634,14 @@ impl Books {
                         .copied()
                         .flatten()
                         .and_then(|r| self.regions.get(&r).cloned());
+                    let input = self.surface_input.get(&id).cloned().flatten();
                     let commit = Commit {
                         surface: id,
                         buffer_id,
                         buffer,
                         destination,
                         opaque,
+                        input,
                         batch: self.batch,
                     };
                     if self.is_sync_subsurface(id) {
@@ -3258,6 +3279,60 @@ mod tests {
             commit.opaque,
             Some(vec![(0, 0, i32::from(cw) / 2, i32::from(ch) / 2)]),
             "the opaque region is the content, not the padding"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_input_shape_becomes_the_surface_input_region_at_scale_2() {
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let w = bed.window((20, 20, 101, 77), false, &[]);
+        bed.client
+            .shape_rectangles(
+                SO::SET,
+                SK::INPUT,
+                ClipOrdering::UNSORTED,
+                w,
+                0,
+                0,
+                &[
+                    Rectangle {
+                        x: 1,
+                        y: 3,
+                        width: 4,
+                        height: 5,
+                    },
+                    Rectangle {
+                        x: 51,
+                        y: 41,
+                        width: 20,
+                        height: 10,
+                    },
+                ],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.client.sync().unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        let surface = s.surface.id().protocol_id();
+        let commit = buffer_commit(&bed, surface);
+        assert_eq!(
+            commit.input,
+            Some(vec![(0, 1, 3, 3), (25, 20, 11, 6)]),
+            "the input shape is the surface input region in logical coordinates, rounded outward"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }

@@ -16,6 +16,7 @@ use x11rb::protocol::xproto::{ConnectionExt as _, Window};
 use x11rb::protocol::{composite, shm};
 
 use super::decor;
+use super::shape;
 use super::{
     AnyError, BufferMark, Buffers, FeedbackMark, Fence, POOL_SHRINK_AFTER, Parent, PresentKind,
     Role, RustConnection, State, Target, attach_parent, buffer_x, content_logical, frame_bytes,
@@ -215,6 +216,18 @@ fn place_rect(map: *mut u8, packed: usize, slot: usize, width: u16, r: DamageRec
             let dst = map.add(start + row * stride * 4);
             std::ptr::copy_nonoverlapping(src, dst, row_bytes);
         }
+    }
+}
+
+/// The wl_shm format a shown window's buffers need: alpha for a framed
+/// parent (transparent margins), a depth-32 client, an unframed depth-24
+/// buffer that padding made larger, and any bounding-shaped window (outside
+/// the shape is premultiplied transparent); XRGB8888 otherwise.
+fn buffer_format(framed: bool, depth: u8, padded: bool, shaped: bool) -> wl_shm::Format {
+    if framed || depth == 32 || (depth == 24 && padded) || shaped {
+        wl_shm::Format::Argb8888
+    } else {
+        wl_shm::Format::Xrgb8888
     }
 }
 
@@ -1066,25 +1079,27 @@ impl State {
         }
         let scale_now = self.scale();
         let realloc = self.windows.get(&w).is_some_and(|s| {
-            let (sw, sh) = self.surface_x(s.frame, (s.width, s.height));
+            let (surf_w, surf_h) = self.surface_x(s.frame, (s.width, s.height));
             // a presented game's buffers are the emulated monitor (its own
             // CPU/GPU path, below), not padded here: that path composes and
             // attaches monitor-sized frames itself
             let (sw, sh) = buffer_x(
                 s.viewport.is_some() && s.present.is_none(),
-                i32::from(sw),
-                i32::from(sh),
+                i32::from(surf_w),
+                i32::from(surf_h),
                 scale_now,
             );
             let (sw, sh) = (
                 u16::try_from(sw).unwrap_or(u16::MAX),
                 u16::try_from(sh).unwrap_or(u16::MAX),
             );
+            let padded = (sw, sh) != (surf_w, surf_h);
+            let format = buffer_format(s.frame.is_framed(), s.depth, padded, s.shape.is_some());
             s.configured
                 && s.dirty
                 && s.buffers
                     .as_ref()
-                    .is_none_or(|b| (b.width, b.height) != (sw, sh))
+                    .is_none_or(|b| (b.width, b.height) != (sw, sh) || b.format != format)
         });
         if realloc {
             // (re)allocate for the current surface size (content + frame)
@@ -1111,11 +1126,9 @@ impl State {
             // unframed depth-24 buffer that padding made larger has
             // transparent padding, which XRGB8888 cannot express: it becomes
             // ARGB8888 with an opaque region over the content's integer cover.
-            let format = if s.frame.is_framed() || s.depth == 32 || (s.depth == 24 && padded) {
-                wl_shm::Format::Argb8888
-            } else {
-                wl_shm::Format::Xrgb8888
-            };
+            // A shaped window needs alpha for the pixels outside its
+            // bounding shape too, whatever its depth.
+            let format = buffer_format(s.frame.is_framed(), s.depth, padded, s.shape.is_some());
             let now = Instant::now();
             let replace = s.buffers.as_mut().is_some_and(|b| b.shrink_due(frame, now));
             if replace {
@@ -1158,6 +1171,7 @@ impl State {
                 b.busy = [false; 2];
                 b.width = width;
                 b.height = height;
+                b.format = format;
                 b.frame = frame;
                 // a reused slot may still hold a bigger old frame: clear it
                 // before the GetImage writes the new one
@@ -1208,6 +1222,7 @@ impl State {
                     busy: [false; 2],
                     width,
                     height,
+                    format,
                     frame,
                     capacity,
                     base: 0,
@@ -1228,6 +1243,8 @@ impl State {
         let Some(s) = self.windows.get(&w) else {
             return Ok(());
         };
+        // kept for the mask pass below (the region caches its row spans)
+        let shape = s.shape.clone();
         // the first commit at a new S does not wait for the frame callback
         // of the last one: the surface goes to the new S within a frame
         // (livescale.rs; an occluded window's callback may come much later)
@@ -1424,6 +1441,11 @@ impl State {
             }
             if !p.painted {
                 p.painted = true;
+                if shape.is_some() {
+                    crate::vlog!(
+                        "-showwindows: {w:#x} is shaped, but an emulated-mode presentation is not masked"
+                    );
+                }
                 crate::log!(
                     "-showwindows: {w:#x}'s first emulated-mode frame {bw}x{bh} -> {}x{} at {},{} ({:.1} ms after the mode)",
                     p.dest.0,
@@ -1553,6 +1575,7 @@ impl State {
                     (cw, ch),
                     fx.left.max(0) as u16,
                     s.depth != 32,
+                    shape.as_ref(),
                     (bl, br),
                 );
             } else {
@@ -1561,6 +1584,17 @@ impl State {
                 // coverage (copied damage was finished when it was read)
                 if s.depth != 32 {
                     opaque_rects(pixels, b.slot(i), b.width, &written);
+                }
+                if let Some(region) = shape.as_ref() {
+                    shape::mask_rects(
+                        pixels,
+                        b.slot(i),
+                        usize::from(b.width) * 4,
+                        (damage.0, damage.1, i32::from(cw), i32::from(ch)),
+                        region,
+                        s.depth != 32,
+                        &written,
+                    );
                 }
                 round_corner_rects(
                     pixels,
@@ -1646,10 +1680,24 @@ impl State {
                         (cw, ch),
                         0,
                         opaque,
+                        shape.as_ref(),
                         (radius, radius),
                     );
-                } else if opaque {
-                    opaque_rects(pixels, b.slot(i), b.width, &written);
+                } else {
+                    if opaque {
+                        opaque_rects(pixels, b.slot(i), b.width, &written);
+                    }
+                    if let Some(region) = shape.as_ref() {
+                        shape::mask_rects(
+                            pixels,
+                            b.slot(i),
+                            usize::from(b.width) * 4,
+                            (0, 0, i32::from(cw), i32::from(ch)),
+                            region,
+                            opaque,
+                            &written,
+                        );
+                    }
                 }
                 clear_padding(
                     &mut pixels[b.slot(i)..][..b.frame],
@@ -1659,7 +1707,10 @@ impl State {
                     cw,
                     ch,
                 );
-                if opaque && let Some(compositor) = compositor.as_ref() {
+                if opaque
+                    && shape.is_none()
+                    && let Some(compositor) = compositor.as_ref()
+                {
                     // the content's integer cover is opaque; the padding
                     // (outside it) stays transparent and gets no input
                     let region = compositor.create_region(&self.qh, ());
@@ -1670,6 +1721,33 @@ impl State {
                     region.add(0, 0, ow, oh);
                     s.surface.set_opaque_region(Some(&region));
                     opaque_region = Some(region);
+                }
+            } else if let Some(region) = shape.as_ref() {
+                // unframed and unpadded: the GetImage wrote the content
+                // directly into the slot; mask its rows in place
+                // SAFETY: `map` is the mmap of `len` bytes made above.
+                let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
+                let opaque = s.depth == 24;
+                let content = (0, 0, i32::from(cw), i32::from(ch));
+                if full {
+                    shape::mask(
+                        pixels,
+                        b.slot(i),
+                        usize::from(b.width) * 4,
+                        content,
+                        region,
+                        opaque,
+                    );
+                } else {
+                    shape::mask_rects(
+                        pixels,
+                        b.slot(i),
+                        usize::from(b.width) * 4,
+                        content,
+                        region,
+                        opaque,
+                        &written,
+                    );
                 }
             }
             let parent = Parent {
@@ -1948,6 +2026,34 @@ fn shadow_buffers(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_shaped_depth_24_window_needs_argb_whatever_its_padding() {
+        for framed in [false, true] {
+            for padded in [false, true] {
+                assert_eq!(
+                    buffer_format(framed, 24, padded, true),
+                    wl_shm::Format::Argb8888,
+                    "framed {framed}, padded {padded}: the shape needs alpha"
+                );
+            }
+        }
+        assert_eq!(
+            buffer_format(false, 24, false, false),
+            wl_shm::Format::Xrgb8888,
+            "an unshaped, unpadded depth-24 window keeps the cheaper format"
+        );
+        assert_eq!(
+            buffer_format(false, 24, true, false),
+            wl_shm::Format::Argb8888,
+            "transparent padding needs alpha"
+        );
+        assert_eq!(
+            buffer_format(false, 32, false, false),
+            wl_shm::Format::Argb8888,
+            "a depth-32 client's own alpha needs it"
+        );
+    }
+
     /// The frame path's placement (try_paint's GetImage, `arrange_content`
     /// and the damage rectangle): the buffer is the surface box in X pixels,
     /// so the content's first pixel sits at `(margin*S, header*S)` — the
@@ -2005,6 +2111,7 @@ mod tests {
                 content,
                 fx.left.max(0) as u16,
                 false,
+                None,
                 (0.0, 0.0),
             );
             let at = |x: usize, y: usize| -> [u8; 4] {
