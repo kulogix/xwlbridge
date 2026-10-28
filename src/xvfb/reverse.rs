@@ -2989,9 +2989,14 @@ fn run(
         state.first_frames_sized();
         if state.sync.is_some() {
             state.sync_poll();
-            while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
-                state.x_event(ev, seq, &qh);
-            }
+        }
+        // what the reads above pulled in is worked before the poll waits on
+        // the socket: the geometry and image replies carry the events queued
+        // around them, and in the queue such an event waits for the next
+        // wakeup, up to the second the poll sleeps without the sync's own
+        // traffic
+        while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
+            state.x_event(ev, seq, &qh);
         }
         state.x.flush()?;
         match wl.flush() {
@@ -5980,6 +5985,10 @@ impl State {
         self.track.update(pos, time);
         self.last_pos = Some((x, y));
         let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+        // the motion leaves at once: the loop's own flush is after
+        // after_dispatch's repaints (headers, shadows), which would trail
+        // the desktop's pointer by a repaint
+        let _ = self.x.flush();
     }
 
     /// A pointer frame during a held self-drag: the X pointer goes where the
@@ -5999,6 +6008,8 @@ impl State {
         }
         self.last_pos = Some((x, y));
         let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+        // (as `motion`: the frame's motion leaves at once)
+        let _ = self.x.flush();
     }
 
     /// Smooth scrolling (touchpad fingers, continuous devices) as wheel
@@ -6519,6 +6530,9 @@ impl State {
             self.pointer_on
         );
         let _ = xtest::fake_input(&self.x, ty, b, 0, self.root, 0, 0, 0);
+        // the click leaves at once: its focus change (and the raise with it)
+        // must not wait for the loop's repaints
+        let _ = self.x.flush();
     }
 
     fn drop_drag_pointer(&mut self) {
@@ -6539,6 +6553,8 @@ impl State {
             let _ = xtest::fake_input(&self.x, BUTTON_PRESS, b, 0, self.root, 0, 0, 0);
             let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
         }
+        // the wheel leaves as one input event, not per request
+        let _ = self.x.flush();
     }
 
     fn key(&mut self, key: u32, pressed: bool) {
@@ -6552,6 +6568,9 @@ impl State {
         }
         let ty = if pressed { KEY_PRESS } else { KEY_RELEASE };
         let _ = xtest::fake_input(&self.x, ty, kc, 0, self.root, 0, 0, 0);
+        // the key leaves at once, not with the loop's flush after the
+        // repaints
+        let _ = self.x.flush();
     }
 
     /// The keyboard went to another window (the person clicked it): close the
@@ -6587,6 +6606,8 @@ impl State {
         for kc in std::mem::take(&mut self.keys_down) {
             let _ = xtest::fake_input(&self.x, KEY_RELEASE, kc, 0, self.root, 0, 0, 0);
         }
+        // (as `key`: the releases leave at once)
+        let _ = self.x.flush();
     }
 
     fn release_buttons(&mut self) {
@@ -6600,6 +6621,8 @@ impl State {
             let w = self.held_on.take();
             self.sync_held(w, false);
         }
+        // (as `button`: the releases leave at once)
+        let _ = self.x.flush();
     }
 
     /// Gives `w` the reverse keyboard the way an ICCCM window manager gives
