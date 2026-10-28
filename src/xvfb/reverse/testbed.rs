@@ -3147,6 +3147,8 @@ mod tests {
             );
         }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     /// The client's next event matching `want`, within `ms`. Nothing flushes the bridge's connection here: what
     /// this waits for must already be on the wire.
     fn wait_for_event(
