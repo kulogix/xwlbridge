@@ -56,6 +56,12 @@ enum Kind {
     /// zwp_keyboard_shortcuts_inhibit_manager_v1 and its inhibitors.
     InhibitManager,
     Inhibitor,
+    /// zwp_pointer_constraints_v1, its locked and confined pointers.
+    PointerConstraints,
+    LockedPointer,
+    /// zwp_relative_pointer_manager_v1 and its relative pointers.
+    RelativeManager,
+    RelativePointer,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
 }
@@ -156,6 +162,8 @@ pub(super) struct Books {
     pub pools_made: u32,
     /// Every live wl_shm_pool's current size in bytes.
     pub pool_sizes: HashMap<u32, usize>,
+    /// Every `zwp_pointer_constraints_v1.lock_pointer`: (surface, pointer, lifetime).
+    pub lock_pointers: Vec<(u32, u32, u32)>,
     objects: HashMap<u32, Kind>,
     /// wl_shm buffers' sizes.
     buffers: HashMap<u32, (i32, i32)>,
@@ -190,7 +198,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 8] = [
+const GLOBALS: [(u32, &str, u32, Kind); 10] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -204,6 +212,13 @@ const GLOBALS: [(u32, &str, u32, Kind); 8] = [
         "zwp_keyboard_shortcuts_inhibit_manager_v1",
         1,
         Kind::InhibitManager,
+    ),
+    (9, "zwp_pointer_constraints_v1", 1, Kind::PointerConstraints),
+    (
+        10,
+        "zwp_relative_pointer_manager_v1",
+        1,
+        Kind::RelativeManager,
     ),
 ];
 
@@ -705,6 +720,25 @@ impl Books {
                     self.inhibitors.remove(&id);
                     self.destroyed(id, &mut out);
                 }
+                // zwp_pointer_constraints_v1.lock_pointer(new_id, surface, pointer, region, lifetime)
+                (_, Some(Kind::PointerConstraints), 1) => {
+                    self.objects.insert(arg(0), Kind::LockedPointer);
+                    self.lock_pointers.push((arg(1), arg(2), arg(4)));
+                }
+                // confine_pointer(new_id, surface, pointer, region, lifetime)
+                (_, Some(Kind::PointerConstraints), 2) => {
+                    self.objects.insert(arg(0), Kind::LockedPointer);
+                }
+                (_, Some(Kind::PointerConstraints), 0) => self.destroyed(id, &mut out),
+                // locked_pointer.destroy/set_cursor_position_hint/set_region
+                (_, Some(Kind::LockedPointer), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::LockedPointer), 1..=2) => {}
+                // zwp_relative_pointer_manager_v1.get_relative_pointer(new_id, pointer)
+                (_, Some(Kind::RelativeManager), 1) => {
+                    self.objects.insert(arg(0), Kind::RelativePointer);
+                }
+                (_, Some(Kind::RelativeManager), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::RelativePointer), 0) => self.destroyed(id, &mut out),
                 (_, Some(Kind::Region), 1) => {
                     self.regions.entry(id).or_default().push((
                         arg(0) as i32,
