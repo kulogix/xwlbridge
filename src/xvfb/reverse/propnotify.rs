@@ -142,6 +142,18 @@ impl State {
             {
                 self.refresh_presentation(e.window, qh)
             }
+            // E2: the declared type or the transient parent changed: the
+            // effective skip-taskbar (what the type forces) may have
+            Event::PropertyNotify(e)
+                if (e.atom == self.atoms.net_wm_window_type
+                    || e.atom == u32::from(AtomEnum::WM_TRANSIENT_FOR))
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
+            {
+                self.refresh_skips(e.window)
+            }
             // with window state synced, or xdg_activation_v1 bound: the
             // urgency hint (attention)
             Event::PropertyNotify(e)

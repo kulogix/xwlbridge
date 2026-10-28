@@ -1478,6 +1478,13 @@ struct Atoms {
     net_wm_window_type: u32,
     group_types: [u32; GROUP_TYPES.len()],
     group_normal: u32,
+    /// The `_NET_WM_WINDOW_TYPE`s the desktop is told about through
+    /// `SetInitialState`'s `type` and that the type-forced skips need
+    /// (UTILITY, TOOLBAR, DIALOG and MENU are `group_types`).
+    type_desktop: u32,
+    type_dock: u32,
+    /// `_NET_WM_WINDOW_TYPE_SPLASH` (MetaWindowType's SPLASHSCREEN).
+    type_splashscreen: u32,
     utf8_string: u32,
     net_wm_state: u32,
     net_wm_state_modal: u32,
@@ -2046,6 +2053,15 @@ struct Shown {
     /// the bridge owns the property, as mutter does on its own Xwayland;
     /// toplevels only).
     wm: wmstate::WinState,
+    /// Its type, as mutter recalculates it from the declared
+    /// `_NET_WM_WINDOW_TYPE`, modality and a transient parent
+    /// (`wmstate::recalc_type`).
+    kind: wmstate::Type,
+    /// The effective skip-taskbar and skip-pager (the client's hints plus
+    /// what the type forces, `wmstate::skip_hints`): what the desktop was
+    /// told, and what `_NET_WM_STATE` says.
+    skip_taskbar: bool,
+    skip_pager: bool,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
     /// What was asked of the compositor at map (`wmstate::at_map`) and is
@@ -2578,6 +2594,10 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_close_window, Bridge),
         (a.net_restack_window, Bridge),
         (a.net_wm_state_above, Extension("above")),
+        // W6/E2: skip-taskbar is carried out by the window extension
+        // (`SetSkipTaskbar`, and the initial state); skip-pager alone stays
+        // the property's, as the shell ignores it
+        (a.net_wm_state_skip_taskbar, Extension("skip-taskbar")),
         (
             a.net_wm_state_demands_attention,
             Activation("demands-attention"),
@@ -3115,6 +3135,9 @@ fn new_state(
             atom(b"_NET_WM_WINDOW_TYPE_MENU")?,
         ],
         group_normal: atom(b"_NET_WM_WINDOW_TYPE_NORMAL")?,
+        type_desktop: atom(b"_NET_WM_WINDOW_TYPE_DESKTOP")?,
+        type_dock: atom(b"_NET_WM_WINDOW_TYPE_DOCK")?,
+        type_splashscreen: atom(b"_NET_WM_WINDOW_TYPE_SPLASH")?,
         utf8_string: atom(b"UTF8_STRING")?,
         net_wm_state: atom(b"_NET_WM_STATE")?,
         net_wm_state_modal: atom(b"_NET_WM_STATE_MODAL")?,
@@ -4498,12 +4521,33 @@ impl State {
         // a pre-map HIDDEN is minimised after the first frame, as a WM_HINTS
         // IconicState is
         let asks = wmstate::at_map(&pre_map);
+        // the type mutter would see for this X window (its declared
+        // `_NET_WM_WINDOW_TYPE` recalculated from modality and a transient
+        // parent) and the skips it forces
+        let transient_for = self.transient_for(w).is_some();
+        let kind = wmstate::recalc_type(
+            self.declared_kind(w),
+            self.is_modal(w, pre_map.modal),
+            transient_for,
+        );
+        let (skip_taskbar, skip_pager) = wmstate::skip_hints(
+            kind,
+            transient_for,
+            pre_map.skip_taskbar,
+            pre_map.skip_pager,
+        );
         let starts_iconic = iconic;
         let iconic = iconic || asks.minimize;
         self.adopt_client(w);
         // the section 5.1 decision, from what the client declares; the frame
         // needs wl_subcompositor for its own header surface
-        let decision = self.frame_decision(w, no_input);
+        let mut decision = self.frame_decision(w, no_input);
+        // W6: a skip-taskbar window has no minimise function in mutter ("to
+        // prevent users from losing windows"): its header shows no minimise
+        // button, as GNOME's own Xwayland's frame does not
+        if skip_taskbar {
+            decision.minimize = false;
+        }
         let mut frame = if self.decorations && decision.framed && self.subcompositor.is_some() {
             decor::FrameGeom::ADWAITA
         } else {
@@ -4628,11 +4672,34 @@ impl State {
         // request cannot race the window's tag (winstate audit C2)
         if self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state")) {
             let attention = pre_map.attention || winsync::urgent(&self.wm_hints(w));
+            // E2: the type and skip-taskbar go with the same pending state,
+            // before the first show, so the desktop applies them as mutter
+            // applies an X window's type at manage (a UTILITY palette opens
+            // without taking the keyboard)
+            let (has_type, has_skip, map_focus) =
+                self.sync.as_ref().map_or((false, false, false), |s| {
+                    (
+                        s.has("window-type"),
+                        s.has("skip-taskbar"),
+                        s.has("map-focus"),
+                    )
+                });
+            let map_user_time = map_focus
+                .then(|| activation::map_user_time(self.user_time(w), self.last_input))
+                .flatten();
             if let Some(sync) = self.sync.as_mut() {
                 sync.tell(Request::SetInitialState {
                     xid: w,
                     above: pre_map.above,
                     attention,
+                    type_: if has_type {
+                        wmstate::initial_type(kind)
+                    } else {
+                        0
+                    },
+                    skip_taskbar: has_skip.then_some(skip_taskbar),
+                    user_time: map_user_time,
+                    no_input: map_focus.then_some(no_input),
                 });
                 // sync_flags at map finds the window told already: no second
                 // SetAbove/SetDemandsAttention for it
@@ -4779,6 +4846,9 @@ impl State {
             // what the client declared stands, and what was asked at map is
             // taken as accepted until the compositor answers (`wmstate::mapped`)
             wm: wmstate::mapped(pre_map),
+            kind,
+            skip_taskbar,
+            skip_pager,
             property: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
             fullscreen_due: Vec::new(),
@@ -4880,6 +4950,80 @@ impl State {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect()))
             .unwrap_or_default()
+    }
+
+    /// The type `w` declares (`_NET_WM_WINDOW_TYPE`): the first atom mutter
+    /// knows, as EWMH asks ("the Window Manager should use the first type it
+    /// understands"); `None` when there is none. mutter then recalculates it
+    /// ([`wmstate::recalc_type`]).
+    fn declared_kind(&self, w: Window) -> Option<wmstate::Type> {
+        use wmstate::Type;
+        for a in self.window_types(w) {
+            let kind = if a == self.atoms.group_normal {
+                Some(Type::Normal)
+            } else if a == self.atoms.group_types[0] {
+                Some(Type::Utility)
+            } else if a == self.atoms.group_types[1] {
+                Some(Type::Toolbar)
+            } else if a == self.atoms.group_types[2] {
+                Some(Type::Dialog)
+            } else if a == self.atoms.group_types[3] {
+                Some(Type::Menu)
+            } else if a == self.atoms.type_desktop {
+                Some(Type::Desktop)
+            } else if a == self.atoms.type_dock {
+                Some(Type::Dock)
+            } else if a == self.atoms.type_splashscreen {
+                Some(Type::Splashscreen)
+            } else {
+                None
+            };
+            if kind.is_some() {
+                return kind;
+            }
+        }
+        None
+    }
+
+    /// Re-evaluates shown toplevel `w`'s type and effective skips (its
+    /// declared type, modality, transient parent and hints) after a
+    /// `_NET_WM_STATE` SKIP_* request, or a change of
+    /// `_NET_WM_WINDOW_TYPE`/`WM_TRANSIENT_FOR`, and tells the desktop when
+    /// its skip-taskbar changed. The type itself is not changed after map:
+    /// a window keeps the type it was shown with, as the initial state is
+    /// the desktop's to apply before the first show.
+    fn refresh_skips(&mut self, w: Window) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let transient_for = self.transient_for(w).is_some();
+        let kind = wmstate::recalc_type(
+            self.declared_kind(w),
+            self.is_modal(w, s.wm.modal),
+            transient_for,
+        );
+        let (skip_taskbar, skip_pager) =
+            wmstate::skip_hints(kind, transient_for, s.wm.skip_taskbar, s.wm.skip_pager);
+        if (s.kind, s.skip_taskbar, s.skip_pager) == (kind, skip_taskbar, skip_pager) {
+            return;
+        }
+        let told = self.state_synced_toplevel(w)
+            && self.sync.as_ref().is_some_and(|s| s.has("skip-taskbar"));
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.kind = kind;
+            s.skip_taskbar = skip_taskbar;
+            s.skip_pager = skip_pager;
+        }
+        if told && let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetSkipTaskbar {
+                xid: w,
+                on: skip_taskbar,
+            });
+        }
+        self.publish_state(w);
     }
 
     /// P1: whether `w` may be a main window: NORMAL or untyped, with no
@@ -5294,6 +5438,9 @@ impl State {
                 tiles: 0,
                 resizing: false,
                 wm: wmstate::WinState::default(),
+                kind: wmstate::Type::Normal,
+                skip_taskbar: false,
+                skip_pager: false,
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
@@ -7583,7 +7730,13 @@ impl State {
         if !matches!(s.role, Role::Toplevel(_)) {
             return;
         }
-        let published = s.wm.published(carried);
+        let mut published = s.wm.published(carried);
+        // E2: the effective value (the hints plus what the type forces) is
+        // what mutter's property says, once the desktop was told it;
+        // skip-pager is native-equivalent because GNOME Shell reads only
+        // skip-taskbar
+        published.skip_taskbar = s.skip_taskbar && carried.skip_taskbar;
+        published.skip_pager = s.skip_pager;
         let v = wmstate::net_wm_state(&published, &atoms);
         if let Some(v) = s.property.write(v) {
             crate::vlog!(
@@ -7612,6 +7765,7 @@ impl State {
             .map_or_else(wmstate::Carried::default, |s| wmstate::Carried {
                 above: s.has("above") && s.layers.told_above(w),
                 attention: s.has("demands-attention") && s.attention.told(w),
+                skip_taskbar: s.has("skip-taskbar"),
             });
         wmstate::Carried {
             attention: extension.attention
@@ -10210,6 +10364,9 @@ impl State {
                 tiles: 0,
                 resizing: false,
                 wm: wmstate::WinState::default(),
+                kind: wmstate::Type::Normal,
+                skip_taskbar: false,
+                skip_pager: false,
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
@@ -12013,6 +12170,7 @@ mod tests {
         let a = super::Atoms {
             net_supported: 1,
             net_wm_state: 2,
+            net_wm_state_skip_taskbar: 9,
             net_active_window: 10,
             net_wm_state_above: 11,
             net_wm_state_demands_attention: 12,
@@ -12051,6 +12209,23 @@ mod tests {
         // the extension went (the lock screen) while the layout still fits
         let v = super::supported(&a, at(false, winsync::Reach::new(false, true), false));
         assert!(none(&v, &state));
+        // W6/E2: SKIP_TASKBAR is announced only when the extension carries
+        // it out (`skip-taskbar`); an old extension leaves it out
+        let mut with = features_030();
+        with.push("skip-taskbar".to_owned());
+        let v = super::supported(
+            &a,
+            super::Carries {
+                decorations: false,
+                reach: winsync::Reach::new(true, false),
+                features: &with,
+                work_area: false,
+                activation: false,
+            },
+        );
+        assert!(v.contains(&9), "{v:?}");
+        let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
+        assert!(!v.contains(&9), "{v:?}");
     }
 
     #[test]

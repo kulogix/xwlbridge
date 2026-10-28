@@ -97,16 +97,20 @@ def requests(w, steps):
 if cmd in ('premap', 'place'):
     # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
     # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
-    # Among the atoms, border:N gives the window an X border of N, and then:ACTION:ATOM[:ATOM2] is a _NET_WM_STATE
-    # request sent right after the map, in the same flush (before the window manager can have answered the map:
-    # Wine restoring a placement right after SW_SHOWMAXIMIZED)
+    # Among the atoms, border:N gives the window an X border of N, type:NAME writes NAME as its
+    # _NET_WM_WINDOW_TYPE before the map, and then:ACTION:ATOM[:ATOM2] is a _NET_WM_STATE request sent right after
+    # the map, in the same flush (before the window manager can have answered the map: Wine restoring a placement
+    # right after SW_SHOWMAXIMIZED)
     from Xlib import Xutil
     title = sys.argv[2]
     geo, atoms = ((80, 80, 220, 140), sys.argv[3:]) if cmd == 'premap' else \
         (tuple(int(v) for v in sys.argv[3:7]), sys.argv[7:])
     then = [a[len('then:'):] for a in atoms if a.startswith('then:')]
+    types = [a[len('type:'):] for a in atoms if a.startswith('type:')]
+    usertime = next((int(a[len('usertime:'):]) for a in atoms if a.startswith('usertime:')), None)
+    noinput = 'input:false' in atoms
     bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
-    atoms = [a for a in atoms if not a.startswith(('then:', 'border:'))]
+    atoms = [a for a in atoms if not a.startswith(('then:', 'border:', 'type:', 'usertime:', 'input:'))]
     s = d.screen()
     w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=s.white_pixel)
@@ -116,6 +120,14 @@ if cmd in ('premap', 'place'):
         w.set_wm_normal_hints(flags=Xutil.USPosition | Xutil.USSize, x=geo[0], y=geo[1], width=geo[2],
                               height=geo[3])
     w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in atoms])
+    if types:
+        w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
+                          [d.intern_atom(t) for t in types])
+    if usertime is not None:
+        w.change_property(d.intern_atom('_NET_WM_USER_TIME'), Xatom.CARDINAL, 32, [usertime])
+    if noinput:
+        # InputHint, input False (ICCCM's No Input model)
+        w.change_property(Xatom.WM_HINTS, Xatom.WM_HINTS, 32, [1, 0, 0, 0, 0, 0, 0, 0, 0])
     w.map()
     if then:
         requests(w, then)

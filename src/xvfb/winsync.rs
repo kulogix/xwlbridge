@@ -1565,6 +1565,17 @@ pub enum Request {
         xid: Xid,
         above: bool,
         attention: bool,
+        /// The declared X type the desktop is to apply before the first
+        /// show: 1 UTILITY, 2 TOOLBAR, 3 SPLASHSCREEN; 0 no key.
+        type_: u32,
+        /// Skip-taskbar at map, when the extension has the feature.
+        skip_taskbar: Option<bool>,
+        /// The window's `_NET_WM_USER_TIME` in compositor time (0: an
+        /// explicit zero), when the extension has `map-focus`.
+        user_time: Option<u32>,
+        /// WM_HINTS input false and no WM_TAKE_FOCUS, when the extension
+        /// has `map-focus`.
+        no_input: Option<bool>,
     },
     Activate {
         xid: Xid,
@@ -1574,6 +1585,10 @@ pub enum Request {
         xid: Xid,
     },
     SetAbove {
+        xid: Xid,
+        on: bool,
+    },
+    SetSkipTaskbar {
         xid: Xid,
         on: bool,
     },
@@ -1608,6 +1623,7 @@ impl Request {
             Request::Activate { .. } => "Activate",
             Request::Raise { .. } => "Raise",
             Request::SetAbove { .. } => "SetAbove",
+            Request::SetSkipTaskbar { .. } => "SetSkipTaskbar",
             Request::SetDemandsAttention { .. } => "SetDemandsAttention",
             Request::Stick { .. } => "Stick",
             Request::SetWorkspace { .. } => "SetWorkspace",
@@ -1626,6 +1642,7 @@ impl Request {
             | Request::Activate { xid, .. }
             | Request::Raise { xid }
             | Request::SetAbove { xid, .. }
+            | Request::SetSkipTaskbar { xid, .. }
             | Request::SetDemandsAttention { xid, .. }
             | Request::Stick { xid, .. }
             | Request::SetWorkspace { xid, .. }
@@ -1769,7 +1786,8 @@ pub mod bus {
 ///   rectangle applied (after clamping; a new size is the one asked for
 ///   until the client has drawn it);
 /// - `SetInitialPosition(s tag, i x, i y)`,
-///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`),
+///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
+///   `type`, `skip_taskbar`, `user_time`, `no_input`),
 ///   `Activate(s tag, u timestamp)`, `Raise(s tag)`, `SetAbove(s tag, b)`,
 ///   `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
@@ -2255,10 +2273,28 @@ pub mod bus {
                     xid,
                     above,
                     attention,
+                    type_,
+                    skip_taskbar,
+                    user_time,
+                    no_input,
                 } => {
                     let mut state = HashMap::new();
                     state.insert("above", zbus::zvariant::Value::from(above));
                     state.insert("attention", zbus::zvariant::Value::from(attention));
+                    // absent from an old extension's side (unknown keys are
+                    // ignored) and not sent when there is nothing to say
+                    if type_ != 0 {
+                        state.insert("type", zbus::zvariant::Value::from(type_));
+                    }
+                    if let Some(on) = skip_taskbar {
+                        state.insert("skip_taskbar", zbus::zvariant::Value::from(on));
+                    }
+                    if let Some(time) = user_time {
+                        state.insert("user_time", zbus::zvariant::Value::from(time));
+                    }
+                    if let Some(no_input) = no_input {
+                        state.insert("no_input", zbus::zvariant::Value::from(no_input));
+                    }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
                 Request::Activate { xid, timestamp } => {
@@ -2266,6 +2302,7 @@ pub mod bus {
                 }
                 Request::Raise { xid } => proxy.call(method, &(t(xid),)).map(none),
                 Request::SetAbove { xid, on }
+                | Request::SetSkipTaskbar { xid, on }
                 | Request::SetDemandsAttention { xid, on }
                 | Request::Stick { xid, on }
                 | Request::Minimize { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
@@ -4483,6 +4520,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Raise"><arg type="s" direction="in"/></method>
  <method name="SetAbove"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
+ <method name="SetSkipTaskbar"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="SetDemandsAttention"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="Stick"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="SetWorkspace"><arg type="s" direction="in"/><arg type="i" direction="in"/></method>
@@ -4540,13 +4578,24 @@ const windows = {
     },
     SetInitialStateAsync([tag, state], inv) {
         const b = v => v instanceof GLib.Variant ? v.get_boolean() : v;
-        calls.push(`SetInitialState ${tag} ${b(state.above)},${b(state.attention)}`);
+        const u = v => v instanceof GLib.Variant ? v.get_uint32() : v;
+        let text = `${b(state.above)},${b(state.attention)}`;
+        if (state.type !== undefined)
+            text += `,type=${u(state.type)}`;
+        if (state.skip_taskbar !== undefined)
+            text += `,skip=${b(state.skip_taskbar)}`;
+        if (state.user_time !== undefined)
+            text += `,user_time=${u(state.user_time)}`;
+        if (state.no_input !== undefined)
+            text += `,no_input=${b(state.no_input)}`;
+        calls.push(`SetInitialState ${tag} ${text}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },
     ActivateAsync: plain('Activate'),
     RaiseAsync: plain('Raise'),
     SetAboveAsync: plain('SetAbove'),
+    SetSkipTaskbarAsync: plain('SetSkipTaskbar'),
     SetDemandsAttentionAsync: plain('SetDemandsAttention'),
     StickAsync: plain('Stick'),
     SetWorkspaceAsync: plain('SetWorkspace'),
@@ -4859,6 +4908,34 @@ new GLib.MainLoop(null, false).run();
                 xid: mine,
                 above: true,
                 attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+            },
+            // E2: only what is set is on the wire, as keys of the same a{sv}
+            Request::SetInitialState {
+                xid: mine,
+                above: false,
+                attention: false,
+                type_: 1,
+                skip_taskbar: Some(true),
+                user_time: None,
+                no_input: None,
+            },
+            // E3: the map-focus keys, absent when not asked
+            Request::SetInitialState {
+                xid: mine,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: Some(0),
+                no_input: Some(false),
+            },
+            Request::SetSkipTaskbar {
+                xid: mine,
+                on: true,
             },
             Request::Activate {
                 xid: mine,
@@ -4926,6 +5003,9 @@ new GLib.MainLoop(null, false).run();
                 format!("Raise {}", tag(DISPLAY, 0x400002)),
                 format!("SetInitialPosition {t} 40,-30"),
                 format!("SetInitialState {t} true,false"),
+                format!("SetInitialState {t} false,false,type=1,skip=true"),
+                format!("SetInitialState {t} false,false,user_time=0,no_input=false"),
+                format!("SetSkipTaskbar {t} true"),
                 format!("Activate {t} 1234"),
                 format!("SetAbove {t} true"),
                 format!("SetDemandsAttention {t} false"),

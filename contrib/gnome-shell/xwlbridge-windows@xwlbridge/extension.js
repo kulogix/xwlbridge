@@ -63,13 +63,14 @@ const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
 const SIZE_LIMIT = 1 << 16;     // width, height
 const MAX_SUBSCRIBERS = 64;     // bus names that get signals
 const MAX_SUBSCRIBERS_PER_PID = 4;
+const USER_TIME_SLACK_MS = 200;  // E3: translated user times compared with this much slack
 const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState entries waiting for their window
 const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'raise', 'above',
-    'demands-attention',
+    'demands-attention', 'map-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
@@ -113,6 +114,10 @@ const IFACE_XML = `
     <method name="SetAbove">
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="above" direction="in"/>
+    </method>
+    <method name="SetSkipTaskbar">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="skip" direction="in"/>
     </method>
     <method name="SetDemandsAttention">
       <arg type="s" name="tag" direction="in"/>
@@ -187,6 +192,26 @@ function variantBool(v) {
     if (v instanceof GLib.Variant)
         return v.get_type_string() === 'b' ? v.get_boolean() : null;
     return typeof v === 'boolean' ? v : null;
+}
+
+// An a{sv} unsigned integer, as variantBool reads a boolean.
+function variantUint(v) {
+    if (v instanceof GLib.Variant)
+        return v.get_type_string() === 'u' ? v.get_uint32() : null;
+    return Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+// SetInitialState's `type`: the MetaWindowType the desktop applies to the
+// window (mutter knows an X window's type; a Wayland toplevel has none).
+// 0 NORMAL is no change; dialogs are xdg_wm_dialog_v1's.
+function initialWindowType(value) {
+    switch (value) {
+    case 1: return Meta.WindowType.UTILITY;
+    case 2: return Meta.WindowType.TOOLBAR;
+    case 3: return Meta.WindowType.SPLASHSCREEN;
+    case 4: return Meta.WindowType.DIALOG;
+    default: return null;
+    }
 }
 
 function isMaximized(win) {
@@ -336,6 +361,7 @@ export default class XwlbridgeWindows extends Extension {
             if (!tracked.shown) {
                 tracked.shown = true;
                 this._applyPending(win, tracked);
+                this._applyMapFocus(win, tracked);
             }
             this._markDirty(win);
         }));
@@ -426,7 +452,7 @@ export default class XwlbridgeWindows extends Extension {
         }
         if (!p.state)
             return;
-        this._applyInitialState(win, p.state);
+        this._applyInitialState(win, p.state, tracked);
         delete p.state;
         if (p.x === undefined)
             this._pending.delete(key);
@@ -443,7 +469,7 @@ export default class XwlbridgeWindows extends Extension {
         // the state at map first, if it is still waiting (normally applied at track time); unlike the
         // position, a fullscreen/maximised window keeps it
         if (p.state)
-            this._applyInitialState(win, p.state);
+            this._applyInitialState(win, p.state, tracked);
         if (p.x === undefined)
             return;
         if (win.is_fullscreen() || isMaximized(win))
@@ -478,16 +504,31 @@ export default class XwlbridgeWindows extends Extension {
             const attention = variantBool(state.attention);
             if (attention !== null)
                 parsed.attention = attention;
+            const type = variantUint(state.type);
+            // unknown type values are ignored (0 NORMAL is no change)
+            if (type !== null && initialWindowType(type) !== null)
+                parsed.type = type;
+            const skip = variantBool(state.skip_taskbar);
+            if (skip !== null)
+                parsed.skip_taskbar = skip;
+            const userTime = variantUint(state.user_time);
+            if (userTime !== null)
+                parsed.user_time = userTime;
+            const noInput = variantBool(state.no_input);
+            if (noInput !== null)
+                parsed.no_input = noInput;
         }
         // unknown keys (later tasks add more) and wrong-typed values are
         // ignored: no error, and nothing to apply for them
-        if (parsed.above === undefined && parsed.attention === undefined)
+        if (parsed.above === undefined && parsed.attention === undefined &&
+            parsed.type === undefined && parsed.skip_taskbar === undefined &&
+            parsed.user_time === undefined && parsed.no_input === undefined)
             return null;
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
             if (t && t.tag === tag && t.pid === pid) {
                 // tracked already, shown or not: apply now (before its first show if it has not shown yet)
-                this._applyInitialState(win, parsed);
+                this._applyInitialState(win, parsed, t);
                 const key = `${pid}\n${tag}`;
                 const p = this._pending.get(key);
                 if (p) {
@@ -502,7 +543,26 @@ export default class XwlbridgeWindows extends Extension {
         return null;
     }
 
-    _applyInitialState(win, state) {
+    _applyInitialState(win, state, tracked = null) {
+        // E3: remember the map-focus hint and who had the keyboard before
+        // mutter focuses this window (mutter focuses a new toplevel on map)
+        if (tracked && !tracked.shown) {
+            if (!tracked.mapFocus) {
+                const focus = global.display.focus_window;
+                tracked.mapFocus = {
+                    user_time: undefined,
+                    no_input: undefined,
+                    typed: false,
+                    prev: focus && focus !== win ? focus : null,
+                };
+            }
+            if (state.user_time !== undefined)
+                tracked.mapFocus.user_time = state.user_time;
+            if (state.no_input !== undefined)
+                tracked.mapFocus.no_input = state.no_input;
+            if (state.type !== undefined)
+                tracked.mapFocus.typed = state.type === 1 || state.type === 2 || state.type === 3;
+        }
         if (state.above !== undefined) {
             if (state.above)
                 win.make_above();
@@ -515,6 +575,81 @@ export default class XwlbridgeWindows extends Extension {
             else
                 win.unset_demands_attention();
         }
+        if (state.type !== undefined) {
+            const type = initialWindowType(state.type);
+            // mutter's type for an X window: its focus-on-map, stacking and
+            // layer rules then apply as on GNOME's own Xwayland
+            if (type !== null && typeof win.set_type === 'function')
+                win.set_type(type);
+        }
+        if (state.skip_taskbar !== undefined &&
+            typeof win.hide_from_window_list === 'function' &&
+            typeof win.show_in_window_list === 'function') {
+            if (state.skip_taskbar)
+                win.hide_from_window_list();
+            else
+                win.show_in_window_list();
+        }
+    }
+
+    // E3/W11: mutter has just focused the new toplevel on map. When GNOME's
+    // own Xwayland would not (no input, or a user time of 0 or older than the
+    // previously focused window's), give the keyboard back. The attention
+    // (and the raise over a covered window) is mutter's denied-focus branch,
+    // rebuilt from public calls.
+    _applyMapFocus(win, tracked) {
+        const hint = tracked.mapFocus;
+        tracked.mapFocus = null;
+        if (!hint || hint.typed || !hint.prev)
+            return;
+        let deny = hint.no_input === true;
+        let attention = false;
+        if (!deny && hint.user_time !== undefined) {
+            if (hint.user_time === 0) {
+                deny = true;
+                attention = true;
+            } else if (typeof hint.prev.get_user_time === 'function') {
+                const prevTime = hint.prev.get_user_time();
+                // mutter's XSERVER_TIME_IS_BEFORE: (int32) (a - b) < 0, with
+                // a slack: the bridge translates the X user time to compositor
+                // time through paired input times, and a few milliseconds of
+                // that must not take the keyboard from a dialog the user just
+                // opened (a stale user time is far older than this)
+                if (((hint.user_time - prevTime) | 0) < -USER_TIME_SLACK_MS) {
+                    deny = true;
+                    attention = true;
+                }
+            }
+        }
+        if (!deny)
+            return;
+        hint.prev.activate(global.get_current_time());
+        if (this._overlap(win, hint.prev))
+            hint.prev.raise();
+        if (attention)
+            win.set_demands_attention();
+    }
+
+    _overlap(a, b) {
+        const ra = a.get_frame_rect();
+        const rb = b.get_frame_rect();
+        return ra.x < rb.x + rb.width && rb.x < ra.x + ra.width &&
+            ra.y < rb.y + rb.height && rb.y < ra.y + ra.height;
+    }
+
+    // The D-Bus `Features`: what this mutter can carry out (a feature is
+    // advertised only once its method exists).
+    _features() {
+        if (!this._hasTags)
+            return [];
+        const proto = Meta.Window.prototype;
+        const out = FEATURES.slice();
+        if (typeof proto.set_type === 'function')
+            out.push('window-type');
+        if (typeof proto.hide_from_window_list === 'function' &&
+            typeof proto.show_in_window_list === 'function')
+            out.push('skip-taskbar');
+        return out;
     }
 
     _storePending(pid, tag, values) {
@@ -761,7 +896,7 @@ export default class XwlbridgeWindows extends Extension {
             m[`${name}Async`] = (args, invocation) => this._serve(fn, args, invocation, subscribe);
         };
         add('Version', () => new GLib.Variant('(u)', [API_VERSION]), false);
-        add('Features', () => new GLib.Variant('(as)', [this._hasTags ? FEATURES : []]), false);
+        add('Features', () => new GLib.Variant('(as)', [this._features()]), false);
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);
         add('SetInitialState', this._setInitialState);
@@ -790,6 +925,14 @@ export default class XwlbridgeWindows extends Extension {
                 win.make_above();
             else
                 win.unmake_above();
+            return null;
+        });
+        add('SetSkipTaskbar', (pid, [tag, skip]) => {
+            const win = this._find(tag, pid);
+            if (skip)
+                win.hide_from_window_list();
+            else
+                win.show_in_window_list();
             return null;
         });
         add('SetDemandsAttention', (pid, [tag, demands]) => {
@@ -901,11 +1044,15 @@ export default class XwlbridgeWindows extends Extension {
                 fullscreen: new GLib.Variant('b', (s.flags & STATE_FULLSCREEN) !== 0),
                 above: new GLib.Variant('b', (s.flags & STATE_ABOVE) !== 0),
                 focused: new GLib.Variant('b', (s.flags & STATE_FOCUSED) !== 0),
+                demands_attention: new GLib.Variant('b', win.demands_attention === true),
                 user: new GLib.Variant('b', (s.flags & STATE_USER) !== 0),
                 shown: new GLib.Variant('b', tracked.shown),
                 stack: new GLib.Variant('u', stack),
                 flags: new GLib.Variant('u', s.flags),
                 serial: new GLib.Variant('u', tracked.serial ?? 0),
+                type: new GLib.Variant('u', typeof win.get_window_type === 'function'
+                    ? win.get_window_type() : Meta.WindowType.NORMAL),
+                skip_taskbar: new GLib.Variant('b', win.skip_taskbar === true),
             }];
         });
         return new GLib.Variant('(a(sa{sv}))', [out]);

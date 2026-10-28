@@ -1880,8 +1880,186 @@ mod tests {
                 xid: w,
                 above: true,
                 attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
             }],
             "one SetInitialState at map, and no SetAbove"
+        );
+    }
+
+    /// Sets `_NET_WM_WINDOW_TYPE` (before the map) to the atoms `names`.
+    #[cfg(feature = "gnome")]
+    fn set_window_type(bed: &Bed, w: Window, names: &[&[u8]]) {
+        let prop = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        let atoms: Vec<u32> = names.iter().map(|n| bed.atom(n)).collect();
+        bed.client
+            .change_property32(PropMode::REPLACE, w, prop, AtomEnum::ATOM, &atoms)
+            .unwrap();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_utility_window_is_told_its_type_before_the_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // E2/BL-3: the declared type goes in the one initial state the
+        // extension applies before the first show, so a panel does not take
+        // the keyboard when it maps
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 1,
+                    skip_taskbar: None,
+                    user_time: None,
+                    no_input: None,
+                },
+            ],
+            "UTILITY as type 1, before the first show"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_normal_window_is_not_told_a_type() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_NORMAL"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+            }],
+            "NORMAL is 0: no key"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_window_type_feature_no_type_is_sent() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                    user_time: None,
+                    no_input: None,
+                },
+            ],
+            "an old extension: no type key, but the type's skip is told"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn skip_taskbar_at_map_is_told_with_the_initial_state() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let w = bed.window((20, 20, 200, 150), false, &[skip]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: Some(true),
+                user_time: None,
+                no_input: None,
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_utility_window_skips_the_taskbar_without_a_hint() {
+        use crate::xvfb::winsync::Request;
+
+        // W6: UTILITY/TOOLBAR/S... force skip-taskbar, as mutter's type
+        // recalculation does; the window leaves Alt+Tab and the dash
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                    user_time: None,
+                    no_input: None,
+                },
+            ],
+            "no WINDOW_TYPE feature, but the type still forces the skip"
         );
     }
 
@@ -1947,8 +2125,254 @@ mod tests {
                 xid: id,
                 above: false,
                 attention: true,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
             }],
             "WM_HINTS urgency is attention at map, and no SetDemandsAttention"
+        );
+    }
+
+    /// Sets `w`'s `_NET_WM_USER_TIME` before the map.
+    #[cfg(feature = "gnome")]
+    fn set_user_time(bed: &Bed, w: Window, time: u32) {
+        let prop = bed.atom(b"_NET_WM_USER_TIME");
+        bed.client
+            .change_property32(PropMode::REPLACE, w, prop, AtomEnum::CARDINAL, &[time])
+            .unwrap();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_with_user_time_zero_is_told_not_to_take_the_focus() {
+        use crate::xvfb::winsync::Request;
+
+        // W11: _NET_WM_USER_TIME 0 is the property's "do not focus on map";
+        // it goes with the initial state, before the first show
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_user_time(&bed, w, 0);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: Some(0),
+                no_input: Some(false),
+            }),
+            "user_time 0 goes to the extension"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_recent_user_time_is_translated_to_compositor_time() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        // the last input's paired clocks: X 5000 == compositor 10000
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: 1,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_user_time(&bed, w, 5_500);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: Some(10_500),
+                no_input: Some(false),
+            }),
+            "the property is translated with the last input's clocks"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_user_time_is_read_through_the_user_time_window() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                -1,
+                -1,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        let utw = bed.atom(b"_NET_WM_USER_TIME_WINDOW");
+        bed.client
+            .change_property32(PropMode::REPLACE, w, utw, AtomEnum::WINDOW, &[child])
+            .unwrap();
+        set_user_time(&bed, child, 0);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: Some(0),
+                no_input: Some(false),
+            }),
+            "the time on _NET_WM_USER_TIME_WINDOW is the window's"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_input_false_window_is_told_it_takes_no_input() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        // InputHint, input False
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: Some(true),
+            }),
+            "WM_HINTS input false without WM_TAKE_FOCUS is no_input"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_input_false_window_with_take_focus_takes_input() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "map-focus"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        let take_focus = bed.atom(b"WM_TAKE_FOCUS");
+        let protocols = bed.atom(b"WM_PROTOCOLS");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                protocols,
+                AtomEnum::ATOM,
+                &[take_focus],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: Some(false),
+            }),
+            "WM_TAKE_FOCUS: the window takes input"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_map_focus_feature_no_user_time_or_input_key_is_sent() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_user_time(&bed, w, 0);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[1, 0, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+            }),
+            "an old extension gets neither map-focus key"
         );
     }
 

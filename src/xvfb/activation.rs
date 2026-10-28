@@ -167,6 +167,18 @@ pub fn translate(x_time: u32, input: Input) -> u32 {
     x_time.wrapping_add(input.c_ms.wrapping_sub(input.x_ms))
 }
 
+/// The `_NET_WM_USER_TIME` a window takes to map, in compositor time: 0
+/// stays 0 (map without focus); another time is translated with the last
+/// input's paired clocks. None: the window has no user time, or there is no
+/// pair to translate it with (mutter then has no user time either).
+pub fn map_user_time(user_time: Option<u32>, last_input: Option<Input>) -> Option<u32> {
+    let user_time = user_time?;
+    if user_time == 0 {
+        return Some(0);
+    }
+    last_input.map(|input| translate(user_time, input))
+}
+
 fn decide_activate(source: u32, x_time: u32, f: &Facts) -> Do {
     // D1: a native window (or another application when we cannot tell) keeps
     // the keyboard; the extension's B1 check only knows the bridge's process.
@@ -620,6 +632,15 @@ mod tests {
             ),
             Do::Nothing
         );
+    }
+
+    #[test]
+    fn map_user_time_is_translated_and_keeps_an_explicit_zero() {
+        let i = input(7, 10_000, 5_000);
+        assert_eq!(map_user_time(Some(0), Some(i)), Some(0));
+        assert_eq!(map_user_time(Some(5_500), Some(i)), Some(10_500));
+        assert_eq!(map_user_time(None, Some(i)), None);
+        assert_eq!(map_user_time(Some(5_500), None), None);
     }
 
     #[test]
