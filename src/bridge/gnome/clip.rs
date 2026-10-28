@@ -631,7 +631,31 @@ mod tests {
 
     #[test]
     fn a_closed_reader_ends_the_write() {
-        let (rd, wr) = pipe();
+        // Rust ignores SIGPIPE in the test process, but a dependency or a
+        // harness option must not turn this into a killed test on a closed
+        // reader; make the expectation explicit before writing.
+        unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
+        // A socketpair rather than a pipe: shutdown is a property of the
+        // socket, so a child forked by another test while this one runs can't
+        // inherit the read end and keep the write succeeding.
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
+                    0,
+                    fds.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        let rd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let wr = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        assert_eq!(
+            unsafe { libc::shutdown(rd.as_raw_fd(), libc::SHUT_RDWR) },
+            0
+        );
         drop(rd);
         let r = write_pipe(
             &wr,

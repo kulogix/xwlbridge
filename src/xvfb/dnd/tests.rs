@@ -1864,6 +1864,11 @@ const TWO_X: [u8; 16] = [2, 0, 0, 0, 0, 0, 0, 0, 2, 2, 0, 0, 1, 0, 0, 2];
 /// which would reach the new drag), P is unmapped at the X source's drop on
 /// it or its leave after the release, and P is never left mapped over the
 /// X screen after the release with nothing to end it.
+///
+/// D4's proof: exhaustive and large, so it is part of the deep run rather
+/// than the default debug gate (where a loaded host can take over a minute).
+/// It still runs in a release build, and explicitly with `--ignored`.
+#[cfg_attr(debug_assertions, ignore = "exhaustive; run with --release")]
 #[test]
 fn no_event_order_of_two_x_drags_one_in_the_others_tail_makes_a_wrong_request() {
     explore_all(&[(OUT, TWO_X)], 3_000_000);

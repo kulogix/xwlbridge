@@ -901,6 +901,13 @@ fn allow_own_user(display: u32, auth: &Auth) -> Result<(), AnyError> {
 /// while a process with the pid in its name runs, or anything answers on its
 /// socket.
 fn remove_stale_private_dirs(dir: &Path) {
+    remove_stale_private_dirs_with_liveness(dir, pid_gone);
+}
+
+/// [`remove_stale_private_dirs`], asking `gone` whether a pid is dead. The
+/// tests supply their own answer so that a reused pid (or a fake one that
+/// happens to name a live process) can't change what they test.
+fn remove_stale_private_dirs_with_liveness(dir: &Path, gone: impl Fn(libc::pid_t) -> bool) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -917,7 +924,7 @@ fn remove_stale_private_dirs(dir: &Path) {
         };
         let path = entry.path();
         // only a real directory of ours (never through a link)
-        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) || !pid_gone(pid) {
+        if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) || !gone(pid) {
             continue;
         }
         let sock = path.join(XVNC_SOCKET);
@@ -947,6 +954,15 @@ fn pid_gone(pid: libc::pid_t) -> bool {
 /// One is left alone while a process with its pid runs, or anything answers on
 /// it.
 fn remove_stale_rfb_sockets(dir: &std::path::Path) {
+    remove_stale_rfb_sockets_with_liveness(dir, pid_gone);
+}
+
+/// [`remove_stale_rfb_sockets`], asking `gone` whether a pid is dead; see
+/// [`remove_stale_private_dirs_with_liveness`].
+fn remove_stale_rfb_sockets_with_liveness(
+    dir: &std::path::Path,
+    gone: impl Fn(libc::pid_t) -> bool,
+) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -961,7 +977,7 @@ fn remove_stale_rfb_sockets(dir: &std::path::Path) {
             continue;
         };
         let path = entry.path();
-        if stale_rfb_socket(&path, pid) {
+        if stale_rfb_socket_with_liveness(&path, pid, &gone) {
             crate::vlog!("xvfb: removing a stale Xvnc socket {}", path.display());
             let _ = std::fs::remove_file(&path);
         }
@@ -970,9 +986,13 @@ fn remove_stale_rfb_sockets(dir: &std::path::Path) {
 
 /// Whether the RFB socket at `path`, made for the bridge with process id
 /// `pid`, is left over: that process is gone and nothing listens on it.
-fn stale_rfb_socket(path: &std::path::Path, pid: libc::pid_t) -> bool {
+fn stale_rfb_socket_with_liveness(
+    path: &std::path::Path,
+    pid: libc::pid_t,
+    gone: &impl Fn(libc::pid_t) -> bool,
+) -> bool {
     use std::os::unix::fs::FileTypeExt;
-    pid_gone(pid)
+    gone(pid)
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_socket())
         && matches!(
             std::os::unix::net::UnixStream::connect(path),
@@ -4645,7 +4665,15 @@ mod tests {
             use crate::config::EngineType;
             use std::io::BufRead;
             use std::os::fd::AsRawFd;
+            use std::os::unix::fs::PermissionsExt as _;
             use std::os::unix::process::CommandExt as _;
+            // Xtrans creates this itself, but servers starting together in a
+            // fresh container can race its mkdir. Make it once here instead.
+            let socket_dir = std::path::Path::new("/tmp/.X11-unix");
+            if std::fs::create_dir_all(socket_dir).is_ok() {
+                let _ =
+                    std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o1777));
+            }
             let (mut host, mut dir, mut wl_sock) = (None, None, None);
             let mut cmd = match engine {
                 EngineType::Xvnc => {
@@ -5093,11 +5121,27 @@ mod tests {
 
     use super::{
         AGENT_RESTART_WINDOW, AGENT_RESTARTS, Auth, Failures, PrivateDir, XVNC_SOCKET,
-        include_keymap, mkdtemp, one_layout, remove_stale_private_dirs, remove_stale_rfb_sockets,
-        xauth_entry,
+        include_keymap, mkdtemp, one_layout, pid_gone, remove_stale_private_dirs_with_liveness,
+        remove_stale_rfb_sockets_with_liveness, xauth_entry,
     };
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
+
+    /// Waits until nothing answers on the socket at `path`, which the test has
+    /// just closed. Another test in this process may have forked between the
+    /// bind and the close, and its child briefly inherits the listening fd
+    /// until it execs; without this a loaded host can make a dead socket look
+    /// live for that moment.
+    fn wait_until_socket_refuses(path: &std::path::Path) {
+        use std::os::unix::net::UnixStream;
+        for _ in 0..5_000 {
+            match UnixStream::connect(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => return,
+                _ => std::thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        panic!("{} still answers after it was closed", path.display());
+    }
 
     #[test]
     fn authority_file_is_private_and_well_formed() {
@@ -5126,43 +5170,48 @@ mod tests {
     }
 
     #[test]
+    fn pid_gone_never_reports_our_own_pid() {
+        // the sweep must never remove the directory of the bridge running it
+        assert!(!pid_gone(std::process::id() as libc::pid_t));
+        assert!(!pid_gone(0));
+        assert!(!pid_gone(-1));
+    }
+
+    #[test]
     fn only_dead_bridges_private_dirs_are_removed() {
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
         let base =
             PrivateDir(mkdtemp(&std::env::temp_dir().join("xwlbridge-test-sweep-XXXXXX")).unwrap());
-        let mut done = Command::new("true").spawn().unwrap();
-        let dead = done.id();
-        done.wait().unwrap();
-        let mut live = Command::new("sleep").arg("30").spawn().unwrap();
         let mk = |name: String| {
             let d = base.0.join(name);
             std::fs::create_dir(&d).unwrap();
             std::fs::write(d.join("Xauthority"), b"x").unwrap();
             d
         };
-        // a dead bridge's (Xvfb: no socket; Xvnc: a socket nothing listens on)
+        // fake pids: liveness is spelled out below, so a pid reuse on a busy
+        // host can't change the answer
+        let dead = 1_000_000u32;
         let gone = mk(format!("xwlbridge-{dead}-abcdef"));
-        let gone_xvnc = mk(format!("xwlbridge-{}-abcdef", dead + 1_000_000));
+        let gone_xvnc = mk(format!("xwlbridge-{}-abcdef", dead + 1));
         drop(UnixListener::bind(gone_xvnc.join(XVNC_SOCKET)).unwrap());
+        wait_until_socket_refuses(&gone_xvnc.join(XVNC_SOCKET));
         // a live bridge's, ours, and a dead pid's whose socket answers
-        let alive = mk(format!("xwlbridge-{}-abcdef", live.id()));
+        let alive = mk(format!("xwlbridge-{}-abcdef", dead + 2));
         let own = mk(format!("xwlbridge-{}-abcdef", std::process::id()));
-        let answering = mk(format!("xwlbridge-{}-abcdef", dead + 2_000_000));
+        let answering = mk(format!("xwlbridge-{}-abcdef", dead + 3));
         let _listening = UnixListener::bind(answering.join(XVNC_SOCKET)).unwrap();
         // not ours: another name, a plain file, a link to a directory
         let other = mk("xwlbridge-ui-abcdef".into());
-        let plain = base
-            .0
-            .join(format!("xwlbridge-{}-zzzzzz", dead + 3_000_000));
+        let plain = base.0.join(format!("xwlbridge-{}-zzzzzz", dead + 4));
         std::fs::write(&plain, b"").unwrap();
         let target = mk("elsewhere".into());
-        let link = base
-            .0
-            .join(format!("xwlbridge-{}-yyyyyy", dead + 4_000_000));
+        let link = base.0.join(format!("xwlbridge-{}-yyyyyy", dead + 5));
         std::os::unix::fs::symlink(&target, &link).unwrap();
-        remove_stale_private_dirs(&base.0);
+        // the dead ones are gone; alive and ours are not, and a socket that
+        // answers is never touched whatever the pid says
+        let dead_pids = [dead, dead + 1, dead + 3, dead + 4, dead + 5];
+        remove_stale_private_dirs_with_liveness(&base.0, |pid| dead_pids.contains(&(pid as u32)));
         assert!(!gone.exists());
         assert!(!gone_xvnc.exists());
         for kept in [&alive, &own, &answering, &other, &plain, &link, &target] {
@@ -5173,44 +5222,41 @@ mod tests {
             );
         }
         assert!(target.join("Xauthority").exists());
-        let _ = live.kill();
-        let _ = live.wait();
     }
 
     #[test]
     fn only_dead_bridges_rfb_sockets_are_removed() {
         let _spawning = SPAWNING.lock().unwrap_or_else(|e| e.into_inner());
         use std::os::unix::net::UnixListener;
-        use std::process::Command;
         let dir = std::env::temp_dir().join(format!("xwlbridge-test-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir(&dir).unwrap();
-        let mut done = Command::new("true").spawn().unwrap();
-        let dead = done.id();
-        done.wait().unwrap();
-        let mut live = Command::new("sleep").arg("30").spawn().unwrap();
+        let dead = 1_000_000u32;
+        let live = dead + 1;
+        let other = dead + 2;
+        let plain_pid = dead + 3;
         let sock = |pid: u32| dir.join(format!("xwlbridge-xvnc-{pid}.sock"));
         // left by a dead bridge: a socket nothing listens on
         drop(UnixListener::bind(sock(dead)).unwrap());
+        wait_until_socket_refuses(&sock(dead));
         // a live bridge's (its Xvnc may not listen yet)
-        drop(UnixListener::bind(sock(live.id())).unwrap());
+        drop(UnixListener::bind(sock(live)).unwrap());
         // ours
         drop(UnixListener::bind(sock(std::process::id())).unwrap());
         // a dead pid, but something answers on it
-        let other = dir.join(format!("xwlbridge-xvnc-{}.sock", dead + 1_000_000));
-        let _listening = UnixListener::bind(&other).unwrap();
+        let other_sock = sock(other);
+        let _listening = UnixListener::bind(&other_sock).unwrap();
         // not a socket, or not our name
-        std::fs::write(dir.join(format!("xwlbridge-xvnc-{}.sock.bak", dead)), b"").unwrap();
-        let plain = dir.join("xwlbridge-xvnc-1999999999.sock");
+        std::fs::write(dir.join(format!("xwlbridge-xvnc-{dead}.sock.bak")), b"").unwrap();
+        let plain = sock(plain_pid);
         std::fs::write(&plain, b"").unwrap();
-        remove_stale_rfb_sockets(&dir);
+        let dead_pids = [dead, other, plain_pid];
+        remove_stale_rfb_sockets_with_liveness(&dir, |pid| dead_pids.contains(&(pid as u32)));
         assert!(!sock(dead).exists());
-        assert!(sock(live.id()).exists());
+        assert!(sock(live).exists());
         assert!(sock(std::process::id()).exists());
-        assert!(other.exists());
+        assert!(other_sock.exists());
         assert!(plain.exists());
-        let _ = live.kill();
-        let _ = live.wait();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

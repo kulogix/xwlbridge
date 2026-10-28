@@ -104,6 +104,10 @@ pub struct Input {
     width: AtomicI32,
     height: AtomicI32,
     start: Instant, // epoch for protocol timestamps; only ordering matters
+    /// The wall clock, or a test's frozen one. Everything timed inside waits
+    /// for devices, drag ownership and lingering is measured against it.
+    #[cfg(test)]
+    clock: Option<Arc<TestClock>>,
     /// Installed once the devices exist. Replaceable: a backend whose devices
     /// belong to a session that can end (GNOME's remote-desktop session closes on
     /// lock or when the last viewer leaves) clears and reinstalls them.
@@ -232,12 +236,14 @@ impl OnDemand {
     /// whose disconnect markers went with it (their input was dropped, but
     /// what they held before still has to be let go), with how long each
     /// was connected, and how many events were dropped.
-    fn expire(&mut self) -> (Vec<(u32, Duration)>, usize) {
+    fn expire(&mut self, now: Instant) -> (Vec<(u32, Duration)>, usize) {
         let stale: std::collections::HashSet<u32> = self
             .queue
             .iter()
             .filter_map(|p| match p {
-                Pending::Event { at, client, .. } if at.elapsed() > PENDING_MAX_AGE => {
+                Pending::Event { at, client, .. }
+                    if now.saturating_duration_since(*at) > PENDING_MAX_AGE =>
+                {
                     Some(*client)
                 }
                 _ => None,
@@ -384,12 +390,37 @@ struct Backend {
     keymap_set: AtomicBool, // the virtual keyboard rejects `key` until a keymap is set
 }
 
+/// A clock the tests move by hand, so that a loaded host can't make input
+/// that waited "too long" while the test was descheduled.
+#[cfg(test)]
+#[derive(Default)]
+struct TestClock {
+    offset: Mutex<Duration>,
+}
+
+#[cfg(test)]
+impl TestClock {
+    fn now(&self, start: Instant) -> Instant {
+        start + *lock(&self.offset)
+    }
+
+    fn elapsed(&self) -> Duration {
+        *lock(&self.offset)
+    }
+
+    fn advance(&self, by: Duration) {
+        *lock(&self.offset) += by;
+    }
+}
+
 impl Input {
     pub fn new(width: u16, height: u16, policy: InputPolicy) -> Self {
         Self {
             width: AtomicI32::new(width.into()),
             height: AtomicI32::new(height.into()),
             start: Instant::now(),
+            #[cfg(test)]
+            clock: None,
             backend: RwLock::new(None),
             xkb: Mutex::new(None),
             layout: Mutex::new(None),
@@ -403,6 +434,37 @@ impl Input {
             linger_cv: Condvar::new(),
             linger_running: AtomicBool::new(false),
         }
+    }
+
+    /// The current time, from the test clock when one is installed.
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.now(self.start);
+        }
+        Instant::now()
+    }
+
+    /// Time since construction, from the test clock when one is installed.
+    fn elapsed(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(clock) = &self.clock {
+            return clock.elapsed();
+        }
+        self.start.elapsed()
+    }
+
+    #[cfg(test)]
+    fn set_test_clock(&mut self, clock: Arc<TestClock>) {
+        self.clock = Some(clock);
+    }
+
+    #[cfg(test)]
+    fn advance_time(&self, by: Duration) {
+        self.clock
+            .as_ref()
+            .expect("the test installed a clock")
+            .advance(by);
     }
 
     /// Starts the thread that releases what one-shot clients left lingering
@@ -419,7 +481,7 @@ impl Input {
             .spawn(move || {
                 while let Some(i) = input.upgrade() {
                     i.linger_wait();
-                    i.expire_lingering(Instant::now());
+                    i.expire_lingering(i.now());
                 }
             });
         match spawned {
@@ -435,7 +497,7 @@ impl Input {
     fn linger_wait(&self) {
         let st = lock(&self.state);
         let wait = match self.next_due(&st) {
-            Some(due) => due.saturating_duration_since(Instant::now()),
+            Some(due) => due.saturating_duration_since(self.now()),
             None => Duration::from_secs(60),
         };
         if !wait.is_zero() {
@@ -559,7 +621,7 @@ impl Input {
     #[allow(dead_code)]
     pub fn demanded_within(&self, ms: u64) -> bool {
         let last = self.last_demand_ms.load(Ordering::Relaxed);
-        last != 0 && (self.start.elapsed().as_millis() as u64 + 1).saturating_sub(last) < ms
+        last != 0 && (self.elapsed().as_millis() as u64 + 1).saturating_sub(last) < ms
     }
 
     /// Whether input is waiting for devices.
@@ -600,13 +662,17 @@ impl Input {
         let mut od = lock(&self.on_demand);
         let (mut replayed, mut moved, mut dropped) = (0, 0, 0);
         // whole bursts of what waited too long go first
-        let (gone, mut stale) = od.expire();
+        let (gone, mut stale) = od.expire(self.now());
         for (c, lived) in gone {
             self.departed(c, lived);
         }
         while let Some(p) = od.queue.pop_front() {
             match p {
-                Pending::Event { at, .. } if at.elapsed() > PENDING_MAX_AGE => stale += 1,
+                Pending::Event { at, .. }
+                    if self.now().saturating_duration_since(at) > PENDING_MAX_AGE =>
+                {
+                    stale += 1
+                }
                 Pending::Event {
                     client,
                     type_: KEY_PRESS,
@@ -704,7 +770,7 @@ impl Input {
         if od.hook.is_none() {
             return false;
         }
-        let (gone, stale) = od.expire();
+        let (gone, stale) = od.expire(self.now());
         if stale > 0 {
             crate::vlog!(
                 "dropped {stale} input event(s) of a burst that waited too long for devices"
@@ -713,7 +779,7 @@ impl Input {
         for (c, lived) in gone {
             self.departed(c, lived);
         }
-        if od.cut_off(client, type_, Instant::now()) {
+        if od.cut_off(client, type_, self.now()) {
             return true;
         }
         if od.queue.is_empty()
@@ -734,7 +800,7 @@ impl Input {
             }
             return true;
         }
-        let at = Instant::now();
+        let at = self.now();
         let sym = if matches!(type_, KEY_PRESS | KEY_RELEASE) {
             self.x_sym(detail)
         } else {
@@ -960,11 +1026,11 @@ impl Input {
     fn pointer_allowed(&self, b: &Backend, st: &mut InputState, client: u32) -> bool {
         match st.owner {
             Some(o) if o == client => {
-                st.owner_last = Instant::now();
+                st.owner_last = self.now();
                 true
             }
             Some(o) => {
-                if st.owner_last.elapsed() < self.policy.owner_timeout {
+                if self.now().saturating_duration_since(st.owner_last) < self.policy.owner_timeout {
                     return false; // another client is dragging
                 }
                 self.end_lapsed_drag(b, st, o);
@@ -1020,7 +1086,7 @@ impl Input {
     /// holds end as the policy says ([`client_gone`](Self::client_gone)):
     /// released, or (`-xtestpersist`, or a one-shot client's) kept as orphans.
     fn departed(&self, client: u32, lived: Duration) {
-        let now = Instant::now();
+        let now = self.now();
         let linger = !self.policy.persist
             && !self.policy.linger.is_zero()
             && lived < ONE_SHOT
@@ -1178,7 +1244,7 @@ impl Input {
     }
 
     fn time(&self) -> u32 {
-        self.start.elapsed().as_millis() as u32
+        self.elapsed().as_millis() as u32
     }
 
     /// Handles one XTest `FakeInput` event from X client `client`.
@@ -1188,7 +1254,7 @@ impl Input {
         if self.policy.view_only {
             return;
         }
-        let now_ms = self.start.elapsed().as_millis() as u64 + 1;
+        let now_ms = self.elapsed().as_millis() as u64 + 1;
         if matches!(type_, KEY_PRESS | BUTTON_PRESS | MOTION_NOTIFY) {
             self.last_demand_ms.store(now_ms, Ordering::Relaxed);
         }
@@ -1279,7 +1345,7 @@ impl Input {
             st.btn_count[i] = st.btn_count[i].saturating_add(1);
             if !self.policy.owner_timeout.is_zero() {
                 st.owner = Some(client);
-                st.owner_last = Instant::now();
+                st.owner_last = self.now();
             }
             if st.btn_count[i] == 1 {
                 b.pointer.button(self.time(), code, ButtonState::Pressed);
@@ -1570,7 +1636,9 @@ mod tests {
     fn on_demand() -> (Input, Log, Arc<AtomicU64>) {
         let log = Log::default();
         let asked = Arc::new(AtomicU64::new(0));
-        let i = Input::new(100, 100, InputPolicy::default());
+        let mut i = Input::new(100, 100, InputPolicy::default());
+        // no wall clock: input only becomes "too old" when the test says so
+        i.set_test_clock(Arc::default());
         let a = asked.clone();
         i.set_on_demand(Box::new(move || {
             a.fetch_add(1, Ordering::Relaxed);
@@ -1680,11 +1748,11 @@ mod tests {
         let (i, log, _) = on_demand();
         i.fake_input(A, KEY_PRESS, KC, 0, 0);
         i.fake_input(A, KEY_RELEASE, KC, 0, 0);
-        std::thread::sleep(PENDING_MAX_AGE - Duration::from_millis(100));
+        i.advance_time(PENDING_MAX_AGE - Duration::from_millis(100));
         i.fake_input(A, KEY_PRESS, KC + 1, 0, 0);
         i.fake_input(A, KEY_RELEASE, KC + 1, 0, 0);
         // another client's input waits too, and is younger
-        std::thread::sleep(Duration::from_millis(150));
+        i.advance_time(Duration::from_millis(150));
         i.fake_input(B, BUTTON_PRESS, 1, 0, 0);
         i.fake_input(B, BUTTON_RELEASE, 1, 0, 0);
         install(&i, &log);
@@ -1696,7 +1764,7 @@ mod tests {
         i.fake_input(A, KEY_RELEASE, KC + 2, 0, 0);
         assert_eq!(log.take(), Vec::<String>::new());
         // after a pause, A types again
-        std::thread::sleep(BURST_GAP + Duration::from_millis(50));
+        i.advance_time(BURST_GAP + Duration::from_millis(50));
         i.fake_input(A, KEY_PRESS, KC, 0, 0);
         i.fake_input(A, KEY_RELEASE, KC, 0, 0);
         assert_eq!(log.take(), vec!["k30+", "k30-"]);
@@ -1707,7 +1775,7 @@ mod tests {
         let (i, log, _) = on_demand();
         i.fake_input(A, KEY_PRESS, KC, 0, 0);
         i.fake_input(A, KEY_RELEASE, KC, 0, 0);
-        std::thread::sleep(PENDING_MAX_AGE + Duration::from_millis(100));
+        i.advance_time(PENDING_MAX_AGE + Duration::from_millis(100));
         i.fake_input(B, BUTTON_PRESS, 1, 0, 0);
         install(&i, &log);
         i.replay_pending();
