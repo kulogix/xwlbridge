@@ -216,6 +216,8 @@ extern "C" fn handle_term(sig: libc::c_int) {
         // SAFETY: as above
         unsafe { libc::rmdir(path) };
     }
+    #[cfg(feature = "xvfb")]
+    xvfb::ime::withdraw();
     childenv::withdraw();
     // SAFETY: does not allocate
     unsafe { libc::_exit(0) };
@@ -307,6 +309,8 @@ pub(crate) fn shutdown(code: i32) -> ! {
                 if !path.is_null() {
                     unsafe { libc::unlink(path) };
                 }
+                #[cfg(feature = "xvfb")]
+                xvfb::ime::withdraw();
                 childenv::withdraw();
                 #[cfg(feature = "xvfb")]
                 xvfb::stop();
@@ -409,6 +413,10 @@ fn main() {
     if args.next().is_some_and(|a| a == "run") {
         childenv::run_main(args.collect());
     }
+    // -showwindows mirrors the session's IBus address file to the engine
+    // display's; remember the name before any child's environment is pinned.
+    #[cfg(feature = "xvfb")]
+    let wayland_display = std::env::var_os("WAYLAND_DISPLAY");
     let mut config = Config::parse();
     install_signal_handlers();
     LOG_LEVEL.store(
@@ -550,6 +558,9 @@ fn main() {
                 socket_path = String::new();
                 engine_xauthority = engine.xauthority;
                 engine_a11y_bus = engine.a11y_bus;
+                if server.config.showwindows {
+                    xvfb::ime::start(wayland_display.as_deref(), display);
+                }
                 xvfb::spawn_agent(server.clone(), display, engine.auth);
             }
             Err(e) => {
@@ -598,6 +609,8 @@ fn main() {
         }
         // undo what the backend changed on the compositor (-dynres, -pwrmgr)
         server.dynres.finish(std::time::Duration::from_secs(3));
+        #[cfg(feature = "xvfb")]
+        xvfb::ime::withdraw();
         childenv::withdraw();
         #[cfg(feature = "xvfb")]
         xvfb::stop();
@@ -670,6 +683,8 @@ fn main() {
             let _ = fs::remove_file(&socket_path);
             #[cfg(feature = "xvfb")]
             xvfb::stop();
+            #[cfg(feature = "xvfb")]
+            xvfb::ime::withdraw();
             childenv::withdraw();
             process::exit(1);
         }
@@ -718,6 +733,8 @@ fn main() {
     if let Some(gate) = gate_path {
         let _ = fs::remove_file(gate);
     }
+    #[cfg(feature = "xvfb")]
+    xvfb::ime::withdraw();
     childenv::withdraw();
     // process::exit skips destructors: stop the stock X server explicitly
     // (its parent-death signal alone is not reliable everywhere, e.g. SELinux)

@@ -105,6 +105,8 @@ mod gsettings;
 mod idle;
 // shown windows' app identity, as GNOME Shell matches WM_CLASS (reverse.rs)
 mod identity;
+// the session's IBus address file for X clients (-showwindows)
+pub(crate) mod ime;
 mod motion;
 mod record;
 mod reverse;
