@@ -1268,6 +1268,28 @@ mod tests {
         p.revents
     }
 
+    /// Whether `fd` (a pipe's read end) sees its writer gone within 2 s: a
+    /// test thread that has just forked, and not exec'd yet, holds a copy of
+    /// every fd for a moment, so the hang-up can come a little later than the
+    /// engine's close.
+    fn hung_up(fd: RawFd) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let mut p = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            assert!(unsafe { libc::poll(&mut p, 1, 50) } >= 0);
+            if p.revents & libc::POLLHUP != 0 {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+        }
+    }
+
     #[test]
     fn a_destroyed_requestor_stops_an_incr_write() {
         let Some(xvfb) = TestXvfb::start() else {
@@ -1436,10 +1458,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(engine.fds().is_empty());
-        assert!(
-            poll_revents(raw_read, libc::POLLIN) & libc::POLLHUP != 0,
-            "the engine did not close its fd"
-        );
+        assert!(hung_up(raw_read), "the engine did not close its fd");
     }
 
     #[test]
