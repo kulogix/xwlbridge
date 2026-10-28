@@ -248,7 +248,12 @@ const GLOBALS: [(u32, &str, u32, Kind); 11] = [
         Kind::InhibitManager,
     ),
     (9, "xdg_activation_v1", 1, Kind::Activation),
-    (10, "zwp_pointer_constraints_v1", 1, Kind::PointerConstraints),
+    (
+        10,
+        "zwp_pointer_constraints_v1",
+        1,
+        Kind::PointerConstraints,
+    ),
     (
         11,
         "zwp_relative_pointer_manager_v1",
@@ -4019,6 +4024,7 @@ mod tests {
         assert_eq!(bed.mutter.books().app_ids.len(), sent);
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
+    }
     /// The desktop's keyboard is on `w` with `serial`: the bridge's state, as
     /// `keyboard.rs`'s Enter sets it, and the fake mutter's matching fact.
     fn focus_keyboard(bed: &mut Bed, w: Window, serial: u32) {
