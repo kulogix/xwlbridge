@@ -176,6 +176,8 @@ pub(super) struct Books {
     pub activations: Vec<(u32, String)>,
     /// What `token_can_activate` decided for each activation, in order.
     pub activation_outcomes: Vec<ActivationOutcome>,
+    /// Tokens the desktop minted (the tray's), which mutter accepts itself.
+    pub external_tokens: HashSet<String>,
     /// The fake seat's keyboard focus: (surface, the wl_keyboard.enter serial).
     pub keyboard_focus: Option<(u32, u32)>,
     /// The fake pointer's last press: (surface, the button press serial).
@@ -457,39 +459,47 @@ impl Books {
                     let (token, after) = read_string(data, at + 8);
                     // `after` is already an offset into `data`
                     let surface = word(after);
-                    match self.issued_tokens.get(&token).copied() {
-                        Some((_, true)) => self
-                            .errors
-                            .push(format!("xdg_activation: token \"{token}\" used twice")),
-                        Some((issued, false)) => {
-                            self.issued_tokens.get_mut(&token).unwrap().1 = true;
-                            // mutter's token_can_activate: the token needs a
-                            // seat and a surface, and (surface, serial) must
-                            // be the keyboard's focus/enter or the pointer's
-                            // grab/press
-                            let granted = self
-                                .activation_token_index
-                                .get(&issued)
-                                .and_then(|&i| self.activation_tokens.get(i))
-                                .is_some_and(|t| {
-                                    let (Some((serial, _seat)), Some(surface)) =
-                                        (t.serial, t.surface)
-                                    else {
-                                        return false;
-                                    };
-                                    self.keyboard_focus == Some((surface, serial))
-                                        || self.pointer_grab == Some((surface, serial))
+                    if self.external_tokens.remove(&token) {
+                        // the desktop minted this one (GNOME's AppIndicator
+                        // extension gave it to the tray): mutter checks it
+                        // itself, so it activates
+                        self.activations.push((surface, token));
+                        self.activation_outcomes.push(ActivationOutcome::Activated);
+                    } else {
+                        match self.issued_tokens.get(&token).copied() {
+                            Some((_, true)) => self
+                                .errors
+                                .push(format!("xdg_activation: token \"{token}\" used twice")),
+                            Some((issued, false)) => {
+                                self.issued_tokens.get_mut(&token).unwrap().1 = true;
+                                // mutter's token_can_activate: the token needs a
+                                // seat and a surface, and (surface, serial) must
+                                // be the keyboard's focus/enter or the pointer's
+                                // grab/press
+                                let granted = self
+                                    .activation_token_index
+                                    .get(&issued)
+                                    .and_then(|&i| self.activation_tokens.get(i))
+                                    .is_some_and(|t| {
+                                        let (Some((serial, _seat)), Some(surface)) =
+                                            (t.serial, t.surface)
+                                        else {
+                                            return false;
+                                        };
+                                        self.keyboard_focus == Some((surface, serial))
+                                            || self.pointer_grab == Some((surface, serial))
+                                    });
+                                self.activations.push((surface, token));
+                                self.activation_outcomes.push(if granted {
+                                    ActivationOutcome::Activated
+                                } else {
+                                    ActivationOutcome::Attention
                                 });
-                            self.activations.push((surface, token));
-                            self.activation_outcomes.push(if granted {
-                                ActivationOutcome::Activated
-                            } else {
-                                ActivationOutcome::Attention
-                            });
+                            }
+                            None => self
+                                .errors
+                                .push(format!("xdg_activation: unknown token \"{token}\"")),
                         }
-                        None => self
-                            .errors
-                            .push(format!("xdg_activation: unknown token \"{token}\"")),
                     }
                 }
                 // xdg_activation_token_v1.set_serial(serial, seat)
@@ -1027,6 +1037,11 @@ impl Bed {
             Box::new(|_| {}),
         )
         .expect("the reverse thread's state");
+        // its own tokens: the tests run in parallel and none may hand a token
+        // to another test's client slot
+        state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(
+            std::time::Instant::now,
+        ));
         queue.roundtrip(&mut state).unwrap();
         queue.roundtrip(&mut state).unwrap();
         let client = xvfb.connect();
@@ -1283,6 +1298,38 @@ mod tests {
 
     fn use_fake_clock(bed: &mut Bed) {
         bed.state.commit_clock = fake_clock;
+        bed.state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(fake_clock));
+    }
+
+    /// GNOME's AppIndicator extension gives the tray `token` for the client
+    /// that owns `w`; the fake mutter knows the desktop minted it.
+    fn provide_token(bed: &Bed, client: u32, token: &str) {
+        assert!(bed.state.tray_tokens.put(client, token));
+        bed.mutter.books().external_tokens.insert(token.to_string());
+    }
+
+    /// A window on another X connection (another client), which the caller
+    /// keeps open.
+    fn other_window(bed: &Bed, (x, y, w, h): (i16, i16, u16, u16)) -> (RustConnection, Window) {
+        let c = bed._xvfb.connect();
+        let id = c.generate_id().unwrap();
+        c.create_window(
+            0,
+            id,
+            bed.root,
+            x,
+            y,
+            w,
+            h,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        c.map_window(id).unwrap();
+        c.sync().unwrap();
+        (c, id)
     }
 
     /// A WINDOW-list property on the root, as clients (wmctrl, pagers) read it.
@@ -4237,6 +4284,132 @@ mod tests {
         assert!(books.activation_tokens[0].destroyed);
         assert_eq!(books.activations.len(), 1);
         assert_eq!(books.activations[0].0, sb);
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+    }
+
+    #[test]
+    fn a_tray_token_activates_the_clients_window_once() {
+        // A3: GNOME's token from the tray icon activates the window the app
+        // raises, as it does on GNOME's own Xwayland, without A1's rule.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let client = bed.state.client_of(w);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        provide_token(&bed, client, "gnome-token");
+
+        bed.activate(w, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(
+            books.activations,
+            vec![(surface, "gnome-token".to_string())]
+        );
+        assert!(books.activation_tokens.is_empty(), "no A1 token");
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+        drop(books);
+
+        // used once: the next request takes A1's normal path
+        bed.activate(w, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(
+            books
+                .activations
+                .iter()
+                .filter(|(_, token)| token == "gnome-token")
+                .count(),
+            1
+        );
+        assert_eq!(books.activation_tokens.len(), 1, "A1's own token");
+    }
+
+    #[test]
+    fn an_expired_tray_token_leaves_a1_in_charge() {
+        // A3: 15 s after GNOME gave it, the token is not used.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        use_fake_clock(&mut bed);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let client = bed.state.client_of(w);
+        provide_token(&bed, client, "gnome-token");
+        advance(15_001);
+
+        bed.activate(w, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(
+            books
+                .activations
+                .iter()
+                .all(|(_, token)| token != "gnome-token"),
+            "{:?}",
+            books.activations
+        );
+        assert_eq!(books.activation_tokens.len(), 1, "A1's own token");
+    }
+
+    #[test]
+    fn a_tray_token_is_only_for_the_clients_own_window() {
+        // A3: the token is the icon's client's, not another client's that
+        // asks to activate its own window.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let a = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let (_other, b) = other_window(&bed, (360, 20, 300, 200));
+        bed.settle();
+        let client_a = bed.state.client_of(a);
+        let client_b = bed.state.client_of(b);
+        assert_ne!(client_a, client_b);
+        provide_token(&bed, client_a, "gnome-token");
+
+        bed.activate(b, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(
+            books
+                .activations
+                .iter()
+                .all(|(_, token)| token != "gnome-token"),
+            "{:?}",
+            books.activations
+        );
+        assert_eq!(books.activation_tokens.len(), 1, "A1's own token");
+    }
+
+    #[test]
+    fn a_tray_token_activates_a_new_window_its_client_maps() {
+        // A3: an app that shows a hidden window on Activate, instead of
+        // raising one, gets the token at the map.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let first = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let client = bed.state.client_of(first);
+        provide_token(&bed, client, "gnome-token");
+
+        let new = bed.window((360, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&new].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(
+            books.activations,
+            vec![(surface, "gnome-token".to_string())]
+        );
+        assert!(books.activation_tokens.is_empty(), "no A1 token");
         assert_eq!(
             books.activation_outcomes,
             vec![ActivationOutcome::Activated]

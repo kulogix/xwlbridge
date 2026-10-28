@@ -702,6 +702,7 @@ impl Manager {
         let class = self.class(w);
         let image = self.read_pixels(w);
         Look {
+            client: w & !self.conn.setup().resource_id_mask,
             title,
             class,
             image,

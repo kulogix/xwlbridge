@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use zbus::interface;
 
 use super::clicks::Command;
+use super::tokens;
 use crate::xvfb::tray::Look;
 
 /// The item's `IconPixmap` and `ToolTip` icon type: `a(iiay)`.
@@ -20,16 +21,32 @@ pub type ToolTip = (String, Pixmaps, String, String);
 /// What the item knows and does, shared with the tray thread.
 pub struct Shared {
     pub container: u32,
+    /// The X client that owns the icon (its resource base).
+    client: u32,
     look: Mutex<Look>,
     commands: mpsc::Sender<Command>,
+    tokens: Arc<tokens::Store>,
 }
 
 impl Shared {
     pub fn new(container: u32, look: Look, commands: mpsc::Sender<Command>) -> Arc<Shared> {
+        Self::with_tokens(container, look, commands, tokens::Store::global())
+    }
+
+    /// [`Shared::new`] with the tokens the tests give (the reverse thread
+    /// reads the bridge's store).
+    pub fn with_tokens(
+        container: u32,
+        look: Look,
+        commands: mpsc::Sender<Command>,
+        tokens: Arc<tokens::Store>,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
             container,
+            client: look.client,
             look: Mutex::new(look),
             commands,
+            tokens,
         })
     }
 
@@ -50,6 +67,12 @@ impl Shared {
 
     pub fn send(&self, command: Command) {
         let _ = self.commands.send(command);
+    }
+
+    /// GNOME's activation token for the next `Activate`, menu event or map
+    /// of this icon's application.
+    pub fn provide_token(&self, token: &str) {
+        self.tokens.put(self.client, token);
     }
 
     /// A click at the desktop position `(x, y)` (see [`super::clicks`]).
@@ -115,6 +138,12 @@ impl Item {
     fn context_menu(&self, x: i32, y: i32) {
         let (x, y) = xy(x, y);
         self.shared.click(3, x, y);
+    }
+
+    /// GNOME's token for the click that follows, so that the application's
+    /// raise or new window is focused.
+    fn provide_xdg_activation_token(&self, token: String) {
+        self.shared.provide_token(&token);
     }
 
     fn scroll(&self, delta: i32, orientation: String) {
@@ -222,6 +251,21 @@ mod tests {
                 y: Some(6)
             }
         );
+    }
+
+    #[test]
+    fn the_item_takes_gnomes_activation_token() {
+        let (tx, _rx) = mpsc::channel();
+        let tokens = Arc::new(tokens::Store::new(std::time::Instant::now));
+        let look = Look {
+            client: 0x400000,
+            ..Look::default()
+        };
+        let item = Item::new(Shared::with_tokens(7, look, tx, tokens.clone()));
+        item.provide_xdg_activation_token("gnome-token".into());
+        assert_eq!(tokens.take(0x400000).as_deref(), Some("gnome-token"));
+        item.provide_xdg_activation_token(String::new());
+        assert_eq!(tokens.take(0x400000), None);
     }
 
     #[test]

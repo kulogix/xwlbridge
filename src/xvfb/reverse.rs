@@ -104,6 +104,7 @@ use super::selfdrag;
 use super::settings;
 use super::shape;
 use super::text;
+use super::tray::tokens as tray_tokens;
 use super::winsync::{self, Due, Rect, Request};
 use super::wmstate;
 use super::{AnyError, Auth};
@@ -2645,6 +2646,8 @@ struct State {
     x_errors: Vec<String>,
     /// The clock the commit holds read: real time, or a fake in tests.
     commit_clock: fn() -> Instant,
+    /// GNOME's activation tokens from the tray, by X client.
+    tray_tokens: std::sync::Arc<tray_tokens::Store>,
     /// Shown popups, oldest first (the last is the topmost).
     popups: Vec<Window>,
     /// Override-redirect windows the compositor dismissed: not shown again
@@ -3017,6 +3020,7 @@ fn new_state(
         #[cfg(test)]
         x_errors: Vec::new(),
         commit_clock: Instant::now,
+        tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
         dismissed: Vec::new(),
         rehome: surfaces::Rehome::default(),
@@ -3281,6 +3285,7 @@ fn run(
 
     let xfd = state.x.stream().as_raw_fd();
     let sync_fd = state.sync.as_ref().map(|s| s.client.fd());
+    let tray_token_fd = state.tray_tokens.fd();
     // what clients ask of the window manager, from the agent's RECORD
     // thread: its eventfd wakes us (see wmfacts)
     let facts_fd = super::wmfacts::subscribe();
@@ -3360,6 +3365,11 @@ fn run(
                 events: libc::POLLIN,
                 revents: 0,
             },
+            libc::pollfd {
+                fd: tray_token_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
         let timeout = state
             .sync_timeout_ms()
@@ -3369,6 +3379,9 @@ fn run(
             .unwrap_or(1000);
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         facts_due = n > 0 && pfds[4].revents != 0;
+        if n > 0 && pfds[5].revents != 0 {
+            state.tray_tokens.drain();
+        }
         if n > 0 && pfds[1].revents != 0 {
             if let Err(e) = guard.read()
                 && !matches!(&e, wayland_client::backend::WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
@@ -4501,6 +4514,9 @@ impl State {
         // (over the client's pre-map atoms) even when sync_flags had nothing
         // to tell
         self.publish_state(w);
+        // a tray click may make the application show a new window instead of
+        // raising one: GNOME's token still activates it
+        self.tray_activation(w, "mapped");
         // and the window is managed: ICCCM WM_STATE Normal, as mutter sets it
         // at manage (a client that waits for a window manager sees one)
         if self.wm_announced
@@ -8914,12 +8930,37 @@ impl State {
         self.apply_activation(w, d, why)
     }
 
+    /// Uses the tray's GNOME activation token for `w`'s client, if there is
+    /// one: mutter checks the token itself, so the request skips A1's rule.
+    fn tray_activation(&mut self, w: Window, why: &str) -> bool {
+        let Some(activation) = self.activation.clone() else {
+            return false;
+        };
+        let Some(surface) = self.windows.get(&w).map(|s| s.surface.clone()) else {
+            return false;
+        };
+        let Some(token) = self.tray_tokens.take(self.client_of(w)) else {
+            return false;
+        };
+        if !send_activate(&activation, &token, &surface) {
+            return false;
+        }
+        crate::vlog!(
+            "-showwindows: {w:#x} {why}: activated with the tray's GNOME activation token"
+        );
+        true
+    }
+
     /// `_NET_ACTIVE_WINDOW` of `w`: mutter's activation rule, with the
-    /// request's source indication and X timestamp.
+    /// request's source indication and X timestamp. The tray's token comes
+    /// first: it is the native check.
     fn net_active_window(&mut self, w: Window, source: u32, x_time: u32, why: &str) -> Do {
         let Some(app) = self.windows.get(&w).map(|s| s.client) else {
             return Do::Nothing;
         };
+        if self.tray_activation(w, why) {
+            return Do::Activate(monotonic_ms().unwrap_or(0));
+        }
         let facts = self.activation_facts(app);
         let d = activation::decide(&ActRequest::Activate { source, x_time }, &facts);
         self.apply_activation(w, d, why)

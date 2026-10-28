@@ -32,6 +32,7 @@ pub mod pixels;
 pub mod pointer;
 #[cfg(feature = "gnome")]
 pub mod session;
+pub mod tokens;
 
 use crate::xvfb::Auth;
 
@@ -105,6 +106,9 @@ pub fn selection_name(screen: u32) -> String {
 /// What an icon looks like now: everything the desktop is told about it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Look {
+    /// The X client that owns the icon (its resource base): the activation
+    /// token it is given is kept for this client.
+    pub client: u32,
     /// `_NET_WM_NAME` (or `WM_NAME`) of the icon window.
     pub title: String,
     /// `WM_CLASS` of the icon window (provider and class): its class is the item's `Id`.
