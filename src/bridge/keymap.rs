@@ -218,6 +218,7 @@ impl KeyTable {
 
     /// Whether `sym` is on one of the keymap's other layouts only (so
     /// [`plan`](Self::plan) types it as part of a shortcut and not alone).
+    #[allow(dead_code)]
     pub fn on_other_layout(&self, sym: u32) -> bool {
         self.reach(sym).is_none() && self.other_layouts.contains_key(&sym)
     }
@@ -238,28 +239,55 @@ impl KeyTable {
     pub fn spare(&self, kc: u8) -> bool {
         self.is_spare(kc)
     }
+
+    /// The key that selects level 3 (AltGr) of this keymap, if it has one:
+    /// the key bound to the LevelThree virtual modifier, else one whose
+    /// action or modifier map sets its real modifier. A viewer's
+    /// ISO_Level3_Shift latch is pressed as this key, since the latch's own
+    /// keycode may mean something else here (Alt_R on a plain "us").
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+    pub fn level3_key(&self) -> Option<u8> {
+        let idx = self
+            .xkb
+            .vmods
+            .iter()
+            .position(|(name, _)| name == "LevelThree")?;
+        let bit = 1u16.checked_shl(idx as u32)?;
+        (MIN_KEYCODE..=u8::MAX).find(|&kc| self.xkb.key(kc).vmodmap & bit != 0)
+    }
 }
 
 /// What an X client's key event becomes on the compositor keyboard, for keys
 /// on spare keycodes the client put a keysym on (`ChangeKeyboardMapping`, as
 /// xdotool, x11vnc, pynput and RealVNC's server do for a keysym they find on
 /// no key): the keysym's key, pressed through [`KeyTable::plan`] with the
-/// modifiers its level needs held around it. Kept per X client (on a stock
-/// engine, per X server). Shared by the built-in engine's XTest and the stock
+/// modifiers its level needs held around it. A keysym the active layout
+/// cannot produce at all is injected as a keysym instead
+/// (`NotifyKeyboardKeysym`), so characters outside the layout (é, €, ß on
+/// "us") are typed rather than lost. Kept per X client (on a stock engine,
+/// per X server). Shared by the built-in engine's XTest and the stock
 /// engines' agent, so both type such keysyms the same way.
 ///
 /// The modifiers are only for that key: they go up before any other key of
 /// the client's goes down, and the whole thing is released by a release of
 /// the spare keycode or of the key pressed for it (x11vnc releases what its
 /// re-read mapping says, which after the MappingNotify the change caused can
-/// be the real key).
+/// be the real key). A keysym press is released as the same keysym, even
+/// after the keymap changed meanwhile.
 #[derive(Default)]
 pub struct Synth {
-    /// Spare keycode held -> (the key pressed for it, the modifier keys
-    /// pressed for its level that the client wasn't holding itself).
-    held: std::collections::HashMap<u8, (u8, Vec<u8>)>,
-    /// Keysyms logged as untypeable, so each is logged once (bounded).
+    /// Spare keycode held -> what was pressed for it.
+    held: std::collections::HashMap<u8, Held>,
+    /// Keysyms logged once (bounded).
     warned: std::collections::HashSet<u32>,
+}
+
+enum Held {
+    /// The key pressed for the spare keycode, and the modifier keys pressed
+    /// for its level that the client wasn't holding itself.
+    Keycode { target: u8, mods: Vec<u8> },
+    /// The keysym injected for it.
+    Keysym { sym: u32 },
 }
 
 /// At most this many distinct untypeable keysyms are logged per [`Synth`]: a
@@ -267,9 +295,18 @@ pub struct Synth {
 /// request rate.
 const SYNTH_WARN_MAX: usize = 32;
 
-/// One event for [`Input::fake_input`](crate::bridge::input::Input::fake_input):
-/// `(press, keycode)`.
-pub type KeyEvent = (bool, u8);
+/// One event for an engine to inject: a compositor keycode, or a keysym for a
+/// keyboard that supports `NotifyKeyboardKeysym`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    Keycode { press: bool, kc: u8 },
+    Keysym { press: bool, sym: u32 },
+}
+
+/// The keysyms a viewer sends for an AltGr latch. Pressing the keymap's own
+/// level-3 key types any character it selects, where the viewer's keycode may
+/// be Alt_R here.
+const LEVEL3_KEYSYMS: [u32; 3] = [0xfe03, 0xfe04, 0xfe05]; // ISO_Level3_Shift/Latch/Lock
 
 impl Synth {
     /// Handles an X key press or release of keycode `kc`. `spare_sym` tells
@@ -295,12 +332,27 @@ impl Synth {
             let spare = self
                 .held
                 .iter()
-                .find(|&(&spare, &(target, _))| spare == kc || target == kc)
+                .find(|&(&spare, held)| {
+                    spare == kc || matches!(held, Held::Keycode { target, .. } if *target == kc)
+                })
                 .map(|(&spare, _)| spare)?;
-            let (target, mods) = self.held.remove(&spare)?;
-            crate::vlog!("{log} keycode {kc} up: keycode {target}, then {mods:?}");
-            out.push((false, target));
-            out.extend(mods.iter().rev().map(|&m| (false, m)));
+            match self.held.remove(&spare)? {
+                Held::Keycode { target, mods } => {
+                    crate::vlog!("{log} keycode {kc} up: keycode {target}, then {mods:?}");
+                    out.push(KeyEvent::Keycode {
+                        press: false,
+                        kc: target,
+                    });
+                    out.extend(mods.iter().rev().map(|&m| KeyEvent::Keycode {
+                        press: false,
+                        kc: m,
+                    }));
+                }
+                Held::Keysym { sym } => {
+                    crate::vlog!("{log} keycode {kc} up: keysym {sym:#x}");
+                    out.push(KeyEvent::Keysym { press: false, sym });
+                }
+            }
             return Some(out);
         }
         if self.held.contains_key(&kc) {
@@ -308,49 +360,82 @@ impl Synth {
         }
         // modifiers held for an earlier spare key must not change this one,
         // and a key pressed for one is let go before the client presses it
-        for (_, mods) in self.held.values_mut() {
-            out.extend(mods.drain(..).rev().map(|m| (false, m)));
-        }
-        self.held.retain(|_, &mut (target, _)| {
-            if target == kc {
-                out.push((false, target));
+        for held in self.held.values_mut() {
+            if let Held::Keycode { mods, .. } = held {
+                out.extend(mods.drain(..).rev().map(|m| KeyEvent::Keycode {
+                    press: false,
+                    kc: m,
+                }));
             }
-            target != kc
+        }
+        self.held.retain(|_, held| {
+            if let Held::Keycode { target, .. } = held
+                && *target == kc
+            {
+                out.push(KeyEvent::Keycode {
+                    press: false,
+                    kc: *target,
+                });
+                return false;
+            }
+            true
         });
         let Some(sym) = spare_sym() else {
             // an ordinary key: through as it is, after the releases above
             if out.is_empty() {
                 return None;
             }
-            out.push((true, kc));
+            out.push(KeyEvent::Keycode { press: true, kc });
             return Some(out);
         };
-        match table.and_then(|t| t.plan(sym, shortcut)) {
+        let Some(table) = table else {
+            // no keyboard yet: nothing to map it through (as before)
+            return Some(out);
+        };
+        if LEVEL3_KEYSYMS.contains(&sym)
+            && let Some(target) = table.level3_key()
+        {
+            crate::vlog!(
+                "{log} spare keycode {kc} (keysym {sym:#x}) down: the level-3 key {target}"
+            );
+            out.push(KeyEvent::Keycode {
+                press: true,
+                kc: target,
+            });
+            self.held.insert(
+                kc,
+                Held::Keycode {
+                    target,
+                    mods: Vec::new(),
+                },
+            );
+            return Some(out);
+        }
+        match table.plan(sym, shortcut) {
             Some((target, mods)) => {
                 let mods: Vec<u8> = mods.into_iter().filter(|&m| !holds(m)).collect();
                 crate::vlog!(
                     "{log} spare keycode {kc} (keysym {sym:#x}) down: {mods:?}, then keycode {target}"
                 );
-                out.extend(mods.iter().map(|&m| (true, m)));
-                out.push((true, target));
-                self.held.insert(kc, (target, mods));
+                out.extend(
+                    mods.iter()
+                        .map(|&m| KeyEvent::Keycode { press: true, kc: m }),
+                );
+                out.push(KeyEvent::Keycode {
+                    press: true,
+                    kc: target,
+                });
+                self.held.insert(kc, Held::Keycode { target, mods });
             }
             None => {
-                if self.warned.len() < SYNTH_WARN_MAX && self.warned.insert(sym) {
-                    let why = if table.is_some_and(|t| t.on_other_layout(sym)) {
-                        "is only on a layout that isn't active, so it is typed there only as part \
-                         of a shortcut (with Ctrl, Alt or Super)"
-                    } else {
-                        "is not on the compositor's keyboard, so it can't be typed"
-                    };
-                    crate::warning!(
-                        "{log} keysym {sym:#x} (on spare keycode {kc}) {why}{}",
-                        if self.warned.len() == SYNTH_WARN_MAX {
-                            " (no more such lines for this client)"
-                        } else {
-                            ""
-                        }
+                if sym != 0 {
+                    crate::vlog!(
+                        "{log} spare keycode {kc} (keysym {sym:#x}) down: injecting the keysym"
                     );
+                    out.push(KeyEvent::Keysym { press: true, sym });
+                    self.held.insert(kc, Held::Keysym { sym });
+                } else if self.warned.len() < SYNTH_WARN_MAX && self.warned.insert(sym) {
+                    crate::warning!("{log} spare keycode {kc} has no keysym");
                 }
             }
         }
@@ -560,6 +645,29 @@ pub fn mapping_slice(table: &[u32], per: u8, first_keycode: u8, count: u8) -> Ve
 mod tests {
     use super::*;
 
+    /// A keymap with a key that names ISO_Level3_Shift but is not its
+    /// LevelThree key (no modifier_map), and the real level-3 key 10. A
+    /// keysym lookup would pick 9.
+    const LEVEL3_LATCH: &str = r#"xkb_keymap {
+  xkb_keycodes "test" { minimum = 8; maximum = 255; <SPARE> = 9; <LVL3> = 10; <LFSH> = 50; };
+  xkb_types "test" {
+    virtual_modifiers LevelThree;
+    type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+    type "TWO_LEVEL" { modifiers = Shift; map[Shift] = Level2; level_name[Level1] = "Base"; level_name[Level2] = "Shift"; };
+  };
+  xkb_compat "test" {
+    interpret ISO_Level3_Shift { virtualModifier = LevelThree; action = SetMods(modifiers = LevelThree); };
+    interpret Shift_L { action = SetMods(modifiers = Shift); };
+  };
+  xkb_symbols "test" {
+    key <SPARE> { [ ISO_Level3_Shift ] };
+    key <LVL3> { [ ISO_Level3_Shift ] };
+    key <LFSH> { [ Shift_L ] };
+    modifier_map Shift { <LFSH> };
+    modifier_map Mod5 { <LVL3> };
+  };
+};"#;
+
     /// Two layouts in one keymap, as GNOME builds it for two input sources:
     /// a "us"-like first one and a "de"-like second one with Y and Z swapped.
     const TWO_LAYOUTS: &str = r#"xkb_keymap {
@@ -642,6 +750,22 @@ mod tests {
         assert_eq!(third.plan(C, false), Some((54, vec![])));
     }
 
+    fn down(kc: u8) -> KeyEvent {
+        KeyEvent::Keycode { press: true, kc }
+    }
+
+    fn up(kc: u8) -> KeyEvent {
+        KeyEvent::Keycode { press: false, kc }
+    }
+
+    fn sym_down(sym: u32) -> KeyEvent {
+        KeyEvent::Keysym { press: true, sym }
+    }
+
+    fn sym_up(sym: u32) -> KeyEvent {
+        KeyEvent::Keysym { press: false, sym }
+    }
+
     #[test]
     fn spare_keycode_keysyms_are_typed_through_the_layouts() {
         let ru = build_layout(US_RU_US, 1).unwrap();
@@ -652,29 +776,32 @@ mod tests {
         };
         assert!(ru.spare(248) && !ru.spare(54));
         // RealVNC put the viewer's 'c' on spare keycode 248, Control held
-        assert_eq!(k(&mut s, true, 248, Some(C), true), Some(vec![(true, 54)]));
+        assert_eq!(k(&mut s, true, 248, Some(C), true), Some(vec![down(54)]));
         assert_eq!(
             k(&mut s, true, 248, Some(C), true),
             Some(vec![]),
             "a repeat"
         );
-        assert_eq!(k(&mut s, false, 248, None, false), Some(vec![(false, 54)]));
+        assert_eq!(k(&mut s, false, 248, None, false), Some(vec![up(54)]));
         assert_eq!(s.holding(), 0);
-        // without Control: not typed, and its release passes through (to be
-        // dropped, as nothing was pressed)
-        assert_eq!(k(&mut s, true, 248, Some(C), false), Some(vec![]));
-        assert_eq!(k(&mut s, false, 248, None, false), None);
+        // without Control the active layout lacks 'c': inject the keysym
+        assert_eq!(
+            k(&mut s, true, 248, Some(C), false),
+            Some(vec![sym_down(C)])
+        );
+        assert_eq!(k(&mut s, false, 248, None, false), Some(vec![sym_up(C)]));
+        assert_eq!(s.holding(), 0);
         // a keysym of the active layout's level 2: Shift around it, let go
         // before the client's next key
         assert_eq!(
             k(&mut s, true, 247, Some(0x6f3), false),
-            Some(vec![(true, 50), (true, 54)])
+            Some(vec![down(50), down(54)])
         );
         assert_eq!(
             k(&mut s, true, 38, None, false),
-            Some(vec![(false, 50), (true, 38)])
+            Some(vec![up(50), down(38)])
         );
-        assert_eq!(k(&mut s, false, 247, None, false), Some(vec![(false, 54)]));
+        assert_eq!(k(&mut s, false, 247, None, false), Some(vec![up(54)]));
         // ordinary keys and their releases pass through untouched
         assert_eq!(k(&mut s, false, 38, None, false), None);
         assert_eq!(k(&mut s, true, 37, None, false), None);
@@ -688,11 +815,126 @@ mod tests {
             false,
             &"[test]",
         );
-        assert_eq!(shifted, Some(vec![(true, 54)]));
-        // no keyboard yet: nothing typed for a spare keycode's keysym
+        assert_eq!(shifted, Some(vec![down(54)]));
+        // no keyboard yet: nothing is injected for a spare keycode's keysym
         assert_eq!(
             s.key(true, 245, || Some(C), free, None, true, &"[test]"),
             Some(vec![])
         );
+    }
+
+    #[test]
+    fn keysym_absent_from_the_keymap_is_injected_as_a_keysym() {
+        let us = build(include_str!("testdata/mutter50_us.xkb")).unwrap();
+        let mut s = Synth::default();
+        let k = |s: &mut Synth, press, kc, sym| {
+            s.key(press, kc, || sym, |_| false, Some(&us), false, &"[test]")
+        };
+        // é is on no key of "us": the keycode is not enough, inject the sym
+        assert_eq!(k(&mut s, true, 248, Some(0xe9)), Some(vec![sym_down(0xe9)]));
+        assert_eq!(k(&mut s, false, 248, None), Some(vec![sym_up(0xe9)]));
+        // € and ß likewise
+        assert_eq!(
+            k(&mut s, true, 247, Some(0x20ac)),
+            Some(vec![sym_down(0x20ac)])
+        );
+        assert_eq!(k(&mut s, false, 247, None), Some(vec![sym_up(0x20ac)]));
+        // a keysym the layout does have still goes through its keycode
+        assert_eq!(
+            k(&mut s, true, 248, Some(u32::from(b'A'))),
+            Some(vec![down(50), down(38)])
+        );
+        assert_eq!(k(&mut s, false, 248, None), Some(vec![up(38), up(50)]));
+    }
+
+    #[test]
+    fn altgr_latch_presses_the_keymaps_level3_key() {
+        let latch = build(LEVEL3_LATCH).unwrap();
+        let real = latch.level3_key().expect("key 10 is the level-3 key");
+        assert_eq!(real, 10);
+        // key 9 names ISO_Level3_Shift but is not bound to LevelThree: a
+        // keysym lookup would press it, not the keymap's real level-3 key
+        assert_eq!(latch.reach(0xfe03), Some((9, vec![])));
+        let mut s = Synth::default();
+        let k = |s: &mut Synth, press, kc, sym| {
+            s.key(
+                press,
+                kc,
+                || sym,
+                |m| m == real,
+                Some(&latch),
+                false,
+                &"[test]",
+            )
+        };
+        assert_eq!(
+            k(&mut s, true, 250, Some(0xfe03)),
+            Some(vec![down(real)]),
+            "mapped to the desktop keymap's level-3 key"
+        );
+        assert_eq!(k(&mut s, false, 250, None), Some(vec![up(real)]));
+        // de has AltGr (LevelThree) on LVL3/RALT; its @ is AltGr+q
+        let de = build_layout(include_str!("testdata/xkbcommon113_us_de.xkb"), 1).unwrap();
+        let lvl3 = de.level3_key().expect("de has a level-3 key");
+        assert_eq!(de.xkb.key(lvl3).syms, [0xfe03]);
+        let mut s = Synth::default();
+        let k = |s: &mut Synth, press, kc, sym| {
+            s.key(
+                press,
+                kc,
+                || sym,
+                |m| m == lvl3,
+                Some(&de),
+                false,
+                &"[test]",
+            )
+        };
+        // the viewer latches its own ISO_Level3_Shift key...
+        assert_eq!(
+            k(&mut s, true, 250, Some(0xfe03)),
+            Some(vec![down(lvl3)]),
+            "mapped to the desktop keymap's level-3 key"
+        );
+        // ...then presses a spare keycode carrying @: no extra AltGr press
+        assert_eq!(k(&mut s, true, 249, Some(0x40)), Some(vec![down(24)]));
+        assert_eq!(k(&mut s, false, 249, None), Some(vec![up(24)]));
+        // release of the latch goes to the same key, even after a keymap change
+        assert_eq!(k(&mut s, false, 250, None), Some(vec![up(lvl3)]));
+        // "us" has its LVL3 key too (no AltGr symbols, but level 3 exists)
+        let us = build(include_str!("testdata/mutter50_us.xkb")).unwrap();
+        assert_eq!(us.level3_key(), Some(92));
+        // a keymap with no level-3 key at all: inject the latch as a keysym
+        let two = build(TWO_LAYOUTS).unwrap();
+        assert_eq!(two.level3_key(), None);
+        let mut s = Synth::default();
+        let k = |s: &mut Synth, press, kc, sym| {
+            s.key(press, kc, || sym, |_| false, Some(&two), false, &"[test]")
+        };
+        assert_eq!(
+            k(&mut s, true, 250, Some(0xfe03)),
+            Some(vec![sym_down(0xfe03)])
+        );
+        assert_eq!(k(&mut s, false, 250, None), Some(vec![sym_up(0xfe03)]));
+    }
+
+    #[test]
+    fn a_keysym_press_is_released_as_the_same_keysym_after_a_keymap_change() {
+        let us = build(include_str!("testdata/mutter50_us.xkb")).unwrap();
+        let mut s = Synth::default();
+        let press = s.key(
+            true,
+            248,
+            || Some(0xe9),
+            |_| false,
+            Some(&us),
+            false,
+            &"[test]",
+        );
+        assert_eq!(press, Some(vec![sym_down(0xe9)]));
+        // the client's mapping changed (its MappingNotify re-read it), so the
+        // release arrives with no spare keysym: the held press still decides
+        let release = s.key(false, 248, || None, |_| false, Some(&us), false, &"[test]");
+        assert_eq!(release, Some(vec![sym_up(0xe9)]));
+        assert_eq!(s.holding(), 0);
     }
 }

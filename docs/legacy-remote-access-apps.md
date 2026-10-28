@@ -185,8 +185,9 @@ AlmaLinux 10.2: it worked through the bridge with `-engine xwayland`, unattended
 The helper files were renamed for 0.1.0 and were not re-run with TeamViewer after the renaming.
 
 Known gaps on the bridge side:
-- AltGr (level-3) characters that TeamViewer types with an XKB latch arrive as the base key.
-- Characters outside the layout are not typed.
+- AltGr (level-3) characters that TeamViewer types with an XKB latch now arrive as that character (the latch
+  presses the keymap's level-3 key); characters outside the layout are injected as keysyms on GNOME 46+ (an older
+  mutter drops them).
 - Each extra monitor is not its own output.
 - A bridge restart ends the vendor's session. Reconnecting works once its processes restart.
 - With `-engine xwayland`, a few percent of frames can be torn during fast motion.

@@ -22,6 +22,10 @@ pub const RD: &str = "org.gnome.Mutter.RemoteDesktop";
 pub const SC: &str = "org.gnome.Mutter.ScreenCast";
 pub const DC: &str = "org.gnome.Mutter.DisplayConfig";
 const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
+
+/// Injects a keysym the desktop keymap can't produce (`NotifyKeyboardKeysym`,
+/// mutter 46+): `(keysym, press)`, returning whether the call landed.
+pub type KeysymInjector = Arc<dyn Fn(u32, bool) -> bool + Send + Sync>;
 const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 
@@ -490,6 +494,11 @@ pub struct Session {
     stopped: bool,
 }
 
+/// `org.gnome.Mutter.RemoteDesktop.Session.NotifyKeyboardKeysym`'s arguments:
+/// `(u keysym, b state)` (mutter's interface XML). A wrong D-Bus type is
+/// refused by mutter at run time, so the signature is pinned by a test.
+pub type KeysymArgs = (u32, bool);
+
 impl Session {
     /// Creates, links and starts a session recording `monitors`. The streams'
     /// `PipeWireStreamAdded` arrive through the signal pump.
@@ -585,6 +594,32 @@ impl Session {
 
     fn rd_proxy(&self) -> zbus::Result<Proxy<'static>> {
         Proxy::new(&self.conn, RD, self.rd_path.clone(), RD_SESSION)
+    }
+
+    /// A keysym injector for this session, if its interface has
+    /// `NotifyKeyboardKeysym` (mutter 46+). Older mutter keeps today's
+    /// behaviour: such a keysym can't be typed, so it is dropped.
+    pub fn keysym_injector(&self) -> Option<KeysymInjector> {
+        let introspect = Proxy::new(
+            &self.conn,
+            RD,
+            self.rd_path.clone(),
+            "org.freedesktop.DBus.Introspectable",
+        )
+        .ok()?;
+        let xml: String = introspect.call("Introspect", &()).ok()?;
+        if !xml.contains("NotifyKeyboardKeysym") {
+            return None;
+        }
+        let conn = self.conn.clone();
+        let path = self.rd_path.clone();
+        Some(Arc::new(move |keysym, press| {
+            let Ok(rds) = Proxy::new(&conn, RD, path.clone(), RD_SESSION) else {
+                return false;
+            };
+            let args: KeysymArgs = (keysym, press);
+            rds.call_method("NotifyKeyboardKeysym", &args).is_ok()
+        }))
     }
 
     /// The `mapping-id` mutter gives a stream: the same string as the EIS
@@ -696,6 +731,19 @@ mod shell_monitor_tests {
         assert_eq!(
             <super::ShellMonitor as zbus::zvariant::Type>::SIGNATURE.to_string(),
             "(i(iiii)(iiii)db)"
+        );
+    }
+}
+
+#[cfg(test)]
+mod keysym_args_tests {
+    /// mutter's `NotifyKeyboardKeysym` is `(u keysym, b state)`: arguments of
+    /// any other D-Bus type are refused at run time, and the keysym is lost.
+    #[test]
+    fn the_keysym_arguments_are_mutters_signature() {
+        assert_eq!(
+            <super::KeysymArgs as zbus::zvariant::Type>::SIGNATURE.to_string(),
+            "(ub)"
         );
     }
 }
