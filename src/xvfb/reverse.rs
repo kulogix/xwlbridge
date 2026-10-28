@@ -818,6 +818,68 @@ fn size_limits(v: &[u32]) -> ((i32, i32), (i32, i32)) {
     (min, max)
 }
 
+/// WM_SIZE_HINTS flags (ICCCM 4.1.2).
+const P_MIN_SIZE: u32 = 1 << 4;
+const P_RESIZE_INC: u32 = 1 << 6;
+const P_ASPECT: u32 = 1 << 7;
+const P_BASE_SIZE: u32 = 1 << 8;
+
+/// A `WM_SIZE_HINTS` value at `i`, as the non-negative int it is meant to be.
+fn hint(v: &[u32], i: usize) -> i32 {
+    v.get(i)
+        .copied()
+        .map_or(0, |n| n.min(u32::from(MAX_SIDE)) as i32)
+}
+
+/// The X size `(w, h)` of a toplevel the user is resizing, snapped down to
+/// `WM_NORMAL_HINTS` (32-bit values) as mutter constrains an X11 resize
+/// (`constraints.c`, `constrain_aspect_ratio` and
+/// `constrain_size_increments`): first into the aspect ratio's range by
+/// shrinking the dimension that leaves it, then down to
+/// `base + n * increment`. xdg-shell allows a client to use a smaller size
+/// than the configured one while the toplevel is in the `resizing` state, so
+/// the X client gets whole terminal cells or a video's aspect instead of an
+/// arbitrary size. Base 1 if the hints give none.
+fn snap_resize(v: &[u32], w: i32, h: i32) -> (i32, i32) {
+    let flags = v.first().copied().unwrap_or(0);
+    let (mut w, mut h) = (w.max(1), h.max(1));
+    if flags & P_ASPECT != 0 && v.len() >= 15 {
+        let (min_num, min_den) = (hint(v, 11), hint(v, 12));
+        let (max_num, max_den) = (hint(v, 13), hint(v, 14));
+        if min_num > 0 && min_den > 0 && max_num > 0 && max_den > 0 {
+            // w / h < min and > max, compared as integers
+            if i64::from(w) * i64::from(min_den) < i64::from(min_num) * i64::from(h) {
+                h = (i64::from(w) * i64::from(min_den) / i64::from(min_num)) as i32;
+            } else if i64::from(w) * i64::from(max_den) > i64::from(max_num) * i64::from(h) {
+                w = (i64::from(h) * i64::from(max_num) / i64::from(max_den)) as i32;
+            }
+        }
+    }
+    if flags & P_RESIZE_INC != 0 && v.len() >= 11 {
+        // without PBaseSize, ICCCM's base is PMinSize's (or 0)
+        let (base_w, base_h) = if flags & P_BASE_SIZE != 0 && v.len() >= 17 {
+            (hint(v, 15), hint(v, 16))
+        } else if flags & P_MIN_SIZE != 0 && v.len() >= 7 {
+            (hint(v, 5), hint(v, 6))
+        } else {
+            (0, 0)
+        };
+        let (inc_w, inc_h) = (hint(v, 9), hint(v, 10));
+        let step = |n: i32, base: i32, inc: i32| {
+            if inc > 0 && n >= base {
+                base + (n - base) / inc * inc
+            } else if inc > 0 {
+                base
+            } else {
+                n
+            }
+        };
+        w = step(w, base_w, inc_w);
+        h = step(h, base_h, inc_h);
+    }
+    (w.max(1), h.max(1))
+}
+
 /// What an xdg_toplevel configure says about the window's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TopStates {
@@ -831,6 +893,10 @@ struct TopStates {
     /// wayland/meta-wayland-xdg-shell.c:728-729), which on its own Xwayland
     /// is `_NET_WM_STATE_FOCUSED` (x11/window-x11.c:2328).
     activated: bool,
+    /// The user is interactively resizing the window (`resizing`): while it
+    /// is set, a configure may give the X window a smaller size than the
+    /// one the compositor asked for (`snap_resize`).
+    resizing: bool,
 }
 
 /// One xdg_toplevel configure, as it came (`State::configures`).
@@ -857,6 +923,7 @@ fn toplevel_states(states: &[u8]) -> TopStates {
         match u32::from_ne_bytes([c[0], c[1], c[2], c[3]]) {
             1 => out.maximized = true,
             2 => out.fullscreen = true,
+            3 => out.resizing = true,
             4 => out.activated = true,
             // TILED_LEFT/RIGHT/TOP/BOTTOM: `xdg_toplevel_state` 5..8
             5 => out.tiles |= decor::TILE_LEFT,
@@ -1772,6 +1839,10 @@ struct Shown {
     maximized: bool,
     fullscreen: bool,
     tiles: u8,
+    /// The compositor's last `resizing` state: while a resize is under way
+    /// (and for its final configure, which no longer says `resizing`) the
+    /// X size is snapped to `WM_NORMAL_HINTS` (`snap_resize`).
+    resizing: bool,
     /// The window manager's state of the window (`_NET_WM_STATE`'s source:
     /// the bridge owns the property, as mutter does on its own Xwayland;
     /// toplevels only).
@@ -4060,6 +4131,7 @@ impl State {
             maximized: false,
             fullscreen: false,
             tiles: 0,
+            resizing: false,
             // what the client declared stands, and what was asked at map is
             // taken as accepted until the compositor answers (`wmstate::mapped`)
             wm: wmstate::mapped(pre_map),
@@ -4559,6 +4631,7 @@ impl State {
                 maximized: false,
                 fullscreen: false,
                 tiles: 0,
+                resizing: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -5282,6 +5355,25 @@ impl State {
             );
             (i32::from(ow), i32::from(oh))
         });
+        // The user is resizing the window: give the X client whole terminal
+        // cells / its aspect, a smaller size than the compositor configured,
+        // which xdg-shell allows in the `resizing` state. The final configure
+        // of the resize (no longer `resizing`) keeps the snapped size
+        // (`Shown::resizing`). A maximise, fullscreen or tiled size is the
+        // compositor's and is not constrained.
+        let snap = own.is_none() && !max && !full && st.tiles == 0 && (st.resizing || s.resizing);
+        let (gw, gh) = if snap {
+            let hints = self.normal_hints(w);
+            let (nw, nh) = snap_resize(&hints, gw, gh);
+            if (nw, nh) != (gw, gh) {
+                crate::vlog!(
+                    "-showwindows: {w:#x} resized by the user to {gw}x{gh}: snapped to {nw}x{nh} (WM_NORMAL_HINTS)"
+                );
+            }
+            (nw, nh)
+        } else {
+            (gw, gh)
+        };
         crate::vlog!(
             "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
             s.frame
@@ -5354,10 +5446,14 @@ impl State {
             fullscreen,
             tiles,
             activated,
+            resizing,
         } = st;
         let Some(wm_before) = self.windows.get(&w).map(|s| s.wm) else {
             return;
         };
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.resizing = resizing;
+        }
         // every configure carries the desktop's focus afresh:
         // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
         if let Some(s) = self.windows.get_mut(&w) {
@@ -8521,6 +8617,7 @@ impl State {
                 maximized: false,
                 fullscreen: false,
                 tiles: 0,
+                resizing: false,
                 wm: wmstate::WinState::default(),
                 property: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -9961,6 +10058,7 @@ mod tests {
                 0
             },
             activated: false,
+            resizing: false,
         };
         // Wine's SW_SHOWMAXIMIZED, then SetWindowPlacement right after the
         // map: mutter answers both in one batch, (1280x688, maximized) then
@@ -10017,6 +10115,7 @@ mod tests {
             fullscreen,
             tiles: 0,
             activated: false,
+            resizing: false,
         };
         // a window that opened maximised and fullscreen: mutter 50.1 sizes
         // both, then answers the client leaving fullscreen with a maximised
@@ -10184,31 +10283,67 @@ mod tests {
     }
 
     #[test]
+    fn a_resize_snaps_down_to_the_hints_increments_base_and_aspect() {
+        use super::snap_resize;
+        // xterm/urxvt: PResizeInc|PBaseSize, a cell 10x17, base 4x8
+        let mut v = [0u32; 18];
+        v[0] = (1 << 6) | (1 << 8);
+        (v[9], v[10], v[15], v[16]) = (10, 17, 4, 8);
+        assert_eq!(snap_resize(&v, 225, 350), (224, 348));
+        // never below the base
+        assert_eq!(snap_resize(&v, 2, 3), (4, 8));
+        // without PBaseSize, ICCCM's base is the minimum size
+        let mut v = [0u32; 18];
+        v[0] = (1 << 6) | (1 << 4);
+        (v[5], v[6], v[9], v[10]) = (50, 30, 6, 13);
+        assert_eq!(snap_resize(&v, 101, 100), (98, 95));
+        // mpv: PAspect 4:3 .. 16:9; a too narrow or too wide size shrinks
+        let mut v = [0u32; 18];
+        v[0] = 1 << 7;
+        (v[11], v[12], v[13], v[14]) = (4, 3, 16, 9);
+        assert_eq!(snap_resize(&v, 300, 300), (300, 225));
+        assert_eq!(snap_resize(&v, 400, 200), (355, 200));
+        // no hints: the configured size
+        assert_eq!(snap_resize(&[], 333, 201), (333, 201));
+        assert_eq!(snap_resize(&[0; 18], 333, 201), (333, 201));
+    }
+
+    #[test]
     fn configure_states_are_read() {
         use super::{TopStates, toplevel_states};
         let b = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
-        let t = |maximized, fullscreen, tiles, activated| TopStates {
+        let t = |maximized, fullscreen, tiles, activated, resizing| TopStates {
             maximized,
             fullscreen,
             tiles,
             activated,
+            resizing,
         };
         // xdg_toplevel_state: 1 maximized, 2 fullscreen, 3 resizing,
         // 4 activated, 5..8 tiled
-        assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, 0, true));
-        assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, 0, true));
+        assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, 0, true, false));
+        assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, 0, true, false));
         assert_eq!(
             toplevel_states(&b(&[5])),
-            t(false, false, decor::TILE_LEFT, false)
+            t(false, false, decor::TILE_LEFT, false, false)
         );
         assert_eq!(
             toplevel_states(&b(&[5, 8])),
-            t(false, false, decor::TILE_LEFT | decor::TILE_BOTTOM, false)
+            t(
+                false,
+                false,
+                decor::TILE_LEFT | decor::TILE_BOTTOM,
+                false,
+                false
+            )
         );
-        assert_eq!(toplevel_states(&b(&[3, 9])), t(false, false, 0, false));
-        assert_eq!(toplevel_states(&b(&[])), t(false, false, 0, false));
+        assert_eq!(
+            toplevel_states(&b(&[3, 9])),
+            t(false, false, 0, false, true)
+        );
+        assert_eq!(toplevel_states(&b(&[])), t(false, false, 0, false, false));
         // the desktop's focus alone (an unfocused window has no 4)
-        assert_eq!(toplevel_states(&b(&[4])), t(false, false, 0, true));
+        assert_eq!(toplevel_states(&b(&[4])), t(false, false, 0, true, false));
     }
 
     #[test]
