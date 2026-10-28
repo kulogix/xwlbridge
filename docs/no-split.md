@@ -172,6 +172,11 @@ the bridge on GNOME:
   tiled. The content, header and shadow `wl_shm` pools carry 1.25x headroom and
   grow in place, so a resize inside the headroom only makes new buffers, and a
   slot the compositor still holds is never overwritten;
+- the content is copied and damaged by the rectangles of the window's X damage
+  region (at most 16; a more fragmented region becomes its bounding box), not
+  whole-window per frame, and only the changed area is re-uploaded.  Buffer age
+  2 copies the previous frame's damaged rectangles into the slot being reused
+  first, so a partially updated buffer never shows a stale tile;
 - GNOME's live settings are followed through `org.freedesktop.portal.Settings`
   (`Read` and `SettingChanged`) with dconf as the fallback: `button-layout`,
   `action-double/middle/right-click-titlebar`, `titlebar-font`,
@@ -202,8 +207,9 @@ After a size or state configure, the content commit waits until the X window
 has the size the configure asked for and the client has drawn since (at most
 100 ms, after which what there is is committed). A new window's first frame
 waits for its first draw for at most 250 ms; a draw before its map counts, and
-its DAMAGE object is made when the window is created, not when it is shown. A
-ConfigureNotify alone never paints.
+its DAMAGE object is made when the window is created, not when it is shown. An
+InputOnly top-level gets no DAMAGE object (DAMAGE Create on one is a BadMatch):
+it never draws and is never shown. A ConfigureNotify alone never paints.
 
 Measured on GNOME 50.1 (headless bed, window sync on): xterm, GTK 3, GTK 4,
 Qt 5, Qt 6, Java/Swing, Tk, Motif (nedit), SDL 2, Wine and Chromium (800x450,

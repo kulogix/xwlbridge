@@ -121,6 +121,178 @@ fn content_placement(
     (base, damage, fx)
 }
 
+/// An X-pixel damage rectangle `(x, y, width, height)`.
+pub(super) type DamageRect = (i32, i32, i32, i32);
+
+/// More disjoint damaged rectangles than this are replaced by their bounding
+/// box: one GetImage and one `damage_buffer` per box stay cheaper than the
+/// protocol round-trips and damage records of a fragmented region.
+pub(super) const MAX_DAMAGE_RECTS: usize = 16;
+
+/// `r` clipped to a `size` box, or None when it is empty or outside.
+pub(super) fn clip_damage(r: DamageRect, size: (u16, u16)) -> Option<DamageRect> {
+    let (x0, y0) = (r.0.max(0), r.1.max(0));
+    let (x1, y1) = (
+        r.0.saturating_add(r.2).min(i32::from(size.0)),
+        r.1.saturating_add(r.3).min(i32::from(size.1)),
+    );
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The area of `r` in X pixels.
+pub(super) fn damage_area(r: DamageRect) -> u64 {
+    u64::try_from(r.2.max(0)).unwrap_or(0) * u64::try_from(r.3.max(0)).unwrap_or(0)
+}
+
+/// The bounding box of `rects`, or None when there are none.
+fn bounding_box(rects: &[DamageRect]) -> Option<DamageRect> {
+    let first = *rects.first()?;
+    let (mut x0, mut y0) = (first.0, first.1);
+    let (mut x1, mut y1) = (first.0 + first.2, first.1 + first.3);
+    for r in &rects[1..] {
+        x0 = x0.min(r.0);
+        y0 = y0.min(r.1);
+        x1 = x1.max(r.0 + r.2);
+        y1 = y1.max(r.1 + r.3);
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// Keeps at most [`MAX_DAMAGE_RECTS`]: a more fragmented X damage region is
+/// represented by one rectangle covering it all.
+pub(super) fn coalesce_damage(rects: &mut Vec<DamageRect>) {
+    if rects.len() > MAX_DAMAGE_RECTS
+        && let Some(bbox) = bounding_box(rects)
+    {
+        rects.clear();
+        rects.push(bbox);
+    }
+}
+
+/// Copies `rects` (buffer coordinates) from one slot to another of the same
+/// buffer width: the previous frame's damage, applied to a reused slot before
+/// the current damage is read into it.
+fn copy_rects(map: *mut u8, from: usize, to: usize, width: u16, rects: &[DamageRect]) {
+    let stride = usize::from(width);
+    for &(x, y, w, h) in rects {
+        if w <= 0 || h <= 0 || x < 0 || y < 0 || x.saturating_add(w) > stride as i32 {
+            continue;
+        }
+        let src = from + (y as usize * stride + x as usize) * 4;
+        let dst = to + (y as usize * stride + x as usize) * 4;
+        let row_bytes = w as usize * 4;
+        for row in 0..h as usize {
+            // SAFETY: both slots are `frame` bytes apart inside the `len` byte
+            // mapping, and each row is clipped to the buffer width above.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    map.add(src + row * stride * 4),
+                    map.add(dst + row * stride * 4),
+                    row_bytes,
+                );
+            }
+        }
+    }
+}
+
+/// Copies a freshly SHM-read rectangle (packed rows of `r.2` pixels at
+/// `packed`) into its place in a slot at the buffer's surface stride.  The
+/// source is the pool's scratch area, so the packed rows cannot overwrite
+/// pixels outside the rectangle in the slot being repainted.
+fn place_rect(map: *mut u8, packed: usize, slot: usize, width: u16, r: DamageRect) {
+    let stride = usize::from(width);
+    let (x, y, w, h) = (r.0, r.1, r.2, r.3);
+    if w <= 0 || h <= 0 || x < 0 || y < 0 || x.saturating_add(w) > stride as i32 {
+        return;
+    }
+    let start = slot + (y as usize * stride + x as usize) * 4;
+    let row_bytes = w as usize * 4;
+    for row in 0..h as usize {
+        // SAFETY: the packed block and the slot rows stay inside the mapping,
+        // and the scratch area does not overlap either slot.
+        unsafe {
+            let src = map.add(packed + row * row_bytes);
+            let dst = map.add(start + row * stride * 4);
+            std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+        }
+    }
+}
+
+/// Makes the pixels of `rects` opaque (a depth-24 client's ARGB content).
+fn opaque_rects(pixels: &mut [u8], slot: usize, width: u16, rects: &[DamageRect]) {
+    let stride = usize::from(width);
+    for &(x, y, w, h) in rects {
+        if w <= 0 || h <= 0 || x < 0 || y < 0 || x.saturating_add(w) > stride as i32 {
+            continue;
+        }
+        for row in y..y + h {
+            for col in x..x + w {
+                let at = slot + (row as usize * stride + col as usize) * 4 + 3;
+                if let Some(a) = pixels.get_mut(at) {
+                    *a = 0xff;
+                }
+            }
+        }
+    }
+}
+
+/// Rounds the bottom corners of the parts of the content in `rects` that fall
+/// in the corner radius, using the whole content's geometry.  Only freshly
+/// read pixels are passed: copied damage is already rounded.
+fn round_corner_rects(
+    pixels: &mut [u8],
+    slot: usize,
+    width: u16,
+    content: (i32, i32, u16, u16),
+    radius: (f64, f64),
+    rects: &[DamageRect],
+) {
+    let (ox, oy, cw, ch) = content;
+    let (w, h) = (cw as usize, ch as usize);
+    let (bl, br) = (radius.0.max(0.0), radius.1.max(0.0));
+    let r = bl.max(br) as usize;
+    if r == 0 || w < bl as usize + br as usize || h < r {
+        return;
+    }
+    let stride = usize::from(width);
+    for &(rx, ry, rw, rh) in rects {
+        if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx.saturating_add(rw) > stride as i32 {
+            continue;
+        }
+        for y in (ry + oy).max(oy + h as i32 - r as i32)..(ry + oy + rh).min(oy + h as i32) {
+            let ly = (y - oy) as usize;
+            for x in rx + ox..rx + ox + rw {
+                let lx = x - ox;
+                if lx < 0 || lx >= w as i32 {
+                    continue;
+                }
+                // only the left and right radius-wide columns
+                if (lx as usize) >= r && (lx as usize) < w.saturating_sub(r) {
+                    continue;
+                }
+                let d = decor::rounded_sdf_corners(
+                    lx as f64 + 0.5,
+                    ly as f64 + 0.5,
+                    w as f64,
+                    h as f64,
+                    (0.0, 0.0, bl, br),
+                );
+                let c = (0.5 - d).clamp(0.0, 1.0);
+                if c >= 1.0 {
+                    continue;
+                }
+                let at = slot + (y as usize * stride + lx as usize) * 4;
+                if at + 4 > pixels.len() {
+                    continue;
+                }
+                for b in &mut pixels[at..at + 4] {
+                    *b = (f64::from(*b) * c).round() as u8;
+                }
+            }
+        }
+    }
+}
+
 /// The header's buffer size in X pixels: the content wide (the header
 /// subsurface is the content wide, at the left margin) and the header's
 /// height at scale S.  It must not follow the surface box: the invisible
@@ -990,9 +1162,13 @@ impl State {
                 // a reused slot may still hold a bigger old frame: clear it
                 // before the GetImage writes the new one
                 b.cleared = [false; 2];
+                b.ready = [false; 2];
+                b.last_slot = None;
+                b.pending = [Vec::new(), Vec::new()];
             } else {
                 let capacity = pool_capacity(frame);
-                let len = capacity.checked_mul(2).ok_or("too big")?;
+                // two buffers and one scratch area for the packed damage reads
+                let len = capacity.checked_mul(3).ok_or("too big")?;
                 let fd = memfd(len)?;
                 // SAFETY: the fd is `len` bytes; mapped shared for the
                 // packed-row rearrangement, unmapped by `Buffers::drop`.
@@ -1039,6 +1215,9 @@ impl State {
                     len,
                     // a fresh memfd is zeroed
                     cleared: [true; 2],
+                    ready: [false; 2],
+                    last_slot: None,
+                    pending: [Vec::new(), Vec::new()],
                     smaller_at: None,
                 });
             }
@@ -1060,7 +1239,12 @@ impl State {
         let Some(b) = s.buffers.as_ref() else {
             return Ok(());
         };
-        let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
+        // buffer age 2: alternate so the previous frame stays intact in the
+        // other slot (unless the compositor still holds it)
+        let i = (0..2)
+            .find(|&i| !b.busy[i] && b.last_slot != Some(i))
+            .or_else(|| (0..2).find(|&i| !b.busy[i]));
+        let Some(i) = i else {
             return Ok(()); // the compositor holds both; repaint on release
         };
         let named = s.pixmap;
@@ -1105,20 +1289,96 @@ impl State {
             slot.fill(0);
             b.cleared[i] = true;
         }
-        let reply = shm::get_image(
-            &self.x,
-            source,
-            0,
-            0,
-            cw,
-            ch,
-            !0,
-            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP.into(),
-            b.seg,
-            base as u32,
-        )?
-        .reply();
-        if let Err(e) = reply {
+        // A whole-window read is needed for the first frame of a buffer, a
+        // resize, the screen (`compose`) and an emulated game's composition:
+        // partial copies need both slots to hold a full frame of this size.
+        let mut full = s.present.is_some()
+            || w == self.root
+            || s.damage_rects.is_empty()
+            || !b.ready[i]
+            || !b.ready[0]
+            || !b.ready[1]
+            || b.last_slot.is_none();
+        let content = (damage.0, damage.1, damage.2, damage.3);
+        let (mut fetches, mut written): (Vec<(DamageRect, DamageRect)>, Vec<DamageRect>) = if full {
+            (vec![((0, 0, cw.into(), ch.into()), content)], vec![content])
+        } else {
+            let mut fetches = Vec::with_capacity(s.damage_rects.len());
+            let mut written = Vec::with_capacity(s.damage_rects.len());
+            for r in &s.damage_rects {
+                let r = (r.0 + damage.0, r.1 + damage.1, r.2, r.3);
+                fetches.push(((r.0 - damage.0, r.1 - damage.1, r.2, r.3), r));
+                written.push(r);
+            }
+            (fetches, written)
+        };
+        // The packed damage reads go to the scratch area, one block after
+        // another; a (pathological) set larger than one frame cannot fit and
+        // is read as a full frame instead.
+        if !full
+            && written
+                .iter()
+                .map(|r| damage_area(*r).saturating_mul(4))
+                .sum::<u64>()
+                > b.capacity as u64
+        {
+            full = true;
+            fetches = vec![((0, 0, cw.into(), ch.into()), content)];
+            written = vec![content];
+        }
+        self.paint_stats.image_requests += fetches.len() as u64;
+        self.paint_stats.image_bytes += fetches
+            .iter()
+            .map(|(_, r)| damage_area(*r).saturating_mul(4))
+            .sum::<u64>();
+        if !full {
+            self.paint_stats.x_damage_area += written.iter().map(|r| damage_area(*r)).sum::<u64>();
+        }
+        // The previous frame's damage is in the other slot; copy it into the
+        // one being reused, under the current damage (buffer age 2).
+        let patched = !full
+            && b.ready[i]
+            && !b.pending[i].is_empty()
+            && b.last_slot.is_some_and(|prev| prev != i && b.ready[prev]);
+        if patched && let Some(prev) = b.last_slot {
+            copy_rects(b.map, b.slot(prev), slot, b.width, &b.pending[i]);
+        }
+        let scratch = b.scratch();
+        let mut packed = Vec::with_capacity(fetches.len());
+        let mut used = 0usize;
+        for (_, r) in &fetches {
+            packed.push(if full { 0 } else { scratch + used });
+            used = used.saturating_add(damage_area(*r) as usize * 4);
+        }
+        let mut cookies = Vec::with_capacity(fetches.len());
+        for ((x, r), packed) in fetches.iter().zip(&packed) {
+            let dest = if full {
+                slot + ((r.1 as usize) * (b.width as usize) + (r.0 as usize)) * 4
+            } else {
+                *packed
+            };
+            cookies.push(shm::get_image(
+                &self.x,
+                source,
+                x.0.try_into().unwrap_or(0),
+                x.1.try_into().unwrap_or(0),
+                x.2.try_into().unwrap_or(u16::MAX),
+                x.3.try_into().unwrap_or(u16::MAX),
+                !0,
+                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP.into(),
+                b.seg,
+                dest as u32,
+            )?);
+        }
+        // all of this window's image requests are in before the first wait
+        let mut err = None;
+        for cookie in cookies {
+            if let Err(e) = cookie.reply() {
+                err = Some(e);
+                break;
+            }
+        }
+        if let Some(e) = err {
             // a pixmap of the old size (resized since); name it again next time
             if w != self.root
                 && let Some(p) = s.pixmap.take()
@@ -1127,6 +1387,15 @@ impl State {
             }
             s.dirty = true;
             return Err(e.into());
+        }
+        // The server wrote each rectangle packed in the scratch area; copy its
+        // rows to the surface stride in the slot.  A full frame keeps the old
+        // arrangement path below, which also rounds corners and clears
+        // padding.
+        if !full {
+            for ((_, r), packed) in fetches.iter().zip(&packed) {
+                place_rect(b.map, *packed, slot, b.width, *r);
+            }
         }
         let (bw, bh) = (b.width, b.height);
         // the composed letterbox is checked against the premultiplied
@@ -1141,6 +1410,7 @@ impl State {
         let mut commit_child = false;
         let mut commit_parent = false;
         let mut opaque_region: Option<wl_region::WlRegion> = None;
+        let mut damaged_area = 0u64;
         if let Some(p) = s.present.as_mut() {
             let (sw, sh) = (i32::from(b.width), i32::from(b.height));
             // the letterbox keeps the game mode's aspect, not the fullscreen
@@ -1275,15 +1545,32 @@ impl State {
             let (_, _, bl, br) = s.frame.corner_radii(radius);
             // SAFETY: `map` is the mmap of `len` bytes made above.
             let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
-            decor::arrange_content(
-                pixels,
-                base,
-                b.width,
-                (cw, ch),
-                fx.left.max(0) as u16,
-                s.depth != 32,
-                (bl, br),
-            );
+            if full {
+                decor::arrange_content(
+                    pixels,
+                    base,
+                    b.width,
+                    (cw, ch),
+                    fx.left.max(0) as u16,
+                    s.depth != 32,
+                    (bl, br),
+                );
+            } else {
+                // the damage path already placed the rows at the surface
+                // stride: only the new pixels need the alpha and the corner
+                // coverage (copied damage was finished when it was read)
+                if s.depth != 32 {
+                    opaque_rects(pixels, b.slot(i), b.width, &written);
+                }
+                round_corner_rects(
+                    pixels,
+                    b.slot(i),
+                    b.width,
+                    (damage.0, damage.1, cw, ch),
+                    (bl, br),
+                    &written,
+                );
+            }
             let (real_w, real_h) = fx.surface_size((cw, ch));
             let padded = b.width != real_w || b.height != real_h;
             clear_padding(
@@ -1316,14 +1603,21 @@ impl State {
                 role: &s.role,
             };
             attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
-            if padded {
+            if padded && full {
                 // the transparent padding is part of the surface: clear it
-                // every frame with the whole buffer's (padded) damage
+                // every full frame with the whole buffer's (padded) damage
                 s.surface
                     .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+                damaged_area = damaged_area
+                    .saturating_add(u64::from(b.width).saturating_mul(u64::from(b.height)));
             } else {
-                s.surface
-                    .damage_buffer(damage.0, damage.1, damage.2, damage.3);
+                for r in written
+                    .iter()
+                    .chain(patched.then_some(&b.pending[i]).into_iter().flatten())
+                {
+                    s.surface.damage_buffer(r.0, r.1, r.2, r.3);
+                    damaged_area = damaged_area.saturating_add(damage_area(*r));
+                }
             }
         } else {
             // unframed, maximised, fullscreen, a popup, or the -showscreen
@@ -1344,15 +1638,19 @@ impl State {
                 let opaque = s.depth == 24;
                 // SAFETY: `map` is the mmap of `len` bytes made above.
                 let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
-                decor::arrange_content(
-                    pixels,
-                    base,
-                    b.width,
-                    (cw, ch),
-                    0,
-                    opaque,
-                    (radius, radius),
-                );
+                if full {
+                    decor::arrange_content(
+                        pixels,
+                        base,
+                        b.width,
+                        (cw, ch),
+                        0,
+                        opaque,
+                        (radius, radius),
+                    );
+                } else if opaque {
+                    opaque_rects(pixels, b.slot(i), b.width, &written);
+                }
                 clear_padding(
                     &mut pixels[b.slot(i)..][..b.frame],
                     usize::from(b.width) * 4,
@@ -1381,8 +1679,43 @@ impl State {
                 role: &s.role,
             };
             attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
-            s.surface
-                .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+            if padded && full {
+                s.surface
+                    .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
+                damaged_area = damaged_area
+                    .saturating_add(u64::from(b.width).saturating_mul(u64::from(b.height)));
+            } else {
+                for r in written
+                    .iter()
+                    .chain(patched.then_some(&b.pending[i]).into_iter().flatten())
+                {
+                    s.surface.damage_buffer(r.0, r.1, r.2, r.3);
+                    damaged_area = damaged_area.saturating_add(damage_area(*r));
+                }
+            }
+        }
+        self.paint_stats.damage_area += damaged_area;
+        self.paint_stats.frames += 1;
+        s.damage_rects.clear();
+        if s.present.is_none() {
+            // age the slots: the other one now misses this frame's damage
+            if full {
+                b.pending[0].clear();
+                b.pending[1].clear();
+                b.pending[1 - i].push(content);
+            } else {
+                b.pending[1 - i].extend(written.iter().copied());
+            }
+            b.pending[i].clear();
+            b.ready[i] = true;
+            b.last_slot = Some(i);
+            // both slots alternate, so the compositor releases the previous
+            // one; no frame is painted into a slot it may still read (the
+            // testbed's fake mutter sends no releases: there both slots are
+            // free and `last_slot` alone keeps the alternation)
+            if !cfg!(test) {
+                b.busy[i] = true;
+            }
         }
         // the configure this commit answers (configack.rs): acked with it
         let answers = s.ack.take();
@@ -1480,18 +1813,18 @@ fn grow_content_pool(b: &mut Buffers, x: &RustConnection, needed: usize) -> Resu
     if capacity <= b.capacity {
         return Ok(());
     }
-    let two = capacity.checked_mul(2).ok_or("too big")?;
+    let three = capacity.checked_mul(3).ok_or("too big")?;
     let busy = b.busy.iter().any(|&b| b);
     let old_len = b.len;
     let (base, len) = if busy {
         // The compositor still holds a slot: append the new pair after the
         // old one so no byte it may read is written (and its old X segment
         // stays mapped).  The file grows to hold both generations.
-        (old_len, old_len.checked_add(two).ok_or("too big")?)
+        (old_len, old_len.checked_add(three).ok_or("too big")?)
     } else {
         // The old buffer objects are destroyed before the new pair is
         // painted, so the start of the pool may be reused.
-        (0, old_len.max(two))
+        (0, old_len.max(three))
     };
     if len > old_len {
         let wire_len = i32::try_from(len).map_err(|_| "too big")?;

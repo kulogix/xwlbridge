@@ -78,7 +78,7 @@ use x11rb::protocol::xproto::{
     Family, HostMode, ImageFormat, MapState, NotifyDetail, NotifyMode, StackMode, Window,
     WindowClass,
 };
-use x11rb::protocol::{Event, composite, damage, randr, res, shm, xkb, xtest};
+use x11rb::protocol::{Event, composite, damage, randr, res, shm, xfixes, xkb, xtest};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -363,13 +363,37 @@ fn destroy_damage(conn: &impl Connection, damage: damage::Damage) {
     }
 }
 
-/// Re-arms a NonEmpty DAMAGE object after its DamageNotify. The window can have
-/// been destroyed after the server sent the notification, taking the Damage
-/// with it; that BadDamage is expected, as for [`destroy_damage`], and discarded.
-fn subtract_damage(conn: &impl Connection, damage: damage::Damage) {
-    if let Ok(cookie) = damage::subtract(conn, damage, x11rb::NONE, x11rb::NONE) {
+/// Re-arms a NonEmpty DAMAGE object after its DamageNotify and returns the
+/// damage it had accumulated, as the server's `parts` region: the window can
+/// have been destroyed after the server sent the notification, taking the
+/// Damage with it; that BadDamage is expected, as for [`destroy_damage`], and
+/// discarded (the region is then empty).
+fn take_damage(
+    conn: &impl Connection,
+    damage: damage::Damage,
+) -> Vec<x11rb::protocol::xproto::Rectangle> {
+    let parts = match conn.generate_id() {
+        Ok(id) => id,
+        Err(_) => return Vec::new(),
+    };
+    if let Ok(cookie) = xfixes::create_region(conn, parts, &[]) {
+        // a region request must not surface an X error if the window (and its
+        // damage object) went away between the notification and this call
+        cookie.ignore_error();
+    } else {
+        return Vec::new();
+    }
+    if let Ok(cookie) = damage::subtract(conn, damage, x11rb::NONE, parts) {
         cookie.ignore_error();
     }
+    let rects = xfixes::fetch_region(conn, parts)
+        .ok()
+        .and_then(|c| c.reply().ok())
+        .map_or_else(Vec::new, |r| r.rectangles);
+    if let Ok(cookie) = xfixes::destroy_region(conn, parts) {
+        cookie.ignore_error();
+    }
+    rects
 }
 
 /// After a failed keymap upload, retry after this, doubling up to the max.
@@ -4914,6 +4938,7 @@ mod tests {
         use x11rb::connection::Connection as _;
         use x11rb::errors::ReplyError;
         use x11rb::protocol::ErrorKind;
+        use x11rb::protocol::xfixes;
         use x11rb::protocol::xproto::ConnectionExt as _;
         let Some(xvfb) = TestXvfb::start() else {
             eprintln!("skipped: no Xvfb here");
@@ -4923,6 +4948,12 @@ mod tests {
         let app = xvfb.connect();
         let bridge = xvfb.connect();
         damage::query_version(&bridge, 1, 1)
+            .unwrap()
+            .reply()
+            .unwrap();
+        // the reverse thread negotiates XFIXES when it starts (new_state);
+        // regions are its requests, so this connection does too
+        xfixes::query_version(&bridge, 5, 0)
             .unwrap()
             .reply()
             .unwrap();
@@ -4961,7 +4992,7 @@ mod tests {
         app.get_input_focus().unwrap().reply().unwrap();
         // the bridge, later: a DamageNotify sent before the close is re-armed
         // (reverse's DamageNotify arm), then both windows are let go (hide)
-        super::subtract_damage(&bridge, gone);
+        super::take_damage(&bridge, gone);
         super::destroy_damage(&bridge, gone);
         super::destroy_damage(&bridge, kept);
         // every error of the requests above is in by the time this is answered

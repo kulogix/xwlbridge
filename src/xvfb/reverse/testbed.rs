@@ -1531,6 +1531,42 @@ mod tests {
     }
 
     #[test]
+    fn an_input_only_top_level_gets_no_damage_object_and_no_x_error() {
+        // DAMAGE Create on an InputOnly window is a BadMatch: such a window
+        // never draws or is shown, so it is watched without an error reaching
+        // the event loop.
+        let mut bed = bed!(true, []);
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        assert!(
+            !bed.state.windows.contains_key(&id),
+            "an InputOnly window is never shown"
+        );
+        assert_eq!(
+            bed.state.x_errors,
+            Vec::<String>::new(),
+            "an X error reached the event loop"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
     fn a_popup_its_window_shrinks_away_from_goes_before_the_next_commit() {
         let mut bed = bed!(true, []);
         let w = bed.window((20, 20, 300, 200), false, &[]);
@@ -2903,6 +2939,208 @@ mod tests {
             Some(vec![(0, 0, i32::from(cw) / 2, i32::from(ch) / 2)]),
             "the opaque region is the content, not the padding"
         );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// A plain (unframed) window, shown and settled, with its buffers ready.
+    fn shown_plain(bed: &mut Bed, width: u16, height: u16) -> Window {
+        let w = bed.window((20, 20, width, height), false, &[]);
+        bed.client.sync().unwrap();
+        redirect(bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert!(bed.state.windows[&w].buffers.is_some());
+        w
+    }
+
+    /// Fills both content slots from the same unchanged X content (two
+    /// no-change frames), so a following damage frame is a partial update;
+    /// no damage has to be carried between them.
+    fn warm_both(bed: &mut Bed, w: Window) {
+        bed.damaged(w);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        if let Some(b) = bed
+            .state
+            .windows
+            .get_mut(&w)
+            .and_then(|s| s.buffers.as_mut())
+        {
+            b.pending = [Vec::new(), Vec::new()];
+        }
+    }
+
+    /// The bytes of the buffer the last commit of `w` attached.
+    fn attached_bytes(bed: &Bed, w: Window) -> Vec<u8> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let commit = buffer_commit(bed, surface);
+        let buffer = commit.buffer_id.expect("the commit's buffer");
+        let b = bed.state.windows[&w].buffers.as_ref().unwrap();
+        let i = (0..2)
+            .find(|&i| b.buffers[i].id().protocol_id() == buffer)
+            .expect("the attached buffer's slot");
+        // SAFETY: `i < 2` and the slot is `frame` bytes inside the mapping.
+        unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), b.frame) }.to_vec()
+    }
+
+    /// Draws `rects` into `w` with one GC.
+    fn fill_rects(bed: &Bed, w: Window, gc: u32, rects: &[(i16, i16, u16, u16)]) {
+        use x11rb::protocol::xproto::Rectangle;
+        let rects: Vec<Rectangle> = rects
+            .iter()
+            .map(|&(x, y, width, height)| Rectangle {
+                x,
+                y,
+                width,
+                height,
+            })
+            .collect();
+        bed.client.poly_fill_rectangle(w, gc, &rects).unwrap();
+    }
+
+    #[test]
+    fn one_damaged_rectangle_copies_and_damages_only_that_rectangle() {
+        use x11rb::protocol::xproto::CreateGCAux;
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_plain(&mut bed, 200, 150);
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x00ff00))
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        warm_both(&mut bed, w);
+        bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+        fill_rects(&bed, w, gc, &[(30, 40, 7, 5)]);
+        bed.settle();
+        let stats = bed.state.paint_stats;
+        assert_eq!(stats.image_requests, 1, "one GetImage for one rectangle");
+        assert_eq!(
+            stats.image_bytes,
+            7 * 5 * 4,
+            "only the damaged rectangle is read"
+        );
+        assert!(
+            stats.damage_area <= 2 * stats.x_damage_area,
+            "wl_surface damage {} > 2 x X damage {}",
+            stats.damage_area,
+            stats.x_damage_area
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn seventeen_damage_rectangles_become_one_bounding_box() {
+        use x11rb::protocol::xproto::CreateGCAux;
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_plain(&mut bed, 240, 200);
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0xff00ff))
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        warm_both(&mut bed, w);
+        bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+        let rects: Vec<(i16, i16, u16, u16)> = (0..17)
+            .map(|n| {
+                let x = 4 + (n % 6) as i16 * 30;
+                let y = 4 + (n / 6) as i16 * 30;
+                (x, y, 3, 3)
+            })
+            .collect();
+        fill_rects(&bed, w, gc, &rects);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        // X's damage reports below collapse this fill to one rectangle here,
+        // so drive the same 17 disjoint rectangles the reverse thread reads
+        // from a fragmented XFIXES region through its coalescing.
+        let mut damage: Vec<crate::xvfb::reverse::frame::DamageRect> = rects
+            .iter()
+            .map(|&(x, y, width, height)| {
+                (
+                    i32::from(x),
+                    i32::from(y),
+                    i32::from(width),
+                    i32::from(height),
+                )
+            })
+            .collect();
+        crate::xvfb::reverse::frame::coalesce_damage(&mut damage);
+        let s = bed.state.windows.get_mut(&w).unwrap();
+        s.damage_rects = damage;
+        s.dirty = true;
+        bed.state.paint(w);
+        assert_eq!(
+            bed.state.paint_stats.image_requests, 1,
+            "17 X rectangles are one bounding box"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn five_hundred_damage_frames_over_two_buffers_never_leave_a_stale_tile() {
+        use x11rb::protocol::xproto::{CreateGCAux, ImageFormat};
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let (width, height) = (160u16, 120u16);
+        let w = shown_plain(&mut bed, width, height);
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0xffffff))
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        warm_both(&mut bed, w);
+        let reference = |bed: &Bed| {
+            bed.client
+                .get_image(ImageFormat::Z_PIXMAP, w, 0, 0, width, height, !0)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .data
+        };
+        assert_eq!(attached_bytes(&bed, w), reference(&bed), "the first frame");
+        let mut seed = 0x1234_5678u32;
+        for frame in 0..500u32 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = 1 + (seed >> 30) as usize;
+            let mut rects = Vec::with_capacity(n);
+            for k in 0..n {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let bw = 1 + ((seed >> 8) % 24) as u16;
+                let bh = 1 + ((seed >> 16) % 18) as u16;
+                let x = ((seed >> 4) % u32::from(width - bw)) as i16;
+                let y = ((seed >> 12) % u32::from(height - bh)) as i16;
+                rects.push((x, y, bw, bh));
+                if k == 0 {
+                    bed.client
+                        .change_gc(
+                            gc,
+                            &x11rb::protocol::xproto::ChangeGCAux::new()
+                                .foreground(frame.wrapping_mul(2_654_435_761) | 1),
+                        )
+                        .unwrap();
+                }
+            }
+            fill_rects(&bed, w, gc, &rects);
+            bed.settle();
+            assert_eq!(
+                attached_bytes(&bed, w),
+                reference(&bed),
+                "frame {frame}: the attached buffer is the full reference"
+            );
+        }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 }

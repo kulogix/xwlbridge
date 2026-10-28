@@ -376,7 +376,8 @@ const POOL_SHRINK_AFTER: Duration = Duration::from_secs(2);
 /// The capacity (bytes of one buffer) a pool is given for a frame needing
 /// `needed` bytes: 25% headroom, rounded up to 64 RGBA pixels (the unit the
 /// task asks for), and never more than half of [`MAX_POOL`] (the pool holds
-/// two buffers and must stay inside wl_shm's `int` size).
+/// two buffers plus the damage scratch area and must stay inside wl_shm's
+/// `int` size).
 fn pool_capacity(needed: usize) -> usize {
     const GRAIN_PX: usize = 64;
     let grain = GRAIN_PX * 4;
@@ -1192,7 +1193,12 @@ fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<u32, A
 /// Creates `w`'s DAMAGE object now, before it is shown: its id.
 fn watch_damage(x: &RustConnection, w: Window) -> Result<u32, AnyError> {
     let dmg = x.generate_id()?;
-    damage::create(x, dmg, w, damage::ReportLevel::NON_EMPTY)?;
+    let created = damage::create(x, dmg, w, damage::ReportLevel::NON_EMPTY)?;
+    // DAMAGE Create on an InputOnly window is a BadMatch.  Such a window
+    // never draws and is never shown (`consider` takes InputOutput only), so
+    // it has nothing to watch: discard the error, and the id is never used on
+    // it (no DamageNotify comes, and DamageDestroy already ignores its error).
+    created.ignore_error();
     Ok(dmg)
 }
 
@@ -1388,6 +1394,15 @@ struct Buffers {
     /// Whether each slot was cleared since the last size change, so a reused
     /// slot does not show a bigger old frame around the new one.
     cleared: [bool; 2],
+    /// Whether each slot holds a full frame of the current size (a fresh or
+    /// resized slot is filled by a whole-window read before partial damage
+    /// updates may use it).
+    ready: [bool; 2],
+    /// The slot of the last content commit: buffer age 2 keeps the other
+    /// slot as the previous frame, whose damage is copied into a reused slot.
+    last_slot: Option<usize>,
+    /// Damage (buffer coordinates) since each slot was last committed.
+    pending: [Vec<frame::DamageRect>; 2],
     /// When the frame first fit a smaller pool (delayed shrink).
     smaller_at: Option<Instant>,
 }
@@ -1396,6 +1411,13 @@ impl Buffers {
     /// First byte of slot `i` in the pool and its mapping.
     fn slot(&self, i: usize) -> usize {
         self.base + self.capacity * i
+    }
+
+    /// The scratch area after the two slots: the X server writes each damaged
+    /// rectangle packed (its own width, no surface stride) there, so the copy
+    /// into a slot cannot overwrite pixels outside the rectangle.
+    fn scratch(&self) -> usize {
+        self.base + self.capacity * 2
     }
 
     /// Whether the pool should be replaced by a smaller one: the frame has fit
@@ -1695,6 +1717,10 @@ struct Shown {
     configured: bool,
     buffers: Option<Buffers>,
     dirty: bool,
+    /// The X damage rectangles (window coordinates) since the last commit,
+    /// coalesced to at most 16 (`frame::coalesce_damage`); empty means the
+    /// whole content must be read (a new frame, a resize, a state change).
+    damage_rects: Vec<frame::DamageRect>,
     frames: u64,
     /// A wl_surface.frame callback is outstanding: commit at most once per
     /// compositor frame, like Xwayland (games.md finding 1).
@@ -2296,6 +2322,17 @@ fn synthetic_configure(
     }
 }
 
+/// Counters for the damage testbed: the X image bytes read, the X and
+/// wl_surface damage areas, and the number of GetImage requests.
+#[derive(Default, Debug, Clone, Copy)]
+struct PaintStats {
+    image_bytes: u64,
+    image_requests: u64,
+    x_damage_area: u64,
+    damage_area: u64,
+    frames: u64,
+}
+
 struct State {
     x: RustConnection,
     root: Window,
@@ -2347,6 +2384,11 @@ struct State {
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
+    /// Damage-path counters, read by the testbed.
+    paint_stats: PaintStats,
+    /// X errors the event loop read, checked by the testbed.
+    #[cfg(test)]
+    x_errors: Vec<String>,
     /// The clock the commit holds read: real time, or a fake in tests.
     commit_clock: fn() -> Instant,
     /// Shown popups, oldest first (the last is the topmost).
@@ -2655,6 +2697,9 @@ fn new_state(
         display,
         windows: HashMap::new(),
         adopted_damage: HashMap::new(),
+        paint_stats: PaintStats::default(),
+        #[cfg(test)]
+        x_errors: Vec::new(),
         commit_clock: Instant::now,
         popups: Vec::new(),
         dismissed: Vec::new(),
@@ -3934,6 +3979,7 @@ impl State {
             configured: false,
             buffers: None,
             dirty: true,
+            damage_rects: Vec::new(),
             frames: 0,
             frame_pending: false,
             committed_at: None,
@@ -4429,6 +4475,7 @@ impl State {
                 configured: false,
                 buffers: None,
                 dirty: true,
+                damage_rects: Vec::new(),
                 frames: 0,
                 frame_pending: false,
                 committed_at: None,
@@ -4851,7 +4898,7 @@ impl State {
                 }
             }
             Event::DamageNotify(e) => {
-                super::subtract_damage(&self.x, e.damage);
+                let rects = super::take_damage(&self.x, e.damage);
                 if self
                     .canvas
                     .as_ref()
@@ -4860,6 +4907,22 @@ impl State {
                     self.screen_dirty();
                 } else if let Some(s) = self.windows.get_mut(&e.drawable) {
                     s.commit_hold.damaged();
+                    let mut damage = Vec::with_capacity(rects.len());
+                    for r in rects {
+                        if let Some(r) = frame::clip_damage(
+                            (
+                                i32::from(r.x),
+                                i32::from(r.y),
+                                i32::from(r.width),
+                                i32::from(r.height),
+                            ),
+                            (s.width, s.height),
+                        ) {
+                            damage.push(r);
+                        }
+                    }
+                    frame::coalesce_damage(&mut damage);
+                    s.damage_rects = damage;
                     s.dirty = true;
                     self.paint(e.drawable);
                 } else if let Some(a) = self.adopted_damage.get_mut(&e.drawable) {
@@ -4876,7 +4939,11 @@ impl State {
             // a client asking the window manager (EWMH / ICCCM requests to the root)
             Event::ClientMessage(e) if e.format == 32 => self.client_message(e),
             Event::XfixesCursorNotify(_) => self.update_cursor(),
-            Event::Error(e) => crate::vlog!("-showwindows: X error {e:?}"),
+            Event::Error(e) => {
+                #[cfg(test)]
+                self.x_errors.push(format!("{e:?}"));
+                crate::vlog!("-showwindows: X error {e:?}")
+            }
             _ => {}
         }
     }
@@ -8246,6 +8313,7 @@ impl State {
                 configured: false,
                 buffers: None,
                 dirty: true,
+                damage_rects: Vec::new(),
                 frames: 0,
                 frame_pending: false,
                 committed_at: None,
