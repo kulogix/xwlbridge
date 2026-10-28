@@ -425,18 +425,21 @@ def main():
     d = Toplevel(wl, tag_d, size=(200, 150))
     pump(wl, 4, lambda: (s := state_of(ext, tag_d)) is not None and s['shown'])
     ext.call('Activate', '(su)', tag_d, now_ms())
-    pump(wl, 2)
+    # wait for the signal itself (a fixed 2 s wait flaked under load)
+    pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_a, tag_d])([a[0] for n, a in ext.signals if n == 'Restacked']))
     restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
     check('Restacked lists our windows bottom-to-top', bool(restacks) and restacks[-1] == [tag_a, tag_d], restacks[-3:])
     st = ext.call('GetState')[0]
     check('GetState stack order matches', [t for t, dd in sorted(st, key=lambda e: e[1]['stack'])] == [tag_a, tag_d], st)
     ext.call('Activate', '(su)', tag_a, now_ms())
-    pump(wl, 2)
+    # wait for the signal itself (a fixed 2 s wait flaked under load)
+    pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_d, tag_a])([a[0] for n, a in ext.signals if n == 'Restacked']))
     restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
     check('Activate(A) -> Restacked [D, A]', bool(restacks) and restacks[-1] == [tag_d, tag_a], restacks[-3:])
     # -- a window that is not showing goes below every showing one (it stays mapped in X)
     ext.call('Minimize', '(sb)', tag_a, True)
-    pump(wl, 2)
+    # wait for the signal itself (a fixed 2 s wait flaked under load)
+    pump(wl, 6, lambda: (lambda r: bool(r) and r[-1] == [tag_a, tag_d])([a[0] for n, a in ext.signals if n == 'Restacked']))
     restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
     check('Minimize(A) -> Restacked [A, D]', bool(restacks) and restacks[-1] == [tag_a, tag_d], restacks[-3:])
     ext.call('Minimize', '(sb)', tag_a, False)
