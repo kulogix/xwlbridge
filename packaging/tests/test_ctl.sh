@@ -479,6 +479,22 @@ if command -v python3 >/dev/null; then
 fi
 check "doctor never executed a decoy" test ! -e "$MARK"
 
+# ---- generated .desktop entries: the doctor counts the marked ones, with a hint when they are off
+if command -v python3 >/dev/null; then
+  DE=$HOME/.local/share/applications/xwlbridge
+  mkdir -p "$DE"
+  printf '[Desktop Entry]\nType=Application\nName=Foo\nX-Xwlbridge-Generated=true\nExec=true\nX-Xwlbridge-NoExec=true\n' >"$DE/foo.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Bar\nX-Xwlbridge-Generated=true\nExec=true\nX-Xwlbridge-NoExec=true\n' >"$DE/bar.desktop"
+  printf '[Desktop Entry]\nType=Application\nName=Not ours\n' >"$DE/other.desktop"
+  conf "engine=auto" "server=$T/rvnc/vncserver-x11"
+  PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_de.json" 2>/dev/null
+  check "doctor: counts the generated desktop entries" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d["bridge.desktop_entries"]; assert c["status"]=="info" and c["summary"]=="desktop entries: 2 generated in " + sys.argv[2], c' "$T/doctor_de.json" "$DE"
+  conf "engine=auto" "server=$T/rvnc/vncserver-x11" "desktopfiles=off"
+  PATH="$T/empty:$SYS" "$C" doctor --json >"$T/doctor_de_off.json" 2>/dev/null
+  check "  ...desktopfiles=off with entries left -> still info, with a hint" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d["bridge.desktop_entries"]; assert c["status"]=="info" and "desktopfiles=off" in c["detail"] and "uninstall.sh" in c["detail"], c' "$T/doctor_de_off.json"
+  rm -rf "$HOME/.local/share/applications"
+fi
+
 # ---- the doctor's port check sees the fixture listeners only: a listener of the machine's does not count
 if command -v python3 >/dev/null; then
   python3 -c 'import socket,time; s=socket.socket(); s.bind(("127.0.0.1", 0)); s.listen(1); print(s.getsockname()[1], flush=True); time.sleep(60)' >"$T/hostport" &
@@ -608,6 +624,16 @@ after=$(cd "$H2" && find . | sort)
 [ "$before" = "$after" ] || { echo "--- HOME difference (before vs after) for: ...HOME exactly as before the install"; diff <(echo "$before") <(echo "$after"); env | grep -E "^XDG_|^TMPDIR=|^HOME=" | sed "s/^/env: /"; }
 check "  ...HOME exactly as before the install" test "$before" = "$after"
 check "  ...uninstall disabled the window extension again" bash -c '! grep -qF "$1" "$2/gsettings.d/enabled-extensions"' _ "$EXT_UUID" "$T"
+
+# uninstall.sh removes only the generated desktop entries (those with the marker), then their empty directory
+HDE=$T/home_de; mkdir -p "$HDE"
+HOME=$HDE XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$T/pkg/bin/install.sh" --bin "$T/pkg/bin/xwlbridge" --no-start >/dev/null 2>&1
+DE=$HDE/.local/share/applications/xwlbridge; mkdir -p "$DE"
+for n in one two; do printf '[Desktop Entry]\nType=Application\nName=%s\nX-Xwlbridge-Generated=true\nExec=true\nX-Xwlbridge-NoExec=true\n' "$n" >"$DE/$n.desktop"; done
+printf '[Desktop Entry]\nType=Application\nName=Not ours\n' >"$DE/other.desktop"
+out=$(HOME=$HDE XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$HDE/.local/share/xwlbridge/uninstall.sh" 2>&1); rc=$?
+check "uninstall removes only the marked generated desktop entries" bash -c '[ $1 -eq 0 ] && [ ! -e "$2/one.desktop" ] && [ ! -e "$2/two.desktop" ] && [ -f "$2/other.desktop" ] && grep -q "removed 2 generated desktop entry(s)" <<<"$3"' _ $rc "$DE" "$out"
+rm -rf "$HDE"
 
 # a user whose RealVNC settings already choose the port: left to RealVNC
 H3=$T/home3; mkdir -p "$H3/.vnc/config.d" "$H3/.cache"

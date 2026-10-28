@@ -3203,6 +3203,25 @@ fn run(
         report_group,
     )?;
     let root = state.root;
+    // one background sweep of entries earlier runs wrote: the first window
+    // must not wait on the filesystem
+    if desktop_files
+        && !screen_mode
+        && let Some(dir) = state.generated_desktop_dir()
+    {
+        let _ = std::thread::Builder::new()
+            .name("xvfb-desktop-clean".into())
+            .spawn(move || match identity::clean_generated(&dir) {
+                Ok(n) => crate::vlog!(
+                    "-showwindows: removed {n} stale generated desktop entry(s) from {}",
+                    dir.display()
+                ),
+                Err(e) => crate::vlog!(
+                    "-showwindows: can't clean generated desktop entries in {}: {e}",
+                    dir.display()
+                ),
+            });
+    }
     wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
     wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
     if state.compositor.is_none() || state.shm.is_none() || state.wm_base.is_none() {

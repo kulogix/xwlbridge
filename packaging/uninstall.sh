@@ -103,6 +103,20 @@ elif [ $PURGE = 1 ] && [ -d "$HOME/.vnc" ] && [ ! -L "$HOME/.vnc" ]; then
   say "removed $n RealVNC per-user file(s) created since the install"
 fi
 
+# 2b. the hidden .desktop entries the bridge wrote for unmatched X apps: only
+# files carrying its marker, then their directory when it is left empty
+DESKTOP_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications/xwlbridge
+DESKTOP_N=0
+if [ -d "$DESKTOP_DIR" ] && [ ! -L "$DESKTOP_DIR" ]; then
+  for f in "$DESKTOP_DIR"/*.desktop; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qxF 'X-Xwlbridge-Generated=true' "$f" || continue
+    rm -f -- "$f" && DESKTOP_N=$((DESKTOP_N + 1))
+  done
+  [ $DESKTOP_N -gt 0 ] && rmdir -- "$DESKTOP_DIR" 2>/dev/null
+fi
+say "removed $DESKTOP_N generated desktop entry(s)"
+
 # 3. files from the manifest (settings unless --keep-config)
 mapfile -t FILES < <(sed -n 's/^file //p' "$MANIFEST")
 mapfile -t CONFIGS < <(sed -n 's/^config //p' "$MANIFEST")

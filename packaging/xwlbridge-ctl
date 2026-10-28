@@ -808,6 +808,23 @@ session_env() {
   printf '%s' "$v"
 }
 
+# the hidden entries the bridge writes for unmatched X apps (-showwindows)
+generated_entries_dir() {
+  local d; d=$(session_env XDG_DATA_HOME)
+  [ -n "$d" ] || d=$HOME/.local/share
+  printf '%s/applications/xwlbridge\n' "$d"
+}
+
+generated_entries_count() {
+  local dir=$1 n=0 f
+  [ -d "$dir" ] && [ ! -L "$dir" ] || { printf '0\n'; return; }
+  for f in "$dir"/*.desktop; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    grep -qxF 'X-Xwlbridge-Generated=true' "$f" && n=$((n + 1))
+  done
+  printf '%s\n' "$n"
+}
+
 bus_has() { t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus NameHasOwner s "$1" 2>/dev/null | grep -q 'true'; }
 bus_prop() { t5 busctl --user get-property "$1" "$2" "$3" "$4" 2>/dev/null | sed -E 's/^[a-z]+ //; s/^"(.*)"$/\1/'; }
 
@@ -1138,6 +1155,20 @@ cmd_doctor() {
     else
       report ok bridge.config "settings: ${CFG_FILE:-built-in defaults} (engine=${CFG[engine]} capture=${CFG[capture]} uidisplay=${CFG[uidisplay]} rfb_port=${CFG[rfb_port]:-(empty)})"
     fi
+  fi
+
+  local de_dir de_n
+  de_dir=$(generated_entries_dir)
+  de_n=$(generated_entries_count "$de_dir")
+  if [ "$de_n" -gt 0 ]; then
+    if [ "${CFG[desktopfiles]}" = off ]; then
+      report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir" \
+        "desktopfiles=off: these are left from an earlier run; uninstall.sh removes them, or delete $de_dir"
+    else
+      report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir"
+    fi
+  else
+    report info bridge.desktop_entries "desktop entries: none in $de_dir"
   fi
 
   # -------------------------------------------------------------- engines

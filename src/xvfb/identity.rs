@@ -25,7 +25,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// A file larger than this is not a desktop entry the bridge reads (GLib
 /// itself has no such limit; a real `.desktop` is a few KiB).
@@ -379,6 +379,203 @@ pub fn write_generated(path: &Path, contents: &str) -> io::Result<WriteOutcome> 
         }
         Err(e) => Err(e),
     }
+}
+
+/// A generated entry not touched for this long is stale, whichever program it
+/// names (the app may have been removed, or renamed to a path that now exists
+/// again).
+const GENERATED_STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// What a generated entry's `Exec` runs: the app's argv[0], no program
+/// (`Exec=true` with `X-Xwlbridge-NoExec=true`), or something not written by
+/// [`generated_entry`] (kept).
+enum GeneratedExec {
+    Program(String),
+    NoExec,
+    Unknown,
+}
+
+/// Removes the generated entries in `dir` that no longer serve: regular
+/// `*.desktop` files carrying [`is_generated`]'s marker whose `Exec` program is
+/// gone, or that have not been modified for 30 days. A file without the marker
+/// is never touched, and symlinks are neither followed nor removed. Returns how
+/// many files were removed; the directory goes too when it was left empty.
+pub fn clean_generated(dir: &Path) -> io::Result<usize> {
+    let now = SystemTime::now();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut removed = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.ends_with(".desktop") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(contents) = fs::read(&path) else {
+            continue;
+        };
+        let contents = String::from_utf8_lossy(&contents);
+        if !is_generated(&contents) {
+            continue;
+        }
+        let stale = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > GENERATED_STALE_AFTER);
+        let remove = stale
+            || match generated_exec(&contents) {
+                GeneratedExec::Program(program) => !program_exists(&program),
+                GeneratedExec::NoExec | GeneratedExec::Unknown => false,
+            };
+        if remove && fs::remove_file(&path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        let _ = fs::remove_dir(dir);
+    }
+    Ok(removed)
+}
+
+/// The program [`generated_entry`] wrote into the entry's `Exec`, if it is one
+/// of its forms.
+fn generated_exec(contents: &str) -> GeneratedExec {
+    let mut in_desktop_entry = false;
+    let mut exec = None;
+    let mut no_exec = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("Exec=") {
+            exec = Some(value);
+        } else if line == "X-Xwlbridge-NoExec=true" {
+            no_exec = true;
+        }
+    }
+    let Some(exec) = exec else {
+        return GeneratedExec::Unknown;
+    };
+    if no_exec && exec == "true" {
+        return GeneratedExec::NoExec;
+    }
+    match exec_argv(exec).as_deref() {
+        Some([_, run, argv0, ..]) if run == "run" => GeneratedExec::Program(argv0.clone()),
+        _ => GeneratedExec::Unknown,
+    }
+}
+
+/// The words of a desktop entry's `Exec` value (the key-value escapes, then
+/// the spec's quoting), as [`generated_entry`] writes them.
+fn exec_argv(value: &str) -> Option<Vec<String>> {
+    let value = unescape_key_value(value);
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut have_word = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                let escaped = chars.next()?;
+                word.push(escaped);
+                have_word = true;
+            }
+            '"' => {
+                quoted = !quoted;
+                have_word = true;
+            }
+            '%' => {
+                if chars.next()? != '%' {
+                    return None;
+                }
+                word.push('%');
+                have_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if have_word {
+                    words.push(std::mem::take(&mut word));
+                    have_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                have_word = true;
+            }
+        }
+    }
+    if quoted {
+        return None;
+    }
+    if have_word {
+        words.push(word);
+    }
+    Some(words)
+}
+
+/// The key-value level's escapes from the Desktop Entry Specification.
+fn unescape_key_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('s') => out.push(' '),
+            Some('n') => out.push('\n'),
+            Some('t') => out.push('\t'),
+            Some('r') => out.push('\r'),
+            Some('\\') => out.push('\\'),
+            Some(c) => {
+                out.push('\\');
+                out.push(c);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
+/// Whether the program a generated entry names still exists: an absolute or
+/// relative path, or a bare name found in `$PATH`.
+fn program_exists(program: &str) -> bool {
+    if program.is_empty() {
+        return false;
+    }
+    let path = Path::new(program);
+    if path.is_absolute() || program.contains('/') {
+        return fs::metadata(path).is_ok();
+    }
+    let Some(search) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&search).any(|dir| {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(program)
+        } else {
+            dir.join(program)
+        };
+        fs::metadata(candidate).is_ok()
+    })
 }
 
 fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
@@ -888,5 +1085,103 @@ mod tests {
             WriteOutcome::Rewritten
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    }
+
+    fn generated_at(temp: &TempDir, name: &str, argv0: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = temp.path.join("applications/xwlbridge");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", argv0);
+        fs::write(&path, entry).unwrap();
+        (dir, path)
+    }
+
+    fn make_stale(path: &Path) {
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60))
+            .unwrap();
+    }
+
+    #[test]
+    fn generated_entries_whose_program_is_gone_are_removed() {
+        let temp = TempDir::new();
+        let (dir, path) = generated_at(&temp, "gone.desktop", Some("/nonexistent/xwlbridge-app"));
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(!path.exists());
+        assert!(!dir.exists(), "an empty directory we left goes too");
+    }
+
+    #[test]
+    fn generated_entries_whose_program_exists_are_kept() {
+        let temp = TempDir::new();
+        let (dir, path) = generated_at(&temp, "sh.desktop", Some("/bin/sh"));
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert!(path.exists());
+        let (_, bare) = generated_at(&temp, "bare.desktop", Some("sh"));
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert!(bare.exists());
+    }
+
+    #[test]
+    fn stale_generated_entries_are_removed() {
+        let temp = TempDir::new();
+        let (dir, path) = generated_at(&temp, "sh.desktop", Some("/bin/sh"));
+        make_stale(&path);
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_file_without_the_marker_is_kept_byte_identical() {
+        let temp = TempDir::new();
+        let dir = temp.path.join("applications/xwlbridge");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("foreign.desktop");
+        let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\nExec=\"/nonexistent/app\" run \"x\"\n";
+        fs::write(&path, foreign).unwrap();
+        make_stale(&path);
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
+    }
+
+    #[test]
+    fn a_symlink_is_neither_followed_nor_removed() {
+        let temp = TempDir::new();
+        let dir = temp.path.join("applications/xwlbridge");
+        fs::create_dir_all(&dir).unwrap();
+        let target = temp.path.join("outside.desktop");
+        fs::write(
+            &target,
+            generated_entry("foo", "Foo", "/usr/bin/xwlbridge", Some("/nonexistent/app")),
+        )
+        .unwrap();
+        let link = dir.join("link.desktop");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(target.exists());
+        assert!(dir.exists());
+    }
+
+    #[test]
+    fn no_exec_entries_are_kept_until_stale() {
+        let temp = TempDir::new();
+        let (dir, path) = generated_at(&temp, "noexec.desktop", None);
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert!(path.exists());
+        make_stale(&path);
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn generated_exec_argv_reads_back_all_of_generated_entry() {
+        let entry = generated_entry("app.id", "My App", "/opt/x wlbridge", Some("a b\"$%\\c"));
+        assert!(matches!(
+            generated_exec(&entry),
+            GeneratedExec::Program(ref p) if p == "a b\"$%\\c"
+        ));
+        let noexec = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None);
+        assert!(matches!(generated_exec(&noexec), GeneratedExec::NoExec));
     }
 }
