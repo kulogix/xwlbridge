@@ -91,6 +91,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.motion(w, sx, sy, None);
                 state.update_hover();
                 state.update_edge_cursor();
+                state.update_confine();
                 state.apply_cursor();
             }
             wl_pointer::Event::Leave { .. } => {
@@ -102,6 +103,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.pointer_entered = false;
                 state.pointer_target = None;
                 state.edge_cursor = None;
+                state.update_confine();
                 scroll_forgets(
                     &mut state.axis_rest,
                     &mut state.axis_source,

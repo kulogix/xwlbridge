@@ -62,6 +62,8 @@ enum Kind {
     /// zwp_relative_pointer_manager_v1 and its relative pointers.
     RelativeManager,
     RelativePointer,
+    /// zwp_confined_pointer_v1 (made by confine_pointer).
+    Confined,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
     Activation,
@@ -82,6 +84,15 @@ pub(super) struct ActivationToken {
 pub(super) enum ActivationOutcome {
     Activated,
     Attention,
+}
+
+/// A `zwp_confined_pointer_v1` request as the fake mutter saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Confinement {
+    pub id: u32,
+    pub surface: u32,
+    pub region: Option<RegionRects>,
+    pub lifetime: u32,
 }
 
 /// A buffer commit as the fake mutter saw it: the surface, the attached
@@ -188,6 +199,10 @@ pub(super) struct Books {
     pub inhibitors: HashMap<u32, (u32, u32)>,
     /// Every `inhibit_shortcuts` request in protocol order (inhibitor, surface, seat).
     pub inhibits: Vec<(u32, u32, u32)>,
+    /// Every `confine_pointer` request in protocol order.
+    pub confines: Vec<Confinement>,
+    /// The live `zwp_confined_pointer_v1` objects.
+    pub confined: HashSet<u32>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
     /// Every live wl_shm_pool's current size in bytes.
@@ -874,8 +889,31 @@ impl Books {
                 }
                 // confine_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 2) => {
-                    self.objects.insert(arg(0), Kind::LockedPointer);
+                    let (new, surface, region) = (arg(0), arg(1), arg(3));
+                    if !self
+                        .objects
+                        .get(&surface)
+                        .is_some_and(|k| *k == Kind::Surface)
+                    {
+                        self.errors
+                            .push(format!("confine_pointer on destroyed wl_surface@{surface}"));
+                    }
+                    let rects = (region != 0)
+                        .then(|| self.regions.get(&region).cloned().unwrap_or_default());
+                    self.confines.push(Confinement {
+                        id: new,
+                        surface,
+                        region: rects,
+                        lifetime: arg(4),
+                    });
+                    self.confined.insert(new);
+                    self.objects.insert(new, Kind::Confined);
                 }
+                (_, Some(Kind::Confined), 0) => {
+                    self.confined.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Confined), 1) => {}
                 (_, Some(Kind::PointerConstraints), 0) => self.destroyed(id, &mut out),
                 // locked_pointer.destroy/set_cursor_position_hint/set_region
                 (_, Some(Kind::LockedPointer), 0) => self.destroyed(id, &mut out),
@@ -914,7 +952,12 @@ impl Books {
                     self.positioners.remove(&id);
                     self.destroyed(id, &mut out);
                 }
-                _ => {}
+                _ => {
+                    if id != 1 && !self.objects.contains_key(&id) {
+                        self.errors
+                            .push(format!("request {opcode} on destroyed object @{id}"));
+                    }
+                }
             }
             at += size;
         }
