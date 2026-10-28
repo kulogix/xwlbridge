@@ -1709,6 +1709,76 @@ mod tests {
     }
 
     #[test]
+    fn a_user_resize_gives_the_x_window_the_snapped_size_until_the_resize_ends() {
+        // S7: xterm/urxvt cells and mpv's aspect are WM_NORMAL_HINTS; while
+        // the toplevel is in xdg's `resizing` state the bridge may (and does)
+        // give X a smaller size, and the final configure of the resize keeps
+        // it. Outside a resize a client's own size is not constrained.
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        // PResizeInc|PBaseSize: a 10x17 cell from base 4x8
+        let mut hints = [0u32; 18];
+        hints[0] = (1 << 6) | (1 << 8);
+        (hints[9], hints[10], hints[15], hints[16]) = (10, 17, 4, 8);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let resizing = TopStates {
+            resizing: true,
+            ..TopStates::default()
+        };
+        let c = Configured {
+            window: w,
+            size: (225, 350),
+            states: resizing,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        assert_eq!(
+            bed.state.windows[&w].x_size(),
+            (224, 348),
+            "the resize is snapped down to whole cells"
+        );
+        bed.state.configure_states(w, resizing, false, &bed.qh);
+        assert!(bed.state.windows[&w].resizing, "the resize is under way");
+        // the drag ends: the last configure no longer says resizing, but its
+        // size is still the compositor's last request and is snapped too
+        let ended = TopStates::default();
+        let c = Configured {
+            window: w,
+            size: (225, 350),
+            states: ended,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        assert_eq!(bed.state.windows[&w].x_size(), (224, 348));
+        bed.state.configure_states(w, ended, false, &bed.qh);
+        assert!(!bed.state.windows[&w].resizing);
+        // after the resize a size the client sets itself is not snapped
+        let c = Configured {
+            window: w,
+            size: (333, 201),
+            states: ended,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        assert_eq!(bed.state.windows[&w].x_size(), (333, 201));
+    }
+
+    #[test]
     fn a_top_levels_damage_object_exists_from_its_create_notify() {
         // ux/commit-hold defect 3: the DAMAGE was made only at show, so a
         // draw between CreateNotify and MapNotify was missed.
@@ -2285,6 +2355,7 @@ mod tests {
             fullscreen: false,
             tiles: 0,
             activated: activated && w == a || (!activated && w == b),
+            resizing: false,
         };
         let (_, lines) = crate::logcap::capture(|| {
             for i in 0..10 {
@@ -2422,6 +2493,7 @@ mod tests {
                         fullscreen: false,
                         tiles,
                         activated: true,
+                        resizing: false,
                     },
                     false,
                     &bed.qh,
@@ -2603,6 +2675,7 @@ mod tests {
                 fullscreen: false,
                 tiles: crate::xvfb::decor::TILE_LEFT,
                 activated: true,
+                resizing: false,
             },
             false,
             &bed.qh,
