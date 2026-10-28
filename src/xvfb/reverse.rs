@@ -1279,6 +1279,13 @@ struct Atoms {
     /// smaller in each direction than on Xwayland).
     gtk_frame_extents: u32,
     net_active_window: u32,
+    /// EWMH's client lists: the managed shown toplevels in management order
+    /// and bottom to top.
+    net_client_list: u32,
+    net_client_list_stacking: u32,
+    /// EWMH pager requests handled by the window manager.
+    net_close_window: u32,
+    net_restack_window: u32,
     net_wm_state_above: u32,
     net_wm_state_demands_attention: u32,
     net_workarea: u32,
@@ -1932,6 +1939,11 @@ struct Sync {
     stamps: winsync::StateStamps,
     /// The desktop's stacking order of our shown windows, bottom to top.
     order: Vec<Window>,
+    /// The desktop's true stacking order (the extension's `Stacking`),
+    /// hidden windows at their real position.
+    stacking: Vec<Window>,
+    /// The order stamp of the stacking order in `stacking`.
+    stacking_stamp: Option<u32>,
     /// Our restacks of X windows not seen back yet: (window -> the request's
     /// sequence number). The window's first restack at or after it is ours.
     stack_echo: HashMap<Window, u64>,
@@ -2218,6 +2230,13 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_frame_extents, Decorations),
         (a.net_request_frame_extents, Decorations),
         (a.net_active_window, Extension("activate")),
+        // W12: both lists and the pager's close/restack requests are the
+        // bridge's own; the lists are truthful even without the extension
+        // (X's own stacking), the restack waits for the desktop's authority
+        (a.net_client_list, Bridge),
+        (a.net_client_list_stacking, Bridge),
+        (a.net_close_window, Bridge),
+        (a.net_restack_window, Bridge),
         (a.net_wm_state_above, Extension("above")),
         (
             a.net_wm_state_demands_attention,
@@ -2281,6 +2300,8 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             attention: winsync::Attention::new(),
             stamps: winsync::StateStamps::new(),
             order: Vec::new(),
+            stacking: Vec::new(),
+            stacking_stamp: None,
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
             due: HashMap::new(),
@@ -2522,6 +2543,11 @@ struct State {
     settings: Option<settings::Settings>,
     /// This thread announced itself as the engine's window manager (EWMH).
     wm_announced: bool,
+    /// `_NET_CLIENT_LIST`: the managed shown toplevels in management order.
+    client_list: winsync::ClientList,
+    /// The two client lists as last written to the root (to write only on a
+    /// change).
+    published_clients: Option<(Vec<Window>, Vec<Window>)>,
     /// `_NET_WORKAREA` and `_GTK_WORKAREAS_D0` are on the root (they
     /// are only while the sync is on).
     work_area: bool,
@@ -2644,6 +2670,10 @@ fn new_state(
         net_wm_cm_s0: atom(b"_NET_WM_CM_S0")?,
         gtk_frame_extents: atom(b"_GTK_FRAME_EXTENTS")?,
         net_active_window: atom(b"_NET_ACTIVE_WINDOW")?,
+        net_client_list: atom(b"_NET_CLIENT_LIST")?,
+        net_client_list_stacking: atom(b"_NET_CLIENT_LIST_STACKING")?,
+        net_close_window: atom(b"_NET_CLOSE_WINDOW")?,
+        net_restack_window: atom(b"_NET_RESTACK_WINDOW")?,
         net_wm_state_above: atom(b"_NET_WM_STATE_ABOVE")?,
         net_wm_state_demands_attention: atom(b"_NET_WM_STATE_DEMANDS_ATTENTION")?,
         net_workarea: atom(b"_NET_WORKAREA")?,
@@ -2761,6 +2791,8 @@ fn new_state(
         sync: None,
         settings: None,
         wm_announced: false,
+        client_list: winsync::ClientList::new(),
+        published_clients: None,
         work_area: false,
         input_time: 0,
         decorations,
@@ -4036,6 +4068,8 @@ impl State {
             sync.geo.track(w, r);
         }
         self.windows.insert(w, shown);
+        self.client_list.shown(w);
+        self.publish_client_list();
         self.note_grab_verdict(w);
         if frame.is_framed() {
             self.publish_frame_extents(w);
@@ -4605,6 +4639,9 @@ impl State {
         let Some(mut s) = self.windows.remove(&w) else {
             return children;
         };
+        if self.client_list.gone(w) {
+            self.publish_client_list();
+        }
         if let Some(p) = s.present.take() {
             destroy_present(p);
         }
@@ -4895,6 +4932,11 @@ impl State {
                     }
                 }
                 self.sync_x_configured(&e, seq, restacked);
+                // X's stacking changed of its own accord (no extension): the
+                // published list stays truthful about X
+                if restacked {
+                    self.publish_client_list();
+                }
             }
             Event::CirculateNotify(_) => {
                 if let Some(c) = self.canvas.as_mut() {
@@ -6225,6 +6267,7 @@ impl State {
             );
         }
         self.wm_announced = true;
+        self.publish_client_list();
         crate::log!(
             "-showwindows: announced _NET_WM_MOVERESIZE, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS{} to clients",
             if self.decorations {
@@ -6234,6 +6277,79 @@ impl State {
             }
         );
         Ok(())
+    }
+
+    /// `_NET_CLIENT_LIST` (management order) and `_NET_CLIENT_LIST_STACKING`
+    /// (bottom to top), written when either changes. The list is every
+    /// managed shown toplevel, as mutter lists its managed X windows.
+    fn publish_client_list(&mut self) {
+        if !self.wm_announced {
+            return;
+        }
+        let list = self.client_list.as_slice().to_vec();
+        let stacking = self.client_stacking(&list);
+        if self.published_clients.as_ref() == Some(&(list.clone(), stacking.clone())) {
+            return;
+        }
+        self.published_clients = Some((list.clone(), stacking.clone()));
+        let _ = self.x.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_client_list,
+            AtomEnum::WINDOW,
+            &list,
+        );
+        let _ = self.x.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_client_list_stacking,
+            AtomEnum::WINDOW,
+            &stacking,
+        );
+    }
+
+    /// The managed windows bottom to top: the desktop's true order when the
+    /// extension has `Stacking`, else its `Restacked` order (hidden windows
+    /// first), else X's own stacking.
+    fn client_stacking(&self, list: &[Window]) -> Vec<Window> {
+        let desktop = self.sync.as_ref().filter(|s| s.available).and_then(|s| {
+            if s.has("stacking") && !s.stacking.is_empty() {
+                Some(&s.stacking)
+            } else {
+                (!s.order.is_empty()).then_some(&s.order)
+            }
+        });
+        let mut out = match desktop {
+            Some(order) => order.iter().copied().filter(|w| list.contains(w)).collect(),
+            None => self.x_stacking(list),
+        };
+        // a window the desktop has not reported yet goes on top, in
+        // management order
+        for w in list {
+            if !out.contains(w) {
+                out.push(*w);
+            }
+        }
+        out
+    }
+
+    /// The shown windows of `list` in X's stacking order, bottom to top.
+    fn x_stacking(&self, list: &[Window]) -> Vec<Window> {
+        let Ok(Ok(tree)) = self.x.query_tree(self.root).map(|c| c.reply()) else {
+            return list.to_vec();
+        };
+        let mut out: Vec<Window> = tree
+            .children
+            .iter()
+            .copied()
+            .filter(|w| list.contains(w))
+            .collect();
+        for w in list {
+            if !out.contains(w) {
+                out.push(*w);
+            }
+        }
+        out
     }
 
     /// `_NET_SUPPORTED` at `reach` (see the function `supported`).
@@ -7535,6 +7651,7 @@ impl State {
                     sync.order_stamp = Some(wire);
                 }
                 self.restack_x();
+                self.publish_client_list();
             }
             // a MoveResize's reply, the stacking order: geometry
             _ if !parts.geometry => {}
@@ -7581,6 +7698,18 @@ impl State {
                     sync.order_stamp = Some(wire);
                 }
                 self.restack_x();
+                self.publish_client_list();
+            }
+            E::Stacking(order, wire) => {
+                if let Some(sync) = self.sync.as_mut()
+                    && sync
+                        .stacking_stamp
+                        .is_none_or(|s| winsync::serial_newer(wire, s))
+                {
+                    sync.stacking = order;
+                    sync.stacking_stamp = Some(wire);
+                }
+                self.publish_client_list();
             }
             E::WindowGone(xid) => {
                 crate::vlog!("-showwindows: the desktop's window of {xid:#x} is gone")
@@ -7743,6 +7872,12 @@ impl State {
             return;
         };
         sync.available = on;
+        if !on {
+            // the desktop's true order goes with it; X's own is the truth
+            // until the extension reports again
+            sync.stacking.clear();
+            sync.stacking_stamp = None;
+        }
         sync.monitors = None;
         sync.monitors_asked = false;
         sync.layout.reset();
@@ -7757,6 +7892,7 @@ impl State {
         if on && let Some(sync) = self.sync.as_mut() {
             sync.ask_monitors();
         }
+        self.publish_client_list();
     }
 
     /// Window state syncs (`on`: the extension came) or no longer does (it
@@ -7901,6 +8037,7 @@ impl State {
             sync.stack_echo.clear();
             sync.order.clear();
             sync.order_stamp = None;
+            self.publish_client_list();
             if !was {
                 return;
             }

@@ -69,7 +69,7 @@ const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'activate', 'raise', 'above', 'demands-attention',
-    'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'work-area',
+    'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
     'pointer',
@@ -148,6 +148,9 @@ const IFACE_XML = `
     <signal name="Restacked">
       <arg type="as" name="tags"/>
     </signal>
+    <signal name="Stacking">
+      <arg type="as" name="tags"/>
+    </signal>
     <signal name="MonitorsChanged"/>
     <signal name="WindowGone">
       <arg type="s" name="tag"/>
@@ -194,6 +197,7 @@ export default class XwlbridgeWindows extends Extension {
         this._restackDirty = false;
         this._monitorsDirty = false;
         this._lastStack = new Map();    // pid -> tags bottom-to-top, joined with '\n'
+        this._lastTrueStack = new Map(); // pid -> tags in the desktop's true order (Stacking)
         this._grabWindow = null;
         this._serial = 0;
         this._flushId = 0;
@@ -243,6 +247,7 @@ export default class XwlbridgeWindows extends Extension {
         this._pending.clear();
         this._dirty.clear();
         this._lastStack.clear();
+        this._lastTrueStack.clear();
         this._grabWindow = null;
         if (this._nameId)
             Gio.bus_unown_name(this._nameId);
@@ -518,10 +523,17 @@ export default class XwlbridgeWindows extends Extension {
             for (const pid of pids) {
                 const tags = this._stacked(pid).map(w => this._windows.get(w).tracked.tag);
                 const key = tags.join('\n');
-                if (this._lastStack.get(pid) === key)
-                    continue;
-                this._lastStack.set(pid, key);
-                this._emitTo(pid, 'Restacked', new GLib.Variant('(as)', [tags]));
+                if (this._lastStack.get(pid) !== key) {
+                    this._lastStack.set(pid, key);
+                    this._emitTo(pid, 'Restacked', new GLib.Variant('(as)', [tags]));
+                }
+                // the true order, without Restacked's hidden-first move
+                const trueTags = this._stackedTrue(pid).map(w => this._windows.get(w).tracked.tag);
+                const trueKey = trueTags.join('\n');
+                if (this._lastTrueStack.get(pid) !== trueKey) {
+                    this._lastTrueStack.set(pid, trueKey);
+                    this._emitTo(pid, 'Stacking', new GLib.Variant('(as)', [trueTags]));
+                }
             }
         }
     }
@@ -537,6 +549,12 @@ export default class XwlbridgeWindows extends Extension {
             ? win.showing_on_its_workspace() && win.located_on_workspace(active)
             : !win.minimized;
         return [...sorted.filter(w => !showing(w)), ...sorted.filter(showing)];
+    }
+
+    // The caller's windows in mutter's true stacking order, hidden windows at their real position (Stacking).
+    _stackedTrue(pid) {
+        const wins = this._trackedWindows(pid);
+        return wins.length > 1 ? global.display.sort_windows_by_stacking(wins) : wins;
     }
 
     _emitTo(pid, signal, params) {
@@ -612,8 +630,10 @@ export default class XwlbridgeWindows extends Extension {
             return;
         this._subscribers.delete(name);
         Gio.bus_unwatch_name(sub.watchId);
-        if (![...this._subscribers.values()].some(s => s.pid === sub.pid))
+        if (![...this._subscribers.values()].some(s => s.pid === sub.pid)) {
             this._lastStack.delete(sub.pid);
+            this._lastTrueStack.delete(sub.pid);
+        }
     }
 
     // Runs a method for the caller: fn(pid, args) returns the reply (a GLib.Variant tuple) or null.

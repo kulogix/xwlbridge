@@ -24,7 +24,7 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    EventMask, PropMode, Window, WindowClass,
+    EventMask, PropMode, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -985,6 +985,32 @@ mod tests {
         bed.state.commit_clock = fake_clock;
     }
 
+    /// A WINDOW-list property on the root, as clients (wmctrl, pagers) read it.
+    fn root_windows(bed: &Bed, name: &[u8]) -> Vec<Window> {
+        let atom = bed.atom(name);
+        bed.client
+            .get_property(false, bed.root, atom, AtomEnum::WINDOW, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|v| v.collect())
+            .unwrap_or_default()
+    }
+
+    /// A pager request sent to the root, as wmctrl and xdotool send it.
+    fn pager_request(bed: &Bed, name: &[u8], w: Window, data: [u32; 5]) {
+        let ev = ClientMessageEvent::new(32, w, bed.atom(name), data);
+        bed.client
+            .send_event(
+                false,
+                bed.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .unwrap();
+    }
+
     macro_rules! bed {
         ($mutter:expr, $waiting:expr) => {
             match Bed::new($mutter, $waiting) {
@@ -995,6 +1021,136 @@ mod tests {
                 }
             }
         };
+    }
+
+    #[test]
+    fn the_client_lists_follow_management_order_and_xs_stacking() {
+        // W12: wmctrl -l, xdotool search and OBS find the shown windows;
+        // _NET_CLIENT_LIST is management order, _NET_CLIENT_LIST_STACKING
+        // bottom to top. Without the extension X's own stacking is the truth.
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        assert!(root_windows(&bed, b"_NET_CLIENT_LIST").is_empty());
+        let w1 = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let w2 = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST"), [w1, w2]);
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"), [w1, w2]);
+        // a raise changes stacking only, not management order
+        bed.client
+            .configure_window(w1, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            .unwrap();
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST"), [w1, w2]);
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"), [w2, w1]);
+        // hidden/destroyed goes; shown again is managed afresh at the end
+        bed.client.unmap_window(w1).unwrap();
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST"), [w2]);
+        bed.client.map_window(w1).unwrap();
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST"), [w2, w1]);
+        // a popup is not a toplevel and stays out of both lists
+        let popup = bed.window((60, 60, 80, 60), true, &[]);
+        bed.settle();
+        assert!(
+            !root_windows(&bed, b"_NET_CLIENT_LIST").contains(&popup),
+            "a popup is not a managed toplevel"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_extensions_true_stacking_list_is_the_stacking_list() {
+        // W12/D10: with `Stacking` the desktop's true order is published, not
+        // the hidden-first order `Restacked` needs for X hit testing
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let w1 = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let w2 = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        let w3 = bed.window((60, 60, 200, 150), false, &[]);
+        bed.settle();
+        let sync = bed.state.sync.as_mut().unwrap();
+        sync.available = true;
+        sync.features = vec!["stacking".to_owned(), "restacked".to_owned()];
+        sync.order = vec![w3, w2, w1];
+        sync.stacking = vec![w2, w1, w3];
+        let s = bed.state.sync.as_ref().unwrap();
+        assert!(s.available);
+        assert!(s.has("stacking"));
+        assert_eq!(s.stacking, [w2, w1, w3]);
+        assert_eq!(bed.state.client_stacking(&[w1, w2, w3]), [w2, w1, w3]);
+        bed.state.publish_client_list();
+        bed.state.x.sync().unwrap();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST"), [w1, w2, w3]);
+        assert_eq!(
+            root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"),
+            [w2, w1, w3]
+        );
+        // an older extension has only the hidden-first order; the list says so
+        bed.state.sync.as_mut().unwrap().features = vec!["restacked".to_owned()];
+        bed.state.publish_client_list();
+        bed.state.x.sync().unwrap();
+        assert_eq!(
+            root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"),
+            [w3, w2, w1]
+        );
+    }
+
+    #[test]
+    fn a_pager_close_request_sends_wm_delete_window() {
+        // wmctrl -c: _NET_CLOSE_WINDOW is WM_DELETE_WINDOW when the client
+        // takes it, as mutter's meta_window_delete
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        let (protocols, delete) = (bed.atom(b"WM_PROTOCOLS"), bed.atom(b"WM_DELETE_WINDOW"));
+        bed.client
+            .change_property32(PropMode::REPLACE, w, protocols, AtomEnum::ATOM, &[delete])
+            .unwrap();
+        bed.settle();
+        // drain the events of the map
+        while bed.client.poll_for_event().unwrap().is_some() {}
+        pager_request(
+            &bed,
+            b"_NET_CLOSE_WINDOW",
+            w,
+            [x11rb::CURRENT_TIME, 0, 0, 0, 0],
+        );
+        bed.settle();
+        let mut got = None;
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::ClientMessage(e) = ev
+                && e.type_ == protocols
+            {
+                got = Some(e.data.as_data32()[0]);
+            }
+        }
+        assert_eq!(got, Some(delete), "the client got WM_DELETE_WINDOW");
+    }
+
+    #[test]
+    fn a_pager_restack_request_changes_xs_stacking() {
+        // _NET_RESTACK_WINDOW, as a pager sends it: without the extension X
+        // does what was asked, and the stacking list follows
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w1 = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let w2 = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        // put w1 above w2 (Above, sibling w2)
+        pager_request(&bed, b"_NET_RESTACK_WINDOW", w1, [1, w2, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"), [w2, w1]);
+        // and below it again (Below, sibling w2)
+        pager_request(&bed, b"_NET_RESTACK_WINDOW", w1, [1, w2, 1, 0, 0]);
+        bed.settle();
+        assert_eq!(root_windows(&bed, b"_NET_CLIENT_LIST_STACKING"), [w1, w2]);
     }
 
     #[test]
@@ -1773,6 +1929,8 @@ mod tests {
             attention: winsync::Attention::new(),
             stamps: winsync::StateStamps::new(),
             order: Vec::new(),
+            stacking: Vec::new(),
+            stacking_stamp: None,
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
             due: HashMap::new(),

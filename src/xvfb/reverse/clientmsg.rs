@@ -3,9 +3,11 @@
 
 use wayland_client::{Connection as WlConnection, Proxy as _};
 use wayland_protocols::xdg::shell::client::xdg_toplevel;
-use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt as _};
+use x11rb::protocol::xproto::{
+    ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, StackMode,
+};
 
-use super::{FullscreenMark, Role, State, wmstate};
+use super::{FullscreenMark, Role, State, Window, wmstate};
 
 impl State {
     /// A client's request to the window manager: `_NET_WM_STATE` (as
@@ -17,6 +19,22 @@ impl State {
             let d = e.data.as_data32();
             let target = if d[0] != 0 { d[0] } else { e.window };
             self.answer_frame_extents(target);
+            return;
+        }
+        // the pager's close request (wmctrl -c): WM_DELETE_WINDOW when the
+        // client takes it, else its connection goes, as mutter's
+        // meta_window_delete
+        if e.type_ == self.atoms.net_close_window {
+            if self.is_toplevel(e.window) {
+                self.close_window(e.window);
+            }
+            return;
+        }
+        // the pager's restack request: like a ConfigureRequest's stacking,
+        // so the desktop stays the stacking authority (the raise gating sees
+        // it and X goes back to the desktop's order)
+        if e.type_ == self.atoms.net_restack_window {
+            self.net_restack_window(&e);
             return;
         }
         if self.state_synced_toplevel(e.window) && self.sync_client_message(&e) {
@@ -140,6 +158,49 @@ impl State {
                 e.window
             );
         }
+    }
+
+    /// `_NET_RESTACK_WINDOW`: restack `e.window` relative to the sibling in
+    /// `data.l[1]` with the stack detail in `data.l[2]` (EWMH: the same
+    /// values as a ConfigureWindow stack mode). Without the extension X does
+    /// what was asked; with it, `x_restacked` applies the raise gating and
+    /// returns X to the desktop's order, as for a client's own restack.
+    fn net_restack_window(&mut self, e: &ClientMessageEvent) {
+        let d = e.data.as_data32();
+        let w = e.window;
+        if !self.is_toplevel(w) {
+            return;
+        }
+        let detail = d[2];
+        let mode = match detail {
+            0 => StackMode::ABOVE,
+            1 => StackMode::BELOW,
+            2 => StackMode::TOP_IF,
+            3 => StackMode::BOTTOM_IF,
+            4 => StackMode::OPPOSITE,
+            _ => return,
+        };
+        // EWMH: a nonzero sibling must be a managed window too; one that is
+        // not leaves the request alone, as mutter ignores it
+        let sibling = Window::from(d[1]);
+        let sibling = if sibling == x11rb::NONE {
+            None
+        } else if self.is_toplevel(sibling) && sibling != w {
+            Some(sibling)
+        } else {
+            return;
+        };
+        let mut aux = ConfigureWindowAux::new().stack_mode(mode);
+        if let Some(s) = sibling {
+            aux = aux.sibling(s);
+        }
+        if self.x.configure_window(w, &aux).is_err() {
+            return;
+        }
+        crate::vlog!(
+            "-showwindows: {w:#x} asks to restack (detail {detail}, sibling {sibling:#x?})"
+        );
+        self.x_restacked(w);
     }
 
     /// With window state synced (the extension, whether or not the layout
