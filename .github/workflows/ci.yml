@@ -30,6 +30,8 @@ jobs:
       - run: cargo test
       - run: cargo test --features gnome,xvfb
       - run: cargo build --release --features gnome,xvfb
+      # exhaustive proofs that a debug build skips (they take minutes unoptimised)
+      - run: cargo test --release --features gnome,xvfb -- --ignored no_event_order_of_two_x_drags_one_in_the_others_tail_makes_a_wrong_request
       - run: target/release/xwlbridge -version
 
   scripts:
