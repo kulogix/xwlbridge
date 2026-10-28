@@ -1901,7 +1901,8 @@ impl World {
             }
             Step::TransferDone => {
                 let offer = self.x.transfers.remove(0);
-                self.dnd.transfer_done(offer, now);
+                let cmds = self.dnd.transfer_done(offer, now);
+                self.pending.extend(cmds);
             }
             Step::XOwner => {
                 if self.x.owned > 0 {

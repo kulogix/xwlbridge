@@ -2976,6 +2976,17 @@ struct State {
     dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
     /// The surface the current drag's `enter` named.
     dnd_surface: Option<wl_surface::WlSurface>,
+    /// Conversions of `XdndSelection` streaming out of a Wayland offer.
+    xsel: super::xsel::Engine,
+    /// The SelectionRequests waiting for their `Cmd::Receive`, by request key.
+    dnd_requests: HashMap<u64, SelectionRequestEvent>,
+    /// The conversions running: the engine's write id to the offer it reads.
+    dnd_transfers: HashMap<u64, super::dnd::OfferId>,
+    /// The key of the next SelectionRequest on `XdndSelection`.
+    dnd_request_seq: u64,
+    /// The Wayland connection (to flush an offer's `receive` before its write
+    /// end is closed).
+    wl: WlConnection,
     /// The tablet tool in proximity of a shown window (one at a time drives
     /// the pointer): its id and window, the buttons it holds (BTN_* codes),
     /// and its frame's motion and presses so far.
@@ -3065,7 +3076,7 @@ fn new_state(
     screen: usize,
     qh: QueueHandle<State>,
     ping_qh: QueueHandle<Pinger>,
-    wl_display: wl_display::WlDisplay,
+    wl: WlConnection,
     display: u32,
     devs: Devices,
     xauthority: std::path::PathBuf,
@@ -3076,6 +3087,8 @@ fn new_state(
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
+    let wl_display = wl.display();
+    let xsel = super::xsel::Engine::new(super::xsel::Atoms::intern(&x)?);
     let s = &x.setup().roots[screen];
     let (root, sw, sh) = (s.root, s.width_in_pixels, s.height_in_pixels);
     x.xinput_xi_query_version(2, 2)?.reply()?;
@@ -3345,6 +3358,11 @@ fn new_state(
         dnd_owned_at: 0,
         dnd_offer_objects: HashMap::new(),
         dnd_surface: None,
+        xsel,
+        dnd_requests: HashMap::new(),
+        dnd_transfers: HashMap::new(),
+        dnd_request_seq: 0,
+        wl,
         tool_on: None,
         tool_buttons: Vec::new(),
         tool_motion: None,
@@ -3411,7 +3429,7 @@ fn run(
         screen,
         qh.clone(),
         ping_qh,
-        wl.display(),
+        wl.clone(),
         display,
         devs,
         auth.file.clone(),
@@ -3631,7 +3649,7 @@ fn run(
         let Some(guard) = queue.prepare_read() else {
             continue;
         };
-        let mut pfds = [
+        let mut pfds = vec![
             libc::pollfd {
                 fd: xfd,
                 events: libc::POLLIN,
@@ -3664,6 +3682,19 @@ fn run(
                 revents: 0,
             },
         ];
+        // the selection engine's transfer fds (a conversion streaming in or
+        // out); the fixed ones above keep their places for the checks below
+        let xsel_base = pfds.len();
+        for (fd, interest) in state.xsel.fds() {
+            pfds.push(libc::pollfd {
+                fd,
+                events: match interest {
+                    super::xsel::Interest::Read => libc::POLLIN,
+                    super::xsel::Interest::Write => libc::POLLOUT,
+                },
+                revents: 0,
+            });
+        }
         let mut timeout = state
             .sync_timeout_ms()
             .into_iter()
@@ -3678,7 +3709,21 @@ fn run(
                 .min(u64::try_from(timeout.max(0)).unwrap_or(1000));
             timeout = i32::try_from(wait).unwrap_or(0);
         }
+        if let Some(deadline) = state.xsel.next_deadline() {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::try_from(timeout.max(0)).unwrap_or(1000));
+            timeout = i32::try_from(wait).unwrap_or(0);
+        }
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
+        if n > 0 {
+            for p in &pfds[xsel_base..] {
+                if p.revents != 0 {
+                    state.xsel_ready(p.fd);
+                }
+            }
+        }
         facts_due = n > 0 && pfds[4].revents != 0;
         if n > 0 && pfds[5].revents != 0 {
             state.tray_tokens.drain();
@@ -5650,6 +5695,7 @@ impl State {
     }
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
+        self.xsel_event(&ev);
         match ev {
             // A press the bridge injected for the desktop's input: pair the
             // compositor time it came with to the X server's (activation
@@ -11416,12 +11462,43 @@ impl State {
                     mime,
                     request,
                 } => {
-                    // D6 serves the data: until then no conversion is asked of
-                    // an offer (the conversion requests are refused instead)
-                    crate::warning!(
-                        "dnd: offer {} asked for {mime} (conversion {request}) before the data path exists",
-                        offer.0
-                    );
+                    let Some(req) = self.dnd_requests.remove(&request) else {
+                        crate::warning!(
+                            "dnd: conversion {request} of offer {} has no requestor",
+                            offer.0
+                        );
+                        return;
+                    };
+                    let Some(mime) = wire::ident(&mime, wire::RECEIVE).map(str::to_owned) else {
+                        self.dnd_refuse(&req);
+                        return;
+                    };
+                    let Some(object) = self.dnd_offer_objects.get(&offer) else {
+                        self.dnd_refuse(&req);
+                        return;
+                    };
+                    let Ok((rd, wr)) = std::io::pipe() else {
+                        crate::warning!("dnd: can't make a pipe for a conversion");
+                        self.dnd_refuse(&req);
+                        return;
+                    };
+                    object.receive(mime, wr.as_fd());
+                    // the request must reach the compositor before the write
+                    // end is closed here (the read end streams into the
+                    // property, INCR when large)
+                    if let Err(e) = self.wl.flush() {
+                        crate::vlog!("dnd: can't flush an offer receive: {e}");
+                    }
+                    drop(wr);
+                    match self.xsel.answer(&self.x, &req, OwnedFd::from(rd)) {
+                        Ok(id) => {
+                            self.dnd_transfers.insert(id.0, offer);
+                        }
+                        Err(e) => {
+                            crate::warning!("dnd: can't answer a conversion: {e}");
+                            self.dnd_refuse(&req);
+                        }
+                    }
                 }
                 Cmd::OwnSelection => {
                     if let Err(e) = self.x.set_selection_owner(
@@ -11684,9 +11761,89 @@ impl State {
         }
     }
 
-    /// A SelectionRequest on D's `XdndSelection`: refused with property None
-    /// (D6 serves the data).
-    fn dnd_selection_request(&self, e: SelectionRequestEvent) {
+    /// A SelectionRequest on D's `XdndSelection`: TARGETS, TIMESTAMP, DELETE
+    /// and the source's types are answered; data targets stream from the
+    /// Wayland offer through the selection engine, and a refusal is a
+    /// SelectionNotify with property None (as mutter refuses).
+    fn dnd_selection_request(&mut self, e: SelectionRequestEvent) {
+        let Some(name) = self
+            .x
+            .get_atom_name(e.target)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| String::from_utf8_lossy(&r.name).into_owned())
+        else {
+            self.dnd_refuse(&e);
+            return;
+        };
+        let request = self.dnd_request_seq;
+        self.dnd_request_seq += 1;
+        let (serve, cmds) = self.dnd.request(e.time, &name, request);
+        match serve {
+            super::dnd::Serve::Receive(_) => {
+                self.dnd_requests.insert(request, e);
+            }
+            super::dnd::Serve::Targets(names) => {
+                let mut atoms = Vec::with_capacity(names.len());
+                for name in &names {
+                    match self.x.intern_atom(false, name.as_bytes()) {
+                        Ok(c) => match c.reply() {
+                            Ok(r) => atoms.push(r.atom),
+                            Err(err) => {
+                                crate::vlog!("dnd: can't intern target {name}: {err}");
+                                self.dnd_refuse(&e);
+                                return;
+                            }
+                        },
+                        Err(err) => {
+                            crate::vlog!("dnd: can't intern target {name}: {err}");
+                            self.dnd_refuse(&e);
+                            return;
+                        }
+                    }
+                }
+                self.dnd_answer(&e, AtomEnum::ATOM.into(), &atoms);
+            }
+            super::dnd::Serve::Timestamp => {
+                let time = if self.dnd_owned_at == 0 {
+                    e.time
+                } else {
+                    self.dnd_owned_at
+                };
+                self.dnd_answer(&e, AtomEnum::INTEGER.into(), &[time]);
+            }
+            // DELETE asks for no data: a SelectionNotify with property None
+            // is the success mutter answers (the source deletes the file).
+            super::dnd::Serve::Delete | super::dnd::Serve::Refuse => self.dnd_refuse(&e),
+        }
+        self.dnd_apply(cmds);
+    }
+
+    /// Writes `values` as the answer to `e` and tells the requestor.
+    fn dnd_answer(&self, e: &SelectionRequestEvent, ty: u32, values: &[u32]) {
+        let property = if e.property == x11rb::NONE {
+            e.target
+        } else {
+            e.property
+        };
+        if let Err(err) =
+            self.x
+                .change_property32(PropMode::REPLACE, e.requestor, property, ty, values)
+        {
+            crate::vlog!("dnd: can't answer a conversion of XdndSelection: {err}");
+            self.dnd_refuse(e);
+            return;
+        }
+        self.dnd_notify(e, property);
+    }
+
+    /// A SelectionNotify with property None: the conversion is refused.
+    fn dnd_refuse(&self, e: &SelectionRequestEvent) {
+        self.dnd_notify(e, x11rb::NONE);
+    }
+
+    /// Sends `e`'s SelectionNotify with `property`.
+    fn dnd_notify(&self, e: &SelectionRequestEvent, property: u32) {
         let ev = SelectionNotifyEvent {
             response_type: SELECTION_NOTIFY_EVENT,
             sequence: 0,
@@ -11694,13 +11851,58 @@ impl State {
             requestor: e.requestor,
             selection: e.selection,
             target: e.target,
-            property: x11rb::NONE,
+            property,
         };
         if let Err(err) = self
             .x
             .send_event(false, e.requestor, EventMask::NO_EVENT, ev)
         {
-            crate::vlog!("dnd: can't refuse a conversion of XdndSelection: {err}");
+            crate::vlog!("dnd: can't answer a conversion of XdndSelection: {err}");
+        }
+    }
+
+    /// Feeds one X event to the selection engine and carries out what it
+    /// finished.
+    fn xsel_event(&mut self, ev: &Event) {
+        let done = self.xsel.on_event(&self.x, ev);
+        self.xsel_done(done);
+    }
+
+    /// Lets the engine read or write the fds that are ready.
+    #[cfg(test)]
+    fn xsel_pump(&mut self) {
+        for (fd, _) in self.xsel.fds() {
+            self.xsel_ready(fd);
+        }
+    }
+
+    /// One of the engine's fds is ready.
+    fn xsel_ready(&mut self, fd: i32) {
+        let done = self.xsel.on_ready(&self.x, fd);
+        self.xsel_done(done);
+    }
+
+    /// The engine's timeouts at `now`.
+    fn xsel_deadline(&mut self, now: Instant) {
+        let done = self.xsel.on_deadline(&self.x, now);
+        self.xsel_done(done);
+    }
+
+    /// A conversion is over: the drop may now finish (its target's
+    /// `XdndFinished` waited for it).
+    fn xsel_done(&mut self, done: Vec<super::xsel::Done>) {
+        for d in done {
+            let super::xsel::Done::Write(super::xsel::WriteId(id), result) = d else {
+                continue;
+            };
+            if result.is_err() {
+                crate::vlog!("dnd: a conversion of XdndSelection ended: {result:?}");
+            }
+            let Some(offer) = self.dnd_transfers.remove(&id) else {
+                continue;
+            };
+            let cmds = self.dnd.transfer_done(offer, monotonic_millis());
+            self.dnd_apply(cmds);
         }
     }
 
@@ -11708,6 +11910,7 @@ impl State {
     fn dnd_tick(&mut self) {
         let cmds = self.dnd.tick(monotonic_millis());
         self.dnd_apply(cmds);
+        self.xsel_deadline(Instant::now());
     }
 
     /// The shipped window a surface is, if any.

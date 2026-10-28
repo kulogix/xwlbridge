@@ -13,14 +13,15 @@
 //! tests drive the real paths: the registry, `consider` from a MapNotify, `x_event`, `hide`, `client_message`, the
 //! configure handlers and `after_dispatch`, as the reverse thread's loop does ([`Bed::turn`]).
 
-use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use wayland_client::{Connection as WlConnection, EventQueue, QueueHandle};
-use x11rb::connection::Connection as _;
+use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
@@ -243,6 +244,10 @@ pub(super) struct Books {
     pub offer_actions: Vec<(u32, u32, u32)>,
     /// Every `wl_data_offer.finish`.
     pub offer_finishes: Vec<u32>,
+    /// Every `wl_data_offer.receive`: (offer, mime), in request order.
+    pub offer_receives: Vec<(u32, String)>,
+    /// What the fake writes into a receive's fd, by mime type.
+    pub receive_payloads: HashMap<String, Vec<u8>>,
     /// The offers introduced and not destroyed yet.
     pub live_offers: HashSet<u32>,
     /// The offers whose destroy the bridge made (a request after that is an error).
@@ -460,7 +465,13 @@ impl Books {
     }
 
     /// Handles the complete messages at the start of `data`; returns how many bytes it used and what to send.
-    fn handle(&mut self, data: &[u8], mutter: bool, activation: bool) -> (usize, Vec<u8>) {
+    fn handle(
+        &mut self,
+        data: &[u8],
+        mutter: bool,
+        activation: bool,
+        fds: &mut VecDeque<RawFd>,
+    ) -> (usize, Vec<u8>) {
         let word = |at: usize| u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
         let mut out = Vec::new();
         let mut at = 0;
@@ -695,6 +706,9 @@ impl Books {
                 }
                 // wl_shm.create_pool(new_id, fd, size)
                 (_, Some(Kind::Shm), 0) => {
+                    // the fd argument is passed out of band: drop it so a
+                    // later wl_data_offer.receive sees its own fd
+                    let _ = fds.pop_front();
                     let pool = arg(0);
                     self.objects.insert(pool, Kind::ShmPool);
                     self.pools_made += 1;
@@ -1040,14 +1054,53 @@ impl Books {
                         let serial = arg(0);
                         self.offer_accepts
                             .push((id, serial, (!mime.is_empty()).then_some(mime)));
+                    } else if opcode == 1 {
+                        let (mime, _) = read_string(data, at + 8);
+                        self.offer_receives.push((id, mime.clone()));
+                        match fds.pop_front() {
+                            Some(fd) => {
+                                let payload = self
+                                    .receive_payloads
+                                    .get(&mime)
+                                    .cloned()
+                                    .unwrap_or_default();
+                                // a separate thread: a large payload must not
+                                // stall the fake's writer while the bridge
+                                // reads it (its reader thread is this one)
+                                std::thread::spawn(move || {
+                                    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+                                    let mut offset = 0;
+                                    while offset < payload.len() {
+                                        let n = unsafe {
+                                            libc::write(
+                                                fd.as_raw_fd(),
+                                                payload[offset..].as_ptr().cast(),
+                                                payload.len() - offset,
+                                            )
+                                        };
+                                        if n > 0 {
+                                            offset += n as usize;
+                                            continue;
+                                        }
+                                        let e = std::io::Error::last_os_error();
+                                        if e.kind() == std::io::ErrorKind::Interrupted {
+                                            continue;
+                                        }
+                                        break;
+                                    }
+                                });
+                            }
+                            None => self
+                                .errors
+                                .push(format!("wl_data_offer@{id}: receive without an fd")),
+                        }
                     } else if opcode == 3 {
                         self.offer_finishes.push(id);
                     } else if opcode == 4 {
                         self.offer_actions.push((id, arg(0), arg(1)));
                     } else {
-                        let what = if opcode == 1 { "receive" } else { "request" };
                         self.errors
-                            .push(format!("wl_data_offer@{id}: {what} in D5"));
+                            .push(format!("wl_data_offer@{id}: unknown request {opcode}"));
                     }
                 }
                 // wl_data_source.offer/destroy (none is made in DND-0)
@@ -1166,6 +1219,43 @@ fn gtk_properties(data: &[u8], at: usize) -> [Option<String>; 6] {
     out
 }
 
+/// Reads requests from `sock`, collecting the file descriptors the client
+/// sent with them (SCM_RIGHTS).
+fn recvmsg(sock: &UnixStream, buf: &mut [u8], fds: &mut VecDeque<RawFd>) -> std::io::Result<usize> {
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    let mut control = [0u8; 128];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = control.len();
+    let n = unsafe { libc::recvmsg(sock.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(std::io::Error::other("ancillary data truncated"));
+    }
+    let mut cmsg = unsafe { libc::CMSG_FIRSTHDR(&msg) };
+    while !cmsg.is_null() {
+        unsafe {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                let len = ((*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize)
+                    / std::mem::size_of::<RawFd>();
+                for i in 0..len {
+                    fds.push_back(*data.add(i));
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    Ok(n as usize)
+}
+
 /// The compositor end of a Wayland connection, on a thread of its own, acting as mutter as far as [`Books`] goes.
 pub(super) struct FakeMutter {
     books: Arc<Mutex<Books>>,
@@ -1196,17 +1286,21 @@ impl FakeMutter {
             ..Books::default()
         }));
         let writer = Arc::new(Mutex::new(server.try_clone().unwrap()));
-        let (b, mut sock, w) = (books.clone(), server.try_clone().unwrap(), writer.clone());
+        let (b, sock, w) = (books.clone(), server.try_clone().unwrap(), writer.clone());
         let thread = std::thread::spawn(move || {
             let mut pending = Vec::new();
+            let mut pending_fds = VecDeque::new();
             let mut buf = vec![0u8; 1 << 16];
             loop {
-                let n = match sock.read(&mut buf) {
+                let n = match recvmsg(&sock, &mut buf, &mut pending_fds) {
                     Ok(0) | Err(_) => return,
                     Ok(n) => n,
                 };
                 pending.extend_from_slice(&buf[..n]);
-                let (used, out) = b.lock().unwrap().handle(&pending, mutter, activation);
+                let (used, out) =
+                    b.lock()
+                        .unwrap()
+                        .handle(&pending, mutter, activation, &mut pending_fds);
                 pending.drain(..used);
                 if !out.is_empty() {
                     let Ok(mut out_sock) = w.lock() else {
@@ -1403,7 +1497,7 @@ impl Bed {
             0,
             qh.clone(),
             pings.handle(),
-            wl.display(),
+            wl.clone(),
             display,
             devs,
             PathBuf::from("/nonexistent/Xauthority"),
@@ -1458,6 +1552,7 @@ impl Bed {
         }
         self.state.first_frames_sized();
         self.state.dnd_tick();
+        self.state.xsel_pump();
         // (as the loop: what its reads pulled in is worked before the flush,
         // which is where the poll would wait)
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -6311,6 +6406,375 @@ mod tests {
             .unwrap();
     }
 
+    /// The target answers `XdndFinished`.
+    fn x_finished(bed: &Bed, target: Window, accepted: bool, action: &[u8]) {
+        let ev = ClientMessageEvent::new(
+            32,
+            bed.state.dnd_window,
+            bed.atom(b"XdndFinished"),
+            [target, u32::from(accepted), 0, 0, bed.atom(action)],
+        );
+        bed.client
+            .send_event(false, bed.state.dnd_window, EventMask::NO_EVENT, ev)
+            .unwrap();
+    }
+
+    /// The time of the target's `XdndDrop`, after a round trip.
+    fn drop_time(bed: &Bed) -> u32 {
+        let messages = client_messages(bed);
+        let drops = message_of(&messages, bed, b"XdndDrop");
+        assert_eq!(drops.len(), 1, "{messages:?}");
+        drops[0].data.as_data32()[2]
+    }
+
+    /// Converts `XdndSelection` to `target` on `w`, reads the value (INCR
+    /// included), and returns it with whether INCR was used.
+    fn dnd_convert(
+        bed: &mut Bed,
+        w: Window,
+        target: &[u8],
+        property: &[u8],
+        time: u32,
+    ) -> (Vec<u8>, bool) {
+        let selection = bed.atom(b"XdndSelection");
+        let target = bed.atom(target);
+        let property = bed.atom(property);
+        bed.client
+            .change_window_attributes(
+                w,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap();
+        bed.client
+            .convert_selection(w, selection, target, property, time)
+            .unwrap();
+        bed.client.flush().unwrap();
+        let mut got = Vec::new();
+        let mut saw_incr = false;
+        let mut notified = false;
+        let mut done = false;
+        let start = Instant::now();
+        while !done {
+            bed.settle();
+            bed.client.sync().unwrap();
+            while let Ok(Some(ev)) = bed.client.poll_for_event() {
+                match ev {
+                    x11rb::protocol::Event::SelectionNotify(e)
+                        if e.requestor == w && e.selection == selection && e.target == target =>
+                    {
+                        assert_ne!(e.property, x11rb::NONE, "the conversion was refused");
+                        notified = true;
+                        let words = (bed.client.maximum_request_bytes() / 4) as u32;
+                        let p = bed
+                            .client
+                            .get_property(true, w, property, AtomEnum::ANY, 0, words)
+                            .unwrap()
+                            .reply()
+                            .unwrap();
+                        assert_eq!(p.bytes_after, 0);
+                        if p.type_ == bed.atom(b"INCR") {
+                            saw_incr = true;
+                            // deleting asks the owner for the first chunk
+                            bed.client.delete_property(w, property).unwrap();
+                        } else {
+                            got.extend_from_slice(&p.value);
+                            done = true;
+                        }
+                    }
+                    x11rb::protocol::Event::PropertyNotify(e)
+                        if notified
+                            && saw_incr
+                            && e.window == w
+                            && e.atom == property
+                            && e.state == x11rb::protocol::xproto::Property::NEW_VALUE =>
+                    {
+                        let words = (bed.client.maximum_request_bytes() / 4) as u32;
+                        let p = bed
+                            .client
+                            .get_property(true, w, property, AtomEnum::ANY, 0, words)
+                            .unwrap()
+                            .reply()
+                            .unwrap();
+                        assert_eq!(p.bytes_after, 0);
+                        if p.value.is_empty() {
+                            done = true;
+                        } else {
+                            got.extend_from_slice(&p.value);
+                            // ask for the next chunk
+                            bed.client.delete_property(w, property).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(60),
+                "conversion took too long"
+            );
+        }
+        (got, saw_incr)
+    }
+
+    /// A full Wayland drag over the aware window `w`, dropped with copy.
+    fn drop_on(bed: &mut Bed, w: Window, offer: u32, device: u32) -> u32 {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .enter(device, 500, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+        x_status(bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        bed.mutter.drop_offer(device);
+        bed.settle();
+        drop_time(bed)
+    }
+
+    /// DND-1: a Wayland drop's data reaches the X target, which converts
+    /// `XdndSelection` and then finishes the drop with copy.
+    #[test]
+    fn a_wayland_drop_s_uri_list_reaches_the_x_target() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let device = data_device(&bed);
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/uri-list");
+        bed.mutter.offer_source_actions(offer, 3);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert("text/uri-list".into(), payload.clone());
+        let time = drop_on(&mut bed, w, offer, device);
+        let (got, saw_incr) = dnd_convert(
+            &mut bed,
+            w,
+            b"text/uri-list",
+            b"_XWLBRIDGE_TEST_DND_A",
+            time,
+        );
+        assert_eq!(got, payload);
+        assert!(!saw_incr);
+        x_finished(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(
+            books.offer_receives,
+            vec![(offer, "text/uri-list".to_owned())]
+        );
+        assert_eq!(books.offer_finishes, vec![offer]);
+        assert_eq!(books.offer_destroys, vec![offer]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: a 5 MiB text drop streams through INCR, byte for byte.
+    #[test]
+    fn a_large_wayland_drop_streams_through_incr() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let device = data_device(&bed);
+        // this X server takes 16 MiB requests, so go past its limit (and
+        // stay at least at 5 MiB) to make the engine stream through INCR
+        let len = (5 << 20).max(bed.client.maximum_request_bytes() + crate::xvfb::xsel::CHUNK);
+        let payload: Vec<u8> = (0..len)
+            .map(|i: usize| (i.wrapping_mul(31).wrapping_add(7) % 251) as u8)
+            .collect();
+        let mime = "text/plain;charset=utf-8";
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, mime);
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert(mime.into(), payload.clone());
+        let time = drop_on(&mut bed, w, offer, device);
+        let (got, saw_incr) =
+            dnd_convert(&mut bed, w, b"UTF8_STRING", b"_XWLBRIDGE_TEST_DND_B", time);
+        assert_eq!(got.len(), payload.len());
+        assert_eq!(got, payload);
+        assert!(saw_incr, "5 MiB must use INCR");
+        x_finished(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(
+            books.offer_receives,
+            vec![(offer, mime.to_owned())],
+            "{:?}",
+            books.errors
+        );
+        assert_eq!(books.offer_finishes, vec![offer]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: TARGETS names the offer's types and their aliases.
+    #[test]
+    fn a_targets_conversion_lists_the_offer_s_types() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let device = data_device(&bed);
+        let mimes = ["text/uri-list", "text/plain;charset=utf-8"];
+        let offer = bed.mutter.data_offer(device);
+        for m in mimes {
+            bed.mutter.offer_mime(offer, m);
+        }
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        let time = drop_on(&mut bed, w, offer, device);
+        let (bytes, saw_incr) =
+            dnd_convert(&mut bed, w, b"TARGETS", b"_XWLBRIDGE_TEST_DND_C", time);
+        assert!(!saw_incr);
+        let got: Vec<u32> = bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_ne_bytes(c.try_into().unwrap()))
+            .collect();
+        let want: Vec<u32> = crate::xvfb::dnd::tables::targets(
+            &mimes.iter().map(|m| (*m).to_owned()).collect::<Vec<_>>(),
+        )
+        .iter()
+        .map(|n| bed.atom(n.as_bytes()))
+        .collect();
+        assert_eq!(got, want);
+        x_finished(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert!(books.offer_receives.is_empty());
+        assert_eq!(books.offer_finishes, vec![offer]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: a target destroyed mid-transfer ends the conversion and the
+    /// offer once; a following drag works.
+    #[test]
+    fn a_target_destroyed_mid_transfer_ends_and_a_following_drag_works() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let device = data_device(&bed);
+        let mime = "text/plain;charset=utf-8";
+        // past this X server's request limit (and at least 5 MiB), so the
+        // target really is destroyed while the value is streaming
+        let len = (5 << 20).max(bed.client.maximum_request_bytes() + crate::xvfb::xsel::CHUNK);
+        let payload: Vec<u8> = (0..len)
+            .map(|i: usize| (i.wrapping_mul(17).wrapping_add(3) % 251) as u8)
+            .collect();
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, mime);
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert(mime.into(), payload);
+        let time = drop_on(&mut bed, w, offer, device);
+        let selection = bed.atom(b"XdndSelection");
+        let target = bed.atom(b"UTF8_STRING");
+        let property = bed.atom(b"_XWLBRIDGE_TEST_DND_D");
+        bed.client
+            .convert_selection(w, selection, target, property, time)
+            .unwrap();
+        bed.client.flush().unwrap();
+        // let the transfer start, then take the target away
+        for _ in 0..4 {
+            bed.settle();
+        }
+        assert!(
+            !bed.mutter.books().offer_receives.is_empty(),
+            "the transfer started"
+        );
+        bed.client.destroy_window(w).unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(books.offer_destroys, vec![offer], "{:?}", books.errors);
+            assert!(books.live_offers.is_empty());
+            assert!(books.errors.is_empty(), "{:?}", books.errors);
+        }
+        assert_eq!(bed.state.xsel.buffered_bytes(), 0, "the transfer ended");
+        assert!(
+            bed.state.xsel.next_deadline().is_none(),
+            "no transfer is left behind"
+        );
+
+        let next = aware_window(&bed, (40, 40, 300, 200), 5);
+        bed.settle();
+        let offer2 = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer2, "text/uri-list");
+        bed.mutter.offer_source_actions(offer2, 1);
+        bed.mutter.offer_action(offer2, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert("text/uri-list".into(), b"file:///tmp/b\r\n".to_vec());
+        let time = drop_on(&mut bed, next, offer2, device);
+        let (got, _) = dnd_convert(
+            &mut bed,
+            next,
+            b"text/uri-list",
+            b"_XWLBRIDGE_TEST_DND_D2",
+            time,
+        );
+        assert_eq!(got, b"file:///tmp/b\r\n");
+        x_finished(&bed, next, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_finishes, vec![offer2]);
+        assert_eq!(books.offer_destroys, vec![offer, offer2]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-1: two conversions of the same drop are both served.
+    #[test]
+    fn two_conversions_of_one_drop_are_both_served() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let device = data_device(&bed);
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/uri-list");
+        bed.mutter.offer_mime(offer, "text/plain;charset=utf-8");
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert("text/uri-list".into(), b"file:///tmp/c\r\n".to_vec());
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert("text/plain;charset=utf-8".into(), b"some text".to_vec());
+        let time = drop_on(&mut bed, w, offer, device);
+        let (uris, _) = dnd_convert(
+            &mut bed,
+            w,
+            b"text/uri-list",
+            b"_XWLBRIDGE_TEST_DND_E1",
+            time,
+        );
+        let (text, _) = dnd_convert(&mut bed, w, b"UTF8_STRING", b"_XWLBRIDGE_TEST_DND_E2", time);
+        assert_eq!(uris, b"file:///tmp/c\r\n");
+        assert_eq!(text, b"some text");
+        x_finished(&bed, w, true, b"XdndActionCopy");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(
+            books.offer_receives,
+            vec![
+                (offer, "text/uri-list".to_owned()),
+                (offer, "text/plain;charset=utf-8".to_owned())
+            ],
+            "{:?}",
+            books.errors
+        );
+        assert_eq!(books.offer_finishes, vec![offer]);
+        assert_eq!(books.offer_destroys, vec![offer]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
     /// DND-1: a Wayland drag over a shown X window speaks XDND to it, and
     /// the X target's accept reaches the offer.
     #[test]
@@ -6396,20 +6860,25 @@ mod tests {
         assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
 
-    /// DND-1: the drop reaches the X target; a conversion of XdndSelection
-    /// is refused (property None, data is D6), and the target's
-    /// XdndFinished(0) ends the offer once, without a protocol error.
+    /// DND-1: the drop reaches the X target, its conversion of
+    /// XdndSelection is served from the Wayland offer, and its
+    /// XdndFinished(1, copy) ends the offer once, without a protocol error.
     #[test]
-    fn a_drop_reaches_the_target_and_a_conversion_is_refused_for_now() {
+    fn a_drop_reaches_the_target_and_its_conversion_is_served() {
         let mut bed = bed!(true, []);
         let w = aware_window(&bed, (20, 20, 300, 200), 5);
         bed.settle();
         let surface = bed.state.windows[&w].surface.id().protocol_id();
         let device = data_device(&bed);
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
         let offer = bed.mutter.data_offer(device);
         bed.mutter.offer_mime(offer, "text/uri-list");
         bed.mutter.offer_source_actions(offer, 3);
         bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert("text/uri-list".into(), payload.clone());
         bed.mutter.enter(device, 13, surface, 4.0, 5.0, Some(offer));
         bed.settle();
         x_status(&bed, w, true, b"XdndActionCopy");
@@ -6423,48 +6892,20 @@ mod tests {
         assert_eq!(drops[0].window, w);
         let drop_time = drops[0].data.as_data32()[2];
 
-        // the target reads its data: D has none yet, so it refuses with
-        // property None (and the target takes the drop as failed)
-        let property = bed.atom(b"_XWLBRIDGE_TEST_DND");
-        bed.client
-            .convert_selection(
-                w,
-                bed.atom(b"XdndSelection"),
-                bed.atom(b"text/uri-list"),
-                property,
-                drop_time,
-            )
-            .unwrap();
-        bed.settle();
-        let selection = bed.atom(b"XdndSelection");
-        let targets = bed.atom(b"text/uri-list");
-        bed.client.sync().unwrap();
-        let mut notify = None;
-        while let Ok(Some(ev)) = bed.client.poll_for_event() {
-            if let x11rb::protocol::Event::SelectionNotify(e) = ev
-                && e.requestor == w
-                && e.selection == selection
-                && e.target == targets
-            {
-                notify = Some(e);
-            }
-        }
-        let notify = notify.expect("a SelectionNotify for the refused conversion");
-        assert_eq!(notify.property, x11rb::NONE);
-
-        let ev = ClientMessageEvent::new(
-            32,
-            bed.state.dnd_window,
-            bed.atom(b"XdndFinished"),
-            [w, 0, 0, 0, 0],
+        let (got, saw_incr) = dnd_convert(
+            &mut bed,
+            w,
+            b"text/uri-list",
+            b"_XWLBRIDGE_TEST_DND",
+            drop_time,
         );
-        bed.client
-            .send_event(false, bed.state.dnd_window, EventMask::NO_EVENT, ev)
-            .unwrap();
+        assert_eq!(got, payload);
+        assert!(!saw_incr);
+        x_finished(&bed, w, true, b"XdndActionCopy");
         bed.settle();
         let books = bed.mutter.books();
         assert_eq!(books.offer_destroys, vec![offer]);
-        assert!(books.offer_finishes.is_empty(), "the drop failed");
+        assert_eq!(books.offer_finishes, vec![offer]);
         assert!(books.live_offers.is_empty());
         assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
