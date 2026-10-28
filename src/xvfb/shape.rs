@@ -176,6 +176,71 @@ impl Region {
     }
 }
 
+/// The effective input region of a shown window in content (pixmap)
+/// coordinates: the intersection of its bounding and input shapes, each of
+/// which also limits input. A missing shape is no limit, so `None` means the
+/// whole window takes input and an empty region means none of it does.
+pub fn effective_input(bounding: Option<&Region>, input: Option<&Region>) -> Option<Region> {
+    match (bounding, input) {
+        (None, None) => None,
+        (Some(b), None) => Some(b.clone()),
+        (None, Some(i)) => Some(i.clone()),
+        (Some(b), Some(i)) => Some(b.intersects(i)),
+    }
+}
+
+/// Whether a press at the content-local logical point `point` reaches the
+/// client: the effective input region's outward logical cover contains it
+/// (the same rounding Xwayland uses for a window's input region).
+pub fn input_allows(input: Option<&Region>, scale: i32, point: (f64, f64)) -> bool {
+    let x = point.0.floor() as i32;
+    let y = point.1.floor() as i32;
+    input.is_none_or(|r| r.to_logical_outward(scale.max(1)).contains(x, y))
+}
+
+/// The frame's own band around `content` in a `surface` box, all in logical
+/// surface coordinates: the header and the resize margins that take input
+/// even when the client's shape does not cover them.
+fn frame_band(content_origin: (i32, i32), content: (i32, i32), surface: (i32, i32)) -> Region {
+    let (sw, sh) = (surface.0.max(0), surface.1.max(0));
+    let x0 = content_origin.0.clamp(0, sw);
+    let y0 = content_origin.1.clamp(0, sh);
+    let x1 = content_origin.0.saturating_add(content.0).clamp(0, sw);
+    let y1 = content_origin.1.saturating_add(content.1).clamp(0, sh);
+    Region::from_rects([
+        Rect::new(0, 0, sw, y0),
+        Rect::new(0, y1, sw, sh - y1),
+        Rect::new(0, y0, x0, y1 - y0),
+        Rect::new(x1, y0, sw - x1, y1 - y0),
+    ])
+}
+
+/// A framed content surface's input region in surface-local logical
+/// coordinates: the frame's own band (`frame_band`) plus the bounding shape
+/// at the content origin. As mutter's decorated rule, the client's input shape
+/// does not narrow the surface; a press in its holes is filtered before the
+/// XTest press instead.
+pub fn framed_surface_input(
+    bounding: Option<&Region>,
+    scale: i32,
+    content_origin: (i32, i32),
+    content: (i32, i32),
+    surface: (i32, i32),
+) -> Region {
+    if surface.0 <= 0 || surface.1 <= 0 {
+        return Region::default();
+    }
+    if bounding.is_none() {
+        return Region::from_rects([Rect::new(0, 0, surface.0, surface.1)]);
+    }
+    let band = frame_band(content_origin, content, surface);
+    let content = bounding
+        .expect("checked above")
+        .to_logical_outward(scale.max(1))
+        .translate(content_origin.0, content_origin.1);
+    band.union(&content)
+}
+
 fn rows_of(rects: &[Rect]) -> Vec<Vec<(i32, i32)>> {
     let bottom = rects.iter().map(|r| r.bottom()).max().unwrap_or(0);
     if bottom <= 0 {
@@ -504,6 +569,102 @@ mod tests {
                 assert_eq!(px(0, 1)[3], 3);
             }
         }
+    }
+
+    #[test]
+    fn the_effective_input_is_bounding_intersected_with_input() {
+        let full = Region::from_rects([Rect::new(0, 0, 10, 10)]);
+        let bounding = Region::from_rects([Rect::new(2, 2, 6, 6)]);
+        let input = Region::from_rects([Rect::new(1, 1, 4, 4)]);
+        assert_eq!(
+            effective_input(None, None),
+            None,
+            "neither shape limits input"
+        );
+        assert_eq!(
+            effective_input(Some(&bounding), None),
+            Some(bounding.clone()),
+            "the bounding shape alone limits input"
+        );
+        assert_eq!(
+            effective_input(None, Some(&input)),
+            Some(input.clone()),
+            "the input shape alone limits input"
+        );
+        assert_eq!(
+            effective_input(Some(&bounding), Some(&input))
+                .expect("both shapes")
+                .rects(),
+            &[Rect::new(2, 2, 3, 3)],
+            "both shapes intersect"
+        );
+        let empty = Region::default();
+        assert_eq!(
+            effective_input(Some(&bounding), Some(&empty)),
+            Some(empty),
+            "an empty input shape makes the window click-through"
+        );
+        assert_eq!(
+            effective_input(Some(&bounding), Some(&full)),
+            Some(bounding),
+            "an input shape equal to the window does not narrow the bounding shape"
+        );
+    }
+
+    #[test]
+    fn a_framed_surface_keeps_its_band_and_the_translated_bounding_shape() {
+        let bounding = Region::from_rects([Rect::new(1, 1, 4, 4)]);
+        let region = framed_surface_input(Some(&bounding), 2, (5, 7), (20, 10), (30, 24));
+        for p in [(0, 0), (29, 23), (0, 10), (29, 10), (5, 7), (7, 9)] {
+            assert!(region.contains(p.0, p.1), "{p:?} is in the band or shape");
+        }
+        assert!(
+            !region.contains(8, 7),
+            "a hole in the client's bounding shape takes no input"
+        );
+        assert!(
+            !region.contains(5, 10),
+            "the shape stops where the bounding rectangle does"
+        );
+        let full = framed_surface_input(None, 2, (5, 7), (20, 10), (30, 24));
+        assert!(full.covers(30, 24), "no shape means the whole surface");
+    }
+
+    #[test]
+    fn odd_input_coordinates_round_outward_at_scale_1_and_2() {
+        let r = Region::from_rects([Rect::new(1, 3, 4, 5)]);
+        assert_eq!(
+            r.to_logical_outward(1).rects(),
+            &[Rect::new(1, 3, 4, 5)],
+            "S = 1 keeps the X coordinates"
+        );
+        assert_eq!(
+            r.to_logical_outward(2).rects(),
+            &[Rect::new(0, 1, 3, 3)],
+            "S = 2 floors the origin and ceils the far edge"
+        );
+        let framed = framed_surface_input(Some(&r), 2, (5, 7), (20, 10), (30, 24));
+        assert!(
+            framed.contains(5, 8) && framed.contains(7, 10),
+            "the scaled shape is placed at the content origin"
+        );
+        assert!(!framed.contains(8, 8), "and keeps its scaled size");
+    }
+
+    #[test]
+    fn the_press_filter_uses_the_effective_region_at_the_pointer_scale() {
+        let hole = Region::from_rects([Rect::new(0, 0, 2, 2), Rect::new(4, 0, 2, 2)]);
+        assert!(
+            input_allows(None, 1, (100.0, 100.0)),
+            "no shape takes every press"
+        );
+        assert!(input_allows(Some(&hole), 1, (1.9, 1.9)));
+        assert!(!input_allows(Some(&hole), 1, (2.0, 1.0)), "a hole");
+        assert!(
+            input_allows(Some(&hole), 2, (2.5, 0.5)),
+            "S = 2's outward cover keeps the right half"
+        );
+        assert!(!input_allows(Some(&hole), 2, (1.5, 0.5)), "S = 2's hole");
     }
 
     #[test]

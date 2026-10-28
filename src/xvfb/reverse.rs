@@ -456,6 +456,47 @@ fn surface_logical(viewport: bool, w: i32, h: i32, scale: u32) -> (i32, i32) {
     }
 }
 
+/// The content surface's input region from a shown window's shapes, in
+/// surface-local logical coordinates. `shape` is the bounding shape and
+/// `input` the effective one (bounding ∩ input, see
+/// [`shape::effective_input`]), both in content X pixels.
+///
+/// Unframed toplevels and popups use the effective region (an empty one is
+/// click-through); a tooltip or notification without a declared input shape
+/// keeps its empty region. A framed window keeps its own band (header and
+/// resize margins) plus the bounding shape at the content origin, as mutter's
+/// decorated rule; its client input holes are filtered before the XTest press
+/// (`State::press_reaches_x`).
+#[allow(clippy::too_many_arguments)]
+fn shown_input_region(
+    shape: Option<&shape::Region>,
+    input: Option<&shape::Region>,
+    input_shaped: bool,
+    auto_empty: bool,
+    frame: decor::FrameGeom,
+    content: (u16, u16),
+    scale: u32,
+    viewport: bool,
+) -> Option<shape::Region> {
+    let s = i32::try_from(scale).unwrap_or(1).max(1);
+    if auto_empty && !input_shaped {
+        return Some(shape::Region::default());
+    }
+    if frame.is_framed() {
+        let (sx, sy) = surface_x(frame, content, scale);
+        let surface = surface_logical(viewport, i32::from(sx), i32::from(sy), scale);
+        let content = surface_logical(viewport, i32::from(content.0), i32::from(content.1), scale);
+        return Some(shape::framed_surface_input(
+            shape,
+            s,
+            frame.content_origin(),
+            content,
+            surface,
+        ));
+    }
+    input.map(|r| r.to_logical_outward(s))
+}
+
 /// The window geometry to send with a parent commit whose buffer makes the
 /// surface `size` (logical, [`surface_logical`]), given the geometry `sent`
 /// last: the whole surface, unless that is what was sent last.
@@ -1738,6 +1779,14 @@ struct Shown {
     /// the shape covers the whole client area, which mutter treats as
     /// unshaped).
     shape: Option<shape::Region>,
+    /// The effective input shape (bounding ∩ input, content coordinates);
+    /// `None` when neither shape limits input.
+    input: Option<shape::Region>,
+    /// The client declared an input shape that limits input (not the whole
+    /// window). A tooltip/notification without one keeps its empty region.
+    input_shaped: bool,
+    /// A tooltip or notification popup: empty input unless it declares one.
+    auto_empty: bool,
     damage: u32,
     pixmap: Option<u32>,
     surface: wl_surface::WlSurface,
@@ -3835,6 +3884,80 @@ impl State {
         }
     }
 
+    /// The window's declared input shape in content (pixmap) coordinates, or
+    /// `None` when it does not limit input (not set, or one rectangle equal
+    /// to the window). The X server reports it relative to the window origin,
+    /// so it is translated by `+border` and clipped like the bounding shape.
+    fn window_input_shape(
+        &self,
+        w: Window,
+        outer: (u16, u16),
+        border: u16,
+    ) -> Option<shape::Region> {
+        if !self.shape {
+            return None;
+        }
+        match shape::get_rectangles(&self.x, w, xshape::SK::INPUT) {
+            Ok(r) => {
+                let r = r
+                    .translate(i32::from(border), i32::from(border))
+                    .clip(i32::from(outer.0), i32::from(outer.1));
+                (!r.covers(i32::from(outer.0), i32::from(outer.1))).then_some(r)
+            }
+            Err(e) => {
+                crate::vlog!("-showwindows: can't read {w:#x}'s input rectangles: {e}");
+                None
+            }
+        }
+    }
+
+    /// Re-reads `w`'s input shape and gives its content surface the matching
+    /// input region. A surface that already has a frame commits the change at
+    /// once, as Xwayland does; otherwise the first frame carries it.
+    fn refresh_input_region(&mut self, w: Window, qh: &QueueHandle<State>) {
+        let Some((ow, oh, border, scale)) = self
+            .windows
+            .get(&w)
+            .map(|s| (s.width, s.height, s.border, self.scale()))
+        else {
+            return;
+        };
+        let declared = self.window_input_shape(w, (ow, oh), border);
+        let compositor = self.compositor.clone();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        s.input = shape::effective_input(s.shape.as_ref(), declared.as_ref());
+        s.input_shaped = declared.is_some();
+        let region = shown_input_region(
+            s.shape.as_ref(),
+            s.input.as_ref(),
+            s.input_shaped,
+            s.auto_empty,
+            s.frame,
+            (s.width, s.height),
+            scale,
+            s.viewport.is_some(),
+        );
+        let Some(compositor) = compositor.as_ref() else {
+            return;
+        };
+        match region {
+            None => s.surface.set_input_region(None),
+            Some(region) => {
+                let wl_region = compositor.create_region(qh, ());
+                for r in region.rects() {
+                    wl_region.add(r.x, r.y, r.w, r.h);
+                }
+                s.surface.set_input_region(Some(&wl_region));
+                wl_region.destroy();
+            }
+        }
+        if s.frames > 0 {
+            s.surface.commit();
+        }
+    }
+
     /// Query rather than use a ConfigureNotify that may still be queued (for
     /// example, the parent's position just after maximising).
     fn shown_origin(&self, w: Window) -> Result<(i32, i32), AnyError> {
@@ -4100,6 +4223,9 @@ impl State {
             above: None,
             depth,
             shape,
+            input: None,
+            input_shaped: false,
+            auto_empty: false,
             damage: dmg,
             pixmap: None,
             surface,
@@ -4163,6 +4289,7 @@ impl State {
             sync.geo.track(w, r);
         }
         self.windows.insert(w, shown);
+        self.refresh_input_region(w, qh);
         self.client_list.shown(w);
         self.publish_client_list();
         self.note_grab_verdict(w);
@@ -4597,6 +4724,9 @@ impl State {
                 above: None,
                 depth,
                 shape,
+                input: None,
+                input_shaped: false,
+                auto_empty: kind == "tooltip" || kind == "notification",
                 damage: dmg,
                 pixmap: None,
                 surface,
@@ -4661,6 +4791,7 @@ impl State {
                 },
             },
         );
+        self.refresh_input_region(w, qh);
         self.popups.push(w);
         // it is on top on the X screen too, where the reverse pointer goes
         let _ = self
@@ -5046,9 +5177,6 @@ impl State {
             // animating its outline, a client clearing its shape): re-read
             // it, re-mask the whole frame (a format change reallocs)
             Event::ShapeNotify(e) => {
-                if e.shape_kind != xshape::SK::BOUNDING {
-                    return;
-                }
                 let Some((ow, oh, border)) = self
                     .windows
                     .get(&e.affected_window)
@@ -5056,17 +5184,25 @@ impl State {
                 else {
                     return;
                 };
-                let region = self.window_shape(e.affected_window, (ow, oh), border);
-                let Some(s) = self.windows.get_mut(&e.affected_window) else {
-                    return;
-                };
-                if s.shape == region {
-                    return;
+                match e.shape_kind {
+                    xshape::SK::BOUNDING => {
+                        let region = self.window_shape(e.affected_window, (ow, oh), border);
+                        let Some(s) = self.windows.get_mut(&e.affected_window) else {
+                            return;
+                        };
+                        if s.shape == region {
+                            return;
+                        }
+                        s.shape = region;
+                        s.dirty = true;
+                        s.damage_rects.clear();
+                        // the effective input is bounding ∩ input too
+                        self.refresh_input_region(e.affected_window, qh);
+                        self.paint(e.affected_window);
+                    }
+                    xshape::SK::INPUT => self.refresh_input_region(e.affected_window, qh),
+                    _ => {}
                 }
-                s.shape = region;
-                s.dirty = true;
-                s.damage_rects.clear();
-                self.paint(e.affected_window);
             }
             Event::DamageNotify(e) => {
                 let rects = super::take_damage(&self.x, e.damage);
@@ -6716,6 +6852,33 @@ impl State {
         self.last_pos = None;
     }
 
+    /// Whether a press at the pointer's content-local logical position lies
+    /// in the window's input region. A framed window's own band (header and
+    /// resize margins) always takes the press; a hole in the client's input
+    /// shape inside the content does not, as under Xwayland's decorated rule.
+    fn press_reaches_x(&self) -> bool {
+        let Some(w) = self.pointer_on else {
+            return true;
+        };
+        let Some(s) = self.windows.get(&w) else {
+            return true;
+        };
+        let Some(p) = self.pointer_s else {
+            return true;
+        };
+        let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+        if shape::input_allows(s.input.as_ref(), scale, p) {
+            return true;
+        }
+        if s.frame.is_framed() {
+            let (cw, ch) = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
+            let x = p.0.floor() as i32;
+            let y = p.1.floor() as i32;
+            return x < 0 || y < 0 || x >= i32::from(cw) || y >= i32::from(ch);
+        }
+        false
+    }
+
     fn button(&mut self, button: u32, pressed: bool) {
         self.kbd_state.clear_held();
         let Some(b) = injectable_button(button) else {
@@ -6732,6 +6895,17 @@ impl State {
         } else {
             BUTTON_RELEASE
         };
+        if !pressed && !self.buttons_down.contains(&b) {
+            // its press was a shape hole and never reached X
+            return;
+        }
+        if pressed && !self.press_reaches_x() {
+            crate::vlog!(
+                "-showwindows: press on {:?} is in an input-shape hole: not injected",
+                self.pointer_on
+            );
+            return;
+        }
         let was_held = !self.buttons_down.is_empty();
         if pressed {
             self.buttons_down.push(b);
@@ -8590,6 +8764,9 @@ impl State {
                 above: None,
                 depth: 24,
                 shape: None,
+                input: None,
+                input_shaped: false,
+                auto_empty: false,
                 damage: 0,
                 pixmap: None,
                 surface,
