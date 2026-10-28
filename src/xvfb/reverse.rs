@@ -88,6 +88,8 @@ use x11rb::protocol::{Event, composite, damage, shm, xtest};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
+use commithold::CommitHold;
+
 use super::decor;
 #[cfg(feature = "gnome")]
 use super::decor_settings;
@@ -106,6 +108,8 @@ use crate::util::wire;
 mod clientmsg;
 // when a shown toplevel acks the compositor's configure,
 mod configack;
+// when a shown window's content may commit after a configure,
+mod commithold;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
 // what clients ask of the window manager (RECORD's facts),
@@ -1175,13 +1179,21 @@ fn send_tag(
 /// idempotent; it is not waited for (an error, such as a window already gone,
 /// comes to the event loop), and it is flushed at once, as the client is
 /// starting up.
-fn adopt_at_create(
-    x: &RustConnection,
-    w: Window,
-    pointer: u16,
-) -> Result<(), x11rb::errors::ConnectionError> {
+fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<u32, AnyError> {
+    // from the window's creation on: a client that draws before it maps (its
+    // backing store, its first frame) is seen, not missed by a Damage made
+    // at show
+    let dmg = watch_damage(x, w)?;
     drop(x.xinput_xi_set_client_pointer(w, pointer)?);
-    x.flush()
+    x.flush()?;
+    Ok(dmg)
+}
+
+/// Creates `w`'s DAMAGE object now, before it is shown: its id.
+fn watch_damage(x: &RustConnection, w: Window) -> Result<u32, AnyError> {
+    let dmg = x.generate_id()?;
+    damage::create(x, dmg, w, damage::ReportLevel::NON_EMPTY)?;
+    Ok(dmg)
 }
 
 /// Runs the reverse direction on its own thread (own X and Wayland
@@ -1642,6 +1654,14 @@ fn destroy_present(p: Present) {
     }
 }
 
+/// A DAMAGE object made when a top-level is adopted at its CreateNotify, and
+/// whether the client drew into the window before it was mapped: that draw
+/// must not leave the first commit waiting for damage that will not come.
+struct AdoptedDamage {
+    object: u32,
+    drawn: bool,
+}
+
 struct Shown {
     /// Where pointer positions on the surface map from (root = this +
     /// surface-local): the outer position as the X server has it, held
@@ -1769,6 +1789,9 @@ struct Shown {
     /// The configure it has not acked yet (`configack`): a toplevel's ack
     /// goes with the commit that answers it.
     ack: configack::ConfigureAck,
+    /// The bounded wait for the client to draw after a size/state configure
+    /// (and, for a new window, for its first damage since the map).
+    commit_hold: CommitHold,
 }
 
 impl Shown {
@@ -2321,6 +2344,11 @@ struct State {
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
+    /// DAMAGE objects made at a top-level's CreateNotify, before it is
+    /// shown: no early damage is missed (`adopt_at_create`).
+    adopted_damage: HashMap<Window, AdoptedDamage>,
+    /// The clock the commit holds read: real time, or a fake in tests.
+    commit_clock: fn() -> Instant,
     /// Shown popups, oldest first (the last is the topmost).
     popups: Vec<Window>,
     /// Override-redirect windows the compositor dismissed: not shown again
@@ -2626,6 +2654,8 @@ fn new_state(
         tags: None,
         display,
         windows: HashMap::new(),
+        adopted_damage: HashMap::new(),
+        commit_clock: Instant::now,
         popups: Vec::new(),
         dismissed: Vec::new(),
         rehome: surfaces::Rehome::default(),
@@ -2957,7 +2987,12 @@ fn run(
                 revents: 0,
             },
         ];
-        let timeout = state.sync_timeout_ms().unwrap_or(1000);
+        let timeout = state
+            .sync_timeout_ms()
+            .into_iter()
+            .chain(state.commit_timeout_ms())
+            .min()
+            .unwrap_or(1000);
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         facts_due = n > 0 && pfds[4].revents != 0;
         if n > 0 && pfds[1].revents != 0 {
@@ -3603,22 +3638,27 @@ impl State {
     }
 
     /// The X-side part of showing `w`: its geometry, a DAMAGE object, and
-    /// property changes. `(x, y, width, height, depth, damage, border)`.
+    /// property changes. `(x, y, width, height, depth, damage, border,
+    /// drawn_before_show)`.
     #[allow(clippy::type_complexity)]
-    fn watch(&mut self, w: Window) -> Result<(i16, i16, u16, u16, u8, u32, u16), AnyError> {
+    fn watch(&mut self, w: Window) -> Result<(i16, i16, u16, u16, u8, u32, u16, bool), AnyError> {
         let g = self.x.get_geometry(w)?.reply()?;
         let (width, height) = (g.width + 2 * g.border_width, g.height + 2 * g.border_width);
         if frame_bytes(width, height).is_none() {
             return Err(format!("{width}x{height} is too big to show").into());
         }
-        let dmg = self.x.generate_id()?;
-        damage::create(&self.x, dmg, w, damage::ReportLevel::NON_EMPTY)?;
+        // made at CreateNotify when the window was adopted; a window that
+        // was up before the bridge saw no CreateNotify makes it now
+        let (dmg, drawn) = match self.adopted_damage.remove(&w) {
+            Some(a) => (a.object, a.drawn),
+            None => (watch_damage(&self.x, w)?, false),
+        };
         self.x.change_window_attributes(
             w,
             &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE),
         )?;
-        Ok((g.x, g.y, width, height, g.depth, dmg, g.border_width))
+        Ok((g.x, g.y, width, height, g.depth, dmg, g.border_width, drawn))
     }
 
     /// Query rather than use a ConfigureNotify that may still be queued (for
@@ -3655,7 +3695,7 @@ impl State {
     }
 
     fn show(&mut self, w: Window, qh: &QueueHandle<State>) -> Result<(), AnyError> {
-        let (mut x, mut y, width, height, depth, dmg, border) = self.watch(w)?;
+        let (mut x, mut y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
         // where the client asked for it, before it is fitted on the screen
         let asked = (i32::from(x), i32::from(y));
         // Pointer input can only reach the part of the window on the screen:
@@ -3867,6 +3907,7 @@ impl State {
                 String::new()
             },
         );
+        let commit_now = (self.commit_clock)();
         let client = self.client_of(w);
         let csd = if frame.is_framed() {
             None
@@ -3925,6 +3966,14 @@ impl State {
             may_grab_keyboard: None,
             scales,
             ack: configack::ConfigureAck::default(),
+            commit_hold: {
+                let mut h = CommitHold::default();
+                h.hold((width, height), commit_now, true);
+                if drawn {
+                    h.damaged();
+                }
+                h
+            },
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -4277,7 +4326,7 @@ impl State {
             );
             return Ok(());
         };
-        let (x, y, width, height, depth, dmg, border) = self.watch(w)?;
+        let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
         let p = self.windows.get(&parent).expect("found above");
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
@@ -4354,6 +4403,7 @@ impl State {
             height
         );
         let scales = self.next_scales();
+        let commit_now = (self.commit_clock)();
         self.windows.insert(
             w,
             Shown {
@@ -4417,6 +4467,14 @@ impl State {
                 may_grab_keyboard: None,
                 scales,
                 ack: configack::ConfigureAck::default(),
+                commit_hold: {
+                    let mut h = CommitHold::default();
+                    h.hold((width, height), commit_now, true);
+                    if drawn {
+                        h.damaged();
+                    }
+                    h
+                },
             },
         );
         self.popups.push(w);
@@ -4583,13 +4641,30 @@ impl State {
                 );
             }
             // A new top-level window: give its client the reverse master now,
-            // before the window is mapped (see `adopt_at_create`)
-            Event::CreateNotify(e) if e.parent == self.root && !e.override_redirect => {
-                if let Err(err) = adopt_at_create(&self.x, e.window, self.devs.pointer) {
-                    crate::vlog!(
-                        "-showwindows: can't give {:#x}'s client the reverse pointer: {err}",
+            // before the window is mapped (see `adopt_at_create`), and watch
+            // it with DAMAGE from now so no early draw is missed. An
+            // override-redirect window gets the DAMAGE (its popup is made
+            // later), not the reverse master.
+            Event::CreateNotify(e) if e.parent == self.root => {
+                let watched = if e.override_redirect {
+                    watch_damage(&self.x, e.window)
+                } else {
+                    adopt_at_create(&self.x, e.window, self.devs.pointer)
+                };
+                match watched {
+                    Ok(object) => {
+                        self.adopted_damage.insert(
+                            e.window,
+                            AdoptedDamage {
+                                object,
+                                drawn: false,
+                            },
+                        );
+                    }
+                    Err(err) => crate::vlog!(
+                        "-showwindows: can't watch {:#x} from its CreateNotify: {err}",
                         e.window
-                    );
+                    ),
                 }
             }
             Event::MapNotify(e) if e.event == self.root => {
@@ -4613,9 +4688,17 @@ impl State {
             }
             Event::DestroyNotify(e) => {
                 self.dismissed.retain(|d| *d != e.window);
+                if let Some(a) = self.adopted_damage.remove(&e.window) {
+                    super::destroy_damage(&self.x, a.object);
+                }
                 self.hide(e.window, qh)
             }
-            Event::ReparentNotify(e) if e.parent != self.root => self.hide(e.window, qh),
+            Event::ReparentNotify(e) if e.parent != self.root => {
+                if let Some(a) = self.adopted_damage.remove(&e.window) {
+                    super::destroy_damage(&self.x, a.object);
+                }
+                self.hide(e.window, qh)
+            }
             // the X screen itself was resized (xrandr, a VNC client's size):
             // the pointer reaches the new size, and the sync checks the
             // desktop's layout against it
@@ -4698,6 +4781,7 @@ impl State {
                     .as_ref()
                     .and_then(|sync| sync.geo.desk(e.window).map(|d| sync.geo.space().to_x(d)));
                 let mut restacked = false;
+                let hold_now = (self.commit_clock)();
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     // X's answer to a resize the compositor asked for: the
                     // commit below may ack that configure (configack.rs)
@@ -4745,10 +4829,17 @@ impl State {
                             let _ = self.x.free_pixmap(p);
                         }
                         s.dirty = true;
+                        // The pixmap's new area may not be drawn yet (black
+                        // for a background-None client): do not paint now.
+                        // The content commits once the client has damaged
+                        // the window since (bounded, `commithold`); a
+                        // client's own resize has no compositor configure
+                        // before it, so its hold starts here.
+                        let first = s.frames == 0;
+                        s.commit_hold.x_configured((w, h), hold_now, first);
                         // before the commit of the new size (a popup's, or
                         // its parent's) that mutter would check
                         self.keep_popups_on(e.window, qh);
-                        self.paint(e.window);
                     }
                 }
                 self.sync_x_configured(&e, seq, restacked);
@@ -4768,8 +4859,13 @@ impl State {
                 {
                     self.screen_dirty();
                 } else if let Some(s) = self.windows.get_mut(&e.drawable) {
+                    s.commit_hold.damaged();
                     s.dirty = true;
                     self.paint(e.drawable);
+                } else if let Some(a) = self.adopted_damage.get_mut(&e.drawable) {
+                    // drew before it was mapped: its first frame need not
+                    // wait for a damage that may never come
+                    a.drawn = true;
                 }
             }
             ev @ Event::PropertyNotify(_) => self.property_notify(ev, qh),
@@ -5188,6 +5284,20 @@ impl State {
             let (sx, sy, sw, sh) = old_frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
             let (cx, cy, cw, ch) = want_frame.content_rect(sx, sy, sw, sh);
             sync.geo.reframe_desk(w, Rect::new(cx, cy, cw, ch));
+        }
+        // A size or state came: its content commits wait for X to have the
+        // size the configure asked for and for the client to draw since
+        // (bounded, `commithold`). Without this the next commit could carry
+        // the old X size in the new frame: a rectangle neither the old nor
+        // the new one. S8 replaces the bounded wait for a client with a sync
+        // counter with the counter's alarm.
+        let resized = self.windows.get(&w).is_some_and(|s| s.resized.is_some());
+        if changed || old_frame != want_frame || resized {
+            let now = (self.commit_clock)();
+            if let Some(s) = self.windows.get_mut(&w) {
+                let first = s.frames == 0;
+                s.commit_hold.hold(s.x_size(), now, first);
+            }
         }
         // A maximise/restore (or fullscreen) transition: the compositor has
         // just configured X to its new rectangle, so for a moment the
@@ -7005,6 +7115,20 @@ impl State {
         }
     }
 
+    /// How long the main loop may sleep before a commit hold's bound passes:
+    /// a client that never draws still gets its frame (at most 100 ms after
+    /// a configure, or 250 ms for a new window's first frame).
+    fn commit_timeout_ms(&self) -> Option<i32> {
+        let now = (self.commit_clock)();
+        let us = self
+            .windows
+            .values()
+            .filter_map(|s| s.commit_hold.remaining(now))
+            .min()?
+            .as_micros();
+        Some(us.div_ceil(1000).min(1000) as i32)
+    }
+
     /// How long the main loop may sleep before a paced MoveResize is due.
     fn sync_timeout_ms(&self) -> Option<i32> {
         let now = Instant::now();
@@ -8160,6 +8284,7 @@ impl State {
                 may_grab_keyboard: None,
                 scales,
                 ack: configack::ConfigureAck::default(),
+                commit_hold: CommitHold::default(),
             },
         );
         Ok(())
@@ -8213,7 +8338,7 @@ impl State {
             .as_ref()
             .and_then(|c| c.formats.get(&visual).copied())
             .ok_or("no picture format")?;
-        let (mut x, mut y, mut width, mut height, depth, damage, _) = self.watch(w)?;
+        let (mut x, mut y, mut width, mut height, depth, damage, _, _) = self.watch(w)?;
         if !override_redirect {
             // no window manager keeps a managed window on the screen: one
             // bigger than the screen (OBS asks for 1280x960 on 1280x720) or

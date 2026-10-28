@@ -31,7 +31,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 #[cfg(feature = "gnome")]
 use super::Sync;
-use super::{Pinger, Role, State, TopStates, create_master, new_state, surfaces};
+use super::{Configured, Pinger, Role, State, TopStates, create_master, new_state, surfaces};
 
 /// What kind of object a number is, as far as the fake needs to know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -907,7 +907,18 @@ impl Bed {
 
     /// The window has painted its first frame (a popup's parent must have one).
     pub(super) fn painted(&mut self, w: Window) {
-        self.state.windows.get_mut(&w).expect("shown").frames = 1;
+        let s = self.state.windows.get_mut(&w).expect("shown");
+        s.frames = 1;
+        s.commit_hold.clear();
+    }
+
+    /// The client drew `w` (`DamageNotify` on its DAMAGE object), as the X
+    /// server reports it: the content may commit once its size is right.
+    pub(super) fn damaged(&mut self, w: Window) {
+        if let Some(s) = self.state.windows.get_mut(&w) {
+            s.commit_hold.damaged();
+            s.dirty = true;
+        }
     }
 
     /// The window `w` is shown on: its popup parent, or None for a toplevel; panics if it is not shown.
@@ -944,8 +955,30 @@ impl Bed {
 
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
     use surfaces::SURFACE_ID_FLOOR;
     use wayland_client::Proxy as _;
+
+    thread_local! {
+        static FAKE_MS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// A clock the commit holds read, advanced by [`advance`].
+    fn fake_clock() -> Instant {
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_millis(FAKE_MS.with(Cell::get))
+    }
+
+    fn advance(ms: u64) {
+        FAKE_MS.with(|c| c.set(c.get() + ms));
+    }
+
+    fn use_fake_clock(bed: &mut Bed) {
+        bed.state.commit_clock = fake_clock;
+    }
 
     macro_rules! bed {
         ($mutter:expr, $waiting:expr) => {
@@ -1116,6 +1149,388 @@ mod tests {
     }
 
     #[test]
+    fn a_new_windows_first_commit_waits_for_its_first_damage() {
+        // ux/commit-hold: a new window used to commit its black, not yet
+        // drawn pixmap; its first commit waits for damage since the map, or
+        // for the 250 ms bound.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        // CreateNotify (and its DAMAGE) first, then the agent's redirect,
+        // then the map: the redirect must not look like the first draw
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        redirect(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        assert!(
+            !bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface && c.buffer.is_some()),
+            "a first frame before the client drew"
+        );
+        advance(249);
+        bed.settle();
+        assert!(
+            !bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface && c.buffer.is_some()),
+            "no first frame before the 250 ms bound"
+        );
+        advance(1);
+        bed.settle();
+        assert!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface && c.buffer.is_some()),
+            "the first frame is due at the bound even without a damage"
+        );
+        // a second new window: its first damage lets the first frame go at once
+        let w2 = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w2,
+                bed.root,
+                260,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        redirect(&bed, w2);
+        bed.client.map_window(w2).unwrap();
+        bed.settle();
+        let surface2 = bed.state.windows[&w2].surface.id().protocol_id();
+        assert!(
+            !bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface2 && c.buffer.is_some()),
+            "no first frame before the damage"
+        );
+        bed.damaged(w2);
+        bed.settle();
+        assert!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface2 && c.buffer.is_some()),
+            "the client drew: the first frame goes"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_draw_before_a_new_windows_map_releases_its_first_commit() {
+        // ux/commit-hold: the DAMAGE made at CreateNotify sees a client's
+        // draw before the map; that draw is the first frame, and the first
+        // commit must not wait 250 ms for another one.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        let object = bed.state.adopted_damage[&w].object;
+        let drawn = x11rb::protocol::damage::NotifyEvent {
+            response_type: 0,
+            level: x11rb::protocol::damage::ReportLevel::NON_EMPTY,
+            sequence: 0,
+            drawable: w,
+            damage: object,
+            timestamp: 0,
+            area: x11rb::protocol::xproto::Rectangle::default(),
+            geometry: x11rb::protocol::xproto::Rectangle {
+                x: 0,
+                y: 0,
+                width: 220,
+                height: 140,
+            },
+        };
+        bed.state
+            .x_event(x11rb::protocol::Event::DamageNotify(drawn), 0, &bed.qh);
+        assert!(bed.state.adopted_damage[&w].drawn, "the early draw");
+        redirect(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        assert!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == surface && c.buffer.is_some()),
+            "the first frame waited after the client had already drawn"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_content_commit_on_a_configure_notify_without_damage_since() {
+        // ux/commit-hold: X's ConfigureNotify alone painted the pixmap's new,
+        // still black area. The commit waits for a damage after it.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let before = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.buffer.is_some())
+            .count();
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().width(400).height(300))
+            .unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .filter(|c| c.surface == surface && c.buffer.is_some())
+                .count(),
+            before,
+            "a content commit on the ConfigureNotify alone"
+        );
+        bed.damaged(w);
+        bed.settle();
+        let last = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .rev()
+            .find(|c| c.surface == surface && c.buffer.is_some())
+            .cloned()
+            .expect("the commit after the damage");
+        assert_eq!(last.buffer, Some((400, 300)), "the drawn new size");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_resize_hold_ends_at_a_hundred_milliseconds_and_commits() {
+        // ux/commit-hold: the bounded wait. A client that never draws gets
+        // its frame 100 ms after the configure, not never and not later.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let before = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.buffer.is_some())
+            .count();
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().width(400).height(300))
+            .unwrap();
+        bed.settle();
+        advance(99);
+        bed.settle();
+        assert_eq!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .filter(|c| c.surface == surface && c.buffer.is_some())
+                .count(),
+            before,
+            "a commit before the 100 ms bound"
+        );
+        advance(1);
+        bed.settle();
+        let last = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .rev()
+            .find(|c| c.surface == surface && c.buffer.is_some())
+            .cloned()
+            .expect("the commit at the bound");
+        assert_eq!(last.buffer, Some((400, 300)), "what there is at the bound");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_state_configure_never_commits_the_old_size_in_the_new_frame() {
+        // ux/commit-hold defect 1: a maximise switched the frame while
+        // width/height were still the old X size. That commit's rectangle was
+        // neither the old framed surface nor the new content.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = shown_framed(&mut bed);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let old = {
+            let s = &bed.state.windows[&w];
+            let (sw, sh) = bed.state.surface_x(s.frame, (s.width, s.height));
+            (i32::from(sw), i32::from(sh))
+        };
+        let new = (1280, 688);
+        let states = TopStates {
+            maximized: true,
+            ..TopStates::default()
+        };
+        let c = Configured {
+            window: w,
+            size: new,
+            states,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        bed.state.configure_states(w, states, false, &bed.qh);
+        let before = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.buffer.is_some())
+            .count();
+        // X has not answered the configure yet: no commit, the old content in
+        // the new frame would be neither rectangle
+        bed.state.paint(w);
+        // the fake mutter reads the commit (if any) now, as the real one
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        assert_eq!(
+            bed.mutter
+                .books()
+                .commits
+                .iter()
+                .filter(|c| c.surface == surface && c.buffer.is_some())
+                .count(),
+            before,
+            "the old X size was committed in the maximised frame"
+        );
+        // X does the resize, then the client draws and the new frame commits
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let last = bed
+            .mutter
+            .books()
+            .commits
+            .iter()
+            .rev()
+            .find(|c| c.surface == surface && c.buffer.is_some())
+            .cloned()
+            .expect("the maximised frame");
+        assert_eq!(last.buffer, Some(new), "the maximised content");
+        assert_ne!(last.buffer, Some(old));
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_top_levels_damage_object_exists_from_its_create_notify() {
+        // ux/commit-hold defect 3: the DAMAGE was made only at show, so a
+        // draw between CreateNotify and MapNotify was missed.
+        let mut bed = bed!(true, []);
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        assert!(
+            bed.state.adopted_damage.contains_key(&id),
+            "no DAMAGE object at CreateNotify"
+        );
+        bed.client.destroy_window(id).unwrap();
+        bed.settle();
+        assert!(
+            !bed.state.adopted_damage.contains_key(&id),
+            "the DAMAGE of a window destroyed before it was shown was not freed"
+        );
+    }
+
+    #[test]
     fn a_popup_its_window_shrinks_away_from_goes_before_the_next_commit() {
         let mut bed = bed!(true, []);
         let w = bed.window((20, 20, 300, 200), false, &[]);
@@ -1208,6 +1623,10 @@ mod tests {
         // slot 1 is still held
         bed.resize(w, 600, 400);
         bed.settle();
+        // the client draws at the new size (the resize's ConfigureNotify
+        // alone does not commit, ux/commit-hold)
+        bed.damaged(w);
+        bed.settle();
         // the next frame is the one that would land in the grown pair while
         // the compositor still holds the old slot 1
         {
@@ -1245,6 +1664,20 @@ mod tests {
             );
         }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// Redirects `w` offscreen as the agent does, so an unframed window's
+    /// content can be named (`try_paint`).
+    fn redirect(bed: &Bed, w: Window) {
+        bed.client.sync().unwrap();
+        x11rb::protocol::composite::redirect_window(
+            &bed.state.x,
+            w,
+            x11rb::protocol::composite::Redirect::MANUAL,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
     }
 
     /// A framed window, shown and settled: its header is attached.
@@ -1457,6 +1890,10 @@ mod tests {
         bed.settle();
         let (_, lines) = crate::logcap::capture(|| {
             bed.ask_state(w, 0, vert, horz);
+            bed.settle();
+            // the client draws at the restored size: its frame (and header)
+            // commits once the X resize is done (ux/commit-hold)
+            bed.damaged(w);
             bed.settle();
         });
         assert!(!bed.state.windows[&w].maximized, "the window is restored");

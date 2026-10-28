@@ -883,6 +883,15 @@ impl State {
         if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
             return Ok(());
         }
+        // A size or state configure holds the content until X has the size it
+        // asked for and the client has drawn since (or the hold's bound
+        // passes): the old X size in the new frame is neither rectangle.
+        let now = (self.commit_clock)();
+        if let Some(s) = self.windows.get_mut(&w)
+            && s.commit_hold.blocked(now, (s.width, s.height))
+        {
+            return Ok(());
+        }
         let scale_now = self.scale();
         let realloc = self.windows.get(&w).is_some_and(|s| {
             let (sw, sh) = self.surface_x(s.frame, (s.width, s.height));

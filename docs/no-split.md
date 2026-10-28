@@ -198,6 +198,13 @@ a phantom header), and the restore configure is converted with the frame it is
 coming back to. The doctor prints the setting and the values in force;
 `-verbose` logs the reason for every window's frame decision.
 
+After a size or state configure, the content commit waits until the X window
+has the size the configure asked for and the client has drawn since (at most
+100 ms, after which what there is is committed). A new window's first frame
+waits for its first draw for at most 250 ms; a draw before its map counts, and
+its DAMAGE object is made when the window is created, not when it is shown. A
+ConfigureNotify alone never paints.
+
 Measured on GNOME 50.1 (headless bed, window sync on): xterm, GTK 3, GTK 4,
 Qt 5, Qt 6, Java/Swing, Tk, Motif (nedit), SDL 2, Wine and Chromium (800x450,
 so the measured +80,+40 move and +60,+40 resize fit the work area; a 900x600
