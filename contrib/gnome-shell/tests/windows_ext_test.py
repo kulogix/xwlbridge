@@ -293,6 +293,8 @@ def main():
     feats = ext.call('Features')[0]
     check('Features() lists move-resize, initial-position, initial-state, state',
           all(f in feats for f in ('move-resize', 'initial-position', 'initial-state', 'state')), feats)
+    check('Features() lists window-type and skip-taskbar (E2)',
+          all(f in feats for f in ('window-type', 'skip-taskbar')), feats)
     mons = ext.call('GetMonitors')[0]
     check('GetMonitors(): two virtual monitors, one primary', len(mons) == 2 and sum(1 for m in mons if m[4]) == 1, mons)
     print('     monitors:', mons)
@@ -431,11 +433,25 @@ def main():
     # state at manage), not racing the window's tag
     tag_s = 'xwlbridge:99:0x400004'
     ext.signals.clear()
-    ext.call('SetInitialState', '(sa{sv})', tag_s, {'above': GLib.Variant('b', True)})
+    # the main window keeps the keyboard while the panel maps (E2/BL-3)
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    ext.call('SetInitialState', '(sa{sv})', tag_s, {
+        'above': GLib.Variant('b', True),
+        'type': GLib.Variant('u', 1),            # UTILITY
+        'skip_taskbar': GLib.Variant('b', True),
+    })
     fs = Toplevel(wl, tag_s, size=(220, 160))
     pump(wl, 5, lambda: (s := state_of(ext, tag_s)) is not None and s['shown'])
     s = state_of(ext, tag_s)
     check('SetInitialState before the window: above at its first show', s is not None and s['above'], s)
+    # the type mutter would see for the X window: UTILITY (Meta.WindowType.UTILITY == 7)
+    check('SetInitialState{type: UTILITY}: the window is a UTILITY from its first show',
+          s is not None and s['type'] == 7, s)
+    check('SetInitialState{skip_taskbar: true}: hidden from the window list',
+          s is not None and s['skip_taskbar'] is True, s)
+    check('  ...and the palette did not take the keyboard', state_of(ext, tag_a)['focused'] and
+          not s['focused'], (state_of(ext, tag_a), s))
     # the state is applied at the first show; wait for that Changed itself (GetState can answer before the
     # idle that flushes it runs)
     pump(wl, 2, lambda: any(n == 'Changed' and a[0] == tag_s for n, a in ext.signals))
@@ -449,8 +465,23 @@ def main():
     ext.call('SetInitialState', '(sa{sv})', tag_s, {'above': GLib.Variant('b', False)})
     ok = pump(wl, 3, lambda: not state_of(ext, tag_s)['above'])
     check('SetInitialState on a shown window is applied at once', ok, state_of(ext, tag_s))
+    check('SetInitialState: an unknown type value is ignored',
+          ext.error('SetInitialState', '(sa{sv})', tag_s, {'type': GLib.Variant('u', 99)}) is None and
+          state_of(ext, tag_s)['type'] == 7, state_of(ext, tag_s))
     fs.destroy()
     pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_s for n, a_ in ext.signals))
+    ext.signals.clear()
+
+    # -- an unknown type value before the window leaves it NORMAL (0)
+    tag_u = 'xwlbridge:99:0x400005'
+    ext.call('SetInitialState', '(sa{sv})', tag_u, {'type': GLib.Variant('u', 99)})
+    u = Toplevel(wl, tag_u, size=(200, 150))
+    pump(wl, 4, lambda: (s := state_of(ext, tag_u)) is not None and s['shown'])
+    s = state_of(ext, tag_u)
+    check('SetInitialState{type: unknown} before the window: it stays NORMAL',
+          s is not None and s['type'] == 0 and s['skip_taskbar'] is False, s)
+    u.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_u for n, a_ in ext.signals))
     ext.signals.clear()
 
     # -- second window of ours: stacking

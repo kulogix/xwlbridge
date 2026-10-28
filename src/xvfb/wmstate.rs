@@ -57,6 +57,78 @@
 //!   opens normal-sized rather than larger than asked (one-axis maximise is
 //!   the window extension's, winstate audit W9c).
 
+/// The `_NET_WM_WINDOW_TYPE`s mutter knows (`MetaWindowType`, meta/window.h).
+/// The bridge reads the first one it knows from the property, as EWMH asks
+/// ("the Window Manager should use the first type it understands"), then
+/// applies mutter's recalculation from modality and a transient parent
+/// (`meta_window_x11_recalc_window_type`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Type {
+    #[default]
+    Normal,
+    Desktop,
+    Dock,
+    Dialog,
+    ModalDialog,
+    Toolbar,
+    Menu,
+    Utility,
+    Splashscreen,
+}
+
+/// mutter's X type recalculation (`meta_window_x11_recalc_window_type`,
+/// x11/window-x11.c): a modal window is a MODAL_DIALOG, and a window with a
+/// transient parent that declares no type is a DIALOG. `declared` is `None`
+/// when `_NET_WM_WINDOW_TYPE` names no type mutter knows.
+pub fn recalc_type(declared: Option<Type>, modal: bool, transient_for: bool) -> Type {
+    if modal {
+        Type::ModalDialog
+    } else if declared.is_none() && transient_for {
+        Type::Dialog
+    } else {
+        declared.unwrap_or(Type::Normal)
+    }
+}
+
+/// The type the extension's `SetInitialState` `type` key asks for: UTILITY,
+/// TOOLBAR and SPLASHSCREEN (1, 2, 3); 0 for NORMAL and everything else. A
+/// dialog is not sent: xdg_wm_dialog_v1 already makes a modal dialog modal on
+/// the desktop (the extension still accepts 4 DIALOG for other callers).
+pub fn initial_type(kind: Type) -> u32 {
+    match kind {
+        Type::Utility => 1,
+        Type::Toolbar => 2,
+        Type::Splashscreen => 3,
+        _ => 0,
+    }
+}
+
+/// The effective skip-taskbar and skip-pager of a window, as mutter keeps
+/// them (`core/window.c:5838-5878`): the client's hint, plus the skips its
+/// type forces. DESKTOP, DOCK, TOOLBAR, MENU, UTILITY and SPLASHSCREEN never
+/// appear in a taskbar or pager; a DIALOG (including a MODAL_DIALOG) skips the
+/// taskbar when it has a transient parent. The override types (dropdown
+/// menus, tooltips and the like) skip both in mutter, but a window of one is
+/// override-redirect and the bridge shows it as a popup, not a toplevel.
+pub fn skip_hints(
+    kind: Type,
+    transient_for: bool,
+    hint_taskbar: bool,
+    hint_pager: bool,
+) -> (bool, bool) {
+    let always = matches!(
+        kind,
+        Type::Desktop
+            | Type::Dock
+            | Type::Toolbar
+            | Type::Menu
+            | Type::Utility
+            | Type::Splashscreen
+    );
+    let dialog = matches!(kind, Type::Dialog | Type::ModalDialog) && transient_for;
+    (hint_taskbar || always || dialog, hint_pager || always)
+}
+
 /// The atoms of `_NET_WM_STATE` the window manager knows (mutter's
 /// `atomnames.h` has these twelve, and neither `_STAYS_ON_TOP` nor
 /// `_SHADED`).
@@ -533,6 +605,10 @@ pub struct Carried {
     /// and the desktop does not report it yet, so for a window in full view
     /// the property says DEMANDS_ATTENTION where mutter's would not.
     pub attention: bool,
+    /// Skip-taskbar was told to the desktop (`SetSkipTaskbar`, or the initial
+    /// state). Its value is the bridge's computation of mutter's rules, which
+    /// include what the window type forces: the desktop's is the same.
+    pub skip_taskbar: bool,
 }
 
 impl WinState {
@@ -541,14 +617,14 @@ impl WinState {
     /// xdg_dialog_v1 carry them, or the compositor reports them; a modal
     /// asked for after map stays the client's declaration, as in mutter,
     /// although only a window modal at map is shown as a modal dialog);
-    /// keep-above and attention as told (attention: see
-    /// [`Carried::attention`]); skip-pager, skip-taskbar, hidden,
-    /// keep-below and sticky not yet (nothing on the desktop does them for
-    /// the bridge's windows).
+    /// keep-above, attention (see [`Carried::attention`]) and skip-taskbar
+    /// as told; skip-pager, hidden, keep-below and sticky not yet (nothing on
+    /// the desktop does them for the bridge's windows, and the shell reads no
+    /// skip-pager).
     pub fn published(&self, c: Carried) -> WinState {
         WinState {
             skip_pager: false,
-            skip_taskbar: false,
+            skip_taskbar: self.skip_taskbar && c.skip_taskbar,
             hidden: false,
             below: false,
             sticky: false,
@@ -949,7 +1025,8 @@ mod tests {
             net_wm_state(
                 &all.published(Carried {
                     above: true,
-                    attention: true
+                    attention: true,
+                    skip_taskbar: false
                 }),
                 &A
             ),
@@ -959,11 +1036,24 @@ mod tests {
             net_wm_state(
                 &all.published(Carried {
                     above: true,
-                    attention: false
+                    attention: false,
+                    skip_taskbar: false
                 }),
                 &A
             ),
             vec![1, 4, 5, 6, 8, 12]
+        );
+        // skip-taskbar as told: mutter's order puts it after SKIP_PAGER
+        assert_eq!(
+            net_wm_state(
+                &all.published(Carried {
+                    above: true,
+                    attention: true,
+                    skip_taskbar: true
+                }),
+                &A
+            ),
+            vec![1, 3, 4, 5, 6, 8, 10, 12]
         );
         // told but not wished: not published
         let none = WinState::default();
@@ -971,7 +1061,8 @@ mod tests {
             net_wm_state(
                 &none.published(Carried {
                     above: true,
-                    attention: true
+                    attention: true,
+                    skip_taskbar: true
                 }),
                 &A
             )
@@ -980,6 +1071,99 @@ mod tests {
         // the requests stay in the state, for when they are carried out
         let p = all.published(Carried::default());
         assert!(all.skip_taskbar && all.below && all.sticky && !p.skip_taskbar && !p.below);
+    }
+
+    #[test]
+    fn the_type_is_mutters_x_recalculation() {
+        // meta_window_x11_recalc_window_type (x11/window-x11.c, mutter 50.1):
+        // modal -> MODAL_DIALOG; no type mutter knows + transient -> DIALOG;
+        // anything else as declared
+        for declared in [
+            Type::Normal,
+            Type::Desktop,
+            Type::Dock,
+            Type::Dialog,
+            Type::ModalDialog,
+            Type::Toolbar,
+            Type::Menu,
+            Type::Utility,
+            Type::Splashscreen,
+        ] {
+            assert_eq!(recalc_type(Some(declared), true, false), Type::ModalDialog);
+            assert_eq!(recalc_type(Some(declared), true, true), Type::ModalDialog);
+            assert_eq!(
+                recalc_type(Some(declared), false, true),
+                declared,
+                "a declared {declared:?} is not turned into a dialog"
+            );
+            assert_eq!(recalc_type(Some(declared), false, false), declared);
+        }
+        assert_eq!(recalc_type(None, false, true), Type::Dialog);
+        assert_eq!(recalc_type(None, false, false), Type::Normal);
+        assert_eq!(recalc_type(None, true, true), Type::ModalDialog);
+        assert_eq!(recalc_type(None, true, false), Type::ModalDialog);
+    }
+
+    #[test]
+    fn only_the_types_the_desktop_is_told_are_sent() {
+        // SetInitialState's `type`: UTILITY 1, TOOLBAR 2, SPLASHSCREEN 3
+        assert_eq!(initial_type(Type::Utility), 1);
+        assert_eq!(initial_type(Type::Toolbar), 2);
+        assert_eq!(initial_type(Type::Splashscreen), 3);
+        // NORMAL is no key, and dialogs are xdg_wm_dialog's (the extension
+        // still accepts 4 DIALOG); the other types are override-redirect or
+        // not shown as toplevels
+        for kind in [
+            Type::Normal,
+            Type::Desktop,
+            Type::Dock,
+            Type::Dialog,
+            Type::ModalDialog,
+            Type::Menu,
+        ] {
+            assert_eq!(initial_type(kind), 0, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn skip_hints_are_the_client_s_plus_what_the_type_forces() {
+        // core/window.c:5838-5878 (mutter 50.1): DESKTOP, DOCK, TOOLBAR,
+        // MENU, UTILITY and SPLASHSCREEN always skip both; a DIALOG or
+        // MODAL_DIALOG skips the taskbar only when it has a transient parent;
+        // NORMAL skips only what the client asked.
+        const SKIPS_BOTH: &[Type] = &[
+            Type::Desktop,
+            Type::Dock,
+            Type::Toolbar,
+            Type::Menu,
+            Type::Utility,
+            Type::Splashscreen,
+        ];
+        for kind in [
+            Type::Normal,
+            Type::Desktop,
+            Type::Dock,
+            Type::Dialog,
+            Type::ModalDialog,
+            Type::Toolbar,
+            Type::Menu,
+            Type::Utility,
+            Type::Splashscreen,
+        ] {
+            let always = SKIPS_BOTH.contains(&kind);
+            for transient_for in [false, true] {
+                let dialog = matches!(kind, Type::Dialog | Type::ModalDialog) && transient_for;
+                for (hint_taskbar, hint_pager) in
+                    [(false, false), (true, false), (false, true), (true, true)]
+                {
+                    assert_eq!(
+                        skip_hints(kind, transient_for, hint_taskbar, hint_pager),
+                        (hint_taskbar || always || dialog, hint_pager || always),
+                        "{kind:?} transient {transient_for} hints {hint_taskbar},{hint_pager}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -1880,8 +1880,174 @@ mod tests {
                 xid: w,
                 above: true,
                 attention: false,
+                type_: 0,
+                skip_taskbar: None,
             }],
             "one SetInitialState at map, and no SetAbove"
+        );
+    }
+
+    /// Sets `_NET_WM_WINDOW_TYPE` (before the map) to the atoms `names`.
+    #[cfg(feature = "gnome")]
+    fn set_window_type(bed: &Bed, w: Window, names: &[&[u8]]) {
+        let prop = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        let atoms: Vec<u32> = names.iter().map(|n| bed.atom(n)).collect();
+        bed.client
+            .change_property32(PropMode::REPLACE, w, prop, AtomEnum::ATOM, &atoms)
+            .unwrap();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_utility_window_is_told_its_type_before_the_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // E2/BL-3: the declared type goes in the one initial state the
+        // extension applies before the first show, so a panel does not take
+        // the keyboard when it maps
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 1,
+                    skip_taskbar: None,
+                },
+            ],
+            "UTILITY as type 1, before the first show"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_normal_window_is_not_told_a_type() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_NORMAL"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+            }],
+            "NORMAL is 0: no key"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_window_type_feature_no_type_is_sent() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                },
+            ],
+            "an old extension: no type key, but the type's skip is told"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn skip_taskbar_at_map_is_told_with_the_initial_state() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let w = bed.window((20, 20, 200, 150), false, &[skip]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: Some(true),
+            }]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_utility_window_skips_the_taskbar_without_a_hint() {
+        use crate::xvfb::winsync::Request;
+
+        // W6: UTILITY/TOOLBAR/S... force skip-taskbar, as mutter's type
+        // recalculation does; the window leaves Alt+Tab and the dash
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 20,
+                    y: 20,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                },
+            ],
+            "no WINDOW_TYPE feature, but the type still forces the skip"
         );
     }
 
@@ -1947,6 +2113,8 @@ mod tests {
                 xid: id,
                 above: false,
                 attention: true,
+                type_: 0,
+                skip_taskbar: None,
             }],
             "WM_HINTS urgency is attention at map, and no SetDemandsAttention"
         );

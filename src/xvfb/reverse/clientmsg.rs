@@ -116,6 +116,9 @@ impl State {
                 // told again even when it was (mutter decides afresh)
                 self.ask_attention(e.window);
             }
+            // a SKIP_* request may change the effective skip-taskbar
+            // (E2: the type's forced skips are mutter's too)
+            self.refresh_skips(e.window);
             // keep-above and attention go to the desktop (with the window
             // sync), and the property follows
             self.sync_flags(e.window);

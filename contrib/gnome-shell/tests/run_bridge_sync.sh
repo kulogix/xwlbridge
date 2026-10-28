@@ -59,7 +59,9 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const row = w => { const r = w.get_frame_rect();
     return JSON.stringify({title: w.get_title(), x: r.x, y: r.y, w: r.width, h: r.height,
         above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
-        appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen()}); };
+        appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen(),
+        skip: w.skip_taskbar === true,
+        type: typeof w.get_window_type === 'function' ? w.get_window_type() : -1}); };
 export default class Probe extends Extension {
     enable() {
         // first.jsonl: each window as the desktop first shows it (its 'shown': the first frame on the desktop)
@@ -295,9 +297,19 @@ elif [ "$MODE" = state ]; then
   check "_NET_SUPPORTED: _NET_WM_STATE_FOCUSED" "$(supported -e _NET_WM_STATE_FOCUSED)" 1
   check "_NET_SUPPORTED: no _NET_WM_STATE_HIDDEN, STAYS_ON_TOP or SHADED (not carried out, as on mutter)" \
     "$(supported -e _NET_WM_STATE_HIDDEN -e _NET_WM_STATE_STAYS_ON_TOP -e _NET_WM_STATE_SHADED)" 0
+  check "_NET_SUPPORTED: _NET_WM_STATE_SKIP_TASKBAR (the window extension carries it out)" \
+    "$(supported -e _NET_WM_STATE_SKIP_TASKBAR)" 1
   cmd raise xlogo
   check "the desktop focuses xlogo: _NET_WM_STATE_FOCUSED on xlogo only" "$(focused)" "1 0"
   check "... as the desktop shows them focused" "$(desk01 xlogo appears) $(desk01 xeyes appears)" "1 0"
+  # E2/BL-3: a palette that maps does not take the keyboard (mutter never focuses a UTILITY on map), and its
+  # type forces skip-taskbar (out of Alt+Tab and the dash) with no hint from the client
+  X premap palette type:_NET_WM_WINDOW_TYPE_UTILITY >"$OUT/palette.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  check "a UTILITY palette that maps does not take the keyboard" "$(desk01 xlogo focus) $(desk01 palette focus)" "1 0"
+  check "... the desktop has it as UTILITY and out of the window list" \
+    "$(desk palette type) $(desk palette skip)" "7 True"
+  check "... the bridge's property says SKIP_TASKBAR" "$(has_state $(head -1 "$OUT/palette.id") _NET_WM_STATE_SKIP_TASKBAR)" 1
   cmd raise xeyes
   check "the desktop focuses xeyes: FOCUSED moves with it" "$(focused)" "0 1"
   # a client's own write after map is not read (mutter: "we should be the one who set the property")

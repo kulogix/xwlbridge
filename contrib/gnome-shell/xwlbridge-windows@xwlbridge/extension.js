@@ -114,6 +114,10 @@ const IFACE_XML = `
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="above" direction="in"/>
     </method>
+    <method name="SetSkipTaskbar">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="skip" direction="in"/>
+    </method>
     <method name="SetDemandsAttention">
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="demands" direction="in"/>
@@ -187,6 +191,26 @@ function variantBool(v) {
     if (v instanceof GLib.Variant)
         return v.get_type_string() === 'b' ? v.get_boolean() : null;
     return typeof v === 'boolean' ? v : null;
+}
+
+// An a{sv} unsigned integer, as variantBool reads a boolean.
+function variantUint(v) {
+    if (v instanceof GLib.Variant)
+        return v.get_type_string() === 'u' ? v.get_uint32() : null;
+    return Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+// SetInitialState's `type`: the MetaWindowType the desktop applies to the
+// window (mutter knows an X window's type; a Wayland toplevel has none).
+// 0 NORMAL is no change; dialogs are xdg_wm_dialog_v1's.
+function initialWindowType(value) {
+    switch (value) {
+    case 1: return Meta.WindowType.UTILITY;
+    case 2: return Meta.WindowType.TOOLBAR;
+    case 3: return Meta.WindowType.SPLASHSCREEN;
+    case 4: return Meta.WindowType.DIALOG;
+    default: return null;
+    }
 }
 
 function isMaximized(win) {
@@ -478,10 +502,18 @@ export default class XwlbridgeWindows extends Extension {
             const attention = variantBool(state.attention);
             if (attention !== null)
                 parsed.attention = attention;
+            const type = variantUint(state.type);
+            // unknown type values are ignored (0 NORMAL is no change)
+            if (type !== null && initialWindowType(type) !== null)
+                parsed.type = type;
+            const skip = variantBool(state.skip_taskbar);
+            if (skip !== null)
+                parsed.skip_taskbar = skip;
         }
         // unknown keys (later tasks add more) and wrong-typed values are
         // ignored: no error, and nothing to apply for them
-        if (parsed.above === undefined && parsed.attention === undefined)
+        if (parsed.above === undefined && parsed.attention === undefined &&
+            parsed.type === undefined && parsed.skip_taskbar === undefined)
             return null;
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
@@ -515,6 +547,36 @@ export default class XwlbridgeWindows extends Extension {
             else
                 win.unset_demands_attention();
         }
+        if (state.type !== undefined) {
+            const type = initialWindowType(state.type);
+            // mutter's type for an X window: its focus-on-map, stacking and
+            // layer rules then apply as on GNOME's own Xwayland
+            if (type !== null && typeof win.set_type === 'function')
+                win.set_type(type);
+        }
+        if (state.skip_taskbar !== undefined &&
+            typeof win.hide_from_window_list === 'function' &&
+            typeof win.show_in_window_list === 'function') {
+            if (state.skip_taskbar)
+                win.hide_from_window_list();
+            else
+                win.show_in_window_list();
+        }
+    }
+
+    // The D-Bus `Features`: what this mutter can carry out (a feature is
+    // advertised only once its method exists).
+    _features() {
+        if (!this._hasTags)
+            return [];
+        const proto = Meta.Window.prototype;
+        const out = FEATURES.slice();
+        if (typeof proto.set_type === 'function')
+            out.push('window-type');
+        if (typeof proto.hide_from_window_list === 'function' &&
+            typeof proto.show_in_window_list === 'function')
+            out.push('skip-taskbar');
+        return out;
     }
 
     _storePending(pid, tag, values) {
@@ -761,7 +823,7 @@ export default class XwlbridgeWindows extends Extension {
             m[`${name}Async`] = (args, invocation) => this._serve(fn, args, invocation, subscribe);
         };
         add('Version', () => new GLib.Variant('(u)', [API_VERSION]), false);
-        add('Features', () => new GLib.Variant('(as)', [this._hasTags ? FEATURES : []]), false);
+        add('Features', () => new GLib.Variant('(as)', [this._features()]), false);
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);
         add('SetInitialState', this._setInitialState);
@@ -790,6 +852,14 @@ export default class XwlbridgeWindows extends Extension {
                 win.make_above();
             else
                 win.unmake_above();
+            return null;
+        });
+        add('SetSkipTaskbar', (pid, [tag, skip]) => {
+            const win = this._find(tag, pid);
+            if (skip)
+                win.hide_from_window_list();
+            else
+                win.show_in_window_list();
             return null;
         });
         add('SetDemandsAttention', (pid, [tag, demands]) => {
@@ -906,6 +976,9 @@ export default class XwlbridgeWindows extends Extension {
                 stack: new GLib.Variant('u', stack),
                 flags: new GLib.Variant('u', s.flags),
                 serial: new GLib.Variant('u', tracked.serial ?? 0),
+                type: new GLib.Variant('u', typeof win.get_window_type === 'function'
+                    ? win.get_window_type() : Meta.WindowType.NORMAL),
+                skip_taskbar: new GLib.Variant('b', win.skip_taskbar === true),
             }];
         });
         return new GLib.Variant('(a(sa{sv}))', [out]);
