@@ -19,7 +19,7 @@ use x11rb_protocol::protocol::xproto::Rectangle;
 
 use crate::bridge::event::{self, Client};
 use crate::bridge::x11::ext::EXTENSIONS;
-use crate::util::bbox;
+use crate::util::{bbox, region};
 
 const RAW: u8 = 0;
 const DELTA: u8 = 1;
@@ -33,6 +33,7 @@ struct DamageObj {
     id: u32,
     drawable: u32,
     level: u8,
+    geom: (u16, u16),
     region: Vec<Rectangle>, // accumulated, not yet subtracted
 }
 
@@ -67,6 +68,7 @@ impl DamageSink {
             id,
             drawable,
             level,
+            geom,
             region: Vec::new(),
         });
         if geom.0 > 0 && geom.1 > 0 {
@@ -104,7 +106,9 @@ impl DamageSink {
         }
     }
 
-    /// DamageSubtract: clears the damage and returns it for the `parts` region.
+    /// DamageSubtract: returns `damage INTERSECT repair` (the whole region for
+    /// `repair == None`) for the `parts` region, keeps `damage MINUS repair` and
+    /// reports what remains, as the X.org server does.
     pub fn subtract(
         &self,
         client: &Arc<Client>,
@@ -121,11 +125,36 @@ impl DamageSink {
         if o.level == RAW {
             return Vec::new(); // no-op at the raw level
         }
-        // only repair == None is exact, which is the path VNC takes
-        // (XDamageSubtract(d, None, parts)); anything else is treated as a full
-        // subtract, which over-clears but never loses real damage
-        let _ = repair;
-        std::mem::take(&mut o.region)
+        let Some(repair) = repair else {
+            // the path VNC takes: parts := the whole region, damage emptied
+            return std::mem::take(&mut o.region);
+        };
+        let damage = std::mem::take(&mut o.region);
+        let parts = region::intersect(&damage, repair);
+        let remaining = region::subtract(&damage, repair);
+        if remaining.is_empty() {
+            return parts;
+        }
+        let geom = o.geom;
+        match o.level {
+            DELTA => {
+                notify(o, &remaining, geom);
+                o.region = remaining;
+            }
+            BBOX => {
+                let extents = bbox(&remaining);
+                o.region = extents.into_iter().collect();
+                if let Some(extents) = extents {
+                    notify(o, &[extents], geom);
+                }
+            }
+            NON_EMPTY => {
+                o.region = bbox(&remaining).into_iter().collect();
+                notify_non_empty(o, geom);
+            }
+            _ => o.region = remaining,
+        }
+        parts
     }
 
     /// Marks an external watcher present or gone; see the `external` field.
@@ -218,6 +247,8 @@ impl DamageSink {
 /// Adds `new` (root coordinates) to one object's damage and reports it as the
 /// object's level asks.
 fn report(o: &mut DamageObj, new: &[Rectangle], geom: (u16, u16)) {
+    // the drawable's geometry now: a later subtract re-reports with it
+    o.geom = geom;
     match o.level {
         RAW => {
             // nothing accumulates: subtract is a no-op at this level, so a
@@ -228,12 +259,19 @@ fn report(o: &mut DamageObj, new: &[Rectangle], geom: (u16, u16)) {
             // exact delta is `new - region`, but reporting all of `new`
             // over-reports safely and needs no region algebra
             o.region.extend_from_slice(new);
+            // keep the list bounded: past 64 exact rects its bounding box is
+            // a superset, so no damage is lost
+            if o.region.len() > 64 {
+                o.region = bbox(&o.region).into_iter().collect();
+            }
             notify(o, new, geom);
         }
         BBOX => {
             let old = bbox(&o.region).map(tuple);
             o.region.extend_from_slice(new);
             let now = bbox(&o.region);
+            // keep only the extents so the per-frame recompute is O(new)
+            o.region = now.into_iter().collect();
             if old != now.map(tuple)
                 && let Some(now) = now
             {
@@ -243,11 +281,18 @@ fn report(o: &mut DamageObj, new: &[Rectangle], geom: (u16, u16)) {
         NON_EMPTY => {
             let was_empty = o.region.is_empty();
             o.region.extend_from_slice(new);
+            // its client is only told "non-empty": keep the extents alone
+            o.region = bbox(&o.region).into_iter().collect();
             if was_empty && !o.region.is_empty() {
                 notify_non_empty(o, geom);
             }
         }
-        _ => o.region.extend_from_slice(new),
+        _ => {
+            o.region.extend_from_slice(new);
+            if o.region.len() > 64 {
+                o.region = bbox(&o.region).into_iter().collect();
+            }
+        }
     }
 }
 
@@ -416,6 +461,181 @@ mod tests {
         sink.subtract(&ne, 2, None);
         sink.add_damage(&[r], (800, 600));
         assert_eq!(events(&mut bne), vec![(NON_EMPTY, 2, 0, 0, 800, 600)]);
+    }
+
+    /// Reads whatever events are already queued, without waiting for more.
+    fn drain(b: &mut UnixStream) {
+        b.set_nonblocking(true).unwrap();
+        let mut buf = [0u8; 8192];
+        while let Ok(n) = b.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+        b.set_nonblocking(false).unwrap();
+    }
+
+    fn region_len(sink: &DamageSink, client: &Arc<Client>, id: u32) -> usize {
+        sink.objects
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|o| Arc::ptr_eq(&o.client, client) && o.id == id)
+            .expect("object exists")
+            .region
+            .len()
+    }
+
+    fn covered(r: &Rectangle, rects: &[Rectangle]) -> bool {
+        let (x0, y0) = (i32::from(r.x), i32::from(r.y));
+        let (x1, y1) = (x0 + i32::from(r.width), y0 + i32::from(r.height));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let inside = rects.iter().any(|q| {
+                    let (qx0, qy0) = (i32::from(q.x), i32::from(q.y));
+                    x >= qx0
+                        && y >= qy0
+                        && x < qx0 + i32::from(q.width)
+                        && y < qy0 + i32::from(q.height)
+                });
+                if !inside {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn rects(rects: &[Rectangle]) -> Vec<(i16, i16, u16, u16)> {
+        rects.iter().map(|r| tuple(*r)).collect()
+    }
+
+    #[test]
+    fn unsubtracted_regions_stay_bounded_and_keep_all_damage() {
+        for level in [DELTA, BBOX, NON_EMPTY] {
+            let sink = DamageSink::default();
+            let (c, mut b) = client();
+            sink.create(c.clone(), 7, 0x1e, level, (400, 400));
+            drain(&mut b);
+            let mut added = Vec::new();
+            for i in 0..10_000u32 {
+                let r = Rectangle {
+                    x: (i % 200) as i16,
+                    y: (i / 200) as i16,
+                    width: 2,
+                    height: 2,
+                };
+                sink.add_damage(&[r], (400, 400));
+                added.push(r);
+                if i % 100 == 0 {
+                    drain(&mut b);
+                }
+            }
+            let len = region_len(&sink, &c, 7);
+            match level {
+                DELTA => assert!(len <= 64, "DELTA region grew to {len}"),
+                _ => assert!(len <= 1, "level {level} region grew to {len}"),
+            }
+            let parts = sink.subtract(&c, 7, None);
+            for r in &added {
+                assert!(covered(r, &parts), "level {level} lost {r:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn subtract_with_a_repair_region_keeps_only_the_repair_region() {
+        for level in [DELTA, BBOX, NON_EMPTY] {
+            let sink = DamageSink::default();
+            let (c, mut b) = client();
+            sink.create(c.clone(), 11, 0x1e, level, (100, 100));
+            assert_eq!(events(&mut b), vec![(level, 11, 0, 0, 100, 100)]);
+            let repair = [Rectangle {
+                x: 0,
+                y: 0,
+                width: 50,
+                height: 100,
+            }];
+            let parts = sink.subtract(&c, 11, Some(&repair));
+            assert_eq!(rects(&parts), vec![(0, 0, 50, 100)], "level {level}");
+            let area = match level {
+                NON_EMPTY => (0, 0, 100, 100),
+                _ => (50, 0, 50, 100),
+            };
+            assert_eq!(
+                events(&mut b),
+                vec![(level, 11, area.0, area.1, area.2, area.3)],
+                "level {level}"
+            );
+            let rest = sink.subtract(&c, 11, None);
+            assert_eq!(rects(&rest), vec![(50, 0, 50, 100)], "level {level}");
+        }
+    }
+
+    #[test]
+    fn a_repair_covering_all_the_damage_leaves_nothing_and_reports_nothing() {
+        for level in [DELTA, BBOX, NON_EMPTY] {
+            let sink = DamageSink::default();
+            let (c, mut b) = client();
+            sink.create(c.clone(), 12, 0x1e, level, (100, 100));
+            assert_eq!(events(&mut b).len(), 1);
+            let repair = [Rectangle {
+                x: 0,
+                y: 0,
+                width: 100,
+                height: 100,
+            }];
+            let parts = sink.subtract(&c, 12, Some(&repair));
+            assert_eq!(rects(&parts), vec![(0, 0, 100, 100)], "level {level}");
+            assert!(events(&mut b).is_empty(), "level {level} reported more");
+            assert!(sink.subtract(&c, 12, None).is_empty(), "level {level}");
+        }
+    }
+
+    #[test]
+    fn subtract_without_a_repair_returns_the_whole_region() {
+        let sink = DamageSink::default();
+        let (c, mut b) = client();
+        sink.create(c.clone(), 13, 0x1e, DELTA, (100, 100));
+        assert_eq!(events(&mut b).len(), 1);
+        let r = Rectangle {
+            x: 10,
+            y: 10,
+            width: 5,
+            height: 5,
+        };
+        sink.add_damage(&[r], (100, 100));
+        assert_eq!(events(&mut b), vec![(DELTA, 13, 10, 10, 5, 5)]);
+        let parts = sink.subtract(&c, 13, None);
+        assert_eq!(rects(&parts), vec![(0, 0, 100, 100), (10, 10, 5, 5)]);
+        // and the region is empty afterwards
+        assert!(sink.subtract(&c, 13, None).is_empty());
+    }
+
+    #[test]
+    fn raw_subtract_is_a_no_op_with_or_without_a_repair() {
+        let sink = DamageSink::default();
+        let (c, mut b) = client();
+        sink.create(c.clone(), 14, 0x1e, RAW, (100, 100));
+        assert_eq!(events(&mut b), vec![(RAW, 14, 0, 0, 100, 100)]);
+        let r = Rectangle {
+            x: 10,
+            y: 10,
+            width: 5,
+            height: 5,
+        };
+        sink.add_damage(&[r], (100, 100));
+        assert_eq!(events(&mut b), vec![(RAW, 14, 10, 10, 5, 5)]);
+        let repair = [Rectangle {
+            x: 0,
+            y: 0,
+            width: 50,
+            height: 50,
+        }];
+        assert!(sink.subtract(&c, 14, Some(&repair)).is_empty());
+        assert!(events(&mut b).is_empty());
+        assert!(sink.subtract(&c, 14, None).is_empty());
+        assert!(events(&mut b).is_empty());
     }
 
     #[test]
