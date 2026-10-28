@@ -276,6 +276,16 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m org.gnome.Shell.Extensions.EnableExtension xwlbridge-windows@xwlbridge >/dev/null; sleep 2
   check "extension back: X resyncs to the desktop" "$(xpos $L) $(xpos $E)" "500,300 $(ct 900 450)"
   check "extension back: above kept" "$(desk xeyes above)" True
+  # winstate audit C2: a pre-map keep-above is in force from the window's first frame (the window extension's
+  # initial state, asked before the first commit), not racing the window's tag: ten maps in a row, each checked at
+  # the desktop's first report of it, then destroyed
+  for i in $(seq 10); do
+    X premap "repeat$i" _NET_WM_STATE_ABOVE >"$OUT/repeat$i.id" 2>&1 &
+    RP=$!; PIDS="$PIDS $RP"
+    for n in $(seq 100); do [ -n "$(first repeat$i above)" ] && break; sleep 0.1; done
+    check "pre-map ABOVE, map $i of 10: above at its first Changed" "$(first repeat$i above)" True
+    kill $RP 2>/dev/null; wait $RP 2>/dev/null
+  done
   cmd max xlogo; sleep 0.5
   check "the desktop maximises xlogo: X is the desktop's rectangle" "$(X geom $L | tr x ,)" "$(desk xlogo x y w h)"
 elif [ "$MODE" = state ]; then

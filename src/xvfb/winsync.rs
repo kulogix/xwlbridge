@@ -1078,6 +1078,20 @@ impl Layers {
         self.told.get(&xid).copied().unwrap_or(false)
     }
 
+    /// The desktop was told `xid`'s layer with the initial state at map
+    /// (before `changes` would send it again).
+    pub fn mark_told(&mut self, xid: Xid, on: bool) {
+        self.told.insert(xid, on);
+        self.again.remove(&xid);
+    }
+
+    /// Forget what the desktop was told about `xid`: the next `changes`
+    /// tells it again (a `NoSuchWindow` answer: the call did not reach it).
+    pub fn forget_told(&mut self, xid: Xid) {
+        self.told.remove(&xid);
+        self.again.remove(&xid);
+    }
+
     /// The desktop's first report of `xid` since it is shown (`on`: above
     /// there; `StateStamps::seen`). It is never the user's change, since the
     /// user has not seen the window yet, so it does not become the window's
@@ -1505,6 +1519,20 @@ impl Attention {
         self.told.get(&xid).copied().unwrap_or(false)
     }
 
+    /// The desktop was told `xid`'s attention with the initial state at map
+    /// (before `hint` would send it again).
+    pub fn mark_told(&mut self, xid: Xid, on: bool) {
+        self.told.insert(xid, on);
+        self.asked.remove(&xid);
+    }
+
+    /// Forget what the desktop was told about `xid`'s attention: the next
+    /// `hint` tells it again (a `NoSuchWindow` answer: the call did not
+    /// reach it).
+    pub fn forget_told(&mut self, xid: Xid) {
+        self.told.remove(&xid);
+    }
+
     /// The desktop side came back: the windows to tell again.
     pub fn retell(&self) -> Vec<Xid> {
         let mut v: Vec<Xid> = self
@@ -1523,15 +1551,48 @@ impl Attention {
 #[derive(Clone, Debug, PartialEq)]
 #[allow(dead_code)] // the extension's full API; this phase uses part of it
 pub enum Request {
-    MoveResize { xid: Xid, rect: Rect, flags: u32 },
-    SetInitialPosition { xid: Xid, x: i32, y: i32 },
-    Activate { xid: Xid, timestamp: u32 },
-    Raise { xid: Xid },
-    SetAbove { xid: Xid, on: bool },
-    SetDemandsAttention { xid: Xid, on: bool },
-    Stick { xid: Xid, on: bool },
-    SetWorkspace { xid: Xid, index: i32 },
-    Minimize { xid: Xid, on: bool },
+    MoveResize {
+        xid: Xid,
+        rect: Rect,
+        flags: u32,
+    },
+    SetInitialPosition {
+        xid: Xid,
+        x: i32,
+        y: i32,
+    },
+    SetInitialState {
+        xid: Xid,
+        above: bool,
+        attention: bool,
+    },
+    Activate {
+        xid: Xid,
+        timestamp: u32,
+    },
+    Raise {
+        xid: Xid,
+    },
+    SetAbove {
+        xid: Xid,
+        on: bool,
+    },
+    SetDemandsAttention {
+        xid: Xid,
+        on: bool,
+    },
+    Stick {
+        xid: Xid,
+        on: bool,
+    },
+    SetWorkspace {
+        xid: Xid,
+        index: i32,
+    },
+    Minimize {
+        xid: Xid,
+        on: bool,
+    },
     GetState,
     GetMonitors,
     GetWorkArea,
@@ -1543,6 +1604,7 @@ impl Request {
         match self {
             Request::MoveResize { .. } => "MoveResize",
             Request::SetInitialPosition { .. } => "SetInitialPosition",
+            Request::SetInitialState { .. } => "SetInitialState",
             Request::Activate { .. } => "Activate",
             Request::Raise { .. } => "Raise",
             Request::SetAbove { .. } => "SetAbove",
@@ -1560,6 +1622,7 @@ impl Request {
         match *self {
             Request::MoveResize { xid, .. }
             | Request::SetInitialPosition { xid, .. }
+            | Request::SetInitialState { xid, .. }
             | Request::Activate { xid, .. }
             | Request::Raise { xid }
             | Request::SetAbove { xid, .. }
@@ -1705,8 +1768,10 @@ pub mod bus {
 /// - `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)`: the
 ///   rectangle applied (after clamping; a new size is the one asked for
 ///   until the client has drawn it);
-/// - `SetInitialPosition(s tag, i x, i y)`, `Activate(s tag, u timestamp)`,
-///   `Raise(s tag)`, `SetAbove(s tag, b)`, `SetDemandsAttention(s tag, b)`,
+/// - `SetInitialPosition(s tag, i x, i y)`,
+///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`),
+///   `Activate(s tag, u timestamp)`, `Raise(s tag)`, `SetAbove(s tag, b)`,
+///   `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
 ///   `Minimize(s tag, b)`;
 /// - `GetState() -> a(sa{sv})`: the caller's windows bottom to top, each
@@ -2185,6 +2250,16 @@ pub mod bus {
                     }),
                 Request::SetInitialPosition { xid, x, y } => {
                     proxy.call(method, &(t(xid), x, y)).map(none)
+                }
+                Request::SetInitialState {
+                    xid,
+                    above,
+                    attention,
+                } => {
+                    let mut state = HashMap::new();
+                    state.insert("above", zbus::zvariant::Value::from(above));
+                    state.insert("attention", zbus::zvariant::Value::from(attention));
+                    proxy.call(method, &(t(xid), state)).map(none)
                 }
                 Request::Activate { xid, timestamp } => {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
@@ -4404,6 +4479,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
   <arg type="u" direction="in"/><arg type="(iiii)" name="applied" direction="out"/></method>
  <method name="SetInitialPosition"><arg type="s" direction="in"/><arg type="i" direction="in"/>
   <arg type="i" direction="in"/></method>
+ <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Raise"><arg type="s" direction="in"/></method>
  <method name="SetAbove"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
@@ -4459,6 +4535,12 @@ const windows = {
     },
     SetInitialPositionAsync([tag, x, y], inv) {
         calls.push(`SetInitialPosition ${tag} ${x},${y}`);
+        if (mine(tag, inv))
+            inv.return_value(null);
+    },
+    SetInitialStateAsync([tag, state], inv) {
+        const b = v => v instanceof GLib.Variant ? v.get_boolean() : v;
+        calls.push(`SetInitialState ${tag} ${b(state.above)},${b(state.attention)}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },
@@ -4773,6 +4855,11 @@ new GLib.MainLoop(null, false).run();
                 x: 40,
                 y: -30,
             },
+            Request::SetInitialState {
+                xid: mine,
+                above: true,
+                attention: false,
+            },
             Request::Activate {
                 xid: mine,
                 timestamp: 1234,
@@ -4838,6 +4925,7 @@ new GLib.MainLoop(null, false).run();
                 format!("MoveResize {t} -5,10 100x100 1"),
                 format!("Raise {}", tag(DISPLAY, 0x400002)),
                 format!("SetInitialPosition {t} 40,-30"),
+                format!("SetInitialState {t} true,false"),
                 format!("Activate {t} 1234"),
                 format!("SetAbove {t} true"),
                 format!("SetDemandsAttention {t} false"),

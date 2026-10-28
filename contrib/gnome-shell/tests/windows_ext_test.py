@@ -291,7 +291,8 @@ def main():
     # -- public calls
     check('Version() == 1', ext.call('Version') == (1,))
     feats = ext.call('Features')[0]
-    check('Features() lists move-resize, initial-position, state', all(f in feats for f in ('move-resize', 'initial-position', 'state')), feats)
+    check('Features() lists move-resize, initial-position, initial-state, state',
+          all(f in feats for f in ('move-resize', 'initial-position', 'initial-state', 'state')), feats)
     mons = ext.call('GetMonitors')[0]
     check('GetMonitors(): two virtual monitors, one primary', len(mons) == 2 and sum(1 for m in mons if m[4]) == 1, mons)
     print('     monitors:', mons)
@@ -376,6 +377,12 @@ def main():
     check('another process\'s tagged window -> NoSuchWindow for us',
           ext.error('MoveResize', '(siiiiu)', tag_c, 0, 0, 100, 100, 0) == 'org.xwlbridge.Windows1.Error.NoSuchWindow')
     check('  ...and not in our GetState', tag_c not in [t for t, _ in ext.call('GetState')[0]])
+    # SetInitialState names only the caller's own windows: our call for another process's tag waits for a
+    # window of ours (none) and does not touch that window
+    check('SetInitialState for another process\'s tag is accepted without a window',
+          ext.error('SetInitialState', '(sa{sv})', tag_c, {'above': GLib.Variant('b', True)}) is None)
+    out = other_process('--windowcall', tag_c, 'GetState')
+    check('  ...and a window of another process with that tag is not above', "'above': False" in out, out)
     # a listener that never calls the extension hears nothing (signals are unicast to the owner)
     listener = subprocess.Popen([sys.executable, os.path.abspath(__file__), '--listen', '4'], stdout=subprocess.PIPE, text=True)
     time.sleep(1)
@@ -419,6 +426,32 @@ def main():
     ext.call('SetInitialPosition', '(sii)', tag_a, 250, 260)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and tuple(c[1][:2]) == (250, 260))
     check('SetInitialPosition on a shown window moves it', ok, last_changed(ext, tag_a))
+
+    # -- SetInitialState before the window exists: in force from the first frame (mutter applies initial
+    # state at manage), not racing the window's tag
+    tag_s = 'xwlbridge:99:0x400004'
+    ext.signals.clear()
+    ext.call('SetInitialState', '(sa{sv})', tag_s, {'above': GLib.Variant('b', True)})
+    fs = Toplevel(wl, tag_s, size=(220, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_s)) is not None and s['shown'])
+    s = state_of(ext, tag_s)
+    check('SetInitialState before the window: above at its first show', s is not None and s['above'], s)
+    # the state is applied at the first show; wait for that Changed itself (GetState can answer before the
+    # idle that flushes it runs)
+    pump(wl, 2, lambda: any(n == 'Changed' and a[0] == tag_s for n, a in ext.signals))
+    first_s = [args for name, args in ext.signals if name == 'Changed' and args[0] == tag_s]
+    check('  ...the first Changed already says above', bool(first_s) and first_s[0][4] & 16, first_s[:3])
+    check('SetInitialState: an unknown key is ignored without an error',
+          ext.error('SetInitialState', '(sa{sv})', tag_s, {'below': GLib.Variant('b', True)}) is None)
+    check('SetInitialState: a wrong-typed known key is ignored without an error',
+          ext.error('SetInitialState', '(sa{sv})', tag_s, {'above': GLib.Variant('s', 'yes')}) is None)
+    check('  ...and nothing changed', state_of(ext, tag_s)['above'] is True)
+    ext.call('SetInitialState', '(sa{sv})', tag_s, {'above': GLib.Variant('b', False)})
+    ok = pump(wl, 3, lambda: not state_of(ext, tag_s)['above'])
+    check('SetInitialState on a shown window is applied at once', ok, state_of(ext, tag_s))
+    fs.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_s for n, a_ in ext.signals))
+    ext.signals.clear()
 
     # -- second window of ours: stacking
     tag_d = 'xwlbridge:99:0x400002'
@@ -543,6 +576,15 @@ def helper_window(tag):
         wl.dispatch(0.1)
 
 
+def helper_window_call(tag, method):
+    wl = Wayland()
+    Toplevel(wl, tag, title='other process')
+    end = time.time() + 1.5
+    while time.time() < end:
+        wl.dispatch(0.05)
+    helper_call(method)
+
+
 def helper_listen(seconds):
     bus = Gio.bus_get_sync(Gio.BusType.SESSION)
     got = []
@@ -570,6 +612,8 @@ def helper_call(method, *args):
 if __name__ == '__main__':
     if len(sys.argv) > 1 and sys.argv[1] == '--window':
         helper_window(sys.argv[2])
+    elif len(sys.argv) > 1 and sys.argv[1] == '--windowcall':
+        helper_window_call(sys.argv[2], *sys.argv[3:])
     elif len(sys.argv) > 1 and sys.argv[1] == '--listen':
         helper_listen(float(sys.argv[2]))
     elif len(sys.argv) > 1 and sys.argv[1] == '--call':
