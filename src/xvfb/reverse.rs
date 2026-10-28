@@ -296,6 +296,73 @@ fn present_game_point(
     (f64::from(origin.0) / s + gx, f64::from(origin.1) / s + gy)
 }
 
+/// [`present_game_point`]'s inverse: where X root point `(x, y)` (the game
+/// window at `origin`) is on the emulated-mode parent surface, in logical
+/// (viewport-destination) pixels.  The letterbox is X pixels, so the offset
+/// and the game's aspect conversion happen in X once, then the result is
+/// divided by S.
+fn present_surface_point(
+    x: f64,
+    y: f64,
+    origin: (i32, i32),
+    game: (i32, i32),
+    dest: (i32, i32),
+    offset: (i32, i32),
+    scale: f64,
+) -> (f64, f64) {
+    let s = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    let surf = |p: f64, origin: i32, game: i32, dest: i32, offset: i32| {
+        (f64::from(offset)
+            + (p - f64::from(origin)) * f64::from(dest.max(1)) / f64::from(game.max(1)))
+            / s
+    };
+    (
+        surf(x, origin.0, game.0, dest.0, offset.0),
+        surf(y, origin.1, game.1, dest.1, offset.1),
+    )
+}
+
+/// How long a lock may stay pending before the bridge gives the desktop's
+/// pointer back to absolute motion: mutter activates a lock only for the
+/// focused window under the pointer.
+const PENDING_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The mouse-look emulation's state: no lock (absolute motion), the lock
+/// asked for but not yet active (pending), or the compositor's `locked`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Emulation {
+    None,
+    Pending,
+    Active,
+}
+
+/// Xwayland's warp emulator stops injecting absolute motion from the warp
+/// on, whether the pointer lock is still pending or active.
+fn emulation_suppresses_absolute(e: Emulation) -> bool {
+    e != Emulation::None
+}
+
+/// Relative deltas move the X pointer from the first event after the warp:
+/// while the lock is pending as well as while it is active.
+fn emulation_applies_relative(e: Emulation) -> bool {
+    e != Emulation::None
+}
+
+fn pending_lock_timed_out(pending: bool, age: Duration) -> bool {
+    pending && age >= PENDING_LOCK_TIMEOUT
+}
+
+/// Whether a warp-triggered emulation ends after a relative step: the X
+/// pointer left the locked window's rectangle and no client confines it
+/// there.  (A lock taken for a confining grab keeps its own end rule.)
+fn lock_bounds_end(outside: bool, grab: bool, confining: bool) -> bool {
+    !grab && outside && !confining
+}
+
 fn fit(p: i16, len: u16, max: i32) -> i16 {
     if len as i32 >= max {
         0
@@ -2082,14 +2149,32 @@ struct Canvas {
 /// The pointer lock of mouse-look.
 struct Lock {
     locked: zwp_locked_pointer_v1::ZwpLockedPointerV1,
-    relative: zwp_relative_pointer_v1::ZwpRelativePointerV1,
     window: Window,
+    /// The compositor's `locked` came: relative motion is live.
     active: bool,
+    /// The lock was asked for and `locked` has not come yet.
+    pending: bool,
+    /// When the lock was asked for (the pending bound).
+    since: Instant,
     /// Taken for a client's confining pointer grab (rather than for a warp
     /// of a hidden pointer): it ends when the grab does.
     grab: bool,
     /// Sub-pixel motion not sent yet.
     rest: (f64, f64),
+    /// The X pointer position as last seen or set by a relative step.
+    pos: Option<(i16, i16)>,
+}
+
+impl Lock {
+    fn emulation(&self) -> Emulation {
+        if self.active {
+            Emulation::Active
+        } else if self.pending {
+            Emulation::Pending
+        } else {
+            Emulation::None
+        }
+    }
 }
 
 struct CursorImage {
@@ -2619,6 +2704,10 @@ struct State {
     report_group: Box<dyn Fn(u32) + Send>,
     constraints: Option<zwp_pointer_constraints_v1::ZwpPointerConstraintsV1>,
     relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
+    /// Mouse-look's relative pointer: it lives with wl_pointer, not with a
+    /// lock, so deltas are there before the lock becomes active (Xwayland
+    /// keeps one for the whole life of its wl_pointer).
+    relative_pointer: Option<zwp_relative_pointer_v1::ZwpRelativePointerV1>,
     viewporter: Option<wp_viewporter::WpViewporter>,
     /// The compositor's outputs, for fullscreening on a specific monitor.
     outputs: Vec<Output>,
@@ -3042,6 +3131,7 @@ fn new_state(
         report_group,
         constraints: None,
         relative_manager: None,
+        relative_pointer: None,
         viewporter: None,
         outputs: Vec::new(),
         presentation: None,
@@ -3443,6 +3533,7 @@ fn run(
             .into_iter()
             .chain(state.commit_timeout_ms())
             .chain(state.desktop_resend_timeout_ms())
+            .chain(state.pending_lock_timeout_ms())
             .min()
             .unwrap_or(1000);
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
@@ -5680,6 +5771,7 @@ impl State {
         for locked in std::mem::take(&mut self.lock_events) {
             if let Some(l) = self.lock.as_mut() {
                 l.active = locked;
+                l.pending = false;
                 crate::log!(
                     "-showwindows: pointer {} on {:#x}",
                     if locked { "locked" } else { "unlocked" },
@@ -5687,6 +5779,7 @@ impl State {
                 );
             }
         }
+        self.expire_pending_lock();
         for (dx, dy) in std::mem::take(&mut self.relative) {
             self.relative_motion(dx, dy);
         }
@@ -6770,6 +6863,7 @@ impl State {
         // a warp RECORD already reported is carried out by its fact first, so
         // the inference below is the fallback for one not drained yet
         self.wm_facts();
+        self.expire_pending_lock();
         if self.drag.as_ref().is_some_and(|d| d.window == w) {
             // the held self-drag's (a tablet tool's or a touch point's:
             // wl_pointer's frames go through `drag_parts`)
@@ -6817,6 +6911,16 @@ impl State {
             }
         }
         self.track.update(pos, time);
+        // From the warp on (pending or active), Xwayland's emulator does not
+        // inject absolute motion: relative deltas move the X pointer.  The
+        // bridge's own view of the desktop position still follows.
+        if self
+            .lock
+            .as_ref()
+            .is_some_and(|l| emulation_suppresses_absolute(l.emulation()))
+        {
+            return;
+        }
         self.last_pos = Some((x, y));
         let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
         // the motion leaves at once: the loop's own flush is after
@@ -7289,11 +7393,142 @@ impl State {
         Some(((r.root_x >> 16) as i16, (r.root_y >> 16) as i16))
     }
 
+    /// One relative pointer for the whole life of wl_pointer, as Xwayland
+    /// has: deltas arrive before (and after) a lock, and a lock never owns
+    /// the object.
+    fn ensure_relative_pointer(&mut self) {
+        if self.relative_pointer.is_some() {
+            return;
+        }
+        let (Some(manager), Some(pointer)) =
+            (self.relative_manager.as_ref(), self.pointer.as_ref())
+        else {
+            return;
+        };
+        self.relative_pointer = Some(manager.get_relative_pointer(pointer, &self.qh, ()));
+    }
+
+    fn drop_relative_pointer(&mut self) {
+        if let Some(r) = self.relative_pointer.take() {
+            r.destroy();
+        }
+    }
+
+    /// Where X root point `(x_root, y_root)` is on shown window `w`'s
+    /// surface (logical, the exact inverse of `to_desk` plus the frame's
+    /// content origin): the cursor-position hint's coordinates.
+    fn surface_point_of(&self, w: Window, x_root: i16, y_root: i16) -> Option<(f64, f64)> {
+        if w == self.root {
+            let canvas = self.canvas.as_ref().map_or(1.0, |c| c.scale);
+            let s = f64::from(self.scale().max(1));
+            return Some((
+                f64::from(x_root) / s * canvas,
+                f64::from(y_root) / s * canvas,
+            ));
+        }
+        let s = self.windows.get(&w)?;
+        let current = self.scale();
+        let scale = f64::from(current.max(1));
+        // an emulated mode: pointer coordinates are in the viewport
+        // destination, the game window at the monitor's X origin
+        let (cx, cy) = if let Some(p) = s.present.as_ref().filter(|p| p.dest.0 > 0 && p.dest.1 > 0)
+        {
+            present_surface_point(
+                f64::from(x_root),
+                f64::from(y_root),
+                p.origin,
+                p.game,
+                p.dest,
+                p.offset,
+                scale,
+            )
+        } else if s.viewport.is_some() {
+            // X = origin + local x the input S (livescale::local_to_logical)
+            let k = f64::from(s.scales.input_scale(current).max(1));
+            (
+                (f64::from(x_root) - f64::from(s.x)) / k,
+                (f64::from(y_root) - f64::from(s.y)) / k,
+            )
+        } else {
+            (
+                f64::from(x_root) - f64::from(s.x),
+                f64::from(y_root) - f64::from(s.y),
+            )
+        };
+        let (ox, oy) = s.frame.content_origin();
+        Some((cx + f64::from(ox), cy + f64::from(oy)))
+    }
+
+    /// Sets the current lock's cursor position hint for X root `(x, y)` and
+    /// commits the surface.  A bare commit is safe here: the bridge stages a
+    /// frame's attach and commits it in the same pass (`frame::try_paint`),
+    /// and lock events are handled between passes, so no buffer state waits
+    /// when this runs (unlock has always committed the same way).
+    fn set_lock_hint(&mut self, w: Window, x: i16, y: i16) {
+        let Some((sx, sy)) = self.surface_point_of(w, x, y) else {
+            return;
+        };
+        if let Some(l) = self.lock.as_ref().filter(|l| l.window == w) {
+            l.locked.set_cursor_position_hint(sx, sy);
+        }
+        // the hint is double-buffered: commit it now (as Xwayland does),
+        // unless a commit hold waits for the client's frame, whose commit
+        // then carries it
+        if let Some(s) = self.windows.get(&w)
+            && s.frames > 0
+            && !s.commit_hold.holding()
+        {
+            s.surface.commit();
+        }
+    }
+
+    /// The pending fallback: mutter activates a lock only for the focused
+    /// window under the pointer; if it has not within 250 ms, give the
+    /// pointer back to absolute motion rather than keep it frozen.
+    fn expire_pending_lock(&mut self) {
+        let Some(l) = self.lock.as_ref() else {
+            return;
+        };
+        // a lock event in this batch decides first (it may be the `locked`)
+        if !self.lock_events.is_empty()
+            || !pending_lock_timed_out(
+                l.pending,
+                (self.commit_clock)().saturating_duration_since(l.since),
+            )
+        {
+            return;
+        }
+        let w = l.window;
+        crate::log!(
+            "-showwindows: the pointer lock on {w:#x} did not become active within 250 ms: absolute motion resumes"
+        );
+        self.unlock();
+    }
+
+    /// Whether X root point `(x, y)` is inside shown window `w`'s X
+    /// rectangle (the whole screen for the screen window).
+    fn pointer_in_window(&self, w: Window, x: i16, y: i16) -> bool {
+        if w == self.root {
+            return x >= 0
+                && y >= 0
+                && u16::try_from(x).is_ok_and(|x| x < self.screen.0)
+                && u16::try_from(y).is_ok_and(|y| y < self.screen.1);
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return true;
+        };
+        let (x0, y0) = (i32::from(s.at.0), i32::from(s.at.1));
+        let (x1, y1) = (x0 + i32::from(s.width), y0 + i32::from(s.height));
+        let (x, y) = (i32::from(x), i32::from(y));
+        x >= x0 && x < x1 && y >= y0 && y < y1
+    }
+
     fn lock_pointer(&mut self, w: Window, grab: bool) {
-        let (Some(constraints), Some(manager), Some(pointer), Some(s)) = (
+        self.ensure_relative_pointer();
+        let (Some(constraints), Some(pointer), Some(_), Some(s)) = (
             self.constraints.as_ref(),
-            self.relative_manager.as_ref(),
             self.pointer.as_ref(),
+            self.relative_pointer.as_ref(),
             self.windows.get(&w),
         ) else {
             return;
@@ -7306,16 +7541,25 @@ impl State {
             &self.qh,
             (),
         );
-        let relative = manager.get_relative_pointer(pointer, &self.qh, ());
+        // the hint (and the relative step's base) is where the X pointer is
+        // now; the fallback trigger has not updated `last_pos` yet
+        let pos = self.query_pointer().or(self.last_pos);
         self.lock = Some(Lock {
             locked,
-            relative,
             window: w,
             active: false,
+            pending: true,
+            since: (self.commit_clock)(),
             grab,
             rest: (0.0, 0.0),
+            pos,
         });
         self.update_confine();
+        // the hint goes with the warp, so the desktop's pointer is where
+        // the game's is whenever the compositor ends the lock
+        if let Some((x, y)) = pos {
+            self.set_lock_hint(w, x, y);
+        }
     }
 
     /// Whether the held pointer lock ends now: the cursor is visible again,
@@ -7334,34 +7578,30 @@ impl State {
         let Some(l) = self.lock.take() else {
             return;
         };
-        // leave the desktop's pointer where the X pointer is
-        if let Some((x, y)) = self.query_pointer()
-            && let Some(s) = self.windows.get(&l.window)
-        {
-            let (sx, sy) = if l.window == self.root {
-                let scale = self.canvas.as_ref().map_or(1.0, |c| c.scale);
-                (f64::from(x) * scale, f64::from(y) * scale)
-            } else {
-                let scale = f64::from(self.scale());
-                if s.viewport.is_some() {
-                    (f64::from(x - s.x) / scale, f64::from(y - s.y) / scale)
-                } else {
-                    (f64::from(x - s.x), f64::from(y - s.y))
+        // leave the desktop's pointer where the X pointer is (frame content
+        // origin and the emulated mode's letterbox included)
+        if let Some((x, y)) = self.query_pointer() {
+            self.last_pos = Some((x, y));
+            if let Some((sx, sy)) = self.surface_point_of(l.window, x, y) {
+                l.locked.set_cursor_position_hint(sx, sy);
+                if let Some(s) = self.windows.get(&l.window)
+                    && s.frames > 0
+                    && !s.commit_hold.holding()
+                {
+                    s.surface.commit();
                 }
-            };
-            l.locked.set_cursor_position_hint(sx, sy);
-            s.surface.commit();
+            }
         }
         l.locked.destroy();
-        l.relative.destroy();
         crate::log!("-showwindows: pointer lock on {:#x} released", l.window);
         self.update_confine();
     }
 
     fn relative_motion(&mut self, dx: f64, dy: f64) {
+        self.expire_pending_lock();
         // the lock ends when the cursor shows again, or (for one taken for
         // a client's confining grab) when the grab does; a warp-triggered
-        // lock keeps until the cursor shows
+        // lock keeps until the cursor shows or the pointer leaves the window
         let blank = self.cursor.as_ref().is_some_and(|c| c.blank);
         if self.lock_ended(blank) {
             self.unlock();
@@ -7369,18 +7609,22 @@ impl State {
         // relative motion is in the compositor's logical units; the X
         // pointer is in X pixels
         let scale = f64::from(self.scale());
-        let Some(l) = self.lock.as_mut() else {
-            return;
+        let (ix, iy, window, grab, before) = {
+            let Some(l) = self.lock.as_mut() else {
+                return;
+            };
+            // from the first event after the warp, pending or active
+            if !emulation_applies_relative(l.emulation()) {
+                return;
+            }
+            let (rx, ry) = (l.rest.0 + dx * scale, l.rest.1 + dy * scale);
+            let (ix, iy) = (rx.trunc(), ry.trunc());
+            l.rest = (rx - ix, ry - iy);
+            if ix == 0.0 && iy == 0.0 {
+                return;
+            }
+            (ix, iy, l.window, l.grab, l.pos)
         };
-        if !l.active {
-            return;
-        }
-        let (rx, ry) = (l.rest.0 + dx * scale, l.rest.1 + dy * scale);
-        let (ix, iy) = (rx.trunc(), ry.trunc());
-        l.rest = (rx - ix, ry - iy);
-        if ix == 0.0 && iy == 0.0 {
-            return;
-        }
         // XTest relative motion: detail 1
         let _ = xtest::fake_input(
             &self.x,
@@ -7392,7 +7636,27 @@ impl State {
             iy as i16,
             0,
         );
-        self.last_pos = None;
+        let Some((x, y)) = self.query_pointer() else {
+            return;
+        };
+        self.last_pos = Some((x, y));
+        let moved = before != Some((x, y));
+        if moved {
+            self.set_lock_hint(window, x, y);
+        }
+        if let Some(l) = self.lock.as_mut().filter(|l| l.window == window) {
+            l.pos = Some((x, y));
+        }
+        // the lock ends when the X pointer leaves the locked window, unless
+        // a client confines it there; a grab-triggered lock keeps its own
+        // end rule (the grab's)
+        let outside = !self.pointer_in_window(window, x, y);
+        if lock_bounds_end(outside, grab, super::record::confining_grab()) {
+            crate::log!(
+                "-showwindows: the X pointer left the locked window {window:#x}: mouse-look ends"
+            );
+            self.unlock();
+        }
     }
 
     /// Whether a press at the pointer's content-local logical position lies
@@ -8213,6 +8477,15 @@ impl State {
             .min()?
             .as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
+    }
+
+    /// How long the main loop may sleep before a pending pointer lock's
+    /// 250 ms bound passes (the fallback to absolute motion).
+    fn pending_lock_timeout_ms(&self) -> Option<i32> {
+        let l = self.lock.as_ref().filter(|l| l.pending)?;
+        let age = (self.commit_clock)().saturating_duration_since(l.since);
+        let left = PENDING_LOCK_TIMEOUT.saturating_sub(age);
+        Some(left.as_micros().div_ceil(1000).clamp(1, 1000) as i32)
     }
 
     /// How long the main loop may sleep before a paced MoveResize is due.
@@ -9942,6 +10215,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                         .as_ref()
                         .map(|m| m.get_pointer(&p, qh, ()));
                     state.pointer = Some(p);
+                    state.ensure_relative_pointer();
                 }
             } else if let Some(p) = state.pointer.take() {
                 crate::vlog!("-showwindows: the seat has no pointer now");
@@ -9957,6 +10231,8 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 if state.lock.is_some() {
                     state.unlock();
                 }
+                // the relative pointer goes before its wl_pointer
+                state.drop_relative_pointer();
                 if p.version() >= 3 {
                     p.release();
                 }
@@ -11795,6 +12071,82 @@ mod tests {
         // not locked: nothing to end
         assert!(!relative_mode_ends(false, true, true, false));
         assert!(!relative_mode_ends(false, false, false, false));
+    }
+
+    #[test]
+    fn present_surface_point_is_the_inverse_of_present_game_point() {
+        // the letterboxed emulated mode: X root in, surface-local out, within
+        // one X pixel at S = 1 and S = 2, for several monitor sizes
+        let origin = (100, 50);
+        let game = (1280, 720);
+        for scale in [1.0f64, 2.0] {
+            for monitor in [(1920, 1080), (1600, 1000), (1920, 1000)] {
+                let (dw, dh) = letterbox(game, monitor);
+                let offset = ((monitor.0 - dw) / 2, (monitor.1 - dh) / 2);
+                for surface in [
+                    (
+                        f64::from(offset.0) / scale + 0.5,
+                        f64::from(offset.1) / scale + 0.5,
+                    ),
+                    (
+                        f64::from(offset.0 + dw / 2) / scale,
+                        f64::from(offset.1 + dh / 2) / scale,
+                    ),
+                    (
+                        f64::from(offset.0 + dw) / scale - 0.5,
+                        f64::from(offset.1 + dh) / scale - 0.5,
+                    ),
+                ] {
+                    let p = present_game_point(surface, origin, game, (dw, dh), offset, scale);
+                    let back = present_surface_point(
+                        p.0 * scale,
+                        p.1 * scale,
+                        origin,
+                        game,
+                        (dw, dh),
+                        offset,
+                        scale,
+                    );
+                    assert!(
+                        (back.0 - surface.0).abs() * scale < 1.0
+                            && (back.1 - surface.1).abs() * scale < 1.0,
+                        "S {scale}, monitor {monitor:?}: {surface:?} -> {back:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_emulation_state_machine_matches_xwayland() {
+        // absolute motion only without an emulation
+        assert!(!emulation_suppresses_absolute(Emulation::None));
+        assert!(emulation_suppresses_absolute(Emulation::Pending));
+        assert!(emulation_suppresses_absolute(Emulation::Active));
+        // relative deltas apply from the moment the lock is asked for
+        assert!(!emulation_applies_relative(Emulation::None));
+        assert!(emulation_applies_relative(Emulation::Pending));
+        assert!(emulation_applies_relative(Emulation::Active));
+        // the pending bound, and the fallback back to absolute motion
+        assert!(!pending_lock_timed_out(false, PENDING_LOCK_TIMEOUT));
+        assert!(!pending_lock_timed_out(
+            true,
+            PENDING_LOCK_TIMEOUT - Duration::from_millis(1)
+        ));
+        assert!(pending_lock_timed_out(true, PENDING_LOCK_TIMEOUT));
+    }
+
+    #[test]
+    fn the_lock_bounds_rule_ends_only_outside_and_unconfined() {
+        // inside: keep
+        assert!(!lock_bounds_end(false, false, false));
+        assert!(!lock_bounds_end(false, false, true));
+        // outside with no confining grab: end
+        assert!(lock_bounds_end(true, false, false));
+        // outside but a client confines the pointer: keep
+        assert!(!lock_bounds_end(true, false, true));
+        // a lock taken for a confining grab keeps its own end rule
+        assert!(!lock_bounds_end(true, true, false));
     }
 
     #[test]

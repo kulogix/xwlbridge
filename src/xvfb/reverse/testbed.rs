@@ -218,6 +218,12 @@ pub(super) struct Books {
     pub pool_sizes: HashMap<u32, usize>,
     /// Every `zwp_pointer_constraints_v1.lock_pointer`: (surface, pointer, lifetime).
     pub lock_pointers: Vec<(u32, u32, u32)>,
+    /// Every locked pointer object made, in order.
+    pub locked_pointer_ids: Vec<u32>,
+    /// Every `zwp_relative_pointer_manager_v1.get_relative_pointer`: (object, pointer).
+    pub relative_pointers: Vec<(u32, u32)>,
+    /// Every `zwp_locked_pointer_v1.set_cursor_position_hint`: (object, x, y).
+    pub hints: Vec<(u32, f64, f64)>,
     objects: HashMap<u32, Kind>,
     /// wl_shm buffers' sizes.
     buffers: HashMap<u32, (i32, i32)>,
@@ -435,6 +441,13 @@ impl Books {
             let (size, opcode) = ((w >> 16) as usize, (w & 0xffff) as u16);
             if size < 8 || at + size > data.len() {
                 break;
+            }
+            if id != 1 && !self.objects.contains_key(&id) && self.destroys.contains(&id) {
+                self.errors.push(format!(
+                    "request on destroyed object {id} (opcode {opcode})"
+                ));
+                at += size;
+                continue;
             }
             let arg = |i: usize| word(at + 8 + 4 * i);
             match (id, self.objects.get(&id).copied(), opcode) {
@@ -951,6 +964,7 @@ impl Books {
                 // zwp_pointer_constraints_v1.lock_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 1) => {
                     self.objects.insert(arg(0), Kind::LockedPointer);
+                    self.locked_pointer_ids.push(arg(0));
                     self.lock_pointers.push((arg(1), arg(2), arg(4)));
                 }
                 // confine_pointer(new_id, surface, pointer, region, lifetime)
@@ -983,10 +997,15 @@ impl Books {
                 (_, Some(Kind::PointerConstraints), 0) => self.destroyed(id, &mut out),
                 // locked_pointer.destroy/set_cursor_position_hint/set_region
                 (_, Some(Kind::LockedPointer), 0) => self.destroyed(id, &mut out),
-                (_, Some(Kind::LockedPointer), 1..=2) => {}
+                (_, Some(Kind::LockedPointer), 1) => {
+                    let fixed = |w: u32| f64::from(w as i32) / 256.0;
+                    self.hints.push((id, fixed(arg(0)), fixed(arg(1))));
+                }
+                (_, Some(Kind::LockedPointer), 2) => {}
                 // zwp_relative_pointer_manager_v1.get_relative_pointer(new_id, pointer)
                 (_, Some(Kind::RelativeManager), 1) => {
                     self.objects.insert(arg(0), Kind::RelativePointer);
+                    self.relative_pointers.push((arg(0), arg(1)));
                 }
                 (_, Some(Kind::RelativeManager), 0) => self.destroyed(id, &mut out),
                 (_, Some(Kind::RelativePointer), 0) => self.destroyed(id, &mut out),
@@ -1059,6 +1078,9 @@ fn gtk_properties(data: &[u8], at: usize) -> [Option<String>; 6] {
 pub(super) struct FakeMutter {
     books: Arc<Mutex<Books>>,
     sock: UnixStream,
+    /// The socket events to the client are written on, shared with the
+    /// reading thread so a test's event and a reply cannot interleave.
+    writer: Arc<Mutex<UnixStream>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -1074,7 +1096,8 @@ impl FakeMutter {
             waiting: waiting.into_iter().collect(),
             ..Books::default()
         }));
-        let (b, mut sock) = (books.clone(), server.try_clone().unwrap());
+        let writer = Arc::new(Mutex::new(server.try_clone().unwrap()));
+        let (b, mut sock, w) = (books.clone(), server.try_clone().unwrap(), writer.clone());
         let thread = std::thread::spawn(move || {
             let mut pending = Vec::new();
             let mut buf = vec![0u8; 1 << 16];
@@ -1086,8 +1109,13 @@ impl FakeMutter {
                 pending.extend_from_slice(&buf[..n]);
                 let (used, out) = b.lock().unwrap().handle(&pending, mutter);
                 pending.drain(..used);
-                if !out.is_empty() && sock.write_all(&out).is_err() {
-                    return;
+                if !out.is_empty() {
+                    let Ok(mut out_sock) = w.lock() else {
+                        return;
+                    };
+                    if out_sock.write_all(&out).is_err() {
+                        return;
+                    }
                 }
             }
         });
@@ -1095,6 +1123,7 @@ impl FakeMutter {
             FakeMutter {
                 books,
                 sock: server,
+                writer,
                 thread: Some(thread),
             },
             client,
@@ -1103,6 +1132,30 @@ impl FakeMutter {
 
     pub(super) fn books(&self) -> MutexGuard<'_, Books> {
         self.books.lock().unwrap()
+    }
+
+    /// Sends an event (object, opcode, arguments) from the fake compositor.
+    pub(super) fn send_event(&self, object: u32, opcode: u16, args: &[u8]) {
+        let m = message(object, opcode, args);
+        self.writer.lock().unwrap().write_all(&m).unwrap();
+    }
+
+    /// `zwp_locked_pointer_v1.locked` (or `unlocked`) for `object`.
+    pub(super) fn lock_event(&self, object: u32, locked: bool) {
+        self.send_event(object, u16::from(!locked), &[]);
+    }
+
+    /// `zwp_relative_pointer_v1.relative_motion` for `object`, the accelerated
+    /// and unaccelerated deltas both `(dx, dy)`.
+    pub(super) fn relative_motion(&self, object: u32, dx: f64, dy: f64) {
+        let fixed = |v: f64| ((v * 256.0).round() as i32).to_ne_bytes();
+        let mut a = Vec::new();
+        a.extend_from_slice(&0u32.to_ne_bytes());
+        a.extend_from_slice(&0u32.to_ne_bytes());
+        for v in [dx, dy, dx, dy] {
+            a.extend_from_slice(&fixed(v));
+        }
+        self.send_event(object, 0, &a);
     }
 }
 
@@ -4697,5 +4750,282 @@ mod tests {
         let demands = bed.atom(b"_NET_WM_STATE_DEMANDS_ATTENTION");
         assert!(supported.contains(&active), "{supported:?}");
         assert!(supported.contains(&demands), "{supported:?}");
+    }
+
+    /// A compositor surface for a blank X cursor (mouse-look's trigger).
+    fn blank_cursor(bed: &mut Bed) {
+        use super::super::CursorImage;
+        let compositor = bed.state.compositor.clone().expect("a compositor");
+        let surface = bed.state.surfaces.create(&compositor, &bed.qh, 0);
+        bed.state.cursor = Some(CursorImage {
+            surface,
+            buffer: None,
+            hot: (0, 0),
+            scale: 1,
+            image: None,
+            serial: 0,
+            blank: true,
+        });
+    }
+
+    /// Warps the reverse master's X pointer to root `(x, y)`.
+    fn warp(bed: &Bed, x: i16, y: i16) {
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        bed.client
+            .xinput_xi_warp_pointer(
+                x11rb::NONE,
+                bed.root,
+                0,
+                0,
+                0,
+                0,
+                i32::from(x) << 16,
+                i32::from(y) << 16,
+                bed.state.devs.pointer,
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+    }
+
+    fn assert_inverse(bed: &Bed, w: Window) {
+        let scale = bed.state.scale();
+        let s = &bed.state.windows[&w];
+        let (ox, oy) = s.frame.content_origin();
+        let (x0, y0) = (i32::from(s.at.0), i32::from(s.at.1));
+        for (dx, dy) in [(0, 0), (10, 10), (37, 29)] {
+            let x = (x0 + dx * i32::try_from(scale).unwrap()) as i16;
+            let y = (y0 + dy * i32::try_from(scale).unwrap()) as i16;
+            let (sx, sy) = bed.state.surface_point_of(w, x, y).expect("mapped");
+            let pos = bed
+                .state
+                .to_desk(w, sx - f64::from(ox), sy - f64::from(oy))
+                .expect("shown");
+            let (bx, by) =
+                crate::xvfb::selfdrag::root_position(pos, bed.state.screen, f64::from(scale));
+            assert!(
+                (i32::from(bx) - i32::from(x)).abs() <= 1
+                    && (i32::from(by) - i32::from(y)).abs() <= 1,
+                "{x},{y} -> {sx},{sy} -> {bx},{by} (S {scale})"
+            );
+            // the hint is surface-local: the content origin is included, not
+            // cancelled by the roundtrip above
+            let (ex, ey) =
+                if let Some(p) = s.present.as_ref().filter(|p| p.dest.0 > 0 && p.dest.1 > 0) {
+                    let (cx, cy) = super::super::present_surface_point(
+                        f64::from(x),
+                        f64::from(y),
+                        p.origin,
+                        p.game,
+                        p.dest,
+                        p.offset,
+                        f64::from(scale),
+                    );
+                    (cx + f64::from(ox), cy + f64::from(oy))
+                } else if s.viewport.is_some() {
+                    let k = f64::from(s.scales.input_scale(scale));
+                    (
+                        f64::from(x - s.at.0) / k + f64::from(ox),
+                        f64::from(y - s.at.1) / k + f64::from(oy),
+                    )
+                } else {
+                    let k = f64::from(scale);
+                    (
+                        f64::from(x - s.at.0) / k + f64::from(ox),
+                        f64::from(y - s.at.1) / k + f64::from(oy),
+                    )
+                };
+            assert!(
+                (sx - ex).abs() < 0.01 && (sy - ey).abs() < 0.01,
+                "{x},{y} -> {sx},{sy}, expected {ex},{ey} (content origin {ox},{oy}, S {scale})"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_point_of_inverts_to_desk_unframed_and_framed() {
+        let mut plain = bed!(false, []);
+        let w = plain.window((20, 30, 120, 90), false, &[]);
+        plain.settle();
+        assert_inverse(&plain, w);
+
+        let Some(mut framed) = Bed::framed(false) else {
+            eprintln!("skipped: no decorations here");
+            return;
+        };
+        let w = framed.window((20, 30, 120, 90), false, &[]);
+        framed.settle();
+        assert_inverse(&framed, w);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn surface_point_of_inverts_to_desk_at_2x_unframed_and_framed() {
+        let mut plain = bed!(false, []);
+        set_sync_scale(&mut plain, 2);
+        let w = plain.window((20, 30, 120, 90), false, &[]);
+        plain.settle();
+        assert_inverse(&plain, w);
+
+        let Some(mut bed) = Bed::framed(false) else {
+            eprintln!("skipped: no decorations here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let w = bed.window((20, 30, 120, 90), false, &[]);
+        bed.settle();
+        assert_inverse(&bed, w);
+    }
+
+    #[test]
+    fn absolute_motion_is_suppressed_while_pending_and_active_and_resumes_after_unlock() {
+        let mut bed = bed!(false, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        blank_cursor(&mut bed);
+        warp(&bed, 80, 80);
+        bed.state.last_pos = Some((80, 80));
+        bed.state.pointer_on = Some(w);
+        bed.state.lock_pointer(w, false);
+        bed.settle();
+        assert!(bed.state.lock.as_ref().is_some_and(|l| l.pending));
+        // pending: absolute motion does not move the X pointer
+        let before = bed.state.query_pointer().unwrap();
+        bed.state.motion(w, 100.0, 100.0, None);
+        bed.settle();
+        assert_eq!(bed.state.query_pointer(), Some(before), "pending");
+        // but relative deltas do, from the first event
+        let rel = bed.mutter.books().relative_pointers.last().unwrap().0;
+        bed.mutter.relative_motion(rel, 5.0, 4.0);
+        bed.settle();
+        let relative = bed.state.query_pointer().unwrap();
+        assert_ne!(relative, before, "relative motion while pending");
+        // active: still no absolute motion
+        let lp = bed
+            .mutter
+            .books()
+            .locked_pointer_ids
+            .last()
+            .unwrap()
+            .to_owned();
+        bed.mutter.lock_event(lp, true);
+        bed.settle();
+        assert!(bed.state.lock.as_ref().is_some_and(|l| l.active));
+        let before = bed.state.query_pointer().unwrap();
+        bed.state.motion(w, 150.0, 120.0, None);
+        bed.settle();
+        assert_eq!(bed.state.query_pointer(), Some(before), "active");
+        // unlocked: absolute motion is back
+        bed.state.unlock();
+        bed.settle();
+        bed.state.motion(w, 150.0, 120.0, None);
+        bed.settle();
+        let pos = bed.state.to_desk(w, 150.0, 120.0).unwrap();
+        assert_eq!(
+            bed.state.query_pointer(),
+            Some(crate::xvfb::selfdrag::root_position(
+                pos,
+                bed.state.screen,
+                f64::from(bed.state.scale())
+            ))
+        );
+    }
+
+    #[test]
+    fn a_pending_lock_falls_back_to_absolute_motion_after_250_ms() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        blank_cursor(&mut bed);
+        warp(&bed, 80, 80);
+        bed.state.last_pos = Some((80, 80));
+        bed.state.pointer_on = Some(w);
+        bed.state.lock_pointer(w, false);
+        bed.settle();
+        assert!(bed.state.lock.as_ref().is_some_and(|l| l.pending));
+        advance(251);
+        bed.state.motion(w, 150.0, 120.0, None);
+        bed.settle();
+        assert!(bed.state.lock.is_none(), "the pending lock fell back");
+        let pos = bed.state.to_desk(w, 150.0, 120.0).unwrap();
+        assert_eq!(
+            bed.state.query_pointer(),
+            Some(crate::xvfb::selfdrag::root_position(
+                pos,
+                bed.state.screen,
+                f64::from(bed.state.scale())
+            )),
+            "absolute motion resumed"
+        );
+    }
+
+    #[test]
+    fn the_relative_pointer_lives_with_wl_pointer_not_with_a_lock() {
+        let mut bed = bed!(false, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        blank_cursor(&mut bed);
+        for _ in 0..2 {
+            bed.state.lock_pointer(w, false);
+            bed.settle();
+            assert!(bed.state.lock.is_some());
+            bed.state.unlock();
+            bed.settle();
+        }
+        let books = bed.mutter.books();
+        assert_eq!(books.relative_pointers.len(), 1, "one for wl_pointer");
+        assert_eq!(books.lock_pointers.len(), 2, "a lock each time");
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_warp_lock_on_a_framed_window_at_2x_hints_the_x_pointer_surface_position() {
+        let Some(mut bed) = Bed::framed(false) else {
+            eprintln!("skipped: no decorations here");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        let w = bed.window((20, 30, 160, 120), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        blank_cursor(&mut bed);
+        warp(&bed, 100, 90);
+        bed.state.last_pos = Some((100, 90));
+        bed.state.pointer_on = Some(w);
+        bed.state.lock_pointer(w, false);
+        bed.settle();
+        let (lp, rel, hint) = {
+            let books = bed.mutter.books();
+            assert_eq!(books.lock_pointers.len(), 1);
+            (
+                books.locked_pointer_ids[0],
+                books.relative_pointers[0].0,
+                *books.hints.last().expect("the warp's hint"),
+            )
+        };
+        let expected = bed.state.surface_point_of(w, 100, 90).unwrap();
+        assert!(
+            (hint.1 - expected.0).abs() < 0.01 && (hint.2 - expected.1).abs() < 0.01,
+            "warp hint {hint:?}, expected {expected:?}"
+        );
+        // after a relative step that moved the X pointer, the hint is the X
+        // pointer's surface-local position (content origin included)
+        bed.mutter.lock_event(lp, true);
+        bed.settle();
+        let before = bed.mutter.books().hints.len();
+        bed.mutter.relative_motion(rel, 3.0, 2.0);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert!(books.hints.len() > before, "a hint after the step");
+        let (px, py) = bed.state.query_pointer().unwrap();
+        let expected = bed.state.surface_point_of(w, px, py).unwrap();
+        let hint = *books.hints.last().unwrap();
+        assert!(
+            (hint.1 - expected.0).abs() < 0.01 && (hint.2 - expected.1).abs() < 0.01,
+            "step hint {hint:?}, X pointer {px},{py} at {expected:?}"
+        );
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
 }

@@ -94,6 +94,13 @@ impl CommitHold {
         true
     }
 
+    /// Whether a hold is in force (read only: [`CommitHold::blocked`] is
+    /// what ends one). A bare commit of the surface meanwhile would apply the
+    /// held configure before the client drew it.
+    pub(super) fn holding(&self) -> bool {
+        self.hold.is_some()
+    }
+
     /// How long until the hold gives up (for the main loop's poll timeout).
     pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
         let h = self.hold?;

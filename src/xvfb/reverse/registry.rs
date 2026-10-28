@@ -43,7 +43,8 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.constraints = Some(registry.bind(name, 1, qh, ()))
                 }
                 "zwp_relative_pointer_manager_v1" => {
-                    state.relative_manager = Some(registry.bind(name, 1, qh, ()))
+                    state.relative_manager = Some(registry.bind(name, 1, qh, ()));
+                    state.ensure_relative_pointer();
                 }
                 "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
                 "wl_output" => {
