@@ -556,7 +556,8 @@ fn derive(g: &GnomeSettings, s: u32) -> BTreeMap<String, Value> {
 }
 
 /// The `RESOURCE_MANAGER` lines gsd-xsettings writes (`Xft.*`, `Xcursor.*`).
-fn resources(g: &GnomeSettings, s: u32) -> BTreeMap<String, String> {
+/// `xrdb` (00-xrdb ran) supplies `*customization` itself.
+fn resources(g: &GnomeSettings, s: u32, xrdb: bool) -> BTreeMap<String, String> {
     let iface = "org.gnome.desktop.interface";
     let s = s.max(1);
     let text_scale = g.double(iface, "text-scaling-factor", 1.0).max(0.1);
@@ -568,8 +569,11 @@ fn resources(g: &GnomeSettings, s: u32) -> BTreeMap<String, String> {
     let cursor_theme = g.string(iface, "cursor-theme", "Adwaita");
     let mut m = BTreeMap::new();
     // Xwayland's root has this; Xt apps read it to load their colour
-    // app-defaults. gsd-xsettings leaves it in place.
-    m.insert("*customization".into(), "-color".into());
+    // app-defaults. gsd-xsettings leaves it in place, and 00-xrdb supplies the
+    // distribution's own while the bridge runs the Xwayland-session.d scripts.
+    if !xrdb {
+        m.insert("*customization".into(), "-color".into());
+    }
     m.insert("Xft.dpi".into(), dpi.to_string());
     m.insert("Xft.antialias".into(), i64::from(aa != "none").to_string());
     m.insert("Xft.hinting".into(), i64::from(hint != "none").to_string());
@@ -736,7 +740,10 @@ impl Settings {
     fn publish(&mut self, conn: &RustConnection, scale: u32) -> Result<(), AnyError> {
         let scale = scale.max(1);
         let (table, res) = match self.gnome.as_ref() {
-            Some(g) => (derive(g, scale), resources(g, scale)),
+            Some(g) => (
+                derive(g, scale),
+                resources(g, scale, crate::xvfb::sessiond::xrdb_ran()),
+            ),
             None => (basic_values(scale), basic_resources(scale)),
         };
         self.serial = self.serial.wrapping_add(1);
@@ -756,6 +763,9 @@ impl Settings {
         // took the selection still learns that the settings it has are new
         self.announce(conn, self.selection)?;
         conn.sync()?;
+        // the distribution's Xwayland-session.d scripts wait for this first
+        // XSETTINGS/RESOURCE_MANAGER publish on the engine display
+        crate::xvfb::sessiond::published();
         self.scale = scale;
         let keys = self.current.len();
         if changed.is_empty() {
@@ -1426,7 +1436,7 @@ mod tests {
         assert_eq!(t["Gdk/UnscaledDPI"], Value::Int(122880));
         assert_eq!(t["Xft/DPI"], Value::Int(245760));
         assert_eq!(t["Gtk/CursorThemeSize"], Value::Int(48));
-        let r = resources(&g, 2);
+        let r = resources(&g, 2, false);
         assert_eq!(r["Xft.dpi"], "240");
         assert_eq!(r["Xcursor.size"], "48");
     }
@@ -1500,6 +1510,27 @@ mod tests {
         assert!(!table(&g, 1).contains_key("Gtk/EnableAnimations"));
         g.animations = true;
         assert_eq!(table(&g, 1)["Gtk/EnableAnimations"], Value::Int(1));
+    }
+
+    #[test]
+    fn customization_is_kept_only_without_xrdb() {
+        let g = gnome50();
+        assert_eq!(
+            resources(&g, 1, false)
+                .get("*customization")
+                .map(String::as_str),
+            Some("-color"),
+            "the hardcoded line when 00-xrdb did not run"
+        );
+        assert!(
+            !resources(&g, 1, true).contains_key("*customization"),
+            "00-xrdb supplies the distribution's own *customization"
+        );
+        // the merge leaves the line 00-xrdb put there alone
+        let old = "*customization:\t-color\nXft.dpi:\t96\n";
+        let new = merge_resources(old, &resources(&g, 1, true));
+        assert!(new.contains("*customization:\t-color"));
+        assert!(new.contains("Xft.dpi:\t96"));
     }
 
     #[test]

@@ -49,11 +49,11 @@ die() { local rc=$1; shift; say "$*"; exit "$rc"; }
 
 # ---------------------------------------------------------------- configuration
 
-CONFIG_KEYS=(engine capture uidisplay server rfb_port server_log server_args log bridge_args xvnc xvfb backend bridge display extension tray decorations desktopfiles windowbuttons hidpi)
+CONFIG_KEYS=(engine capture uidisplay server rfb_port server_log server_args log bridge_args xvnc xvfb backend bridge display extension tray decorations desktopfiles windowbuttons hidpi sessionscripts)
 declare -A CFG=(
   [engine]=auto [capture]=area [uidisplay]=auto [server]=vncserver-x11 [rfb_port]=5900
   [server_log]=30 [server_args]="" [log]=normal [bridge_args]="" [xvnc]=auto [xvfb]=auto
-  [backend]=gnome [bridge]=auto [display]=auto [extension]=auto [tray]=on [decorations]=on [desktopfiles]=on [windowbuttons]="" [hidpi]=on
+  [backend]=gnome [bridge]=auto [display]=auto [extension]=auto [tray]=on [decorations]=on [desktopfiles]=on [windowbuttons]="" [hidpi]=on [sessionscripts]=default
 )
 # the GNOME Shell extension for -showwindows' window integration (install.sh installs it; setting `extension`)
 WINDOWS_EXT=xwlbridge-windows@xwlbridge
@@ -113,6 +113,7 @@ cfg_validate() {
   case ${CFG[decorations]} in on|off) ;; *) CFG_ERRORS+=("decorations: '${CFG[decorations]}' is not on or off");; esac
   case ${CFG[desktopfiles]} in on|off) ;; *) CFG_ERRORS+=("desktopfiles: '${CFG[desktopfiles]}' is not on or off");; esac
   case ${CFG[hidpi]} in on|off) ;; *) CFG_ERRORS+=("hidpi: '${CFG[hidpi]}' is not on or off");; esac
+  case ${CFG[sessionscripts]} in default|all|off) ;; *) CFG_ERRORS+=("sessionscripts: '${CFG[sessionscripts]}' is not default, all or off");; esac
   if [ -n "${CFG[rfb_port]}" ] && [ "${CFG[rfb_port]}" != realvnc ]; then
     if [[ ! ${CFG[rfb_port]} =~ ^[0-9]{1,5}$ ]] || (( 10#${CFG[rfb_port]} < 1 || 10#${CFG[rfb_port]} > 65535 )); then
       CFG_ERRORS+=("rfb_port: '${CFG[rfb_port]}' is not a TCP port (1-65535), realvnc or empty")
@@ -149,7 +150,7 @@ cfg_bridge_args() {
     [[ $w == -* && $w != - && $w != -- ]] || break
     name=${w%%=*}; name=${name,,}
     case $name in
-      -display|-displayfd|-backend|-engine|-xserver|-screen|-clipboard|-outmgr|-cursor|-pwrmgr|-seat|-geometry|-fps|-xtestgrace|-pointerowner|-xtesthelpers|-xtestdrivers|-warm|-linger|-coldconnect|-coldwait|-xwayland|-uidisplay|-windowbuttons)
+      -display|-displayfd|-backend|-engine|-xserver|-screen|-clipboard|-outmgr|-cursor|-pwrmgr|-seat|-geometry|-fps|-xtestgrace|-pointerowner|-xtesthelpers|-xtestdrivers|-warm|-linger|-coldconnect|-coldwait|-xwayland|-uidisplay|-windowbuttons|-sessionscripts)
         if [[ $w == *=* ]]; then value=${w#*=}
         else i=$((i + 1)); value=${BRIDGE_ARGS[i]:-}; fi
         case $name in
@@ -318,6 +319,10 @@ build_command() {
   local tray_args=(); [ "${CFG[tray]}" = on ] || tray_args=(-notray)
   # hidpi=off: X pixels are logical pixels again (0.2.0), as -nohidpi
   local hidpi_args=(); [ "${CFG[hidpi]}" = on ] || hidpi_args=(-nohidpi)
+  # sessionscripts: which distribution Xwayland-session.d scripts -showwindows runs; the bridge's own default
+  # (default) is passed only when the setting differs, so the generated command lines stay the same
+  local sessionscripts_args=()
+  [ "${CFG[sessionscripts]}" = default ] || sessionscripts_args=(-sessionscripts "${CFG[sessionscripts]}")
   local w
   if [ "$MODE" = display ]; then
     # the bridge's X display alone, for X11 tools (xwlbridge.service): no VNC server, no RealVNC UI
@@ -329,6 +334,7 @@ build_command() {
     [[ -v BRIDGE_OVERRIDES[display] || ${CFG[display]} = auto ]] || CMD+=(-display "$((10#${CFG[display]#:}))")
     CMD+=("${tray_args[@]}")
     CMD+=("${hidpi_args[@]}")
+    CMD+=("${sessionscripts_args[@]}")
     [ -n "${CFG[windowbuttons]}" ] && CMD+=(-windowbuttons "${CFG[windowbuttons]}")
     [ "${CFG[decorations]}" = off ] && CMD+=(-nodecorations)
     [ "${CFG[desktopfiles]}" = off ] && CMD+=(-nodesktopfiles)
@@ -377,6 +383,7 @@ build_command() {
 
   CMD+=("${tray_args[@]}")
   CMD+=("${hidpi_args[@]}")
+  CMD+=("${sessionscripts_args[@]}")
   [ -n "${CFG[windowbuttons]}" ] && CMD+=(-windowbuttons "${CFG[windowbuttons]}")
   [ "${CFG[decorations]}" = off ] && CMD+=(-nodecorations)
   [ "${CFG[desktopfiles]}" = off ] && CMD+=(-nodesktopfiles)
@@ -757,7 +764,7 @@ ensure_config_file() {
 
 default_of() {
   case $1 in
-    engine|xvnc|xvfb|uidisplay|bridge|display|extension) echo auto;; capture) echo area;; server) echo vncserver-x11;; hidpi|tray|desktopfiles) echo on;;
+    engine|xvnc|xvfb|uidisplay|bridge|display|extension) echo auto;; capture) echo area;; server) echo vncserver-x11;; hidpi|tray|desktopfiles) echo on;; sessionscripts) echo default;;
     rfb_port) echo 5900;; server_log) echo 30;; log) echo normal;; backend) echo gnome;; *) echo "";;
   esac
 }

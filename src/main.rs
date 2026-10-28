@@ -218,6 +218,8 @@ extern "C" fn handle_term(sig: libc::c_int) {
     }
     #[cfg(feature = "xvfb")]
     xvfb::ime::withdraw();
+    #[cfg(feature = "xvfb")]
+    xvfb::sessiond::withdraw();
     childenv::withdraw();
     // SAFETY: does not allocate
     unsafe { libc::_exit(0) };
@@ -311,6 +313,8 @@ pub(crate) fn shutdown(code: i32) -> ! {
                 }
                 #[cfg(feature = "xvfb")]
                 xvfb::ime::withdraw();
+                #[cfg(feature = "xvfb")]
+                xvfb::sessiond::withdraw();
                 childenv::withdraw();
                 #[cfg(feature = "xvfb")]
                 xvfb::stop();
@@ -564,6 +568,13 @@ fn main() {
                 engine_a11y_bus = engine.a11y_bus;
                 if server.config.showwindows {
                     xvfb::ime::start(wayland_display.as_deref(), display);
+                    xvfb::sessiond::start(
+                        server.config.sessionscripts(),
+                        display,
+                        engine_xauthority.as_deref(),
+                        server.config.a11ybus,
+                        server.config.verbose,
+                    );
                 }
                 xvfb::spawn_agent(server.clone(), display, engine.auth);
             }
@@ -615,6 +626,8 @@ fn main() {
         server.dynres.finish(std::time::Duration::from_secs(3));
         #[cfg(feature = "xvfb")]
         xvfb::ime::withdraw();
+        #[cfg(feature = "xvfb")]
+        xvfb::sessiond::withdraw();
         childenv::withdraw();
         #[cfg(feature = "xvfb")]
         xvfb::stop();
@@ -689,6 +702,8 @@ fn main() {
             xvfb::stop();
             #[cfg(feature = "xvfb")]
             xvfb::ime::withdraw();
+            #[cfg(feature = "xvfb")]
+            xvfb::sessiond::withdraw();
             childenv::withdraw();
             process::exit(1);
         }
@@ -739,6 +754,8 @@ fn main() {
     }
     #[cfg(feature = "xvfb")]
     xvfb::ime::withdraw();
+    #[cfg(feature = "xvfb")]
+    xvfb::sessiond::withdraw();
     childenv::withdraw();
     // process::exit skips destructors: stop the stock X server explicitly
     // (its parent-death signal alone is not reliable everywhere, e.g. SELinux)
