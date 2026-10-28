@@ -109,10 +109,10 @@ mod identity;
 pub(crate) mod ime;
 // a shown GApplication's _GTK_* identity through gtk_shell1 (reverse.rs)
 pub(crate) mod gtkshell;
-// the distribution's Xwayland-session.d scripts for the engine display (-showwindows)
 mod motion;
 mod record;
 mod reverse;
+// the distribution's Xwayland-session.d scripts for the engine display (-showwindows)
 pub(crate) mod sessiond;
 // Xvnc's RFB SetDesktopSize: one RandR output per desktop monitor (rfb.rs)
 mod rfb;
