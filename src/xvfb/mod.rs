@@ -136,6 +136,8 @@ mod wmstate;
 // RECORD for -showwindows (record.rs, reverse.rs)
 mod wmfacts;
 pub mod xrelay;
+#[cfg_attr(not(test), allow(dead_code))]
+pub mod xsel;
 mod xserver;
 
 pub use xserver::resolve as resolve_server;
