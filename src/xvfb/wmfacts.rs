@@ -2361,6 +2361,39 @@ mod tests {
         assert_eq!(got, vec![(ours, 102, "GrabKeyboard")]);
     }
 
+    /// A suspend by one of the bridge's own connections (the reverse path's,
+    /// the agent's, the tray's) is no fact: it must not inhibit GNOME's idle
+    /// screen saver, while another client's suspend must.
+    #[test]
+    fn a_suspend_from_a_connection_of_ours_is_no_fact() {
+        use super::super::record::FROM_CLIENT;
+        let header = u8::from(HType::FROM_CLIENT_TIME) | u8::from(HType::FROM_CLIENT_SEQUENCE);
+        let little = cfg!(target_endian = "little");
+        let (agent, ours, c) = (0x20_0000, 0x60_0000, 0x40_0000);
+        let block = |time: u32, seq: u32, req: Vec<u8>| {
+            let mut b = Vec::new();
+            b.extend(time.to_ne_bytes());
+            b.extend(seq.to_ne_bytes());
+            b.extend(req);
+            b
+        };
+        let suspend = |seq| {
+            block(
+                100 + seq,
+                seq,
+                req(little, SAVER, SCREEN_SAVER_SUSPEND, &[L(1)]),
+            )
+        };
+        let mut r = Reader::new(MAJORS, MESSAGES, agent);
+        r.own_client(ours, true);
+        r.own_client(c, false);
+        for (who, data) in [(ours, suspend(5)), (c, suspend(6))] {
+            r.record(&record_reply(FROM_CLIENT, who, data, header, 5));
+        }
+        let got: Vec<(u32, &str)> = r.take().iter().map(|f| (f.client, f.what.name())).collect();
+        assert_eq!(got, vec![(c, "ScreenSaverSuspend")]);
+    }
+
     #[test]
     fn facts_print_one_line_without_message_data() {
         let f = Fact {
