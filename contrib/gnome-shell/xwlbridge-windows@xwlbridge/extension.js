@@ -63,12 +63,13 @@ const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
 const SIZE_LIMIT = 1 << 16;     // width, height
 const MAX_SUBSCRIBERS = 64;     // bus names that get signals
 const MAX_SUBSCRIBERS_PER_PID = 4;
-const MAX_PENDING = 256;        // SetInitialPosition entries waiting for their window
+const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState entries waiting for their window
 const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 
 const FEATURES = [
-    'move-resize', 'clamp-work-area', 'initial-position', 'activate', 'raise', 'above', 'demands-attention',
+    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'raise', 'above',
+    'demands-attention',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
@@ -97,6 +98,10 @@ const IFACE_XML = `
       <arg type="s" name="tag" direction="in"/>
       <arg type="i" name="x" direction="in"/>
       <arg type="i" name="y" direction="in"/>
+    </method>
+    <method name="SetInitialState">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="a{sv}" name="state" direction="in"/>
     </method>
     <method name="Activate">
       <arg type="s" name="tag" direction="in"/>
@@ -175,6 +180,15 @@ function checkPosition(x, y) {
         throw new DBusError(ERR_INVALID_ARGS, `position out of range: ${x},${y}`);
 }
 
+// An a{sv} boolean: GJS hands the values of a variant dictionary as
+// GLib.Variant (a plain JS boolean if it unpacked them); anything else is
+// the wrong type and is ignored for that key.
+function variantBool(v) {
+    if (v instanceof GLib.Variant)
+        return v.get_type_string() === 'b' ? v.get_boolean() : null;
+    return typeof v === 'boolean' ? v : null;
+}
+
 function isMaximized(win) {
     if (typeof win.is_maximized === 'function')
         return win.is_maximized();
@@ -192,7 +206,7 @@ export default class XwlbridgeWindows extends Extension {
         this._windows = new Map();      // Meta.Window -> {tagIds, tracked: null | {tag, pid, ids, shown, last}}
         this._subscribers = new Map();  // unique bus name -> {pid, watchId}
         this._pidLookups = new Map();   // unique bus name -> Promise<pid> while the bus answers
-        this._pending = new Map();      // `${pid}\n${tag}` -> {x, y, expires}
+        this._pending = new Map();      // `${pid}\n${tag}` -> {x, y, state, expires}
         this._dirty = new Set();        // tracked windows whose state may have changed
         this._restackDirty = false;
         this._monitorsDirty = false;
@@ -307,6 +321,11 @@ export default class XwlbridgeWindows extends Extension {
             'notify::maximized-horizontally', 'notify::maximized-vertically', 'notify::fullscreen',
             'notify::above', 'notify::appears-focused', 'notify::on-all-workspaces', 'notify::main-monitor'])
             tracked.ids.push(win.connect(signal, dirty));
+        // its state at map is applied now, before its first show (and so before its first paint): mutter
+        // applies an X window's initial state at manage; waiting for 'shown' is too late (another 'shown'
+        // handler, such as the probe's, runs before this one). The position still waits for 'shown' below
+        // (mutter's placement undoes a move before it)
+        this._applyPendingState(win, tracked);
         // showing or not moves it in the order Restacked reports
         for (const signal of ['workspace-changed', 'notify::minimized', 'notify::on-all-workspaces'])
             tracked.ids.push(win.connect(signal, () => this._queueRestack()));
@@ -391,7 +410,27 @@ export default class XwlbridgeWindows extends Extension {
         return {rect: rectArray(r), monitor: win.get_monitor(), workspace, flags};
     }
 
-    // ------------------------------------------------------------------ initial position
+    // ------------------------------------------------------------------ initial position and state
+
+    // The state at map, applied as soon as the window is tracked (before its first show): keep-above and
+    // attention must be in force from the first frame, as mutter applies an X window's initial state at
+    // manage. The position (if one waits too) stays for 'shown'.
+    _applyPendingState(win, tracked) {
+        const key = `${tracked.pid}\n${tracked.tag}`;
+        const p = this._pending.get(key);
+        if (!p)
+            return;
+        if (p.expires < GLib.get_monotonic_time()) {
+            this._pending.delete(key);
+            return;
+        }
+        if (!p.state)
+            return;
+        this._applyInitialState(win, p.state);
+        delete p.state;
+        if (p.x === undefined)
+            this._pending.delete(key);
+    }
 
     _applyPending(win, tracked) {
         const key = `${tracked.pid}\n${tracked.tag}`;
@@ -399,7 +438,15 @@ export default class XwlbridgeWindows extends Extension {
         if (!p)
             return;
         this._pending.delete(key);
-        if (p.expires < GLib.get_monotonic_time() || win.is_fullscreen() || isMaximized(win))
+        if (p.expires < GLib.get_monotonic_time())
+            return;
+        // the state at map first, if it is still waiting (normally applied at track time); unlike the
+        // position, a fullscreen/maximised window keeps it
+        if (p.state)
+            this._applyInitialState(win, p.state);
+        if (p.x === undefined)
+            return;
+        if (win.is_fullscreen() || isMaximized(win))
             return;
         const r = win.get_frame_rect();
         if (r.x !== p.x || r.y !== p.y)
@@ -417,26 +464,81 @@ export default class XwlbridgeWindows extends Extension {
                 return null;
             }
         }
-        this._storePending(pid, tag, x, y);
+        this._storePending(pid, tag, {x, y});
         return null;
     }
 
-    _storePending(pid, tag, x, y) {
+    _setInitialState(pid, [tag, state]) {
+        checkTag(tag);
+        const parsed = {};
+        if (state && typeof state === 'object') {
+            const above = variantBool(state.above);
+            if (above !== null)
+                parsed.above = above;
+            const attention = variantBool(state.attention);
+            if (attention !== null)
+                parsed.attention = attention;
+        }
+        // unknown keys (later tasks add more) and wrong-typed values are
+        // ignored: no error, and nothing to apply for them
+        if (parsed.above === undefined && parsed.attention === undefined)
+            return null;
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (t && t.tag === tag && t.pid === pid) {
+                // tracked already, shown or not: apply now (before its first show if it has not shown yet)
+                this._applyInitialState(win, parsed);
+                const key = `${pid}\n${tag}`;
+                const p = this._pending.get(key);
+                if (p) {
+                    delete p.state;
+                    if (p.x === undefined)
+                        this._pending.delete(key);
+                }
+                return null;
+            }
+        }
+        this._storePending(pid, tag, {state: parsed});
+        return null;
+    }
+
+    _applyInitialState(win, state) {
+        if (state.above !== undefined) {
+            if (state.above)
+                win.make_above();
+            else
+                win.unmake_above();
+        }
+        if (state.attention !== undefined) {
+            if (state.attention)
+                win.set_demands_attention();
+            else
+                win.unset_demands_attention();
+        }
+    }
+
+    _storePending(pid, tag, values) {
         const now = GLib.get_monotonic_time();
         for (const [k, p] of this._pending) {
             if (p.expires < now)
                 this._pending.delete(k);
         }
         const key = `${pid}\n${tag}`;
-        this._pending.delete(key);
+        const old = this._pending.get(key);
         // a process pushes out only its own entries (oldest first); at the global ceiling, the oldest entry of
         // the process with the most
-        const own = [...this._pending].filter(([, p]) => p.pid === pid);
-        if (own.length >= MAX_PENDING_PER_PID)
-            this._pending.delete(own[0][0]);
-        while (this._pending.size >= MAX_PENDING)
-            this._pending.delete(this._oldestOfBusiest(this._pending));
-        this._pending.set(key, {pid, x, y, expires: now + PENDING_TTL_US});
+        if (!old) {
+            const own = [...this._pending].filter(([, p]) => p.pid === pid);
+            if (own.length >= MAX_PENDING_PER_PID)
+                this._pending.delete(own[0][0]);
+            while (this._pending.size >= MAX_PENDING)
+                this._pending.delete(this._oldestOfBusiest(this._pending));
+        }
+        // a position and a state for one window share its entry
+        const p = old ?? {pid, expires: now + PENDING_TTL_US};
+        Object.assign(p, values);
+        p.expires = now + PENDING_TTL_US;
+        this._pending.set(key, p);
     }
 
     // The first key (oldest) of the pid with the most entries in map (values carry .pid).
@@ -662,6 +764,7 @@ export default class XwlbridgeWindows extends Extension {
         add('Features', () => new GLib.Variant('(as)', [this._hasTags ? FEATURES : []]), false);
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);
+        add('SetInitialState', this._setInitialState);
         add('Activate', (pid, [tag, timestamp]) => {
             const win = this._find(tag, pid);
             // 0 would be "now", which mutter does not check for focus stealing

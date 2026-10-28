@@ -1414,6 +1414,140 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "gnome")]
+    fn sync_features(bed: &mut Bed, features: &[&str]) {
+        let sync = bed.state.sync.as_mut().expect("set_sync_scale first");
+        sync.available = true;
+        sync.on = true;
+        sync.features = features.iter().map(|f| (*f).to_owned()).collect();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_mapped_above_asks_its_initial_state_once_before_the_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // with `initial-state` the state at map goes in one SetInitialState,
+        // so the extension applies it before the window's first show; the
+        // map's sync_flags finds it told and sends no SetAbove
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "demands-attention", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let w = bed.window((20, 20, 200, 150), false, &[above]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: true,
+                attention: false,
+            }],
+            "one SetInitialState at map, and no SetAbove"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_initial_state_feature_a_window_mapped_above_is_told_today() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "demands-attention"]);
+        bed.state.announce_wm().unwrap();
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let w = bed.window((20, 20, 200, 150), false, &[above]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetAbove { xid: w, on: true }],
+            "an old extension: today's SetAbove"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn urgency_at_map_is_asked_as_initial_attention() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "demands-attention", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        // flags: InputHint | UrgencyHint; input: yes
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[0x101, 1, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: id,
+                above: false,
+                attention: true,
+            }],
+            "WM_HINTS urgency is attention at map, and no SetDemandsAttention"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_no_such_window_failure_retells_the_state_once_per_burst() {
+        use crate::xvfb::winsync::{Event, Request};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "demands-attention", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let w = bed.window((20, 20, 200, 150), false, &[above]);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        let failed = || Event::Failed {
+            xid: w,
+            method: "SetAbove",
+            error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
+            answered: true,
+        };
+        bed.state.sync_event(failed());
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetAbove { xid: w, on: true }],
+            "the lost telling is told once more"
+        );
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_event(failed());
+        assert!(
+            bed.state.sync.as_ref().unwrap().sent.is_empty(),
+            "a second failure in the same burst does not loop"
+        );
+    }
+
     #[test]
     fn a_pager_close_request_sends_wm_delete_window() {
         // wmctrl -c: _NET_CLOSE_WINDOW is WM_DELETE_WINDOW when the client
@@ -2319,6 +2453,8 @@ mod tests {
         use crate::xvfb::winsync;
         bed.state.sync = Some(Sync {
             client: winsync::bus::Client::spawn_at(0, None).unwrap(),
+            #[cfg(test)]
+            sent: Vec::new(),
             available: false,
             on: false,
             monitors: None,
@@ -2341,6 +2477,7 @@ mod tests {
             sent_at: HashMap::new(),
             due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
+            retried: HashSet::new(),
         });
         if let Some(p) = bed.state.decor.as_mut() {
             p.set_scale(f64::from(scale));

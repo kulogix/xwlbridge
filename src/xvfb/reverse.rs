@@ -41,7 +41,7 @@
 //!   locked (pointer-constraints) and its unaccelerated relative motion is
 //!   injected as relative XTest motion, as Xwayland emulates warps.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -2092,6 +2092,10 @@ struct CursorImage {
 /// fits too (`on`; `winsync::Reach`).
 struct Sync {
     client: winsync::bus::Client,
+    /// The requests sent, in order (tests: they observe what the bridge
+    /// tells the desktop without a bus).
+    #[cfg(test)]
+    sent: Vec<winsync::Request>,
     /// The extension is there and compatible: window state (keep-above,
     /// attention, activation) syncs (`State::state_synced`).
     available: bool,
@@ -2141,6 +2145,10 @@ struct Sync {
     /// The desktop's geometry reports that wait for the layout they are in
     /// (after a `MonitorsChanged`, until `GetMonitors` answers).
     layout: winsync::LayoutGate<Held>,
+    /// Windows whose state a `NoSuchWindow` failure retold in this burst:
+    /// a second failure before the desktop's next word does not retell
+    /// them again.
+    retried: HashSet<Window>,
 }
 
 /// A desktop geometry report that waits for its layout
@@ -2158,6 +2166,13 @@ enum Held {
 }
 
 impl Sync {
+    /// Tells the extension `r` (and, in tests, remembers it).
+    fn tell(&mut self, r: winsync::Request) {
+        #[cfg(test)]
+        self.sent.push(r.clone());
+        self.client.send(r);
+    }
+
     /// Whether the extension has `feature` (its `Features`).
     fn has(&self, feature: &str) -> bool {
         self.features.iter().any(|f| f == feature)
@@ -2204,10 +2219,10 @@ impl Sync {
         }
         if !self.monitors_asked {
             self.monitors_asked = true;
-            self.client.send(Request::GetMonitors);
+            self.tell(Request::GetMonitors);
         }
         if self.work_area {
-            self.client.send(Request::GetWorkArea);
+            self.tell(Request::GetWorkArea);
         }
     }
 
@@ -2480,6 +2495,8 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
     match winsync::bus::Client::spawn(display) {
         Ok(client) => Some(Sync {
             client,
+            #[cfg(test)]
+            sent: Vec::new(),
             available: false,
             on: false,
             monitors: None,
@@ -2502,6 +2519,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             sent_at: HashMap::new(),
             due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
+            retried: HashSet::new(),
         }),
         Err(e) => {
             crate::log!("-showwindows: no window sync with the desktop ({e}): {keep}");
@@ -4295,12 +4313,12 @@ impl State {
         if self.synced()
             && let Some((ix, iy)) =
                 winsync::initial_position(&self.normal_hints(w), asked.0, asked.1)
-            && let Some(sync) = self.sync.as_ref()
+            && let Some(sync) = self.sync.as_mut()
         {
             let (ox, oy) = frame.content_origin();
             let space = sync.geo.space();
             let desk = space.to_desk(Rect::new(ix, iy, 1, 1));
-            sync.client.send(Request::SetInitialPosition {
+            sync.tell(Request::SetInitialPosition {
                 xid: w,
                 x: desk.x - ox,
                 y: desk.y - oy,
@@ -4313,17 +4331,36 @@ impl State {
             // the screen's edge (place.c); the X window went where the
             // screen's rules put it (show's fit), so the desktop opens it
             // there too
-            if let Some(sync) = self.sync.as_ref() {
+            if let Some(sync) = self.sync.as_mut() {
                 let (ox, oy) = frame.content_origin();
                 let desk = sync
                     .geo
                     .space()
                     .to_desk(Rect::new(i32::from(x), i32::from(y), 1, 1));
-                sync.client.send(Request::SetInitialPosition {
+                sync.tell(Request::SetInitialPosition {
                     xid: w,
                     x: desk.x - ox,
                     y: desk.y - oy,
                 });
+            }
+        }
+        // the window's state at map (keep-above, demands-attention) is asked
+        // before the first commit like its initial position, through the
+        // extension's pending initial state: mutter applies an X window's
+        // initial state at manage, so its first frame already has it and the
+        // request cannot race the window's tag (winstate audit C2)
+        if self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state")) {
+            let attention = pre_map.attention || winsync::urgent(&self.wm_hints(w));
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::SetInitialState {
+                    xid: w,
+                    above: pre_map.above,
+                    attention,
+                });
+                // sync_flags at map finds the window told already: no second
+                // SetAbove/SetDemandsAttention for it
+                sync.layers.mark_told(w, pre_map.above);
+                sync.attention.mark_told(w, attention);
             }
         }
         // the header, its own subsurface of the content surface
@@ -5131,7 +5168,7 @@ impl State {
             && self.state_synced_toplevel(p)
             && let Some(sync) = self.sync.as_mut()
         {
-            sync.client.send(Request::Activate {
+            sync.tell(Request::Activate {
                 xid: p,
                 timestamp: self.input_time,
             });
@@ -7897,7 +7934,7 @@ impl State {
             // winsync works in content coordinates; the extension's
             // MoveResize is the xdg window geometry (the whole surface)
             let (sx, sy, sw, sh) = f.surface_rect(mr.rect.x, mr.rect.y, mr.rect.w, mr.rect.h);
-            sync.client.send(Request::MoveResize {
+            sync.tell(Request::MoveResize {
                 xid: w,
                 rect: Rect::new(sx, sy, sw, sh),
                 flags: mr.flags,
@@ -8123,6 +8160,13 @@ impl State {
     /// there, geometry only while the layout fits too.
     fn sync_event(&mut self, e: winsync::Event) {
         use winsync::Event as E;
+        // a `NoSuchWindow` retelling is once per window per burst: anything
+        // else the extension says starts a new one
+        if !matches!(e, E::Failed { .. })
+            && let Some(sync) = self.sync.as_mut()
+        {
+            sync.retried.clear();
+        }
         let parts = self.reach().takes(&e);
         // a MoveResize's reply or a resync stamped after a MonitorsChanged
         // is in the new layout: it waits for its S (`winsync::LayoutGate`)
@@ -8182,6 +8226,35 @@ impl State {
                 crate::vlog!("-showwindows: window sync: {method} of {xid:#x} failed: {error}");
                 if kick {
                     self.sync_kick(xid);
+                }
+                // A call that overtook the window's tag got NoSuchWindow:
+                // what it was told to the desktop is not in force, so forget
+                // that it was told and tell it once more (a second failure
+                // in the same burst is that retelling failing: no loop).
+                let state_method = matches!(
+                    method,
+                    "SetAbove"
+                        | "SetDemandsAttention"
+                        | "SetInitialState"
+                        | "Raise"
+                        | "Activate"
+                        | "Stick"
+                        | "SetWorkspace"
+                        | "Minimize"
+                );
+                let retell = state_method
+                    && error.contains("NoSuchWindow")
+                    && self.is_toplevel(xid)
+                    && self.sync.as_mut().is_some_and(|sync| {
+                        if !sync.retried.insert(xid) {
+                            return false;
+                        }
+                        sync.layers.forget_told(xid);
+                        sync.attention.forget_told(xid);
+                        true
+                    });
+                if retell {
+                    self.sync_flags(xid);
                 }
             }
             E::Changed {
@@ -8367,8 +8440,7 @@ impl State {
         let above = sync.layers.first_report(xid, on);
         let attention = sync.attention.told(xid);
         if attention {
-            sync.client
-                .send(Request::SetDemandsAttention { xid, on: true });
+            sync.tell(Request::SetDemandsAttention { xid, on: true });
         }
         if above {
             self.sync_flags(xid);
@@ -8512,8 +8584,7 @@ impl State {
             }
             sync.layers.retell();
             for w in sync.attention.retell() {
-                sync.client
-                    .send(Request::SetDemandsAttention { xid: w, on: true });
+                sync.tell(Request::SetDemandsAttention { xid: w, on: true });
             }
         }
         self.announce_sync();
@@ -8539,8 +8610,8 @@ impl State {
         // after the tellings (one thread sends them in order, so it says
         // what they did): the extension reported each window when it was
         // enabled, before this bridge was its caller, so that went to nobody
-        if let Some(sync) = self.sync.as_ref() {
-            sync.client.send(Request::GetState);
+        if let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::GetState);
         }
         // a new extension may lack a feature the old one had
         for w in tops {
@@ -8622,7 +8693,7 @@ impl State {
         };
         let was = std::mem::replace(&mut sync.on, on);
         if on {
-            sync.client.send(Request::GetState);
+            sync.tell(Request::GetState);
             // (the work area's atoms come and go with its properties)
             self.publish_work_area();
             crate::vlog!("-showwindows: window sync on: windows and the desktop follow each other");
@@ -9029,7 +9100,7 @@ impl State {
                         return Do::Nothing;
                     }
                     if let Some(sync) = self.sync.as_mut() {
-                        sync.client.send(Request::Raise { xid: w });
+                        sync.tell(Request::Raise { xid: w });
                     }
                     crate::vlog!("-showwindows: {w:#x} {why}: already focused, raised");
                     return Do::RaiseOnly;
@@ -9037,7 +9108,7 @@ impl State {
                 let Some(sync) = self.sync.as_mut() else {
                     return Do::Nothing;
                 };
-                sync.client.send(Request::Activate { xid: w, timestamp });
+                sync.tell(Request::Activate { xid: w, timestamp });
                 crate::vlog!("-showwindows: {w:#x} {why}: activated with timestamp {timestamp}");
                 Do::Activate(timestamp)
             }
@@ -9048,7 +9119,7 @@ impl State {
                     );
                     return Do::Nothing;
                 };
-                sync.client.send(Request::Raise { xid: w });
+                sync.tell(Request::Raise { xid: w });
                 crate::vlog!("-showwindows: {w:#x} {why}: raised");
                 Do::RaiseOnly
             }
@@ -9147,7 +9218,7 @@ impl State {
         sync.layers.set(w, above, parent);
         let told = sync.layers.changes();
         for &(x, on) in &told {
-            sync.client.send(Request::SetAbove { xid: x, on });
+            sync.tell(Request::SetAbove { xid: x, on });
             crate::log!(
                 "-showwindows: {x:#x} {}",
                 if on {
@@ -9159,8 +9230,7 @@ impl State {
         }
         let attention = sync.attention.hint(w, attention);
         if let Some(on) = attention {
-            sync.client
-                .send(Request::SetDemandsAttention { xid: w, on });
+            sync.tell(Request::SetDemandsAttention { xid: w, on });
             crate::log!(
                 "-showwindows: {w:#x} {}",
                 if on {
@@ -9195,12 +9265,13 @@ impl State {
         sync.stamps.forget(w);
         sync.stack_echo.remove(&w);
         sync.sent_at.remove(&w);
+        sync.retried.remove(&w);
         sync.due.remove(&w);
         sync.order.retain(|x| *x != w);
         if state {
             // its transient children no longer inherit its keep-above
             for (x, on) in sync.layers.changes() {
-                sync.client.send(Request::SetAbove { xid: x, on });
+                sync.tell(Request::SetAbove { xid: x, on });
             }
         }
     }
