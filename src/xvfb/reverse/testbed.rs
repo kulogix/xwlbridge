@@ -67,6 +67,11 @@ enum Kind {
     /// gtk_shell1 and the gtk_surface1s it makes.
     GtkShell,
     GtkSurface,
+    /// wl_data_device_manager, its data devices and offers.
+    DataDeviceManager,
+    DataDevice,
+    DataOffer,
+    DataSource,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
     Activation,
@@ -226,6 +231,20 @@ pub(super) struct Books {
     pub relative_pointers: Vec<(u32, u32)>,
     /// Every `zwp_locked_pointer_v1.set_cursor_position_hint`: (object, x, y).
     pub hints: Vec<(u32, f64, f64)>,
+    /// Every `wl_data_device_manager.get_data_device`: (device, seat).
+    pub data_devices: Vec<(u32, u32)>,
+    /// Every `wl_data_device.data_offer` the fake sent, in order.
+    pub data_offers: Vec<u32>,
+    /// Every `wl_data_offer.destroy` the bridge made, in order.
+    pub offer_destroys: Vec<u32>,
+    /// The offers introduced and not destroyed yet.
+    pub live_offers: HashSet<u32>,
+    /// The offers whose destroy the bridge made (a request after that is an error).
+    dead_offers: HashSet<u32>,
+    /// The next id the fake gives an object it makes.
+    next_server_id: u32,
+    /// Announce `wl_data_device_manager` before `wl_seat` (otherwise after).
+    manager_first: bool,
     objects: HashMap<u32, Kind>,
     /// wl_shm buffers' sizes.
     buffers: HashMap<u32, (i32, i32)>,
@@ -268,7 +287,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 11] = [
+const GLOBALS: [(u32, &str, u32, Kind); 12] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -297,6 +316,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 11] = [
         1,
         Kind::RelativeManager,
     ),
+    (12, "wl_data_device_manager", 3, Kind::DataDeviceManager),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -462,9 +482,17 @@ impl Books {
                 (1, _, 1) => {
                     let registry = arg(0);
                     self.objects.insert(registry, Kind::Registry);
-                    for (name, interface, version, _) in GLOBALS {
-                        if (interface == "gtk_shell1" && !mutter)
-                            || (interface == "xdg_activation_v1" && !activation)
+                    let mut globals: Vec<_> = GLOBALS.iter().collect();
+                    if self.manager_first {
+                        globals.sort_by_key(|g| match g.3 {
+                            Kind::DataDeviceManager => 0,
+                            Kind::Seat => 1,
+                            _ => 2,
+                        });
+                    }
+                    for (name, interface, version, _) in globals {
+                        if (*interface == "gtk_shell1" && !mutter)
+                            || (*interface == "xdg_activation_v1" && !activation)
                         {
                             continue;
                         }
@@ -979,6 +1007,43 @@ impl Books {
                     self.inhibitors.remove(&id);
                     self.destroyed(id, &mut out);
                 }
+                // wl_data_device_manager.create_data_source / get_data_device
+                (_, Some(Kind::DataDeviceManager), 0) => {
+                    self.objects.insert(arg(0), Kind::DataSource);
+                }
+                (_, Some(Kind::DataDeviceManager), 1) => {
+                    let (device, seat) = (arg(0), arg(1));
+                    self.objects.insert(device, Kind::DataDevice);
+                    self.data_devices.push((device, seat));
+                }
+                // wl_data_device.release
+                (_, Some(Kind::DataDevice), 2) => self.destroyed(id, &mut out),
+                // wl_data_offer.accept/receive/destroy/finish/set_actions
+                (_, Some(Kind::DataOffer), opcode) => {
+                    if self.dead_offers.contains(&id) {
+                        self.errors.push(format!(
+                            "wl_data_offer@{id}: request {opcode} after destroy"
+                        ));
+                    } else if opcode != 2 {
+                        let what = match opcode {
+                            0 => "accept",
+                            1 => "receive",
+                            3 => "finish",
+                            4 => "set_actions",
+                            _ => "request",
+                        };
+                        self.errors
+                            .push(format!("wl_data_offer@{id}: {what} in DND-0"));
+                    } else {
+                        self.live_offers.remove(&id);
+                        self.dead_offers.insert(id);
+                        self.offer_destroys.push(id);
+                        self.destroyed(id, &mut out);
+                    }
+                }
+                // wl_data_source.offer/destroy (none is made in DND-0)
+                (_, Some(Kind::DataSource), 0) => {}
+                (_, Some(Kind::DataSource), 1) => self.destroyed(id, &mut out),
                 // zwp_pointer_constraints_v1.lock_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 1) => {
                     self.objects.insert(arg(0), Kind::LockedPointer);
@@ -1103,16 +1168,22 @@ pub(super) struct FakeMutter {
 }
 
 impl FakeMutter {
-    /// A fake mutter (`mutter`: it announces `gtk_shell1`) whose Xwayland waits on the numbers `waiting`, and the
-    /// client end of its connection.
-    pub(super) fn start(
+    /// A fake mutter (`mutter`: it announces `gtk_shell1`) whose Xwayland
+    /// waits on the numbers `waiting`, and the client end of its connection.
+    /// `activation`: announce `xdg_activation_v1`; `manager_first`: announce
+    /// `wl_data_device_manager` before `wl_seat` (the globals arrive in
+    /// either order).
+    fn start_with(
         mutter: bool,
         waiting: impl IntoIterator<Item = u32>,
         activation: bool,
+        manager_first: bool,
     ) -> (FakeMutter, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         let books = Arc::new(Mutex::new(Books {
             waiting: waiting.into_iter().collect(),
+            next_server_id: 0xff00_0000,
+            manager_first,
             ..Books::default()
         }));
         let writer = Arc::new(Mutex::new(server.try_clone().unwrap()));
@@ -1153,10 +1224,16 @@ impl FakeMutter {
         self.books.lock().unwrap()
     }
 
+    /// Sends events to the bridge as mutter would. (Tests call this when no
+    /// request of the bridge is being answered; the fake's reader thread is
+    /// then waiting.)
+    fn send(&self, out: &[u8]) {
+        self.writer.lock().unwrap().write_all(out).unwrap();
+    }
+
     /// Sends an event (object, opcode, arguments) from the fake compositor.
     pub(super) fn send_event(&self, object: u32, opcode: u16, args: &[u8]) {
-        let m = message(object, opcode, args);
-        self.writer.lock().unwrap().write_all(&m).unwrap();
+        self.send(&message(object, opcode, args));
     }
 
     /// `zwp_locked_pointer_v1.locked` (or `unlocked`) for `object`.
@@ -1175,6 +1252,77 @@ impl FakeMutter {
             a.extend_from_slice(&fixed(v));
         }
         self.send_event(object, 0, &a);
+    }
+
+    /// `wl_data_device.data_offer`: a new offer, its id.
+    pub(super) fn data_offer(&self, device: u32) -> u32 {
+        let id = {
+            let mut books = self.books();
+            let id = books.next_server_id;
+            books.next_server_id += 1;
+            books.objects.insert(id, Kind::DataOffer);
+            books.live_offers.insert(id);
+            books.data_offers.push(id);
+            id
+        };
+        self.send(&message(device, 0, &id.to_ne_bytes()));
+        id
+    }
+
+    /// `wl_data_offer.offer`.
+    pub(super) fn offer_mime(&self, offer: u32, mime: &str) {
+        self.send(&message(offer, 0, &string(mime)));
+    }
+
+    /// `wl_data_offer.source_actions`.
+    pub(super) fn offer_source_actions(&self, offer: u32, actions: u32) {
+        self.send(&message(offer, 1, &actions.to_ne_bytes()));
+    }
+
+    /// `wl_data_offer.action`.
+    pub(super) fn offer_action(&self, offer: u32, action: u32) {
+        self.send(&message(offer, 2, &action.to_ne_bytes()));
+    }
+
+    /// `wl_data_device.enter`.
+    pub(super) fn enter(
+        &self,
+        device: u32,
+        serial: u32,
+        surface: u32,
+        x: f64,
+        y: f64,
+        offer: Option<u32>,
+    ) {
+        let mut args = serial.to_ne_bytes().to_vec();
+        args.extend_from_slice(&surface.to_ne_bytes());
+        args.extend_from_slice(&((x * 256.0) as i32).to_ne_bytes());
+        args.extend_from_slice(&((y * 256.0) as i32).to_ne_bytes());
+        args.extend_from_slice(&offer.unwrap_or(0).to_ne_bytes());
+        self.send(&message(device, 1, &args));
+    }
+
+    /// `wl_data_device.motion`.
+    pub(super) fn motion(&self, device: u32, time: u32, x: f64, y: f64) {
+        let mut args = time.to_ne_bytes().to_vec();
+        args.extend_from_slice(&((x * 256.0) as i32).to_ne_bytes());
+        args.extend_from_slice(&((y * 256.0) as i32).to_ne_bytes());
+        self.send(&message(device, 3, &args));
+    }
+
+    /// `wl_data_device.leave`.
+    pub(super) fn leave(&self, device: u32) {
+        self.send(&message(device, 2, &[]));
+    }
+
+    /// `wl_data_device.drop`.
+    pub(super) fn drop_offer(&self, device: u32) {
+        self.send(&message(device, 4, &[]));
+    }
+
+    /// `wl_data_device.selection`.
+    pub(super) fn selection(&self, device: u32, offer: Option<u32>) {
+        self.send(&message(device, 5, &offer.unwrap_or(0).to_ne_bytes()));
     }
 }
 
@@ -1205,24 +1353,35 @@ impl Bed {
     /// `mutter`: the fake announces `gtk_shell1`; GNOME's Xwayland waits on the numbers `waiting`. None where
     /// there is no Xvfb.
     pub(super) fn new(mutter: bool, waiting: impl IntoIterator<Item = u32>) -> Option<Bed> {
-        Self::with_activation(mutter, waiting, true)
+        Self::with_options(mutter, waiting, true, false)
     }
 
     /// [`Bed::new`] without the compositor's `xdg_activation_v1` global.
     pub(super) fn without_activation() -> Option<Bed> {
-        Self::with_activation(false, [], false)
+        Self::with_options(false, [], false, false)
     }
 
-    fn with_activation(
+    /// [`Bed::new`] with `wl_data_device_manager` announced before `wl_seat`
+    /// when `manager_first`.
+    pub(super) fn new_ordered(
+        mutter: bool,
+        waiting: impl IntoIterator<Item = u32>,
+        manager_first: bool,
+    ) -> Option<Bed> {
+        Self::with_options(mutter, waiting, true, manager_first)
+    }
+
+    fn with_options(
         mutter: bool,
         waiting: impl IntoIterator<Item = u32>,
         activation: bool,
+        manager_first: bool,
     ) -> Option<Bed> {
         let xvfb = crate::xvfb::tests::TestXvfb::start()?;
         let x = xvfb.connect();
         x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
         let devs = create_master(&x).expect("the reverse master");
-        let (fake, sock) = FakeMutter::start(mutter, waiting, activation);
+        let (fake, sock) = FakeMutter::start_with(mutter, waiting, activation, manager_first);
         let wl = WlConnection::from_socket(sock).unwrap();
         let mut queue = wl.new_event_queue::<State>();
         let qh = queue.handle();
@@ -5381,5 +5540,153 @@ mod tests {
         let books = bed.mutter.books();
         assert_eq!(books.errors, Vec::<String>::new());
         assert!(books.activations.is_empty());
+    }
+
+    /// The bridge's one data device (DND-0).
+    fn data_device(bed: &Bed) -> u32 {
+        let books = bed.mutter.books();
+        assert_eq!(books.data_devices.len(), 1, "one data device");
+        books.data_devices[0].0
+    }
+
+    /// A drag offer with a type and the actions mutter offers.
+    fn drag_offer(bed: &Bed, device: u32) -> u32 {
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/plain");
+        bed.mutter.offer_source_actions(offer, 7);
+        bed.mutter.offer_action(offer, 1);
+        offer
+    }
+
+    #[test]
+    fn the_data_device_is_made_once_whichever_way_the_globals_arrive() {
+        // DND-0: the seat and wl_data_device_manager may arrive in either
+        // order; exactly one get_data_device comes.
+        let bed = bed!(true, []);
+        assert_eq!(bed.mutter.books().data_devices.len(), 1);
+        let mut bed = match Bed::new_ordered(true, [], true) {
+            Some(b) => b,
+            None => {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            }
+        };
+        bed.settle();
+        assert_eq!(bed.mutter.books().data_devices.len(), 1);
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    #[test]
+    fn a_drag_offer_over_a_shown_window_is_destroyed_once_at_leave() {
+        // DND-0: no accept or set_actions; the enter's offer is destroyed
+        // exactly once, at leave.
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let offer = drag_offer(&bed, device);
+        bed.mutter.enter(device, 11, surface, 4.0, 5.0, Some(offer));
+        bed.mutter.motion(device, 12, 6.0, 7.0);
+        bed.mutter.leave(device);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![offer]);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    #[test]
+    fn drop_before_leave_or_without_leave_destroys_the_offer_once() {
+        // DND-0: drop accepts nothing; drop then leave, and drop alone, each
+        // destroy the current drag offer exactly once.
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+
+        let first = drag_offer(&bed, device);
+        bed.mutter.enter(device, 21, surface, 4.0, 5.0, Some(first));
+        bed.mutter.drop_offer(device);
+        bed.mutter.leave(device);
+        bed.settle();
+
+        let second = drag_offer(&bed, device);
+        bed.mutter
+            .enter(device, 22, surface, 4.0, 5.0, Some(second));
+        bed.mutter.drop_offer(device);
+        bed.settle();
+
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![first, second]);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    #[test]
+    fn selection_offers_are_destroyed_at_once() {
+        // DND-0: the clipboard relay owns the selection; A, B and the null
+        // after them leave no offer behind.
+        let mut bed = bed!(true, []);
+        bed.settle();
+        let device = data_device(&bed);
+        let a = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(a, "text/plain");
+        bed.mutter.selection(device, Some(a));
+        let b = bed.mutter.data_offer(device);
+        bed.mutter.offer_source_actions(b, 3);
+        bed.mutter.selection(device, Some(b));
+        bed.mutter.selection(device, None);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![a, b]);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    #[test]
+    fn an_orphan_offer_is_destroyed_by_the_next_one() {
+        // DND-0: an offer no enter or selection named is destroyed when the
+        // next data_offer comes (not leaked).
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        let orphan = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(orphan, "text/plain");
+
+        let used = drag_offer(&bed, device);
+        bed.mutter.enter(device, 31, surface, 2.0, 3.0, Some(used));
+        bed.mutter.leave(device);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys, vec![orphan, used]);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    #[test]
+    fn a_hundred_drags_leak_no_offer_and_no_protocol_error() {
+        // DND-0: the one connection every shown window is on keeps no offer
+        // and makes no request on a destroyed one.
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let device = data_device(&bed);
+        for i in 0..100 {
+            let offer = drag_offer(&bed, device);
+            bed.mutter
+                .enter(device, 100 + i, surface, 1.0, 2.0, Some(offer));
+            bed.mutter.motion(device, 100 + i, 3.0, 4.0);
+            bed.mutter.leave(device);
+            bed.settle();
+        }
+        let books = bed.mutter.books();
+        assert_eq!(books.offer_destroys.len(), 100);
+        assert!(books.live_offers.is_empty());
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
 }
