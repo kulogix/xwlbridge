@@ -103,6 +103,8 @@ mod grabpolicy;
 mod gsettings;
 // XScreenSaverSuspend as GNOME's idle inhibitor (wmfacts, reverse.rs)
 mod idle;
+// the session's IBus address file for X clients (-showwindows)
+pub(crate) mod ime;
 mod motion;
 mod record;
 mod reverse;
