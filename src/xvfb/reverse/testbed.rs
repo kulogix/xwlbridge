@@ -252,6 +252,20 @@ pub(super) struct Books {
     pub live_offers: HashSet<u32>,
     /// The offers whose destroy the bridge made (a request after that is an error).
     dead_offers: HashSet<u32>,
+    /// Every `wl_data_device_manager.create_data_source`, in order.
+    pub data_sources: Vec<u32>,
+    /// Every `wl_data_source.offer`: (source, mime).
+    pub source_offers: Vec<(u32, String)>,
+    /// Every `wl_data_source.set_actions`: (source, actions).
+    pub source_action_sets: Vec<(u32, u32)>,
+    /// Every `wl_data_device.start_drag`: (source, origin, icon, serial).
+    pub start_drags: Vec<(u32, u32, Option<u32>, u32)>,
+    /// Every `wl_data_source.destroy`, in order.
+    pub source_destroys: Vec<u32>,
+    /// The sources made and not destroyed yet.
+    pub live_sources: HashSet<u32>,
+    /// The source of the one `start_drag` that runs, if any.
+    started_source: Option<u32>,
     /// The next id the fake gives an object it makes.
     next_server_id: u32,
     /// Announce `wl_data_device_manager` before `wl_seat` (otherwise after).
@@ -1029,12 +1043,32 @@ impl Books {
                 }
                 // wl_data_device_manager.create_data_source / get_data_device
                 (_, Some(Kind::DataDeviceManager), 0) => {
-                    self.objects.insert(arg(0), Kind::DataSource);
+                    let source = arg(0);
+                    self.objects.insert(source, Kind::DataSource);
+                    self.data_sources.push(source);
+                    self.live_sources.insert(source);
                 }
                 (_, Some(Kind::DataDeviceManager), 1) => {
                     let (device, seat) = (arg(0), arg(1));
                     self.objects.insert(device, Kind::DataDevice);
                     self.data_devices.push((device, seat));
+                }
+                // wl_data_device.start_drag(source, origin, icon, serial)
+                (_, Some(Kind::DataDevice), 0) => {
+                    let (source, origin, icon, serial) = (arg(0), arg(1), arg(2), arg(3));
+                    if !self.live_sources.contains(&source) {
+                        self.errors.push(format!(
+                            "wl_data_device.start_drag of source {source} which is not live"
+                        ));
+                    }
+                    if let Some(running) = self.started_source {
+                        self.errors.push(format!(
+                            "wl_data_device.start_drag while source {running} still drags"
+                        ));
+                    }
+                    self.started_source = Some(source);
+                    self.start_drags
+                        .push((source, origin, (icon != 0).then_some(icon), serial));
                 }
                 // wl_data_device.release
                 (_, Some(Kind::DataDevice), 2) => self.destroyed(id, &mut out),
@@ -1103,9 +1137,23 @@ impl Books {
                             .push(format!("wl_data_offer@{id}: unknown request {opcode}"));
                     }
                 }
-                // wl_data_source.offer/destroy (none is made in DND-0)
-                (_, Some(Kind::DataSource), 0) => {}
-                (_, Some(Kind::DataSource), 1) => self.destroyed(id, &mut out),
+                // wl_data_source.offer/destroy/set_actions
+                (_, Some(Kind::DataSource), 0) => {
+                    let (mime, _) = read_string(data, at + 8);
+                    self.source_offers.push((id, mime));
+                }
+                (_, Some(Kind::DataSource), 1) => {
+                    self.live_sources.remove(&id);
+                    self.source_destroys.push(id);
+                    if self.started_source == Some(id) {
+                        self.started_source = None;
+                    }
+                    self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::DataSource), 2) => {
+                    self.source_action_sets.push((id, arg(0)));
+                }
+                (_, Some(Kind::DataSource), _) => {}
                 // zwp_pointer_constraints_v1.lock_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 1) => {
                     self.objects.insert(arg(0), Kind::LockedPointer);
@@ -1426,6 +1474,34 @@ impl FakeMutter {
     /// `wl_data_device.selection`.
     pub(super) fn selection(&self, device: u32, offer: Option<u32>) {
         self.send(&message(device, 5, &offer.unwrap_or(0).to_ne_bytes()));
+    }
+
+    /// `wl_data_source.target`: the mime type a target accepts, or NULL.
+    pub(super) fn source_target(&self, source: u32, mime: Option<&str>) {
+        let a = mime.map_or_else(|| 0u32.to_ne_bytes().to_vec(), string);
+        self.send_event(source, 0, &a);
+    }
+
+    /// `wl_data_source.action`.
+    pub(super) fn source_action(&self, source: u32, action: u32) {
+        self.send_event(source, 5, &action.to_ne_bytes());
+    }
+
+    /// `wl_data_source.cancelled`.
+    pub(super) fn source_cancelled(&self, source: u32) {
+        self.send_event(source, 2, &[]);
+    }
+
+    /// `wl_data_source.dnd_drop_performed`.
+    #[allow(dead_code)]
+    pub(super) fn source_drop_performed(&self, source: u32) {
+        self.send_event(source, 3, &[]);
+    }
+
+    /// `wl_data_source.dnd_finished`.
+    #[allow(dead_code)]
+    pub(super) fn source_finished(&self, source: u32) {
+        self.send_event(source, 4, &[]);
     }
 }
 
@@ -6965,5 +7041,293 @@ mod tests {
         bed.state.announce_wm().unwrap();
         assert!(!root_windows(&bed, b"_NET_CLIENT_LIST").contains(&d));
         assert!(!root_windows(&bed, b"_NET_CLIENT_LIST_STACKING").contains(&d));
+    }
+
+    /// Takes XdndSelection on `w` with button `serial` held on it (the
+    /// pointer path's state), as the start of an X app's drag.
+    fn arm_x_source(bed: &mut Bed, w: Window, serial: u32) {
+        let selection = bed.atom(b"XdndSelection");
+        bed.client
+            .set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        bed.client.flush().unwrap();
+        bed.settle();
+        bed.state.windows.get_mut(&w).unwrap().press_serial = serial;
+        bed.state.press_serial = serial;
+        bed.state.buttons_down.push(1);
+        bed.state.held_on = Some(w);
+        bed.client
+            .set_selection_owner(w, selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        bed.client.flush().unwrap();
+        bed.settle();
+    }
+
+    /// `XdndEnter` to `to` from the X source `source`, with up to three
+    /// inline types.
+    fn xdnd_enter(bed: &Bed, to: Window, source: Window, version: u8, types: &[&[u8]]) {
+        let atom = |name: &[u8]| {
+            types
+                .iter()
+                .position(|t| *t == name)
+                .map(|_| bed.atom(name))
+        };
+        let _ = atom;
+        let mut data = [source, u32::from(version) << 24, 0, 0, 0];
+        for (i, name) in types.iter().take(3).enumerate() {
+            data[2 + i] = bed.atom(name);
+        }
+        let ev = ClientMessageEvent::new(32, to, bed.atom(b"XdndEnter"), data);
+        bed.client
+            .send_event(false, to, EventMask::NO_EVENT, ev)
+            .unwrap();
+        bed.client.flush().unwrap();
+    }
+
+    /// `XdndPosition` to `to` from the X source `source`, action copy.
+    fn xdnd_position(bed: &Bed, to: Window, source: Window) {
+        let data = [
+            source,
+            0,
+            (20u32 << 16) | 20,
+            1234,
+            bed.atom(b"XdndActionCopy"),
+        ];
+        let ev = ClientMessageEvent::new(32, to, bed.atom(b"XdndPosition"), data);
+        bed.client
+            .send_event(false, to, EventMask::NO_EVENT, ev)
+            .unwrap();
+        bed.client.flush().unwrap();
+    }
+
+    /// `XdndLeave` to `to` from the X source `source`.
+    fn xdnd_leave(bed: &Bed, to: Window, source: Window) {
+        let ev = ClientMessageEvent::new(32, to, bed.atom(b"XdndLeave"), [source, 0, 0, 0, 0]);
+        bed.client
+            .send_event(false, to, EventMask::NO_EVENT, ev)
+            .unwrap();
+        bed.client.flush().unwrap();
+    }
+
+    fn proxy_mapped(bed: &Bed) -> bool {
+        bed.client
+            .get_window_attributes(bed.state.dnd_proxy)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .map_state
+            == x11rb::protocol::xproto::MapState::VIEWABLE
+    }
+
+    /// An X source's drag is armed and has left its window: P is mapped and
+    /// its `XdndEnter` started the Wayland source. Returns the window and
+    /// source.
+    fn started_x_drag(bed: &mut Bed) -> (Window, u32) {
+        let w = aware_window(bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        arm_x_source(bed, w, 77);
+        assert!(bed.state.dnd.armed());
+        bed.state.dnd_origin_left();
+        bed.settle();
+        assert!(proxy_mapped(bed));
+        xdnd_enter(
+            bed,
+            bed.state.dnd_proxy,
+            w,
+            5,
+            &[b"text/uri-list", b"UTF8_STRING"],
+        );
+        bed.settle();
+        let source = bed.mutter.books().start_drags.last().unwrap().0;
+        (w, source)
+    }
+
+    /// DND-2: an X app's drag leaving its shown window becomes a Wayland
+    /// drag from the origin's surface, with the types the X source offers.
+    #[test]
+    fn an_x_drag_leaving_its_window_starts_a_wayland_source() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let origin = bed.state.windows[&w].surface.id().protocol_id();
+        arm_x_source(&mut bed, w, 77);
+        assert!(bed.state.dnd.armed());
+        assert!(!proxy_mapped(&bed), "nothing before the pointer leaves");
+        bed.state.dnd_origin_left();
+        bed.settle();
+        assert!(proxy_mapped(&bed));
+        let attrs = bed
+            .client
+            .get_window_attributes(bed.state.dnd_proxy)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(attrs.class, WindowClass::INPUT_ONLY);
+        assert!(attrs.override_redirect);
+        let aware = bed
+            .client
+            .get_property(
+                false,
+                bed.state.dnd_proxy,
+                bed.atom(b"XdndAware"),
+                AtomEnum::ATOM,
+                0,
+                1,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(aware.value32().unwrap().next(), Some(5));
+
+        xdnd_enter(
+            &bed,
+            bed.state.dnd_proxy,
+            w,
+            5,
+            &[b"text/uri-list", b"UTF8_STRING"],
+        );
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.data_sources.len(), 1, "{:?}", books.errors);
+        let source = books.data_sources[0];
+        assert_eq!(
+            books.start_drags,
+            vec![(source, origin, None, 77)],
+            "{:?}",
+            books.errors
+        );
+        assert_eq!(
+            books.source_offers,
+            vec![
+                (source, "text/uri-list".to_owned()),
+                (source, "text/plain;charset=utf-8".to_owned()),
+                (source, "UTF8_STRING".to_owned()),
+            ]
+        );
+        assert_eq!(
+            books.source_action_sets,
+            vec![(source, crate::xvfb::dnd::ALL)]
+        );
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-2: P answers the X source's positions with what the Wayland
+    /// target says, and a target/action change is sent unsolicited.
+    #[test]
+    fn the_proxy_mirrors_the_wayland_targets_status() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        xdnd_position(&bed, proxy, w);
+        bed.settle();
+        let messages = client_messages(&bed);
+        let statuses = message_of(&messages, &bed, b"XdndStatus");
+        assert_eq!(statuses.len(), 1, "{messages:?}");
+        assert_eq!(statuses[0].data.as_data32()[0], proxy);
+        assert_eq!(statuses[0].data.as_data32()[1] & 1, 0, "no target yet");
+
+        bed.mutter.source_target(source, Some("text/uri-list"));
+        bed.mutter.source_action(source, 1);
+        bed.settle();
+        let messages = client_messages(&bed);
+        let statuses = message_of(&messages, &bed, b"XdndStatus");
+        let last = statuses.last().expect("an unsolicited status");
+        assert_eq!(last.data.as_data32()[0], proxy);
+        assert_eq!(last.data.as_data32()[1] & 1, 1, "it accepts now");
+        assert_eq!(last.data.as_data32()[1] & 2, 2, "positions wanted");
+        assert_eq!(last.data.as_data32()[4], bed.atom(b"XdndActionCopy"));
+
+        xdnd_position(&bed, proxy, w);
+        bed.settle();
+        let messages = client_messages(&bed);
+        let statuses = message_of(&messages, &bed, b"XdndStatus");
+        let last = statuses.last().expect("the position's answer");
+        assert_eq!(last.data.as_data32()[1] & 1, 1);
+        assert_eq!(last.data.as_data32()[4], bed.atom(b"XdndActionCopy"));
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// DND-2: a cancel destroys the source, releases the X buttons and ends
+    /// the X source's drag through its own XdndLeave; P goes with it.
+    #[test]
+    fn a_cancelled_x_to_wayland_drag_ends_cleanly() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        bed.mutter.source_cancelled(source);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.source_destroys, vec![source]);
+        assert!(books.live_sources.is_empty());
+        assert!(
+            bed.state.buttons_down.is_empty(),
+            "the X button is released"
+        );
+        assert!(!bed.state.dnd.holds_buttons());
+        drop(books);
+        let messages = client_messages(&bed);
+        let statuses = message_of(&messages, &bed, b"XdndStatus");
+        let last = statuses.last().expect("the refusal");
+        assert_eq!(last.data.as_data32()[1] & 1, 0);
+
+        xdnd_leave(&bed, proxy, w);
+        bed.settle();
+        assert!(!proxy_mapped(&bed), "P is unmapped");
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// DND-2: after one drag ends, the same X window's next drag starts a
+    /// fresh source (never a request on the destroyed one).
+    #[test]
+    fn a_second_x_drag_after_the_first_ends_starts_a_fresh_source() {
+        let mut bed = bed!(true, []);
+        let (w, first) = started_x_drag(&mut bed);
+        bed.mutter.source_cancelled(first);
+        bed.settle();
+        xdnd_leave(&bed, bed.state.dnd_proxy, w);
+        bed.settle();
+        assert!(!proxy_mapped(&bed));
+
+        arm_x_source(&mut bed, w, 78);
+        bed.state.dnd_origin_left();
+        bed.settle();
+        assert!(proxy_mapped(&bed));
+        xdnd_enter(
+            &bed,
+            bed.state.dnd_proxy,
+            w,
+            5,
+            &[b"text/uri-list", b"UTF8_STRING"],
+        );
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.data_sources.len(), 2);
+        assert_eq!(books.start_drags.len(), 2);
+        let second = books.data_sources[1];
+        // a fresh source: the first was destroyed (the compositor may give
+        // the next object the same protocol id, so the destroy, not the id,
+        // shows the difference), the second is live and drags
+        assert_eq!(books.source_destroys, vec![first]);
+        assert!(books.live_sources.contains(&second), "{:?}", books.errors);
+        assert_eq!(books.start_drags[1].0, second);
+        assert_eq!(books.start_drags[1].3, 78);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// DND-2: a drag that never leaves its shown window starts nothing; X
+    /// keeps it inside the implicit grab.
+    #[test]
+    fn an_x_drag_inside_its_window_starts_nothing() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        arm_x_source(&mut bed, w, 79);
+        bed.settle();
+        assert!(bed.state.dnd.armed());
+        let books = bed.mutter.books();
+        assert!(books.data_sources.is_empty());
+        assert!(books.start_drags.is_empty());
+        assert!(!proxy_mapped(&bed));
+        assert!(books.errors.is_empty());
     }
 }

@@ -673,6 +673,11 @@ impl Dnd {
         self.outbound.holds_buttons()
     }
 
+    /// See [`outbound::Outbound::leave_keeps_buttons`].
+    pub fn leave_keeps_buttons(&self) -> bool {
+        self.outbound.leave_keeps_buttons()
+    }
+
     /// See [`outbound::Outbound::parks_pointer`].
     pub fn parks_pointer(&self) -> bool {
         self.outbound.parks_pointer()

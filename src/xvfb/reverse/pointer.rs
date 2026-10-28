@@ -98,10 +98,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.apply_cursor();
             }
             wl_pointer::Event::Leave { .. } => {
-                let (release, cmds) = state.dnd.pointer_left();
-                state.dnd_apply(cmds);
-                if release {
-                    state.release_buttons();
+                // leaving the window its button went down on is the X
+                // source's drag leaving it: P takes over, and the buttons
+                // stay down for the Wayland drag that starts next
+                if !state.buttons_down.is_empty() && state.held_on.is_some() {
+                    state.dnd_origin_left();
+                }
+                if !state.dnd.leave_keeps_buttons() {
+                    let (release, cmds) = state.dnd.pointer_left();
+                    state.dnd_apply(cmds);
+                    if release {
+                        state.release_buttons();
+                    }
                 }
                 // a header press owns its release even if a compositor grab
                 // (move/resize) moves the pointer off our surfaces first
@@ -148,6 +156,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     Target::Shadow(_) => return,
                 };
                 state.pointer_s = Some((sx, sy));
+                if !state.buttons_down.is_empty() && state.held_on.is_some_and(|origin| origin != w)
+                {
+                    state.dnd_origin_left();
+                }
                 if state
                     .drag
                     .as_ref()

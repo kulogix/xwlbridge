@@ -60,7 +60,7 @@ impl Atoms {
 
 /// A read from an owner, X -> fd.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ReadId(u64);
+pub struct ReadId(pub u64);
 
 /// A value served to a requestor, fd -> X.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

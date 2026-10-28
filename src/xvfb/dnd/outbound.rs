@@ -266,6 +266,13 @@ impl Outbound {
         matches!(&self.phase, Phase::Drag(d) if !d.released)
     }
 
+    /// A `wl_pointer.leave` while the probe is out (P is mapped and the X
+    /// source has not answered yet) must not release the X buttons either:
+    /// the Wayland drag starts from the answer.
+    pub fn leave_keeps_buttons(&self) -> bool {
+        self.holds_buttons() || matches!(&self.phase, Phase::Probing { .. })
+    }
+
     /// The X pointer is parked on P: the compositor's drag is over another
     /// client's surface.
     pub fn parks_pointer(&self) -> bool {
