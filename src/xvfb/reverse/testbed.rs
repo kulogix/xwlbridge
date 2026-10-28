@@ -55,6 +55,24 @@ enum Kind {
     Subsurface,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
+    Activation,
+    ActivationToken,
+}
+
+/// An `xdg_activation_token_v1` as the fake mutter saw it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct ActivationToken {
+    pub serial: Option<(u32, u32)>,
+    pub surface: Option<u32>,
+    pub committed: bool,
+    pub destroyed: bool,
+}
+
+/// What mutter's `token_can_activate` decided when the token was used.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ActivationOutcome {
+    Activated,
+    Attention,
 }
 
 /// A buffer commit as the fake mutter saw it: the surface, the attached
@@ -139,6 +157,16 @@ pub(super) struct Books {
     pub destroys: Vec<u32>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
     pub popups: Vec<PopupSpec>,
+    /// Every xdg_activation token made, in request order.
+    pub activation_tokens: Vec<ActivationToken>,
+    /// Every `xdg_activation_v1.activate`: (surface, token).
+    pub activations: Vec<(u32, String)>,
+    /// What `token_can_activate` decided for each activation, in order.
+    pub activation_outcomes: Vec<ActivationOutcome>,
+    /// The fake seat's keyboard focus: (surface, the wl_keyboard.enter serial).
+    pub keyboard_focus: Option<(u32, u32)>,
+    /// The fake pointer's last press: (surface, the button press serial).
+    pub pointer_grab: Option<(u32, u32)>,
     /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
     pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
@@ -172,10 +200,14 @@ pub(super) struct Books {
     role_xdg: HashMap<u32, u32>,
     toplevels: HashMap<u32, Top>,
     serial: u32,
+    /// The activation token object behind each entry of `activation_tokens`.
+    activation_token_index: HashMap<u32, usize>,
+    /// Every activation token string issued by a commit, and whether it was used.
+    issued_tokens: HashMap<String, (u32, bool)>,
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 7] = [
+const GLOBALS: [(u32, &str, u32, Kind); 8] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -184,6 +216,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 7] = [
     (5, "gtk_shell1", 6, Kind::Other),
     (6, "wp_viewporter", 1, Kind::Viewporter),
     (7, "wl_seat", 5, Kind::Seat),
+    (8, "xdg_activation_v1", 1, Kind::Activation),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -204,6 +237,14 @@ fn string(s: &str) -> Vec<u8> {
         a.push(0);
     }
     a
+}
+
+/// A string argument at `at`, and the offset just after its padding.
+fn read_string(data: &[u8], at: usize) -> (String, usize) {
+    let len = u32::from_ne_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+    let end = at + 4 + len;
+    let s = String::from_utf8_lossy(&data[at + 4..end.saturating_sub(1)]).into_owned();
+    (s, at + (4 + len).div_ceil(4) * 4)
 }
 
 impl Books {
@@ -358,6 +399,94 @@ impl Books {
                         // pointer, keyboard and touch, as mutter's seat has
                         out.extend(message(new, 0, &7u32.to_ne_bytes()));
                     }
+                }
+                // xdg_activation_v1.destroy / get_activation_token(new_id)
+                (_, Some(Kind::Activation), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Activation), 1) => {
+                    let token = arg(0);
+                    self.objects.insert(token, Kind::ActivationToken);
+                    self.activation_token_index
+                        .insert(token, self.activation_tokens.len());
+                    self.activation_tokens.push(ActivationToken::default());
+                }
+                // xdg_activation_v1.activate(token, surface)
+                (_, Some(Kind::Activation), 2) => {
+                    let (token, after) = read_string(data, at + 8);
+                    let surface = word(at + after);
+                    match self.issued_tokens.get(&token).copied() {
+                        Some((_, true)) => self
+                            .errors
+                            .push(format!("xdg_activation: token \"{token}\" used twice")),
+                        Some((issued, false)) => {
+                            self.issued_tokens.get_mut(&token).unwrap().1 = true;
+                            // mutter's token_can_activate: the token needs a
+                            // seat and a surface, and (surface, serial) must
+                            // be the keyboard's focus/enter or the pointer's
+                            // grab/press
+                            let granted = self
+                                .activation_token_index
+                                .get(&issued)
+                                .and_then(|&i| self.activation_tokens.get(i))
+                                .is_some_and(|t| {
+                                    let (Some((serial, _seat)), Some(surface)) =
+                                        (t.serial, t.surface)
+                                    else {
+                                        return false;
+                                    };
+                                    self.keyboard_focus == Some((surface, serial))
+                                        || self.pointer_grab == Some((surface, serial))
+                                });
+                            self.activations.push((surface, token));
+                            self.activation_outcomes.push(if granted {
+                                ActivationOutcome::Activated
+                            } else {
+                                ActivationOutcome::Attention
+                            });
+                        }
+                        None => self
+                            .errors
+                            .push(format!("xdg_activation: unknown token \"{token}\"")),
+                    }
+                }
+                // xdg_activation_token_v1.set_serial(serial, seat)
+                (_, Some(Kind::ActivationToken), 0) => {
+                    if let Some(&i) = self.activation_token_index.get(&id)
+                        && let Some(t) = self.activation_tokens.get_mut(i)
+                    {
+                        t.serial = Some((arg(0), arg(1)));
+                    }
+                }
+                // xdg_activation_token_v1.set_app_id(app_id): not the bridge's
+                (_, Some(Kind::ActivationToken), 1) => {}
+                // xdg_activation_token_v1.set_surface(surface)
+                (_, Some(Kind::ActivationToken), 2) => {
+                    if let Some(&i) = self.activation_token_index.get(&id)
+                        && let Some(t) = self.activation_tokens.get_mut(i)
+                    {
+                        t.surface = Some(arg(0));
+                    }
+                }
+                // xdg_activation_token_v1.commit: the compositor makes the token
+                (_, Some(Kind::ActivationToken), 3) => {
+                    if let Some(&i) = self.activation_token_index.get(&id) {
+                        let issued = format!("token{id}");
+                        if let Some(t) = self.activation_tokens.get_mut(i)
+                            && !t.committed
+                        {
+                            t.committed = true;
+                            self.issued_tokens.insert(issued.clone(), (id, false));
+                            out.extend(message(id, 0, &string(&issued)));
+                        }
+                    }
+                }
+                // xdg_activation_token_v1.destroy
+                (_, Some(Kind::ActivationToken), 4) => {
+                    if let Some(i) = self.activation_token_index.remove(&id)
+                        && let Some(t) = self.activation_tokens.get_mut(i)
+                    {
+                        t.destroyed = true;
+                    }
+                    self.destroyed(id, &mut out);
                 }
                 // wl_seat.get_pointer/get_keyboard/get_touch
                 (_, Some(Kind::Seat), 0..=2) => {
@@ -945,6 +1074,25 @@ impl Bed {
             .unwrap();
     }
 
+    /// The client's `_NET_ACTIVE_WINDOW` request for `w` (source indication
+    /// `source`, X timestamp `x_time`).
+    pub(super) fn activate(&self, w: Window, source: u32, x_time: u32) {
+        let ev = ClientMessageEvent::new(
+            32,
+            w,
+            self.atom(b"_NET_ACTIVE_WINDOW"),
+            [source, x_time, 0, 0, 0],
+        );
+        self.client
+            .send_event(
+                false,
+                self.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .unwrap();
+    }
+
     /// The client's `_NET_WM_MOVERESIZE` request for `w`, with `direction`
     /// (`11` is `_NET_WM_MOVERESIZE_CANCEL`).
     pub(super) fn moveresize(&self, w: Window, direction: u32, button: u32) {
@@ -1044,6 +1192,19 @@ mod tests {
         let atom = bed.atom(name);
         bed.client
             .get_property(false, bed.root, atom, AtomEnum::WINDOW, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|v| v.collect())
+            .unwrap_or_default()
+    }
+
+    /// An ATOM-list property on the root, as clients read `_NET_SUPPORTED`.
+    fn root_atoms(bed: &Bed, name: &[u8]) -> Vec<u32> {
+        let atom = bed.atom(name);
+        bed.client
+            .get_property(false, bed.root, atom, AtomEnum::ATOM, 0, 1024)
             .unwrap()
             .reply()
             .unwrap()
@@ -3548,5 +3709,232 @@ mod tests {
         );
         assert!(bed.mutter.books().show_window_menus.is_empty());
         assert!(bed.mutter.books().errors.is_empty());
+    }
+    /// The desktop's keyboard is on `w` with `serial`: the bridge's state, as
+    /// `keyboard.rs`'s Enter sets it, and the fake mutter's matching fact.
+    fn focus_keyboard(bed: &mut Bed, w: Window, serial: u32) {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.state.keyboard_on = Some(w);
+        bed.state.keyboard_away = false;
+        bed.state.keyboard_enter_serial = serial;
+        bed.mutter.books().keyboard_focus = Some((surface, serial));
+    }
+
+    /// Two windows of the same application (A1 grants an activation between
+    /// them) and their surface numbers.
+    fn two_windows(bed: &mut Bed) -> (Window, Window, u32, u32) {
+        let a = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let b = bed.window((360, 20, 300, 200), false, &[]);
+        bed.settle();
+        let sa = bed.state.windows[&a].surface.id().protocol_id();
+        let sb = bed.state.windows[&b].surface.id().protocol_id();
+        (a, b, sa, sb)
+    }
+
+    #[test]
+    fn xdg_activation_uses_the_input_surface_and_its_enter_serial() {
+        // A2: the token's surface is the requesting (keyboard-focused) one,
+        // with the enter serial mutter checks; the target only goes in
+        // activate. This is the activation of a window that is not focused.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (a, b, sa, sb) = two_windows(&mut bed);
+        assert!(!bed.state.state_synced(), "no window extension");
+        let seat = bed.state.seat.as_ref().expect("a seat").id().protocol_id();
+        focus_keyboard(&mut bed, a, 700);
+
+        bed.activate(b, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        let token = &books.activation_tokens[0];
+        assert_eq!(token.serial, Some((700, seat)), "the enter serial");
+        assert_eq!(token.surface, Some(sa), "the surface with the input");
+        assert!(token.committed && token.destroyed);
+        assert_eq!(books.activations.len(), 1);
+        assert_eq!(books.activations[0].0, sb, "the target surface");
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+    }
+
+    #[test]
+    fn xdg_activation_stays_granted_after_a_key_press_and_release() {
+        // A2: after a key was pressed and released no key is held; the enter
+        // serial is still the one mutter accepts. A press serial left behind
+        // is not what the token may name.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (a, b, sa, sb) = two_windows(&mut bed);
+        let seat = bed.state.seat.as_ref().expect("a seat").id().protocol_id();
+        focus_keyboard(&mut bed, a, 700);
+        bed.state.press_serial = 900;
+
+        bed.activate(b, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        let token = &books.activation_tokens[0];
+        assert_eq!(token.serial, Some((700, seat)), "still the enter serial");
+        assert_eq!(token.surface, Some(sa));
+        assert_eq!(books.activations[0].0, sb);
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+    }
+
+    #[test]
+    fn xdg_activation_without_input_asks_without_serial_or_surface() {
+        // A2: a granted activation with no shown window holding the keyboard
+        // or the pointer cannot claim input: the token names neither, so
+        // mutter shows "is ready" instead of activating.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (_, b, _, sb) = two_windows(&mut bed);
+        assert_eq!(bed.state.keyboard_on, None);
+        assert_eq!(bed.state.pointer_on, None);
+
+        bed.activate(b, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        let token = &books.activation_tokens[0];
+        assert_eq!(token.serial, None);
+        assert_eq!(token.surface, None);
+        assert!(token.committed && token.destroyed);
+        assert_eq!(books.activations[0].0, sb);
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Attention]
+        );
+    }
+
+    #[test]
+    fn xdg_activation_falls_back_to_the_pointer_grab() {
+        // A2: with no keyboard focus on a shown window, a press on A makes
+        // its surface and press serial the ones mutter can grant.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (a, b, sa, sb) = two_windows(&mut bed);
+        let seat = bed.state.seat.as_ref().expect("a seat").id().protocol_id();
+        bed.state.keyboard_on = None;
+        bed.state.pointer_on = Some(a);
+        bed.state.press_serial = 800;
+        bed.mutter.books().pointer_grab = Some((sa, 800));
+
+        bed.activate(b, 1, 1_000);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        let token = &books.activation_tokens[0];
+        assert_eq!(token.serial, Some((800, seat)));
+        assert_eq!(token.surface, Some(sa));
+        assert_eq!(books.activations[0].0, sb);
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+    }
+
+    #[test]
+    fn xdg_attention_tokens_name_no_input() {
+        // A2: DEMANDS_ATTENTION and urgency each ask for a token without a
+        // serial and without a surface: GNOME demands attention.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, _) = two_windows(&mut bed);
+        let demand = bed.atom(b"_NET_WM_STATE_DEMANDS_ATTENTION");
+        bed.ask_state(a, 1, demand, 0);
+        bed.settle();
+        let wm_hints = bed.atom(b"WM_HINTS");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                b,
+                wm_hints,
+                wm_hints,
+                &[1 << 8, 1, 0, 0, 0, 0, 0, 0, 0],
+            )
+            .unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 2);
+        for token in &books.activation_tokens {
+            assert_eq!(token.serial, None, "attention has no serial");
+            assert_eq!(token.surface, None, "attention names no surface");
+            assert!(token.committed && token.destroyed);
+        }
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Attention; 2]
+        );
+    }
+
+    #[test]
+    fn xdg_activation_is_not_used_for_a_target_that_went_before_done() {
+        // A2: the target goes between the token's commit and its done: no
+        // activate, the token destroyed, no protocol error. The window is
+        // taken out of the shown ones as `hide` does; its wl_surface is kept
+        // alive, so a missing check would show as an activate here instead of
+        // being dropped by a dead proxy.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (_, b, _, _) = two_windows(&mut bed);
+        bed.activate(b, 1, 1_000);
+        bed.client.sync().unwrap();
+        // sends the token's commit; its done is not dispatched yet
+        bed.turn();
+        bed.state.windows.remove(&b);
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        assert!(books.activation_tokens[0].committed);
+        assert!(books.activation_tokens[0].destroyed);
+        assert!(books.activations.is_empty());
+        assert!(books.activation_outcomes.is_empty());
+    }
+
+    #[test]
+    fn xdg_activation_survives_the_requesting_window_going_before_done() {
+        // A2: the requesting (focused) window A went before done while the
+        // target B lives: the token was only named at commit, so B activates.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (a, b, _, sb) = two_windows(&mut bed);
+        focus_keyboard(&mut bed, a, 700);
+        bed.activate(b, 1, 1_000);
+        bed.turn();
+        bed.client.destroy_window(a).unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activation_tokens.len(), 1);
+        assert!(books.activation_tokens[0].destroyed);
+        assert_eq!(books.activations.len(), 1);
+        assert_eq!(books.activations[0].0, sb);
+        assert_eq!(
+            books.activation_outcomes,
+            vec![ActivationOutcome::Activated]
+        );
+    }
+
+    #[test]
+    fn _net_supported_announces_activation_and_attention_with_xdg_activation() {
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let supported = root_atoms(&bed, b"_NET_SUPPORTED");
+        let active = bed.atom(b"_NET_ACTIVE_WINDOW");
+        let demands = bed.atom(b"_NET_WM_STATE_DEMANDS_ATTENTION");
+        assert!(supported.contains(&active), "{supported:?}");
+        assert!(supported.contains(&demands), "{supported:?}");
     }
 }

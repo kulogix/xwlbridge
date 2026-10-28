@@ -73,10 +73,12 @@ impl State {
             {
                 self.refresh_presentation(e.window, qh)
             }
-            // with window state synced: the urgency hint (attention)
+            // with window state synced, or xdg_activation_v1 bound: the
+            // urgency hint (attention)
             Event::PropertyNotify(e)
                 if e.atom == u32::from(AtomEnum::WM_HINTS)
-                    && self.state_synced_toplevel(e.window) =>
+                    && (self.state_synced_toplevel(e.window)
+                        || self.activation_toplevel(e.window)) =>
             {
                 self.sync_flags(e.window)
             }

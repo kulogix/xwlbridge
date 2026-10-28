@@ -66,6 +66,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 }
                 "xdg_wm_dialog_v1" => state.dialogs = Some(registry.bind(name, 1, qh, ())),
                 "xdg_toplevel_tag_manager_v1" => state.tags = Some(registry.bind(name, 1, qh, ())),
+                "xdg_activation_v1" => {
+                    state.activation = Some(registry.bind(name, version.min(1), qh, ()))
+                }
                 "zwp_tablet_manager_v2" => {
                     state.tablet_manager = Some(registry.bind(name, 1, qh, ()))
                 }
