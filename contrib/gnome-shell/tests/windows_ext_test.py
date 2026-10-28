@@ -408,9 +408,13 @@ def main():
     ext.call('Minimize', '(sb)', tag_a, True)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 2)
     check('Minimize(true) -> minimized (2)', ok, last_changed(ext, tag_a))
+    ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 64 and not c[4] & 128)
+    check('Minimize(true) -> HIDDEN (64), not VISIBLE (128)', ok, last_changed(ext, tag_a))
     ext.call('Minimize', '(sb)', tag_a, False)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and not c[4] & 2)
     check('Minimize(false) -> cleared', ok, last_changed(ext, tag_a))
+    ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 128 and not c[4] & 64)
+    check('Minimize(false) -> VISIBLE (128), not HIDDEN (64)', ok, last_changed(ext, tag_a))
 
     ext.call('Stick', '(sb)', tag_a, True)
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[3] == -1)
@@ -556,6 +560,8 @@ def main():
         restacks = [args[0] for name, args in ext.signals if name == 'Restacked']
         check('A on another workspace -> Restacked [A, D]', bool(restacks) and restacks[-1] == [tag_a, tag_d],
               restacks[-3:])
+        ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and not c[4] & 128 and not c[4] & 64)
+        check('A on another workspace -> not VISIBLE (128), not HIDDEN (64)', ok, last_changed(ext, tag_a))
         ext.call('SetWorkspace', '(si)', tag_a, 0)
         pump(wl, 2)
     ext.call('Activate', '(su)', tag_a, now_ms())

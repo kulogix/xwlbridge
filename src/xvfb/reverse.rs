@@ -2053,6 +2053,10 @@ struct Shown {
     /// the bridge owns the property, as mutter does on its own Xwayland;
     /// toplevels only).
     wm: wmstate::WinState,
+    /// The desktop's `VISIBLE` bit as last reported (`None`: not reported
+    /// yet, or the extension has no `hidden` feature). Its negation is
+    /// mutter's `iconic`, which `WM_STATE` follows.
+    visible: Option<bool>,
     /// Its type, as mutter recalculates it from the declared
     /// `_NET_WM_WINDOW_TYPE`, modality and a transient parent
     /// (`wmstate::recalc_type`).
@@ -2583,6 +2587,9 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         // sent it would leave every window unfocused here (GTK 3:
         // `:backdrop`)
         (a.net_wm_state_focused, Bridge),
+        // W7: HIDDEN follows the desktop's report (the window extension's
+        // `hidden` feature); without it the bridge cannot know a minimise
+        (a.net_wm_state_hidden, Extension("hidden")),
         (a.net_frame_extents, Decorations),
         (a.net_request_frame_extents, Decorations),
         (a.net_active_window, Activation("activate")),
@@ -4613,6 +4620,10 @@ impl State {
         // a pre-map HIDDEN is minimised after the first frame, as a WM_HINTS
         // IconicState is
         let asks = wmstate::at_map(&pre_map);
+        // with the window extension's `hidden` feature a pre-map HIDDEN is
+        // Iconic (and in the property) from the map on, as mutter manages it
+        let hidden_feature = self.sync.as_ref().is_some_and(|s| s.has("hidden"));
+        let (managed_wm, managed_state) = wmstate::managed(pre_map, hidden_feature);
         // the type mutter would see for this X window (its declared
         // `_NET_WM_WINDOW_TYPE` recalculated from modality and a transient
         // parent) and the skips it forces
@@ -4936,8 +4947,10 @@ impl State {
             tiles: 0,
             resizing: false,
             // what the client declared stands, and what was asked at map is
-            // taken as accepted until the compositor answers (`wmstate::mapped`)
-            wm: wmstate::mapped(pre_map),
+            // taken as accepted until the compositor answers (`wmstate::mapped`);
+            // a pre-map HIDDEN is already Iconic (`wmstate::managed`)
+            wm: managed_wm,
+            visible: None,
             kind,
             skip_taskbar,
             skip_pager,
@@ -5005,10 +5018,11 @@ impl State {
         // a tray click may make the application show a new window instead of
         // raising one: GNOME's token still activates it
         self.tray_activation(w, "mapped");
-        // and the window is managed: ICCCM WM_STATE Normal, as mutter sets it
-        // at manage (a client that waits for a window manager sees one)
+        // and the window is managed: ICCCM WM_STATE Normal (Iconic for a
+        // pre-map HIDDEN), as mutter sets it at manage (a client that waits
+        // for a window manager sees one)
         if self.wm_announced
-            && let Ok(c) = set_wm_state(&self.x, w, &self.atoms, wmstate::Icccm::Normal)
+            && let Ok(c) = set_wm_state(&self.x, w, &self.atoms, managed_state)
         {
             // (the window may be gone again already)
             c.ignore_error();
@@ -5530,6 +5544,7 @@ impl State {
                 tiles: 0,
                 resizing: false,
                 wm: wmstate::WinState::default(),
+                visible: None,
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,
@@ -7867,6 +7882,7 @@ impl State {
                 above: s.has("above") && s.layers.told_above(w),
                 attention: s.has("demands-attention") && s.attention.told(w),
                 skip_taskbar: s.has("skip-taskbar"),
+                hidden: s.has("hidden"),
             });
         wmstate::Carried {
             attention: extension.attention
@@ -9419,24 +9435,73 @@ impl State {
         }
         let on = flags & winsync::st::ABOVE != 0;
         if first {
-            self.desktop_first_report(xid, on);
+            self.desktop_first_report(xid, on, flags);
             return;
         }
-        if !sync.layers.desktop(xid, on) {
-            return;
+        let above = sync.layers.desktop(xid, on);
+        if above {
+            if let Some(s) = self.windows.get_mut(&xid) {
+                s.wm.above = on;
+            }
+            self.publish_state(xid);
+            crate::vlog!(
+                "-showwindows: {xid:#x} {} on the desktop",
+                if on {
+                    "was made always on top"
+                } else {
+                    "is no longer always on top"
+                }
+            );
         }
+        self.desktop_showing(xid, flags);
+    }
+
+    /// The desktop's showing state of shown toplevel `xid` (the window
+    /// extension's `hidden` feature): `_NET_WM_STATE_HIDDEN` follows its
+    /// HIDDEN bit, and ICCCM `WM_STATE` is Iconic unless the desktop says
+    /// the window is VISIBLE (on its own, active workspace), as mutter
+    /// writes it. Without the feature nothing changes (WM_STATE stays
+    /// Normal while the window is minimised). A GNOME minimise of a window
+    /// in an emulated mode leaves that mode, as the bridge's own minimise
+    /// request does. True: the state changed.
+    fn desktop_showing(&mut self, xid: Window, flags: u32) -> bool {
+        if !self.sync.as_ref().is_some_and(|s| s.has("hidden")) {
+            return false;
+        }
+        let shown = winsync::showing(flags);
+        let Some(s) = self.windows.get(&xid) else {
+            return false;
+        };
+        let visible = !shown.iconic;
+        if (s.wm.hidden, s.visible) == (shown.hidden, Some(visible)) {
+            return false;
+        }
+        let was_hidden = s.wm.hidden;
         if let Some(s) = self.windows.get_mut(&xid) {
-            s.wm.above = on;
+            s.wm.hidden = shown.hidden;
+            s.visible = Some(visible);
+        }
+        if shown.hidden && !was_hidden && flags & winsync::st::MINIMIZED != 0 {
+            // the same leave path as `WM_CHANGE_STATE`'s minimise
+            let _ = self.x.delete_property(xid, self.atoms.emulated_mode);
         }
         self.publish_state(xid);
-        crate::vlog!(
-            "-showwindows: {xid:#x} {} on the desktop",
-            if on {
-                "was made always on top"
+        if self.wm_announced {
+            let state = if shown.iconic {
+                wmstate::Icccm::Iconic
             } else {
-                "is no longer always on top"
+                wmstate::Icccm::Normal
+            };
+            if let Ok(c) = set_wm_state(&self.x, xid, &self.atoms, state) {
+                c.ignore_error();
             }
+        }
+        crate::vlog!(
+            "-showwindows: {xid:#x} is {}{} on the desktop",
+            if shown.iconic { "iconic" } else { "normal" },
+            if shown.hidden { " (hidden)" } else { "" }
         );
+        true
     }
 
     /// The desktop's first report of shown toplevel `xid` since it is shown
@@ -9447,7 +9512,8 @@ impl State {
     /// window (the tag can come after the call: winstate audit C2) is told
     /// again; demands-attention is not in the report, so it is told again
     /// whenever it was told (a repeat changes nothing there).
-    fn desktop_first_report(&mut self, xid: Window, on: bool) {
+    fn desktop_first_report(&mut self, xid: Window, on: bool, flags: u32) {
+        self.desktop_showing(xid, flags);
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
@@ -9489,7 +9555,7 @@ impl State {
             };
             if sync.stamps.snapshot(ws.xid, ws.serial, wire) {
                 first += 1;
-                self.desktop_first_report(ws.xid, ws.flags & winsync::st::ABOVE != 0);
+                self.desktop_first_report(ws.xid, ws.flags & winsync::st::ABOVE != 0, ws.flags);
             }
         }
         if first > 0 {
@@ -10465,6 +10531,7 @@ impl State {
                 tiles: 0,
                 resizing: false,
                 wm: wmstate::WinState::default(),
+                visible: None,
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,
@@ -13022,10 +13089,17 @@ mod tests {
         // activated): announced with or without the extension (W14)
         for v in [at(winsync::Reach::default(), &[]), at(state, &all)] {
             assert!([1, 2, 3, 4, 5, 6, 7].iter().all(|x| v.contains(x)), "{v:?}");
-            // nothing carries out HIDDEN, SKIP_*, BELOW or STICKY: never
-            // announced (a HIDDEN request is ignored, as mutter does)
+            // without the extension's `hidden` feature nothing carries out
+            // HIDDEN; SKIP_*, BELOW and STICKY are never announced (a
+            // HIDDEN request is ignored, as mutter does)
             assert!(![8, 9, 13, 14, 15].iter().any(|x| v.contains(x)), "{v:?}");
         }
+        // the extension's `hidden` feature reports minimises: HIDDEN is
+        // announced with it, and only with it
+        let mut with_hidden = all.clone();
+        with_hidden.push("hidden".to_owned());
+        assert!(at(state, &with_hidden).contains(&8));
+        assert!(!at(state, &all).contains(&8));
         // each window-state hint by its own extension feature: an extension
         // without one leaves that hint out
         assert!([10, 11, 12].iter().all(|x| at(state, &all).contains(x)));

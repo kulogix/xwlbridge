@@ -27,9 +27,9 @@
 //! order ([`Answers`], [`configured`]).
 //!
 //! ICCCM's `WM_STATE` ([`wm_state`]) is the window manager's too: Normal
-//! from the map, Withdrawn when the client withdraws the window, as mutter
-//! writes it (Iconic is not written yet: the desktop does not tell the
-//! bridge when a window it minimised comes back).
+//! from the map, Iconic while the desktop has the window minimised or on
+//! another workspace (the window extension's `hidden` feature), and
+//! Withdrawn when the client withdraws the window, as mutter writes it.
 //!
 //! What the desktop does not carry out for a window is not published
 //! ([`Carried`]): the property says what the desktop does with the window,
@@ -320,6 +320,20 @@ pub fn mapped(pre_map: WinState) -> WinState {
     }
 }
 
+/// The window manager's state ([`mapped`]) and ICCCM `WM_STATE` at map, with
+/// the window extension's `hidden` feature. A window that asked for HIDDEN
+/// before map is minimised after placement, as mutter manages it Iconic from
+/// the start (window-props.c:826-827): it is Iconic and `_NET_WM_STATE_HIDDEN`
+/// from the map on, before the desktop's first report. Without the feature
+/// the bridge cannot learn a restore, so the window stays Normal (today's
+/// behaviour, as if it had not asked).
+pub fn managed(pre_map: WinState, hidden: bool) -> (WinState, Icccm) {
+    let mut s = mapped(pre_map);
+    let hidden = hidden && pre_map.hidden;
+    s.hidden = hidden;
+    (s, if hidden { Icccm::Iconic } else { Icccm::Normal })
+}
+
 /// A state asked of the compositor before the window's first commit
 /// ([`at_map`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -478,25 +492,28 @@ pub fn configured(s: &mut WinState, answers: &mut Answers, c: Configure) -> AtMa
 }
 
 /// ICCCM's window states (4.1.3.1, `WM_STATE`'s first field) that the
-/// bridge writes. IconicState (3), which mutter writes while a window is
-/// minimised or on another workspace, needs the desktop to report both
-/// ways (winstate audit W7).
+/// bridge writes: Withdrawn (0), Normal (1) and, with the window extension's
+/// `hidden` feature, Iconic (3) while the desktop has the window minimised or
+/// on another workspace (winstate audit W7).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icccm {
     Withdrawn,
     Normal,
+    Iconic,
 }
 
 /// ICCCM `WM_STATE` for `state`, as mutter writes it
 /// (`set_wm_state_on_xwindow`, x11/window-x11.c:3662-3680): the state, then
 /// the icon window, None (mutter has no icon windows). Type `WM_STATE`,
 /// format 32. The window manager writes Normal when it manages a window
-/// (core/window.c:1447) and Withdrawn when the client withdraws it
+/// (core/window.c:1447), Iconic while the window is not showing on the
+/// active workspace, and Withdrawn when the client withdraws it
 /// (window-x11.c:621, after deleting the state it keeps).
 pub fn wm_state(state: Icccm) -> [u32; 2] {
     let v = match state {
         Icccm::Withdrawn => 0,
         Icccm::Normal => 1,
+        Icccm::Iconic => 3,
     };
     [v, 0]
 }
@@ -609,6 +626,10 @@ pub struct Carried {
     /// state). Its value is the bridge's computation of mutter's rules, which
     /// include what the window type forces: the desktop's is the same.
     pub skip_taskbar: bool,
+    /// `_NET_WM_STATE_HIDDEN` follows the desktop's report (the window
+    /// extension's `hidden` feature): the window is minimised, on another
+    /// workspace, or the desktop is showing it hidden.
+    pub hidden: bool,
 }
 
 impl WinState {
@@ -617,15 +638,15 @@ impl WinState {
     /// xdg_dialog_v1 carry them, or the compositor reports them; a modal
     /// asked for after map stays the client's declaration, as in mutter,
     /// although only a window modal at map is shown as a modal dialog);
-    /// keep-above, attention (see [`Carried::attention`]) and skip-taskbar
-    /// as told; skip-pager, hidden, keep-below and sticky not yet (nothing on
+    /// keep-above, attention (see [`Carried::attention`]), skip-taskbar and
+    /// hidden as told; skip-pager, keep-below and sticky not yet (nothing on
     /// the desktop does them for the bridge's windows, and the shell reads no
     /// skip-pager).
     pub fn published(&self, c: Carried) -> WinState {
         WinState {
             skip_pager: false,
             skip_taskbar: self.skip_taskbar && c.skip_taskbar,
-            hidden: false,
+            hidden: self.hidden && c.hidden,
             below: false,
             sticky: false,
             above: self.above && c.above,
@@ -1026,7 +1047,8 @@ mod tests {
                 &all.published(Carried {
                     above: true,
                     attention: true,
-                    skip_taskbar: false
+                    skip_taskbar: false,
+                    hidden: false
                 }),
                 &A
             ),
@@ -1037,7 +1059,8 @@ mod tests {
                 &all.published(Carried {
                     above: true,
                     attention: false,
-                    skip_taskbar: false
+                    skip_taskbar: false,
+                    hidden: false
                 }),
                 &A
             ),
@@ -1049,12 +1072,30 @@ mod tests {
                 &all.published(Carried {
                     above: true,
                     attention: true,
-                    skip_taskbar: true
+                    skip_taskbar: true,
+                    hidden: false
                 }),
                 &A
             ),
             vec![1, 3, 4, 5, 6, 8, 10, 12]
         );
+        // hidden follows the desktop's report only when the extension has
+        // the feature (a HIDDEN request is ignored, D12)
+        let hidden = WinState {
+            hidden: true,
+            ..all
+        };
+        assert_eq!(
+            net_wm_state(
+                &hidden.published(Carried {
+                    hidden: true,
+                    ..Carried::default()
+                }),
+                &A
+            ),
+            vec![1, 4, 5, 6, 7, 12]
+        );
+        assert!(!net_wm_state(&hidden.published(Carried::default()), &A).contains(&7));
         // told but not wished: not published
         let none = WinState::default();
         assert!(
@@ -1062,7 +1103,8 @@ mod tests {
                 &none.published(Carried {
                     above: true,
                     attention: true,
-                    skip_taskbar: true
+                    skip_taskbar: true,
+                    hidden: false
                 }),
                 &A
             )
@@ -1663,10 +1705,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pre_map_hidden_window_is_iconic_from_the_map() {
+        // mutter minimises a window that asked for HIDDEN before map after
+        // placement, so it is Iconic with HIDDEN from manage (window-props.c:826-827)
+        let (s, icccm) = managed(initial(&[7], &A), true);
+        assert!(s.hidden);
+        assert_eq!(icccm, Icccm::Iconic);
+        assert_eq!(wm_state(icccm), [3, 0]);
+        let carried = Carried {
+            hidden: true,
+            ..Carried::default()
+        };
+        assert_eq!(net_wm_state(&s.published(carried), &A), vec![7]);
+        // without the extension's `hidden` feature: Normal, and no HIDDEN
+        let (s, icccm) = managed(initial(&[7], &A), false);
+        assert!(!s.hidden);
+        assert_eq!(icccm, Icccm::Normal);
+        assert_eq!(wm_state(icccm), [1, 0]);
+        assert!(net_wm_state(&s.published(carried), &A).is_empty());
+        // a window that did not ask: Normal, no HIDDEN
+        let (s, icccm) = managed(initial(&[], &A), true);
+        assert!(!s.hidden);
+        assert_eq!(icccm, Icccm::Normal);
+        assert!(net_wm_state(&s.published(carried), &A).is_empty());
+    }
+
+    #[test]
     fn wm_state_is_written_as_mutter_writes_it() {
         // ICCCM 4.1.3.1: WithdrawnState 0, NormalState 1, then the icon
         // window, None (set_wm_state_on_xwindow, x11/window-x11.c:3662-3680)
         assert_eq!(wm_state(Icccm::Normal), [1, 0]);
+        assert_eq!(wm_state(Icccm::Iconic), [3, 0]);
         assert_eq!(wm_state(Icccm::Withdrawn), [0, 0]);
     }
 }

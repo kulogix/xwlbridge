@@ -160,6 +160,31 @@ pub mod st {
     pub const FULLSCREEN: u32 = 1 << 3;
     pub const ABOVE: u32 = 1 << 4;
     pub const FOCUSED: u32 = 1 << 5;
+    /// The window is not showing on its workspace: minimised, on another
+    /// workspace or hidden by the desktop (`Meta.Window.showing_on_its_workspace`).
+    pub const HIDDEN: u32 = 1 << 6;
+    /// The window is showing on the active workspace: showing on its own
+    /// workspace and located on the active one (mutter's `iconic` is its
+    /// negation).
+    pub const VISIBLE: u32 = 1 << 7;
+}
+
+/// What a state report's showing bits say about the window: whether it is
+/// iconic (`WM_STATE` Iconic: not `VISIBLE`, mutter's `iconic`) and whether
+/// it is hidden (`_NET_WM_STATE_HIDDEN`: the `HIDDEN` bit, mutter's
+/// `!showing_on_its_workspace`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Showing {
+    pub iconic: bool,
+    pub hidden: bool,
+}
+
+/// Reduces `Changed`'s state bits to what the window manager publishes.
+pub fn showing(flags: u32) -> Showing {
+    Showing {
+        iconic: flags & st::VISIBLE == 0,
+        hidden: flags & st::HIDDEN != 0,
+    }
 }
 
 /// `Changed`'s and `GetState`'s workspace of a window on every workspace.
@@ -4237,6 +4262,42 @@ mod tests {
             Event::Monitors(Vec::new()),
             Event::WorkArea(R0),
         ]
+    }
+
+    #[test]
+    fn showing_bits_reduce_to_iconic_and_hidden() {
+        // minimised: HIDDEN, and not VISIBLE -> Iconic + HIDDEN
+        assert_eq!(
+            showing(st::MINIMIZED | st::HIDDEN),
+            Showing {
+                iconic: true,
+                hidden: true
+            }
+        );
+        // another workspace: neither HIDDEN nor VISIBLE -> Iconic only
+        assert_eq!(
+            showing(0),
+            Showing {
+                iconic: true,
+                hidden: false
+            }
+        );
+        // show desktop: HIDDEN, and not VISIBLE -> Iconic + HIDDEN
+        assert_eq!(
+            showing(st::HIDDEN),
+            Showing {
+                iconic: true,
+                hidden: true
+            }
+        );
+        // shown on its own, active workspace -> Normal, no HIDDEN
+        assert_eq!(
+            showing(st::VISIBLE),
+            Showing {
+                iconic: false,
+                hidden: false
+            }
+        );
     }
 
     #[test]
