@@ -478,6 +478,10 @@ fn main() {
         (config.showwindows, "-showwindows"),
         (config.showscreen, "-showscreen"),
         (config.nodecorations, "-nodecorations"),
+        (
+            !config.desktopfiles && config.showwindows,
+            "-nodesktopfiles",
+        ),
         (config.a11ybus, "-a11ybus"),
         (config.reverseinput, "-reverseinput"),
     ] {

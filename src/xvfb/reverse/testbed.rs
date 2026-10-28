@@ -1157,6 +1157,7 @@ impl Bed {
             false,
             None,
             false,
+            false,
             Box::new(|_| {}),
         )
         .expect("the reverse thread's state");
@@ -4294,6 +4295,179 @@ mod tests {
             .unwrap();
         bed.settle();
         assert_eq!(bed.mutter.books().app_ids.len(), sent);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unmatched_window_gets_a_generated_entry_and_resends_its_app_id() {
+        let mut bed = bed!(true, []);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-generated-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("matched.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Matched\nStartupWMClass=matched\n",
+        )
+        .unwrap();
+        bed.state.desktop_files = true;
+        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+
+        let matched = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                matched,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                matched,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"matched\0Matched\0",
+            )
+            .unwrap();
+        bed.client.map_window(matched).unwrap();
+        bed.settle();
+        assert!(!apps.join("xwlbridge/matched.desktop").exists());
+
+        let unmatched = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                unmatched,
+                bed.root,
+                40,
+                40,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                unmatched,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"unmatched\0Unmatched\0",
+            )
+            .unwrap();
+        bed.client.map_window(unmatched).unwrap();
+        bed.settle();
+        let path = apps.join("xwlbridge/Unmatched.desktop");
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("StartupWMClass=Unmatched"), "{entry}");
+        assert!(crate::xvfb::identity::is_generated(&entry));
+        let toplevel = match &bed.state.windows[&unmatched].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        let app_ids = |bed: &Bed| {
+            bed.mutter
+                .books()
+                .app_ids
+                .iter()
+                .filter(|(t, _)| *t == toplevel)
+                .map(|(_, id)| id.clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(app_ids(&bed), ["Unmatched"]);
+        assert_eq!(bed.state.desktop_resends.len(), 2);
+
+        bed.state.desktop_resends[0].2 = Instant::now() - Duration::from_millis(1);
+        bed.state.desktop_resends_due();
+        bed.settle();
+        assert_eq!(app_ids(&bed), ["Unmatched", "Unmatched"]);
+        assert_eq!(bed.state.desktop_resends.len(), 1);
+
+        bed.state.desktop_resends[0].2 = Instant::now() - Duration::from_millis(1);
+        bed.state.desktop_resends_due();
+        bed.settle();
+        assert_eq!(app_ids(&bed), ["Unmatched", "Unmatched", "Unmatched"]);
+        assert!(bed.state.desktop_resends.is_empty());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nodesktopfiles_writes_no_entry() {
+        let mut bed = bed!(true, []);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-nodesktopfiles-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        bed.state.desktop_files = false;
+        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"unmatched\0Unmatched\0",
+            )
+            .unwrap();
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        assert!(!apps.join("xwlbridge/Unmatched.desktop").exists());
+        assert!(bed.state.desktop_resends.is_empty());
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
     }

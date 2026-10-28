@@ -1443,6 +1443,7 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
                     !server.config.nodecorations,
                     server.config.windowbuttons.clone(),
                     server.config.hidpi() && !server.config.showscreen,
+                    server.config.desktopfiles,
                     Box::new(move |g| groups.desktop_group.report(g)),
                 );
             }
