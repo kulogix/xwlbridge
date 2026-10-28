@@ -109,8 +109,11 @@ This is an accident filter, not a security boundary.
   output), while a request that makes no output (an ungrab without crossing events, a Suspend, HideCursor or
   ShowCursor, a client's end) waits for the server's next output to some client, up to about half a second
   measured on an idle display. A consumer that must see one sooner (the end of a keyboard grab, of a suspend, of a
-  hidden cursor) makes a round trip of its own while it waits for it. Nothing acts on these facts yet; with
-  `-verbose` each is logged as a `record fact:` line. Xorg sizes RECORD's interval lists from the context's ranges
+  hidden cursor) makes a round trip of its own while it waits for it. MIT-SCREEN-SAVER's Suspend is acted on: it
+  becomes a global `org.freedesktop.ScreenSaver.Inhibit` on the session bus, one cookie per suspending X client,
+  released when its last Suspend(False) arrives or the client goes (`src/xvfb/idle.rs`), so an X video player keeps
+  GNOME from blanking and locking as it would on Xorg (the `gnome` build feature; without it the log says
+  unsupported). The other facts are logged with `-verbose` as a `record fact:` line. Xorg sizes RECORD's interval lists from the context's ranges
   and aborts on an overflow, so every range of the context carries core requests, and the bridge checks the ranges
   against a model of Xorg's lists before it creates the context.
 - `-a11ybus` (stock engines): a private AT-SPI bus for the display.
@@ -132,7 +135,7 @@ Two systemd user units, both PartOf, After and Requisite of `graphical-session.t
 | Path | Content |
 |---|---|
 | `src/bridge` | X protocol server, input, keymap/XKB, capture, clipboard, backends (`wayland/`, `gnome/`) |
-| `src/xvfb` | Stock engines and agent: `record.rs` input attribution and the one RECORD context, `wmfacts.rs` the window manager's facts from it, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `decor.rs`/`decor_settings.rs` window decorations, `grabpolicy.rs` mutter's policy for X keyboard grabs (its `xwayland-grab-access-rules`, read live with `gsettings.rs`, and `_XWAYLAND_MAY_GRAB_KEYBOARD`; `reverse/grabs.rs` keeps it for shown windows), `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
+| `src/xvfb` | Stock engines and agent: `record.rs` input attribution and the one RECORD context, `wmfacts.rs` the window manager's facts from it, `idle.rs` their screen-saver suspends as GNOME idle inhibitors, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `decor.rs`/`decor_settings.rs` window decorations, `grabpolicy.rs` mutter's policy for X keyboard grabs (its `xwayland-grab-access-rules`, read live with `gsettings.rs`, and `_XWAYLAND_MAY_GRAB_KEYBOARD`; `reverse/grabs.rs` keeps it for shown windows), `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
 | `src/uidisplay.rs`, `uihook/` | `-uidisplay` |
 | `src/childenv.rs` | `run` and the environment |
 | `dynres/` | Upstream's RealVNC dynamic-resolution hook |

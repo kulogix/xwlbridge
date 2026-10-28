@@ -1239,8 +1239,10 @@ pub fn spawn_once(
             }
             // our X connection is gone (or never was): its slot is anyone's
             CONNECTION_BASE.store(0, Ordering::Relaxed);
-            // and nobody takes the window manager's facts any more
+            // and nobody takes the window manager's facts any more: no
+            // client's end can be seen, so release what suspends held
             super::wmfacts::unsubscribe();
+            super::idle::clear();
         });
 }
 

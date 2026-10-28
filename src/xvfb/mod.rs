@@ -99,6 +99,8 @@ mod decor_settings;
 mod grabpolicy;
 // GSettings keys outside the settings portal (the gsettings tool, dconf's Notify)
 mod gsettings;
+// XScreenSaverSuspend as GNOME's idle inhibitor (wmfacts, reverse.rs)
+mod idle;
 mod motion;
 mod record;
 mod reverse;
