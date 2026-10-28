@@ -26,6 +26,10 @@
 //! when a native window has the keyboard, the bridge refuses and asks for
 //! attention instead; within the application it honours the request.
 
+use std::collections::HashSet;
+
+use crate::util::wire;
+
 /// A shown window's `_NET_WM_WINDOW_TYPE`, as far as activation cares.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)] // the full type set mutter's map rule names; only some are built yet
@@ -41,9 +45,36 @@ pub enum WinType {
     Other,
 }
 
+/// A startup id read from `_NET_STARTUP_ID`, as `xdg_activation_v1.activate`
+/// can carry it whole: valid UTF-8, no NUL, not empty, and at most
+/// [`wire::ACTIVATE_TOKEN`] bytes. A longer id is ignored, never cut (a cut id
+/// names another launch, or none).
+pub fn startup_id(value: &[u8]) -> Option<&str> {
+    let id = std::str::from_utf8(value).ok()?;
+    if id.is_empty() || id.contains('\0') {
+        return None;
+    }
+    wire::ident(id, wire::ACTIVATE_TOKEN)
+}
+
+/// The startup ids handed to the desktop so far: an app that keeps its
+/// property (GTK 3 on its client leader) must not activate on every
+/// PropertyNotify, so each id is used once per bridge.
+#[derive(Default)]
+pub struct StartupIds {
+    used: HashSet<String>,
+}
+
+impl StartupIds {
+    /// Records `id`; whether it had not been used before.
+    pub fn take(&mut self, id: &str) -> bool {
+        self.used.insert(id.to_owned())
+    }
+}
+
 /// Where a startup id came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // startup ids are not wired to xdg_activation_v1 yet
+#[allow(dead_code)] // the Wayland origin is not seen yet; ids from both count the same
 pub enum Origin {
     X11,
     Wayland,
@@ -612,5 +643,32 @@ mod tests {
         assert_eq!(decide(&Request::Focus, &f), Do::FocusOnly(20_000));
         let f = facts(ours(7), false, None, 20_000);
         assert_eq!(decide(&Request::Focus, &f), Do::DemandAttention);
+    }
+
+    #[test]
+    fn startup_ids_must_fit_the_activation_request_whole() {
+        assert_eq!(
+            startup_id(b"gnome-shell/App/1-0-host_TIME42"),
+            Some("gnome-shell/App/1-0-host_TIME42")
+        );
+        assert_eq!(startup_id(b""), None);
+        assert_eq!(startup_id(b"gnome/App\0/1"), None);
+        assert_eq!(startup_id(b"\xff\xfe"), None);
+        let exact = "x".repeat(wire::ACTIVATE_TOKEN);
+        assert_eq!(startup_id(exact.as_bytes()), Some(exact.as_str()));
+        let long = "x".repeat(wire::ACTIVATE_TOKEN + 1);
+        assert_eq!(
+            startup_id(long.as_bytes()),
+            None,
+            "a longer id is ignored, never cut"
+        );
+    }
+
+    #[test]
+    fn a_startup_id_is_used_once_per_bridge() {
+        let mut ids = StartupIds::default();
+        assert!(ids.take("gnome-shell/App/1-0-host_TIME42"));
+        assert!(!ids.take("gnome-shell/App/1-0-host_TIME42"));
+        assert!(ids.take("gnome-shell/App/2-0-host_TIME43"));
     }
 }

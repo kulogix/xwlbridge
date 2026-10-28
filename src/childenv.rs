@@ -71,6 +71,23 @@ pub fn on_display(cmd: &mut Command, display: u32) -> &mut Command {
         .env(DISPLAY_VAR, format!(":{display}"))
 }
 
+/// The startup sequence variables GNOME Shell gives a launcher
+/// (`StartupNotify=true`): `xwlbridge run` passes them to the program
+/// unchanged, so its `_NET_STARTUP_ID` completes the launch it was started
+/// for (A4).
+pub const LAUNCH_VARS: &[&str] = &["DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN"];
+
+/// [`LAUNCH_VARS`] from `get` (the parent's environment in [`run_main`]),
+/// unchanged.
+fn keep_launch_env(cmd: &mut Command, get: impl Fn(&str) -> Option<OsString>) -> &mut Command {
+    for k in LAUNCH_VARS {
+        if let Some(v) = get(k) {
+            cmd.env(k, v);
+        }
+    }
+    cmd
+}
+
 /// `JAVA_TOOL_OPTIONS` with [`JAVA_SCREENSHOT`] added, unless the user's
 /// options already choose a screenshot method.
 pub fn java_tool_options(existing: Option<&OsStr>) -> OsString {
@@ -441,6 +458,7 @@ pub fn run_main(args: Vec<OsString>) -> ! {
     let mut cmd = Command::new(&command[0]);
     cmd.args(&command[1..]);
     on_display(&mut cmd, display).env("JAVA_TOOL_OPTIONS", &java);
+    keep_launch_env(&mut cmd, |k| env::var_os(k));
     // the engine's cookie, when it couldn't let our own user in by uid
     if let Some(a) = &xauthority {
         cmd.env("XAUTHORITY", a);
@@ -514,6 +532,25 @@ mod tests {
         }
         // only `run` adds the Java option (the JVM announces it on stderr)
         assert_eq!(get(&e, "JAVA_TOOL_OPTIONS"), None);
+    }
+
+    #[test]
+    fn run_keeps_the_launchers_startup_variables() {
+        let mut cmd = Command::new("true");
+        keep_launch_env(&mut cmd, |k| match k {
+            "DESKTOP_STARTUP_ID" => Some(OsString::from("gnome-shell/App/1-0-host_TIME42")),
+            "XDG_ACTIVATION_TOKEN" => Some(OsString::from("gnome-shell/App/1-0-host_TIME42")),
+            _ => None,
+        });
+        let e = envs(&cmd);
+        assert_eq!(
+            get(&e, "DESKTOP_STARTUP_ID"),
+            Some(Some("gnome-shell/App/1-0-host_TIME42".into()))
+        );
+        assert_eq!(
+            get(&e, "XDG_ACTIVATION_TOKEN"),
+            Some(Some("gnome-shell/App/1-0-host_TIME42".into()))
+        );
     }
 
     #[test]

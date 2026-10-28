@@ -18,6 +18,29 @@ impl State {
     /// property is ignored, as it was there.
     pub(super) fn property_notify(&mut self, ev: Event, qh: &QueueHandle<State>) {
         match ev {
+            // GNOME Shell's startup id for a launch (A4): on the shown
+            // toplevel or on its client leader (GTK 3 writes it there too).
+            Event::PropertyNotify(e) if e.atom == self.atoms.net_startup_id => {
+                if self
+                    .windows
+                    .get(&e.window)
+                    .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+                {
+                    self.hand_startup_id(e.window);
+                } else {
+                    let tops: Vec<_> = self
+                        .windows
+                        .iter()
+                        .filter(|(_, s)| {
+                            matches!(s.role, Role::Toplevel(_)) && s.client_leader == Some(e.window)
+                        })
+                        .map(|(w, _)| *w)
+                        .collect();
+                    for w in tops {
+                        self.hand_startup_id_from(w, Some(e.window));
+                    }
+                }
+            }
             // WM_CLASS changed: the app GNOME Shell attributes the window to
             // follows it, as on GNOME's own Xwayland (the app id is sent
             // again; nothing when it is the same).

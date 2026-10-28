@@ -1538,6 +1538,10 @@ struct Atoms {
     net_wm_user_time_window: u32,
     /// `_NET_WM_USER_TIME`: when the user last touched the window.
     net_wm_user_time: u32,
+    /// `_NET_STARTUP_ID`: the launch GNOME Shell is completing (A4).
+    net_startup_id: u32,
+    /// `WM_CLIENT_LEADER`: where GTK 3 also writes `_NET_STARTUP_ID`.
+    wm_client_leader: u32,
 }
 
 impl Atoms {
@@ -1996,6 +2000,8 @@ struct Shown {
     committed_at: Option<std::time::Instant>,
     /// The X client (resource base) the window belongs to.
     client: u32,
+    /// `WM_CLIENT_LEADER` of a toplevel, where GTK 3 writes its startup id.
+    client_leader: Option<Window>,
     /// The `xdg_toplevel` app id last sent to the compositor (empty until a
     /// toplevel gets one, and for popups and the screen).
     app_id: String,
@@ -2746,6 +2752,8 @@ struct State {
     /// gtk_shell1, when the compositor announces it (mutter): shown
     /// toplevels' GApplication identity goes to GNOME Shell through it.
     gtk_shell: Option<gtk_shell1::GtkShell1>,
+    /// The startup ids already handed to the desktop (A4: once per bridge).
+    startup_ids: activation::StartupIds,
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
@@ -3103,6 +3111,8 @@ fn new_state(
         xwayland_may_grab_keyboard: atom(b"_XWAYLAND_MAY_GRAB_KEYBOARD")?,
         net_wm_user_time_window: atom(b"_NET_WM_USER_TIME_WINDOW")?,
         net_wm_user_time: atom(b"_NET_WM_USER_TIME")?,
+        net_startup_id: atom(b"_NET_STARTUP_ID")?,
+        wm_client_leader: atom(b"WM_CLIENT_LEADER")?,
     };
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
@@ -3152,6 +3162,7 @@ fn new_state(
         activation: None,
         activation_tokens: Vec::new(),
         gtk_shell: None,
+        startup_ids: activation::StartupIds::default(),
         display,
         windows: HashMap::new(),
         desktop_index: None,
@@ -4583,6 +4594,26 @@ impl State {
         );
         let commit_now = (self.commit_clock)();
         let client = self.client_of(w);
+        let client_leader = self.client_leader(w);
+        // the leader's _NET_STARTUP_ID changes: add PropertyChange to what
+        // the bridge already selects on it (ChangeWindowAttributes replaces
+        // this client's whole mask); a shown window has it already
+        if let Some(leader) = client_leader
+            && !self.windows.contains_key(&leader)
+            && let Some(mask) = self
+                .x
+                .get_window_attributes(leader)
+                .ok()
+                .and_then(|c| c.reply().ok())
+                .map(|a| a.your_event_mask)
+            && !mask.contains(EventMask::PROPERTY_CHANGE)
+        {
+            let _ = self.x.change_window_attributes(
+                leader,
+                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                    .event_mask(mask | EventMask::PROPERTY_CHANGE),
+            );
+        }
         let csd = if frame.is_framed() {
             None
         } else {
@@ -4617,6 +4648,7 @@ impl State {
             frame_pending: false,
             committed_at: None,
             client,
+            client_leader,
             app_id,
             gtk_surface: None,
             gtk_props: gtkshell::Properties::default(),
@@ -4671,6 +4703,7 @@ impl State {
         }
         self.windows.insert(w, shown);
         self.gtk_sync(w, qh);
+        self.hand_startup_id(w);
         self.refresh_input_region(w, qh);
         self.client_list.shown(w);
         self.publish_client_list();
@@ -5132,6 +5165,7 @@ impl State {
                 frame_pending: false,
                 committed_at: None,
                 client,
+                client_leader: None,
                 app_id: String::new(),
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
@@ -6826,6 +6860,60 @@ impl State {
             .value32()?
             .next()
             .filter(|&p| p != 0)
+    }
+
+    /// `w`'s `WM_CLIENT_LEADER`, when it has one other than itself.
+    fn client_leader(&self, w: Window) -> Option<Window> {
+        self.x
+            .get_property(
+                false,
+                w,
+                self.atoms.wm_client_leader,
+                AtomEnum::WINDOW,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?
+            .value32()?
+            .next()
+            .filter(|&leader| leader != 0 && leader != w)
+    }
+
+    /// `w`'s `_NET_STARTUP_ID` (UTF8_STRING or STRING), validated whole
+    /// ([`activation::startup_id`]). A property longer than what was read is
+    /// ignored, never cut.
+    fn startup_id_property(&self, w: Window) -> Option<String> {
+        let r = self
+            .x
+            .get_property(
+                false,
+                w,
+                self.atoms.net_startup_id,
+                AtomEnum::ANY,
+                0,
+                text::TITLE_LONGS,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if r.format != 8
+            || (r.type_ != self.atoms.utf8_string && r.type_ != u32::from(AtomEnum::STRING))
+            || r.bytes_after > 0
+        {
+            return None;
+        }
+        activation::startup_id(&r.value).map(str::to_owned)
+    }
+
+    /// The startup id for shown toplevel `w`: its own, else its client
+    /// leader's (GTK 3 writes it there too).
+    fn startup_id_for(&self, w: Window) -> Option<String> {
+        self.startup_id_property(w).or_else(|| {
+            let leader = self.windows.get(&w)?.client_leader?;
+            self.startup_id_property(leader)
+        })
     }
 
     /// Root coordinates of surface-local `(sx, sy)` on `w`'s surface, before
@@ -9544,6 +9632,42 @@ impl State {
         None
     }
 
+    /// Hands shown toplevel `w`'s GNOME startup id to `xdg_activation_v1`
+    /// (A4), so the launch completes and GNOME focuses the window by its own
+    /// rule, as on its Xwayland. Each id is used once per bridge (an app that
+    /// keeps its property must not activate on every PropertyNotify).
+    fn hand_startup_id(&mut self, w: Window) {
+        self.hand_startup_id_from(w, None);
+    }
+
+    /// [`State::hand_startup_id`] reading the property from `source` (the
+    /// window whose PropertyNotify named it), or from `w` and its client
+    /// leader at map.
+    fn hand_startup_id_from(&mut self, w: Window, source: Option<Window>) {
+        if !self.activation_toplevel(w) {
+            return;
+        }
+        let id = match source {
+            Some(source) => self.startup_id_property(source),
+            None => self.startup_id_for(w),
+        };
+        let Some(id) = id else {
+            return;
+        };
+        if !self.startup_ids.take(&id) {
+            return;
+        }
+        let Some(activation) = self.activation.clone() else {
+            return;
+        };
+        let Some(surface) = self.windows.get(&w).map(|s| s.surface.clone()) else {
+            return;
+        };
+        if send_activate(&activation, &id, &surface) {
+            crate::vlog!("-showwindows: {w:#x}: startup id {id} handed to the desktop");
+        }
+    }
+
     /// Asks xdg_activation for a token for shown toplevel `w`, with the input
     /// the activation claims (`activation_input`: the surface with the input
     /// and its serial) or without one (attention: GNOME shows the window is
@@ -9905,6 +10029,7 @@ impl State {
                 frame_pending: false,
                 committed_at: None,
                 client: 0,
+                client_leader: None,
                 app_id: String::new(),
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),

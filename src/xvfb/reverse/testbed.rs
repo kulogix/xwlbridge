@@ -434,7 +434,7 @@ impl Books {
     }
 
     /// Handles the complete messages at the start of `data`; returns how many bytes it used and what to send.
-    fn handle(&mut self, data: &[u8], mutter: bool) -> (usize, Vec<u8>) {
+    fn handle(&mut self, data: &[u8], mutter: bool, activation: bool) -> (usize, Vec<u8>) {
         let word = |at: usize| u32::from_ne_bytes(data[at..at + 4].try_into().unwrap());
         let mut out = Vec::new();
         let mut at = 0;
@@ -463,7 +463,9 @@ impl Books {
                     let registry = arg(0);
                     self.objects.insert(registry, Kind::Registry);
                     for (name, interface, version, _) in GLOBALS {
-                        if interface == "gtk_shell1" && !mutter {
+                        if (interface == "gtk_shell1" && !mutter)
+                            || (interface == "xdg_activation_v1" && !activation)
+                        {
                             continue;
                         }
                         let mut a = name.to_ne_bytes().to_vec();
@@ -537,6 +539,12 @@ impl Books {
                                 } else {
                                     ActivationOutcome::Attention
                                 });
+                            }
+                            // GNOME Shell's startup id: mutter looks it up among
+                            // the launch sequences (A4), not among its tokens.
+                            None if token.contains('/') => {
+                                self.activations.push((surface, token));
+                                self.activation_outcomes.push(ActivationOutcome::Activated);
                             }
                             None => self
                                 .errors
@@ -1100,6 +1108,7 @@ impl FakeMutter {
     pub(super) fn start(
         mutter: bool,
         waiting: impl IntoIterator<Item = u32>,
+        activation: bool,
     ) -> (FakeMutter, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         let books = Arc::new(Mutex::new(Books {
@@ -1117,7 +1126,7 @@ impl FakeMutter {
                     Ok(n) => n,
                 };
                 pending.extend_from_slice(&buf[..n]);
-                let (used, out) = b.lock().unwrap().handle(&pending, mutter);
+                let (used, out) = b.lock().unwrap().handle(&pending, mutter, activation);
                 pending.drain(..used);
                 if !out.is_empty() {
                     let Ok(mut out_sock) = w.lock() else {
@@ -1196,11 +1205,24 @@ impl Bed {
     /// `mutter`: the fake announces `gtk_shell1`; GNOME's Xwayland waits on the numbers `waiting`. None where
     /// there is no Xvfb.
     pub(super) fn new(mutter: bool, waiting: impl IntoIterator<Item = u32>) -> Option<Bed> {
+        Self::with_activation(mutter, waiting, true)
+    }
+
+    /// [`Bed::new`] without the compositor's `xdg_activation_v1` global.
+    pub(super) fn without_activation() -> Option<Bed> {
+        Self::with_activation(false, [], false)
+    }
+
+    fn with_activation(
+        mutter: bool,
+        waiting: impl IntoIterator<Item = u32>,
+        activation: bool,
+    ) -> Option<Bed> {
         let xvfb = crate::xvfb::tests::TestXvfb::start()?;
         let x = xvfb.connect();
         x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
         let devs = create_master(&x).expect("the reverse master");
-        let (fake, sock) = FakeMutter::start(mutter, waiting);
+        let (fake, sock) = FakeMutter::start(mutter, waiting, activation);
         let wl = WlConnection::from_socket(sock).unwrap();
         let mut queue = wl.new_event_queue::<State>();
         let qh = queue.handle();
@@ -1478,6 +1500,8 @@ mod tests {
 
     use surfaces::SURFACE_ID_FLOOR;
     use wayland_client::Proxy as _;
+
+    use crate::util::wire;
 
     thread_local! {
         static FAKE_MS: Cell<u64> = const { Cell::new(0) };
@@ -5200,5 +5224,162 @@ mod tests {
             "step hint {hint:?}, X pointer {px},{py} at {expected:?}"
         );
         assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// Sets `w`'s `_NET_STARTUP_ID` (UTF8_STRING), as GTK 3, Qt and Electron
+    /// put it on their toplevel.
+    fn set_startup_id(bed: &Bed, w: Window, id: &[u8]) {
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_STARTUP_ID"),
+                bed.atom(b"UTF8_STRING"),
+                id,
+            )
+            .unwrap();
+    }
+
+    /// A new client window at 20,20, 300x200, not yet mapped.
+    fn startup_unmapped_window(bed: &Bed) -> Window {
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                300,
+                200,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        id
+    }
+
+    /// A window mapped with its `_NET_STARTUP_ID` already set.
+    fn window_with_startup_id(bed: &Bed, id: &[u8]) -> Window {
+        let w = startup_unmapped_window(bed);
+        set_startup_id(bed, w, id);
+        bed.client.map_window(w).unwrap();
+        w
+    }
+
+    #[test]
+    fn a_startup_id_on_a_mapped_window_activates_it_once() {
+        // A4: a GNOME launcher's startup id reaches xdg_activation with the
+        // window's surface, completing the launch as on GNOME's Xwayland.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let id = "gnome-shell/App/1-0-host_TIME42";
+        let w = window_with_startup_id(&bed, id.as_bytes());
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activations, vec![(surface, id.to_string())]);
+    }
+
+    #[test]
+    fn a_startup_id_set_after_map_is_used_once_and_a_new_one_again() {
+        // A4: PropertyNotify on a shown toplevel; an app that keeps the same
+        // property must not activate on every notification.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let first = b"gnome-shell/App/1-0-host_TIME42";
+        set_startup_id(&bed, w, first);
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().activations,
+            vec![(surface, String::from_utf8_lossy(first).into_owned())]
+        );
+        set_startup_id(&bed, w, first);
+        bed.settle();
+        assert_eq!(bed.mutter.books().activations.len(), 1, "same id, once");
+        let second = "gnome-shell/App/2-0-host_TIME43";
+        set_startup_id(&bed, w, second.as_bytes());
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(
+            books.activations,
+            vec![
+                (surface, String::from_utf8_lossy(first).into_owned()),
+                (surface, second.to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_startup_id_on_the_client_leader_activates_the_toplevel() {
+        // A4: GTK 3 also writes the id on its client-leader window.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let leader = startup_unmapped_window(&bed);
+        let w = startup_unmapped_window(&bed);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"WM_CLIENT_LEADER"),
+                AtomEnum::WINDOW,
+                &[leader],
+            )
+            .unwrap();
+        let id = "gnome-shell/App/1-0-host_TIME42";
+        set_startup_id(&bed, leader, id.as_bytes());
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert_eq!(books.activations, vec![(surface, id.to_string())]);
+        drop(books);
+        // and a new id written on the leader after map (PropertyNotify)
+        let second = "gnome-shell/App/2-0-host_TIME43";
+        set_startup_id(&bed, leader, second.as_bytes());
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().activations,
+            vec![(surface, id.to_string()), (surface, second.to_string())]
+        );
+    }
+
+    #[test]
+    fn an_over_long_or_non_utf8_startup_id_is_ignored() {
+        // A4: a cut id would name another launch, so a longer one is not sent.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let long = "x".repeat(wire::ACTIVATE_TOKEN + 1);
+        let w = window_with_startup_id(&bed, long.as_bytes());
+        bed.settle();
+        set_startup_id(&bed, w, b"\xff\xfe");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(books.activations.is_empty());
+    }
+
+    #[test]
+    fn without_xdg_activation_a_startup_id_sends_nothing() {
+        // A4: no global, no activation, and no panic on the shared connection.
+        let Some(mut bed) = Bed::without_activation() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        let w = window_with_startup_id(&bed, b"gnome-shell/App/1-0-host_TIME42");
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w));
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(books.activations.is_empty());
     }
 }
