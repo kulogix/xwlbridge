@@ -2,6 +2,7 @@
 mod args;
 mod geometry;
 mod layout;
+pub mod region;
 #[cfg(all(test, feature = "gnome"))]
 pub mod testbus;
 mod transform;

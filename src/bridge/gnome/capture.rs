@@ -522,6 +522,52 @@ impl Capture {
     }
 }
 
+/// What a frame's damage metadata means for this frame.
+#[derive(Debug, PartialEq, Eq)]
+enum DamagePlan {
+    /// Find what changed with `blit_tiles`, which also copies it.
+    Diff,
+    /// Copy and report the whole stream.
+    Full,
+    /// Copy and report these clamped rectangles (stream coordinates).
+    Rects(Vec<(u32, u32, u32, u32)>),
+}
+
+/// Decides how a frame's damage metadata is used. mutter 50.1's area streams
+/// report their whole area on every change, so a damage list that covers at
+/// least 90 % of the stream is no more useful than none: it is treated as
+/// unknown and diffed against the framebuffer instead.
+fn damage_plan(need_full: bool, damage: &[(i32, i32, u32, u32)], w: u32, h: u32) -> DamagePlan {
+    if need_full {
+        return DamagePlan::Full;
+    }
+    if damage.is_empty() {
+        return DamagePlan::Diff;
+    }
+    let rects: Vec<(u32, u32, u32, u32)> = damage
+        .iter()
+        .filter_map(|&(x, y, rw, rh)| {
+            let x0 = x.clamp(0, w as i32) as u32;
+            let y0 = y.clamp(0, h as i32) as u32;
+            let x1 = (i64::from(x) + i64::from(rw)).clamp(0, i64::from(w)) as u32;
+            let y1 = (i64::from(y) + i64::from(rh)).clamp(0, i64::from(h)) as u32;
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+        })
+        .collect();
+    let total = u64::from(w) * u64::from(h);
+    let area = rects
+        .iter()
+        .fold(0u64, |sum, &(_, _, rw, rh)| {
+            sum.saturating_add(u64::from(rw) * u64::from(rh))
+        })
+        .min(total);
+    if total > 0 && area.saturating_mul(10) >= total.saturating_mul(9) {
+        DamagePlan::Diff
+    } else {
+        DamagePlan::Rects(rects)
+    }
+}
+
 impl StreamState {
     /// Whether the stream has reached the streaming state since it connected.
     pub fn streaming(&self) -> bool {
@@ -535,26 +581,19 @@ impl StreamState {
         let Some((ox, oy)) = self.server.screen.lock().unwrap().physical_pos(self.key) else {
             return;
         };
-        let diffed = !self.need_full && damage.is_empty();
-        let rects: Vec<(u32, u32, u32, u32)> = if diffed {
-            // no damage metadata (an area stream): the diff finds it, and
-            // has copied what changed
-            self.server
-                .framebuffer
-                .blit_tiles(ox, oy, w, h, stride, src)
-        } else if self.need_full {
-            vec![(0, 0, w, h)]
-        } else {
-            damage
-                .iter()
-                .filter_map(|&(x, y, rw, rh)| {
-                    let x0 = x.clamp(0, w as i32) as u32;
-                    let y0 = y.clamp(0, h as i32) as u32;
-                    let x1 = (i64::from(x) + i64::from(rw)).clamp(0, i64::from(w)) as u32;
-                    let y1 = (i64::from(y) + i64::from(rh)).clamp(0, i64::from(h)) as u32;
-                    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
-                })
-                .collect()
+        let plan = damage_plan(self.need_full, damage, w, h);
+        let diffed = plan == DamagePlan::Diff;
+        let rects: Vec<(u32, u32, u32, u32)> = match plan {
+            DamagePlan::Diff => {
+                // no usable damage metadata (an area stream, which mutter
+                // 50.1 reports as its whole area): the diff finds it, and has
+                // copied what changed
+                self.server
+                    .framebuffer
+                    .blit_tiles(ox, oy, w, h, stride, src)
+            }
+            DamagePlan::Full => vec![(0, 0, w, h)],
+            DamagePlan::Rects(rects) => rects,
         };
         if rects.is_empty() {
             return;
@@ -684,7 +723,7 @@ fn to_argb(data: &[u8], width: u32, height: u32, stride: i32, bgra: bool) -> Vec
 
 #[cfg(test)]
 mod tests {
-    use super::{enum_format, sdr_colorimetry, to_argb};
+    use super::{DamagePlan, damage_plan, enum_format, sdr_colorimetry, to_argb};
     use pipewire::spa;
     use spa::pod::{ChoiceValue, Value};
     use spa::sys::*;
@@ -796,5 +835,43 @@ mod tests {
     #[test]
     fn short_bitmap_pads_transparent() {
         assert_eq!(to_argb(&[1, 2, 3, 4], 2, 1, 8, false), vec![0x0401_0203, 0]);
+    }
+
+    #[test]
+    fn damage_plan_treats_whole_area_damage_as_unknown() {
+        let (w, h) = (100, 100);
+        assert_eq!(damage_plan(true, &[], w, h), DamagePlan::Full);
+        assert_eq!(damage_plan(false, &[], w, h), DamagePlan::Diff);
+        // mutter 50.1's RecordArea: one rect covering the whole stream
+        assert_eq!(damage_plan(false, &[(0, 0, w, h)], w, h), DamagePlan::Diff);
+        // >= 90 % is no more useful than the whole area
+        assert_eq!(
+            damage_plan(false, &[(0, 0, 95, 100)], w, h),
+            DamagePlan::Diff
+        );
+        assert_eq!(
+            damage_plan(false, &[(0, 0, 50, 100)], w, h),
+            DamagePlan::Rects(vec![(0, 0, 50, 100)])
+        );
+    }
+
+    #[test]
+    fn damage_plan_clamps_and_drops_rects_outside_the_stream() {
+        let (w, h) = (100, 100);
+        assert_eq!(
+            damage_plan(false, &[(90, 0, 20, 100)], w, h),
+            DamagePlan::Rects(vec![(90, 0, 10, 100)])
+        );
+        // fully outside: dropped
+        assert_eq!(
+            damage_plan(false, &[(200, 0, 10, 10)], w, h),
+            DamagePlan::Rects(vec![])
+        );
+        // several small, accurate rects keep their exact list
+        let small = [(1, 2, 3, 4), (-5, 6, 7, 8), (90, 90, 20, 20)];
+        assert_eq!(
+            damage_plan(false, &small, w, h),
+            DamagePlan::Rects(vec![(1, 2, 3, 4), (0, 6, 2, 8), (90, 90, 10, 10)])
+        );
     }
 }
