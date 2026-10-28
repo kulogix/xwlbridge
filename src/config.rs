@@ -77,7 +77,7 @@ define_config! {
         linger: Option<u32> = value("secs"),
         /// GNOME backend: run the remote desktop session from start to stop, for hosts that need instant one-shot captures (the sharing indicator stays up); the same as -warm always
         alwayson: bool = flag,
-        /// GNOME backend, xvfb/xvnc engines: what an X client connecting while the session is stopped does: "none" (only its screen reads and input start the session) or "start" (start it at once, so a client that reads a little later gets the current desktop, not black) (default start)
+        /// GNOME backend, xvfb/xvnc engines: what an X client connecting while the session is stopped does: "none" (only its screen reads and input start the session; X apps that just start cost nothing, and as with -showwindows every app is only ever seen through its windows, no window or input waits for capture) or "start" (start it at once, so a client that reads a little later gets the current desktop, not black) (default none with -showwindows, else start; GNOME's own Xwayland starts none)
         coldconnect: Option<ColdConnect> = value("none|start"),
         /// GNOME backend, built-in engine: milliseconds a client's screen read may wait while the session starts, so a one-shot reader gets the current desktop (default 2000; 0: never)
         coldwait: Option<u32> = value("ms"),
@@ -260,6 +260,24 @@ impl std::str::FromStr for ColdConnect {
     }
 }
 
+/// [`Config::coldconnect`]: `set` if given, else none under `-showwindows` on a stock engine (every X app launch there
+/// is two or three connections, and none of them reads the screen: a session started for one would make GNOME flash
+/// its sharing indicator for every app that starts; GNOME's own Xwayland starts none), else start (a stock engine's
+/// other uses, VNC servers and screen readers, read the screen), where `-showwindows` does nothing (the built-in
+/// engine waits for a reader's first frame itself, `-coldwait`).
+#[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+pub fn coldconnect_default(
+    set: Option<ColdConnect>,
+    showwindows: bool,
+    engine: EngineType,
+) -> ColdConnect {
+    set.unwrap_or(if showwindows && engine != EngineType::Builtin {
+        ColdConnect::None
+    } else {
+        ColdConnect::Start
+    })
+}
+
 /// Which X server clients talk to: xwlbridge's own (lean, implements what VNC
 /// servers need) or a stock Xorg-based server that an agent keeps in sync with
 /// the desktop (every X extension, for any X client): Xvfb, which is everywhere
@@ -424,7 +442,7 @@ impl Config {
     /// `-coldconnect`, with its default.
     #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
     pub fn coldconnect(&self) -> ColdConnect {
-        self.coldconnect.unwrap_or(ColdConnect::Start)
+        coldconnect_default(self.coldconnect, self.showwindows, self.engine)
     }
 
     /// `-coldwait`, with its default.
@@ -584,5 +602,56 @@ mod tests {
                 "{what}: {text}"
             );
         }
+    }
+
+    /// V16 (UX-08): under -showwindows on a stock engine no connection starts the session (every X app launch there is
+    /// two or three connections, none of which reads the screen; a session for one is GNOME's sharing indicator), as
+    /// GNOME's own Xwayland starts none; every other run keeps -coldconnect start, and an explicit value wins.
+    #[test]
+    fn coldconnect_defaults_to_none_under_showwindows_on_a_stock_engine() {
+        for engine in [EngineType::Xvfb, EngineType::Xvnc, EngineType::Xwayland] {
+            assert_eq!(
+                coldconnect_default(None, true, engine),
+                ColdConnect::None,
+                "{engine:?} -showwindows"
+            );
+            assert_eq!(coldconnect_default(None, false, engine), ColdConnect::Start);
+            for set in [ColdConnect::None, ColdConnect::Start] {
+                for windows in [false, true] {
+                    assert_eq!(coldconnect_default(Some(set), windows, engine), set);
+                }
+            }
+        }
+        assert_eq!(
+            coldconnect_default(None, true, EngineType::Builtin),
+            ColdConnect::Start
+        );
+    }
+
+    /// The options as given, through the parser: -showwindows alone gives none, -coldconnect=start still start.
+    #[test]
+    fn coldconnect_default_through_the_command_line() {
+        let cold = |args: &[&str]| {
+            let mut v = argv(args);
+            v.push("-nowrap".into());
+            Config::parse_args("xwlbridge", &v).unwrap().0.coldconnect()
+        };
+        assert_eq!(
+            cold(&["-engine", "xvnc", "-showwindows"]),
+            ColdConnect::None
+        );
+        assert_eq!(
+            cold(&["-engine", "xvnc", "-showwindows", "-coldconnect", "start"]),
+            ColdConnect::Start
+        );
+        assert_eq!(
+            cold(&["-engine", "xvnc", "-showwindows", "-coldconnect=none"]),
+            ColdConnect::None
+        );
+        assert_eq!(cold(&["-engine", "xvnc"]), ColdConnect::Start);
+        assert_eq!(
+            cold(&["-engine", "xvnc", "-showscreen"]),
+            ColdConnect::Start
+        );
     }
 }

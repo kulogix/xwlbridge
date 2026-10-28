@@ -76,6 +76,22 @@ const READ_GATE_MS: u64 = 1000;
 /// (`-coldconnect start`) is kept for it to read the screen; past that, only
 /// its reads and input keep it.
 const PREFETCH_MS: u64 = 2000;
+/// A session that a connection (`-coldconnect none`) did not start is kept
+/// for [`CONNECT_KEEP_MAX_MS`] once one connects while it is live or
+/// starting: a reader reads some tens of milliseconds after connecting (xwd,
+/// import), and a stock engine's clients are served by their reads alone, so
+/// a capture taken away between a client's connect and its first read gives
+/// it black. Past it, an app that only starts (and never reads) costs
+/// nothing: a session is never started for an app's connections (V16, UX-08).
+/// How often a kept session is renewed: a later connection within this of
+/// the mark starts the window again, so an app's launch (two or three
+/// connections: the app, xkbcomp, a helper) is kept from its first to its
+/// last.
+const CONNECT_RENEW_MS: u64 = 500;
+/// How long such a kept session lasts at most: past it only reads and input
+/// keep the capture, so an app that starts and never reads costs this long
+/// and no more.
+const CONNECT_KEEP_MAX_MS: u64 = 1500;
 /// Retry delay while the session can't be created (locked screen: mutter
 /// refuses until unlock).
 const RETRY_LOCKED: Duration = Duration::from_secs(1);
@@ -380,6 +396,16 @@ struct Active {
     broken: Option<(Instant, &'static str)>,
 }
 
+/// [`Backend::cold_connect_keeps`]: capture is kept `now` for a connection marked at `at` (`CONNECT_KEEP_MAX_MS`
+/// after it) unless a real watcher (`last_watched`) was seen after it (that one keeps the capture by itself, and the
+/// connection's window has nothing left to add).
+fn cold_connect_keeps(at: Option<Instant>, last_watched: Option<Instant>, now: Instant) -> bool {
+    at.is_some_and(|at| {
+        now - at <= Duration::from_millis(CONNECT_KEEP_MAX_MS)
+            && last_watched.is_none_or(|w| w <= at)
+    })
+}
+
 struct Backend {
     server: Arc<Server>,
     conn: Connection,
@@ -403,6 +429,11 @@ struct Backend {
     keymap_text: Option<String>,
     active: Option<Active>,
     last_watched: Option<Instant>,
+    /// When capture was kept for a connection that did not start it (see
+    /// [`CONNECT_KEEP_MAX_MS`]), while that lasts.
+    cold_connect_at: Option<Instant>,
+    /// Whether it is kept right now (for the log above).
+    cold_kept: bool,
     retry_at: Instant,
     locked_logged: bool,
     /// Sessions in a row whose capture never started.
@@ -753,6 +784,8 @@ impl Backend {
             keymap_text: None,
             active: None,
             last_watched: None,
+            cold_connect_at: None,
+            cold_kept: false,
             retry_at: Instant::now(),
             locked_logged: false,
             failed_starts: 0,
@@ -942,6 +975,14 @@ impl Backend {
         }
     }
 
+    /// A client connected (`-coldconnect none`) while capture was live or
+    /// starting: watches for a while, so the capture is kept for the read
+    /// that may follow, unless a real watcher has been seen more recently
+    /// than the connection ([`CONNECT_KEEP_MAX_MS`]).
+    fn cold_connect_keeps(&self, now: Instant) -> bool {
+        cold_connect_keeps(self.cold_connect_at, self.last_watched, now)
+    }
+
     /// Whether an X client is using the desktop: holding a DAMAGE object (on a
     /// stock engine, also reading the root's pixels), polling pixels recently,
     /// or injecting input.
@@ -953,7 +994,30 @@ impl Backend {
 
     fn tick_session(&mut self) {
         let now = Instant::now();
-        if self.watched() {
+        let fresh = &self.server.framebuffer.fresh;
+        // only a session that exists (live or starting) is kept for a
+        // connection: the mark never starts one (`wanted` follows
+        // `last_watched`), else every app launch would cost a session again
+        if fresh.take_connected(
+            crate::xvfb::now_ms(),
+            Duration::from_millis(CONNECT_RENEW_MS),
+        ) && self.active.is_some()
+        {
+            self.cold_connect_at = Some(now);
+        }
+        // a client connected (`-coldconnect none`) while capture was live or
+        // starting: kept for the read that may follow a moment later
+        let kept = self.cold_connect_keeps(now);
+        match (kept, self.cold_kept) {
+            (true, false) => crate::vlog!(
+                "gnome: a client connected while capture ran; keeping it {} ms for its screen read",
+                CONNECT_KEEP_MAX_MS
+            ),
+            (false, true) => crate::vlog!("gnome: no connection left to keep capture for"),
+            _ => {}
+        }
+        self.cold_kept = kept;
+        if self.watched() || kept {
             self.last_watched = Some(now);
         }
         if let Some(at) = self.bus_lost
@@ -3064,5 +3128,42 @@ mod record_tests {
                     .to_string()
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod cold_connect_tests {
+    use super::{CONNECT_KEEP_MAX_MS, cold_connect_keeps};
+    use std::time::{Duration, Instant};
+
+    /// V16 (UX-08): a session that a connection did not start is kept for a moment (`CONNECT_KEEP_MAX_MS`) for the
+    /// read that may follow it, and no longer: that is what keeps an app launch from costing a session while a reader
+    /// that connects while capture runs (or starts) still gets the desktop; and once a real watcher (a DAMAGE object,
+    /// a read that keeps capture) has been seen, the real reason is what keeps it.
+    #[test]
+    fn a_connection_keeps_capture_for_a_bounded_moment() {
+        let t = Instant::now();
+        let ms = |m: u64| t + Duration::from_millis(m);
+        let keep = Duration::from_millis(CONNECT_KEEP_MAX_MS);
+        // no connection: nothing kept
+        assert!(!cold_connect_keeps(None, None, t));
+        // from the connection until the window ends (boundary included)
+        assert!(cold_connect_keeps(Some(t), None, t));
+        assert!(cold_connect_keeps(Some(t), None, t + keep));
+        assert!(!cold_connect_keeps(
+            Some(t),
+            None,
+            t + keep + Duration::from_millis(1)
+        ));
+        // an app that starts and never reads costs the window once, not more
+        assert!(!cold_connect_keeps(
+            Some(ms(100)),
+            None,
+            ms(100 + CONNECT_KEEP_MAX_MS + 1)
+        ));
+        // a real watcher after the connection keeps it (whatever this window says); before it, the window is what is
+        // left (the watcher's own -warm has run out)
+        assert!(cold_connect_keeps(Some(ms(500)), Some(ms(400)), ms(600)));
+        assert!(!cold_connect_keeps(Some(ms(500)), Some(ms(600)), ms(800)));
     }
 }

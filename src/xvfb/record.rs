@@ -586,6 +586,20 @@ pub fn run(
                         && !reads.ours_running.load(Ordering::Acquire)
                         && reads.framebuffer.fresh.would_wait()
                 };
+                // with -coldconnect none: nothing to start, but the backend
+                // may be starting a session no client here asked for; one that
+                // connects (and so may read a moment later, xwd: black) is
+                // served by keeping it, so it is known now
+                if who.class != Class::Agent && !reads.ours_running.load(Ordering::Acquire) {
+                    if !reads.prefetch {
+                        crate::vlog!(
+                            "xvfb: client {:#x} ({}) connected; -coldconnect none starts nothing for it",
+                            r.xid_base,
+                            who.name
+                        );
+                    }
+                    reads.framebuffer.fresh.set_connected(super::now_ms);
+                }
                 match on_connect(who.class, cold, || {
                     idle.idle(&who.program, std::time::Instant::now())
                 }) {

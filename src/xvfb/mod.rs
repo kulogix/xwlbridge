@@ -411,7 +411,7 @@ const READ_GATE_MS: u64 = 1000;
 
 /// Milliseconds since the first call (never 0): the clock root reads are
 /// stamped with.
-fn now_ms() -> u64 {
+pub(crate) fn now_ms() -> u64 {
     static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
