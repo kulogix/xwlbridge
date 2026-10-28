@@ -106,6 +106,8 @@ mod reverse;
 mod rfb;
 // the HiDPI XSETTINGS manager and Xft resources (settings.rs)
 mod settings;
+// XShape's regions and the mask around a shaped shown window (reverse.rs)
+mod shape;
 // -showwindows' pointer during a held self-drag of a synced window (reverse.rs)
 mod selfdrag;
 // shown windows' titles from their X properties, as mutter makes them (text.rs)

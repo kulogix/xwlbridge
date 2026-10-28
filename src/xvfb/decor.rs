@@ -20,6 +20,8 @@
 
 use std::ffi::{CString, c_char, c_int, c_void};
 
+use super::shape;
+
 /// Adwaita header height in logical pixels (the GNOME 50 metric is measured
 /// in M3; this is the design's value until then).
 pub const HEADER_HEIGHT: i32 = 46;
@@ -1097,8 +1099,11 @@ const _: fn() = || {
 /// `base` in a surface buffer whose rows are `surface_w` wide: moves each row
 /// to the surface stride (bottom-up, the destination is longer), clears the
 /// transparent margins and, for a depth-24 client, makes the content opaque
-/// for ARGB32. The parent buffer's header band is above `base` and is left
-/// alone on purpose: it belongs to the header's own surface.
+/// for ARGB32. A window's bounding shape (`mask`) keeps only the pixels it
+/// covers, with everything else exactly transparent. The parent buffer's
+/// header band is above `base` and is left alone on purpose: it belongs to
+/// the header's own surface.
+#[allow(clippy::too_many_arguments)]
 pub fn arrange_content(
     buf: &mut [u8],
     base: usize,
@@ -1106,6 +1111,7 @@ pub fn arrange_content(
     content: (u16, u16),
     left: u16,
     opaque: bool,
+    mask: Option<&shape::Region>,
     radius: (f64, f64),
 ) {
     let sw = surface_w as usize;
@@ -1142,6 +1148,13 @@ pub fn arrange_content(
             for px in 0..cw {
                 buf[row + (m + px) * 4 + 3] = 0xff;
             }
+        }
+        if let Some(region) = mask {
+            let spans = region
+                .rows()
+                .get(r)
+                .map_or(&[][..], |spans| spans.as_slice());
+            shape::mask_row(buf, row + m * 4, 0, cw as i32, spans, opaque);
         }
     }
     round_bottom(
@@ -1805,6 +1818,7 @@ mod tests {
                         (cw, ch),
                         m as u16,
                         depth != 32,
+                        None,
                         (radius * f64::from(s), radius * f64::from(s)),
                     );
                     for (i, px) in buf.chunks_exact(4).enumerate() {
@@ -2133,7 +2147,7 @@ mod tests {
         for (i, v) in [1u8, 2, 3, 4, 5, 6].iter().enumerate() {
             buf[base + i * 4] = *v;
         }
-        arrange_content(&mut buf, base, 5, (3, 2), 1, true, (0.0, 0.0));
+        arrange_content(&mut buf, base, 5, (3, 2), 1, true, None, (0.0, 0.0));
         for (row, vals) in [[1u8, 2, 3], [4, 5, 6]].iter().enumerate() {
             let start = (1 + row) * 5 * 4;
             // left margin transparent
@@ -2145,6 +2159,56 @@ mod tests {
             }
             // right margin transparent
             assert_eq!(&buf[start + 4 * 4..start + 5 * 4], &[0, 0, 0, 0]);
+        }
+    }
+
+    #[test]
+    fn the_bounding_mask_keeps_only_the_shape_inside_the_content_margins() {
+        // A 4x3 content at the top of a framed buffer, with the left margin
+        // in X pixels (1 at S = 1, 2 at S = 2): the mask is in content
+        // coordinates, so the margin translation must not shift it.
+        for m in [1usize, 2] {
+            let (cw, ch) = (4usize, 3usize);
+            let sw = cw + 2 * m;
+            let buf_len = sw * ch * 4;
+            let base = m * 4;
+            let mut buf = vec![0xeeu8; buf_len];
+            for i in 0..cw * ch {
+                let px = [(i + 1) as u8, 0, 0, 0xff];
+                buf[base + i * 4..base + i * 4 + 4].copy_from_slice(&px);
+            }
+            // row 0 keeps x=1..3, row 1 keeps x=0..2, row 2 keeps nothing
+            let region = super::shape::Region::from_rects([
+                super::shape::Rect::new(1, 0, 2, 1),
+                super::shape::Rect::new(0, 1, 2, 1),
+            ]);
+            arrange_content(
+                &mut buf,
+                base,
+                sw as u16,
+                (cw as u16, ch as u16),
+                m as u16,
+                true,
+                Some(&region),
+                (0.0, 0.0),
+            );
+            let at = |x: usize, y: usize| -> [u8; 4] {
+                buf[(y * sw + x) * 4..][..4].try_into().unwrap()
+            };
+            for y in 0..ch {
+                assert_eq!(at(0, y), [0, 0, 0, 0], "left margin, row {y}");
+                assert_eq!(at(sw - 1, y), [0, 0, 0, 0], "right margin, row {y}");
+            }
+            assert_eq!(at(m, 0), [0, 0, 0, 0]);
+            assert_eq!(at(m + 1, 0), [2, 0, 0, 0xff]);
+            assert_eq!(at(m + 2, 0), [3, 0, 0, 0xff]);
+            assert_eq!(at(m + 3, 0), [0, 0, 0, 0]);
+            assert_eq!(at(m, 1), [5, 0, 0, 0xff]);
+            assert_eq!(at(m + 1, 1), [6, 0, 0, 0xff]);
+            assert_eq!(at(m + 2, 1), [0, 0, 0, 0]);
+            for x in 0..cw {
+                assert_eq!(at(m + x, 2), [0, 0, 0, 0], "row 2 px {x}");
+            }
         }
     }
 }

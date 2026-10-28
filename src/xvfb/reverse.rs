@@ -84,7 +84,7 @@ use x11rb::protocol::xproto::{
     ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode, StackMode, Window,
     WindowClass,
 };
-use x11rb::protocol::{Event, composite, damage, shm, xtest};
+use x11rb::protocol::{Event, composite, damage, shape as xshape, shm, xtest};
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
@@ -96,6 +96,7 @@ use super::decor_settings;
 use super::grabpolicy;
 use super::selfdrag;
 use super::settings;
+use super::shape;
 use super::text;
 use super::winsync::{self, Due, Raise, Rect, Request};
 use super::wmstate;
@@ -1389,6 +1390,9 @@ struct Buffers {
     busy: [bool; 2],
     width: u16,
     height: u16,
+    /// The wl_shm format the two buffers were made with; a shaped window
+    /// changes it to ARGB8888 (a format change reallocs like a resize).
+    format: wl_shm::Format,
     /// The bytes of the current frame (stride * height).
     frame: usize,
     /// The bytes of each of the pool's two slots (>= `frame`).
@@ -1729,6 +1733,11 @@ struct Shown {
     /// The sibling below it in its last ConfigureNotify (None: none seen).
     above: Option<Window>,
     depth: u8,
+    /// The window's bounding shape in content (pixmap) coordinates, border
+    /// included and clipped to the outer size; `None` when unshaped (or when
+    /// the shape covers the whole client area, which mutter treats as
+    /// unshaped).
+    shape: Option<shape::Region>,
     damage: u32,
     pixmap: Option<u32>,
     surface: wl_surface::WlSurface,
@@ -2389,6 +2398,9 @@ struct State {
     devs: Devices,
     atoms: Atoms,
     resource_mask: u32,
+    /// The X server offers SHAPE (shaped shown windows are masked; a server
+    /// without it shows them as rectangles, as before).
+    shape: bool,
     compositor: Option<wl_compositor::WlCompositor>,
     /// How our wl_surfaces are made: each one through it, above the floor
     /// the compositor's globals call for (`surfaces`).
@@ -2655,6 +2667,15 @@ fn new_state(
     if (v.major_version, v.minor_version) < (1, 2) {
         return Err("the X server's MIT-SHM can't take a file descriptor (needs 1.2)".into());
     }
+    let shape = shape::available(&x)?;
+    if shape {
+        match shape::query_version(&x) {
+            Ok((major, minor)) => {
+                crate::vlog!("-showwindows: XShape {major}.{minor} on the engine display")
+            }
+            Err(e) => crate::vlog!("-showwindows: can't query XShape: {e}"),
+        }
+    }
     // our XTest goes through the reverse master's XTest devices, and our
     // cursor queries are about its pointer
     x.xinput_xi_set_client_pointer(x11rb::NONE, devs.pointer)?
@@ -2731,6 +2752,7 @@ fn new_state(
         devs,
         atoms,
         resource_mask,
+        shape,
         compositor: None,
         surfaces: surfaces::Surfaces::new(
             std::env::var("XWLBRIDGE_SURFACE_ID_FLOOR").ok().as_deref(),
@@ -3773,7 +3795,44 @@ impl State {
             &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE),
         )?;
+        if self.shape
+            && let Err(e) = shape::select_input(&self.x, w)
+        {
+            crate::vlog!("-showwindows: can't watch {w:#x}'s shape: {e}");
+        }
         Ok((g.x, g.y, width, height, g.depth, dmg, g.border_width, drawn))
+    }
+
+    /// The window's bounding shape in content (pixmap) coordinates, or
+    /// `None` when it is unshaped. The X server reports the shape relative
+    /// to the window origin: the border sits at negative coordinates, so the
+    /// region is translated by `+border` into the pixmap the shown buffer
+    /// holds, then clipped to the outer size. As mutter does, a shape that
+    /// covers the whole client area is no shape at all.
+    fn window_shape(&self, w: Window, outer: (u16, u16), border: u16) -> Option<shape::Region> {
+        if !self.shape {
+            return None;
+        }
+        match shape::bounding_shaped(&self.x, w) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(e) => {
+                crate::vlog!("-showwindows: can't read {w:#x}'s bounding shape: {e}");
+                return None;
+            }
+        }
+        match shape::get_rectangles(&self.x, w, xshape::SK::BOUNDING) {
+            Ok(r) => {
+                let r = r
+                    .translate(i32::from(border), i32::from(border))
+                    .clip(i32::from(outer.0), i32::from(outer.1));
+                (!r.covers(i32::from(outer.0), i32::from(outer.1))).then_some(r)
+            }
+            Err(e) => {
+                crate::vlog!("-showwindows: can't read {w:#x}'s bounding rectangles: {e}");
+                None
+            }
+        }
     }
 
     /// Query rather than use a ConfigureNotify that may still be queued (for
@@ -3811,6 +3870,7 @@ impl State {
 
     fn show(&mut self, w: Window, qh: &QueueHandle<State>) -> Result<(), AnyError> {
         let (mut x, mut y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
+        let shape = self.window_shape(w, (width, height), border);
         // where the client asked for it, before it is fitted on the screen
         let asked = (i32::from(x), i32::from(y));
         // Pointer input can only reach the part of the window on the screen:
@@ -4039,6 +4099,7 @@ impl State {
             border,
             above: None,
             depth,
+            shape,
             damage: dmg,
             pixmap: None,
             surface,
@@ -4446,6 +4507,7 @@ impl State {
             return Ok(());
         };
         let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
+        let shape = self.window_shape(w, (width, height), border);
         let p = self.windows.get(&parent).expect("found above");
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
@@ -4534,6 +4596,7 @@ impl State {
                 border,
                 above: None,
                 depth,
+                shape,
                 damage: dmg,
                 pixmap: None,
                 surface,
@@ -4978,6 +5041,32 @@ impl State {
                     c.restacked = true;
                     self.screen_dirty();
                 }
+            }
+            // the window's bounding shape changed (xeyes' eyes, an OSD
+            // animating its outline, a client clearing its shape): re-read
+            // it, re-mask the whole frame (a format change reallocs)
+            Event::ShapeNotify(e) => {
+                if e.shape_kind != xshape::SK::BOUNDING {
+                    return;
+                }
+                let Some((ow, oh, border)) = self
+                    .windows
+                    .get(&e.affected_window)
+                    .map(|s| (s.width, s.height, s.border))
+                else {
+                    return;
+                };
+                let region = self.window_shape(e.affected_window, (ow, oh), border);
+                let Some(s) = self.windows.get_mut(&e.affected_window) else {
+                    return;
+                };
+                if s.shape == region {
+                    return;
+                }
+                s.shape = region;
+                s.dirty = true;
+                s.damage_rects.clear();
+                self.paint(e.affected_window);
             }
             Event::DamageNotify(e) => {
                 let rects = super::take_damage(&self.x, e.damage);
@@ -8500,6 +8589,7 @@ impl State {
                 border: 0,
                 above: None,
                 depth: 24,
+                shape: None,
                 damage: 0,
                 pixmap: None,
                 surface,
