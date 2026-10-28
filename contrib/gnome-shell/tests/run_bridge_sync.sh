@@ -88,6 +88,8 @@ export default class Probe extends Extension {
                     if (w && verb === 'unmax') w.unmaximize();
                     if (w && verb === 'above') w.make_above();
                     if (w && verb === 'unabove') w.unmake_above();
+                    if (w && verb === 'minimize') w.minimize();
+                    if (w && verb === 'unminimize') w.unminimize();
                 }
             } catch (e) {}
             return GLib.SOURCE_CONTINUE;
@@ -295,8 +297,10 @@ elif [ "$MODE" = state ]; then
   # mutter's on GNOME's own Xwayland: read once at map, then written from the bridge's state in mutter's order
   check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
   check "_NET_SUPPORTED: _NET_WM_STATE_FOCUSED" "$(supported -e _NET_WM_STATE_FOCUSED)" 1
-  check "_NET_SUPPORTED: no _NET_WM_STATE_HIDDEN, STAYS_ON_TOP or SHADED (not carried out, as on mutter)" \
-    "$(supported -e _NET_WM_STATE_HIDDEN -e _NET_WM_STATE_STAYS_ON_TOP -e _NET_WM_STATE_SHADED)" 0
+  check "_NET_SUPPORTED: _NET_WM_STATE_HIDDEN (the window extension reports minimises)" \
+    "$(supported -e _NET_WM_STATE_HIDDEN)" 1
+  check "_NET_SUPPORTED: no STAYS_ON_TOP or SHADED (not carried out, as on mutter)" \
+    "$(supported -e _NET_WM_STATE_STAYS_ON_TOP -e _NET_WM_STATE_SHADED)" 0
   check "_NET_SUPPORTED: _NET_WM_STATE_SKIP_TASKBAR (the window extension carries it out)" \
     "$(supported -e _NET_WM_STATE_SKIP_TASKBAR)" 1
   cmd raise xlogo
@@ -379,9 +383,10 @@ elif [ "$MODE" = state ]; then
   sleep 2; H=$(head -1 "$OUT/hidden.id")
   check "pre-map _NET_WM_STATE_HIDDEN: minimised, never shown first (mutter: minimised after placement)" \
     "$(first hidden minimized) $(desk hidden minimized)" "None True"
-  # (mutter's WM_STATE is Iconic then; the bridge keeps Normal until the window extension reports a minimise and
-  # its restore)
-  check "... managed: WM_STATE Normal" "$(X wmstate $H)" Normal
+  # ... and the app learns it from the map on (the bridge manages it Iconic for the pre-map HIDDEN,
+  # then the window extension's report of the minimise keeps it), as on mutter
+  check "... managed: WM_STATE Iconic and _NET_WM_STATE_HIDDEN" \
+    "$(X wmstate $H) $(has_state $H _NET_WM_STATE_HIDDEN)" "Iconic 1"
   # GTK 3 reads _NET_WM_STATE back
   env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
     --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"
@@ -498,6 +503,14 @@ elif [ "$MODE" = state ]; then
   cmd above away; sleep 1
   check "the user's first Always on Top on it after the extension came back: above, and in its property" \
     "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
+  # W7: a minimise on the desktop (the title bar button, Super+H, the dash) reaches the X app: WM_STATE Iconic and
+  # _NET_WM_STATE_HIDDEN, and a restore clears both, as on GNOME's own Xwayland
+  cmd minimize xlogo
+  check "the desktop minimises xlogo: WM_STATE Iconic and _NET_WM_STATE_HIDDEN" \
+    "$(X wmstate $L) $(has_state $L _NET_WM_STATE_HIDDEN)" "Iconic 1"
+  cmd unminimize xlogo
+  check "the desktop restores xlogo: WM_STATE Normal and no HIDDEN" \
+    "$(X wmstate $L) $(has_state $L _NET_WM_STATE_HIDDEN)" "Normal 0"
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways

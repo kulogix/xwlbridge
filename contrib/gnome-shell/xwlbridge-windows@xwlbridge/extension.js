@@ -58,6 +58,8 @@ const STATE_MAXIMIZED = 4;
 const STATE_FULLSCREEN = 8;
 const STATE_ABOVE = 16;
 const STATE_FOCUSED = 32;
+const STATE_HIDDEN = 64;        // not showing on its workspace: minimised, on another workspace, or showing the desktop
+const STATE_VISIBLE = 128;      // showing on its own workspace and located on the active one (mutter's `iconic` is its negation)
 
 const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
 const SIZE_LIMIT = 1 << 16;     // width, height
@@ -264,8 +266,13 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(display, 'grab-op-end', () => this._grabChanged(null));
         this._connect(display, 'workareas-changed', () => this._queueMonitors());
         this._connect(global.backend.get_monitor_manager(), 'monitors-changed', () => this._queueMonitors());
-        // what is showing changes the order (windows that are not showing go to the bottom)
-        this._connect(global.workspace_manager, 'active-workspace-changed', () => this._queueRestack());
+        // what is showing changes the order (windows that are not showing go to the bottom) and each window's
+        // HIDDEN/VISIBLE bits (a workspace switch changes which windows are on the active workspace)
+        this._connect(global.workspace_manager, 'active-workspace-changed', () => {
+            this._markAllDirty();
+            this._queueRestack();
+        });
+        this._connect(display, 'showing-desktop-changed', () => this._markAllDirty());
         for (const win of display.list_all_windows())
             this._watchWindow(win);
     }
@@ -342,10 +349,13 @@ export default class XwlbridgeWindows extends Extension {
         const tracked = {tag, pid, ids: [], shown: false, last: null};
         entry.tracked = tracked;
         const dirty = () => this._markDirty(win);
-        for (const signal of ['position-changed', 'size-changed', 'workspace-changed', 'notify::minimized',
+        for (const signal of ['position-changed', 'size-changed', 'workspace-changed',
             'notify::maximized-horizontally', 'notify::maximized-vertically', 'notify::fullscreen',
             'notify::above', 'notify::appears-focused', 'notify::on-all-workspaces', 'notify::main-monitor'])
             tracked.ids.push(win.connect(signal, dirty));
+        // a window minimised (or restored) hides (or shows) its transient children too: report every tracked
+        // window's HIDDEN/VISIBLE bits, as mutter's showing_on_its_workspace follows an ancestor
+        tracked.ids.push(win.connect('notify::minimized', () => this._markAllDirty()));
         // its state at map is applied now, before its first show (and so before its first paint): mutter
         // applies an X window's initial state at manage; waiting for 'shown' is too late (another 'shown'
         // handler, such as the probe's, runs before this one). The position still waits for 'shown' below
@@ -432,6 +442,13 @@ export default class XwlbridgeWindows extends Extension {
             flags |= STATE_ABOVE;
         if (win.has_focus())
             flags |= STATE_FOCUSED;
+        if (this._hasVisibility) {
+            const showing = win.showing_on_its_workspace();
+            if (!showing)
+                flags |= STATE_HIDDEN;
+            if (showing && win.located_on_workspace(global.workspace_manager.get_active_workspace()))
+                flags |= STATE_VISIBLE;
+        }
         const workspace = win.is_on_all_workspaces() ? -1 : win.get_workspace()?.index() ?? -1;
         return {rect: rectArray(r), monitor: win.get_monitor(), workspace, flags};
     }
@@ -644,6 +661,8 @@ export default class XwlbridgeWindows extends Extension {
             return [];
         const proto = Meta.Window.prototype;
         const out = FEATURES.slice();
+        if (this._hasVisibility)
+            out.push('hidden');
         if (typeof proto.set_type === 'function')
             out.push('window-type');
         if (typeof proto.hide_from_window_list === 'function' &&
@@ -702,6 +721,14 @@ export default class XwlbridgeWindows extends Extension {
         this._scheduleFlush();
     }
 
+    _markAllDirty() {
+        for (const win of this._windows.keys()) {
+            if (this._windows.get(win)?.tracked)
+                this._dirty.add(win);
+        }
+        this._scheduleFlush();
+    }
+
     _queueRestack() {
         this._restackDirty = true;
         this._scheduleFlush();
@@ -741,7 +768,10 @@ export default class XwlbridgeWindows extends Extension {
         this._dirty.clear();
         for (const win of dirty) {
             const tracked = this._windows.get(win)?.tracked;
-            if (!tracked || !tracked.shown)
+            // a window minimised before its first show (an X window that asked for
+            // _NET_WM_STATE_HIDDEN before map) never gets 'shown': report its
+            // HIDDEN/VISIBLE bits anyway, as mutter minimises it at placement
+            if (!tracked || (!tracked.shown && !win.minimized))
                 continue;
             const s = this._state(win);
             const l = tracked.last;

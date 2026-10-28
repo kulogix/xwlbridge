@@ -2074,6 +2074,71 @@ mod tests {
 
     #[cfg(feature = "gnome")]
     #[test]
+    fn a_hidden_report_sets_wm_state_iconic_and_hidden_and_a_visible_one_clears_them() {
+        use crate::xvfb::winsync::st;
+
+        // W7: the desktop's HIDDEN bit makes the app iconic with
+        // _NET_WM_STATE_HIDDEN; VISIBLE again is Normal without it.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "hidden"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let state = bed.atom(b"_NET_WM_STATE");
+        let wm_state = bed.atom(b"WM_STATE");
+        let hidden = bed.atom(b"_NET_WM_STATE_HIDDEN");
+        let read = |bed: &Bed, atom| -> Option<Vec<u32>> {
+            let r = bed
+                .client
+                .get_property(false, w, atom, AtomEnum::ANY, 0, 16)
+                .unwrap()
+                .reply()
+                .unwrap();
+            (r.type_ != 0).then(|| r.value32().unwrap().collect())
+        };
+        assert_eq!(read(&bed, wm_state), Some(vec![1, 0]), "Normal at map");
+        bed.state.desktop_state(w, st::HIDDEN, 1);
+        bed.state.x.sync().unwrap();
+        assert_eq!(read(&bed, wm_state), Some(vec![3, 0]), "Iconic");
+        assert_eq!(read(&bed, state), Some(vec![hidden]), "HIDDEN");
+        bed.state.desktop_state(w, st::VISIBLE, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(read(&bed, wm_state), Some(vec![1, 0]), "Normal again");
+        assert_eq!(read(&bed, state), Some(Vec::new()), "HIDDEN cleared");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_hidden_feature_a_minimise_leaves_wm_state_normal() {
+        use crate::xvfb::winsync::st;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let state = bed.atom(b"_NET_WM_STATE");
+        let wm_state = bed.atom(b"WM_STATE");
+        let read = |bed: &Bed, atom| -> Option<Vec<u32>> {
+            let r = bed
+                .client
+                .get_property(false, w, atom, AtomEnum::ANY, 0, 16)
+                .unwrap()
+                .reply()
+                .unwrap();
+            (r.type_ != 0).then(|| r.value32().unwrap().collect())
+        };
+        let before = read(&bed, state);
+        bed.state.desktop_state(w, st::HIDDEN, 1);
+        bed.state.x.sync().unwrap();
+        assert_eq!(read(&bed, wm_state), Some(vec![1, 0]), "still Normal");
+        assert_eq!(read(&bed, state), before, "nothing published");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
     fn a_window_mapped_above_asks_its_initial_state_once_before_the_first_frame() {
         use crate::xvfb::winsync::Request;
 
