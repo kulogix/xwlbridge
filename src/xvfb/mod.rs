@@ -4667,6 +4667,23 @@ mod tests {
     /// look like a missing one. The engine modules' tests use it too, and
     /// [`TestXvfb::start_engine`] starts the other stock engines' servers the
     /// same way.
+    /// The test process runs many beds at once (each an Xvfb, its
+    /// connections and pipes): a container's soft limit of 1024 open files
+    /// ran out ("Too many open files"). Raise it to the hard limit, once.
+    fn raise_fd_limit() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut l = libc::rlimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            };
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut l) == 0 && l.rlim_cur < l.rlim_max {
+                l.rlim_cur = l.rlim_max;
+                libc::setrlimit(libc::RLIMIT_NOFILE, &l);
+            }
+        });
+    }
+
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,
@@ -4686,6 +4703,7 @@ mod tests {
         /// socket, or a rootful Xwayland on the bridge's private compositor.
         /// None where that server is not installed.
         pub(super) fn start_engine(engine: crate::config::EngineType) -> Option<TestXvfb> {
+            raise_fd_limit();
             use crate::config::EngineType;
             use std::io::BufRead;
             use std::os::fd::AsRawFd;
