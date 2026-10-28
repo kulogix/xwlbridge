@@ -220,7 +220,20 @@ impl Runner {
         } else {
             cmd.stdout(Stdio::null()).stderr(Stdio::null());
         }
-        let mut child = match cmd.spawn() {
+        // ETXTBSY: a script still open for writing in a process that is
+        // between fork and exec (a script just written, while another thread
+        // spawns): it clears at once, so try again a few times
+        let mut spawned = cmd.spawn();
+        for _ in 0..10 {
+            match &spawned {
+                Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    spawned = cmd.spawn();
+                }
+                _ => break,
+            }
+        }
+        let mut child = match spawned {
             Ok(c) => c,
             Err(e) => {
                 crate::warning!(
