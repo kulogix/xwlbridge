@@ -520,19 +520,70 @@ fn an_x_drag_to_another_client_is_carried_through_the_proxy() {
     );
     assert_eq!(
         dnd.source_finished(SRC, 3),
-        vec![
-            Cmd::DestroySource { source: SRC },
-            Cmd::SendFinished {
-                to: XS,
-                version: 5,
-                accepted: true,
-                action: XAction::Copy
-            },
-        ]
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert_eq!(
+        dnd.source_send_done(9, 3),
+        vec![Cmd::SendFinished {
+            to: XS,
+            version: 5,
+            accepted: true,
+            action: XAction::Copy
+        }]
     );
     assert!(dnd.idle());
     // what mutter's selection source does after the finish changes nothing
     assert!(dnd.source_cancelled(SRC, 4).is_empty());
+}
+
+/// Two `send`s of one drop are two conversions; the X source hears how the
+/// drop ended only when both are done.
+#[test]
+fn two_sends_of_one_drop_finish_once_after_both() {
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    dnd.source_target(SRC, Some(URIS));
+    dnd.source_action(SRC, COPY);
+    dnd.source_drop_performed(SRC, 2);
+    assert_eq!(dnd.p_drop(XS, 2), vec![Cmd::UnmapProxy]);
+    assert_eq!(
+        dnd.source_send(SRC, URIS, 9),
+        (
+            true,
+            vec![Cmd::Convert {
+                target: "text/uri-list".into(),
+                send: 9
+            }]
+        )
+    );
+    assert_eq!(
+        dnd.source_send(SRC, UTF8, 10),
+        (
+            true,
+            vec![Cmd::Convert {
+                target: "UTF8_STRING".into(),
+                send: 10
+            }]
+        )
+    );
+    assert_eq!(
+        dnd.source_finished(SRC, 3),
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert!(
+        dnd.source_send_done(9, 3).is_empty(),
+        "the second conversion is still running"
+    );
+    assert_eq!(
+        dnd.source_send_done(10, 4),
+        vec![Cmd::SendFinished {
+            to: XS,
+            version: 5,
+            accepted: true,
+            action: XAction::Copy
+        }]
+    );
+    assert!(dnd.idle());
 }
 
 #[test]
@@ -1386,15 +1437,16 @@ fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
     assert!(dnd.tick(60_000).is_empty());
     assert_eq!(
         dnd.source_finished(SRC, 60_001),
-        vec![
-            Cmd::DestroySource { source: SRC },
-            Cmd::SendFinished {
-                to: XS,
-                version: 5,
-                accepted: true,
-                action: XAction::Copy
-            },
-        ]
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert_eq!(
+        dnd.source_send_done(9, 60_002),
+        vec![Cmd::SendFinished {
+            to: XS,
+            version: 5,
+            accepted: true,
+            action: XAction::Copy
+        }]
     );
     assert!(dnd.idle());
     // the leave: P goes, and nothing is owed
@@ -1419,8 +1471,11 @@ fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
     assert!(dnd.tick(60_000).is_empty());
     assert_eq!(
         dnd.source_finished(SRC, 60_001),
+        vec![Cmd::DestroySource { source: SRC }]
+    );
+    assert_eq!(
+        dnd.source_send_done(9, 60_002),
         vec![
-            Cmd::DestroySource { source: SRC },
             Cmd::ConvertDelete,
             Cmd::SendFinished {
                 to: XS,
@@ -1441,6 +1496,7 @@ fn p_goes_at_the_x_sources_drop_not_at_the_wayland_targets_finish() {
             dnd.source_finished(SRC, 20),
             vec![Cmd::DestroySource { source: SRC }]
         );
+        assert!(dnd.source_send_done(9, 20).is_empty());
         assert_eq!(dnd.deadline(), Some(10 + X_DROP_WAIT), "P's wait first");
         if drop_at > 10 + X_DROP_WAIT {
             assert_eq!(dnd.tick(10 + X_DROP_WAIT), vec![Cmd::UnmapProxy]);

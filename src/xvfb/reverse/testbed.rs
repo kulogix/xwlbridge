@@ -14,7 +14,7 @@
 //! configure handlers and `after_dispatch`, as the reverse thread's loop does ([`Bed::turn`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -24,8 +24,9 @@ use wayland_client::{Connection as WlConnection, EventQueue, QueueHandle};
 use x11rb::connection::{Connection as _, RequestConnection as _};
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    EventMask, PropMode, StackMode, Window, WindowClass,
+    AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigureWindowAux,
+    ConnectionExt as _, CreateWindowAux, EventMask, PropMode, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, StackMode, Window, WindowClass,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
@@ -1304,6 +1305,38 @@ fn recvmsg(sock: &UnixStream, buf: &mut [u8], fds: &mut VecDeque<RawFd>) -> std:
     Ok(n as usize)
 }
 
+/// Writes `out` to `sock` and sends `fd` with it (SCM_RIGHTS).
+fn sendmsg(sock: &UnixStream, out: &[u8], fd: RawFd) -> std::io::Result<()> {
+    let mut iov = libc::iovec {
+        iov_base: out.as_ptr().cast_mut().cast(),
+        iov_len: out.len(),
+    };
+    let mut control = [0u8; 64];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) as usize };
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as usize;
+        *libc::CMSG_DATA(cmsg).cast::<RawFd>() = fd;
+    }
+    loop {
+        let n = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        return Ok(());
+    }
+}
+
 /// The compositor end of a Wayland connection, on a thread of its own, acting as mutter as far as [`Books`] goes.
 pub(super) struct FakeMutter {
     books: Arc<Mutex<Books>>,
@@ -1485,6 +1518,15 @@ impl FakeMutter {
     /// `wl_data_source.action`.
     pub(super) fn source_action(&self, source: u32, action: u32) {
         self.send_event(source, 5, &action.to_ne_bytes());
+    }
+
+    /// `wl_data_source.send`: `mime` with `fd` as its index in the
+    /// message's descriptors.
+    pub(super) fn source_send(&self, source: u32, mime: &str, fd: RawFd) {
+        let mut a = string(mime);
+        a.extend_from_slice(&0u32.to_ne_bytes());
+        let msg = message(source, 1, &a);
+        sendmsg(&self.writer.lock().unwrap(), &msg, fd).unwrap();
     }
 
     /// `wl_data_source.cancelled`.
@@ -7211,6 +7253,199 @@ mod tests {
         assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
 
+    /// `XdndDrop` to `to` from the X source `source`.
+    fn xdnd_drop(bed: &Bed, to: Window, source: Window) {
+        let ev = ClientMessageEvent::new(32, to, bed.atom(b"XdndDrop"), [source, 0, 0, 0, 0]);
+        bed.client
+            .send_event(false, to, EventMask::NO_EVENT, ev)
+            .unwrap();
+        bed.client.flush().unwrap();
+    }
+
+    fn pipe() -> (OwnedFd, OwnedFd) {
+        let mut fds = [0; 2];
+        assert_eq!(
+            unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) },
+            0,
+            "a pipe"
+        );
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    }
+
+    /// The X source of an outbound drag: it owns `XdndSelection` on `owner`
+    /// and answers conversions, whole or through INCR. Its log records each
+    /// target it was asked for and each `XdndFinished` it received, in order.
+    struct XSelServe {
+        owner: Window,
+        value: Vec<u8>,
+        incr: bool,
+        selection: u32,
+        delete: u32,
+        incr_atom: u32,
+        finished: u32,
+        pending: HashMap<(Window, u32), (String, usize)>,
+        log: Vec<String>,
+        completed: Vec<(String, Vec<u8>)>,
+        messages: Vec<ClientMessageEvent>,
+    }
+
+    impl XSelServe {
+        fn new(bed: &Bed, owner: Window, value: &[u8], incr: bool) -> XSelServe {
+            XSelServe {
+                owner,
+                value: value.to_vec(),
+                incr,
+                selection: bed.atom(b"XdndSelection"),
+                delete: bed.atom(b"DELETE"),
+                incr_atom: bed.atom(b"INCR"),
+                finished: bed.atom(b"XdndFinished"),
+                pending: HashMap::new(),
+                log: Vec::new(),
+                completed: Vec::new(),
+                messages: Vec::new(),
+            }
+        }
+
+        fn notify(
+            &self,
+            c: &RustConnection,
+            e: &x11rb::protocol::xproto::SelectionRequestEvent,
+            property: u32,
+        ) {
+            let ev = SelectionNotifyEvent {
+                response_type: SELECTION_NOTIFY_EVENT,
+                sequence: 0,
+                time: e.time,
+                requestor: e.requestor,
+                selection: e.selection,
+                target: e.target,
+                property,
+            };
+            c.send_event(false, e.requestor, EventMask::NO_EVENT, ev)
+                .unwrap();
+        }
+
+        /// Answers the source's requests and notes what it heard. Returns the
+        /// number of requests answered.
+        fn serve(&mut self, c: &RustConnection) -> usize {
+            let mut n = 0;
+            while let Ok(Some(ev)) = c.poll_for_event() {
+                match ev {
+                    x11rb::protocol::Event::SelectionRequest(e)
+                        if e.selection == self.selection && e.owner == self.owner =>
+                    {
+                        let name = c.get_atom_name(e.target).unwrap().reply().unwrap().name;
+                        let name = String::from_utf8_lossy(&name).into_owned();
+                        self.log.push(name.clone());
+                        n += 1;
+                        let property = if e.property == x11rb::NONE {
+                            e.target
+                        } else {
+                            e.property
+                        };
+                        if e.target == self.delete {
+                            self.notify(c, &e, property);
+                        } else if self.incr {
+                            c.change_property32(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                property,
+                                self.incr_atom,
+                                &[self.value.len() as u32],
+                            )
+                            .unwrap();
+                            c.change_window_attributes(
+                                e.requestor,
+                                &ChangeWindowAttributesAux::new()
+                                    .event_mask(EventMask::PROPERTY_CHANGE),
+                            )
+                            .unwrap();
+                            self.pending.insert((e.requestor, property), (name, 0));
+                            self.notify(c, &e, property);
+                        } else {
+                            c.change_property8(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                property,
+                                e.target,
+                                &self.value,
+                            )
+                            .unwrap();
+                            self.completed.push((name, self.value.clone()));
+                            self.notify(c, &e, property);
+                        }
+                    }
+                    x11rb::protocol::Event::PropertyNotify(e)
+                        if e.state == x11rb::protocol::xproto::Property::DELETE =>
+                    {
+                        let Some((_, offset)) = self.pending.get_mut(&(e.window, e.atom)) else {
+                            continue;
+                        };
+                        let start = *offset;
+                        let end = (start + 32 * 1024).min(self.value.len());
+                        c.change_property8(
+                            PropMode::REPLACE,
+                            e.window,
+                            e.atom,
+                            self.selection,
+                            &self.value[start..end],
+                        )
+                        .unwrap();
+                        *offset = end;
+                        if start >= self.value.len() {
+                            let (name, _) = self.pending.remove(&(e.window, e.atom)).unwrap();
+                            self.completed.push((name, self.value.clone()));
+                        }
+                    }
+                    x11rb::protocol::Event::ClientMessage(e) if e.type_ == self.finished => {
+                        self.log.push("XdndFinished".to_owned());
+                        self.messages.push(e);
+                    }
+                    _ => {}
+                }
+            }
+            c.flush().unwrap();
+            n
+        }
+    }
+
+    /// Settles while the X source answers conversions.
+    fn settle_serving(bed: &mut Bed, serve: &mut XSelServe) {
+        for _ in 0..12 {
+            bed.turn();
+            serve.serve(&bed.client);
+            bed.queue.roundtrip(&mut bed.state).unwrap();
+            serve.serve(&bed.client);
+        }
+    }
+
+    /// Reads the target's end of a conversion's pipe until the bridge closes
+    /// it, settling as it goes.
+    fn read_transfer(bed: &mut Bed, serve: &mut XSelServe, fd: OwnedFd) -> Vec<u8> {
+        let raw = fd.as_raw_fd();
+        let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+        assert!(flags >= 0);
+        assert!(unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } >= 0);
+        let mut file = std::fs::File::from(fd);
+        let mut out = Vec::new();
+        let mut buf = [0u8; 64 * 1024];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => return out,
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the conversion did not finish"
+                    );
+                    settle_serving(bed, serve);
+                }
+                Err(e) => panic!("reading a conversion: {e}"),
+            }
+        }
+    }
+
     /// DND-2: P answers the X source's positions with what the Wayland
     /// target says, and a target/action change is sent unsolicited.
     #[test]
@@ -7329,5 +7564,242 @@ mod tests {
         assert!(books.start_drags.is_empty());
         assert!(!proxy_mapped(&bed));
         assert!(books.errors.is_empty());
+    }
+
+    /// D8: an X app's drop on a Wayland target delivers its data (the
+    /// target's `send` streams XdndSelection), then XdndFinished(1, copy)
+    /// ends it and the X source goes once.
+    #[test]
+    fn an_x_drags_data_reaches_a_wayland_target() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
+        let mut serve = XSelServe::new(&bed, w, &payload, false);
+        bed.mutter.source_target(source, Some("text/uri-list"));
+        bed.mutter.source_action(source, 1);
+        bed.mutter.source_drop_performed(source);
+        settle_serving(&mut bed, &mut serve);
+        xdnd_drop(&bed, proxy, w);
+        settle_serving(&mut bed, &mut serve);
+
+        let (r, wr) = pipe();
+        bed.mutter
+            .source_send(source, "text/uri-list", wr.as_raw_fd());
+        drop(wr);
+        assert_eq!(read_transfer(&mut bed, &mut serve, r), payload);
+
+        bed.mutter.source_finished(source);
+        settle_serving(&mut bed, &mut serve);
+        let finished: Vec<_> = serve
+            .messages
+            .iter()
+            .filter(|m| m.type_ == bed.atom(b"XdndFinished"))
+            .collect();
+        assert_eq!(finished.len(), 1, "{:?}", serve.log);
+        let d = finished[0].data.as_data32();
+        assert_eq!(d[0], proxy, "the window the drop was on");
+        assert_eq!(d[1], 1);
+        assert_eq!(d[2], bed.atom(b"XdndActionCopy"));
+        let books = bed.mutter.books();
+        assert_eq!(books.source_destroys, vec![source]);
+        assert!(books.live_sources.is_empty(), "{:?}", books.errors);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+        drop(books);
+        assert!(
+            bed.state.buttons_down.is_empty(),
+            "the X button is released"
+        );
+        assert!(!bed.state.dnd.holds_buttons());
+    }
+
+    /// D8: a 5 MiB value an X source serves through INCR arrives whole.
+    #[test]
+    fn an_x_drags_large_value_streams_through_incr() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        let value: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        let mut serve = XSelServe::new(&bed, w, &value, true);
+        bed.mutter
+            .source_target(source, Some("text/plain;charset=utf-8"));
+        bed.mutter.source_action(source, 1);
+        bed.mutter.source_drop_performed(source);
+        settle_serving(&mut bed, &mut serve);
+        xdnd_drop(&bed, proxy, w);
+        settle_serving(&mut bed, &mut serve);
+
+        let (r, wr) = pipe();
+        bed.mutter
+            .source_send(source, "text/plain;charset=utf-8", wr.as_raw_fd());
+        drop(wr);
+        let got = read_transfer(&mut bed, &mut serve, r);
+        assert_eq!(got.len(), value.len());
+        assert!(got == value, "the 5 MiB value must arrive byte for byte");
+        assert!(
+            serve.log.iter().any(|t| t == "UTF8_STRING"),
+            "{:?}",
+            serve.log
+        );
+
+        bed.mutter.source_finished(source);
+        settle_serving(&mut bed, &mut serve);
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// D8: a move deletes the X source's data (a DELETE conversion) before
+    /// XdndFinished(1, move).
+    #[test]
+    fn an_x_move_deletes_the_sources_data_before_finished() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
+        let mut serve = XSelServe::new(&bed, w, &payload, false);
+        bed.mutter.source_target(source, Some("text/uri-list"));
+        bed.mutter.source_action(source, 2);
+        bed.mutter.source_drop_performed(source);
+        settle_serving(&mut bed, &mut serve);
+        xdnd_drop(&bed, proxy, w);
+        settle_serving(&mut bed, &mut serve);
+
+        bed.mutter.source_finished(source);
+        settle_serving(&mut bed, &mut serve);
+        let delete = serve
+            .log
+            .iter()
+            .position(|t| t == "DELETE")
+            .unwrap_or_else(|| panic!("no DELETE: {:?}", serve.log));
+        let finished = serve
+            .log
+            .iter()
+            .position(|t| t == "XdndFinished")
+            .unwrap_or_else(|| panic!("no XdndFinished: {:?}", serve.log));
+        assert!(delete < finished, "DELETE must go first: {:?}", serve.log);
+        let m = serve
+            .messages
+            .iter()
+            .find(|m| m.type_ == bed.atom(b"XdndFinished"))
+            .expect("XdndFinished");
+        let d = m.data.as_data32();
+        assert_eq!((d[0], d[1]), (proxy, 1));
+        assert_eq!(d[2], bed.atom(b"XdndActionMove"));
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// D8: a cancel after a send started ends its transfer (the fd closes),
+    /// answers XdndFinished(0), releases the X button and leaves the way for
+    /// the next drag.
+    #[test]
+    fn an_x_drag_cancelled_after_a_send_ends_cleanly() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
+        let mut serve = XSelServe::new(&bed, w, &payload, false);
+        bed.mutter.source_target(source, Some("text/uri-list"));
+        bed.mutter.source_action(source, 1);
+        bed.mutter.source_drop_performed(source);
+        settle_serving(&mut bed, &mut serve);
+        xdnd_drop(&bed, proxy, w);
+        settle_serving(&mut bed, &mut serve);
+
+        let (r, wr) = pipe();
+        bed.mutter
+            .source_send(source, "text/uri-list", wr.as_raw_fd());
+        drop(wr);
+        bed.settle();
+        assert!(
+            !bed.state.dnd_send_reads.is_empty(),
+            "the conversion started"
+        );
+        bed.mutter.source_cancelled(source);
+        assert_eq!(read_transfer(&mut bed, &mut serve, r), payload);
+        settle_serving(&mut bed, &mut serve);
+
+        let m = serve
+            .messages
+            .iter()
+            .find(|m| m.type_ == bed.atom(b"XdndFinished"))
+            .unwrap_or_else(|| panic!("no XdndFinished: {:?}", serve.log));
+        assert_eq!(m.data.as_data32()[1], 0, "refused");
+        assert!(bed.state.buttons_down.is_empty());
+        assert!(!bed.state.dnd.holds_buttons());
+        let books = bed.mutter.books();
+        assert_eq!(books.source_destroys, vec![source]);
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+        drop(books);
+
+        xdnd_leave(&bed, proxy, w);
+        bed.settle();
+        arm_x_source(&mut bed, w, 78);
+        bed.state.dnd_origin_left();
+        bed.settle();
+        xdnd_enter(
+            &bed,
+            bed.state.dnd_proxy,
+            w,
+            5,
+            &[b"text/uri-list", b"UTF8_STRING"],
+        );
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.data_sources.len(), 2);
+        assert_eq!(books.start_drags.len(), 2);
+        assert!(books.live_sources.contains(&books.data_sources[1]));
+        assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// The descriptors in `/proc/self/fd` that point at `pipe`.
+    fn pipe_fds(pipe: &std::path::Path) -> Vec<u32> {
+        let mut v = Vec::new();
+        for e in std::fs::read_dir("/proc/self/fd").unwrap() {
+            let e = e.unwrap();
+            if std::fs::read_link(e.path()).ok().as_deref() == Some(pipe) {
+                v.push(e.file_name().to_string_lossy().parse().unwrap());
+            }
+        }
+        v
+    }
+
+    /// D8: a drag's conversions leave none of its descriptors behind.
+    #[test]
+    fn an_x_to_wayland_drag_leaks_no_fd() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        let proxy = bed.state.dnd_proxy;
+        let payload = b"file:///tmp/a.txt\r\n".to_vec();
+        let mut serve = XSelServe::new(&bed, w, &payload, false);
+        bed.mutter.source_target(source, Some("text/uri-list"));
+        bed.mutter.source_action(source, 1);
+        bed.mutter.source_drop_performed(source);
+        settle_serving(&mut bed, &mut serve);
+        xdnd_drop(&bed, proxy, w);
+        settle_serving(&mut bed, &mut serve);
+        let (r, wr) = pipe();
+        let name = std::fs::read_link(format!("/proc/self/fd/{}", r.as_raw_fd())).unwrap();
+        assert_eq!(
+            pipe_fds(&name),
+            vec![r.as_raw_fd() as u32, wr.as_raw_fd() as u32]
+        );
+        bed.mutter
+            .source_send(source, "text/uri-list", wr.as_raw_fd());
+        drop(wr);
+        assert_eq!(read_transfer(&mut bed, &mut serve, r), payload);
+        bed.mutter.source_finished(source);
+        settle_serving(&mut bed, &mut serve);
+        drop(serve);
+
+        let mut left = pipe_fds(&name);
+        for _ in 0..100 {
+            if left.is_empty() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            left = pipe_fds(&name);
+        }
+        assert!(left.is_empty(), "the drag's fds {left:?} are still open");
     }
 }

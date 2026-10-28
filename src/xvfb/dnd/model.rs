@@ -1093,6 +1093,8 @@ struct XSide {
     dropped_on: Vec<XWindow>,
     /// Conversions running (offer).
     transfers: Vec<OfferId>,
+    /// Outbound conversions running (the machine's send keys).
+    send_keys: Vec<u64>,
     /// Drop times sent.
     drop_times: Vec<u32>,
     // the X drag
@@ -1487,7 +1489,12 @@ impl World {
             Ev::SAction(s, a) => self.dnd.source_action(s, a),
             Ev::Send(s, m) => {
                 self.next_key += 1;
-                self.dnd.source_send(s, &m, self.next_key).1
+                let key = self.next_key;
+                let (started, cmds) = self.dnd.source_send(s, &m, key);
+                if started {
+                    self.x.send_keys.push(key);
+                }
+                cmds
             }
             Ev::DropPerformed(s, _) => self.dnd.source_drop_performed(s, now),
             Ev::Finished(s, _) => self.dnd.source_finished(s, now),
@@ -1712,6 +1719,9 @@ impl World {
                     }
                 }
             }
+            if !self.x.send_keys.is_empty() {
+                v.push(Step::TransferDone);
+            }
         }
         v
     }
@@ -1900,9 +1910,15 @@ impl World {
                 self.pending.extend(cmds);
             }
             Step::TransferDone => {
-                let offer = self.x.transfers.remove(0);
-                let cmds = self.dnd.transfer_done(offer, now);
-                self.pending.extend(cmds);
+                if !self.x.transfers.is_empty() {
+                    let offer = self.x.transfers.remove(0);
+                    let cmds = self.dnd.transfer_done(offer, now);
+                    self.exec(cmds)?;
+                } else if !self.x.send_keys.is_empty() {
+                    let send = self.x.send_keys.remove(0);
+                    let cmds = self.dnd.source_send_done(send, now);
+                    self.exec(cmds)?;
+                }
             }
             Step::XOwner => {
                 if self.x.owned > 0 {
@@ -1912,6 +1928,7 @@ impl World {
                     self.x.p_session = false;
                     self.x.p_drops = 0;
                     self.x.p_owed = false;
+                    self.x.send_keys.clear();
                 }
                 self.x.src_ended = false;
                 self.x.w_drop = false;
@@ -1937,6 +1954,7 @@ impl World {
                 // nothing is owed to a source that gave its selection up
                 self.x.p_drops = 0;
                 self.x.p_owed = false;
+                self.x.send_keys.clear();
                 let cmds = self.dnd.selection_owner(None, self.held());
                 self.exec(cmds)?;
             }
@@ -2021,7 +2039,7 @@ impl World {
                 self.flush();
             } else if !self.x.fetches.is_empty() {
                 self.apply(&Step::TypesFetched)?;
-            } else if !self.x.transfers.is_empty() {
+            } else if !self.x.transfers.is_empty() || !self.x.send_keys.is_empty() {
                 self.apply(&Step::TransferDone)?;
             } else if let Some(t) = self.dnd.deadline() {
                 self.now = t.max(self.now);

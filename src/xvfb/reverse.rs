@@ -2973,16 +2973,21 @@ struct State {
     dnd_proxy: Window,
     /// The bridge's `wl_data_source`s for X -> Wayland drags.
     dnd_sources: HashMap<super::dnd::SourceId, wl_data_source::WlDataSource>,
-    /// The fds a `wl_data_source.send` gave us, by the machine's key (the
-    /// data is D8; until then they are closed at the command).
+    /// The fds a `wl_data_source.send` gave us, by the machine's key.
     dnd_sends: HashMap<u64, OwnedFd>,
     /// The key of the next `wl_data_source.send`.
     dnd_send_seq: u64,
+    /// Outbound conversions: the engine's read id to the machine's send key.
+    dnd_send_reads: HashMap<u64, u64>,
+    /// The number of the next property an outbound conversion uses.
+    dnd_send_props: u64,
     /// TARGETS conversions of a probed X source's types, by the engine's id.
     dnd_fetches: HashMap<u64, (u32, OwnedFd)>,
     /// When D took XdndSelection, from its XFixes owner notify (the time a
     /// conversion or drop names).
     dnd_owned_at: u32,
+    /// When the X source took XdndSelection (an outbound conversion's time).
+    dnd_source_owned_at: u32,
     /// The objects behind the offers the compositor gave us.
     dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
     /// The surface the current drag's `enter` named.
@@ -3393,8 +3398,11 @@ fn new_state(
         dnd_sources: HashMap::new(),
         dnd_sends: HashMap::new(),
         dnd_send_seq: 0,
+        dnd_send_reads: HashMap::new(),
+        dnd_send_props: 0,
         dnd_fetches: HashMap::new(),
         dnd_owned_at: 0,
+        dnd_source_owned_at: 0,
         dnd_offer_objects: HashMap::new(),
         dnd_surface: None,
         xsel,
@@ -6055,6 +6063,11 @@ impl State {
             // XdndSelection's owner changed: an X source took it from D
             Event::XfixesSelectionNotify(e) if e.selection == self.dnd_atoms.selection => {
                 self.dnd_owned_at = if e.owner == self.dnd_window {
+                    e.selection_timestamp
+                } else {
+                    0
+                };
+                self.dnd_source_owned_at = if e.owner != x11rb::NONE && e.owner != self.dnd_window {
                     e.selection_timestamp
                 } else {
                     0
@@ -11570,6 +11583,108 @@ impl State {
         }
     }
 
+    /// An atom by name, on the bridge's X connection.
+    fn dnd_intern(&self, name: &str) -> Result<u32, AnyError> {
+        let c = self.x.intern_atom(false, name.as_bytes())?;
+        Ok(c.reply()?.atom)
+    }
+
+    /// A fresh property atom for one outbound conversion (several run at
+    /// once for one drop).
+    fn dnd_conversion_property(&mut self) -> Option<u32> {
+        let name = format!("_XWLBRIDGE_DND_SEND_{}", self.dnd_send_props);
+        self.dnd_send_props = self.dnd_send_props.wrapping_add(1);
+        match self.dnd_intern(&name) {
+            Ok(atom) => Some(atom),
+            Err(e) => {
+                crate::warning!("dnd: can't intern {name}: {e}");
+                None
+            }
+        }
+    }
+
+    /// The time an outbound conversion names: when the X source took
+    /// XdndSelection.
+    fn dnd_source_time(&self) -> u32 {
+        if self.dnd_source_owned_at == 0 {
+            x11rb::CURRENT_TIME
+        } else {
+            self.dnd_source_owned_at
+        }
+    }
+
+    /// An outbound conversion ended without a transfer (the target or the
+    /// property could not be made): the machine is told so its drop can
+    /// finish.
+    fn dnd_send_failed(&mut self, send: u64) {
+        let cmds = self.dnd.source_send_done(send, monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    /// `wl_data_source.send`: convert the X source's `XdndSelection` to
+    /// `target` and stream it into the fd the machine kept under `send`.
+    fn dnd_convert(&mut self, target: &str, send: u64) {
+        let Some(fd) = self.dnd_sends.remove(&send) else {
+            crate::warning!("dnd: conversion {send} has no fd");
+            return;
+        };
+        let target = match self.dnd_intern(target) {
+            Ok(atom) => atom,
+            Err(e) => {
+                crate::warning!("dnd: can't intern a conversion target: {e}");
+                drop(fd);
+                self.dnd_send_failed(send);
+                return;
+            }
+        };
+        let Some(property) = self.dnd_conversion_property() else {
+            drop(fd);
+            self.dnd_send_failed(send);
+            return;
+        };
+        match self.xsel.start_read(
+            &self.x,
+            self.dnd_atoms.selection,
+            target,
+            property,
+            self.dnd_proxy,
+            self.dnd_source_time(),
+            fd,
+        ) {
+            Ok(id) => {
+                self.dnd_send_reads.insert(id.0, send);
+            }
+            Err(e) => {
+                crate::warning!("dnd: can't convert XdndSelection: {e}");
+                self.dnd_send_failed(send);
+            }
+        }
+    }
+
+    /// `Cmd::ConvertDelete`: the source deletes a move's data; its
+    /// SelectionNotify is only consumed (no transfer).
+    fn dnd_convert_delete(&mut self) {
+        let target = match self.dnd_intern("DELETE") {
+            Ok(atom) => atom,
+            Err(e) => {
+                crate::warning!("dnd: can't intern DELETE: {e}");
+                return;
+            }
+        };
+        let Some(property) = self.dnd_conversion_property() else {
+            return;
+        };
+        if let Err(e) = self.x.convert_selection(
+            self.dnd_proxy,
+            self.dnd_atoms.selection,
+            target,
+            property,
+            self.dnd_source_time(),
+        ) {
+            crate::warning!("dnd: can't convert XdndSelection to DELETE: {e}");
+        }
+    }
+
     /// A TARGETS conversion of a probed X source's types ended.
     fn dnd_fetch_done(&mut self, id: u64, result: Result<(), AnyError>) {
         let Some((fetch, rd)) = self.dnd_fetches.remove(&id) else {
@@ -11832,16 +11947,10 @@ impl State {
                 ),
                 Cmd::FetchTypes { owner, fetch } => self.dnd_fetch_types(owner, fetch),
                 Cmd::Convert { target, send } => {
-                    // D8 converts XdndSelection into the fd; until then the
-                    // Wayland target sees an empty stream, cleanly.
-                    if self.dnd_sends.remove(&send).is_some() {
-                        crate::vlog!(
-                            "dnd: X -> Wayland data ({target}) comes with the next task; fd closed"
-                        );
-                    }
+                    self.dnd_convert(&target, send);
                 }
                 Cmd::ConvertDelete => {
-                    crate::vlog!("dnd: X -> Wayland DELETE comes with the next task");
+                    self.dnd_convert_delete();
                 }
                 Cmd::SendEnter { to, types } => self.dnd_send_enter(to, &types),
                 Cmd::SendPosition {
@@ -12227,7 +12336,14 @@ impl State {
             let id = d.id();
             let result = match d {
                 super::xsel::Done::Read(_, result) => {
-                    self.dnd_fetch_done(id, result);
+                    if self.dnd_fetches.contains_key(&id) {
+                        self.dnd_fetch_done(id, result);
+                    } else if let Some(send) = self.dnd_send_reads.remove(&id) {
+                        if let Err(e) = &result {
+                            crate::vlog!("dnd: an X -> Wayland conversion ended: {e:?}");
+                        }
+                        self.dnd_send_failed(send);
+                    }
                     continue;
                 }
                 super::xsel::Done::Write(_, result) => result,
@@ -12349,7 +12465,6 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
             );
             return;
         };
-        crate::warning!("TEST dnd source {} event {:?}", id.0, event);
         match event {
             wl_data_source::Event::Target { mime_type } => {
                 let cmds = state.dnd.source_target(id, mime_type.as_deref());
