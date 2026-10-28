@@ -1,0 +1,615 @@
+//! Which installed application an X window's `WM_CLASS` names, as GNOME
+//! Shell's window tracker decides it (`shell-window-tracker.c`,
+//! `get_app_from_window_wmclass`, and `shell-app-system.c`, GNOME Shell
+//! 50.1): the app id a shown toplevel sends makes the shell attribute the
+//! window to the same `.desktop` entry as on GNOME's own Xwayland.
+//!
+//! The lookup order is GNOME's, the first hit wins:
+//! 1. the `WM_CLASS` instance against the installed apps' `StartupWMClass`;
+//! 2. the `WM_CLASS` class against `StartupWMClass`;
+//! 3. the instance against a desktop id (as is, then canonicalised, with the
+//!    vendor prefixes);
+//! 4. the class against a desktop id, the same way.
+//!
+//! On a Wayland window mutter copies the `xdg_toplevel` app id to both halves
+//! of `WM_CLASS`, so the shell runs the same four steps on one string: the
+//! bridge sends the `WM_CLASS` half that matched (the audit's decision D3),
+//! not the desktop id, and the shell lands on the same entry.
+//!
+//! This module is pure; the reverse thread builds the index from its
+//! environment (`from_env`) and [`DesktopIndex::is_stale`] says when a rebuild
+//! is due.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// A file larger than this is not a desktop entry the bridge reads (GLib
+/// itself has no such limit; a real `.desktop` is a few KiB).
+const MAX_FILE: u64 = 256 * 1024;
+
+/// The vendor prefixes `lookup_heuristic_basename` tries, in GNOME Shell's
+/// order.
+const VENDOR_PREFIXES: [&str; 4] = ["gnome-", "fedora-", "mozilla-", "debian-"];
+
+/// An installed application, as far as the shell's lookups need it.
+#[derive(Clone, Copy, Debug)]
+struct App {
+    /// `should_show`: `NoDisplay` is not true, and the `OnlyShowIn` /
+    /// `NotShowIn` test passes for the current desktops.
+    should_show: bool,
+}
+
+/// The installed applications and GNOME Shell's `StartupWMClass` table,
+/// built from the applications directories in GLib's precedence order.
+#[derive(Clone, Debug, Default)]
+pub struct DesktopIndex {
+    /// The valid desktop ids, with what `should_show` decided.
+    apps: HashMap<String, App>,
+    /// `StartupWMClass` -> desktop id, with the shell's tie rules.
+    startup: HashMap<String, String>,
+    /// The current desktops (`XDG_CURRENT_DESKTOP`, ':'-separated).
+    desktops: Vec<String>,
+    /// The executable search path (`PATH`), for `TryExec`.
+    path: Vec<PathBuf>,
+    /// Each applications directory and whether it existed at the build.
+    roots: Vec<(PathBuf, bool)>,
+    /// Every directory scanned (the roots and the subdirectories walked),
+    /// with its modification time at the build; `None` when it was missing.
+    watched: Vec<(PathBuf, Option<SystemTime>)>,
+}
+
+impl DesktopIndex {
+    /// Builds the index from `applications` directories in precedence order,
+    /// the current desktops and the executable search path.
+    pub fn new(applications: Vec<PathBuf>, desktops: Vec<String>, path: Vec<PathBuf>) -> Self {
+        let mut index = DesktopIndex {
+            desktops,
+            path,
+            ..DesktopIndex::default()
+        };
+        let mut seen = HashSet::new();
+        for root in applications {
+            let exists = root.is_dir();
+            index.roots.push((root.clone(), exists));
+            if !exists {
+                index.watched.push((root, None));
+                continue;
+            }
+            let mut files = Vec::new();
+            index.walk(&root, "", &mut files);
+            // GLib's own order inside a directory is a hash order; sorted by
+            // desktop id is this module's deterministic stand-in (the order
+            // matters only for the StartupWMClass tie rules).
+            files.sort_by(|a, b| a.0.cmp(&b.0));
+            for (id, file) in files {
+                // The first directory that has an id provides it, even when
+                // its file is not a valid app (then the id is absent).
+                if !seen.insert(id.clone()) {
+                    continue;
+                }
+                let Some(entry) = index.read_entry(&file) else {
+                    continue;
+                };
+                let should_show = index.should_show(&entry);
+                index.apps.insert(id.clone(), App { should_show });
+                if let Some(wm_class) = entry.startup_wm_class {
+                    index.record_startup(&wm_class, &id);
+                }
+            }
+        }
+        index
+    }
+
+    /// The index for the real environment: the session's data directories,
+    /// `XDG_CURRENT_DESKTOP` and `PATH`, with GLib's defaults.
+    pub fn from_env() -> Self {
+        let mut applications = Vec::new();
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|s| !s.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            });
+        if let Some(home) = data_home {
+            applications.push(home.join("applications"));
+        }
+        let data_dirs = std::env::var("XDG_DATA_DIRS")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/usr/local/share:/usr/share".to_owned());
+        for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
+            applications.push(PathBuf::from(dir).join("applications"));
+        }
+        let desktops = std::env::var("XDG_CURRENT_DESKTOP")
+            .ok()
+            .map(|s| split_list(&s))
+            .unwrap_or_default();
+        let path = std::env::var("PATH")
+            .ok()
+            .map(|s| {
+                s.split(':')
+                    .filter(|p| !p.is_empty())
+                    .map(PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+        DesktopIndex::new(applications, desktops, path)
+    }
+
+    /// Whether a rebuild may be needed: an applications directory appeared or
+    /// went away, or a scanned directory's modification time changed.
+    pub fn is_stale(&self) -> bool {
+        if self
+            .roots
+            .iter()
+            .any(|(dir, existed)| dir.is_dir() != *existed)
+        {
+            return true;
+        }
+        self.watched.iter().any(|(dir, at)| {
+            let now = fs::metadata(dir).ok().and_then(|m| m.modified().ok());
+            now != *at
+        })
+    }
+
+    /// GNOME Shell's four steps: the `WM_CLASS` half that matched, if any.
+    pub fn resolve(&self, instance: &str, class: &str) -> Option<String> {
+        if self.startup.contains_key(instance) {
+            return Some(instance.to_owned());
+        }
+        if self.startup.contains_key(class) {
+            return Some(class.to_owned());
+        }
+        if self.has_desktop(instance) {
+            return Some(instance.to_owned());
+        }
+        if self.has_desktop(class) {
+            return Some(class.to_owned());
+        }
+        None
+    }
+
+    /// Records `wm_class` for `id`, applying GNOME Shell's tie rules: a later
+    /// app replaces the table's entry when its id is the `StartupWMClass`
+    /// exactly (a `.desktop` suffix ignored), or when the current app should
+    /// not be shown and the later one should. Otherwise the first stays.
+    fn record_startup(&mut self, wm_class: &str, id: &str) {
+        let Some(current) = self.startup.get(wm_class) else {
+            self.startup.insert(wm_class.to_owned(), id.to_owned());
+            return;
+        };
+        let exact = id == wm_class || id.strip_suffix(".desktop") == Some(wm_class);
+        let current_shown = self.apps.get(current).is_some_and(|a| a.should_show);
+        let new_shown = self.apps.get(id).is_some_and(|a| a.should_show);
+        if exact || (!current_shown && new_shown) {
+            self.startup.insert(wm_class.to_owned(), id.to_owned());
+        }
+    }
+
+    /// `lookup_desktop_wmclass`: the desktop id as given, else the
+    /// canonicalised one (ASCII lowercase, spaces as '-'), each with the
+    /// vendor prefixes.
+    fn has_desktop(&self, s: &str) -> bool {
+        if self.has_heuristic(&format!("{s}.desktop")) {
+            return true;
+        }
+        self.has_heuristic(&format!("{}.desktop", canonicalise(s)))
+    }
+
+    /// `lookup_heuristic_basename`: the id, else the id with each vendor
+    /// prefix prepended.
+    fn has_heuristic(&self, id: &str) -> bool {
+        self.apps.contains_key(id)
+            || VENDOR_PREFIXES
+                .iter()
+                .any(|p| self.apps.contains_key(&format!("{p}{id}")))
+    }
+
+    /// Whether the entry should be shown in GNOME's dash (`should_show`).
+    fn should_show(&self, entry: &DesktopEntry) -> bool {
+        if entry.no_display {
+            return false;
+        }
+        for desktop in &self.desktops {
+            if entry.only_show_in.iter().any(|d| d == desktop) {
+                return true;
+            }
+            if entry.not_show_in.iter().any(|d| d == desktop) {
+                return false;
+            }
+        }
+        entry.only_show_in.is_empty()
+    }
+
+    /// Reads a `.desktop` file into a valid application entry, if it is one.
+    fn read_entry(&self, file: &Path) -> Option<DesktopEntry> {
+        let metadata = fs::metadata(file).ok()?;
+        if metadata.len() > MAX_FILE {
+            return None;
+        }
+        let bytes = fs::read(file).ok()?;
+        let text = String::from_utf8_lossy(&bytes);
+        let entry = DesktopEntry::parse(&text);
+        if !entry.is_application() || !self.try_exec_exists(entry.try_exec.as_deref()) {
+            return None;
+        }
+        Some(entry)
+    }
+
+    /// `TryExec` names an executable that exists (an absolute path, or one in
+    /// the search path).
+    fn try_exec_exists(&self, try_exec: Option<&str>) -> bool {
+        let Some(program) = try_exec else {
+            return true;
+        };
+        let program = Path::new(program);
+        if program.is_absolute() {
+            return program.is_file();
+        }
+        self.path.iter().any(|dir| dir.join(program).is_file())
+    }
+
+    /// Walks `dir`, recording its modification time and collecting its
+    /// `.desktop` files with their desktop ids (`prefix` is the path below the
+    /// applications directory, components joined by '-').
+    fn walk(&mut self, dir: &Path, prefix: &str, files: &mut Vec<(String, PathBuf)>) {
+        self.watched.push((
+            dir.to_owned(),
+            fs::metadata(dir).ok().and_then(|m| m.modified().ok()),
+        ));
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                self.walk(&path, &format!("{prefix}{name}-"), files);
+            } else if is_desktop_file(&path, name, file_type.is_file()) {
+                files.push((format!("{prefix}{name}"), path));
+            }
+        }
+    }
+}
+
+/// The shown toplevel's `xdg_toplevel` app id: [`DesktopIndex::resolve`]'s
+/// matching `WM_CLASS` half, else the class (or the instance when the class is
+/// empty), as the bridge sent it before.
+pub fn app_id(index: &DesktopIndex, instance: &str, class: &str) -> String {
+    index.resolve(instance, class).unwrap_or_else(|| {
+        if class.is_empty() {
+            instance.to_owned()
+        } else {
+            class.to_owned()
+        }
+    })
+}
+
+/// Whether an entry is a regular `.desktop` file (a symlink to one counts).
+fn is_desktop_file(path: &Path, name: &str, regular: bool) -> bool {
+    if !name.ends_with(".desktop") {
+        return false;
+    }
+    regular
+        || (fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
+            && fs::metadata(path).is_ok_and(|m| m.is_file()))
+}
+
+/// `lookup_desktop_wmclass`'s canonicalisation: ASCII lowercase, spaces as
+/// '-'.
+fn canonicalise(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            ' ' => '-',
+            c => c.to_ascii_lowercase(),
+        })
+        .collect()
+}
+
+/// A `;`-separated desktop entry list, its empty entries dropped.
+fn split_list(value: &str) -> Vec<String> {
+    value
+        .split(';')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// GLib's boolean reading (the keys the shell keeps are `true`/`false`).
+fn boolean(value: &str) -> bool {
+    value.eq_ignore_ascii_case("true") || value == "1"
+}
+
+/// The unlocalised keys of a `[Desktop Entry]` group that matter to the shell.
+#[derive(Clone, Debug, Default)]
+struct DesktopEntry {
+    application: bool,
+    hidden: bool,
+    no_display: bool,
+    only_show_in: Vec<String>,
+    not_show_in: Vec<String>,
+    try_exec: Option<String>,
+    startup_wm_class: Option<String>,
+}
+
+impl DesktopEntry {
+    fn parse(text: &str) -> Self {
+        let mut entry = DesktopEntry::default();
+        let mut in_desktop_entry = false;
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                in_desktop_entry = line == "[Desktop Entry]";
+                continue;
+            }
+            if !in_desktop_entry {
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let key = key.trim();
+            if key.contains('[') {
+                // a localised key (Name[de]): not one the shell's lookups use
+                continue;
+            }
+            let value = value.trim();
+            match key {
+                "Type" => entry.application = value == "Application",
+                "Hidden" => entry.hidden = boolean(value),
+                "NoDisplay" => entry.no_display = boolean(value),
+                "OnlyShowIn" => entry.only_show_in = split_list(value),
+                "NotShowIn" => entry.not_show_in = split_list(value),
+                "TryExec" if !value.is_empty() => entry.try_exec = Some(value.to_owned()),
+                "StartupWMClass" if !value.is_empty() => {
+                    entry.startup_wm_class = Some(value.to_owned())
+                }
+                _ => {}
+            }
+        }
+        entry
+    }
+
+    /// A valid application: `Type=Application` in a `[Desktop Entry]` group,
+    /// and `Hidden` not true.
+    fn is_application(&self) -> bool {
+        self.application && !self.hidden
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> TempDir {
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let path = std::env::temp_dir().join(format!(
+                "xwlbridge-identity-{}-{n}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&path).unwrap();
+            TempDir { path }
+        }
+
+        fn applications(&self, name: &str) -> PathBuf {
+            let dir = self.path.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn write(&self, applications: &str, relative: &str, body: &str) {
+            let path = self.path.join(applications).join(relative);
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(path, format!("[Desktop Entry]\nType=Application\n{body}")).unwrap();
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn build(dirs: Vec<PathBuf>) -> DesktopIndex {
+        DesktopIndex::new(dirs, vec!["GNOME".to_owned()], Vec::new())
+    }
+
+    #[test]
+    fn chromium_web_apps_match_the_instance() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write(
+            "apps",
+            "org.chromium.Chromium.desktop",
+            "StartupWMClass=chromium-browser\n",
+        );
+        temp.write(
+            "apps",
+            "org.chromium.Chromium.flextop.chrome-abc-Default.desktop",
+            "StartupWMClass=crx_abc\n",
+        );
+        let index = build(vec![apps]);
+        assert_eq!(
+            index.resolve("crx_abc", "Chromium-browser"),
+            Some("crx_abc".to_owned())
+        );
+        assert_eq!(
+            index.resolve("chromium-browser", "Chromium-browser"),
+            Some("chromium-browser".to_owned())
+        );
+    }
+
+    #[test]
+    fn google_chrome_matches_startup_wmclass_then_the_desktop_id() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write(
+            "apps",
+            "google-chrome.desktop",
+            "StartupWMClass=google-chrome\n",
+        );
+        let index = build(vec![apps.clone()]);
+        assert_eq!(
+            index.resolve("google-chrome", "Google-chrome"),
+            Some("google-chrome".to_owned())
+        );
+
+        temp.write("apps", "google-chrome.desktop", "Name=Google Chrome\n");
+        let index = build(vec![apps]);
+        assert_eq!(
+            index.resolve("google-chrome", "Google-chrome"),
+            Some("google-chrome".to_owned())
+        );
+    }
+
+    #[test]
+    fn xterm_matches_the_debian_vendor_prefix() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "debian-xterm.desktop", "Name=XTerm\n");
+        let index = build(vec![apps]);
+        assert_eq!(index.resolve("xterm", "XTerm"), Some("xterm".to_owned()));
+    }
+
+    #[test]
+    fn gimp_matches_its_startup_wmclass() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "gimp.desktop", "StartupWMClass=gimp-2.10\n");
+        let index = build(vec![apps]);
+        assert_eq!(
+            index.resolve("gimp-2.10", "Gimp-2.10"),
+            Some("gimp-2.10".to_owned())
+        );
+    }
+
+    #[test]
+    fn libreoffice_writer_matches_its_startup_wmclass_as_the_class() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write(
+            "apps",
+            "libreoffice-writer.desktop",
+            "StartupWMClass=libreoffice-writer\n",
+        );
+        let index = build(vec![apps]);
+        assert_eq!(
+            index.resolve("libreoffice", "libreoffice-writer"),
+            Some("libreoffice-writer".to_owned())
+        );
+    }
+
+    #[test]
+    fn desktop_ids_are_canonicalised_and_get_the_vendor_prefix() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "my-app.desktop", "Name=My App\n");
+        temp.write("apps", "fedora-eclipse.desktop", "Name=Eclipse\n");
+        let index = build(vec![apps]);
+        assert_eq!(index.resolve("x", "My App"), Some("My App".to_owned()));
+        assert_eq!(index.resolve("x", "Eclipse"), Some("Eclipse".to_owned()));
+    }
+
+    #[test]
+    fn hidden_and_broken_entries_are_absent() {
+        let temp = TempDir::new();
+        let user = temp.applications("user");
+        let system = temp.applications("system");
+        temp.write("user", "hidden.desktop", "Hidden=true\nName=Hidden\n");
+        temp.write("system", "hidden.desktop", "Name=Hidden\n");
+        temp.write(
+            "system",
+            "broken.desktop",
+            "TryExec=/definitely/not/here/xwlbridge-test\n",
+        );
+        let index = build(vec![user, system]);
+        assert!(!index.apps.contains_key("hidden.desktop"));
+        assert!(!index.apps.contains_key("broken.desktop"));
+        assert_eq!(index.resolve("hidden", "Hidden"), None);
+        assert_eq!(index.resolve("broken", "Broken"), None);
+    }
+
+    #[test]
+    fn startup_wmclass_ties_use_the_exact_id_then_visibility() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "bar.desktop", "StartupWMClass=foo\n");
+        temp.write("apps", "foo.desktop", "StartupWMClass=foo\n");
+        let index = build(vec![apps.clone()]);
+        assert_eq!(index.startup.get("foo"), Some(&"foo.desktop".to_owned()));
+
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write(
+            "apps",
+            "aaa.desktop",
+            "StartupWMClass=foo\nNoDisplay=true\n",
+        );
+        temp.write("apps", "bbb.desktop", "StartupWMClass=foo\n");
+        let index = build(vec![apps]);
+        assert_eq!(index.startup.get("foo"), Some(&"bbb.desktop".to_owned()));
+    }
+
+    #[test]
+    fn only_show_in_kde_is_not_shown_on_gnome() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write(
+            "apps",
+            "aaa.desktop",
+            "StartupWMClass=foo\nOnlyShowIn=KDE;\n",
+        );
+        temp.write("apps", "bbb.desktop", "StartupWMClass=foo\n");
+        let index = build(vec![apps]);
+        assert!(!index.apps["aaa.desktop"].should_show);
+        assert_eq!(index.startup.get("foo"), Some(&"bbb.desktop".to_owned()));
+    }
+
+    #[test]
+    fn subdirectory_ids_join_with_a_dash() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "kde4/foo.desktop", "Name=Foo\n");
+        let index = build(vec![apps]);
+        assert!(index.apps.contains_key("kde4-foo.desktop"));
+        assert_eq!(
+            index.resolve("kde4-foo", "Kde4-foo"),
+            Some("kde4-foo".to_owned())
+        );
+    }
+
+    #[test]
+    fn no_match_falls_back_to_the_class_then_the_instance() {
+        let index = DesktopIndex::default();
+        assert_eq!(super::app_id(&index, "inst", "Cls"), "Cls");
+        assert_eq!(super::app_id(&index, "inst", ""), "inst");
+    }
+}

@@ -148,6 +148,8 @@ pub(super) struct Books {
     pub popups: Vec<PopupSpec>,
     /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
     pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
+    /// Every `xdg_toplevel.set_app_id` in protocol order: (toplevel, app id).
+    pub app_ids: Vec<(u32, String)>,
     /// Every keyboard-shortcuts inhibitor made: its number to (surface, seat).
     pub inhibitors: HashMap<u32, (u32, u32)>,
     /// Every `inhibit_shortcuts` request in protocol order (inhibitor, surface, seat).
@@ -545,6 +547,16 @@ impl Books {
                     self.parent_goes(xdg, "the xdg_toplevel");
                     self.toplevels.remove(&id);
                     self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Toplevel), 3) => {
+                    let len = arg(0) as usize;
+                    let start = at + 8 + 4;
+                    let end = start + len.saturating_sub(1);
+                    let app_id = data
+                        .get(start..end)
+                        .map(|b| String::from_utf8_lossy(b).into_owned())
+                        .unwrap_or_default();
+                    self.app_ids.push((id, app_id));
                 }
                 (_, Some(Kind::Toplevel), 4) => {
                     self.show_window_menus
@@ -3721,5 +3733,96 @@ mod tests {
         );
         assert!(bed.mutter.books().show_window_menus.is_empty());
         assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    #[test]
+    fn a_wm_class_change_after_map_sends_a_new_app_id_once() {
+        let mut bed = bed!(true, []);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-app-id-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        for id in ["old", "new"] {
+            std::fs::write(
+                apps.join(format!("{id}.desktop")),
+                "[Desktop Entry]\nType=Application\nName=X\n",
+            )
+            .unwrap();
+        }
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"old\0Old\0",
+            )
+            .unwrap();
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().app_ids.last().map(|(_, s)| s.as_str()),
+            Some("old")
+        );
+
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"new\0New\0",
+            )
+            .unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().app_ids.last().map(|(_, s)| s.as_str()),
+            Some("new")
+        );
+        let sent = bed.mutter.books().app_ids.len();
+
+        // the same values again: nothing is sent
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"new\0New\0",
+            )
+            .unwrap();
+        bed.settle();
+        assert_eq!(bed.mutter.books().app_ids.len(), sent);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

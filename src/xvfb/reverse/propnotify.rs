@@ -18,6 +18,28 @@ impl State {
     /// property is ignored, as it was there.
     pub(super) fn property_notify(&mut self, ev: Event, qh: &QueueHandle<State>) {
         match ev {
+            // WM_CLASS changed: the app GNOME Shell attributes the window to
+            // follows it, as on GNOME's own Xwayland (the app id is sent
+            // again; nothing when it is the same).
+            Event::PropertyNotify(e)
+                if e.atom == u32::from(AtomEnum::WM_CLASS)
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
+            {
+                let (instance, class) = self.wm_class(e.window);
+                let app_id = crate::xvfb::identity::app_id(self.desktop_index(), &instance, &class);
+                if let Some(s) = self.windows.get_mut(&e.window)
+                    && s.app_id != app_id
+                    && !app_id.is_empty()
+                {
+                    if let Role::Toplevel(t) = &s.role {
+                        super::send_app_id(t, &app_id);
+                    }
+                    s.app_id = app_id;
+                }
+            }
             Event::PropertyNotify(e)
                 if (e.atom == u32::from(AtomEnum::WM_NAME) || e.atom == self.atoms.net_wm_name)
                     && self.windows.contains_key(&e.window) =>

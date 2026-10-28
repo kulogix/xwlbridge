@@ -98,6 +98,7 @@ use super::decor;
 #[cfg(feature = "gnome")]
 use super::decor_settings;
 use super::grabpolicy;
+use super::identity;
 use super::selfdrag;
 use super::settings;
 use super::shape;
@@ -1891,6 +1892,9 @@ struct Shown {
     committed_at: Option<std::time::Instant>,
     /// The X client (resource base) the window belongs to.
     client: u32,
+    /// The `xdg_toplevel` app id last sent to the compositor (empty until a
+    /// toplevel gets one, and for popups and the screen).
+    app_id: String,
     /// Asked to start iconic: minimise once the first frame is up.
     iconic: bool,
     /// The transient parent whose first frame ours waits for.
@@ -2585,6 +2589,12 @@ struct State {
     /// The engine display's number (for the tags).
     display: u32,
     windows: HashMap<Window, Shown>,
+    /// The installed applications' identity index (`identity`), built at the
+    /// first toplevel map and rebuilt when it may be stale.
+    desktop_index: Option<identity::DesktopIndex>,
+    /// When the index was last checked for staleness (rebuilt at most every
+    /// two seconds).
+    desktop_index_checked: Option<Instant>,
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
@@ -2955,6 +2965,8 @@ fn new_state(
         tags: None,
         display,
         windows: HashMap::new(),
+        desktop_index: None,
+        desktop_index_checked: None,
         adopted_damage: HashMap::new(),
         paint_stats: PaintStats::default(),
         #[cfg(test)]
@@ -4190,9 +4202,11 @@ impl State {
         self.tag(&toplevel, w);
         let title = self.title(w);
         send_title(&toplevel, &title);
-        let class = self.class(w);
-        if let Some(c) = &class {
-            send_app_id(&toplevel, c);
+        let (instance, class) = self.wm_class(w);
+        let app_id = identity::app_id(self.desktop_index(), &instance, &class);
+        // no WM_CLASS at all: no app id, as before (GNOME then goes by the pid)
+        if !app_id.is_empty() {
+            send_app_id(&toplevel, &app_id);
         }
         let mut parent = None;
         if let Some(p) = self.transient_for(w)
@@ -4371,6 +4385,7 @@ impl State {
             frame_pending: false,
             committed_at: None,
             client,
+            app_id,
             iconic,
             parent,
             dialog,
@@ -4879,6 +4894,7 @@ impl State {
                 frame_pending: false,
                 committed_at: None,
                 client,
+                app_id: String::new(),
                 iconic: false,
                 parent: None,
                 dialog: None,
@@ -6335,18 +6351,34 @@ impl State {
         read_title(&self.x, self.atoms.net_wm_name, self.atoms.utf8_string, w)
     }
 
-    /// WM_CLASS's class part ("XClock"), the closest X has to an app id.
-    fn class(&self, w: Window) -> Option<String> {
-        let r = self
-            .x
-            .get_property(false, w, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 256)
-            .ok()?
-            .reply()
-            .ok()?;
-        let mut parts = r.value.split(|&b| b == 0);
-        let instance = parts.next().unwrap_or_default();
-        let class = parts.next().filter(|c| !c.is_empty()).unwrap_or(instance);
-        (!class.is_empty()).then(|| String::from_utf8_lossy(class).into_owned())
+    /// The installed applications' identity index, built at the first
+    /// toplevel map and rebuilt when a scanned directory may have changed (at
+    /// most once every two seconds).
+    fn desktop_index(&mut self) -> &identity::DesktopIndex {
+        const REBUILD: Duration = Duration::from_secs(2);
+        let now = Instant::now();
+        let due = self
+            .desktop_index_checked
+            .is_none_or(|at| now.duration_since(at) >= REBUILD);
+        if due {
+            if self
+                .desktop_index
+                .as_ref()
+                .is_none_or(identity::DesktopIndex::is_stale)
+            {
+                self.desktop_index = Some(identity::DesktopIndex::from_env());
+            }
+            self.desktop_index_checked = Some(now);
+        }
+        self.desktop_index
+            .as_ref()
+            .expect("the index is built when it is missing")
+    }
+
+    /// `w`'s `WM_CLASS` as GNOME reads it (instance and class).
+    fn wm_class(&self, w: Window) -> (String, String) {
+        let wm = grabs::read_wm_class(&self.x, w);
+        (wm.res_name, wm.res_class)
     }
 
     fn transient_for(&self, w: Window) -> Option<Window> {
@@ -9085,6 +9117,7 @@ impl State {
                 frame_pending: false,
                 committed_at: None,
                 client: 0,
+                app_id: String::new(),
                 iconic: false,
                 parent: None,
                 dialog: None,
