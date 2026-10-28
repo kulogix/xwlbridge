@@ -29,8 +29,8 @@ tray, and it shows what the icons do in GNOME's top bar:
   business: the programs xwlbridge starts keep the session bus (`DBUS_SESSION_BUS_ADDRESS`), so they go to
   GNOME directly, and with `-showwindows` they behave as for any GNOME application. When the application
   acts on its notification's default action and raises its X window, the window follows on the desktop like
-  any other raise (it activates after recent input in that application, and asks for attention otherwise,
-  as GNOME does for its own windows).
+  any other raise (it activates under GNOME's own rule for an application holding the keyboard, and asks for
+  attention otherwise, as GNOME does for its own windows).
 
 ## Clicks
 

@@ -82,7 +82,9 @@ use x11rb::protocol::{Event, composite, damage, randr, res, shm, xfixes, xkb, xt
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as _;
 
+// GNOME's activation rules for X requests, as pure decisions (reverse.rs)
 mod a11ybus;
+mod activation;
 mod attrib;
 mod clip;
 mod cursor;

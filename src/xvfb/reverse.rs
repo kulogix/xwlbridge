@@ -41,7 +41,7 @@
 //!   locked (pointer-constraints) and its unaccelerated relative motion is
 //!   injected as relative XTest motion, as Xwayland emulates warps.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -90,6 +90,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use commithold::CommitHold;
 
+use super::activation::{self, Do, Facts, Kbd, Request as ActRequest};
 use super::decor;
 #[cfg(feature = "gnome")]
 use super::decor_settings;
@@ -97,7 +98,7 @@ use super::grabpolicy;
 use super::selfdrag;
 use super::settings;
 use super::text;
-use super::winsync::{self, Due, Raise, Rect, Request};
+use super::winsync::{self, Due, Rect, Request};
 use super::wmstate;
 use super::{AnyError, Auth};
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
@@ -1316,6 +1317,8 @@ struct Atoms {
     /// A window's user-time window, which mutter takes no announcement for
     /// (`grabs`).
     net_wm_user_time_window: u32,
+    /// `_NET_WM_USER_TIME`: when the user last touched the window.
+    net_wm_user_time: u32,
 }
 
 impl Atoms {
@@ -2469,6 +2472,11 @@ struct State {
     /// away just after it had the keyboard gives focus back to its parent
     /// (`focus_after_close`).
     focus_left: Option<(Window, Instant)>,
+    /// The desktop's keyboard is on a window that is not ours (a native app):
+    /// `keyboard_on` is None then, but it is not "no focus" for activation.
+    keyboard_away: bool,
+    /// The serial of the desktop keyboard's last enter on a shown surface.
+    keyboard_enter_serial: u32,
     enter_serial: u32,
     /// Where the reverse pointer was last put (root coordinates).
     last_pos: Option<(i16, i16)>,
@@ -2584,6 +2592,14 @@ struct State {
     /// The compositor time of the latest key or button press on a shown
     /// window (an activation's timestamp).
     input_time: u32,
+    /// The last user input the bridge knows of, with its paired X server
+    /// time (`activation::Input`): the clock mutter's activation rule uses.
+    last_input: Option<activation::Input>,
+    /// Compositor times of injected key/button presses whose X server time
+    /// has not come back as a raw event yet.
+    pending_x: VecDeque<u32>,
+    /// Compositor time minus X server time at the last raw press (wrapping).
+    x_offset: Option<u32>,
     /// Draw frames (`-nodecorations` turns this off, restoring 0.2.0).
     decorations: bool,
     /// cairo + pango, loaded at start when decorations are on (a missing
@@ -2659,6 +2675,21 @@ fn new_state(
     // cursor queries are about its pointer
     x.xinput_xi_set_client_pointer(x11rb::NONE, devs.pointer)?
         .check()?;
+    // The reverse master's raw presses, read here so each injected press can
+    // be paired with the X server's time (activation timestamps are X time).
+    x.xinput_xi_select_events(
+        root,
+        &[
+            xinput::EventMask {
+                deviceid: devs.pointer,
+                mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+            },
+            xinput::EventMask {
+                deviceid: devs.keyboard,
+                mask: vec![xinput::XIEventMask::RAW_KEY_PRESS],
+            },
+        ],
+    )?;
     x.change_window_attributes(
         root,
         &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
@@ -2719,6 +2750,7 @@ fn new_state(
         net_wm_fullscreen_monitors: atom(b"_NET_WM_FULLSCREEN_MONITORS")?,
         xwayland_may_grab_keyboard: atom(b"_XWAYLAND_MAY_GRAB_KEYBOARD")?,
         net_wm_user_time_window: atom(b"_NET_WM_USER_TIME_WINDOW")?,
+        net_wm_user_time: atom(b"_NET_WM_USER_TIME")?,
     };
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
@@ -2774,6 +2806,8 @@ fn new_state(
         x_focus: None,
         keyboard_left: false,
         focus_left: None,
+        keyboard_away: false,
+        keyboard_enter_serial: 0,
         enter_serial: 0,
         last_pos: None,
         lock: None,
@@ -2828,6 +2862,9 @@ fn new_state(
         published_clients: None,
         work_area: false,
         input_time: 0,
+        last_input: None,
+        pending_x: VecDeque::new(),
+        x_offset: None,
         decorations,
         decor: None,
         decor_error: None,
@@ -4751,6 +4788,15 @@ impl State {
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
         match ev {
+            // A press the bridge injected for the desktop's input: pair the
+            // compositor time it came with to the X server's (activation
+            // compares the request's X timestamp with this clock).
+            Event::XinputRawKeyPress(e) if self.devs.owns(e.deviceid) => {
+                self.note_x_press(e.time);
+            }
+            Event::XinputRawButtonPress(e) if self.devs.owns(e.deviceid) => {
+                self.note_x_press(e.time);
+            }
             // A window of the bridge's own (a restarted agent's clipboard
             // window): its connection keeps its devices
             Event::CreateNotify(e)
@@ -7054,12 +7100,37 @@ impl State {
             .map_or(decor::FrameGeom::NONE, |s| s.frame)
     }
 
-    /// The user pressed a key or button on shown window `w`: its client's
-    /// raise requests are honoured for a while (`winsync::RaiseGate`).
+    /// The user pressed a key or button on shown window `w`: remember the
+    /// input with its application and compositor time (mutter's
+    /// `last_user_time`); the paired X server time follows from the raw
+    /// event of the injection (`note_x_press`).
     fn input_on(&mut self, w: Option<Window>) {
-        let client = w.and_then(|w| self.windows.get(&w)).map(|s| s.client);
-        if let (Some(sync), Some(c)) = (self.sync.as_mut(), client) {
-            sync.gate.input(c, Instant::now());
+        let Some(w) = w else {
+            return;
+        };
+        let Some(app) = self.windows.get(&w).map(|s| s.client) else {
+            return;
+        };
+        let c_ms = self.input_time;
+        let x_ms = c_ms.wrapping_sub(self.x_offset.unwrap_or(0));
+        self.last_input = Some(activation::Input { app, c_ms, x_ms });
+        self.pending_x.push_back(c_ms);
+        if self.pending_x.len() > 8 {
+            self.pending_x.pop_front();
+        }
+    }
+
+    /// A raw press of the reverse master came back: it is the X server's
+    /// stamp of one of the presses queued by `input_on`.
+    fn note_x_press(&mut self, x_ms: u32) {
+        let Some(c_ms) = self.pending_x.pop_front() else {
+            return;
+        };
+        self.x_offset = Some(c_ms.wrapping_sub(x_ms));
+        if let Some(i) = self.last_input.as_mut()
+            && i.c_ms == c_ms
+        {
+            i.x_ms = x_ms;
         }
     }
 
@@ -8283,40 +8354,148 @@ impl State {
         self.restack_x();
     }
 
-    /// An X client asks to raise or activate `w` (design_x_capability_gaps.md
-    /// A2): honoured after recent input in that client, else the window
-    /// demands attention (at most once per interval).
-    fn raise_request(&mut self, w: Window, why: &str) -> Raise {
-        let Some(client) = self.windows.get(&w).map(|s| s.client) else {
-            return Raise::Ignore;
+    /// `w`'s `_NET_WM_USER_TIME`, as mutter reads it (through its
+    /// `_NET_WM_USER_TIME_WINDOW` when the window has one).
+    fn user_time(&self, w: Window) -> Option<u32> {
+        let target =
+            match grabs::read_user_time_window(&self.x, self.atoms.net_wm_user_time_window, w) {
+                Some(0) => return None,
+                Some(utw) => utw,
+                None => w,
+            };
+        let r = self
+            .x
+            .get_property(
+                false,
+                target,
+                self.atoms.net_wm_user_time,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if r.format != 32 {
+            return None;
+        }
+        r.value32()?.next()
+    }
+
+    /// Who holds the keyboard, and the focus window's user time.
+    fn keyboard_facts(&self) -> (Kbd, Option<u32>) {
+        let keyboard = match self.keyboard_on {
+            Some(w) => match self.windows.get(&w) {
+                Some(s) => Kbd::Ours {
+                    xid: w,
+                    app: s.client,
+                },
+                None if w == self.root => Kbd::Ours { xid: w, app: 0 },
+                None => Kbd::Foreign,
+            },
+            None if self.keyboard_away => Kbd::Foreign,
+            None => Kbd::None,
         };
-        let timestamp = self.input_time;
-        let Some(sync) = self.sync.as_mut() else {
-            return Raise::Ignore;
+        let focus_user_time = self.keyboard_on.and_then(|w| self.user_time(w));
+        (keyboard, focus_user_time)
+    }
+
+    /// The facts `activation::decide` judges a request of `target_app` on.
+    fn activation_facts(&self, target_app: u32) -> Facts {
+        let (keyboard, focus_user_time) = self.keyboard_facts();
+        let same_app = matches!(keyboard, Kbd::Ours { app, .. } if app == target_app);
+        Facts {
+            keyboard,
+            last_input: self.last_input,
+            same_app,
+            now_c_ms: monotonic_ms()
+                .or_else(|| self.last_input.map(|i| i.c_ms))
+                .unwrap_or(0),
+            focus_user_time,
+        }
+    }
+
+    /// An X client asks to raise `w` (design_x_capability_gaps.md A2): raise
+    /// only while its application has the keyboard, or when its user time is
+    /// not older than the focus window's; else it demands attention.
+    fn raise_request(&mut self, w: Window, why: &str) -> Do {
+        let Some(app) = self.windows.get(&w).map(|s| s.client) else {
+            return Do::Nothing;
         };
-        let r = sync.gate.request(w, client, Instant::now());
-        match r {
-            Raise::Activate => {
+        let user_time = self.user_time(w);
+        let facts = self.activation_facts(app);
+        let d = activation::decide(&ActRequest::Raise { user_time }, &facts);
+        self.apply_activation(w, d, why)
+    }
+
+    /// `_NET_ACTIVE_WINDOW` of `w`: mutter's activation rule, with the
+    /// request's source indication and X timestamp.
+    fn net_active_window(&mut self, w: Window, source: u32, x_time: u32, why: &str) -> Do {
+        let Some(app) = self.windows.get(&w).map(|s| s.client) else {
+            return Do::Nothing;
+        };
+        let facts = self.activation_facts(app);
+        let d = activation::decide(&ActRequest::Activate { source, x_time }, &facts);
+        self.apply_activation(w, d, why)
+    }
+
+    /// Carries an activation decision out against the desktop.
+    fn apply_activation(&mut self, w: Window, d: Do, why: &str) -> Do {
+        match d {
+            Do::Activate(timestamp) => {
+                // Already focused: raising is enough, and only if something
+                // is above it (calling Activate again would cost a roundtrip
+                // for nothing).
+                if self.keyboard_on == Some(w) {
+                    let top = self.sync.as_ref().and_then(|s| s.order.last().copied()) == Some(w);
+                    if top {
+                        crate::vlog!("-showwindows: {w:#x} {why}: already focused");
+                        return Do::Nothing;
+                    }
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.client.send(Request::Raise { xid: w });
+                    }
+                    crate::vlog!("-showwindows: {w:#x} {why}: already focused, raised");
+                    return Do::RaiseOnly;
+                }
+                let Some(sync) = self.sync.as_mut() else {
+                    return Do::Nothing;
+                };
                 sync.client.send(Request::Activate { xid: w, timestamp });
-                crate::vlog!("-showwindows: {w:#x} {why} after input in its app: activated");
+                crate::vlog!("-showwindows: {w:#x} {why}: activated with timestamp {timestamp}");
+                Do::Activate(timestamp)
             }
-            Raise::DemandAttention => crate::vlog!(
-                "-showwindows: {w:#x} {why} with no recent input in its app: it demands attention instead"
-            ),
-            Raise::Ignore => crate::vlog!("-showwindows: {w:#x} {why} again: ignored"),
-        }
-        if r == Raise::DemandAttention {
-            // the window manager's own demands-attention, as mutter sets it
-            // for an activation it refuses (core/window.c:3850): told to the
-            // desktop at every refusal (mutter decides at each one), and
-            // published by sync_flags
-            if let Some(s) = self.windows.get_mut(&w) {
-                s.wm.attention = true;
+            Do::RaiseOnly => {
+                let Some(sync) = self.sync.as_mut() else {
+                    return Do::Nothing;
+                };
+                sync.client.send(Request::Raise { xid: w });
+                crate::vlog!("-showwindows: {w:#x} {why}: raised");
+                Do::RaiseOnly
             }
-            self.ask_attention(w);
-            self.sync_flags(w);
+            Do::DemandAttention => {
+                let forward = self
+                    .sync
+                    .as_mut()
+                    .is_some_and(|s| s.gate.refuse(w, Instant::now()));
+                if !forward {
+                    crate::vlog!("-showwindows: {w:#x} {why}: refused again, ignored");
+                    return Do::Nothing;
+                }
+                crate::vlog!(
+                    "-showwindows: {w:#x} {why}: refused by GNOME's rule, it demands attention instead"
+                );
+                // the window manager's own demands-attention, as mutter sets
+                // it for an activation it refuses (core/window.c:3850)
+                if let Some(s) = self.windows.get_mut(&w) {
+                    s.wm.attention = true;
+                }
+                self.ask_attention(w);
+                self.sync_flags(w);
+                Do::DemandAttention
+            }
+            other => other,
         }
-        r
     }
 
     /// The window manager is asked to make shown toplevel `w` demand

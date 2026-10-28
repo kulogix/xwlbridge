@@ -241,11 +241,13 @@ impl State {
     }
 
     /// With window state synced (the extension, whether or not the layout
-    /// fits): `_NET_ACTIVE_WINDOW`, through the raise gating. True: nothing
+    /// fits): `_NET_ACTIVE_WINDOW`, by GNOME's activation rule (the request's
+    /// source indication and timestamp; `activation::decide`). True: nothing
     /// more to do with it.
     fn sync_client_message(&mut self, e: &ClientMessageEvent) -> bool {
         if e.type_ == self.atoms.net_active_window {
-            self.raise_request(e.window, "asks to be activated");
+            let d = e.data.as_data32();
+            self.net_active_window(e.window, d[0], d[1], "asks to be activated");
             return true;
         }
         false
