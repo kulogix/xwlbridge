@@ -125,11 +125,28 @@ fn content_placement(
 /// subsurface is the content wide, at the left margin) and the header's
 /// height at scale S.  It must not follow the surface box: the invisible
 /// resize margins would make the title bar wider than the window.
-fn header_buffer_size(content: (u16, u16), frame: decor::FrameGeom, scale: u32) -> (u16, u16) {
+fn header_buffer_size(
+    content: (u16, u16),
+    frame: decor::FrameGeom,
+    scale: u32,
+    overlap: i32,
+) -> (u16, u16) {
     (
         u16::try_from(pad_to_scale(i32::from(content.0.max(1)), scale).max(1)).unwrap_or(u16::MAX),
-        frame_x(frame, scale).header.max(1) as u16,
+        u16::try_from((frame_x(frame, scale).header + overlap * scale as i32).max(1))
+            .unwrap_or(u16::MAX),
     )
+}
+
+/// The logical pixels the header extends into the content's top row at a
+/// desktop scale `scale`: one when the scale is fractional (125 %, 150 %),
+/// so the header/content boundary falls on a whole logical pixel even
+/// though the compositor samples it at a fractional physical position; the
+/// header's own bottom row covers the seam instead of the wallpaper showing
+/// through it. At whole scales the boundary is exact and nothing overlaps.
+fn header_overlap(scale: f64) -> i32 {
+    let frac = scale - scale.trunc();
+    i32::from(scale > 0.0 && frac.abs() > 1e-6)
 }
 
 /// Clears the transparent padding of an X-pixel buffer: everything right of
@@ -307,7 +324,7 @@ impl Drop for HeaderBuffers {
 /// shadow extends [`decor::SHADOW_PAD`] px outside the window geometry, where
 /// the compositor sends no input.
 pub(super) struct Chrome {
-    surface: wl_surface::WlSurface,
+    pub(super) surface: wl_surface::WlSurface,
     subsurface: wl_subsurface::WlSubsurface,
     /// The header's buffer is in X pixels (painted at S); the destination is
     /// the logical header size (the content wide, the header high).
@@ -399,9 +416,10 @@ impl State {
         let surface = self.surfaces.create(compositor, qh, Target::Header(w));
         let subsurface = sub.get_subsurface(&surface, parent, qh, ());
         subsurface.set_position(frame.left.max(0), 0);
-        // the header repaints on its own (title, focus, settings), so its
-        // commits must not wait for a parent commit: desynchronized
-        subsurface.set_desync();
+        // The header is synchronized: its state applies with the parent's
+        // commit, so the header, the shadow and the content go out together
+        // (one frame, one size). Its own commit only stages that state.
+        subsurface.set_sync();
         // a new sub-surface is already at the top of the stack (above the
         // parent); `place_above(parent)` is not portable across mutter
         // versions and put it under the parent on GNOME 50.1
@@ -412,8 +430,9 @@ impl State {
         // wide, so its region is the content width (the side margins are
         // outside it — the parent takes their input, for resizing).
         let lw = i32::from(content_logical(i32::from(content.0), 1, self.scale()).0);
+        let overlap = header_overlap(self.desktop_scale());
         let region = compositor.create_region(qh, ());
-        region.add(0, 0, lw, frame.header.max(0));
+        region.add(0, 0, lw, frame.header.max(0) + overlap);
         surface.set_input_region(Some(&region));
         region.destroy();
         // the header is painted into an X-pixel buffer at buffer scale S
@@ -423,7 +442,7 @@ impl State {
             .as_ref()
             .map(|v| v.get_viewport(&surface, qh, ()));
         if let Some(v) = viewport.as_ref() {
-            v.set_destination(lw, frame.header.max(1));
+            v.set_destination(lw, frame.header.max(1) + overlap);
         }
         // The drop shadow is its own surface *below* the parent: it extends
         // SHADOW_PAD px outside the window geometry, which is visual only
@@ -432,7 +451,7 @@ impl State {
         let shadow_surface = self.surfaces.create(compositor, qh, Target::Shadow(w));
         let shadow_subsurface = sub.get_subsurface(&shadow_surface, parent, qh, ());
         shadow_subsurface.set_position(-decor::SHADOW_PAD, -decor::SHADOW_PAD);
-        shadow_subsurface.set_desync();
+        shadow_subsurface.set_sync();
         shadow_subsurface.place_below(parent);
         let empty = compositor.create_region(qh, ());
         shadow_surface.set_input_region(Some(&empty));
@@ -468,19 +487,22 @@ impl State {
         })
     }
 
-    /// Paints a dirty header into its own buffer and commits its surface.
-    pub(super) fn paint_header(&mut self, w: Window) {
+    /// Paints the dirty chrome (header and shadow) into its own buffers and
+    /// commits their synchronized subsurfaces, which only stages the state:
+    /// the caller's parent commit applies it. Returns whether anything was
+    /// staged.
+    pub(super) fn paint_chrome(&mut self, w: Window) -> bool {
         let Some(painter) = self.decor.as_ref() else {
-            return;
+            return false;
         };
         let shm = self.shm.clone().expect("checked at start");
         let qh = self.qh.clone();
         let (dirty, shadow_dirty) = match self.windows.get(&w).and_then(|s| s.chrome.as_ref()) {
             Some(c) => (c.dirty, c.shadow_dirty),
-            None => return,
+            None => return false,
         };
         if !dirty && !shadow_dirty {
-            return;
+            return false;
         }
         // A maximised, fullscreen or unframed window has no header (the
         // design removes it there): it stays detached, and `update_header`
@@ -491,24 +513,25 @@ impl State {
             .get(&w)
             .is_some_and(|s| s.maximized || s.fullscreen || !s.frame.is_framed())
         {
-            return;
+            return false;
         }
         if !dirty {
             // only the shadow changed (focus, scheme, size): no title repaint
-            self.paint_shadow(w);
-            return;
+            return self.paint_shadow(w);
         }
         let scale = self.scale();
+        let overlap = header_overlap(self.desktop_scale());
         let Some(s) = self.windows.get_mut(&w) else {
-            return;
+            return false;
         };
         let Some(c) = s.chrome.as_mut() else {
-            return;
+            return false;
         };
         // HeaderBuffers are X pixels, painted at buffer scale S: the header
         // is the content wide (make_chrome), so its buffer is the content's
-        // X size, and its height the header's.
-        let (width, height) = header_buffer_size((s.width, s.height), c.frame, scale);
+        // X size, and its height the header's (plus the fractional-scale
+        // overlap row).
+        let (width, height) = header_buffer_size((s.width, s.height), c.frame, scale, overlap);
         let realloc = c
             .buffers
             .as_ref()
@@ -521,7 +544,7 @@ impl State {
                     Ok(keep) => replace = !keep,
                     Err(e) => {
                         crate::vlog!("-showwindows: can't resize {w:#x}'s header pool: {e}");
-                        return;
+                        return false;
                     }
                 }
             }
@@ -536,16 +559,16 @@ impl State {
                     Ok(b) => c.buffers = Some(b),
                     Err(e) => {
                         crate::vlog!("-showwindows: can't allocate {w:#x}'s header: {e}");
-                        return;
+                        return false;
                     }
                 }
             }
         }
         let Some(b) = c.buffers.as_mut() else {
-            return;
+            return false;
         };
         let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
-            return;
+            return false;
         };
         // The buffer `i` is the one attached below, at its own offset in the
         // pool (`header_buffers`): paint that slice, not the pool's start.
@@ -569,7 +592,7 @@ impl State {
         // the logical header size (width / S, header px)
         let lw = logical_x(i32::from(width), 1, scale).0;
         if let Some(v) = c.viewport.as_ref() {
-            v.set_destination(lw, c.frame.header.max(1));
+            v.set_destination(lw, c.frame.header.max(1) + overlap);
         }
         if lw != c.input_width
             && let Some(compositor) = self.compositor.as_ref()
@@ -579,7 +602,7 @@ impl State {
             // (the close button) without input after a change of S or a
             // resize
             let region = compositor.create_region(&qh, ());
-            region.add(0, 0, lw, c.frame.header.max(0));
+            region.add(0, 0, lw, c.frame.header.max(0) + overlap);
             c.surface.set_input_region(Some(&region));
             region.destroy();
             c.input_width = lw;
@@ -603,6 +626,26 @@ impl State {
             );
         }
         self.paint_shadow(w);
+        true
+    }
+
+    /// A header-only change (hover, title, focus, settings): paints the
+    /// chrome and commits the parent so the synchronized subsurfaces go out
+    /// with it. It never acks a configure: the commit is not the answer to
+    /// one (the next content commit in `try_paint` carries the ack).
+    pub(super) fn paint_header(&mut self, w: Window) {
+        // A content repaint is pending: `try_paint` stages the chrome and
+        // commits it with the content, so a resize's new header size cannot
+        // go out ahead of the old content (the content's frame throttle may
+        // hold that commit for a frame).
+        if self.windows.get(&w).is_none_or(|s| s.dirty) {
+            return;
+        }
+        if self.paint_chrome(w)
+            && let Some(s) = self.windows.get(&w)
+        {
+            s.surface.commit();
+        }
     }
 
     /// Paints the window's drop shadow once per size/focus/scheme change into
@@ -610,16 +653,16 @@ impl State {
     /// tiled window keeps it: its shape follows the visible edge, whose
     /// tiled sides have no margin (a native tiled window's shadow is clipped
     /// by the screen edge the same way).
-    fn paint_shadow(&mut self, w: Window) {
+    fn paint_shadow(&mut self, w: Window) -> bool {
         let shm = self.shm.clone().expect("checked at start");
         let qh = self.qh.clone();
         let radius = self.decor_metrics().radius;
         let scale = self.scale();
         let Some(s) = self.windows.get_mut(&w) else {
-            return;
+            return false;
         };
         if s.maximized || s.fullscreen || !s.frame.is_framed() {
-            return;
+            return false;
         }
         let frame = s.frame;
         // The shadow is painted in X pixels and, with a viewport, shown at
@@ -650,10 +693,10 @@ impl State {
             (w, h, (i32::from(w), i32::from(h)), frame, radius)
         };
         let Some(c) = s.chrome.as_mut() else {
-            return;
+            return false;
         };
         if !c.shadow_dirty {
-            return;
+            return false;
         }
         let realloc = c
             .shadow_buffers
@@ -667,7 +710,7 @@ impl State {
                     Ok(keep) => replace = !keep,
                     Err(e) => {
                         crate::vlog!("-showwindows: can't resize {w:#x}'s shadow pool: {e}");
-                        return;
+                        return false;
                     }
                 }
             }
@@ -677,14 +720,14 @@ impl State {
                     Ok(b) => c.shadow_buffers = Some(b),
                     Err(e) => {
                         crate::vlog!("-showwindows: can't allocate {w:#x}'s shadow: {e}");
-                        return;
+                        return false;
                     }
                 }
             }
         }
         let active = c.state.active;
         let Some(b) = c.shadow_buffers.as_mut() else {
-            return;
+            return false;
         };
         // A buffer already holding this focus state (of this size: the
         // buffers are reallocated on a size change) is attached as it is: a
@@ -695,7 +738,7 @@ impl State {
             Some(j) => j,
             None => {
                 let Some(i) = (0..2).find(|&i| !b.busy[i]) else {
-                    return;
+                    return false;
                 };
                 // the buffer `i` attached below, at its own offset (as the header)
                 let slot = b.slot(i);
@@ -741,6 +784,7 @@ impl State {
                 height
             );
         }
+        true
     }
 
     /// Shows or hides the header with the compositor's maximised/fullscreen
@@ -807,7 +851,7 @@ impl State {
         // no position, so x/y stay 0): a decorated window unmaximised to
         // the work-area origin instead of where it was.  The buffer commit
         // in `try_paint` carries the ack instead.
-        self.paint_shadow(w);
+        self.paint_header(w);
     }
 
     pub(super) fn try_paint(&mut self, w: Window) -> Result<(), AnyError> {
@@ -1011,6 +1055,11 @@ impl State {
             return Ok(()); // the compositor holds both; repaint on release
         };
         let named = s.pixmap;
+        // Stage the chrome's dirty subsurfaces first: they are synchronized,
+        // so the parent commit below applies the header, the shadow and the
+        // content in one commit (the header cannot go out at the new size
+        // while the content still shows the old one).
+        self.paint_chrome(w);
         let source = if w == self.root {
             self.compose()?
         } else {
@@ -1390,7 +1439,6 @@ impl State {
                 );
             }
         }
-        let framed = s.frame.is_framed();
         if s.frames == 1 {
             let (lw, lh) = (
                 (i32::from(b.width) + scale / 2) / scale,
@@ -1408,9 +1456,6 @@ impl State {
                 t.set_minimized();
                 crate::log!("-showwindows: {w:#x} asked to start iconic: minimised");
             }
-        }
-        if framed {
-            self.paint_header(w);
         }
         Ok(())
     }
@@ -1684,7 +1729,7 @@ mod tests {
                 decor::FrameGeom::framed(decor::TILE_LEFT),
                 decor::FrameGeom::framed(decor::TILE_RIGHT),
             ] {
-                let (w, h) = header_buffer_size(content, frame, s);
+                let (w, h) = header_buffer_size(content, frame, s, 0);
                 assert_eq!(
                     w,
                     u16::try_from(pad_to_scale(i32::from(content.0), s)).unwrap(),
@@ -1697,6 +1742,28 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// At a fractional desktop scale (125 %) the header's bottom edge and
+    /// the content's top edge fall on a fractional physical position: the
+    /// header gets one extra logical row, painted as header, so it overlaps
+    /// the content's first row and the wallpaper cannot show through the
+    /// seam. At whole scales the row would only cover content.
+    #[test]
+    fn the_header_overlaps_the_content_by_one_logical_row_at_fractional_scales() {
+        assert_eq!(header_overlap(1.25), 1, "125 %");
+        assert_eq!(header_overlap(1.5), 1, "150 %");
+        assert_eq!(header_overlap(1.0), 0, "100 %");
+        assert_eq!(header_overlap(2.0), 0, "200 %");
+        assert_eq!(header_overlap(3.0), 0, "300 %");
+        // S rounds 1.25 up to 2: one logical row is two X-pixel rows
+        let content = (220u16, 140u16);
+        let (_, h) = header_buffer_size(content, decor::FrameGeom::ADWAITA, 2, 1);
+        assert_eq!(
+            h,
+            (decor::HEADER_HEIGHT as u16 + 1) * 2,
+            "the buffer holds the header and the overlap row at S = 2"
+        );
     }
 
     /// A click at the visible centre of the content maps to the X point the

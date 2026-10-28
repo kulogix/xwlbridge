@@ -4523,18 +4523,24 @@ impl State {
             }
             b.pool.destroy();
         }
-        if let Some(c) = s.chrome {
-            c.destroy();
-        }
         if self.lock.as_ref().is_some_and(|l| l.window == w) {
             self.unlock();
         }
         if let Some(d) = s.dialog {
             d.destroy();
         }
+        // The toplevel role goes first, the chrome after it: GNOME's close
+        // animation plays on the role and keeps the header (a subsurface of
+        // the wl_surface, not of the role) in its last frames. The
+        // wl_surfaces stay until the role's destruction is committed, then
+        // the subsurfaces and their surfaces follow.
         match s.role {
             Role::Toplevel(t) | Role::Screen { toplevel: t, .. } => t.destroy(),
             Role::Popup { popup, .. } => popup.destroy(),
+        }
+        s.surface.commit();
+        if let Some(c) = s.chrome {
+            c.destroy();
         }
         s.xdg_surface.destroy();
         s.surface.destroy();
@@ -6592,6 +6598,17 @@ impl State {
     /// it (1 without the window sync or with HiDPI off).
     fn scale(&self) -> u32 {
         self.sync.as_ref().map_or(1, |s| s.scale)
+    }
+
+    /// The largest scale the desktop's monitors report (S when unknown): its
+    /// fractional part decides whether the header needs an overlap row
+    /// (`frame::header_overlap`).
+    fn desktop_scale(&self) -> f64 {
+        self.sync
+            .as_ref()
+            .and_then(|s| s.monitors.as_deref())
+            .and_then(|m| m.iter().map(|m| m.scale).reduce(f64::max))
+            .unwrap_or_else(|| f64::from(self.scale()))
     }
 
     /// The scale state of a surface shown now (`livescale`): each showing

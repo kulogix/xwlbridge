@@ -139,9 +139,9 @@ Without the proxy, an app on the engine registers on the desktop's accessibility
 A shown X window gets the frame a window manager would give it on X, drawn by
 the bridge on GNOME:
 
-- a header in its own `wl_subsurface` above the client (never a copy of the
-  client's pixels), with the title and the GNOME button layout, painted with
-  cairo and pango through `dlopen` (no new build dependency);
+- a header in its own synchronized `wl_subsurface` above the client (never a
+  copy of the client's pixels), with the title and the GNOME button layout,
+  painted with cairo and pango through `dlopen` (no new build dependency);
 - a press on the header is `xdg_toplevel.move`/`resize` at that press: mutter
   owns the drag, so there is no bridge-side move loop and no extra latency;
   double click toggles maximise, right click opens GNOME's window menu, and the
@@ -158,11 +158,13 @@ the bridge on GNOME:
   `_NET_FRAME_EXTENTS` = `0,0,header,0` and `_NET_REQUEST_FRAME_EXTENTS` are
   published as EWMH asks;
 - the client-side drop shadow GTK draws around a CSD window, outside the
-  window geometry: its own desynchronised `wl_subsurface` *below* the parent,
+  window geometry: its own synchronized `wl_subsurface` *below* the parent,
   26 px larger on every side with an empty input region (visual only), painted
   once per size/state/scheme change (the active and the backdrop variant are
-  each cached per size, so a focus change only re-attaches one). The
-  colours/geometry are GTK's
+  each cached per size, so a focus change only re-attaches one). The header
+  and shadow commits are staged before the content's, so one parent commit
+  applies all three (a resize cannot show a new header over old content).
+  The colours/geometry are GTK's
   `window.csd` values (`0 3px 9px 1px rgba(0,0,0,.5)` + the 1 px ring, the
   backdrop variant with `0 2px 6px 2px rgba(0,0,0,.2)`); the *rendered* field
   was measured on GNOME 50.1 (symmetric, ~0.39 peak, Gaussian sigma 6) and is

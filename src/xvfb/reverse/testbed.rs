@@ -51,6 +51,7 @@ enum Kind {
     ShmBuffer,
     Viewporter,
     Viewport,
+    Subsurface,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
 }
@@ -65,6 +66,20 @@ pub(super) struct Commit {
     pub buffer: Option<(i32, i32)>,
     pub destination: Option<(i32, i32)>,
     pub opaque: Option<Vec<(i32, i32, i32, i32)>>,
+    /// The parent commit that applied this state (a synchronized subsurface's
+    /// commit is deferred until then; see [`Books::batch`]).
+    pub batch: u64,
+}
+
+/// A `wl_subsurface` as the fake mutter keeps it: its surface, its parent
+/// surface, and whether it is synchronized (the protocol default).
+#[derive(Clone, Debug)]
+pub(super) struct SubsurfaceEntry {
+    pub surface: u32,
+    pub parent: u32,
+    pub sync: bool,
+    pub set_sync: u32,
+    pub set_desync: u32,
 }
 
 /// The xdg_positioner state a popup was made with.
@@ -110,6 +125,17 @@ pub(super) struct Books {
     pub popups_made: u32,
     /// Every buffer commit, in protocol order (see [`Commit`]).
     pub commits: Vec<Commit>,
+    /// Every `wl_subsurface`, by object number (see [`SubsurfaceEntry`]).
+    pub subsurfaces: HashMap<u32, SubsurfaceEntry>,
+    /// Synchronized subsurface commits waiting for their parent's commit.
+    pub staged: Vec<Commit>,
+    /// The parent-commit generation: advanced by every commit of a surface
+    /// that has subsurface children, so state applied together shares it.
+    pub batch: u64,
+    /// Every `xdg_surface.ack_configure`: (xdg_surface, serial, batch).
+    pub acks: Vec<(u32, u32, u64)>,
+    /// Every object destroyed, in protocol order.
+    pub destroys: Vec<u32>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
     pub popups: Vec<PopupSpec>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
@@ -185,6 +211,7 @@ impl Books {
     /// `object` is destroyed: mutter frees its number (`wl_display.delete_id`).
     fn destroyed(&mut self, object: u32, out: &mut Vec<u8>) {
         self.objects.remove(&object);
+        self.destroys.push(object);
         out.extend(message(1, 1, &object.to_ne_bytes()));
     }
 
@@ -224,6 +251,50 @@ impl Books {
         out.extend(message(id, 0, &args));
         self.serial += 1;
         out.extend(message(xdg, 0, &self.serial.to_ne_bytes()));
+    }
+
+    /// Whether `surface` is a synchronized subsurface (its commits are cached
+    /// until its parent's next commit applies them).
+    fn is_sync_subsurface(&self, surface: u32) -> bool {
+        self.subsurfaces
+            .values()
+            .any(|e| e.surface == surface && e.sync)
+    }
+
+    /// The surfaces of the subsurfaces whose parent is `parent`.
+    fn child_surfaces(&self, parent: u32) -> Vec<u32> {
+        self.subsurfaces
+            .values()
+            .filter(|e| e.parent == parent)
+            .map(|e| e.surface)
+            .collect()
+    }
+
+    /// The staged commits of `surface`, removed from the staging list.
+    fn take_staged(&mut self, surface: u32) -> Vec<Commit> {
+        let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.staged)
+            .into_iter()
+            .partition(|c| c.surface == surface);
+        self.staged = rest;
+        mine
+    }
+
+    /// Applies the cached state of `parent`'s synchronized subsurfaces, and of
+    /// their own synchronized subsurfaces, recursively: a synchronized
+    /// subsurface's state is applied when the state of the surface it is a
+    /// subsurface of is applied, not before. A desynchronized subsurface's
+    /// own commit is applied immediately and does not wait for this parent.
+    fn apply_cached_children(&mut self, parent: u32, batch: u64, applied: &mut Vec<Commit>) {
+        for child in self.child_surfaces(parent) {
+            if !self.is_sync_subsurface(child) {
+                continue;
+            }
+            self.apply_cached_children(child, batch, applied);
+            for mut commit in self.take_staged(child) {
+                commit.batch = batch;
+                applied.push(commit);
+            }
+        }
     }
 
     /// Applies a state request (xdg_toplevel opcode) to `t`; whether it changed the state.
@@ -344,7 +415,36 @@ impl Books {
                             arg(1)
                         ));
                     }
-                    self.objects.insert(arg(0), Kind::Other);
+                    self.objects.insert(arg(0), Kind::Subsurface);
+                    self.subsurfaces.insert(
+                        arg(0),
+                        SubsurfaceEntry {
+                            surface: arg(1),
+                            parent: arg(2),
+                            sync: true,
+                            set_sync: 0,
+                            set_desync: 0,
+                        },
+                    );
+                }
+                // wl_subsurface.destroy/set_position/place_above/place_below
+                (_, Some(Kind::Subsurface), 0) => {
+                    self.subsurfaces.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Subsurface), 1..=3) => {}
+                // set_sync / set_desync
+                (_, Some(Kind::Subsurface), 4) => {
+                    if let Some(e) = self.subsurfaces.get_mut(&id) {
+                        e.sync = true;
+                        e.set_sync += 1;
+                    }
+                }
+                (_, Some(Kind::Subsurface), 5) => {
+                    if let Some(e) = self.subsurfaces.get_mut(&id) {
+                        e.sync = false;
+                        e.set_desync += 1;
+                    }
                 }
                 (_, Some(Kind::WmBase), 1) => {
                     self.objects.insert(arg(0), Kind::Positioner);
@@ -380,6 +480,10 @@ impl Books {
                     );
                 }
                 // xdg_surface.get_popup(new_id, parent, positioner)
+                // xdg_surface.ack_configure(serial)
+                (_, Some(Kind::XdgSurface), 4) => {
+                    self.acks.push((id, arg(0), self.batch));
+                }
                 (_, Some(Kind::XdgSurface), 2) => {
                     let (new, parent, positioner) = (arg(0), arg(1), arg(2));
                     if parent != 0 && self.objects.get(&parent) != Some(&Kind::XdgSurface) {
@@ -438,6 +542,12 @@ impl Books {
                 (_, Some(Kind::Surface), 1) => {
                     self.pending_attach.insert(id, arg(0));
                 }
+                // wl_surface.frame(callback): answer done at once, as a
+                // compositor does on its next frame (this lets `try_paint`
+                // clear `frame_pending` in a testbed roundtrip)
+                (_, Some(Kind::Surface), 3) => {
+                    out.extend(message(arg(0), 0, &0u32.to_ne_bytes()));
+                }
                 // wl_surface.set_opaque_region(region)
                 (_, Some(Kind::Surface), 4) => {
                     self.pending_opaque.insert(id, arg(0));
@@ -476,13 +586,45 @@ impl Books {
                         .copied()
                         .flatten()
                         .and_then(|r| self.regions.get(&r).cloned());
-                    self.commits.push(Commit {
+                    let commit = Commit {
                         surface: id,
                         buffer_id,
                         buffer,
                         destination,
                         opaque,
-                    });
+                        batch: self.batch,
+                    };
+                    if self.is_sync_subsurface(id) {
+                        // Synchronized: the commit only caches its state; the
+                        // parent's next commit applies it.
+                        self.staged.push(commit);
+                    } else {
+                        let children = self.child_surfaces(id);
+                        let subsurface = self.subsurfaces.values().any(|e| e.surface == id);
+                        if children.is_empty() && !subsurface {
+                            self.commits.push(commit);
+                        } else {
+                            // A parent commit (or a desynchronized
+                            // subsurface's own commit): it starts its own
+                            // generation and applies its synchronized
+                            // children's cached state first, recursively.
+                            self.batch += 1;
+                            let batch = self.batch;
+                            let mut applied = Vec::new();
+                            self.apply_cached_children(id, batch, &mut applied);
+                            // (a state cached while this surface was
+                            // synchronized, applied by its first desync
+                            // commit)
+                            for mut c in self.take_staged(id) {
+                                c.batch = batch;
+                                applied.push(c);
+                            }
+                            self.commits.extend(applied);
+                            let mut commit = commit;
+                            commit.batch = batch;
+                            self.commits.push(commit);
+                        }
+                    }
                     let first = self
                         .toplevels
                         .iter()
@@ -1108,6 +1250,20 @@ mod tests {
     /// A framed window, shown and settled: its header is attached.
     fn shown_framed(bed: &mut Bed) -> Window {
         let w = bed.window((20, 20, 220, 140), false, &[]);
+        // the agent redirects every toplevel offscreen in production; the
+        // testbed has none, so the content must be redirected for `try_paint`
+        // to name its pixmap (the header alone does not need it)
+        // the CreateWindow must be on the server before another connection
+        // redirects it (a flush only writes this connection's socket)
+        bed.client.sync().unwrap();
+        x11rb::protocol::composite::redirect_window(
+            &bed.state.x,
+            w,
+            x11rb::protocol::composite::Redirect::MANUAL,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
         bed.settle();
         bed.painted(w);
         bed.settle();
@@ -1151,6 +1307,22 @@ mod tests {
         if let Some(p) = bed.state.decor.as_mut() {
             p.set_scale(f64::from(scale));
         }
+    }
+
+    /// The desktop's monitor scale, as the extension would report it: S
+    /// stays the rounded-up integer, the fractional part drives the
+    /// header's seam overlap.
+    #[cfg(feature = "gnome")]
+    fn set_monitor_scale(bed: &mut Bed, scale: f64) {
+        use crate::xvfb::winsync;
+        let sync = bed.state.sync.as_mut().expect("set_sync_scale first");
+        sync.monitors = Some(vec![winsync::MonitorInfo {
+            index: 0,
+            rect: winsync::Rect::new(0, 0, 1536, 864),
+            work_area: winsync::Rect::new(0, 0, 1536, 864),
+            scale,
+            primary: true,
+        }]);
     }
 
     /// The X size of `w` on the X server, as the server has it.
@@ -1539,16 +1711,6 @@ mod tests {
             (crate::xvfb::decor::TILE_RIGHT, false),
         ] {
             let w = shown_framed(&mut bed);
-            // the agent redirects every toplevel offscreen in production; the
-            // testbed has none, so redirect here for the content paints below
-            x11rb::protocol::composite::redirect_window(
-                &bed.state.x,
-                w,
-                x11rb::protocol::composite::Redirect::MANUAL,
-            )
-            .unwrap()
-            .check()
-            .unwrap();
             let (_, lines) = crate::logcap::capture(|| {
                 bed.state.configure_states(
                     w,
@@ -1778,6 +1940,310 @@ mod tests {
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
+    /// The index of the newest commit of `surface` at `batch`.
+    fn commit_at(books: &Books, surface: u32, batch: u64) -> Option<usize> {
+        books
+            .commits
+            .iter()
+            .rposition(|c| c.surface == surface && c.batch == batch)
+    }
+
+    #[test]
+    fn chrome_goes_out_in_the_same_parent_commit_as_the_content_during_a_resize() {
+        // V9: the header and shadow are synchronized subsurfaces, staged
+        // before `try_paint`'s parent commit. Their buffers then apply in
+        // that commit, not in an earlier or later one: during a resize the
+        // header's right edge can no longer be at the new size while the
+        // content still shows the old one.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let parent = s.surface.id().protocol_id();
+        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+        let shadow = s.chrome.as_ref().unwrap().shadow_surface.id().protocol_id();
+        for (width, height) in [(260u32, 180u32), (180, 120), (300, 220)] {
+            bed.resize(w, width, height);
+            bed.settle();
+            let books = bed.mutter.books();
+            assert_eq!(books.errors, Vec::<String>::new());
+            assert!(
+                books.staged.is_empty(),
+                "a synchronized subsurface commit waits for its parent: {:?}; recent: {:?}",
+                books.staged,
+                &books.commits[books.commits.len().saturating_sub(12)..]
+            );
+            let parent_idx = books
+                .commits
+                .iter()
+                .rposition(|c| c.surface == parent && c.buffer.is_some())
+                .expect("the content commit");
+            let batch = books.commits[parent_idx].batch;
+            let header_idx = commit_at(&books, header, batch)
+                .unwrap_or_else(|| panic!("no header commit in the content's batch {batch}"));
+            let shadow_idx = commit_at(&books, shadow, batch)
+                .unwrap_or_else(|| panic!("no shadow commit in the content's batch {batch}"));
+            assert!(
+                header_idx < parent_idx,
+                "{width}x{height}: header applied after the content ({header_idx} > {parent_idx})"
+            );
+            assert!(
+                shadow_idx < parent_idx,
+                "{width}x{height}: shadow applied after the content ({shadow_idx} > {parent_idx})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_only_repaint_commits_the_parent_without_an_ack() {
+        // V9: a title change repaints only the header. Its synchronized
+        // state still needs a parent commit; that commit must not carry the
+        // pending configure's ack (the next content commit does).
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let parent = bed.state.windows[&w].surface.id().protocol_id();
+        let header = bed.state.windows[&w]
+            .chrome
+            .as_ref()
+            .unwrap()
+            .surface
+            .id()
+            .protocol_id();
+        let (batch_before, acks_before) = {
+            let books = bed.mutter.books();
+            (books.batch, books.acks.len())
+        };
+        bed.state.windows.get_mut(&w).unwrap().ack.configured(4242);
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NAME,
+                AtomEnum::STRING,
+                b"a new title",
+            )
+            .unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(
+            books.batch > batch_before,
+            "the header-only repaint made no parent commit"
+        );
+        assert_eq!(
+            books.acks.len(),
+            acks_before,
+            "a header-only commit acked a configure: {:?}",
+            books.acks
+        );
+        let batch = books.batch;
+        let parent_idx = commit_at(&books, parent, batch).expect("the header-only parent commit");
+        let header_idx =
+            commit_at(&books, header, batch).expect("the header commit in the parent's batch");
+        assert!(
+            header_idx < parent_idx,
+            "the header was not applied by the parent commit"
+        );
+        assert!(
+            books.staged.is_empty(),
+            "the header commit stayed staged: {:?}",
+            books.staged
+        );
+    }
+
+    #[test]
+    fn a_synchronized_chrome_commit_waits_for_the_parent_commit() {
+        // V9 protocol order: both chrome subsurfaces are synchronized exactly
+        // once at creation, and a header commit is cached, not applied, until
+        // the parent commits (the fake models wl_subsurface as mutter does).
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let parent = s.surface.id().protocol_id();
+        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+        let shadow = s.chrome.as_ref().unwrap().shadow_surface.id().protocol_id();
+        {
+            let books = bed.mutter.books();
+            for surface in [header, shadow] {
+                let e = books
+                    .subsurfaces
+                    .values()
+                    .find(|e| e.surface == surface)
+                    .unwrap_or_else(|| panic!("no subsurface for surface {surface}"));
+                assert!(e.sync, "surface {surface} is not synchronized");
+                assert_eq!(
+                    e.set_sync, 1,
+                    "surface {surface} asked set_sync {0} times",
+                    e.set_sync
+                );
+                assert_eq!(e.set_desync, 0, "surface {surface} asked set_desync");
+            }
+        }
+        // a header-only repaint: its commit only stages the state
+        bed.state
+            .windows
+            .get_mut(&w)
+            .unwrap()
+            .chrome
+            .as_mut()
+            .unwrap()
+            .dirty = true;
+        let before = bed.mutter.books().commits.len();
+        assert!(bed.state.paint_chrome(w), "the header paint was staged");
+        // send the chrome surfaces' own commits (they stage, not apply)
+        bed.wl.flush().unwrap();
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(
+                books.commits.len(),
+                before,
+                "a synchronized chrome state was applied without its parent"
+            );
+            assert!(
+                books.staged.iter().any(|c| c.surface == header),
+                "the header commit was not cached: {:?}",
+                books.staged
+            );
+            assert!(
+                !books.commits[before..].iter().any(|c| c.surface == header),
+                "the header state went out before the parent's commit"
+            );
+        }
+        // the parent's commit applies it, in the parent's batch and before
+        // the parent commit itself
+        bed.state.windows[&w].surface.commit();
+        bed.wl.flush().unwrap();
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        assert!(
+            books.staged.is_empty(),
+            "staged after the parent: {:?}",
+            books.staged
+        );
+        let parent_idx = books
+            .commits
+            .iter()
+            .rposition(|c| c.surface == parent)
+            .expect("the parent commit");
+        let batch = books.commits[parent_idx].batch;
+        let header_idx =
+            commit_at(&books, header, batch).expect("the header in the parent's batch");
+        assert!(
+            header_idx < parent_idx,
+            "the header applied after its parent"
+        );
+    }
+
+    #[test]
+    fn hide_destroys_the_toplevel_role_before_the_chrome() {
+        // V9: GNOME's close animation plays on the toplevel role; the header
+        // (and shadow) must still exist when the role is destroyed, and the
+        // wl_surfaces stay until that destruction is committed.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let role = match &s.role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            Role::Popup { popup, .. } => popup.id().protocol_id(),
+            Role::Screen { toplevel, .. } => toplevel.id().protocol_id(),
+        };
+        let parent = s.surface.id().protocol_id();
+        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+        let shadow = s.chrome.as_ref().unwrap().shadow_surface.id().protocol_id();
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.errors, Vec::<String>::new());
+        let at = |id: u32| {
+            books
+                .destroys
+                .iter()
+                .position(|d| *d == id)
+                .unwrap_or_else(|| panic!("{id} was not destroyed: {:?}", books.destroys))
+        };
+        let (role_at, parent_at, header_at, shadow_at) =
+            (at(role), at(parent), at(header), at(shadow));
+        assert!(
+            role_at < header_at,
+            "the header went before the toplevel role: {:?}",
+            books.destroys
+        );
+        assert!(
+            role_at < shadow_at,
+            "the shadow went before the toplevel role: {:?}",
+            books.destroys
+        );
+        assert!(
+            role_at < parent_at,
+            "the wl_surface went before the toplevel role: {:?}",
+            books.destroys
+        );
+        assert!(
+            parent_at > header_at && parent_at > shadow_at,
+            "the parent wl_surface went before its subsurfaces' surfaces: parent {parent}@{parent_at}, header {header}@{header_at}, shadow {shadow}@{shadow_at}, role {role}@{role_at}: {:?}",
+            books.destroys
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_header_overlaps_the_content_by_one_logical_row_at_125_percent() {
+        // V9: at 125 % the compositor samples the header/content boundary
+        // half a physical pixel off. The header gains one logical row, drawn
+        // in header pixels, so the wallpaper cannot bleed through the seam.
+        let Some(mut bed) = Bed::framed(true) else {
+            eprintln!("skipped: no Xvfb here or no painter");
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        set_monitor_scale(&mut bed, 1.25);
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+        let commit = buffer_commit(&bed, header);
+        let header_logical = s.frame.header + 1;
+        assert_eq!(
+            commit.destination,
+            Some((i32::from(s.width) / 2, header_logical)),
+            "the header's destination covers the overlap row"
+        );
+        assert_eq!(
+            commit.buffer,
+            Some((i32::from(s.width), header_logical * 2)),
+            "the overlap row is painted at S = 2"
+        );
+        // the last physical row (the overlap) is header pixels, not transparent
+        let c = s.chrome.as_ref().unwrap();
+        let b = c.buffers.as_ref().unwrap();
+        let id = commit.buffer_id.expect("a header buffer");
+        let i = (0..2)
+            .find(|&i| b.buffers[i].id().protocol_id() == id)
+            .expect("the attached header buffer's index");
+        // SAFETY: `map` is the mmap of `len` bytes made in `pixel_buffers`,
+        // and `i < 2`, so the slice is inside it
+        let px = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), b.capacity) };
+        let stride = usize::from(b.width) * 4;
+        let row = &px[(usize::from(b.height) - 1) * stride..][..stride];
+        assert!(
+            row.chunks_exact(4).all(|p| p[3] != 0),
+            "the overlap row is transparent (the wallpaper would show)"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     /// The newest commit of `surface` that attached a buffer.
     fn buffer_commit(bed: &Bed, surface: u32) -> Commit {
         bed.mutter

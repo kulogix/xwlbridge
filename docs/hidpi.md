@@ -23,7 +23,10 @@ the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
   depth-24 window that needs padding becomes ARGB8888 with an opaque region
   over the real content. The header and shadow subsurfaces follow the same
   rule (their buffers are X pixels at S and their destinations the logical
-  size; the shadow's ring is painted at S, not stretched from 1x). On a
+  size; the shadow's ring is painted at S, not stretched from 1x). At a
+  fractional scale the header is one logical pixel taller than its band,
+  overlapping the content's top row so the wallpaper cannot show through the
+  seam where the two edges meet between physical pixels. On a
   monitor whose scale is S the result is pixel-exact; on a lower-scale monitor
   of a mixed desktop it is downscaled and slightly soft, exactly as Xwayland
   shows an X client there.
