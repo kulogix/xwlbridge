@@ -40,6 +40,23 @@ impl State {
                     s.app_id = app_id;
                 }
             }
+            // A GApplication identity changed: GNOME Shell attributes the
+            // window by its application id, as on GNOME's own Xwayland
+            // (gtk_shell1.set_dbus_properties; only a change is sent).
+            Event::PropertyNotify(e)
+                if (e.atom == self.atoms.gtk_application_id
+                    || e.atom == self.atoms.gtk_unique_bus_name
+                    || e.atom == self.atoms.gtk_application_object_path
+                    || e.atom == self.atoms.gtk_window_object_path
+                    || e.atom == self.atoms.gtk_app_menu_object_path
+                    || e.atom == self.atoms.gtk_menubar_object_path)
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
+            {
+                self.gtk_sync(e.window, qh);
+            }
             Event::PropertyNotify(e)
                 if (e.atom == u32::from(AtomEnum::WM_NAME) || e.atom == self.atoms.net_wm_name)
                     && self.windows.contains_key(&e.window) =>

@@ -56,6 +56,9 @@ enum Kind {
     /// zwp_keyboard_shortcuts_inhibit_manager_v1 and its inhibitors.
     InhibitManager,
     Inhibitor,
+    /// gtk_shell1 and the gtk_surface1s it makes.
+    GtkShell,
+    GtkSurface,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
 }
@@ -152,6 +155,12 @@ pub(super) struct Books {
     pub app_ids: Vec<(u32, String)>,
     /// Every keyboard-shortcuts inhibitor made: its number to (surface, seat).
     pub inhibitors: HashMap<u32, (u32, u32)>,
+    /// Every gtk_shell1.get_gtk_surface: (gtk_surface1, wl_surface).
+    pub gtk_gets: Vec<(u32, u32)>,
+    /// Every gtk_surface1.set_dbus_properties: the six values in protocol order.
+    pub gtk_dbus: Vec<(u32, [Option<String>; 6])>,
+    /// Every gtk_surface1.release, by its number.
+    pub gtk_releases: Vec<u32>,
     /// Every `inhibit_shortcuts` request in protocol order (inhibitor, surface, seat).
     pub inhibits: Vec<(u32, u32, u32)>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
@@ -185,6 +194,10 @@ pub(super) struct Books {
     xdg_surface_of: HashMap<u32, u32>,
     /// Each live popup's xdg_surface, and its parent's.
     popup_parent: HashMap<u32, u32>,
+    /// Each live gtk_surface1's wl_surface.
+    gtk_surfaces: HashMap<u32, u32>,
+    /// gtk_surface1s released (a request on one is a protocol error).
+    dead_gtk: HashSet<u32>,
     /// Each role object's (xdg_toplevel, xdg_popup) xdg_surface.
     role_xdg: HashMap<u32, u32>,
     toplevels: HashMap<u32, Top>,
@@ -197,8 +210,9 @@ const GLOBALS: [(u32, &str, u32, Kind); 8] = [
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
     (4, "xdg_wm_base", 6, Kind::WmBase),
-    // mutter's: the bridge does not bind it, it only says that this is mutter
-    (5, "gtk_shell1", 6, Kind::Other),
+    // mutter's (methods.rs GtkShell): the bridge binds it for a shown
+    // GApplication's identity, and its presence says this is mutter
+    (5, "gtk_shell1", 6, Kind::GtkShell),
     (6, "wp_viewporter", 1, Kind::Viewporter),
     (7, "wl_seat", 5, Kind::Seat),
     (
@@ -385,6 +399,58 @@ impl Books {
                 // wl_seat.get_pointer/get_keyboard/get_touch
                 (_, Some(Kind::Seat), 0..=2) => {
                     self.objects.insert(arg(0), Kind::Other);
+                }
+                // gtk_shell1.get_gtk_surface(new_id, surface): mutter refuses
+                // a second gtk_surface1 for one wl_surface
+                (_, Some(Kind::GtkShell), 0) => {
+                    let (new, surface) = (arg(0), arg(1));
+                    if self.objects.get(&surface) != Some(&Kind::Surface) {
+                        self.errors.push(format!(
+                            "gtk_shell1: get_gtk_surface for wl_surface@{surface} which is gone"
+                        ));
+                    }
+                    if self.gtk_surfaces.values().any(|s| *s == surface) {
+                        self.errors.push(format!(
+                            "gtk_shell1: wl_surface@{surface} already has a gtk_surface1"
+                        ));
+                    }
+                    self.objects.insert(new, Kind::GtkSurface);
+                    self.gtk_surfaces.insert(new, surface);
+                    self.gtk_gets.push((new, surface));
+                }
+                (_, Some(Kind::GtkShell), _) => {}
+                // gtk_surface1.set_dbus_properties(application_id,
+                // app_menu_path, menubar_path, window_object_path,
+                // application_object_path, unique_bus_name)
+                (_, Some(Kind::GtkSurface), 0) => {
+                    let surface = self.gtk_surfaces.get(&id).copied().unwrap_or(0);
+                    if self.objects.get(&surface) != Some(&Kind::Surface) {
+                        self.errors.push(format!(
+                            "gtk_surface1@{id}: set_dbus_properties after wl_surface@{surface} was destroyed"
+                        ));
+                    }
+                    self.gtk_dbus.push((id, gtk_properties(data, at)));
+                }
+                // gtk_surface1.release (since 4), a destructor
+                (_, Some(Kind::GtkSurface), 5) => {
+                    let surface = self.gtk_surfaces.remove(&id).unwrap_or(0);
+                    if self.objects.get(&surface) != Some(&Kind::Surface) {
+                        self.errors.push(format!(
+                            "gtk_surface1@{id}: release after wl_surface@{surface} was destroyed"
+                        ));
+                    }
+                    self.gtk_releases.push(id);
+                    self.dead_gtk.insert(id);
+                    self.destroyed(id, &mut out);
+                }
+                // any other request of a gtk_surface1 whose wl_surface is gone
+                (_, Some(Kind::GtkSurface), _) => {
+                    let surface = self.gtk_surfaces.get(&id).copied().unwrap_or(0);
+                    if self.objects.get(&surface) != Some(&Kind::Surface) {
+                        self.errors.push(format!(
+                            "gtk_surface1@{id}: request after wl_surface@{surface} was destroyed"
+                        ));
+                    }
                 }
                 (_, Some(Kind::Compositor), 0) => {
                     let new = arg(0);
@@ -745,12 +811,36 @@ impl Books {
                     self.positioners.remove(&id);
                     self.destroyed(id, &mut out);
                 }
+                (_, _, _) if self.dead_gtk.contains(&id) => {
+                    self.errors
+                        .push(format!("gtk_surface1@{id}: request after release"));
+                }
                 _ => {}
             }
             at += size;
         }
         (at, out)
     }
+}
+
+/// The six nullable strings of `gtk_surface1.set_dbus_properties`, in the
+/// protocol's order, read at message offset `at`.
+fn gtk_properties(data: &[u8], at: usize) -> [Option<String>; 6] {
+    let word = |off: usize| u32::from_ne_bytes(data[off..off + 4].try_into().unwrap());
+    let mut off = at + 8;
+    let mut out = [None, None, None, None, None, None];
+    for slot in &mut out {
+        let len = word(off) as usize;
+        off += 4;
+        if len > 0 {
+            let end = off + len - 1;
+            if end <= data.len() {
+                *slot = Some(String::from_utf8_lossy(&data[off..end]).into_owned());
+            }
+            off += len.div_ceil(4) * 4;
+        }
+    }
+    out
 }
 
 /// The compositor end of a Wayland connection, on a thread of its own, acting as mutter as far as [`Books`] goes.
@@ -955,6 +1045,16 @@ impl Bed {
         }
         c.map_window(id).unwrap();
         id
+    }
+
+    /// Sets one of a window's text properties as GTK's GApplication support
+    /// does (`UTF8_STRING`).
+    pub(super) fn set_property(&self, w: Window, name: &[u8], value: &[u8]) {
+        let atom = self.atom(name);
+        let utf8 = self.atom(b"UTF8_STRING");
+        self.client
+            .change_property8(PropMode::REPLACE, w, atom, utf8, value)
+            .unwrap();
     }
 
     pub(super) fn atom(&self, name: &[u8]) -> u32 {
@@ -1300,6 +1400,134 @@ mod tests {
         );
         assert_eq!(books.errors.len(), 1, "{:?}", books.errors);
         assert!(books.errors[0].ends_with("already has a different role"));
+    }
+
+    /// A window of the client, created but not yet mapped, for properties
+    /// that must be there at map.
+    fn unmapped_window(bed: &Bed, (x, y, w, h): (i16, i16, u16, u16)) -> Window {
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                x,
+                y,
+                w,
+                h,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        id
+    }
+
+    const GTK_PROPS: [(&[u8], &[u8]); 6] = [
+        (b"_GTK_APPLICATION_ID", b"org.example.Probe"),
+        (b"_GTK_APP_MENU_OBJECT_PATH", b"/org/example/Probe/AppMenu"),
+        (b"_GTK_MENUBAR_OBJECT_PATH", b"/org/example/Probe/Menubar"),
+        (b"_GTK_WINDOW_OBJECT_PATH", b"/org/example/Probe/Window"),
+        (b"_GTK_APPLICATION_OBJECT_PATH", b"/org/example/Probe"),
+        (b"_GTK_UNIQUE_BUS_NAME", b":1.42"),
+    ];
+
+    #[test]
+    fn a_gtk_applications_identity_reaches_the_compositor_once() {
+        // A11: _GTK_APPLICATION_ID and its D-Bus paths go to GNOME Shell
+        // through gtk_surface1.set_dbus_properties, as mutter reads them from
+        // the X window on GNOME's own Xwayland
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        for (name, value) in GTK_PROPS {
+            bed.set_property(w, name, value);
+        }
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        assert_eq!(books.gtk_gets.len(), 1, "{:?}", books.errors);
+        assert_eq!(books.gtk_gets[0].1, surface);
+        assert_eq!(books.gtk_dbus.len(), 1);
+        assert_eq!(books.gtk_dbus[0].0, books.gtk_gets[0].0);
+        assert_eq!(
+            books.gtk_dbus[0].1,
+            [
+                Some("org.example.Probe".to_owned()),
+                Some("/org/example/Probe/AppMenu".to_owned()),
+                Some("/org/example/Probe/Menubar".to_owned()),
+                Some("/org/example/Probe/Window".to_owned()),
+                Some("/org/example/Probe".to_owned()),
+                Some(":1.42".to_owned()),
+            ]
+        );
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_without_a_gtk_identity_gets_no_gtk_surface() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w));
+        let books = bed.mutter.books();
+        assert!(books.gtk_gets.is_empty());
+        assert!(books.gtk_dbus.is_empty());
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_gtk_identity_set_after_map_is_sent_and_only_a_change_again() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        assert!(bed.mutter.books().gtk_gets.is_empty());
+        // the property is set after the map: the gtk_surface1 is made then
+        bed.set_property(w, b"_GTK_APPLICATION_ID", b"org.example.Probe");
+        bed.settle();
+        assert_eq!(bed.mutter.books().gtk_gets.len(), 1);
+        assert_eq!(bed.mutter.books().gtk_dbus.len(), 1);
+        assert_eq!(
+            bed.mutter.books().gtk_dbus[0].1[0].as_deref(),
+            Some("org.example.Probe")
+        );
+        // the same value again: a PropertyNotify but nothing is sent
+        bed.set_property(w, b"_GTK_APPLICATION_ID", b"org.example.Probe");
+        bed.settle();
+        assert_eq!(bed.mutter.books().gtk_dbus.len(), 1);
+        // a change is sent again through the same gtk_surface1
+        bed.set_property(w, b"_GTK_APPLICATION_ID", b"org.example.Other");
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.gtk_gets.len(), 1);
+        assert_eq!(books.gtk_dbus.len(), 2);
+        assert_eq!(books.gtk_dbus[1].0, books.gtk_dbus[0].0);
+        assert_eq!(books.gtk_dbus[1].1[0].as_deref(), Some("org.example.Other"));
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_gtk_surface_is_released_before_its_wl_surface_is_destroyed() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.set_property(w, b"_GTK_APPLICATION_ID", b"org.example.Probe");
+        bed.settle();
+        let (gtk, surface) = {
+            let books = bed.mutter.books();
+            assert_eq!(books.gtk_gets.len(), 1);
+            books.gtk_gets[0]
+        };
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w));
+        let books = bed.mutter.books();
+        assert_eq!(books.gtk_releases, [gtk]);
+        let at = |n| books.destroys.iter().position(|d| *d == n);
+        assert!(at(gtk).is_some(), "the gtk_surface1 was released");
+        assert!(at(surface).is_some(), "the wl_surface was destroyed");
+        assert!(at(gtk) < at(surface), "{:?}", books.destroys);
+        assert_eq!(books.errors, Vec::<String>::new());
     }
 
     #[test]

@@ -105,6 +105,8 @@ mod gsettings;
 mod idle;
 // shown windows' app identity, as GNOME Shell matches WM_CLASS (reverse.rs)
 mod identity;
+// a shown GApplication's _GTK_* identity through gtk_shell1 (reverse.rs)
+pub(crate) mod gtkshell;
 mod motion;
 mod record;
 mod reverse;
