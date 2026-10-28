@@ -594,14 +594,39 @@ mod tests {
         (r, answer)
     }
 
-    /// Pumps as the event loop does (which polls the pipe, so the sleep here
-    /// stands in for waiting on it) until the transfer ends.
+    /// Pumps as the event loop does until the transfer ends, waiting on the
+    /// pipe rather than on wall-clock steps: a loaded host may deschedule the
+    /// writer for a while, but a correct transfer still completes as soon as
+    /// it runs. The deadline only turns a hung transfer into a failure.
     fn until_done(r: &mut PendingReceive) -> ReadEnd {
+        let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             if let Some(end) = r.pump(Instant::now()) {
                 return end;
             }
-            std::thread::sleep(Duration::from_millis(5));
+            let now = Instant::now();
+            let Some(left) = deadline.checked_duration_since(now) else {
+                panic!("the transfer did not end within ten seconds");
+            };
+            let mut pfd = libc::pollfd {
+                fd: r.fd.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: a valid pollfd array of length one, valid for the call
+            let n = unsafe {
+                libc::poll(
+                    &mut pfd,
+                    1,
+                    left.as_millis().min(i32::MAX as u128) as libc::c_int,
+                )
+            };
+            if n < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                panic!(
+                    "polling the transfer failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
         }
     }
 
@@ -620,13 +645,15 @@ mod tests {
     #[test]
     fn reads_until_the_writer_closes() {
         let (rx, mut tx) = std::io::pipe().unwrap();
-        std::thread::spawn(move || {
-            tx.write_all(b"hello ").unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-            tx.write_all(b"world").unwrap();
-            // dropping tx is the EOF
-        });
         let (mut r, answer) = receiving(rx, SHORT, LONG, usize::MAX);
+        let at = Instant::now();
+        tx.write_all(b"hello ").unwrap();
+        assert_eq!(r.pump(at), None);
+        tx.write_all(b"world").unwrap();
+        assert_eq!(r.pump(at), None);
+        // dropping tx is the EOF; wait for it rather than count steps, so a
+        // loaded host cannot make a correct transfer look unfinished
+        drop(tx);
         assert_eq!(until_done(&mut r), ReadEnd::Eof);
         assert_eq!(r.buf, b"hello world");
         // and the requestor gets it, without ever having waited on a thread
@@ -641,14 +668,14 @@ mod tests {
     fn gives_up_on_a_source_that_never_writes() {
         // the writer stays open for the whole test, as a wedged app's would
         let (rx, _tx) = std::io::pipe().unwrap();
-        let t0 = Instant::now();
         let (mut r, answer) = receiving(rx, SHORT, LONG, usize::MAX);
-        assert_eq!(until_done(&mut r), ReadEnd::Stalled);
-        assert!(
-            t0.elapsed() >= SHORT,
-            "gave up too early: {:?}",
-            t0.elapsed()
+        let due = r.progress_at + SHORT;
+        assert_eq!(
+            r.pump(due - Duration::from_millis(1)),
+            None,
+            "gave up too early"
         );
+        assert_eq!(r.pump(due), Some(ReadEnd::Stalled));
         // a refusal, not an empty paste, and the requestor is told at once
         r.finish(ReadEnd::Stalled, &clipboard_offering());
         assert_eq!(answer.lock().unwrap().as_ref(), Some(&None));
@@ -657,40 +684,38 @@ mod tests {
     #[test]
     fn gives_up_on_a_source_that_stops_partway() {
         let (rx, mut tx) = std::io::pipe().unwrap();
-        let held = std::thread::spawn(move || {
-            tx.write_all(b"half a value").unwrap();
-            std::thread::sleep(Duration::from_secs(3)); // and then nothing
-            drop(tx);
-        });
+        tx.write_all(b"half a value").unwrap();
         let (mut r, answer) = receiving(rx, SHORT, LONG, usize::MAX);
-        assert_eq!(until_done(&mut r), ReadEnd::Stalled);
+        // read what the wedged app wrote, then wait out the idle budget
+        let at = r.progress_at + Duration::from_millis(1);
+        assert_eq!(r.pump(at), None);
         assert_eq!(r.buf, b"half a value", "what arrived is still here");
+        assert_eq!(r.pump(at + SHORT), Some(ReadEnd::Stalled));
         r.finish(ReadEnd::Stalled, &clipboard_offering());
         assert_eq!(
             answer.lock().unwrap().as_ref(),
             Some(&None),
             "half a value is worse than none: the client cannot tell"
         );
-        let _ = held.join();
     }
 
     #[test]
     fn the_idle_budget_restarts_on_every_chunk() {
         // each write lands well inside SHORT, but the whole transfer takes
-        // longer than it: a slow-but-progressing source must not be cut off
+        // longer than it: a slow-but-progressing source must not be cut off.
+        // The chunks and the clock are the test's, not the host's.
         let (rx, mut tx) = std::io::pipe().unwrap();
-        std::thread::spawn(move || {
-            for _ in 0..6 {
-                std::thread::sleep(Duration::from_millis(50));
-                tx.write_all(b"x").unwrap();
-            }
-        });
         let (mut r, _a) = receiving(rx, SHORT, LONG, usize::MAX);
-        assert_eq!(
-            until_done(&mut r),
-            ReadEnd::Eof,
-            "a progressing transfer was cut short"
-        );
+        // the transfer's own clock, so no gap before it started can skew the
+        // budgets the test moves by hand
+        let mut at = r.since;
+        for _ in 0..6 {
+            at += Duration::from_millis(100);
+            tx.write_all(b"x").unwrap();
+            assert_eq!(r.pump(at), None, "a progressing transfer was cut short");
+        }
+        drop(tx);
+        assert_eq!(r.pump(at + Duration::from_millis(100)), Some(ReadEnd::Eof));
         assert_eq!(r.buf, b"xxxxxx");
     }
 
@@ -698,36 +723,29 @@ mod tests {
     fn the_total_budget_does_not() {
         // a trickle that never stalls still ends when the total runs out
         let (rx, mut tx) = std::io::pipe().unwrap();
-        let held = std::thread::spawn(move || {
-            for _ in 0..40 {
-                std::thread::sleep(Duration::from_millis(50));
-                if tx.write_all(b"x").is_err() {
-                    break;
-                }
-            }
-        });
-        let t0 = Instant::now();
         let (mut r, _a) = receiving(rx, SHORT, Duration::from_millis(400), usize::MAX);
-        assert_eq!(until_done(&mut r), ReadEnd::TooSlow);
-        assert!(
-            t0.elapsed() < Duration::from_secs(2),
-            "took {:?}",
-            t0.elapsed()
-        );
-        drop(r);
-        let _ = held.join();
+        let mut at = r.since;
+        let mut end = None;
+        for _ in 0..12 {
+            at += Duration::from_millis(50);
+            tx.write_all(b"x").unwrap();
+            if let Some(e) = r.pump(at) {
+                end = Some(e);
+                break;
+            }
+        }
+        assert_eq!(end, Some(ReadEnd::TooSlow));
     }
 
     #[test]
     fn a_value_past_the_size_cap_is_refused() {
+        // Keep what is written below one page: a loaded host can shrink a
+        // fresh pipe to a single page, and writing more than it holds before
+        // reading would block this test forever instead of exercising the cap.
         let (rx, mut tx) = std::io::pipe().unwrap();
-        let held = std::thread::spawn(move || {
-            let _ = tx.write_all(&[b'x'; 20_000]);
-        });
-        let (mut r, _a) = receiving(rx, SHORT, LONG, 10_000);
-        assert_eq!(until_done(&mut r), ReadEnd::TooBig);
-        drop(r);
-        let _ = held.join();
+        tx.write_all(&[b'x'; 2_000]).unwrap();
+        let (mut r, _a) = receiving(rx, SHORT, LONG, 1_000);
+        assert_eq!(r.pump(r.progress_at), Some(ReadEnd::TooBig));
     }
 
     #[test]
