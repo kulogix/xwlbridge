@@ -265,7 +265,7 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "xeyes raises itself without input: X goes back" "$(xorder)" "xeyes xlogo"
   check "... and it demands attention instead" "$(desk xeyes attention)" True
   X raise $E; sleep 0.3; X raise $E; sleep 1
-  check "repeats within 3 s are ignored" "$(grep -c 'raises itself again: ignored' "$OUT/bridge.log")" 2
+  check "repeats within 3 s are ignored" "$(grep -c 'raises itself: refused again, ignored' "$OUT/bridge.log")" 2
   X above $E; sleep 1
   check "_NET_WM_STATE_ABOVE: above on the desktop" "$(desk xeyes above)" True
   check "_NET_WM_STATE_ABOVE: X's stacking follows" "$(xorder)" "xlogo xeyes"
