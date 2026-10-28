@@ -56,8 +56,21 @@ enum Kind {
     /// zwp_keyboard_shortcuts_inhibit_manager_v1 and its inhibitors.
     InhibitManager,
     Inhibitor,
+    /// zwp_pointer_constraints_v1 and the pointers it makes.
+    Constraints,
+    Confined,
+    Locked,
     /// Bound or made, and nothing the fake looks at (wl_subsurface, ...).
     Other,
+}
+
+/// A `zwp_confined_pointer_v1` request as the fake mutter saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Confinement {
+    pub id: u32,
+    pub surface: u32,
+    pub region: Option<RegionRects>,
+    pub lifetime: u32,
 }
 
 /// A buffer commit as the fake mutter saw it: the surface, the attached
@@ -152,6 +165,10 @@ pub(super) struct Books {
     pub inhibitors: HashMap<u32, (u32, u32)>,
     /// Every `inhibit_shortcuts` request in protocol order (inhibitor, surface, seat).
     pub inhibits: Vec<(u32, u32, u32)>,
+    /// Every `confine_pointer` request in protocol order.
+    pub confines: Vec<Confinement>,
+    /// The live `zwp_confined_pointer_v1` objects.
+    pub confined: HashSet<u32>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
     /// Every live wl_shm_pool's current size in bytes.
@@ -190,7 +207,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 8] = [
+const GLOBALS: [(u32, &str, u32, Kind); 9] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -205,6 +222,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 8] = [
         1,
         Kind::InhibitManager,
     ),
+    (9, "zwp_pointer_constraints_v1", 1, Kind::Constraints),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -705,6 +723,39 @@ impl Books {
                     self.inhibitors.remove(&id);
                     self.destroyed(id, &mut out);
                 }
+                // zwp_pointer_constraints_v1: lock_pointer, confine_pointer
+                (_, Some(Kind::Constraints), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Constraints), 1) => {
+                    self.objects.insert(arg(0), Kind::Locked);
+                }
+                (_, Some(Kind::Constraints), 2) => {
+                    let (new, surface, region) = (arg(0), arg(1), arg(3));
+                    if !self
+                        .objects
+                        .get(&surface)
+                        .is_some_and(|k| *k == Kind::Surface)
+                    {
+                        self.errors
+                            .push(format!("confine_pointer on destroyed wl_surface@{surface}"));
+                    }
+                    let rects = (region != 0)
+                        .then(|| self.regions.get(&region).cloned().unwrap_or_default());
+                    self.confines.push(Confinement {
+                        id: new,
+                        surface,
+                        region: rects,
+                        lifetime: arg(4),
+                    });
+                    self.confined.insert(new);
+                    self.objects.insert(new, Kind::Confined);
+                }
+                (_, Some(Kind::Confined), 0) => {
+                    self.confined.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Confined), 1) => {}
+                (_, Some(Kind::Locked), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Locked), 1) => {}
                 (_, Some(Kind::Region), 1) => {
                     self.regions.entry(id).or_default().push((
                         arg(0) as i32,
@@ -733,7 +784,12 @@ impl Books {
                     self.positioners.remove(&id);
                     self.destroyed(id, &mut out);
                 }
-                _ => {}
+                _ => {
+                    if id != 1 && !self.objects.contains_key(&id) {
+                        self.errors
+                            .push(format!("request {opcode} on destroyed object @{id}"));
+                    }
+                }
             }
             at += size;
         }

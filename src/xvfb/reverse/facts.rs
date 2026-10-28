@@ -23,6 +23,7 @@ impl State {
                     // what came before is unknown: no grab of that time is
                     // still inhibited on the strength of it
                     self.keyboard_grabs_clear("RECORD started following the clients");
+                    self.confine_grabs_clear("RECORD started following the clients");
                 }
                 Notice::Stopped => {
                     crate::vlog!(
@@ -32,6 +33,7 @@ impl State {
                     // inhibitor holding the desktop awake for ever
                     idle::clear();
                     self.keyboard_grabs_clear("RECORD stopped following the clients");
+                    self.confine_grabs_clear("RECORD stopped following the clients");
                 }
                 Notice::Lost(n) => crate::warning!(
                     "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
@@ -47,6 +49,7 @@ impl State {
                         _ => {}
                     }
                     self.keyboard_grab_fact(&f);
+                    self.confine_grab_fact(&f);
                 }
             }
         }

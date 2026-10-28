@@ -119,6 +119,8 @@ mod commithold;
 mod cursorimg;
 // what clients ask of the window manager (RECORD's facts),
 mod facts;
+// an X client's confining pointer grab on the desktop's pointer,
+mod confine;
 // a framed window's header and drop shadow, their buffers and their paints,
 mod frame;
 // keyboard grabs by mutter's policy (the rules, _XWAYLAND_MAY_GRAB_KEYBOARD),
@@ -2574,6 +2576,10 @@ struct State {
         Option<zwp_keyboard_shortcuts_inhibit_manager_v1::ZwpKeyboardShortcutsInhibitManagerV1>,
     /// The active keyboard grabs of the X clients, one per client (`grabs`).
     keyboard_grabs: grabs::KeyboardGrabs,
+    /// The active confining pointer grabs, one per client (`confine`).
+    confines: confine::Confines,
+    /// The pointer confinement in force (`confine`).
+    confined: Option<confine::Confined>,
     /// The master keyboards, from one XIQueryDevice (`grabs`); None: not asked.
     master_keyboards: Option<std::collections::HashSet<u16>>,
     /// Warned that the compositor has no keyboard-shortcuts-inhibit manager.
@@ -2950,6 +2956,8 @@ fn new_state(
         dialogs: None,
         shortcuts_manager: None,
         keyboard_grabs: grabs::KeyboardGrabs::default(),
+        confines: confine::Confines::default(),
+        confined: None,
         master_keyboards: None,
         shortcuts_missing_logged: false,
         tags: None,
@@ -4983,6 +4991,7 @@ impl State {
     /// `hide`'s work for `w` and the popups on it; the popups to show again.
     fn hide_one(&mut self, w: Window, qh: &QueueHandle<State>) -> Vec<Window> {
         self.keyboard_grab_window_gone(w);
+        self.confine_window_hiding(w);
         if self.screen_mode() {
             self.remove_member(w);
             return Vec::new();
@@ -5065,6 +5074,7 @@ impl State {
             self.release_keys();
             self.keyboard_on = None;
         }
+        self.update_confine();
         if let Some(p) = revert
             && self.state_synced_toplevel(p)
             && let Some(sync) = self.sync.as_mut()
@@ -5146,16 +5156,20 @@ impl State {
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
                 self.hide(e.window, qh);
+                self.confine_window_gone(e.window);
                 if withdrawn {
                     withdraw(&self.x, e.window, &self.atoms);
                 }
             }
+            // a confine window we watch ourselves (not a child of the root)
+            Event::UnmapNotify(e) => self.confine_window_gone(e.window),
             Event::DestroyNotify(e) => {
                 self.dismissed.retain(|d| *d != e.window);
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
                     super::destroy_damage(&self.x, a.object);
                 }
-                self.hide(e.window, qh)
+                self.hide(e.window, qh);
+                self.confine_window_gone(e.window);
             }
             Event::ReparentNotify(e) if e.parent != self.root => {
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
@@ -5312,7 +5326,10 @@ impl State {
                 if restacked {
                     self.publish_client_list();
                 }
+                self.confine_configured(e.window);
             }
+            // a configure of a confine window we watch ourselves
+            Event::ConfigureNotify(e) => self.confine_configured(e.window),
             Event::CirculateNotify(_) => {
                 if let Some(c) = self.canvas.as_mut() {
                     c.restacked = true;
@@ -6944,6 +6961,7 @@ impl State {
             grab,
             rest: (0.0, 0.0),
         });
+        self.update_confine();
     }
 
     /// Whether the held pointer lock ends now: the cursor is visible again,
@@ -6983,6 +7001,7 @@ impl State {
         l.locked.destroy();
         l.relative.destroy();
         crate::log!("-showwindows: pointer lock on {:#x} released", l.window);
+        self.update_confine();
     }
 
     fn relative_motion(&mut self, dx: f64, dy: f64) {
@@ -7283,6 +7302,7 @@ impl State {
             });
             self.commit_cursor();
         }
+        self.update_confine();
         if blank && self.lock.is_none() {
             // a warp while blank locks (see motion); so does a client's
             // confining pointer grab (relative mode), checked here and on
