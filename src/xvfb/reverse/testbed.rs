@@ -455,7 +455,8 @@ impl Books {
                 // xdg_activation_v1.activate(token, surface)
                 (_, Some(Kind::Activation), 2) => {
                     let (token, after) = read_string(data, at + 8);
-                    let surface = word(at + after);
+                    // `after` is already an offset into `data`
+                    let surface = word(after);
                     match self.issued_tokens.get(&token).copied() {
                         Some((_, true)) => self
                             .errors
