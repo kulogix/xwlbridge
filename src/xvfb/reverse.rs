@@ -86,8 +86,8 @@ use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, CONFIGURE_NOTIFY_EVENT, ClientMessageEvent, ConfigureNotifyEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode, StackMode, Window,
-    WindowClass,
+    ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, SelectionRequestEvent, StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{Event, composite, damage, shape as xshape, shm, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -824,6 +824,19 @@ fn monotonic_ms() -> Option<u32> {
         return None;
     }
     Some((ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) as u32)
+}
+
+/// CLOCK_MONOTONIC in milliseconds, absolute: the drag machines' clock.
+fn monotonic_millis() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return 0;
+    }
+    (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
 }
 
 /// Keep the pointer mapping stable while the compositor owns a client drag.
@@ -2770,12 +2783,20 @@ struct State {
     /// foundation only, no drag is accepted, no source made).
     data_device_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
-    /// Every wl_data_offer's lifecycle (`dnd::offer`), and the objects behind
-    /// it. The current drag offer is the one an enter named (selection offers
-    /// are destroyed at once: the clipboard relay owns it).
-    dnd_offers: super::dnd::offer::Offers,
+    /// The drag-and-drop machines (`dnd`): every offer, the Wayland -> X
+    /// drags from D, and the X -> Wayland ones from P (unwired for now).
+    dnd: super::dnd::Dnd,
+    /// The atoms XDND uses, and the bridge's XDND source window D (InputOnly,
+    /// never mapped).
+    dnd_atoms: super::dnd::codec::Atoms,
+    dnd_window: Window,
+    /// When D took XdndSelection, from its XFixes owner notify (the time a
+    /// conversion or drop names).
+    dnd_owned_at: u32,
+    /// The objects behind the offers the compositor gave us.
     dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
-    dnd_drag: Option<super::dnd::OfferId>,
+    /// The surface the current drag's `enter` named.
+    dnd_surface: Option<wl_surface::WlSurface>,
     /// The tablet tool in proximity of a shown window (one at a time drives
     /// the pointer): its id and window, the buttons it holds (BTN_* codes),
     /// and its frame's motion and presses so far.
@@ -2976,6 +2997,39 @@ fn new_state(
         net_wm_user_time: atom(b"_NET_WM_USER_TIME")?,
     };
 
+    // The drag-and-drop source window D: InputOnly, override-redirect, never
+    // mapped (only ClientMessages and XdndSelection ownership reach it).
+    let mut dnd_names = [0u32; 15];
+    for (name, value) in super::dnd::codec::Atoms::NAMES
+        .iter()
+        .zip(dnd_names.iter_mut())
+    {
+        *value = atom(name.as_bytes())?;
+    }
+    let dnd_atoms = super::dnd::codec::Atoms::from_interned(dnd_names);
+    let dnd_window = x.generate_id()?;
+    x.create_window(
+        x11rb::COPY_DEPTH_FROM_PARENT,
+        dnd_window,
+        root,
+        -1,
+        -1,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &x11rb::protocol::xproto::CreateWindowAux::new().override_redirect(1),
+    )?;
+    // Owner changes of XdndSelection, the drags' and the X sources' hand-offs
+    x.xfixes_select_selection_input(
+        dnd_window,
+        dnd_atoms.selection,
+        xfixes::SelectionEventMask::SET_SELECTION_OWNER
+            | xfixes::SelectionEventMask::SELECTION_WINDOW_DESTROY
+            | xfixes::SelectionEventMask::SELECTION_CLIENT_CLOSE,
+    )?;
+
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
     let keymaps = keymap::Keymaps::new(&x, xauthority);
     Ok(State {
@@ -3084,9 +3138,12 @@ fn new_state(
         tablet_seat: None,
         data_device_manager: None,
         data_device: None,
-        dnd_offers: super::dnd::offer::Offers::default(),
+        dnd: super::dnd::Dnd::new(dnd_window, false),
+        dnd_atoms,
+        dnd_window,
+        dnd_owned_at: 0,
         dnd_offer_objects: HashMap::new(),
-        dnd_drag: None,
+        dnd_surface: None,
         tool_on: None,
         tool_buttons: Vec::new(),
         tool_motion: None,
@@ -3327,6 +3384,7 @@ fn run(
         }
         // the X sizes the first configures asked for are known now
         state.first_frames_sized();
+        state.dnd_tick();
         if state.sync.is_some() {
             state.sync_poll();
         }
@@ -3377,12 +3435,18 @@ fn run(
                 revents: 0,
             },
         ];
-        let timeout = state
+        let mut timeout = state
             .sync_timeout_ms()
             .into_iter()
             .chain(state.commit_timeout_ms())
             .min()
             .unwrap_or(1000);
+        if let Some(deadline) = state.dnd.deadline() {
+            let wait = deadline
+                .saturating_sub(monotonic_millis())
+                .min(u64::try_from(timeout.max(0)).unwrap_or(1000));
+            timeout = i32::try_from(wait).unwrap_or(0);
+        }
         let n = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout) };
         facts_due = n > 0 && pfds[4].revents != 0;
         if n > 0 && pfds[1].revents != 0 {
@@ -3964,7 +4028,7 @@ impl State {
 
     /// Shows `w` if it is a mapped top-level InputOutput window.
     fn consider(&mut self, w: Window, qh: &QueueHandle<State>) {
-        if self.windows.contains_key(&w) || w == self.root {
+        if self.windows.contains_key(&w) || w == self.root || self.bridge_window(w) {
             return;
         }
         if self.tray_icon(w) {
@@ -5060,6 +5124,10 @@ impl State {
 
     /// `hide`'s work for `w` and the popups on it; the popups to show again.
     fn hide_one(&mut self, w: Window, qh: &QueueHandle<State>) -> Vec<Window> {
+        // before its surfaces are destroyed: the compositor's leave of one
+        // under a drag must not destroy the offer (the dnd machines' contract)
+        let gone = self.dnd.window_gone(w, monotonic_millis());
+        self.dnd_apply(gone);
         self.keyboard_grab_window_gone(w);
         if self.screen_mode() {
             self.remove_member(w);
@@ -5171,11 +5239,7 @@ impl State {
             }
             // A window of the bridge's own (a restarted agent's clipboard
             // window): its connection keeps its devices
-            Event::CreateNotify(e)
-                if e.parent == self.root
-                    && !e.override_redirect
-                    && self.bridge_window(e.window) =>
-            {
+            Event::CreateNotify(e) if e.parent == self.root && self.bridge_window(e.window) => {
                 crate::vlog!(
                     "-showwindows: {:#x} is the bridge's own window (X client {:#x}): not adopted",
                     e.window,
@@ -5467,8 +5531,26 @@ impl State {
             Event::ClientMessage(e) if e.type_ == self.atoms.xwayland_may_grab_keyboard => {
                 self.may_grab_message(&e)
             }
+            // the X target's answer to a Wayland drag (to D)
+            Event::ClientMessage(e) if e.window == self.dnd_window => self.dnd_client_message(e),
             // a client asking the window manager (EWMH / ICCCM requests to the root)
             Event::ClientMessage(e) if e.format == 32 => self.client_message(e),
+            // XdndSelection's owner changed: an X source took it from D
+            Event::XfixesSelectionNotify(e) if e.selection == self.dnd_atoms.selection => {
+                self.dnd_owned_at = if e.owner == self.dnd_window {
+                    e.selection_timestamp
+                } else {
+                    0
+                };
+                let owner = (e.owner != x11rb::NONE).then_some(e.owner);
+                let cmds = self.dnd.selection_owner(owner, None);
+                self.dnd_apply(cmds);
+            }
+            Event::SelectionRequest(e) if e.owner == self.dnd_window => {
+                if e.selection == self.dnd_atoms.selection {
+                    self.dnd_selection_request(e);
+                }
+            }
             Event::XfixesCursorNotify(_) => self.update_cursor(),
             Event::Error(e) => {
                 #[cfg(test)]
@@ -10287,25 +10369,390 @@ impl State {
         crate::vlog!("dnd: data device bound");
     }
 
-    /// Applies the offer commands the data-device events leave: DND-0 only
-    /// ever destroys.
+    /// A property of `w` as its reply has it: (type, format, 32-bit items).
+    fn dnd_prop(&self, w: Window, property: u32, ty: u32, len: u32) -> Option<(u32, u8, Vec<u32>)> {
+        let r = self
+            .x
+            .get_property(false, w, property, ty, 0, len)
+            .ok()?
+            .reply()
+            .ok()?;
+        Some((r.type_, r.format, r.value32()?.collect()))
+    }
+
+    /// The XDND target a shown window is: its `XdndProxy` when it is valid
+    /// (XDND's rule), its `XdndAware` version (3 or later).
+    fn dnd_target(&self, w: Window) -> Option<super::dnd::XTarget> {
+        use super::dnd::codec;
+        let window_type = u32::from(AtomEnum::WINDOW);
+        let atom_type = u32::from(AtomEnum::ATOM);
+        let proxy = self
+            .dnd_prop(w, self.dnd_atoms.proxy, window_type, 1)
+            .and_then(|(t, f, v)| codec::window_prop(t, f, &v));
+        let proxy_of_proxy = proxy.and_then(|p| {
+            self.dnd_prop(p, self.dnd_atoms.proxy, window_type, 1)
+                .and_then(|(t, f, v)| codec::window_prop(t, f, &v))
+        });
+        super::dnd::XTarget::read(w, proxy, proxy_of_proxy, |dest| {
+            self.dnd_prop(dest, self.dnd_atoms.aware, atom_type, 1)
+                .and_then(|(t, f, v)| codec::aware(t, f, &v))
+        })
+    }
+
+    /// Whether a shown window is still tracked (a destroyed surface's enter
+    /// is then no drop target).
+    fn dnd_shown(&self, w: Window) -> bool {
+        if self.screen_mode() {
+            self.canvas
+                .as_ref()
+                .is_some_and(|c| c.members.contains_key(&w))
+        } else {
+            self.windows.contains_key(&w)
+        }
+    }
+
+    /// Applies the machines' commands, in order.
+    #[allow(clippy::disallowed_methods)] // the guarded sender (wire::text)
     fn dnd_apply(&mut self, cmds: Vec<super::dnd::Cmd>) {
+        use super::dnd::Cmd;
+        use super::dnd::codec::Xdnd;
         for cmd in cmds {
-            if let super::dnd::Cmd::DestroyOffer { offer } = cmd
-                && let Some(object) = self.dnd_offer_objects.remove(&offer)
-            {
-                object.destroy();
+            match cmd {
+                Cmd::Accept {
+                    offer,
+                    serial,
+                    mime,
+                } => {
+                    if let Some(object) = self.dnd_offer_objects.get(&offer) {
+                        let mime = mime
+                            .as_deref()
+                            .map(|m| wire::text(m, wire::ACCEPT).to_owned());
+                        object.accept(serial, mime);
+                    }
+                }
+                Cmd::SetActions {
+                    offer,
+                    actions,
+                    preferred,
+                } => {
+                    if let Some(object) = self.dnd_offer_objects.get(&offer) {
+                        use wl_data_device_manager::DndAction;
+                        object.set_actions(
+                            DndAction::from_bits_retain(actions),
+                            DndAction::from_bits_retain(preferred),
+                        );
+                    }
+                }
+                Cmd::Finish { offer } => {
+                    if let Some(object) = self.dnd_offer_objects.get(&offer) {
+                        object.finish();
+                    }
+                }
+                Cmd::DestroyOffer { offer } => {
+                    if let Some(object) = self.dnd_offer_objects.remove(&offer) {
+                        object.destroy();
+                    }
+                }
+                Cmd::Receive {
+                    offer,
+                    mime,
+                    request,
+                } => {
+                    // D6 serves the data: until then no conversion is asked of
+                    // an offer (the conversion requests are refused instead)
+                    crate::warning!(
+                        "dnd: offer {} asked for {mime} (conversion {request}) before the data path exists",
+                        offer.0
+                    );
+                }
+                Cmd::OwnSelection => {
+                    if let Err(e) = self.x.set_selection_owner(
+                        self.dnd_window,
+                        self.dnd_atoms.selection,
+                        x11rb::CURRENT_TIME,
+                    ) {
+                        crate::warning!("dnd: can't take XdndSelection: {e}");
+                    }
+                }
+                Cmd::SendEnter { to, types } => self.dnd_send_enter(to, &types),
+                Cmd::SendPosition {
+                    to,
+                    root,
+                    time,
+                    action,
+                } => self.dnd_send(
+                    to.dest,
+                    Xdnd::Position {
+                        source: self.dnd_window,
+                        root,
+                        time,
+                        action,
+                    }
+                    .encode(&self.dnd_atoms, to.window, to.version),
+                ),
+                Cmd::SendLeave { to } => self.dnd_send(
+                    to.dest,
+                    Xdnd::Leave {
+                        source: self.dnd_window,
+                    }
+                    .encode(&self.dnd_atoms, to.window, to.version),
+                ),
+                Cmd::SendDrop { to, time } => self.dnd_send(
+                    to.dest,
+                    Xdnd::Drop {
+                        source: self.dnd_window,
+                        time,
+                    }
+                    .encode(&self.dnd_atoms, to.window, to.version),
+                ),
+                Cmd::RaiseWindow { window } => self.dnd_raise(window),
+                Cmd::MovePointer { root } => {
+                    let _ = xtest::fake_input(
+                        &self.x,
+                        MOTION_NOTIFY,
+                        0,
+                        0,
+                        self.root,
+                        root.0,
+                        root.1,
+                        0,
+                    );
+                    let _ = self.x.flush();
+                }
+                Cmd::NudgePointer => {
+                    if let Some((x, y)) = self.last_pos.or_else(|| self.query_pointer()) {
+                        let x2 = if x + 1 < self.screen.0 as i16 {
+                            x + 1
+                        } else {
+                            x - 1
+                        };
+                        let _ =
+                            xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x2, y, 0);
+                        let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+                        let _ = self.x.flush();
+                    }
+                }
+                Cmd::ReleaseButtons => self.release_buttons(),
+                // the X -> Wayland direction is a later task (D7)
+                other => crate::vlog!("dnd: command not wired yet: {other:?}"),
             }
         }
     }
 
-    fn dnd_destroy(&mut self, offer: super::dnd::OfferId) {
-        let mut out = Vec::new();
-        self.dnd_offers.destroy(offer, &mut out);
-        self.dnd_apply(out);
+    /// Sends an encoded XDND message to `dest` (the target or its proxy).
+    fn dnd_send(&self, dest: Window, m: super::dnd::codec::Message) {
+        let ev = ClientMessageEvent::new(32, m.window, m.type_, m.data);
+        if let Err(e) = self.x.send_event(false, dest, EventMask::NO_EVENT, ev) {
+            crate::vlog!("dnd: can't send an XDND message to {dest:#x}: {e}");
+        }
     }
 
-    /// The shown window a surface is, if any.
+    /// `XdndEnter` to `to`, with `XdndTypeList` on D when there are more than
+    /// three types (the target reads it, then the message).
+    fn dnd_send_enter(&self, to: super::dnd::XTarget, types: &[String]) {
+        use super::dnd::codec::Xdnd;
+        let mut atoms = Vec::with_capacity(types.len());
+        for name in types {
+            match self.x.intern_atom(false, name.as_bytes()) {
+                Ok(cookie) => match cookie.reply() {
+                    Ok(r) => atoms.push(r.atom),
+                    Err(e) => {
+                        crate::vlog!("dnd: can't intern type {name}: {e}");
+                        return;
+                    }
+                },
+                Err(e) => {
+                    crate::vlog!("dnd: can't intern type {name}: {e}");
+                    return;
+                }
+            }
+        }
+        let more = atoms.len() > 3;
+        if more
+            && let Err(e) = self.x.change_property32(
+                PropMode::REPLACE,
+                self.dnd_window,
+                self.dnd_atoms.type_list,
+                AtomEnum::ATOM,
+                &atoms,
+            )
+        {
+            crate::vlog!("dnd: can't set XdndTypeList: {e}");
+            return;
+        }
+        let inline = |i: usize| atoms.get(i).copied().unwrap_or(0);
+        let msg = Xdnd::Enter {
+            source: self.dnd_window,
+            version: to.version,
+            more_types: more,
+            types: [inline(0), inline(1), inline(2)],
+        };
+        self.dnd_send(to.dest, msg.encode(&self.dnd_atoms, to.window, to.version));
+    }
+
+    /// Raises `w` in X with the pointer-enter path's stack bookkeeping, so a
+    /// target that hit-tests the XdndPosition point finds itself.
+    fn dnd_raise(&mut self, w: Window) {
+        if w == self.root {
+            return;
+        }
+        if let Ok(c) = self
+            .x
+            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            && self.synced_toplevel(w)
+            && let Some(sync) = self.sync.as_mut()
+        {
+            sync.stack_echo.insert(w, c.sequence_number());
+        }
+        for p in self.popups.clone() {
+            if p != w {
+                let _ = self
+                    .x
+                    .configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            }
+        }
+    }
+
+    /// The engine's X server time for a drop: when D took XdndSelection (a
+    /// valid past time), or CurrentTime when the notify has not come yet.
+    fn dnd_x_time(&self) -> u32 {
+        self.dnd_owned_at
+    }
+
+    /// `wl_data_device.enter`: the surface's shown window, whether it is the
+    /// content, whether the bridge already destroyed it, and the root point.
+    fn dnd_enter(
+        &mut self,
+        serial: u32,
+        surface: &wl_surface::WlSurface,
+        x: f64,
+        y: f64,
+        offer: Option<super::dnd::OfferId>,
+    ) {
+        let window = self.surface_window(surface);
+        let content = surface.data::<Window>().is_some()
+            || matches!(surface.data::<Target>(), Some(Target::Content(_)));
+        let point = self.surface_point(surface, x, y);
+        let root = point
+            .and_then(|(w, (sx, sy))| self.to_desk(w, sx, sy))
+            .map(|p| selfdrag::root_position(p, self.screen, f64::from(self.scale())))
+            .unwrap_or((0, 0));
+        let destroyed = window.is_some_and(|w| !self.dnd_shown(w));
+        let target = if content && !destroyed {
+            window.and_then(|w| self.dnd_target(w))
+        } else {
+            None
+        };
+        let e = super::dnd::Enter {
+            serial,
+            offer,
+            window,
+            content,
+            destroyed,
+            root,
+            // a valid X server time for the first XdndPosition (the drop's
+            // too); 0 is CurrentTime until the ownership notify is in
+            time: self.dnd_x_time(),
+        };
+        let cmds = self.dnd.enter(e, monotonic_millis(), |_| target);
+        self.dnd_apply(cmds);
+        self.dnd_surface = Some(surface.clone());
+        match window {
+            Some(w) => crate::vlog!(
+                "dnd: drag entered window {w:#x} (content {content}, offer {})",
+                offer.map_or("none".to_owned(), |o| format!("{}", o.0))
+            ),
+            None => crate::vlog!("dnd: drag entered other surface with no offer"),
+        }
+    }
+
+    /// `wl_data_device.motion`: the surface-local point through the pointer
+    /// mapping.
+    fn dnd_motion(&mut self, x: f64, y: f64, _time: u32) {
+        let Some(surface) = self.dnd_surface.clone() else {
+            return;
+        };
+        let root = self
+            .surface_point(&surface, x, y)
+            .and_then(|(w, (sx, sy))| self.to_desk(w, sx, sy))
+            .map(|p| selfdrag::root_position(p, self.screen, f64::from(self.scale())))
+            .unwrap_or((0, 0));
+        // the XdndPosition time is an X server time, not the compositor's
+        let cmds = self.dnd.motion(root, self.dnd_x_time(), monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    fn dnd_leave(&mut self) {
+        self.dnd_surface = None;
+        let cmds = self.dnd.leave();
+        self.dnd_apply(cmds);
+        crate::vlog!("dnd: drag left");
+    }
+
+    fn dnd_drop(&mut self) {
+        self.dnd_surface = None;
+        let cmds = self.dnd.drop(self.dnd_x_time(), monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    /// An `XdndStatus` or `XdndFinished` ClientMessage to D.
+    fn dnd_client_message(&mut self, e: ClientMessageEvent) {
+        use super::dnd::codec::{Message, Xdnd};
+        let m = Message {
+            window: e.window,
+            type_: e.type_,
+            format: e.format,
+            data: e.data.as_data32(),
+        };
+        match Xdnd::decode(&self.dnd_atoms, &m) {
+            Some(Xdnd::Status {
+                target,
+                accept,
+                action,
+                ..
+            }) => {
+                let cmds = self.dnd.status(target, accept, action, monotonic_millis());
+                self.dnd_apply(cmds);
+            }
+            Some(Xdnd::Finished {
+                target,
+                accepted,
+                action,
+            }) => {
+                let cmds = self.dnd.finished(target, accepted, action);
+                self.dnd_apply(cmds);
+            }
+            _ => {}
+        }
+    }
+
+    /// A SelectionRequest on D's `XdndSelection`: refused with property None
+    /// (D6 serves the data).
+    fn dnd_selection_request(&self, e: SelectionRequestEvent) {
+        let ev = SelectionNotifyEvent {
+            response_type: SELECTION_NOTIFY_EVENT,
+            sequence: 0,
+            time: e.time,
+            requestor: e.requestor,
+            selection: e.selection,
+            target: e.target,
+            property: x11rb::NONE,
+        };
+        if let Err(err) = self
+            .x
+            .send_event(false, e.requestor, EventMask::NO_EVENT, ev)
+        {
+            crate::vlog!("dnd: can't refuse a conversion of XdndSelection: {err}");
+        }
+    }
+
+    /// The machines' timeouts at the loop's clock.
+    fn dnd_tick(&mut self) {
+        let cmds = self.dnd.tick(monotonic_millis());
+        self.dnd_apply(cmds);
+    }
+
+    /// The shipped window a surface is, if any.
     fn surface_window(&self, surface: &wl_surface::WlSurface) -> Option<Window> {
         if let Some(w) = surface.data::<Window>() {
             return Some(*w);
@@ -10329,73 +10776,29 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         match event {
             wl_data_device::Event::DataOffer { id } => {
                 let offer = super::dnd::OfferId(id.id().protocol_id());
-                state.dnd_offers.introduce(offer);
+                state.dnd.data_offer(offer);
                 state.dnd_offer_objects.insert(offer, id);
-                // an earlier offer no enter or selection named would leak
-                let mut out = Vec::new();
-                state.dnd_offers.destroy_new(Some(offer), &mut out);
-                state.dnd_apply(out);
             }
             wl_data_device::Event::Enter {
                 serial,
                 surface,
-                x: _,
-                y: _,
+                x,
+                y,
                 id,
             } => {
                 let offer = id.map(|o| super::dnd::OfferId(o.id().protocol_id()));
-                // an earlier drag's offer (no leave came) goes first
-                if state.dnd_drag != offer
-                    && let Some(old) = state.dnd_drag.take()
-                {
-                    state.dnd_destroy(old);
-                }
-                let Some(offer) = offer else {
-                    crate::vlog!("dnd: drag entered other surface with no offer");
-                    return;
-                };
-                if !state.dnd_offers.entered(offer, serial) {
-                    return;
-                }
-                state.dnd_drag = Some(offer);
-                let where_ = match state.surface_window(&surface) {
-                    Some(w) => format!("window {w:#x}"),
-                    None => "other surface".to_owned(),
-                };
-                let mimes = state
-                    .dnd_offers
-                    .get(offer)
-                    .map(|o| o.mimes.join(", "))
-                    .unwrap_or_default();
-                crate::vlog!("dnd: drag entered {where_} with types [{mimes}]");
+                state.dnd_enter(serial, &surface, x, y, offer);
             }
-            wl_data_device::Event::Leave => {
-                if let Some(offer) = state.dnd_drag.take() {
-                    state.dnd_destroy(offer);
-                }
-                // offers introduced but never named by an enter or selection
-                let mut out = Vec::new();
-                state.dnd_offers.destroy_new(None, &mut out);
-                state.dnd_apply(out);
-                crate::vlog!("dnd: drag left");
-            }
-            wl_data_device::Event::Motion { .. } => {}
-            wl_data_device::Event::Drop => {
-                // no accept was made: the drag is not taken; drop and leave
-                // may both come, and the offer is destroyed once
-                if let Some(offer) = state.dnd_drag.take() {
-                    state.dnd_destroy(offer);
-                }
-            }
-            wl_data_device::Event::Selection { id: Some(id) } => {
+            wl_data_device::Event::Leave => state.dnd_leave(),
+            wl_data_device::Event::Motion { time, x, y } => state.dnd_motion(x, y, time),
+            wl_data_device::Event::Drop => state.dnd_drop(),
+            wl_data_device::Event::Selection { id } => {
                 // the Xwayland clipboard relay owns the clipboard: selection
                 // offers are destroyed at once (CLP-5 may fall back to them)
-                let offer = super::dnd::OfferId(id.id().protocol_id());
-                let mut out = Vec::new();
-                state.dnd_offers.destroy(offer, &mut out);
-                state.dnd_apply(out);
+                let offer = id.map(|o| super::dnd::OfferId(o.id().protocol_id()));
+                let cmds = state.dnd.selection(offer);
+                state.dnd_apply(cmds);
             }
-            wl_data_device::Event::Selection { id: None } => {}
             _ => {}
         }
     }
@@ -10416,12 +10819,15 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
     ) {
         let id = super::dnd::OfferId(offer.id().protocol_id());
         match event {
-            wl_data_offer::Event::Offer { mime_type } => state.dnd_offers.mime(id, mime_type),
+            wl_data_offer::Event::Offer { mime_type } => state.dnd.offer_mime(id, mime_type),
             wl_data_offer::Event::SourceActions { source_actions } => {
-                state.dnd_offers.source_actions(id, source_actions.into())
+                state.dnd.offer_source_actions(id, source_actions.into())
             }
             wl_data_offer::Event::Action { dnd_action } => {
-                state.dnd_offers.action(id, dnd_action.into())
+                let cmds = state
+                    .dnd
+                    .offer_action(id, dnd_action.into(), monotonic_millis());
+                state.dnd_apply(cmds);
             }
             _ => {}
         }
@@ -10437,7 +10843,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
-        // no wl_data_source is made in DND-0 (a later task wires them)
+        // no wl_data_source is made in D5 (a later task wires them)
     }
 }
 
