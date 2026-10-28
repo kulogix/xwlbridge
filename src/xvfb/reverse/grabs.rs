@@ -2,12 +2,20 @@
 //! rules in force, the `_XWAYLAND_MAY_GRAB_KEYBOARD` announcements, and what
 //! an active grab of a shown window would be granted.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
+use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
+    zwp_keyboard_shortcuts_inhibit_manager_v1::{self, ZwpKeyboardShortcutsInhibitManagerV1},
+    zwp_keyboard_shortcuts_inhibitor_v1::{self, ZwpKeyboardShortcutsInhibitorV1},
+};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, Window};
 use x11rb::rust_connection::RustConnection;
 
 use super::super::grabpolicy::{self, Rules, Verdict, WmClass};
+use super::super::wmfacts::{Fact, What};
 use super::{Role, State};
 
 /// How much of WM_CLASS is read (mutter reads all of it; real ones are a few
@@ -263,6 +271,542 @@ pub(super) fn read_wm_class(x: &RustConnection, w: Window) -> WmClass {
         return WmClass::default();
     };
     WmClass::from_property(r.type_ == u32::from(AtomEnum::STRING), r.format, &r.value)
+}
+
+/// An X client's active keyboard grab, as its successful `GrabKeyboard` or
+/// `XIGrabDevice` declared it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct KeyboardGrab {
+    pub client: u32,
+    /// The grab window the request named.
+    pub window: Window,
+    /// The X request time (RECORD's FromClientTime).
+    pub time: u32,
+    /// The shown window whose surface holds the inhibitor: the grab window's
+    /// toplevel (a popup's parent), the client's focused or first toplevel
+    /// for a root grab, or the screen window with `-showscreen`. None while
+    /// no suitable surface is shown yet.
+    pub target: Option<Window>,
+    /// The user restored the desktop's shortcuts (the inhibitor's
+    /// `inactive`, Super+Escape): no inhibitor until a new grab.
+    pub restored: bool,
+}
+
+/// The active keyboard grabs, one per client (a later grab by the same client
+/// replaces the earlier one, as in X).
+#[derive(Clone, Debug, Default)]
+pub(super) struct KeyboardGrabs {
+    grabs: HashMap<u32, KeyboardGrab>,
+}
+
+impl KeyboardGrabs {
+    /// `grab` replaces the client's earlier one; the earlier one, if any.
+    fn start(&mut self, grab: KeyboardGrab) -> Option<KeyboardGrab> {
+        self.grabs.insert(grab.client, grab)
+    }
+
+    fn end(&mut self, client: u32) -> Option<KeyboardGrab> {
+        self.grabs.remove(&client)
+    }
+
+    /// The grabs whose grab window or target is `w`: X ends an active grab
+    /// when its window (or the toplevel the inhibitor is on) goes.
+    fn window_gone(&mut self, w: Window) -> Vec<KeyboardGrab> {
+        let clients: Vec<u32> = self
+            .grabs
+            .iter()
+            .filter(|(_, g)| g.window == w || g.target == Some(w))
+            .map(|(c, _)| *c)
+            .collect();
+        clients
+            .iter()
+            .filter_map(|c| self.grabs.remove(c))
+            .collect()
+    }
+
+    fn clear(&mut self) -> Vec<KeyboardGrab> {
+        self.grabs.drain().map(|(_, g)| g).collect()
+    }
+
+    fn get(&self, client: u32) -> Option<&KeyboardGrab> {
+        self.grabs.get(&client)
+    }
+
+    fn get_mut(&mut self, client: u32) -> Option<&mut KeyboardGrab> {
+        self.grabs.get_mut(&client)
+    }
+
+    fn clients(&self) -> impl Iterator<Item = u32> + '_ {
+        self.grabs.keys().copied()
+    }
+
+    fn pending(&self) -> impl Iterator<Item = u32> + '_ {
+        self.grabs
+            .iter()
+            .filter(|(_, g)| g.target.is_none())
+            .map(|(c, _)| *c)
+    }
+
+    fn targeting(&self, w: Window) -> impl Iterator<Item = u32> + '_ {
+        self.grabs
+            .iter()
+            .filter(move |(_, g)| g.target == Some(w))
+            .map(|(c, _)| *c)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.grabs.is_empty()
+    }
+}
+
+impl State {
+    /// One fact a client asked of the window manager: an active keyboard
+    /// grab that succeeded starts (or replaces) the client's, an ungrab or
+    /// the client's end stops it (`grabpolicy`, `wmfacts`).
+    pub(super) fn keyboard_grab_fact(&mut self, f: &Fact) {
+        match &f.what {
+            What::GrabKeyboard { window, status, .. } => {
+                if *status == 0 {
+                    self.keyboard_grab_started(f.client, *window, f.time);
+                }
+            }
+            What::XiGrabDevice {
+                deviceid,
+                window,
+                status,
+                ..
+            } => {
+                if *status == 0 && self.master_keyboard(*deviceid) {
+                    self.keyboard_grab_started(f.client, *window, f.time);
+                }
+            }
+            What::UngrabKeyboard { .. } => {
+                self.keyboard_grab_ended(f.client, f.time, "UngrabKeyboard")
+            }
+            What::XiUngrabDevice { deviceid, .. } => {
+                if self.master_keyboard(*deviceid) {
+                    self.keyboard_grab_ended(f.client, f.time, "XIUngrabDevice");
+                }
+            }
+            What::ClientGone => self.keyboard_grab_ended(f.client, 0, "the client went away"),
+            _ => {}
+        }
+    }
+
+    /// Whether `deviceid` is a master keyboard, as Xwayland hooks only those
+    /// (`xwayland-input.c:2042-2046`). Asked once (`XIQueryDevice`).
+    fn master_keyboard(&mut self, deviceid: u16) -> bool {
+        if self.master_keyboards.is_none() {
+            let masters = match self
+                .x
+                .xinput_xi_query_device(xinput::Device::ALL)
+                .map(|c| c.reply())
+            {
+                Ok(Ok(r)) => r
+                    .infos
+                    .into_iter()
+                    .filter(|d| d.type_ == xinput::DeviceType::MASTER_KEYBOARD)
+                    .map(|d| d.deviceid)
+                    .collect(),
+                _ => {
+                    crate::warning!(
+                        "-showwindows: can't ask XInput for the master keyboards: XI2 keyboard grabs are not followed"
+                    );
+                    Default::default()
+                }
+            };
+            self.master_keyboards = Some(masters);
+        }
+        self.master_keyboards
+            .as_ref()
+            .is_some_and(|m| m.contains(&deviceid))
+    }
+
+    fn keyboard_grab_started(&mut self, client: u32, window: Window, time: u32) {
+        let old = self.keyboard_grabs.start(KeyboardGrab {
+            client,
+            window,
+            time,
+            target: None,
+            restored: false,
+        });
+        if let Some(old) = old {
+            self.destroy_grab_inhibitor(
+                old.target,
+                old.time,
+                "a new keyboard grab of the client replaced it",
+            );
+        }
+        // X has one active keyboard grab: a successful grab ends any other
+        // client's we still held (its ungrab fact may be lost)
+        let others: Vec<u32> = self
+            .keyboard_grabs
+            .clients()
+            .filter(|c| *c != client)
+            .collect();
+        for c in others {
+            if let Some(g) = self.keyboard_grabs.end(c) {
+                self.destroy_grab_inhibitor(
+                    g.target,
+                    g.time,
+                    "another client's keyboard grab became active",
+                );
+            }
+        }
+        crate::vlog!(
+            "-showwindows: {client:#x} actively grabbed the keyboard on {window:#x} at X request time {time}"
+        );
+        self.resolve_grab(client);
+    }
+
+    fn keyboard_grab_ended(&mut self, client: u32, time: u32, reason: &str) {
+        let Some(g) = self.keyboard_grabs.end(client) else {
+            return;
+        };
+        self.destroy_grab_inhibitor(g.target, if time == 0 { g.time } else { time }, reason);
+        crate::vlog!(
+            "-showwindows: {client:#x} no longer holds the keyboard grab on {:#x} ({reason})",
+            g.window
+        );
+    }
+
+    /// Ends every grab the shown window `w` ends (its own grab window, or
+    /// the toplevel its inhibitor is on): X ends a grab when its window
+    /// becomes unviewable.
+    pub(super) fn keyboard_grab_window_gone(&mut self, w: Window) {
+        for g in self.keyboard_grabs.window_gone(w) {
+            self.destroy_grab_inhibitor(g.target, g.time, "its window went away");
+        }
+    }
+
+    /// RECORD stopped (or started afresh): what it saw before is unknown, so
+    /// no grab of that time is inhibited any more.
+    pub(super) fn keyboard_grabs_clear(&mut self, reason: &str) {
+        for g in self.keyboard_grabs.clear() {
+            self.destroy_grab_inhibitor(g.target, g.time, reason);
+        }
+        let left: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|(_, s)| s.shortcuts.is_some())
+            .map(|(w, _)| *w)
+            .collect();
+        for w in left {
+            self.destroy_grab_inhibitor(Some(w), 0, reason);
+        }
+    }
+
+    /// A shown window appeared: a grab that waited for its surface may have
+    /// one now.
+    pub(super) fn resolve_pending_keyboard_grabs(&mut self) {
+        let clients: Vec<u32> = self.keyboard_grabs.pending().collect();
+        for c in clients {
+            self.resolve_grab(c);
+        }
+    }
+
+    /// The rules or a grant changed: every held grab is decided again
+    /// (`xwayland-grab-access-rules` is live).
+    pub(super) fn refresh_keyboard_grabs(&mut self) {
+        if self.keyboard_grabs.is_empty() {
+            return;
+        }
+        let clients: Vec<u32> = self.keyboard_grabs.clients().collect();
+        for c in clients {
+            self.resolve_grab(c);
+        }
+    }
+
+    /// Maps `client`'s grab on `grab_window` to the shown surface that holds
+    /// the inhibitor, as mutter checks the focus surface (a toplevel, never a
+    /// popup, which an inhibitor on would not reach):
+    /// - `-showscreen`: the screen;
+    /// - the root: the client's shown toplevel with the keyboard, else its
+    ///   first shown toplevel;
+    /// - otherwise the grab window's root child, a popup's parent toplevel.
+    fn grab_target(&self, client: u32, grab_window: Window) -> Option<Window> {
+        if self.screen_mode() {
+            return Some(self.root);
+        }
+        if grab_window == self.root {
+            return self.focused_or_first_toplevel(client);
+        }
+        let mut target = self.root_child(grab_window)?;
+        for _ in 0..64 {
+            let s = self.windows.get(&target)?;
+            match &s.role {
+                Role::Popup { parent, .. } => target = *parent,
+                _ => return Some(target),
+            }
+        }
+        None
+    }
+
+    /// The client's shown toplevel with the desktop's keyboard, else its
+    /// first shown toplevel in management order.
+    fn focused_or_first_toplevel(&self, client: u32) -> Option<Window> {
+        if let Some(w) = self.keyboard_on
+            && let Some(t) = self.toplevel_of(w)
+            && self.windows.get(&t).is_some_and(|s| s.client == client)
+        {
+            return Some(t);
+        }
+        self.client_list.as_slice().iter().copied().find(|w| {
+            self.windows
+                .get(w)
+                .is_some_and(|s| s.client == client && matches!(s.role, Role::Toplevel(_)))
+        })
+    }
+
+    /// `w`'s shown toplevel (itself, or a popup's parent chain).
+    fn toplevel_of(&self, mut w: Window) -> Option<Window> {
+        for _ in 0..64 {
+            match &self.windows.get(&w)?.role {
+                Role::Popup { parent, .. } => w = *parent,
+                Role::Toplevel(_) | Role::Screen { .. } => return Some(w),
+            }
+        }
+        None
+    }
+
+    /// `w`'s child of the root (walking up with QueryTree).
+    fn root_child(&self, w: Window) -> Option<Window> {
+        let mut cur = w;
+        for _ in 0..64 {
+            if cur == self.root {
+                return Some(self.root);
+            }
+            let tree = self.x.query_tree(cur).ok()?.reply().ok()?;
+            if tree.parent == self.root {
+                return Some(cur);
+            }
+            if tree.parent == 0 || tree.parent == cur {
+                return None;
+            }
+            cur = tree.parent;
+        }
+        None
+    }
+
+    /// The shown window whose WM_CLASS and `_XWAYLAND_MAY_GRAB_KEYBOARD`
+    /// decide the grab in `-showscreen` mode: the client's focused member,
+    /// else its first, or the grab window's member.
+    fn screen_member_for(&self, client: u32, grab_window: Window) -> Option<Window> {
+        let c = self.canvas.as_ref()?;
+        if grab_window != self.root {
+            return self.root_child(grab_window);
+        }
+        if let Some(f) = c.focus
+            && c.members.contains_key(&f)
+            && self.client_of(f) == client
+        {
+            return Some(f);
+        }
+        c.order
+            .iter()
+            .rev()
+            .copied()
+            .find(|w| c.members.contains_key(w) && self.client_of(*w) == client)
+            .or_else(|| {
+                c.members
+                    .keys()
+                    .copied()
+                    .find(|w| self.client_of(*w) == client)
+            })
+    }
+
+    /// What mutter would decide for `client`'s grab on `grab_window` now.
+    fn shortcut_verdict(
+        &mut self,
+        client: u32,
+        grab_window: Window,
+        target: Window,
+    ) -> Option<Verdict> {
+        if self.screen_mode() {
+            let source = self.screen_member_for(client, grab_window)?;
+            let may_grab = self
+                .canvas
+                .as_ref()?
+                .members
+                .get(&source)?
+                .may_grab_keyboard
+                == Some(true);
+            let class = read_wm_class(&self.x, source);
+            Some(grabpolicy::verdict(self.grab_rules(), &class, may_grab))
+        } else {
+            self.grab_verdict(target).map(|(_, v)| v)
+        }
+    }
+
+    /// `client`'s grab: its surface, then mutter's verdict. Granted: an
+    /// inhibitor on it, unless one is there already. Refused: none (and a
+    /// held one goes, a deny rule may have appeared).
+    fn resolve_grab(&mut self, client: u32) {
+        let Some(g) = self.keyboard_grabs.get(client).cloned() else {
+            return;
+        };
+        if g.restored {
+            return;
+        }
+        let target = match g.target {
+            Some(t) => Some(t),
+            None => self.grab_target(client, g.window),
+        };
+        if target != g.target
+            && let Some(e) = self.keyboard_grabs.get_mut(client)
+        {
+            e.target = target;
+        }
+        let Some(target) = target else {
+            return;
+        };
+        let granted = self
+            .shortcut_verdict(client, g.window, target)
+            .is_some_and(|v| v.granted());
+        let held = self
+            .windows
+            .get(&target)
+            .is_some_and(|s| s.shortcuts.is_some());
+        if granted {
+            if !held {
+                self.inhibit_shortcuts_on(client, &g, target);
+            }
+        } else if held {
+            self.destroy_grab_inhibitor(
+                Some(target),
+                g.time,
+                "xwayland-grab-access-rules do not grant it",
+            );
+        }
+    }
+
+    fn inhibit_shortcuts_on(&mut self, client: u32, g: &KeyboardGrab, target: Window) {
+        let Some(manager) = self.shortcuts_manager.clone() else {
+            if !self.shortcuts_missing_logged {
+                self.shortcuts_missing_logged = true;
+                crate::warning!(
+                    "-showwindows: the compositor has no zwp_keyboard_shortcuts_inhibit_manager_v1: a keyboard grab of a shown window cannot take the desktop's shortcuts"
+                );
+            }
+            return;
+        };
+        let Some(seat) = self.seat.clone() else {
+            return;
+        };
+        let Some(surface) = self.windows.get(&target).map(|s| s.surface.clone()) else {
+            return;
+        };
+        // a second inhibitor for the same surface and seat is a protocol
+        // error (already_inhibited) that would end every shown window's
+        // connection: never make one while one is held
+        if self
+            .windows
+            .get(&target)
+            .is_some_and(|s| s.shortcuts.is_some())
+        {
+            return;
+        }
+        let inhibitor = manager.inhibit_shortcuts(&surface, &seat, &self.qh, ());
+        if let Some(s) = self.windows.get_mut(&target) {
+            s.shortcuts = Some(inhibitor);
+        }
+        crate::log!(
+            "-showwindows: {target:#x} keyboard shortcuts inhibited: {client:#x} grabbed the keyboard on {:#x} at X request time {} (mutter's xwayland-grab-access-rules grant it)",
+            g.window,
+            g.time
+        );
+    }
+
+    fn destroy_grab_inhibitor(&mut self, target: Option<Window>, time: u32, reason: &str) {
+        let Some(target) = target else {
+            return;
+        };
+        let Some(s) = self.windows.get_mut(&target) else {
+            return;
+        };
+        let Some(inhibitor) = s.shortcuts.take() else {
+            return;
+        };
+        inhibitor.destroy();
+        crate::log!(
+            "-showwindows: {target:#x} keyboard shortcuts restored: {reason} (grab request time {time})"
+        );
+    }
+
+    /// The window whose surface holds `inhibitor`, if still shown.
+    fn shortcut_window(&self, inhibitor: &ZwpKeyboardShortcutsInhibitorV1) -> Option<Window> {
+        self.windows
+            .iter()
+            .find(|(_, s)| {
+                s.shortcuts
+                    .as_ref()
+                    .is_some_and(|i| i.id() == inhibitor.id())
+            })
+            .map(|(w, _)| *w)
+    }
+
+    /// The compositor inhibited the shortcuts for a surface: the grab took
+    /// effect.
+    pub(super) fn shortcuts_active(&mut self, inhibitor: &ZwpKeyboardShortcutsInhibitorV1) {
+        if let Some(w) = self.shortcut_window(inhibitor) {
+            crate::vlog!("-showwindows: {w:#x} keyboard shortcuts are inhibited now");
+        }
+    }
+
+    /// The compositor restored its own shortcuts (the user pressed
+    /// Super+Escape): the inhibitor goes, and the grab is `restored` until a
+    /// new successful grab, as on Xwayland.
+    pub(super) fn shortcuts_inactive(&mut self, inhibitor: &ZwpKeyboardShortcutsInhibitorV1) {
+        let Some(w) = self.shortcut_window(inhibitor) else {
+            inhibitor.destroy();
+            return;
+        };
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.shortcuts = None;
+        }
+        inhibitor.destroy();
+        let clients: Vec<u32> = self.keyboard_grabs.targeting(w).collect();
+        for c in clients {
+            if let Some(g) = self.keyboard_grabs.get_mut(c) {
+                g.restored = true;
+                crate::log!(
+                    "-showwindows: {w:#x} the user restored the desktop's keyboard shortcuts (Super+Escape); the grab holds no inhibitor until a new one (grab request time {})",
+                    g.time
+                );
+            }
+        }
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitManagerV1, ()> for State {
+    fn event(
+        _: &mut Self,
+        _: &ZwpKeyboardShortcutsInhibitManagerV1,
+        _: zwp_keyboard_shortcuts_inhibit_manager_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpKeyboardShortcutsInhibitorV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        inhibitor: &ZwpKeyboardShortcutsInhibitorV1,
+        event: zwp_keyboard_shortcuts_inhibitor_v1::Event,
+        _: &(),
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Active => state.shortcuts_active(inhibitor),
+            zwp_keyboard_shortcuts_inhibitor_v1::Event::Inactive => {
+                state.shortcuts_inactive(inhibitor)
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(test)]
@@ -543,5 +1087,329 @@ mod tests {
             }
         }
         assert_eq!(got, [Some(true), Some(false), Some(true)]);
+    }
+
+    fn grab_fact(client: u32, time: u32, window: Window, status: u8) -> Fact {
+        Fact {
+            client,
+            time,
+            what: What::GrabKeyboard {
+                window,
+                owner_events: false,
+                pointer_mode: 1,
+                keyboard_mode: 1,
+                grab_time: time,
+                status,
+            },
+        }
+    }
+
+    fn ungrab_fact(client: u32, time: u32) -> Fact {
+        Fact {
+            client,
+            time,
+            what: What::UngrabKeyboard { grab_time: time },
+        }
+    }
+
+    #[test]
+    fn keyboard_grabs_are_one_per_client_and_end_with_their_window() {
+        let mut g = KeyboardGrabs::default();
+        let first = KeyboardGrab {
+            client: 1,
+            window: 0x10,
+            time: 7,
+            target: None,
+            restored: false,
+        };
+        assert!(g.start(first.clone()).is_none());
+        // a later grab by the same client replaces it
+        let mut second = first.clone();
+        second.window = 0x11;
+        second.time = 9;
+        assert_eq!(g.start(second.clone()), Some(first.clone()));
+        assert_eq!(g.get(1), Some(&second));
+        // a grab whose grab window goes
+        assert_eq!(g.window_gone(0x11), vec![second.clone()]);
+        assert!(g.is_empty());
+        // and one whose target surface goes (a grab on a child window)
+        let mut child = second.clone();
+        child.window = 0x12;
+        child.target = Some(0x20);
+        g.start(child.clone());
+        assert_eq!(g.pending().count(), 0);
+        assert_eq!(g.targeting(0x20).collect::<Vec<_>>(), vec![1]);
+        assert_eq!(g.window_gone(0x20), vec![child]);
+        assert!(g.is_empty());
+        // the client going ends its grab alone
+        g.start(first.clone());
+        g.start(KeyboardGrab {
+            client: 2,
+            window: 0x30,
+            time: 8,
+            target: None,
+            restored: false,
+        });
+        assert_eq!(g.end(1), Some(first));
+        assert_eq!(g.clients().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(g.clear().len(), 1);
+        assert!(g.is_empty());
+    }
+
+    #[test]
+    fn a_granted_grab_inhibits_the_shown_toplevel_until_ungrab_restore_or_its_end() {
+        use super::super::testbed::Bed;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = bed.window((20, 20, 120, 90), false, &[]);
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "the window is shown");
+        let client = bed.state.client_of(w);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        // the window announces that its grabs may take the shortcuts
+        bed.state.set_may_grab(w, true);
+
+        // a successful GrabKeyboard -> one inhibitor on the toplevel's surface
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(books.inhibits.len(), 1);
+            assert_eq!(books.inhibits[0].1, surface);
+            assert_eq!(books.inhibitors.len(), 1);
+        }
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+
+        // a failed reply (AlreadyGrabbed, InvalidTime, NotViewable, Frozen)
+        // creates none and keeps the held one
+        for status in 1..=4 {
+            bed.state
+                .keyboard_grab_fact(&grab_fact(client, 11, w, status));
+            bed.settle();
+            assert_eq!(bed.mutter.books().inhibits.len(), 1);
+            assert!(bed.state.windows[&w].shortcuts.is_some());
+        }
+
+        // UngrabKeyboard -> the inhibitor goes
+        bed.state.keyboard_grab_fact(&ungrab_fact(client, 20));
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
+        assert!(bed.state.windows[&w].shortcuts.is_none());
+        assert!(bed.state.keyboard_grabs.get(client).is_none());
+
+        // a new successful grab -> a new inhibitor
+        bed.state.keyboard_grab_fact(&grab_fact(client, 30, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 2);
+
+        // inactive (Super+Escape): destroy it, and do not make another
+        // until a new grab, as on Xwayland
+        let inhibitor = bed.state.windows[&w].shortcuts.clone().expect("held");
+        bed.state.shortcuts_inactive(&inhibitor);
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
+        assert!(bed.state.keyboard_grabs.get(client).unwrap().restored);
+        bed.state.refresh_keyboard_grabs();
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 2);
+
+        // a new grab replaces the restored one: a new inhibitor
+        bed.state.keyboard_grab_fact(&grab_fact(client, 40, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 3);
+
+        // the client going ends the grab with the inhibitor
+        bed.state.keyboard_grab_fact(&Fact {
+            client,
+            time: 0,
+            what: What::ClientGone,
+        });
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
+    }
+
+    #[test]
+    fn a_refused_grab_inhibits_nothing_and_a_grab_on_a_child_uses_its_toplevel() {
+        use super::super::testbed::Bed;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = bed.window((20, 20, 120, 90), false, &[]);
+        bed.settle();
+        let client = bed.state.client_of(w);
+        // no WM_CLASS and no announcement: mutter would refuse it
+        bed.state.keyboard_grab_fact(&grab_fact(client, 5, w, 0));
+        bed.settle();
+        assert!(bed.mutter.books().inhibits.is_empty());
+        assert!(bed.state.windows[&w].shortcuts.is_none());
+        // the client's announcement alone grants it
+        bed.state.set_may_grab(w, true);
+        bed.state.refresh_keyboard_grabs();
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+        // a deny rule that appears destroys the held inhibitor
+        bed.state.set_may_grab(w, false);
+        bed.state.refresh_keyboard_grabs();
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
+
+        // a grab on a child window uses the child's toplevel, not the child
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                1,
+                1,
+                20,
+                20,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        bed.state.set_may_grab(w, true);
+        bed.state
+            .keyboard_grab_fact(&grab_fact(client, 6, child, 0));
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(books.inhibits.len(), 2);
+            assert_eq!(
+                books.inhibits[1].1,
+                bed.state.windows[&w].surface.id().protocol_id(),
+                "the inhibitor is on the toplevel's surface"
+            );
+        }
+        // the toplevel going (unmapped) ends it, although the grab window is
+        // only its child
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
+    }
+
+    #[test]
+    fn a_root_grab_uses_the_clients_toplevel_and_a_popup_grab_its_parent() {
+        use super::super::testbed::Bed;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let parent = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        bed.painted(parent);
+        let popup = bed.window((40, 40, 80, 60), true, &[]);
+        bed.settle();
+        let client = bed.state.client_of(parent);
+        assert!(matches!(
+            bed.state.windows.get(&popup).map(|s| &s.role),
+            Some(Role::Popup { parent: p, .. }) if *p == parent
+        ));
+        bed.state.set_may_grab(parent, true);
+        let parent_surface = bed.state.windows[&parent].surface.id().protocol_id();
+
+        // a grab whose window is the root goes on the client's shown toplevel
+        bed.state
+            .keyboard_grab_fact(&grab_fact(client, 3, bed.state.root, 0));
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(books.inhibits.len(), 1);
+            assert_eq!(books.inhibits[0].1, parent_surface);
+        }
+
+        // a grab on a popup goes on its parent toplevel, where mutter's
+        // focus surface (the inhibitor must reach) is
+        bed.state.keyboard_grab_fact(&Fact {
+            client,
+            time: 4,
+            what: What::UngrabKeyboard { grab_time: 4 },
+        });
+        bed.state
+            .keyboard_grab_fact(&grab_fact(client, 5, popup, 0));
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert_eq!(books.inhibits.len(), 2);
+            assert_eq!(books.inhibits[1].1, parent_surface);
+        }
+    }
+
+    #[test]
+    fn an_xi2_grab_counts_only_on_a_master_keyboard() {
+        use super::super::testbed::Bed;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = bed.window((20, 20, 120, 90), false, &[]);
+        bed.settle();
+        let client = bed.state.client_of(w);
+        bed.state.set_may_grab(w, true);
+        let infos = bed
+            .state
+            .x
+            .xinput_xi_query_device(xinput::Device::ALL)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .infos;
+        let master = infos
+            .iter()
+            .find(|d| d.type_ == xinput::DeviceType::MASTER_KEYBOARD)
+            .expect("a master keyboard")
+            .deviceid;
+        let slave = infos
+            .iter()
+            .find(|d| d.type_ == xinput::DeviceType::SLAVE_KEYBOARD)
+            .expect("a slave keyboard")
+            .deviceid;
+        let xi_grab = |deviceid| Fact {
+            client,
+            time: 8,
+            what: What::XiGrabDevice {
+                deviceid,
+                window: w,
+                cursor: 0,
+                grab_time: 8,
+                grab_mode: 1,
+                paired_device_mode: 1,
+                owner_events: false,
+                status: 0,
+            },
+        };
+        // a slave keyboard's grab is not one Xwayland hooks
+        bed.state.keyboard_grab_fact(&xi_grab(slave));
+        bed.settle();
+        assert!(bed.mutter.books().inhibits.is_empty());
+        assert!(bed.state.keyboard_grabs.get(client).is_none());
+        // a master keyboard's is
+        bed.state.keyboard_grab_fact(&xi_grab(master));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+        // XIUngrabDevice on the master ends it
+        bed.state.keyboard_grab_fact(&Fact {
+            client,
+            time: 9,
+            what: What::XiUngrabDevice {
+                deviceid: master,
+                grab_time: 9,
+            },
+        });
+        bed.settle();
+        assert!(bed.mutter.books().inhibitors.is_empty());
     }
 }
