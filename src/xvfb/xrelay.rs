@@ -1269,6 +1269,13 @@ mod tests {
         fn on_event(&mut self, ev: &Event) {
             match ev {
                 Event::SelectionRequest(e) if e.owner == self.win => {
+                    // the relay asks a slow owner again (RETRY_AFTER): while
+                    // the first transfer is under way it answers that one
+                    // too, as a real owner's transfer would; only a request
+                    // after it ended is refused
+                    if self.answer_once && self.answered && !matches!(self.mode, Mode::Idle) {
+                        return;
+                    }
                     if self.answer_once && self.answered {
                         self.conn
                             .send_event(
