@@ -200,7 +200,12 @@ fn translate(sides: &mut [Side; 2], from: usize, atom: Atom) -> Result<Atom, Any
 struct Forward {
     sel: usize,
     src: usize,
+    /// The property of the latest ask (and of the attempt that answered).
     prop: Atom,
+    /// Every property this conversion has been asked on: a retry uses a
+    /// fresh one, so the other attempts must not be reused while their
+    /// answers may still arrive.
+    props: Vec<Atom>,
     /// The target asked of the owner (an atom of `src`).
     target: Atom,
     req: SelectionRequestEvent,
@@ -624,7 +629,9 @@ impl Relay {
                     self.sel_names[i]
                 );
                 if f.retries > 0 {
-                    self.cooling.push((f.src, f.prop, Instant::now()));
+                    for p in &f.props {
+                        self.cooling.push((f.src, *p, Instant::now()));
+                    }
                 }
                 let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
             }
@@ -677,7 +684,7 @@ impl Relay {
             .forwards
             .iter()
             .filter(|f| f.src == src)
-            .map(|f| f.prop)
+            .flat_map(|f| f.props.iter().copied())
             .chain(self.cooling.iter().filter(|c| c.0 == src).map(|c| c.1))
             .collect();
         let Some(&prop) = self.sides[src].ring.iter().find(|p| !in_use.contains(p)) else {
@@ -697,6 +704,7 @@ impl Relay {
                 sel: i,
                 src,
                 prop: 0,
+                props: Vec::new(),
                 target,
                 req: e,
                 since: now,
@@ -728,6 +736,7 @@ impl Relay {
             sel: i,
             src,
             prop,
+            props: vec![prop],
             target,
             req: e,
             since: now,
@@ -744,14 +753,18 @@ impl Relay {
         let i = self.sides[side].sel_index(n.selection);
         let pos = if n.property != NONE {
             self.forwards.iter().position(|f| {
-                f.src == side && f.prop == n.property && f.target == n.target && f.incr.is_none()
+                f.src == side
+                    && f.props.contains(&n.property)
+                    && f.target == n.target
+                    && f.incr.is_none()
+                    && f.stream.is_none()
             })
         } else {
             // a refusal names no property: the oldest matching conversion
             let target_name = self.sides[side].name(n.target)?;
             let mut found = None;
             for (k, f) in self.forwards.iter().enumerate() {
-                if f.src == side && Some(f.sel) == i && f.incr.is_none() {
+                if f.src == side && Some(f.sel) == i && f.incr.is_none() && f.stream.is_none() {
                     let dst = other(side);
                     if self.sides[dst]
                         .names
@@ -799,14 +812,33 @@ impl Relay {
             }
             return Ok(());
         };
-        if self.forwards[pos].retries > 0 {
-            // earlier asks of this one may still be answered
-            self.cooling.push((side, n.property, Instant::now()));
-        }
         if n.property == NONE {
             let f = self.forwards.remove(pos);
+            if f.retries > 0 {
+                // every ask of this conversion may still be answered late
+                for p in f.props {
+                    self.cooling.push((side, p, Instant::now()));
+                }
+            }
             crate::cliplog!("relay: {} refused", SIDE_NAMES[side]);
             return refuse(&self.sides[other(side)].conn, &f.req);
+        }
+        // the first attempt to answer wins; the others are stale and their
+        // late answers are drained instead of being used
+        let stale: Vec<Atom> = {
+            let f = &mut self.forwards[pos];
+            let stale = f
+                .props
+                .iter()
+                .copied()
+                .filter(|&p| p != n.property)
+                .collect();
+            f.prop = n.property;
+            f.props = vec![n.property];
+            stale
+        };
+        for p in stale {
+            self.cooling.push((side, p, Instant::now()));
         }
         let s = &self.sides[side];
         let r = s
@@ -1388,7 +1420,9 @@ impl Relay {
                     }) {
                         self.outgoing.remove(op);
                     }
-                    self.cooling.push((f.src, f.prop, Instant::now()));
+                    for p in &f.props {
+                        self.cooling.push((f.src, *p, Instant::now()));
+                    }
                     crate::cliplog!(
                         "relay: {} {}: stream stalled; abandoned (no end)",
                         SIDE_NAMES[f.src],
@@ -1397,31 +1431,58 @@ impl Relay {
                 } else {
                     crate::cliplog!("relay: {} didn't answer in time", SIDE_NAMES[f.src]);
                     if f.retries > 0 {
-                        self.cooling.push((f.src, f.prop, Instant::now()));
+                        for p in &f.props {
+                            self.cooling.push((f.src, *p, Instant::now()));
+                        }
                     }
                     let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
                 }
                 continue;
             }
-            if f.incr.is_none()
+            let retry = f.incr.is_none()
                 && f.stream.is_none()
                 && f.retries < MAX_RETRIES
-                && f.asked.elapsed() >= RETRY_AFTER
-            {
-                let s = &self.sides[f.src];
+                && f.asked.elapsed() >= RETRY_AFTER;
+            if retry {
+                let src = f.src;
+                let in_use: Vec<Atom> = self
+                    .forwards
+                    .iter()
+                    .filter(|g| g.src == src)
+                    .flat_map(|g| g.props.iter().copied())
+                    .chain(self.cooling.iter().filter(|c| c.0 == src).map(|c| c.1))
+                    .collect();
+                let Some(&prop) = self.sides[src].ring.iter().find(|p| !in_use.contains(p)) else {
+                    crate::cliplog!("relay: no free property to ask again; waiting");
+                    k += 1;
+                    continue;
+                };
+                let s = &self.sides[src];
+                let _ = s.conn.delete_property(s.win, prop);
+                let f = &mut self.forwards[k];
                 f.asked = Instant::now();
                 f.retries += 1;
+                f.prop = prop;
+                f.props.push(prop);
                 crate::cliplog!(
-                    "relay: {} hasn't answered in {} ms; asking again ({})",
-                    SIDE_NAMES[f.src],
+                    "relay: {} hasn't answered in {} ms; asking again ({}) on {:?}",
+                    SIDE_NAMES[src],
                     f.since.elapsed().as_millis(),
-                    f.retries
+                    f.retries,
+                    String::from_utf8_lossy(
+                        &self.sides[src]
+                            .names
+                            .get(&prop)
+                            .cloned()
+                            .unwrap_or_default()
+                    )
                 );
+                let f = &self.forwards[k];
                 let _ = s.conn.convert_selection(
                     s.win,
                     s.sel_atoms[f.sel],
                     f.target,
-                    f.prop,
+                    prop,
                     CURRENT_TIME,
                 );
             }
@@ -1640,6 +1701,13 @@ mod tests {
         EmptyIncr,
     }
 
+    struct Transfer {
+        requestor: Window,
+        target: Atom,
+        offset: usize,
+        mode: Mode,
+    }
+
     struct Owner {
         conn: RustConnection,
         win: Window,
@@ -1658,6 +1726,13 @@ mod tests {
         offset: usize,
         mode: Mode,
         destroyed: bool,
+        /// Answers each request only after this long, and answers every one
+        /// of them: a slow owner the relay asks again while it is busy.
+        delay: Option<Duration>,
+        pending: Vec<(Instant, SelectionRequestEvent, Atom)>,
+        /// Delayed INCR transfers, one per property, so both the winning and
+        /// a stale ask can be answered at the same time.
+        transfers: HashMap<Atom, Transfer>,
     }
 
     impl Owner {
@@ -1686,7 +1761,112 @@ mod tests {
                 offset: 0,
                 mode: Mode::Idle,
                 destroyed: false,
+                delay: None,
+                pending: Vec::new(),
+                transfers: HashMap::new(),
             }
+        }
+
+        fn tick(&mut self) {
+            if self.delay.is_none() {
+                return;
+            }
+            let now = Instant::now();
+            let mut i = 0;
+            while i < self.pending.len() {
+                if self.pending[i].0 <= now {
+                    let (_, e, property) = self.pending.remove(i);
+                    self.answer_delayed(&e, property);
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
+        fn answer_delayed(&mut self, e: &SelectionRequestEvent, property: Atom) {
+            let mode = if self.empty_incr {
+                self.conn
+                    .change_property32(PropMode::REPLACE, e.requestor, property, self.incr, &[0])
+                    .unwrap();
+                Mode::EmptyIncr
+            } else if self.force_incr || self.value.len() + 1024 > self.conn.maximum_request_bytes()
+            {
+                self.conn
+                    .change_property32(
+                        PropMode::REPLACE,
+                        e.requestor,
+                        property,
+                        self.incr,
+                        &[self.hint.unwrap_or(self.value.len()) as u32],
+                    )
+                    .unwrap();
+                Mode::IncrHeader
+            } else {
+                self.conn
+                    .change_property(
+                        PropMode::REPLACE,
+                        e.requestor,
+                        property,
+                        e.target,
+                        8,
+                        self.value.len() as u32,
+                        &self.value,
+                    )
+                    .unwrap();
+                Mode::Idle
+            };
+            self.notify(e, property);
+            if mode != Mode::Idle {
+                self.transfers.insert(
+                    property,
+                    Transfer {
+                        requestor: e.requestor,
+                        target: e.target,
+                        offset: 0,
+                        mode,
+                    },
+                );
+            }
+            self.conn.flush().unwrap();
+        }
+
+        fn delayed_delete(&mut self, window: Window, atom: Atom) {
+            let Some(mut t) = self.transfers.remove(&atom) else {
+                return;
+            };
+            if t.requestor != window {
+                self.transfers.insert(atom, t);
+                return;
+            }
+            match t.mode {
+                Mode::EmptyIncr => {
+                    self.conn
+                        .change_property(PropMode::REPLACE, t.requestor, atom, t.target, 8, 0, &[])
+                        .unwrap();
+                }
+                Mode::IncrHeader | Mode::IncrChunk => {
+                    let end = (t.offset + 256 * 1024).min(self.value.len());
+                    let chunk = &self.value[t.offset..end];
+                    self.conn
+                        .change_property(
+                            PropMode::REPLACE,
+                            t.requestor,
+                            atom,
+                            t.target,
+                            8,
+                            chunk.len() as u32,
+                            chunk,
+                        )
+                        .unwrap();
+                    t.offset = end;
+                    if !chunk.is_empty() {
+                        t.mode = Mode::IncrChunk;
+                        self.transfers.insert(atom, t);
+                    }
+                }
+                Mode::Idle => {}
+            }
+            self.conn.flush().unwrap();
         }
 
         fn notify(&self, request: &SelectionRequestEvent, property: Atom) {
@@ -1710,6 +1890,23 @@ mod tests {
 
         fn on_event(&mut self, ev: &Event) {
             match ev {
+                Event::SelectionRequest(e) if e.owner == self.win && self.delay.is_some() => {
+                    let property = if e.property == NONE {
+                        e.target
+                    } else {
+                        e.property
+                    };
+                    self.conn
+                        .change_window_attributes(
+                            e.requestor,
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        )
+                        .unwrap();
+                    self.pending
+                        .push((Instant::now() + self.delay.unwrap(), *e, property));
+                    self.conn.flush().unwrap();
+                }
                 Event::SelectionRequest(e) if e.owner == self.win => {
                     // the relay asks a slow owner again (RETRY_AFTER): while
                     // the first transfer is under way it answers that one
@@ -1796,6 +1993,9 @@ mod tests {
                         Mode::Idle
                     };
                     self.conn.flush().unwrap();
+                }
+                Event::PropertyNotify(e) if e.state == Property::DELETE && self.delay.is_some() => {
+                    self.delayed_delete(e.window, e.atom);
                 }
                 Event::PropertyNotify(e)
                     if e.state == Property::DELETE
@@ -1963,6 +2163,7 @@ mod tests {
         while let Some(ev) = owner.conn.poll_for_event().unwrap() {
             owner.on_event(&ev);
         }
+        owner.tick();
         while let Some(ev) = requester.conn.poll_for_event().unwrap() {
             requester.on_event(&ev);
         }
@@ -2267,6 +2468,209 @@ mod tests {
         );
         assert!(relay.cache.is_empty(), "a streamed value is not cached");
         assert!(relay.forwards.is_empty(), "the stream's forward is gone");
+    }
+
+    #[test]
+    fn a_slow_owner_that_answers_every_ask_is_drained_on_the_stale_property() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value: Vec<u8> = (0..(4usize << 20))
+            .map(|i| (i.wrapping_mul(23).wrapping_add(11)) as u8)
+            .collect();
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
+        owner.force_incr = true;
+        owner.delay = Some(Duration::from_millis(600));
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        let mut retry_props: Vec<Atom> = Vec::new();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            for f in &relay.forwards {
+                if f.props.len() > 1 {
+                    retry_props = f.props.clone();
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the slow owner's value was not delivered"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !requester.refused,
+            "the slow owner's value must not be refused"
+        );
+        assert_eq!(
+            sha256(&requester.got),
+            sha256(&owner.value),
+            "the slow owner's value must be byte-exact"
+        );
+        assert!(
+            retry_props.len() > 1,
+            "the relay did not ask the slow owner again"
+        );
+        assert!(
+            retry_props.windows(2).all(|w| w[0] != w[1]),
+            "the retry reused the property of an earlier attempt"
+        );
+        let stale: Vec<Atom> = retry_props
+            .iter()
+            .copied()
+            .filter(|p| relay.cooling.iter().any(|c| c.0 == owner_side && c.1 == *p))
+            .collect();
+        assert!(
+            !stale.is_empty(),
+            "the losing attempt's property is not being drained"
+        );
+        let start = Instant::now();
+        loop {
+            pump(&mut relay, &mut owner, &mut requester);
+            let left = stale.iter().any(|&p| {
+                relay.sides[owner_side]
+                    .conn
+                    .get_property(false, relay.sides[owner_side].win, p, AtomEnum::ANY, 0, 1)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .type_
+                    != NONE
+            });
+            if owner.transfers.is_empty() && owner.pending.is_empty() && !left {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the late answer on the stale property was not drained"
+            );
+            std::thread::yield_now();
+        }
+        assert!(relay.forwards.is_empty(), "no forward state is left");
+        assert!(
+            !relay.outgoing.iter().any(|o| o.stream.is_some()),
+            "no drain state is left"
+        );
+    }
+
+    #[test]
+    fn a_slow_direct_answer_on_the_stale_property_is_deleted() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value: Vec<u8> = (0..10_000usize)
+            .map(|i| (i.wrapping_mul(13).wrapping_add(5)) as u8)
+            .collect();
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
+        owner.delay = Some(Duration::from_millis(600));
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        let mut retry_props: Vec<Atom> = Vec::new();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            for f in &relay.forwards {
+                if f.props.len() > 1 {
+                    retry_props = f.props.clone();
+                }
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the slow owner's value was not delivered"
+            );
+            std::thread::yield_now();
+        }
+        assert!(
+            !requester.refused,
+            "the slow owner's value must not be refused"
+        );
+        assert_eq!(requester.got, owner.value, "the value must be byte-exact");
+        assert!(
+            retry_props.len() > 1,
+            "the relay did not ask the slow owner again"
+        );
+        assert!(
+            retry_props.windows(2).all(|w| w[0] != w[1]),
+            "the retry reused the property of an earlier attempt"
+        );
+        let stale: Vec<Atom> = retry_props
+            .iter()
+            .copied()
+            .filter(|p| relay.cooling.iter().any(|c| c.0 == owner_side && c.1 == *p))
+            .collect();
+        assert!(
+            !stale.is_empty(),
+            "the losing attempt's property is not being drained"
+        );
+        let start = Instant::now();
+        loop {
+            pump(&mut relay, &mut owner, &mut requester);
+            let left: Vec<Atom> = stale
+                .iter()
+                .copied()
+                .filter(|&p| {
+                    relay.sides[owner_side]
+                        .conn
+                        .get_property(false, relay.sides[owner_side].win, p, AtomEnum::ANY, 0, 1)
+                        .unwrap()
+                        .reply()
+                        .unwrap()
+                        .type_
+                        != NONE
+                })
+                .collect();
+            if owner.pending.is_empty() && left.is_empty() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the late direct answer on the stale property was not deleted"
+            );
+            std::thread::yield_now();
+        }
+        assert!(relay.forwards.is_empty(), "no forward state is left");
     }
 
     #[test]
