@@ -288,6 +288,14 @@ elif cmd == 'stack':  # the root's children (bottom to top) that are these xids
 elif cmd == 'extents':  # the frame extents the window's frame declares (_NET_FRAME_EXTENTS): left,right,top,bottom
     p = w.get_full_property(d.intern_atom('_NET_FRAME_EXTENTS'), Xatom.CARDINAL)
     print(','.join(str(v) for v in p.value) if p else 'none')
+elif cmd == 'setopacity':  # setopacity VALUE: _NET_WM_WINDOW_OPACITY (CARDINAL) as Qt setWindowOpacity or transset
+    w.change_property(d.intern_atom('_NET_WM_WINDOW_OPACITY'), Xatom.CARDINAL, 32, [int(sys.argv[3], 0)]); d.sync()
+elif cmd == 'fade':  # fade FROM TO STEPS MS: a fade that animates _NET_WM_WINDOW_OPACITY, MS per step
+    a = d.intern_atom('_NET_WM_WINDOW_OPACITY')
+    frm, to, steps, ms = (int(v, 0) for v in sys.argv[3:7])
+    for i in range(steps + 1):
+        w.change_property(a, Xatom.CARDINAL, 32, [frm + (to - frm) * i // steps]); d.sync()
+        time.sleep(ms / 1000)
 elif cmd == 'netstate':  # the names in _NET_WM_STATE, in the property's order
     p = w.get_full_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM)
     print(' '.join(d.get_atom_name(a) for a in (p.value if p else [])))

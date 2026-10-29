@@ -304,6 +304,7 @@ def main():
     check('Features() lists window-type and skip-taskbar (E2)',
           all(f in feats for f in ('window-type', 'skip-taskbar')), feats)
     check('Features() lists restack (E4)', 'restack' in feats, feats)
+    check('Features() lists opacity (E11)', 'opacity' in feats, feats)
     mons = ext.call('GetMonitors')[0]
     check('GetMonitors(): two virtual monitors, one primary', len(mons) == 2 and sum(1 for m in mons if m[4]) == 1, mons)
     print('     monitors:', mons)
@@ -788,6 +789,21 @@ def main():
         first_a = next((i for i, (n, a_) in enumerate(ext.signals) if n == 'Changed' and a_[0] == tag_a), None)
         check(f'monitor 0 {what}: MonitorsChanged, then the Changed of the windows it moved',
               ok and first_mc is not None and first_a is not None and first_mc < first_a, names)
+
+    # E11: _NET_WM_WINDOW_OPACITY (mutter's 8-bit value) on the window actor, and it survives a minimise.
+    # (at the end: minimizing the focused window would move the keyboard for the focus checks above)
+    ext.call('SetOpacity', '(sy)', tag_a, 128)
+    ok = pump(wl, 3, lambda: (s := state_of(ext, tag_a)) is not None and s.get('opacity') == 128)
+    check('SetOpacity(128): the actor container is at 128', ok, state_of(ext, tag_a))
+    ext.call('Minimize', '(sb)', tag_a, True)
+    pump(wl, 2, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 2)
+    ext.call('Minimize', '(sb)', tag_a, False)
+    ok = pump(wl, 3, lambda: (s := state_of(ext, tag_a)) is not None and s.get('opacity') == 128 and
+              not s['minimized'])
+    check('SetOpacity survives Minimize(true)/Minimize(false)', ok, state_of(ext, tag_a))
+    check('SetOpacity with a uint instead of a byte -> InvalidArgs',
+          ext.error('SetOpacity', '(su)', tag_a, 128) == 'org.freedesktop.DBus.Error.InvalidArgs')
+    ext.call('SetOpacity', '(sy)', tag_a, 255)
 
     helper.terminate()
     helper.wait(5)

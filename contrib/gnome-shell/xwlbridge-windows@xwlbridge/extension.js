@@ -28,6 +28,7 @@
 // Lock screen: gnome-shell disables extensions in its unlock-dialog mode, so the service goes away while the
 // screen is locked and comes back at unlock; the bridge watches the name and resyncs with GetState.
 
+import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
@@ -78,6 +79,8 @@ const FEATURES = [
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
     'pointer',
+    // _NET_WM_WINDOW_OPACITY on the window actor (E11)
+    'opacity',
 ];
 
 const IFACE_XML = `
@@ -110,6 +113,10 @@ const IFACE_XML = `
     <method name="SetNoFocus">
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="on" direction="in"/>
+    </method>
+    <method name="SetOpacity">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="y" name="opacity" direction="in"/>
     </method>
     <method name="Activate">
       <arg type="s" name="tag" direction="in"/>
@@ -387,7 +394,7 @@ export default class XwlbridgeWindows extends Extension {
         const pid = win.get_pid();
         if (!(pid > 0))
             return;
-        const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false};
+        const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0};
         entry.tracked = tracked;
         const dirty = () => this._markDirty(win);
         for (const signal of ['position-changed', 'size-changed', 'workspace-changed',
@@ -397,6 +404,15 @@ export default class XwlbridgeWindows extends Extension {
         // a window minimised (or restored) hides (or shows) its transient children too: report every tracked
         // window's HIDDEN/VISIBLE bits, as mutter's showing_on_its_workspace follows an ancestor
         tracked.ids.push(win.connect('notify::minimized', () => this._markAllDirty()));
+        // a map/minimise/unminimise animation ends with the actor's effects-completed: the actor was
+        // redirected for it, so the opacity it had when the effect started can be stale; reapply it
+        const actor = win.get_compositor_private();
+        if (actor) {
+            tracked.opacityActorId = actor.connect('effects-completed', () => {
+                if (tracked.opacity !== 255)
+                    this._applyOpacity(win, tracked, tracked.opacity);
+            });
+        }
         // its state at map is applied now, before its first show (and so before its first paint): mutter
         // applies an X window's initial state at manage; waiting for 'shown' is too late (another 'shown'
         // handler, such as the probe's, runs before this one). The position still waits for 'shown' below
@@ -429,6 +445,12 @@ export default class XwlbridgeWindows extends Extension {
         if (!tracked)
             return;
         entry.tracked = null;
+        // back to opaque before the window leaves our hands
+        this._applyOpacity(win, tracked, 255);
+        const actor = win.get_compositor_private();
+        if (actor && tracked.opacityActorId)
+            actor.disconnect(tracked.opacityActorId);
+        tracked.opacityActorId = 0;
         for (const id of tracked.ids)
             win.disconnect(id);
         if (tracked.belowRaisedId) {
@@ -578,6 +600,10 @@ export default class XwlbridgeWindows extends Extension {
             this._setTrackedBelow(win, tracked, p.below);
             delete p.below;
         }
+        if (p.opacity !== undefined) {
+            this._applyOpacity(win, tracked, p.opacity);
+            delete p.opacity;
+        }
         if (p.state) {
             this._applyInitialState(win, p.state, tracked);
             delete p.state;
@@ -603,6 +629,10 @@ export default class XwlbridgeWindows extends Extension {
         if (p.below !== undefined) {
             this._setTrackedBelow(win, tracked, p.below);
             delete p.below;
+        }
+        if (p.opacity !== undefined) {
+            this._applyOpacity(win, tracked, p.opacity);
+            delete p.opacity;
         }
         if (p.state)
             this._applyInitialState(win, p.state, tracked);
@@ -702,6 +732,33 @@ export default class XwlbridgeWindows extends Extension {
             return null;
         }
         this._storePending(pid, tag, {noFocus: on});
+        return null;
+    }
+
+    _setOpacity(pid, [tag, opacity]) {
+        checkTag(tag);
+        // a D-Bus byte is 0-255 already; anything else is the wrong type
+        if (!Number.isInteger(opacity) || opacity < 0 || opacity > 255)
+            throw new DBusError(ERR_INVALID_ARGS, `opacity needs a byte (0-255): ${String(opacity)}`);
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (!t || t.tag !== tag)
+                continue;
+            // another process's window with this tag is "no such window" too; only the
+            // caller's own untracked tag waits for its window
+            if (t.pid !== pid)
+                throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+            this._applyOpacity(win, t, opacity);
+            const key = `${pid}\n${tag}`;
+            const p = this._pending.get(key);
+            if (p) {
+                delete p.opacity;
+                if (p.x === undefined && !p.state && p.noFocus === undefined && p.below === undefined)
+                    this._pending.delete(key);
+            }
+            return null;
+        }
+        this._storePending(pid, tag, {opacity});
         return null;
     }
 
@@ -833,6 +890,24 @@ export default class XwlbridgeWindows extends Extension {
         times.push(now);
         this._belowLow.set(win, times);
         win.lower();
+    }
+
+    // `_NET_WM_WINDOW_OPACITY` as mutter applies it: every child of the window actor (the surface and the
+    // header subsurface in it) except the fullscreen black background, so the frame the bridge draws blends
+    // with the content as one, at the opacity the client asked for. The offscreen redirect makes the children
+    // blend together first (mutter redirects an X window's actor the same way); a map or minimise effect
+    // redirects the actor too, so effects-completed reapplies it.
+    _applyOpacity(win, tracked, opacity) {
+        tracked.opacity = opacity;
+        const actor = win.get_compositor_private();
+        if (!actor)
+            return;
+        for (const child of actor.get_children()) {
+            if (child instanceof Meta.BackgroundActor)
+                continue;
+            child.set_opacity(opacity);
+            child.set_offscreen_redirect(Clutter.OffscreenRedirect.AUTOMATIC_FOR_OPACITY);
+        }
     }
 
     _setTrackedNoFocus(win, tracked, on) {
@@ -1218,6 +1293,7 @@ export default class XwlbridgeWindows extends Extension {
         add('SetInitialPosition', this._setInitialPosition);
         add('SetInitialState', this._setInitialState);
         add('SetNoFocus', this._setNoFocus);
+        add('SetOpacity', this._setOpacity);
         add('Activate', (pid, [tag, timestamp]) => {
             const win = this._find(tag, pid);
             // 0 would be "now", which mutter does not check for focus stealing
@@ -1405,6 +1481,7 @@ export default class XwlbridgeWindows extends Extension {
                 type: new GLib.Variant('u', typeof win.get_window_type === 'function'
                     ? win.get_window_type() : Meta.WindowType.NORMAL),
                 skip_taskbar: new GLib.Variant('b', win.skip_taskbar === true),
+                opacity: new GLib.Variant('u', tracked.opacity ?? 255),
             }];
         });
         return new GLib.Variant('(a(sa{sv}))', [out]);

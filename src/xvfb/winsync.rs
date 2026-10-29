@@ -1753,6 +1753,14 @@ pub enum Request {
         /// has `map-focus`.
         no_input: Option<bool>,
     },
+    /// The window's `_NET_WM_WINDOW_OPACITY` as mutter's 8-bit value
+    /// (`wmstate::opacity_u8`), 255 opaque, when the extension has
+    /// `opacity`. Sent before the first commit at map and after that at
+    /// most once per frame.
+    SetOpacity {
+        xid: Xid,
+        opacity: u8,
+    },
     /// Whether the window is never focusable on the desktop (an on-screen keyboard, or an
     /// override-redirect toplevel): a click may raise it but leaves the keyboard where it was.
     SetNoFocus {
@@ -1821,6 +1829,7 @@ impl Request {
             Request::MoveResize { .. } => "MoveResize",
             Request::SetInitialPosition { .. } => "SetInitialPosition",
             Request::SetInitialState { .. } => "SetInitialState",
+            Request::SetOpacity { .. } => "SetOpacity",
             Request::SetNoFocus { .. } => "SetNoFocus",
             Request::Activate { .. } => "Activate",
             Request::Focus { .. } => "Focus",
@@ -1845,6 +1854,7 @@ impl Request {
             Request::MoveResize { xid, .. }
             | Request::SetInitialPosition { xid, .. }
             | Request::SetInitialState { xid, .. }
+            | Request::SetOpacity { xid, .. }
             | Request::SetNoFocus { xid, .. }
             | Request::Activate { xid, .. }
             | Request::Focus { xid, .. }
@@ -2512,6 +2522,9 @@ pub mod bus {
                 }
                 Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
+                }
+                Request::SetOpacity { xid, opacity } => {
+                    proxy.call(method, &(t(xid), opacity)).map(none)
                 }
                 Request::SetNoFocus { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
                 Request::Raise { xid } | Request::Lower { xid } => {

@@ -1587,6 +1587,10 @@ struct Atoms {
     net_startup_id: u32,
     /// `WM_CLIENT_LEADER`: where GTK 3 also writes `_NET_STARTUP_ID`.
     wm_client_leader: u32,
+    /// `_NET_WM_WINDOW_OPACITY`: mutter reads it at manage and on every
+    /// change (override-redirect windows too) and applies mutter's 8-bit
+    /// value to the window's surface.
+    net_wm_window_opacity: u32,
 }
 
 impl Atoms {
@@ -2088,6 +2092,10 @@ struct Shown {
     /// yet, or the extension has no `hidden` feature). Its negation is
     /// mutter's `iconic`, which `WM_STATE` follows.
     visible: Option<bool>,
+    /// The window's opacity as mutter's 8-bit value (`_NET_WM_WINDOW_OPACITY`,
+    /// `wmstate::opacity_u8`): 255 opaque. What the extension last should
+    /// show; after map its changes are coalesced to one per frame.
+    opacity: u8,
     /// Its type, as mutter recalculates it from the declared
     /// `_NET_WM_WINDOW_TYPE`, modality and a transient parent
     /// (`wmstate::recalc_type`).
@@ -2323,6 +2331,12 @@ struct Sync {
     /// one waits for its pacing time (`winsync::send_due`).
     sent_at: HashMap<Window, Instant>,
     due: HashMap<Window, Instant>,
+    /// The opacity last told the extension per window, when it went, and
+    /// the windows whose next one waits for the next frame (one update per
+    /// window per frame, `winsync::send_due`).
+    opacity_sent: HashMap<Window, u8>,
+    opacity_sent_at: HashMap<Window, Instant>,
+    opacity_due: HashMap<Window, Instant>,
     /// The desktop's geometry reports that wait for the layout they are in
     /// (after a `MonitorsChanged`, until `GetMonitors` answers).
     layout: winsync::LayoutGate<Held>,
@@ -2709,6 +2723,9 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
             due: HashMap::new(),
+            opacity_sent: HashMap::new(),
+            opacity_sent_at: HashMap::new(),
+            opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
         }),
@@ -3257,6 +3274,7 @@ fn new_state(
         net_wm_user_time: atom(b"_NET_WM_USER_TIME")?,
         net_startup_id: atom(b"_NET_STARTUP_ID")?,
         wm_client_leader: atom(b"WM_CLIENT_LEADER")?,
+        net_wm_window_opacity: atom(b"_NET_WM_WINDOW_OPACITY")?,
     };
 
     // The drag-and-drop source window D: InputOnly, override-redirect, never
@@ -3861,6 +3879,25 @@ impl State {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect()))
             .unwrap_or_default()
+    }
+
+    /// `_NET_WM_WINDOW_OPACITY` as the CARDINAL the client wrote (`None`:
+    /// absent), which mutter reads at manage and on every change.
+    fn window_opacity(&self, w: Window) -> Option<u32> {
+        let r = self
+            .x
+            .get_property(
+                false,
+                w,
+                self.atoms.net_wm_window_opacity,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        (r.format == 32).then(|| r.value32()?.next()).flatten()
     }
 
     /// `_GTK_FRAME_EXTENTS` (left, right, top, bottom) when the client set it:
@@ -4876,6 +4913,11 @@ impl State {
         if asks.fullscreen {
             toplevel.set_fullscreen(None);
         }
+        // `_NET_WM_WINDOW_OPACITY` as mutter reads it at manage: the
+        // extension has it before the window's first commit, and so before
+        // its first frame
+        let opacity = wmstate::opacity_u8(self.window_opacity(w));
+        self.opacity_at_map(w, opacity);
         surface.commit();
         if chrome.is_none() {
             frame = decor::FrameGeom::NONE;
@@ -4994,6 +5036,7 @@ impl State {
             // a pre-map HIDDEN is already Iconic (`wmstate::managed`)
             wm: managed_wm,
             visible: None,
+            opacity,
             kind,
             skip_taskbar,
             skip_pager,
@@ -5634,6 +5677,7 @@ impl State {
                 resizing: false,
                 wm: wmstate::WinState::default(),
                 visible: None,
+                opacity: 255,
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,
@@ -5777,6 +5821,11 @@ impl State {
         if no_focus_told && let Some(sync) = self.sync.as_mut() {
             sync.tell(Request::SetNoFocus { xid: w, on: true });
         }
+        // `_NET_WM_WINDOW_OPACITY` as mutter reads it at manage: the
+        // extension has it before the window's first commit, and so before
+        // its first frame
+        let opacity = wmstate::opacity_u8(self.window_opacity(w));
+        self.opacity_at_map(w, opacity);
         surface.commit();
         let scales = self.next_scales();
         let commit_now = (self.commit_clock)();
@@ -5826,6 +5875,7 @@ impl State {
                 resizing: false,
                 wm: wmstate::WinState::default(),
                 visible: None,
+                opacity,
                 kind: declared.unwrap_or(wmstate::Type::Normal),
                 skip_taskbar: true,
                 skip_pager: true,
@@ -9209,6 +9259,73 @@ impl State {
         }
     }
 
+    /// Tells the extension the opacity `w` maps with, before the surface's
+    /// first commit, when the extension has `opacity`.
+    fn opacity_at_map(&mut self, w: Window, opacity: u8) {
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if !sync.has("opacity") {
+            return;
+        }
+        sync.tell(Request::SetOpacity { xid: w, opacity });
+        sync.opacity_sent.insert(w, opacity);
+        sync.opacity_sent_at.insert(w, Instant::now());
+        crate::vlog!("-showwindows: {w:#x} opacity {opacity}/255");
+    }
+
+    /// Tells the extension `w`'s opacity now, when it changed since the
+    /// last one told.
+    fn opacity_now(&mut self, w: Window) {
+        let Some(opacity) = self.windows.get(&w).map(|s| s.opacity) else {
+            return;
+        };
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if !sync.has("opacity") || sync.opacity_sent.get(&w) == Some(&opacity) {
+            return;
+        }
+        sync.tell(Request::SetOpacity { xid: w, opacity });
+        sync.opacity_sent.insert(w, opacity);
+        sync.opacity_sent_at.insert(w, Instant::now());
+        sync.opacity_due.remove(&w);
+        crate::vlog!("-showwindows: {w:#x} opacity {opacity}/255");
+    }
+
+    /// `w`'s opacity changed: it goes now, or at its frame's pacing time (at
+    /// most one update per window per frame, `winsync::send_due`).
+    fn opacity_kick(&mut self, w: Window) {
+        let now = Instant::now();
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        if !sync.has("opacity") {
+            return;
+        }
+        match winsync::send_due(None, sync.opacity_sent_at.get(&w).copied(), now) {
+            Due::Now => self.opacity_now(w),
+            Due::At(t) => {
+                sync.opacity_due.entry(w).or_insert(t);
+            }
+            Due::Frame => {}
+        }
+    }
+
+    /// `w`'s `_NET_WM_WINDOW_OPACITY` changed: read it and tell the
+    /// extension when it differs from what was told.
+    fn refresh_opacity(&mut self, w: Window) {
+        let opacity = wmstate::opacity_u8(self.window_opacity(w));
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.opacity == opacity {
+            return;
+        }
+        s.opacity = opacity;
+        self.opacity_kick(w);
+    }
+
     /// A MoveResize of `w` waits: it goes now, with the frame callback of the
     /// commit in flight, or at its pacing time (`winsync::send_due`).
     fn sync_kick(&mut self, w: Window) {
@@ -9302,10 +9419,12 @@ impl State {
         Some(left.as_micros().div_ceil(1000).clamp(1, 1000) as i32)
     }
 
-    /// How long the main loop may sleep before a paced MoveResize is due.
+    /// How long the main loop may sleep before a paced MoveResize or an
+    /// opacity update is due.
     fn sync_timeout_ms(&self) -> Option<i32> {
         let now = Instant::now();
-        let next = self.sync.as_ref()?.due.values().min()?;
+        let sync = self.sync.as_ref()?;
+        let next = sync.due.values().chain(sync.opacity_due.values()).min()?;
         let us = next.saturating_duration_since(now).as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
     }
@@ -9329,6 +9448,16 @@ impl State {
         });
         for w in due {
             self.sync_send(w);
+        }
+        let due: Vec<Window> = self.sync.as_ref().map_or_else(Vec::new, |s| {
+            s.opacity_due
+                .iter()
+                .filter(|(_, t)| **t <= now)
+                .map(|(w, _)| *w)
+                .collect()
+        });
+        for w in due {
+            self.opacity_now(w);
         }
     }
 
@@ -9974,6 +10103,11 @@ impl State {
             for w in sync.attention.retell() {
                 sync.tell(Request::SetDemandsAttention { xid: w, on: true });
             }
+            // a new extension holds no opacity: every translucent window is
+            // told again below (255 is its default)
+            sync.opacity_sent.clear();
+            sync.opacity_sent_at.clear();
+            sync.opacity_due.clear();
         }
         self.announce_sync();
         let tops: Vec<Window> = self
@@ -9993,6 +10127,9 @@ impl State {
         }
         for &w in &tops {
             self.sync_flags(w);
+            if self.windows.get(&w).is_some_and(|s| s.opacity != 255) {
+                self.opacity_now(w);
+            }
         }
         // the desktop's report of every window it has (`desktop_snapshot`),
         // after the tellings (one thread sends them in order, so it says
@@ -10089,6 +10226,7 @@ impl State {
             sync.geo.reset();
             sync.due.clear();
             sync.sent_at.clear();
+            sync.opacity_due.clear();
             sync.stack_echo.clear();
             sync.order.clear();
             sync.order_stamp = None;
@@ -10805,6 +10943,9 @@ impl State {
         sync.sent_at.remove(&w);
         sync.retried.remove(&w);
         sync.due.remove(&w);
+        sync.opacity_sent.remove(&w);
+        sync.opacity_sent_at.remove(&w);
+        sync.opacity_due.remove(&w);
         sync.order.retain(|x| *x != w);
         if state {
             // its transient children no longer inherit its keep-above
@@ -10931,6 +11072,7 @@ impl State {
                 resizing: false,
                 wm: wmstate::WinState::default(),
                 visible: None,
+                opacity: 255,
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,

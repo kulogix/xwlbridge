@@ -61,9 +61,14 @@ cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
 cat >"$EX/probe@test/extension.js" <<J
 import GLib from 'gi://GLib';
+import Meta from 'gi://Meta';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+const opacity = w => { const a = w.get_compositor_private(); if (!a) return 255;
+    for (const c of a.get_children()) if (!(c instanceof Meta.BackgroundActor)) return c.get_opacity();
+    return 255; };
 const row = w => { const r = w.get_frame_rect();
     return JSON.stringify({title: w.get_title(), x: r.x, y: r.y, w: r.width, h: r.height,
+        opacity: opacity(w),
         above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
         appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen(),
         skip: w.skip_taskbar === true,
@@ -578,6 +583,16 @@ elif [ "$MODE" = state ]; then
   cmd unminimize xlogo
   check "the desktop restores xlogo: WM_STATE Normal and no HIDDEN" \
     "$(X wmstate $L) $(has_state $L _NET_WM_STATE_HIDDEN)" "Normal 0"
+  # E11: _NET_WM_WINDOW_OPACITY shows on the desktop as on GNOME's own Xwayland (mutter's 8-bit value)
+  X setopacity $L $((0x7fffffff)); sleep 1
+  check "xlogo's _NET_WM_WINDOW_OPACITY 0x7fffffff: the desktop shows it at 127" "$(desk xlogo opacity)" 127
+  check "... and the bridge told the extension 127/255" "$(grep -c "opacity 127/255" "$OUT/bridge.log")" 1
+  N0=$(grep -c "opacity .*/255" "$OUT/bridge.log")
+  X fade $L 0 $((0xffffffff)) 60 15; sleep 1
+  N1=$(grep -c "opacity .*/255" "$OUT/bridge.log")
+  check "a 60-step fade in one second: at most one update per frame (<= 60)" \
+    "$([ $((N1 - N0)) -le 60 ] && echo yes)" yes
+  check "... and the last value is exact (opaque, 255)" "$(desk xlogo opacity)" 255
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways

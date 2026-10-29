@@ -1,6 +1,6 @@
 //! Property changes of shown windows (PropertyNotify): the title, size
-//! hints, a CSD window's shadow margins, an emulated mode and, with the
-//! window sync, the urgency hint. `_NET_WM_STATE` is not among them: after
+//! hints, a CSD window's shadow margins, an emulated mode, `_NET_WM_WINDOW_OPACITY`
+//! and, with the window sync, the urgency hint. `_NET_WM_STATE` is not among them: after
 //! map it is the window manager's (the bridge's), and a client changes its
 //! state by asking (`clientmsg`), as on GNOME's own Xwayland, where mutter
 //! ignores a client's write of the property.
@@ -153,6 +153,15 @@ impl State {
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
             {
                 self.refresh_skips(e.window)
+            }
+            // `_NET_WM_WINDOW_OPACITY` changed: mutter reads it on every
+            // change (override-redirect windows too), and the desktop shows
+            // the window at that opacity
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.net_wm_window_opacity
+                    && self.windows.contains_key(&e.window) =>
+            {
+                self.refresh_opacity(e.window)
             }
             // E14: the WM_HINTS input bit or WM_PROTOCOLS changed: whether the
             // window is never focusable (an on-screen keyboard) follows

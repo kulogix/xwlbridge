@@ -2212,6 +2212,147 @@ mod tests {
 
     #[cfg(feature = "gnome")]
     #[test]
+    fn opacity_at_map_is_mutters_value_told_before_the_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // E11: _NET_WM_WINDOW_OPACITY 0x7fffffff is mutter's 127, told to the
+        // extension at map (before the surface's first commit, and so before
+        // its first frame), as mutter applies it at manage
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["opacity"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let atom = bed.atom(b"_NET_WM_WINDOW_OPACITY");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                atom,
+                AtomEnum::CARDINAL,
+                &[0x7fff_ffff],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .contains(&Request::SetOpacity {
+                    xid: w,
+                    opacity: 127
+                }),
+            "127 told at map: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_translucent_window_is_told_its_opacity_again_when_the_extension_comes_back() {
+        use crate::xvfb::winsync::Request;
+
+        // E11: a new extension (disabled and enabled, or a shell restart)
+        // holds no opacity: the bridge tells it again
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["opacity"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let atom = bed.atom(b"_NET_WM_WINDOW_OPACITY");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                atom,
+                AtomEnum::CARDINAL,
+                &[0x7fff_ffff],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.state.sync_available(false);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_available(true);
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .contains(&Request::SetOpacity {
+                    xid: w,
+                    opacity: 127
+                }),
+            "127 told again: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn opacity_changes_within_a_frame_are_one_update_with_the_last_value() {
+        use crate::xvfb::winsync::Request;
+        use std::time::{Duration, Instant};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["opacity"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let atom = bed.atom(b"_NET_WM_WINDOW_OPACITY");
+        let sync = bed.state.sync.as_mut().unwrap();
+        sync.sent.clear();
+        // the 30 changes are in one frame: the last send was just now, so
+        // their first waits for the frame's pacing time
+        sync.opacity_sent_at.insert(w, Instant::now());
+        for i in 0..30u32 {
+            let v = if i == 29 {
+                0xffff_fffe
+            } else {
+                i * 0x0800_0000
+            };
+            bed.client
+                .change_property32(PropMode::REPLACE, w, atom, AtomEnum::CARDINAL, &[v])
+                .unwrap();
+        }
+        bed.client.sync().unwrap();
+        bed.turn();
+        assert!(
+            !bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(r, Request::SetOpacity { .. })),
+            "nothing goes before the frame's pacing time"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        bed.state.sync_poll();
+        let ops: Vec<u8> = bed
+            .state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter_map(|r| match r {
+                Request::SetOpacity { opacity, .. } => Some(*opacity),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ops, [254], "one update, with the last value");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
     fn below_client_messages_add_remove_and_toggle_are_told_and_published() {
         use crate::xvfb::winsync::Request;
 
@@ -4584,6 +4725,9 @@ mod tests {
             stack_echo: HashMap::new(),
             sent_at: HashMap::new(),
             due: HashMap::new(),
+            opacity_sent: HashMap::new(),
+            opacity_sent_at: HashMap::new(),
+            opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
         });

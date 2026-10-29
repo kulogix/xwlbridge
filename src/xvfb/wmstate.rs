@@ -502,6 +502,15 @@ pub enum Icccm {
     Iconic,
 }
 
+/// `_NET_WM_WINDOW_OPACITY` as the 8-bit opacity mutter applies, from the
+/// CARDINAL the client wrote (`None`: the property is absent): mutter's
+/// `(guint8)(v * 255.0 / 0xffffffff)` at manage and on every change, for
+/// override-redirect windows too, and 255 (opaque) when the property is not
+/// there (window-props.c).
+pub fn opacity_u8(value: Option<u32>) -> u8 {
+    value.map_or(255, |v| (f64::from(v) * 255.0 / f64::from(u32::MAX)) as u8)
+}
+
 /// ICCCM `WM_STATE` for `state`, as mutter writes it
 /// (`set_wm_state_on_xwindow`, x11/window-x11.c:3662-3680): the state, then
 /// the icon window, None (mutter has no icon windows). Type `WM_STATE`,
@@ -1770,6 +1779,21 @@ mod tests {
         assert!(!s.hidden);
         assert_eq!(icccm, Icccm::Normal);
         assert!(net_wm_state(&s.published(carried), &A).is_empty());
+    }
+
+    #[test]
+    fn opacity_is_converted_as_mutter_converts_it() {
+        // window-props.c (mutter 50.1): (guint8)(v * 255.0 / 0xffffffff);
+        // absent is opaque
+        assert_eq!(opacity_u8(None), 255);
+        assert_eq!(opacity_u8(Some(0)), 0);
+        assert_eq!(opacity_u8(Some(1)), 0);
+        assert_eq!(opacity_u8(Some(0x7fff_ffff)), 127);
+        assert_eq!(opacity_u8(Some(0xffff_fffe)), 254);
+        assert_eq!(opacity_u8(Some(0xffff_ffff)), 255);
+        // half and a byte's tenths are the rounded-down 8-bit values
+        assert_eq!(opacity_u8(Some(0x8080_8080)), 128);
+        assert_eq!(opacity_u8(Some(0x1999_9999)), 25);
     }
 
     #[test]
