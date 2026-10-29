@@ -144,11 +144,11 @@ const WINDOWS_IFACE: &str = "org.xwlbridge.Windows1";
 /// the logical rectangle, the work area, the scale and the `primary` flag.
 type ShellMonitor = (i32, (i32, i32, i32, i32), (i32, i32, i32, i32), f64, bool);
 
-/// The logical rectangle of the primary monitor according to GNOME Shell itself (the
-/// `xwlbridge-windows` extension), or `None` if the extension is not there
-/// or does not answer: it tells apart what mutter's stale primary flags
-/// cannot (see [`super::primary`]).
-pub fn shell_primary(conn: &Connection) -> Option<(i32, i32, i32, i32)> {
+/// GNOME Shell's monitors (`GetMonitors`): each one's index, logical
+/// rectangle, work area, scale and `primary` flag, and the index of the
+/// primary one. `None` when GNOME Shell cannot be asked or does not flag
+/// exactly one monitor.
+pub fn shell_monitors(conn: &Connection) -> Option<(Vec<ShellMonitor>, usize)> {
     let p = Proxy::new(conn, WINDOWS_BUS_NAME, WINDOWS_PATH, WINDOWS_IFACE).ok()?;
     let monitors: Vec<ShellMonitor> = p
         .call("GetMonitors", &())
@@ -156,11 +156,13 @@ pub fn shell_primary(conn: &Connection) -> Option<(i32, i32, i32, i32)> {
         .ok()?;
     // GNOME Shell numbers its monitors its own way: the caller matches the
     // primary by its logical rectangle
-    let mut primaries = monitors.iter().filter(|m| m.4).map(|m| m.1);
-    match (primaries.next(), primaries.next()) {
-        (Some(one), None) => Some(one),
-        _ => None,
+    let mut flagged = monitors.iter().filter(|m| m.4);
+    match (flagged.next(), flagged.next()) {
+        (Some(_), None) => {}
+        _ => return None,
     }
+    let primary = monitors.iter().position(|m| m.4)?;
+    Some((monitors, primary))
 }
 
 /// What the X screen does not depend on: the monitor's colour state and its

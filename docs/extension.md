@@ -282,7 +282,7 @@ process's).
 Not covered here: a real user drag (the `user` flag), several workspaces.
 
 The bridge's side: `src/xvfb/winsync.rs` unit-tests the sync's decisions, and
-`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|sync-nodecorations|off|nofit|state]` runs a bridge
+`contrib/gnome-shell/tests/run_bridge_sync.sh BRIDGE [sync|sync-nodecorations|off|nofit|state|primary]` runs a bridge
 binary with `-showwindows` against this extension in a scratch headless gnome-shell (xlogo and xeyes moved, resized,
 raised and flagged from the X side, and from the desktop by a probe extension): the frame around each window
 (measured on both sides and checked against the `_NET_FRAME_EXTENTS` the bridge declares), placement at map,
@@ -316,5 +316,11 @@ back, a refused activation and a client's
 again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
 extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
 user's next Always on Top change, also on a window that opened while it was away (95 checks on Xvnc, 98 with
-PyQt6). A held-button drag is not covered: the headless shell has no
+PyQt6); `primary` starts the shell with two virtual monitors
+(`--virtual-monitor 1280x800 --virtual-monitor 1024x768`), flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 ->
+Meta-1 through `org.gnome.Mutter.DisplayConfig` (`primary_flip.py`: `GetCurrentState`, then `ApplyMonitorsConfig`
+method 1 with only the primary flag moved, checked against the extension's `GetMonitors`), and after each flip
+checks within 3 s - printing how long it took - that X's RandR primary (`GetOutputPrimary` on Xvnc; the primary
+RandR 1.5 monitor on Xvfb) is the output at the desktop primary monitor's rectangle (`primary_x.py`); `ENGINE=xvnc`
+(default) or `ENGINE=xvfb` picks the engine. A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.

@@ -268,6 +268,104 @@ fn primary_to_set(known: u32, screen: u32) -> u32 {
     if screen != 0 { screen } else { known }
 }
 
+/// A monitor's RandR output and its rectangle on the X screen.
+type MonitorCrtc = (u32, i16, i16, u16, u16);
+
+/// The output [`Agent::follow_primary`] moves RandR's primary to: the desktop
+/// monitor `i`'s RandR output is `preferred`, but Xvnc creates the output of
+/// RFB screen `n` under a stable name and may renumber (or repurpose, on a
+/// resize) the others, so the output under that name (`screen`) wins, then
+/// the single output at the monitor's rectangle `rect`, then `preferred`.
+/// `None` when no output is named and several sit at the rectangle (mirrored
+/// outputs): which of them is the primary is then not known, so X's primary
+/// is left as it is, the same rule as the model's ambiguous rectangle match.
+fn primary_output_for(
+    preferred: u32,
+    screen: Option<u32>,
+    rect: &[(u32, Option<u32>)],
+) -> Option<u32> {
+    if let Some(o) = screen {
+        return Some(o);
+    }
+    match rect {
+        [one] => Some(one.0),
+        [] => Some(preferred),
+        _ => None,
+    }
+}
+
+/// The number `n` in the `VNC-<n>` output Xvnc creates for desktop monitor
+/// `i`'s RFB screen: [`rfb::Layout::from_rects`] numbers the screens 1..=N
+/// (id `i + 1`) but Xvnc names its outputs after the screen's own number, from
+/// 0, so the output number is the monitor's index (one less than the id).
+fn rfb_output_number(i: usize) -> u32 {
+    i as u32
+}
+
+/// Whether the model's monitor `i` names an output `target` other than what X
+/// reports (`x_primary` is RandR's primary output, 0 when it names none): the
+/// read-back says X has not followed the desktop - however unchanged mutter's
+/// stale flag pair reads before and after such a change.
+fn primary_moved(model: Option<usize>, target: Option<u32>, x_primary: u32) -> bool {
+    model.is_some() && x_primary != 0 && target.is_some_and(|t| t != x_primary)
+}
+
+/// How a primary follow goes: it is tried, retried once after Xvnc has had
+/// time to finish writing its layout, and then given up on (said once) rather
+/// than kept in a loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrimaryStep {
+    /// Nothing to follow (no model, no output, or X already agrees).
+    Idle,
+    /// The first try for this desktop primary and X primary.
+    Try,
+    /// The one retry (Xvnc may have written its old layout over the first).
+    Retry,
+    /// Still disagreeing after the retry: say so once.
+    GiveUp,
+    /// Already said; nothing more until the answer or X's primary changes.
+    Reported,
+}
+
+/// The retry state of [`Agent::follow_primary`].
+#[derive(Debug, Default)]
+struct PrimaryFollow {
+    /// The (desktop primary, X primary) pair the tries are for.
+    target: Option<(usize, u32)>,
+    tries: u8,
+    reported: bool,
+}
+
+impl PrimaryFollow {
+    fn step(&mut self, model: Option<usize>, x_primary: u32, needed: bool) -> PrimaryStep {
+        let Some(model) = model.filter(|_| needed && x_primary != 0) else {
+            *self = PrimaryFollow::default();
+            return PrimaryStep::Idle;
+        };
+        let target = (model, x_primary);
+        if self.target != Some(target) {
+            self.target = Some(target);
+            self.tries = 0;
+            self.reported = false;
+        }
+        match self.tries {
+            0 => {
+                self.tries = 1;
+                PrimaryStep::Try
+            }
+            1 => {
+                self.tries = 2;
+                PrimaryStep::Retry
+            }
+            _ if !self.reported => {
+                self.reported = true;
+                PrimaryStep::GiveUp
+            }
+            _ => PrimaryStep::Reported,
+        }
+    }
+}
+
 /// A screen size a client set, not handed to the desktop yet.
 #[derive(Clone, Copy)]
 struct DynresNext {
@@ -1684,6 +1782,20 @@ struct Agent {
     /// The desktop monitor each RandR output carries (set with the RandR 1.5
     /// monitors; used to tell an emulated output from a real one).
     monitor_outputs: Vec<u32>,
+    /// Each monitor's output and rectangle (a desktop monitor each RandR
+    /// output carries), and each monitor's connector: what
+    /// [`Self::follow_primary`] needs to move the primary without rebuilding
+    /// the RandR 1.5 monitors.
+    monitor_rects: Vec<Option<MonitorCrtc>>,
+    monitor_names: Vec<Vec<u8>>,
+    /// The desktop's primary moved before Xvnc's outputs existed (its layout
+    /// was being written): [`Self::follow_primary`] runs once they are there.
+    primary_pending: bool,
+    /// The bounded tries of [`Self::follow_primary`].
+    primary_follow: PrimaryFollow,
+    /// The last primary follow was left alone because several outputs share
+    /// the desktop primary monitor's rectangle (said once, not per sync).
+    primary_mirrored: bool,
     /// The CRTC state that is the desktop's (before any client mode change),
     /// per CRTC: the mode to restore on leave.
     crtc_state: HashMap<u32, CrtcSnap>,
@@ -2119,6 +2231,11 @@ impl Agent {
             layout_ours: false,
             rfb_socket,
             monitor_outputs: Vec::new(),
+            monitor_rects: Vec::new(),
+            monitor_names: Vec::new(),
+            primary_pending: false,
+            primary_follow: PrimaryFollow::default(),
+            primary_mirrored: false,
             crtc_state: HashMap::new(),
             emulated: Vec::new(),
             net_wm_state_atom,
@@ -3059,6 +3176,58 @@ impl Agent {
             self.monitors = monitors;
             self.refresh_crtc_state();
         }
+        // The desktop's primary follows the model's answer even when only the
+        // primary changed: Xvnc keeps its own RandR state and writes the old
+        // primary back on its next update (V22). Read X's primary back and
+        // move it when it differs, without rebuilding the RandR 1.5 monitors;
+        // one retry covers Xvnc still writing the layout, then it is said once
+        // rather than retried in a loop.
+        if self.rfb_layout {
+            match self.monitors.iter().position(|m| m.primary) {
+                Some(i) => {
+                    let x_primary = self.x_primary()?;
+                    match self.primary_target(i, x_primary)? {
+                        Some(target) => {
+                            let needed = self.primary_pending
+                                || primary_moved(Some(i), Some(target), x_primary);
+                            match self.primary_follow.step(Some(i), x_primary, needed) {
+                                PrimaryStep::Try | PrimaryStep::Retry => {
+                                    self.primary_pending = false;
+                                    if let Err(e) = self.follow_primary(i, target) {
+                                        crate::vlog!(
+                                            "xvfb: can't move RandR's primary output: {e}"
+                                        );
+                                    }
+                                }
+                                PrimaryStep::GiveUp => {
+                                    self.primary_pending = false;
+                                    crate::warning!(
+                                        "xvfb: X still has RandR's primary output {x_primary}, \
+                                         not the desktop's {target}; not trying again for this \
+                                         change"
+                                    );
+                                }
+                                PrimaryStep::Idle | PrimaryStep::Reported => {
+                                    if !needed {
+                                        self.primary_pending = false;
+                                    }
+                                }
+                            }
+                        }
+                        // Xvnc's outputs are not there yet (its layout is
+                        // being written): follow once they are.
+                        None => self.primary_pending = true,
+                    }
+                }
+                None => {
+                    self.primary_pending = false;
+                    self.primary_follow = PrimaryFollow::default();
+                }
+            }
+        } else {
+            self.primary_pending = false;
+            self.primary_follow = PrimaryFollow::default();
+        }
         // With one output per monitor, a refresh change is per output: the
         // primary output states the primary monitor's refresh (X clients pace
         // themselves from it). The screen and the other outputs stay.
@@ -3673,8 +3842,18 @@ impl Agent {
         self.monitor_outputs = monitor_outputs.iter().flatten().copied().collect();
         // RandR's primary output: GNOME's primary monitor (RandR 1.3's
         // RRSetOutputPrimary is server state, no driver needed)
-        if let Some(Some(o)) = monitor_outputs.get(primary)
-            && let Err(e) = randr::set_output_primary(&self.conn, self.root, *o)
+        let x_primary = monitor_outputs.get(primary).copied().flatten().or_else(|| {
+            // another client's radius (Xvnc repurposes the outputs while it
+            // writes its layout): the output at the monitor's rectangle
+            let m = monitors.get(primary)?;
+            out_rects
+                .iter()
+                .rev()
+                .find(|(_, x, y, w, h)| (*x, *y, *w, *h) == (m.x, m.y, m.width, m.height))
+                .map(|&(o, ..)| o)
+        });
+        if let Some(o) = x_primary
+            && let Err(e) = randr::set_output_primary(&self.conn, self.root, o)
         {
             crate::vlog!("xvfb: can't set RandR's primary output: {e}");
         }
@@ -3718,8 +3897,131 @@ impl Agent {
             )?;
             self.monitor_atoms.push(atom);
         }
+        self.monitor_rects = monitor_outputs
+            .iter()
+            .zip(monitors)
+            .map(|(o, m)| o.map(|o| (o, m.x, m.y, m.width, m.height)))
+            .collect();
+        self.monitor_names = monitors.iter().map(|m| m.name.clone()).collect();
         self.conn.sync()?;
         Ok(())
+    }
+
+    /// The output that carries desktop monitor `i`, as X has it now (the
+    /// `VNC-<n>` output Xvnc made for the monitor's RFB screen, whose id is
+    /// `n + 1`, wins; else an output at the monitor's rectangle; else the
+    /// monitor's own output), or `None` while Xvnc's outputs are not there
+    /// (its layout is being written).
+    fn primary_target(&mut self, i: usize, x_primary: u32) -> Result<Option<u32>, AnyError> {
+        let Some((fallback, x, y, w, h)) = self.monitor_rects.get(i).copied().flatten().or(self
+            .monitor_rects
+            .iter()
+            .flatten()
+            .next()
+            .copied())
+        else {
+            return Ok(None);
+        };
+        let crtc_rects: Vec<(u32, (i16, i16, u16, u16))> = self
+            .current_crtcs()
+            .into_iter()
+            .map(|c| (c.output, (c.x, c.y, c.width, c.height)))
+            .collect();
+        if crtc_rects.is_empty() {
+            return Ok(None);
+        }
+        // each live output with its `VNC-<n>` number, if it has one
+        let outputs: Vec<(u32, Option<u32>)> = crtc_rects
+            .iter()
+            .map(|&(o, _)| (o, self.output_number(o)))
+            .collect();
+        let number = rfb_output_number(i);
+        let at_rect: Vec<(u32, Option<u32>)> = crtc_rects
+            .iter()
+            .zip(&outputs)
+            .filter(|((_, r), _)| *r == (x, y, w, h))
+            .map(|(&(o, _), &(_, n))| (o, n))
+            .collect();
+        let named = outputs
+            .iter()
+            .find(|&(_, n)| *n == Some(number))
+            .map(|&(o, _)| o);
+        let Some(output) = primary_output_for(fallback, named, &at_rect) else {
+            // mirrored outputs at the monitor's rectangle, none named for
+            // it: which one is the primary is not known, so X's is left as
+            // it is (once said, not on every sync)
+            if !self.primary_mirrored {
+                self.primary_mirrored = true;
+                crate::warning!(
+                    "xvfb: {} outputs sit at the desktop primary monitor's rectangle and none \
+                     is named for its RFB screen; leaving RandR's primary output as it is",
+                    at_rect.len()
+                );
+            }
+            return Ok(Some(x_primary));
+        };
+        self.primary_mirrored = false;
+        Ok(Some(output))
+    }
+
+    /// The desktop's primary monitor changed while Xvnc's RFB layout stayed
+    /// the same (V22). Xvnc names no primary: it keeps its RandR state
+    /// (`vncRandRUpdateSetTime`), carries the primary over from it and lays
+    /// its outputs out from it (while it is writing an RFB screen layout,
+    /// `randr_select_timestamps`) - so its first update after a primary
+    /// change shows the old primary even when X and the desktop were 1:1 a
+    /// moment before, and nothing re-reads it until something reconfigures
+    /// the layout. The desktop is the authority: X's primary is moved here to
+    /// the target output - the `VNC-<n>` output Xvnc created for the
+    /// monitor's RFB screen, at the monitor's rectangle, not the primary now.
+    /// The RandR 1.5 monitors are not rebuilt, so a client's `>`/`=`
+    /// arrangements (and any other data) stay. Reading X's primary back says
+    /// whether Xvnc wrote over it; [`PrimaryFollow`] bounds the tries.
+    fn follow_primary(&mut self, i: usize, output: u32) -> Result<(), AnyError> {
+        let x_primary = self.x_primary()?;
+        if x_primary == output {
+            return Ok(());
+        }
+        randr::set_output_primary(&self.conn, self.root, output)?;
+        self.conn.sync()?;
+        let now = self.x_primary()?;
+        if now != output {
+            return Err(format!("X still has primary output {now}, not {output}").into());
+        }
+        let outputs: Vec<(u32, Option<u32>)> = self
+            .current_crtcs()
+            .into_iter()
+            .map(|c| (c.output, self.output_number(c.output)))
+            .collect();
+        crate::vlog!(
+            "xvfb: the desktop's primary is {:?}: RandR's primary output is now {output} \
+             (RFB screen {}); X had {x_primary}; outputs {outputs:?}",
+            self.monitor_names
+                .get(i)
+                .map(|n| String::from_utf8_lossy(n).into_owned()),
+            i + 1
+        );
+        Ok(())
+    }
+
+    /// RandR's primary output as X has it now (0 when X names none).
+    fn x_primary(&self) -> Result<u32, AnyError> {
+        Ok(randr::get_output_primary(&self.conn, self.root)?
+            .reply()?
+            .output)
+    }
+
+    /// The output's name (`VNC-<n>` on Xvnc: the output it made for RFB screen
+    /// `n`, whose id is `n + 1`).
+    fn output_number(&self, o: u32) -> Option<u32> {
+        let info = randr::get_output_info(&self.conn, o, 0)
+            .ok()?
+            .reply()
+            .ok()?;
+        String::from_utf8_lossy(&info.name)
+            .strip_prefix("VNC-")?
+            .parse::<u32>()
+            .ok()
     }
 
     // ---- per-output mode emulation (option B) ----
@@ -4559,7 +4861,10 @@ fn include_keymap(text: &str, group: u32) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Monitor, primary_index, primary_to_set};
+    use super::{
+        Monitor, PrimaryFollow, PrimaryStep, primary_index, primary_moved, primary_output_for,
+        primary_to_set, rfb_output_number,
+    };
 
     /// The desktop's monitors, as `sync_screen` reads them: output 0 and 1
     /// side by side, `primary` naming the one GNOME shows its top bar on.
@@ -4609,6 +4914,92 @@ mod tests {
         assert_eq!(primary_to_set(9, 7), 7);
         // nothing known yet
         assert_eq!(primary_to_set(0, 0), 0);
+    }
+
+    /// V22: which output `follow_primary` moves the primary to. Xvnc numbers
+    /// its outputs by RFB screen, so the one under the RFB screen's name wins;
+    /// an output at the monitor's rectangle is the fallback; the output the
+    /// monitor was bound to when the RandR 1.5 monitors were made is last.
+    /// Several outputs at the rectangle (mirrored) and none named are no
+    /// answer at all.
+    #[test]
+    fn x_vnc_puts_the_primary_on_the_output_of_the_rfb_screen() {
+        // the output named for the RFB screen wins, whatever its id
+        assert_eq!(
+            primary_output_for(41, Some(42), &[(41, Some(1)), (42, Some(2))]),
+            Some(42)
+        );
+        // Xvnc's numbering is not the monitor's order: VNC-0 at the rectangle
+        assert_eq!(
+            primary_output_for(52, Some(51), &[(52, Some(0)), (51, Some(1))]),
+            Some(51)
+        );
+        // no VNC-<n> output: the single output at the rectangle
+        assert_eq!(primary_output_for(52, None, &[(60, Some(0))]), Some(60));
+        // mirrored outputs at the rectangle and none named: no guess, X's
+        // primary is left as it is
+        assert_eq!(
+            primary_output_for(52, None, &[(52, None), (60, Some(0))]),
+            None
+        );
+        // nothing at the rectangle: the monitor's own output
+        assert_eq!(primary_output_for(52, None, &[]), Some(52));
+    }
+
+    /// V22: the number in Xvnc's `VNC-<n>` name is the monitor's index, one
+    /// less than its RFB screen's id (rfb.rs numbers the screens 1..=N): the
+    /// live e2e (run_bridge_sync.sh primary) caught the port matching the id
+    /// instead, which made every `VNC-<n>` one monitor too far.
+    #[test]
+    fn the_vnc_output_number_is_the_monitors_index() {
+        let layout =
+            super::rfb::Layout::from_rects(2560, 800, &[(0, 0, 1280, 800), (1280, 0, 1280, 800)]);
+        for (i, screen) in layout.screens.iter().enumerate() {
+            assert_eq!(screen.id, i as u32 + 1);
+            assert_eq!(rfb_output_number(i), i as u32);
+            assert_eq!(rfb_output_number(i) + 1, screen.id);
+        }
+    }
+
+    /// V22: X's primary is read back (`GetOutputPrimary`): the model's monitor
+    /// is followed when its output differs, and nothing is moved when X already
+    /// has it.
+    #[test]
+    fn x_primary_is_read_back_and_followed_when_it_differs() {
+        let before = two_heads(7);
+        // X is on VNC-1 (output 9); the model says monitor 1 (VNC-0, output 7)
+        assert!(primary_moved(Some(1), Some(7), 9));
+        // the model agrees with X: nothing to do
+        assert!(!primary_moved(Some(0), Some(7), 7));
+        // no answer from the model: nothing is moved (never a guess)
+        assert!(!primary_moved(None, Some(7), 9));
+        // X names no primary output (nothing to move from)
+        assert!(!primary_moved(Some(1), Some(7), 0));
+        // no output of the model's monitor is known: no answer either
+        assert!(!primary_moved(Some(1), None, 9));
+        // the same monitors read the same before and after a primary-only
+        // change (mutter's stale pair): only the read-back can tell
+        assert_eq!(before, two_heads(7));
+    }
+
+    /// V22: after Xvnc's layout is written, the primary is retried once and
+    /// then the disagreement is said once; no loop, and a new change gets its
+    /// own try.
+    #[test]
+    fn a_primary_follow_retries_once_then_reports_once() {
+        let mut f = PrimaryFollow::default();
+        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Try);
+        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Retry);
+        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::GiveUp);
+        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Reported);
+        // X follows the desktop: the tries end
+        assert_eq!(f.step(Some(1), 7, false), PrimaryStep::Idle);
+        // a new primary change gets a first try and one retry of its own
+        assert_eq!(f.step(Some(0), 9, true), PrimaryStep::Try);
+        assert_eq!(f.step(Some(0), 9, true), PrimaryStep::Retry);
+        // no model or no X primary: never a guess
+        assert_eq!(f.step(None, 9, true), PrimaryStep::Idle);
+        assert_eq!(f.step(Some(0), 0, true), PrimaryStep::Idle);
     }
 
     /// A BellNotify from keyboard `device_id`.

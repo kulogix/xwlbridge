@@ -20,11 +20,15 @@
 # :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
 # again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
 # covered), and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
-# on a window that opened while the extension was away). ENGINE picks the engine (xvnc, or xvfb; nofit always uses
-# xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example -nodecorations for state,
-# off or nofit).
-# Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state)
-# python3-gi with GTK 3 (PyQt6 optional), never inside your own desktop session (it refuses to run where a
+# on a window that opened while the extension was away); primary starts the shell with two virtual monitors and
+# flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 -> Meta-1 through org.gnome.Mutter.DisplayConfig
+# (primary_flip.py), then checks within 3 s after each flip - and prints how long it took - that X's RandR primary
+# (GetOutputPrimary on Xvnc; the primary RandR 1.5 monitor where the engine has a single output, as Xvfb does) is
+# the output at the desktop's primary monitor's rectangle (primary_x.py). ENGINE picks the engine (xvnc, or xvfb;
+# nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
+# -nodecorations for state, off or nofit).
+# Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state,
+# primary) python3-gi with GTK 3 (PyQt6 optional), never inside your own desktop session (it refuses to run where a
 # gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
@@ -33,11 +37,13 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_bridge_sync.sh /path/to/xwlbridge [sync|sync-nodecorations|off|nofit|state]}; MODE=${2:-sync}
-case $MODE in sync|off|nofit|state) DECOR=() ;; sync-nodecorations) DECOR=(-nodecorations) ;;
+BRIDGE=${1:?usage: run_bridge_sync.sh /path/to/xwlbridge [sync|sync-nodecorations|off|nofit|state|primary]}; MODE=${2:-sync}
+case $MODE in sync|off|nofit|state|primary) DECOR=() ;; sync-nodecorations) DECOR=(-nodecorations) ;;
   *) echo "run_bridge_sync.sh: unknown mode $MODE" >&2; exit 2 ;; esac
 MONITORS="--virtual-monitor 1280x720"; ENGINE=${ENGINE:-xvnc}; BRIDGE_ARGS=${BRIDGE_ARGS:-}
 [ "$MODE" = nofit ] && { MONITORS="$MONITORS --virtual-monitor 1024x768"; ENGINE=${ENGINE_NOFIT:-xvfb}; }
+# primary: two logical monitors of different sizes, so a primary-only flip is a change (as run_windows_ext.sh)
+[ "$MODE" = primary ] && MONITORS="--virtual-monitor 1280x800 --virtual-monitor 1024x768" 
 case $ENGINE in xvnc) XSERVER=Xvnc ;; xvfb) XSERVER=Xvfb ;; *) echo "run_bridge_sync.sh: ENGINE is xvnc or xvfb" >&2; exit 2 ;; esac
 for t in gnome-shell $XSERVER xlogo xeyes xdotool python3; do
   command -v $t >/dev/null || { echo "run_bridge_sync.sh: $t is not installed here" >&2; exit 2; }
@@ -48,7 +54,7 @@ if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedeskt
   echo "run_bridge_sync.sh: a gnome-shell already runs on this session bus: refusing (use a scratch session)" >&2; exit 2
 fi
 export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"
-OUT=$(mktemp -d); unset WAYLAND_DISPLAY DISPLAY
+OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; unset WAYLAND_DISPLAY DISPLAY
 PIDS=""; trap 'kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
 EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
@@ -625,6 +631,36 @@ elif [ "$MODE" = nofit ]; then
   check "the user's first Always on Top on a window that opened while it was away: in its _NET_WM_STATE" \
     "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
   check "geometry off throughout: no MoveResize" "$(sends)" 0
+elif [ "$MODE" = primary ]; then
+  check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
+  # X's primary as X shows it: RandR's primary output on Xvnc, whose outputs move. An engine with a single
+  # output (Xvfb) cannot move it, so there the primary RandR 1.5 monitor (the one the bridge names) is read.
+  XPRIMARY=output; [ "$ENGINE" = xvfb ] && XPRIMARY=monitor
+  xprimary() { env -u WAYLAND_DISPLAY python3 "$HERE/primary_x.py" "$XPRIMARY"; }
+  deskprimary() { env -u WAYLAND_DISPLAY -u DISPLAY python3 "$HERE/primary_flip.py" "$@"; }
+  # Make INDEX the desktop's primary, then wait up to 3 s for X's primary to be at its rectangle (and print how
+  # long that took): the fix's whole point is that the first such change is followed too.
+  flip() {
+    local idx=$1 rect t0 now ms
+    t0=$(date +%s%N)
+    if ! rect=$(deskprimary "$idx"); then
+      check "the desktop makes monitor $idx primary" "the flip failed" "a primary logical monitor"
+      return
+    fi
+    while :; do
+      now=$(date +%s%N); ms=$(( (now - t0) / 1000000 ))
+      [ "$(xprimary)" = "$rect" ] && break
+      [ "$ms" -ge 3000 ] && break
+      sleep 0.02
+    done
+    check "the desktop makes monitor $idx primary: X's primary is its output (${ms} ms)"       "$(xprimary), $([ "$ms" -lt 3000 ] && echo followed || echo not followed)" \
+      "$rect, followed"
+  }
+  read -r P0 R0 <<<"$(deskprimary current)"
+  check "the desktop starts with monitor 0 primary at $R0" "$P0" 0
+  flip 1
+  flip 0
+  flip 1
 else
   check "extension=off: no sync" "$(grep -c 'window sync with the desktop is off' "$OUT/bridge.log")" 1
   check "extension=off: USPosition is not applied (0.1.2)" "$([ "$(dpos xlogo)" != "$(fr 50 100)" ] && echo yes)" yes

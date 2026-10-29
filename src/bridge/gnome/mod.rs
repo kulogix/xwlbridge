@@ -1987,7 +1987,7 @@ impl Backend {
         let rects: Vec<(i32, i32, i32, i32)> =
             monitors.iter().map(|m| (m.lx, m.ly, m.lw, m.lh)).collect();
         let mut src = ShellPrimary(&self.conn, &rects);
-        let primary = self.primary.update(&flags, &mut src);
+        let primary = self.primary.update(&flags, &rects, &mut src);
         for (i, m) in monitors.iter_mut().enumerate() {
             m.primary = primary == Some(i);
         }
@@ -2213,15 +2213,22 @@ impl Backend {
     }
 }
 
-/// GNOME Shell's own view of the monitors, for [`primary::PrimaryModel`].
-/// GNOME Shell's view of the primary, for the monitors just read (their
-/// logical rectangles, in the same order).
+/// GNOME Shell's own view of the monitors, for [`primary::PrimaryModel`]:
+/// its `GetMonitors` answer, and the monitors just read (their logical
+/// rectangles, in the same order: the model matches the primary by rectangle).
 struct ShellPrimary<'a>(&'a Connection, &'a [(i32, i32, i32, i32)]);
 
 impl primary::PrimarySource for ShellPrimary<'_> {
-    fn shell_primary(&mut self) -> Option<usize> {
-        let rect = dbus::shell_primary(self.0)?;
-        self.1.iter().position(|r| *r == rect)
+    fn origin(&self) -> (i32, i32) {
+        (
+            self.1.iter().map(|r| r.0).min().unwrap_or(0),
+            self.1.iter().map(|r| r.1).min().unwrap_or(0),
+        )
+    }
+
+    fn shell_monitors(&mut self) -> Option<(Vec<(i32, i32, i32, i32)>, usize)> {
+        let (monitors, primary) = dbus::shell_monitors(self.0)?;
+        Some((monitors.into_iter().map(|m| m.1).collect(), primary))
     }
 
     fn log(&mut self, msg: &str) {
