@@ -1573,9 +1573,13 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        // larger than one X request on the requestor's display, so the relay
-        // serves it in INCR steps and the first reader can stop after one
-        let value = vec![b'z'; 20 << 20];
+        // larger than one X request on the requestor's display (lowered to
+        // 1 MiB here), so the relay serves it in INCR steps and the first
+        // reader can stop after one; small enough (16 of the owner's steps)
+        // that the fetch stays far under TRANSFER_TIMEOUT on a loaded
+        // parallel run (20 MiB, 80 steps, did not: the relay expired it)
+        relay.sides[requester_side].max_req = 1 << 20;
+        let value = vec![b'z'; 4 << 20];
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
         let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
         owner.force_incr = true;
@@ -1601,7 +1605,7 @@ mod tests {
             )
             .unwrap();
         first.conn.flush().unwrap();
-        // generous deadlines: the relay fetches all 20 MiB from the owner in
+        // generous deadlines: the relay fetches the whole value from the owner in
         // INCR steps before the first chunk goes out, and the parallel test
         // run can make that take seconds (measured: over 5 s under load)
         let start = Instant::now();
