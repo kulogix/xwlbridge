@@ -10,10 +10,16 @@
 //!
 //! For each selection the relay is a proxy owner: when a client on one display
 //! takes it, the relay takes it on the other, and answers each conversion
-//! there by converting from the real owner on demand (nothing is copied ahead
-//! of a paste). Atoms are per display, so target names, property types and
-//! atom-valued data (TARGETS) are translated by name. Values larger than one
-//! request go out incrementally (INCR), and INCR answers are read the same way.
+//! there by converting from the real owner on demand. The first conversion of
+//! a target fetches the whole value from the owner and keeps it (up to
+//! [`MAX_SELECTION_BYTES`], the cache as a whole within [`INFLIGHT_CAP`]), so
+//! every later reader is served from that copy while the owner is the same: a
+//! reader that stops early cannot cut the next one short. Atoms are per
+//! display, so target names, property types and atom-valued data (TARGETS) are
+//! translated by name. Values larger than one request go out incrementally
+//! (INCR), and INCR answers are read the same way; one that ends with no bytes
+//! is a 0-byte value, answered as a 0-length property at once, and an owner
+//! that goes away mid-transfer is refused at once, not when a timeout expires.
 //!
 //! Our own ownership comes back from each display as an owner change naming
 //! our window, which is how the relay tells it from a real one (no loop).
@@ -209,7 +215,7 @@ struct Outgoing {
     property: Atom,
     type_: Atom,
     format: u8,
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     offset: usize,
     /// The final zero-length step was written.
     finished: bool,
@@ -235,9 +241,25 @@ struct Relay {
     /// again for a while, and what arrives on them is thrown away (an INCR
     /// answer step by step, so the owner isn't left waiting).
     cooling: Vec<(usize, Atom, Instant)>,
+    /// Values already fetched from an owner, per selection and target, so
+    /// every requestor is served from one copy: a reader that closes early
+    /// cannot cut the value short for the next one. Cleared when the owner
+    /// changes.
+    cache: Vec<CacheEntry>,
     /// Conversions refused for [`INFLIGHT_CAP`] since the last log line, and
     /// when that was.
     capped: (u64, Option<Instant>),
+}
+
+#[derive(Clone)]
+struct CacheEntry {
+    src: usize,
+    sel: usize,
+    /// The target atom of `src`.
+    target: Atom,
+    type_: Atom,
+    format: u8,
+    data: Arc<[u8]>,
 }
 
 /// Starts the relay on its own thread. `engine` is a connection to the
@@ -277,6 +299,7 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                         forwards: Vec::new(),
                         outgoing: Vec::new(),
                         cooling: Vec::new(),
+                        cache: Vec::new(),
                         capped: (0, None),
                     };
                     let err = relay.run();
@@ -492,6 +515,7 @@ impl Relay {
                             SIDE_NAMES[side],
                             self.sel_names[i]
                         );
+                        self.owner_gone(side, i);
                         self.sels[i].source = None;
                         self.disown(other(side), i)?;
                     }
@@ -529,10 +553,37 @@ impl Relay {
     /// A client on `side` took selection `i`: own it on the other display.
     fn took(&mut self, side: usize, i: usize) -> Result<(), AnyError> {
         self.sels[i].source = Some(side);
+        self.cache.retain(|c| c.sel != i);
         let o = &self.sides[other(side)];
         o.conn
             .set_selection_owner(o.win, o.sel_atoms[i], CURRENT_TIME)?;
         Ok(())
+    }
+
+    /// The real owner of selection `i` on `side` went away: every conversion
+    /// still waiting for it is refused now, not at [`TRANSFER_TIMEOUT`], so a
+    /// requestor (and through it a Wayland reader) sees the failure at once
+    /// instead of an empty success after the proxy ownership is dropped.
+    fn owner_gone(&mut self, side: usize, i: usize) {
+        self.cache.retain(|c| c.sel != i);
+        let mut k = 0;
+        while k < self.forwards.len() {
+            let f = &self.forwards[k];
+            if f.src != side || f.sel != i {
+                k += 1;
+                continue;
+            }
+            let f = self.forwards.remove(k);
+            crate::cliplog!(
+                "relay: {} {}: owner went away mid-transfer; refusing",
+                SIDE_NAMES[side],
+                self.sel_names[i]
+            );
+            if f.retries > 0 {
+                self.cooling.push((f.src, f.prop, Instant::now()));
+            }
+            let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
+        }
     }
 
     /// Gives up our proxy ownership of selection `i` on `side`, if we still hold it.
@@ -589,6 +640,27 @@ impl Relay {
             return refuse(&self.sides[side].conn, &e);
         };
         let target = translate(&mut self.sides, side, e.target)?;
+        if let Some(hit) = self
+            .cache
+            .iter()
+            .rev()
+            .find(|c| c.src == src && c.sel == i && c.target == target)
+            .cloned()
+        {
+            let now = Instant::now();
+            let f = Forward {
+                sel: i,
+                src,
+                prop: 0,
+                target,
+                req: e,
+                since: now,
+                asked: now,
+                retries: 0,
+                incr: None,
+            };
+            return self.deliver_shared(f, hit.type_, hit.format, hit.data);
+        }
         let s = &self.sides[src];
         s.conn.delete_property(s.win, prop)?;
         s.conn
@@ -714,7 +786,10 @@ impl Relay {
             return refuse(&self.sides[other(side)].conn, &f.req);
         }
         let f = self.forwards.remove(pos);
-        self.deliver(f, r.type_, r.format, r.value)
+        let type_ = r.type_;
+        let format = r.format;
+        let data = self.remember(f.src, f.sel, f.target, type_, format, r.value);
+        self.deliver_shared(f, type_, format, data)
     }
 
     /// One INCR step of an answer arrived on our window on `side`.
@@ -782,21 +857,75 @@ impl Relay {
         }
         let mut f = self.forwards.remove(pos);
         let (type_, format, data) = f.incr.take().expect("checked above");
-        self.deliver(f, type_, format, data)
+        let data = self.remember(f.src, f.sel, f.target, type_, format, data);
+        self.deliver_shared(f, type_, format, data)
+    }
+
+    /// Records a fetched value so later requestors are served from it, and
+    /// returns it for the requestor that fetched it.
+    fn remember(
+        &mut self,
+        src: usize,
+        sel: usize,
+        target: Atom,
+        type_: Atom,
+        format: u8,
+        data: Vec<u8>,
+    ) -> Arc<[u8]> {
+        let data: Arc<[u8]> = Arc::from(data);
+        if data.len() > MAX_SELECTION_BYTES {
+            return data;
+        }
+        self.cache
+            .retain(|c| !(c.src == src && c.sel == sel && c.target == target));
+        let mut held: usize = self.cache.iter().map(|c| c.data.len()).sum();
+        while held + data.len() > INFLIGHT_CAP {
+            let Some(old) = self.cache.first() else {
+                break;
+            };
+            held = held.saturating_sub(old.data.len());
+            self.cache.remove(0);
+        }
+        self.cache.push(CacheEntry {
+            src,
+            sel,
+            target,
+            type_,
+            format,
+            data: data.clone(),
+        });
+        data
     }
 
     /// Hands a value from the owner on `f.src` to the requestor on the other
     /// display, translated to that display's atoms.
-    fn deliver(
+    fn deliver_shared(
         &mut self,
         f: Forward,
         type_: Atom,
         format: u8,
-        mut data: Vec<u8>,
+        mut data: Arc<[u8]>,
     ) -> Result<(), AnyError> {
         let (src, dst) = (f.src, other(f.src));
         if type_ == NONE {
-            return refuse(&self.sides[dst].conn, &f.req);
+            if !data.is_empty() {
+                return refuse(&self.sides[dst].conn, &f.req);
+            }
+            // An INCR answer that ends with no byte at all carries no type in
+            // its first and only step. That is a 0-byte value, not a refusal:
+            // answer it as a 0-length property of the requested type at once.
+            let type_d = f.req.target;
+            let d = &self.sides[dst];
+            d.conn.change_property(
+                PropMode::REPLACE,
+                f.req.requestor,
+                f.req.property,
+                type_d,
+                format,
+                0,
+                &[],
+            )?;
+            return notify(&d.conn, &f.req, f.req.property);
         }
         let atom_valued = format == 32
             && (type_ == Atom::from(AtomEnum::ATOM)
@@ -816,7 +945,7 @@ impl Relay {
                 }
                 out.extend_from_slice(&t.to_ne_bytes());
             }
-            data = out;
+            data = Arc::from(out);
         }
         let type_d = translate(&mut self.sides, src, type_)?;
         let d = &self.sides[dst];
@@ -872,7 +1001,7 @@ impl Relay {
             type_d,
             format,
             (data.len() / unit) as u32,
-            &data,
+            data.as_ref(),
         )?;
         notify(&d.conn, &f.req, f.req.property)
     }
@@ -1025,7 +1154,544 @@ fn refuse(conn: &RustConnection, e: &SelectionRequestEvent) -> Result<(), AnyErr
 
 #[cfg(test)]
 mod tests {
+    use x11rb::CURRENT_TIME;
+    use x11rb::protocol::xproto::{
+        Atom, AtomEnum, ConnectionExt as _, CreateWindowAux, EventMask, SELECTION_NOTIFY_EVENT,
+        SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
+    };
+
     use super::cookie_for;
+    use super::*;
+    use crate::xvfb::tests::TestXvfb;
+
+    fn intern(conn: &RustConnection, name: &str) -> Atom {
+        conn.intern_atom(false, name.as_bytes())
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom
+    }
+
+    fn window(conn: &RustConnection) -> Window {
+        let win = conn.generate_id().unwrap();
+        let root = conn.setup().roots[0].root;
+        conn.create_window(
+            0,
+            win,
+            root,
+            0,
+            0,
+            1,
+            1,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        win
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Mode {
+        Idle,
+        IncrHeader,
+        IncrChunk,
+        EmptyIncr,
+    }
+
+    struct Owner {
+        conn: RustConnection,
+        win: Window,
+        incr: Atom,
+        value: Vec<u8>,
+        empty_incr: bool,
+        force_incr: bool,
+        destroy_after_first_chunk: bool,
+        answer_once: bool,
+        answered: bool,
+        requestor: Window,
+        property: Atom,
+        target: Atom,
+        offset: usize,
+        mode: Mode,
+        destroyed: bool,
+    }
+
+    impl Owner {
+        fn new(conn: RustConnection, sel: Atom, value: Vec<u8>, empty_incr: bool) -> Owner {
+            let win = window(&conn);
+            conn.set_selection_owner(win, sel, CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            conn.flush().unwrap();
+            let incr = intern(&conn, "INCR");
+            Owner {
+                conn,
+                win,
+                incr,
+                value,
+                empty_incr,
+                force_incr: false,
+                destroy_after_first_chunk: false,
+                answer_once: false,
+                answered: false,
+                requestor: NONE,
+                property: 0,
+                target: 0,
+                offset: 0,
+                mode: Mode::Idle,
+                destroyed: false,
+            }
+        }
+
+        fn notify(&self, request: &SelectionRequestEvent, property: Atom) {
+            self.conn
+                .send_event(
+                    false,
+                    request.requestor,
+                    EventMask::NO_EVENT,
+                    SelectionNotifyEvent {
+                        response_type: SELECTION_NOTIFY_EVENT,
+                        sequence: 0,
+                        time: request.time,
+                        requestor: request.requestor,
+                        selection: request.selection,
+                        target: request.target,
+                        property,
+                    },
+                )
+                .unwrap();
+        }
+
+        fn on_event(&mut self, ev: &Event) {
+            match ev {
+                Event::SelectionRequest(e) if e.owner == self.win => {
+                    if self.answer_once && self.answered {
+                        self.conn
+                            .send_event(
+                                false,
+                                e.requestor,
+                                EventMask::NO_EVENT,
+                                SelectionNotifyEvent {
+                                    response_type: SELECTION_NOTIFY_EVENT,
+                                    sequence: 0,
+                                    time: e.time,
+                                    requestor: e.requestor,
+                                    selection: e.selection,
+                                    target: e.target,
+                                    property: NONE,
+                                },
+                            )
+                            .unwrap();
+                        self.conn.flush().unwrap();
+                        return;
+                    }
+                    self.answered = true;
+                    self.requestor = e.requestor;
+                    self.target = e.target;
+                    self.property = if e.property == NONE {
+                        e.target
+                    } else {
+                        e.property
+                    };
+                    self.offset = 0;
+                    self.conn
+                        .change_window_attributes(
+                            e.requestor,
+                            &ChangeWindowAttributesAux::new()
+                                .event_mask(EventMask::PROPERTY_CHANGE),
+                        )
+                        .unwrap();
+                    self.mode = if self.empty_incr {
+                        self.conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                self.property,
+                                self.incr,
+                                &[0],
+                            )
+                            .unwrap();
+                        self.notify(e, self.property);
+                        Mode::EmptyIncr
+                    } else if self.force_incr
+                        || self.value.len() + 1024 > self.conn.maximum_request_bytes()
+                    {
+                        self.conn
+                            .change_property32(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                self.property,
+                                self.incr,
+                                &[self.value.len() as u32],
+                            )
+                            .unwrap();
+                        self.notify(e, self.property);
+                        Mode::IncrHeader
+                    } else {
+                        self.conn
+                            .change_property(
+                                PropMode::REPLACE,
+                                e.requestor,
+                                self.property,
+                                e.target,
+                                8,
+                                self.value.len() as u32,
+                                &self.value,
+                            )
+                            .unwrap();
+                        self.notify(e, self.property);
+                        Mode::Idle
+                    };
+                    self.conn.flush().unwrap();
+                }
+                Event::PropertyNotify(e)
+                    if e.state == Property::DELETE
+                        && e.window == self.requestor
+                        && e.atom == self.property =>
+                {
+                    match self.mode {
+                        Mode::EmptyIncr => {
+                            self.conn
+                                .change_property(
+                                    PropMode::REPLACE,
+                                    self.requestor,
+                                    self.property,
+                                    self.target,
+                                    8,
+                                    0,
+                                    &[],
+                                )
+                                .unwrap();
+                            self.mode = Mode::Idle;
+                        }
+                        Mode::IncrHeader | Mode::IncrChunk => {
+                            let end = (self.offset + 256 * 1024).min(self.value.len());
+                            let chunk = &self.value[self.offset..end];
+                            self.conn
+                                .change_property(
+                                    PropMode::REPLACE,
+                                    self.requestor,
+                                    self.property,
+                                    self.target,
+                                    8,
+                                    chunk.len() as u32,
+                                    chunk,
+                                )
+                                .unwrap();
+                            self.offset = end;
+                            self.mode = Mode::IncrChunk;
+                            if self.destroy_after_first_chunk {
+                                self.destroy_after_first_chunk = false;
+                                self.conn.destroy_window(self.win).unwrap();
+                                self.destroyed = true;
+                            }
+                        }
+                        Mode::Idle => {}
+                    }
+                    self.conn.flush().unwrap();
+                }
+                _ => {}
+            }
+        }
+    }
+
+    struct Requester {
+        conn: RustConnection,
+        win: Window,
+        incr: Atom,
+        seen_property: Atom,
+        saw_incr: bool,
+        done: bool,
+        refused: bool,
+        got: Vec<u8>,
+        type_: Atom,
+        format: u8,
+        first_error: Option<String>,
+    }
+
+    impl Requester {
+        fn new(conn: RustConnection, win: Window, incr: Atom) -> Requester {
+            Requester {
+                conn,
+                win,
+                incr,
+                seen_property: 0,
+                saw_incr: false,
+                done: false,
+                refused: false,
+                got: Vec::new(),
+                type_: 0,
+                format: 0,
+                first_error: None,
+            }
+        }
+
+        fn on_event(&mut self, ev: &Event) {
+            let property = match ev {
+                Event::SelectionNotify(e) if e.requestor == self.win => {
+                    if e.property == NONE {
+                        self.refused = true;
+                        self.done = true;
+                        return;
+                    }
+                    self.seen_property = e.property;
+                    e.property
+                }
+                Event::PropertyNotify(e)
+                    if self.saw_incr
+                        && e.state == Property::NEW_VALUE
+                        && e.window == self.win
+                        && e.atom == self.seen_property =>
+                {
+                    e.atom
+                }
+                _ => return,
+            };
+            let words = (MAX_SELECTION_BYTES / 4) as u32;
+            let p = self
+                .conn
+                .get_property(true, self.win, property, AtomEnum::ANY, 0, words)
+                .unwrap()
+                .reply()
+                .unwrap();
+            if p.bytes_after > 0 && self.first_error.is_none() {
+                self.first_error = Some(format!("{} bytes after", p.bytes_after));
+            }
+            self.type_ = p.type_;
+            self.format = p.format;
+            if p.type_ == self.incr {
+                self.saw_incr = true;
+                return;
+            }
+            if p.value.is_empty() {
+                self.done = true;
+                return;
+            }
+            self.got.extend_from_slice(&p.value);
+            if !self.saw_incr {
+                self.done = true;
+            }
+        }
+    }
+
+    fn relay_pair() -> Option<(TestXvfb, TestXvfb, Relay)> {
+        let a = TestXvfb::start()?;
+        let b = TestXvfb::start()?;
+        let sels = ["CLIPBOARD"];
+        let mut relay = Relay {
+            sides: [
+                Side::new(a.connect(), 0, &sels).unwrap(),
+                Side::new(b.connect(), 0, &sels).unwrap(),
+            ],
+            sels: vec![SelState::default()],
+            sel_names: sels.to_vec(),
+            forwards: Vec::new(),
+            outgoing: Vec::new(),
+            cooling: Vec::new(),
+            cache: Vec::new(),
+            capped: (0, None),
+        };
+        relay.initial_sync().unwrap();
+        Some((a, b, relay))
+    }
+
+    fn pump(relay: &mut Relay, owner: &mut Owner, requester: &mut Requester) {
+        for side in [ENGINE, DESK] {
+            let events: Vec<_> = {
+                let conn = &relay.sides[side].conn;
+                std::iter::from_fn(|| conn.poll_for_event().unwrap()).collect()
+            };
+            for ev in events {
+                relay.handle(side, ev).unwrap();
+            }
+            relay.sides[side].conn.flush().unwrap();
+        }
+        relay.expire();
+        while let Some(ev) = owner.conn.poll_for_event().unwrap() {
+            owner.on_event(&ev);
+        }
+        while let Some(ev) = requester.conn.poll_for_event().unwrap() {
+            requester.on_event(&ev);
+        }
+    }
+
+    #[test]
+    fn a_zero_byte_incr_answer_is_served_as_an_empty_property() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (DESK, ENGINE);
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(b.connect(), sel_owner, Vec::new(), true);
+        let incr = relay.sides[requester_side].incr;
+        let rconn = a.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "0-byte value was not answered"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!requester.refused, "a 0-byte value must not be refused");
+        assert!(requester.got.is_empty());
+        assert_eq!(requester.format, 8);
+        assert_eq!(
+            requester.type_,
+            intern(&requester.conn, "UTF8_STRING"),
+            "the empty property carries the requested type"
+        );
+    }
+
+    #[test]
+    fn a_reader_that_closes_early_does_not_cut_the_next_one_short() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        // larger than one X request on the requestor's display, so the relay
+        // serves it in INCR steps and the first reader can stop after one
+        let value = vec![b'z'; 20 << 20];
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
+        owner.force_incr = true;
+        owner.answer_once = true;
+        let incr = relay.sides[requester_side].incr;
+        let first_conn = b.connect();
+        let first_win = window(&first_conn);
+        let mut first = Requester::new(first_conn, first_win, incr);
+        let property = intern(&first.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&first.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut first);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        first
+            .conn
+            .convert_selection(
+                first.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        first.conn.flush().unwrap();
+        let start = Instant::now();
+        while first.got.is_empty() || !first.saw_incr {
+            pump(&mut relay, &mut owner, &mut first);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the first reader got no chunk"
+            );
+            std::thread::yield_now();
+        }
+        // the first reader stops after one chunk and goes away
+        assert_eq!(relay.cache.len(), 1, "the value was fetched once");
+        first.conn.destroy_window(first.win).unwrap();
+        first.conn.flush().unwrap();
+        drop(first);
+
+        let second_conn = b.connect();
+        let second_win = window(&second_conn);
+        let mut second = Requester::new(second_conn, second_win, incr);
+        let property = intern(&second.conn, "_XWLBRIDGE_TEST2");
+        second
+            .conn
+            .convert_selection(
+                second.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        second.conn.flush().unwrap();
+        let start = Instant::now();
+        while !second.done {
+            pump(&mut relay, &mut owner, &mut second);
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "the second reader was not served"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!second.refused, "the second reader must not be refused");
+        assert_eq!(second.got, value, "the second reader gets the whole value");
+    }
+
+    #[test]
+    fn an_owner_that_goes_away_mid_incr_is_refused_at_once() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value = vec![b'x'; 1 << 20];
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value, false);
+        owner.force_incr = true;
+        owner.destroy_after_first_chunk = true;
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(3),
+                "the gone owner was not refused at once (waited past the transfer timeout)"
+            );
+            std::thread::yield_now();
+        }
+        assert!(owner.destroyed, "the owner went away");
+        assert!(
+            requester.refused,
+            "the reader must see a refusal, not an empty value"
+        );
+        assert!(requester.got.is_empty());
+    }
 
     fn entry(family: u16, number: &str, name: &str, data: &[u8]) -> Vec<u8> {
         let mut v = family.to_be_bytes().to_vec();
