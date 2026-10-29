@@ -260,6 +260,10 @@ elif cmd == 'above':
     state_msg(w, 1, '_NET_WM_STATE_ABOVE'); d.sync()
 elif cmd == 'unabove':
     state_msg(w, 0, '_NET_WM_STATE_ABOVE'); d.sync()
+elif cmd == 'below':  # the client asks for _NET_WM_STATE_BELOW (wmctrl -b add,below)
+    state_msg(w, 1, '_NET_WM_STATE_BELOW'); d.sync()
+elif cmd == 'unbelow':
+    state_msg(w, 0, '_NET_WM_STATE_BELOW'); d.sync()
 elif cmd == 'fullscreen':  # the client asks for _NET_WM_STATE_FULLSCREEN (a game going fullscreen)
     state_msg(w, 1, '_NET_WM_STATE_FULLSCREEN'); d.sync()
 elif cmd == 'unfullscreen':

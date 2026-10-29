@@ -1222,6 +1222,81 @@ impl Layers {
     }
 }
 
+/// Keep-below of the shown toplevels (`_NET_WM_STATE_BELOW`): a window
+/// asks to stay under every normal window, even while focused. Unlike
+/// keep-above there is no transient inheritance: BELOW is the window's own
+/// request. `below` is what the client asked, `told` what the desktop was
+/// last told (a reconnecting extension gets it again).
+#[derive(Debug, Default)]
+pub struct Below {
+    own: HashMap<Xid, bool>,
+    told: HashMap<Xid, bool>,
+    again: HashSet<Xid>,
+}
+
+impl Below {
+    pub fn new() -> Below {
+        Below::default()
+    }
+
+    /// Window `xid` asks to stay below (`own`).
+    pub fn set(&mut self, xid: Xid, own: bool) {
+        self.own.insert(xid, own);
+    }
+
+    pub fn forget(&mut self, xid: Xid) {
+        self.own.remove(&xid);
+        self.told.remove(&xid);
+        self.again.remove(&xid);
+    }
+
+    /// Whether `xid` asks to stay below.
+    pub fn below(&self, xid: Xid) -> bool {
+        self.own.get(&xid).copied().unwrap_or(false)
+    }
+
+    /// What to tell the desktop (SetBelow), by window: every known window
+    /// whose state differs from what it was told (untold = not below), and
+    /// every one `retell` marked.
+    pub fn changes(&mut self) -> Vec<(Xid, bool)> {
+        let mut xids: Vec<Xid> = self.own.keys().copied().collect();
+        xids.sort_unstable();
+        let mut out = Vec::new();
+        for w in xids {
+            let on = self.below(w);
+            let again = self.again.remove(&w);
+            if again || self.told.get(&w).copied().unwrap_or(false) != on {
+                self.told.insert(w, on);
+                out.push((w, on));
+            }
+        }
+        out
+    }
+
+    /// The desktop side came back: tell it again (the next `changes`).
+    pub fn retell(&mut self) {
+        self.again = self
+            .told
+            .iter()
+            .filter(|(_, on)| **on)
+            .map(|(w, _)| *w)
+            .collect();
+        self.told.clear();
+    }
+
+    /// Whether the desktop was last told that `xid` stays below.
+    pub fn told_below(&self, xid: Xid) -> bool {
+        self.told.get(&xid).copied().unwrap_or(false)
+    }
+
+    /// Forget what the desktop was told about `xid`: the next `changes`
+    /// tells it again (a `NoSuchWindow` answer: the call did not reach it).
+    pub fn forget_told(&mut self, xid: Xid) {
+        self.told.remove(&xid);
+        self.again.remove(&xid);
+    }
+}
+
 /// What the window sync carries out (winstate audit C1). Window state
 /// (keep-above, attention, activation, which window has the keyboard) is
 /// told by window tag and needs no coordinates: it syncs
@@ -1710,6 +1785,10 @@ pub enum Request {
         xid: Xid,
         on: bool,
     },
+    SetBelow {
+        xid: Xid,
+        on: bool,
+    },
     SetSkipTaskbar {
         xid: Xid,
         on: bool,
@@ -1749,6 +1828,7 @@ impl Request {
             Request::RaiseIf { .. } => "RaiseIf",
             Request::Lower { .. } => "Lower",
             Request::SetAbove { .. } => "SetAbove",
+            Request::SetBelow { .. } => "SetBelow",
             Request::SetSkipTaskbar { .. } => "SetSkipTaskbar",
             Request::SetDemandsAttention { .. } => "SetDemandsAttention",
             Request::Stick { .. } => "Stick",
@@ -1772,6 +1852,7 @@ impl Request {
             | Request::RaiseIf { xid, .. }
             | Request::Lower { xid }
             | Request::SetAbove { xid, .. }
+            | Request::SetBelow { xid, .. }
             | Request::SetSkipTaskbar { xid, .. }
             | Request::SetDemandsAttention { xid, .. }
             | Request::Stick { xid, .. }
@@ -1921,7 +2002,7 @@ pub mod bus {
 ///   `SetNoFocus(s tag, b on)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
-///   `SetAbove(s tag, b)`, `SetDemandsAttention(s tag, b)`,
+///   `SetAbove(s tag, b)`, `SetBelow(s tag, b)`, `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
 ///   `Minimize(s tag, b)`;
 /// - `GetState() -> a(sa{sv})`: the caller's windows bottom to top, each
@@ -2440,6 +2521,7 @@ pub mod bus {
                     proxy.call(method, &(t(xid), timestamp)).map(none)
                 }
                 Request::SetAbove { xid, on }
+                | Request::SetBelow { xid, on }
                 | Request::SetSkipTaskbar { xid, on }
                 | Request::SetDemandsAttention { xid, on }
                 | Request::Stick { xid, on }
@@ -4383,6 +4465,37 @@ mod tests {
         l.retell();
         l.forget(1);
         assert!(l.changes().is_empty());
+    }
+
+    #[test]
+    fn keep_below_is_told_on_change_and_again_when_the_extension_comes_back() {
+        let mut b = Below::new();
+        b.set(2, false);
+        b.set(1, true);
+        assert!(b.below(1) && !b.below(2));
+        assert_eq!(b.changes(), vec![(1, true)], "untold means not below");
+        assert!(b.told_below(1) && !b.told_below(2));
+        assert!(b.changes().is_empty(), "told once");
+        b.retell();
+        assert!(!b.told_below(1), "untold until the next changes");
+        assert_eq!(
+            b.changes(),
+            vec![(1, true)],
+            "a retell repeats the window's wish"
+        );
+        // a window told below whose client removed it while the desktop side
+        // was away (the desktop kept it below): told "not below" then
+        b.set(1, false);
+        b.retell();
+        assert_eq!(b.changes(), vec![(1, false)]);
+        assert!(b.changes().is_empty());
+        // a lost telling (NoSuchWindow) is told again, and a gone window is forgotten
+        b.set(3, true);
+        assert_eq!(b.changes(), vec![(3, true)]);
+        b.forget_told(3);
+        assert_eq!(b.changes(), vec![(3, true)]);
+        b.forget(3);
+        assert!(b.changes().is_empty());
     }
 
     #[test]

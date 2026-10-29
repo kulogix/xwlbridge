@@ -2138,6 +2138,152 @@ mod tests {
     }
 
     #[cfg(feature = "gnome")]
+    fn window_state_atoms(bed: &Bed, w: Window) -> Vec<u32> {
+        let state = bed.atom(b"_NET_WM_STATE");
+        bed.client
+            .get_property(false, w, state, AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|v| v.collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_mapped_below_is_told_once_and_its_property_says_below() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["below"]);
+        bed.state.announce_wm().unwrap();
+        let below = bed.atom(b"_NET_WM_STATE_BELOW");
+        let w = bed.window((20, 20, 200, 150), false, &[below]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetBelow { xid: w, on: true }],
+            "pre-map BELOW is told before the first frame"
+        );
+        assert_eq!(
+            window_state_atoms(&bed, w),
+            vec![below],
+            "the property says BELOW"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn above_and_below_are_both_told_and_published() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "below", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let below = bed.atom(b"_NET_WM_STATE_BELOW");
+        let w = bed.window((20, 20, 200, 150), false, &[above, below]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialState {
+                    xid: w,
+                    above: true,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: None,
+                    user_time: None,
+                    no_input: None,
+                },
+                Request::SetBelow { xid: w, on: true },
+            ],
+            "both layers are told (the extension has ABOVE win)"
+        );
+        assert_eq!(
+            window_state_atoms(&bed, w),
+            vec![above, below],
+            "the property has both, in mutter's order"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn below_client_messages_add_remove_and_toggle_are_told_and_published() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["below"]);
+        bed.state.announce_wm().unwrap();
+        let below = bed.atom(b"_NET_WM_STATE_BELOW");
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+        let mut step = |action: u32, on: bool, property: Vec<u32>| {
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            bed.ask_state(w, action, below, 0);
+            bed.settle();
+            assert_eq!(
+                bed.state.sync.as_ref().unwrap().sent,
+                [Request::SetBelow { xid: w, on }],
+                "action {action}: SetBelow({on})"
+            );
+            assert_eq!(
+                window_state_atoms(&bed, w),
+                property,
+                "action {action}: the property"
+            );
+        };
+        step(1, true, vec![below]); // ADD
+        step(0, false, vec![]); // REMOVE
+        step(2, true, vec![below]); // TOGGLE on
+        step(2, false, vec![]); // TOGGLE off
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_below_feature_a_below_request_is_not_told_or_published() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above"]);
+        bed.state.announce_wm().unwrap();
+        let below = bed.atom(b"_NET_WM_STATE_BELOW");
+        let w = bed.window((20, 20, 200, 150), false, &[below]);
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .all(|r| !matches!(r, Request::SetBelow { .. })),
+            "an old extension gets no SetBelow"
+        );
+        assert_eq!(
+            window_state_atoms(&bed, w),
+            Vec::<u32>::new(),
+            "not in the property"
+        );
+        assert!(
+            !root_atoms(&bed, b"_NET_SUPPORTED").contains(&below),
+            "not in _NET_SUPPORTED"
+        );
+        // after map the request changes nothing either
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.ask_state(w, 1, below, 0);
+        bed.settle();
+        assert!(bed.state.sync.as_ref().unwrap().sent.is_empty());
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "gnome")]
     #[test]
     fn a_window_mapped_above_asks_its_initial_state_once_before_the_first_frame() {
         use crate::xvfb::winsync::Request;
@@ -4429,6 +4575,7 @@ mod tests {
             geo: winsync::Geometry::new(),
             gate: winsync::RaiseGate::new(),
             layers: winsync::Layers::new(),
+            below: winsync::Below::new(),
             attention: winsync::Attention::new(),
             stamps: winsync::StateStamps::new(),
             order: Vec::new(),

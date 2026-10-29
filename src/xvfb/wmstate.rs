@@ -616,6 +616,8 @@ pub fn request(s: &mut WinState, action: u32, first: u32, second: u32, a: &State
 pub struct Carried {
     /// Keep-above was told to the desktop (the extension's `SetAbove`).
     pub above: bool,
+    /// Keep-below was told to the desktop (the extension's `SetBelow`).
+    pub below: bool,
     /// Demands-attention was told to the desktop (`SetDemandsAttention`).
     /// This is the request, not the desktop's decision: mutter sets the flag
     /// only for a window that is covered, minimised or on another workspace,
@@ -638,16 +640,16 @@ impl WinState {
     /// xdg_dialog_v1 carry them, or the compositor reports them; a modal
     /// asked for after map stays the client's declaration, as in mutter,
     /// although only a window modal at map is shown as a modal dialog);
-    /// keep-above, attention (see [`Carried::attention`]), skip-taskbar and
-    /// hidden as told; skip-pager, keep-below and sticky not yet (nothing on
-    /// the desktop does them for the bridge's windows, and the shell reads no
-    /// skip-pager).
+    /// keep-above, keep-below, attention (see [`Carried::attention`]),
+    /// skip-taskbar and hidden as told; skip-pager and sticky not yet
+    /// (nothing on the desktop does them for the bridge's windows, and the
+    /// shell reads no skip-pager).
     pub fn published(&self, c: Carried) -> WinState {
         WinState {
             skip_pager: false,
             skip_taskbar: self.skip_taskbar && c.skip_taskbar,
             hidden: self.hidden && c.hidden,
-            below: false,
+            below: self.below && c.below,
             sticky: false,
             above: self.above && c.above,
             attention: self.attention && c.attention,
@@ -1046,6 +1048,7 @@ mod tests {
             net_wm_state(
                 &all.published(Carried {
                     above: true,
+                    below: false,
                     attention: true,
                     skip_taskbar: false,
                     hidden: false
@@ -1058,6 +1061,7 @@ mod tests {
             net_wm_state(
                 &all.published(Carried {
                     above: true,
+                    below: false,
                     attention: false,
                     skip_taskbar: false,
                     hidden: false
@@ -1071,6 +1075,7 @@ mod tests {
             net_wm_state(
                 &all.published(Carried {
                     above: true,
+                    below: false,
                     attention: true,
                     skip_taskbar: true,
                     hidden: false
@@ -1102,6 +1107,7 @@ mod tests {
             net_wm_state(
                 &none.published(Carried {
                     above: true,
+                    below: false,
                     attention: true,
                     skip_taskbar: true,
                     hidden: false
@@ -1113,6 +1119,42 @@ mod tests {
         // the requests stay in the state, for when they are carried out
         let p = all.published(Carried::default());
         assert!(all.skip_taskbar && all.below && all.sticky && !p.skip_taskbar && !p.below);
+    }
+
+    #[test]
+    fn keep_below_is_published_only_when_the_desktop_was_told_it() {
+        let below = WinState {
+            below: true,
+            ..WinState::default()
+        };
+        assert_eq!(
+            net_wm_state(
+                &below.published(Carried {
+                    below: true,
+                    ..Carried::default()
+                }),
+                &A
+            ),
+            vec![9]
+        );
+        assert!(net_wm_state(&below.published(Carried::default()), &A).is_empty());
+        // both: mutter's order has ABOVE before BELOW (ABOVE wins its layer,
+        // the extension's rule)
+        let both = WinState {
+            above: true,
+            ..below
+        };
+        assert_eq!(
+            net_wm_state(
+                &both.published(Carried {
+                    above: true,
+                    below: true,
+                    ..Carried::default()
+                }),
+                &A
+            ),
+            vec![8, 9]
+        );
     }
 
     #[test]

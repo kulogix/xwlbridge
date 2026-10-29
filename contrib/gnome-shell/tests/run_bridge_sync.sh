@@ -304,6 +304,8 @@ elif [ "$MODE" = state ]; then
     "$(supported -e _NET_WM_STATE_STAYS_ON_TOP -e _NET_WM_STATE_SHADED)" 0
   check "_NET_SUPPORTED: _NET_WM_STATE_SKIP_TASKBAR (the window extension carries it out)" \
     "$(supported -e _NET_WM_STATE_SKIP_TASKBAR)" 1
+  check "_NET_SUPPORTED: _NET_WM_STATE_BELOW (the window extension carries it out)" \
+    "$(supported -e _NET_WM_STATE_BELOW)" 1
   cmd raise xlogo
   check "the desktop focuses xlogo: _NET_WM_STATE_FOCUSED on xlogo only" "$(focused)" "1 0"
   check "... as the desktop shows them focused" "$(desk01 xlogo appears) $(desk01 xeyes appears)" "1 0"
@@ -385,6 +387,19 @@ elif [ "$MODE" = state ]; then
   check "ABOVE toggled twice: still above (mutter's toggle tests demands-attention)" "$(desk xeyes above)" True
   X state $E 0 _NET_WM_STATE_ABOVE; sleep 1
   check "ABOVE removed: no longer above, and out of the property" "$(desk xeyes above) $(has_state $E _NET_WM_STATE_ABOVE)" "False 0"
+  # E12: keep-below (an X window with _NET_WM_STATE_BELOW: conky, gkrellm, a video wallpaper) stays under every
+  # normal window, even while focused, as on GNOME's own Xwayland. xeyes has WM_HINTS input false, so it is
+  # never focusable by design (E14): use the focusable xlogo as the below window.
+  cmd move xeyes $(dpos xlogo | tr , ' '); cmd raise xlogo; sleep 1
+  X below $L; sleep 1
+  check "_NET_WM_STATE_BELOW: xlogo under the overlapping xeyes" "$(order)" "xlogo xeyes"
+  check "... and in xlogo's _NET_WM_STATE" "$(has_state $L _NET_WM_STATE_BELOW)" 1
+  cmd raise xlogo; sleep 1
+  check "activating a below window focuses it and keeps it under xeyes" \
+    "$(desk01 xlogo focus) $(order)" "1 xlogo xeyes"
+  X unbelow $L; sleep 1
+  cmd raise xlogo; sleep 1
+  check "removing BELOW: a raise puts xlogo on top again" "$(order) $(has_state $L _NET_WM_STATE_BELOW)" "xeyes xlogo 0"
   # xlogo has the keyboard; xeyes asks for modal, above and attention: one property, in mutter's order
   X state $E 1 _NET_WM_STATE_DEMANDS_ATTENTION; X state $E 1 _NET_WM_STATE_ABOVE; X state $E 1 _NET_WM_STATE_MODAL; sleep 1
   check "MODAL, ABOVE, DEMANDS_ATTENTION: written in mutter's order" "$(X netstate $E)" \

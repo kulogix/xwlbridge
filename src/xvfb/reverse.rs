@@ -2305,6 +2305,7 @@ struct Sync {
     geo: winsync::Geometry,
     gate: winsync::RaiseGate,
     layers: winsync::Layers,
+    below: winsync::Below,
     attention: winsync::Attention,
     /// The newest state report (`Changed`) taken per window.
     stamps: winsync::StateStamps,
@@ -2632,6 +2633,8 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_close_window, Bridge),
         (a.net_restack_window, Bridge),
         (a.net_wm_state_above, Extension("above")),
+        // E12: keep-below is carried out by the window extension's `SetBelow`
+        (a.net_wm_state_below, Extension("below")),
         // W6/E2: skip-taskbar is carried out by the window extension
         // (`SetSkipTaskbar`, and the initial state); skip-pager alone stays
         // the property's, as the shell ignores it
@@ -2697,6 +2700,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             geo: winsync::Geometry::new(),
             gate: winsync::RaiseGate::new(),
             layers: winsync::Layers::new(),
+            below: winsync::Below::new(),
             attention: winsync::Attention::new(),
             stamps: winsync::StateStamps::new(),
             order: Vec::new(),
@@ -8166,6 +8170,7 @@ impl State {
             .as_ref()
             .map_or_else(wmstate::Carried::default, |s| wmstate::Carried {
                 above: s.has("above") && s.layers.told_above(w),
+                below: s.has("below") && s.below.told_below(w),
                 attention: s.has("demands-attention") && s.attention.told(w),
                 skip_taskbar: s.has("skip-taskbar"),
                 hidden: s.has("hidden"),
@@ -9563,6 +9568,7 @@ impl State {
                 let state_method = matches!(
                     method,
                     "SetAbove"
+                        | "SetBelow"
                         | "SetDemandsAttention"
                         | "SetInitialState"
                         | "Raise"
@@ -9579,6 +9585,7 @@ impl State {
                             return false;
                         }
                         sync.layers.forget_told(xid);
+                        sync.below.forget_told(xid);
                         sync.attention.forget_told(xid);
                         true
                     });
@@ -9959,9 +9966,11 @@ impl State {
             for (w, s) in &self.windows {
                 if matches!(s.role, Role::Toplevel(_)) {
                     sync.layers.set(*w, s.wm.above, s.parent);
+                    sync.below.set(*w, s.wm.below);
                 }
             }
             sync.layers.retell();
+            sync.below.retell();
             for w in sync.attention.retell() {
                 sync.tell(Request::SetDemandsAttention { xid: w, on: true });
             }
@@ -10714,7 +10723,7 @@ impl State {
         if focused {
             s.wm.attention = false;
         }
-        let (parent, above) = (s.parent, s.wm.above);
+        let (parent, above, below) = (s.parent, s.wm.above, s.wm.below);
         let attention = !focused && (s.wm.attention || urgent);
         if !synced {
             let told = self.xdg_attention.hint(w, attention);
@@ -10740,6 +10749,22 @@ impl State {
                 }
             );
         }
+        let mut told_below = Vec::new();
+        if sync.has("below") {
+            sync.below.set(w, below);
+            told_below = sync.below.changes();
+            for &(x, on) in &told_below {
+                sync.tell(Request::SetBelow { xid: x, on });
+                crate::log!(
+                    "-showwindows: {x:#x} {}",
+                    if on {
+                        "stays below other windows"
+                    } else {
+                        "no longer stays below other windows"
+                    }
+                );
+            }
+        }
         let attention = sync.attention.hint(w, attention);
         if let Some(on) = attention {
             sync.tell(Request::SetDemandsAttention { xid: w, on });
@@ -10752,9 +10777,9 @@ impl State {
                 }
             );
         }
-        for (x, _) in told {
-            if x != w {
-                self.publish_state(x);
+        for (x, _) in told.iter().chain(told_below.iter()) {
+            if *x != w {
+                self.publish_state(*x);
             }
         }
         self.publish_state(w);
@@ -10774,6 +10799,7 @@ impl State {
         sync.gate.forget_window(w);
         sync.attention.forget(w);
         sync.layers.forget(w);
+        sync.below.forget(w);
         sync.stamps.forget(w);
         sync.stack_echo.remove(&w);
         sync.sent_at.remove(&w);
@@ -13473,6 +13499,12 @@ mod tests {
         with_hidden.push("hidden".to_owned());
         assert!(at(state, &with_hidden).contains(&8));
         assert!(!at(state, &all).contains(&8));
+        // E12: BELOW is announced only with the window extension's `below`
+        // feature (keep-below is emulated there over `win.lower()`)
+        let mut with_below = all.clone();
+        with_below.push("below".to_owned());
+        assert!(at(state, &with_below).contains(&13));
+        assert!(!at(state, &all).contains(&13));
         // each window-state hint by its own extension feature: an extension
         // without one leaves that hint out
         assert!([10, 11, 12].iter().all(|x| at(state, &all).contains(x)));

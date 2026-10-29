@@ -69,10 +69,11 @@ const USER_TIME_SLACK_MS = 200;  // E3: translated user times compared with this
 const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState/SetNoFocus entries waiting for their window
 const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
+const BELOW_LOWERS_PER_SECOND = 4; // the loop guard: lowers of a below window per second
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'focus', 'raise', 'restack',
-    'above', 'demands-attention', 'map-focus', 'no-focus',
+    'above', 'below', 'demands-attention', 'map-focus', 'no-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
@@ -131,6 +132,10 @@ const IFACE_XML = `
     <method name="SetAbove">
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="above" direction="in"/>
+    </method>
+    <method name="SetBelow">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="below" direction="in"/>
     </method>
     <method name="SetSkipTaskbar">
       <arg type="s" name="tag" direction="in"/>
@@ -267,6 +272,11 @@ export default class XwlbridgeWindows extends Extension {
         const proto = Meta.Window.prototype;
         this._hasVisibility = typeof proto.showing_on_its_workspace === 'function' &&
             typeof proto.located_on_workspace === 'function';
+        this._hasMakeBelow = typeof proto.make_below === 'function';
+        this._below = new Set();         // windows that asked to stay below (Meta.Window)
+        this._belowLow = new Map();      // window -> monotonic times of its lowers (the loop guard)
+        this._belowWarned = new Set();   // windows whose loop guard was logged for this burst
+        this._belowEnforcing = false;
 
         this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this._methods());
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
@@ -279,7 +289,10 @@ export default class XwlbridgeWindows extends Extension {
             return;
         const display = global.display;
         this._connect(display, 'window-created', (_d, win) => this._watchWindow(win));
-        this._connect(display, 'restacked', () => this._queueRestack());
+        this._connect(display, 'restacked', () => {
+            this._belowEnforce();
+            this._queueRestack();
+        });
         this._connect(display, 'grab-op-begin', (_d, win) => this._grabChanged(win));
         this._connect(display, 'grab-op-end', () => this._grabChanged(null));
         this._connect(display, 'notify::focus-window', () => this._focusChanged());
@@ -317,6 +330,10 @@ export default class XwlbridgeWindows extends Extension {
         this._dirty.clear();
         this._lastStack.clear();
         this._lastTrueStack.clear();
+        this._below.clear();
+        this._belowLow.clear();
+        this._belowWarned.clear();
+        this._belowEnforcing = false;
         this._grabWindow = null;
         this._setPrevFocus(null);
         if (this._nameId)
@@ -414,6 +431,13 @@ export default class XwlbridgeWindows extends Extension {
         entry.tracked = null;
         for (const id of tracked.ids)
             win.disconnect(id);
+        if (tracked.belowRaisedId) {
+            win.disconnect(tracked.belowRaisedId);
+            tracked.belowRaisedId = 0;
+        }
+        this._below.delete(win);
+        this._belowLow.delete(win);
+        this._belowWarned.delete(win);
         this._dirty.delete(win);
         if (this._grabWindow === win)
             this._grabWindow = null;
@@ -550,6 +574,10 @@ export default class XwlbridgeWindows extends Extension {
             this._setTrackedNoFocus(win, tracked, p.noFocus);
             delete p.noFocus;
         }
+        if (p.below !== undefined) {
+            this._setTrackedBelow(win, tracked, p.below);
+            delete p.below;
+        }
         if (p.state) {
             this._applyInitialState(win, p.state, tracked);
             delete p.state;
@@ -571,6 +599,10 @@ export default class XwlbridgeWindows extends Extension {
         if (p.noFocus !== undefined) {
             this._setTrackedNoFocus(win, tracked, p.noFocus);
             delete p.noFocus;
+        }
+        if (p.below !== undefined) {
+            this._setTrackedBelow(win, tracked, p.below);
+            delete p.below;
         }
         if (p.state)
             this._applyInitialState(win, p.state, tracked);
@@ -671,6 +703,136 @@ export default class XwlbridgeWindows extends Extension {
         }
         this._storePending(pid, tag, {noFocus: on});
         return null;
+    }
+
+    _setBelow(pid, [tag, on]) {
+        checkTag(tag);
+        if (typeof on !== 'boolean')
+            throw new DBusError(ERR_INVALID_ARGS, `below needs a boolean: ${String(on)}`);
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (!t || t.tag !== tag)
+                continue;
+            // another process's window with this tag is "no such window" too; only the
+            // caller's own untracked tag waits for its window
+            if (t.pid !== pid)
+                throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+            this._setTrackedBelow(win, t, on);
+            const key = `${pid}\n${tag}`;
+            const p = this._pending.get(key);
+            if (p) {
+                delete p.below;
+                if (p.x === undefined && !p.state && p.noFocus === undefined)
+                    this._pending.delete(key);
+            }
+            return null;
+        }
+        this._storePending(pid, tag, {below: on});
+        return null;
+    }
+
+    // Keep-below: mutter's own `make_below` where it exists; otherwise the
+    // window is lowered under every normal-layer window that is not below
+    // (the extension's emulation), also on a 'raised' signal connected while
+    // it is below. ABOVE wins (the window belongs to the TOP layer then).
+    _setTrackedBelow(win, tracked, on) {
+        if (on) {
+            if (this._below.has(win))
+                return;
+            this._below.add(win);
+            if (this._hasMakeBelow) {
+                win.make_below();
+                return;
+            }
+            this._belowLow.set(win, []);
+            this._belowWarned.delete(win);
+            tracked.belowRaisedId = win.connect('raised', () => {
+                if (!this._below.has(win))
+                    return;
+                if (this._belowNeedsLower(win))
+                    this._belowLower(win);
+            });
+            this._belowEnforce();
+        } else {
+            if (!this._below.delete(win))
+                return;
+            this._belowLow.delete(win);
+            this._belowWarned.delete(win);
+            if (tracked && tracked.belowRaisedId) {
+                win.disconnect(tracked.belowRaisedId);
+                tracked.belowRaisedId = 0;
+            }
+            if (this._hasMakeBelow && typeof win.unmake_below === 'function')
+                win.unmake_below();
+        }
+    }
+
+    // Every below window that ended up above a normal one goes under again
+    // (display 'restacked': another window was lowered under it, or a restack
+    // the 'raised' handler did not see).
+    _belowEnforce() {
+        if (this._belowEnforcing || this._below.size === 0)
+            return;
+        this._belowEnforcing = true;
+        try {
+            for (const w of this._below) {
+                if (this._belowNeedsLower(w))
+                    this._belowLower(w);
+            }
+        } finally {
+            this._belowEnforcing = false;
+        }
+    }
+
+    // Whether `win` sits above a normal-layer window that is not below on
+    // its workspace (mutter's BOTTOM layer is under every normal one).
+    _belowNeedsLower(win) {
+        if (!this._below.has(win) || win.minimized || win.is_above())
+            return false;
+        const ws = win.is_on_all_workspaces()
+            ? global.workspace_manager.get_active_workspace()
+            : win.get_workspace();
+        if (!ws)
+            return false;
+        const wins = ws.list_windows();
+        if (wins.length <= 1)
+            return false;
+        // bottom to top: a normal-layer window under `win` would be painted under it
+        const sorted = global.display.sort_windows_by_stacking(wins);
+        const i = sorted.indexOf(win);
+        if (i < 0)
+            return false;
+        for (let j = 0; j < i; j++) {
+            const other = sorted[j];
+            if (other === win || other.minimized || this._below.has(other))
+                continue;
+            if (typeof other.get_layer === 'function' && typeof Meta.StackLayer !== 'undefined' &&
+                other.get_layer() !== Meta.StackLayer.NORMAL)
+                continue;
+            return true;
+        }
+        return false;
+    }
+
+    // Lower `win` at most BELOW_LOWERS_PER_SECOND times a second: a client
+    // that keeps raising it (or a restack storm) must not spin the shell;
+    // past the limit the window is left and the guard logs once.
+    _belowLower(win) {
+        const now = GLib.get_monotonic_time();
+        const times = (this._belowLow.get(win) ?? []).filter(t => now - t < GLib.USEC_PER_SEC);
+        if (times.length >= BELOW_LOWERS_PER_SECOND) {
+            this._belowLow.set(win, times);
+            if (!this._belowWarned.has(win)) {
+                this._belowWarned.add(win);
+                console.warn(`${this.uuid}: keep-below window ${win.get_tag() ?? '?'} is being raised too often: leaving it for now`);
+            }
+            return;
+        }
+        if (times.length === 0)
+            this._belowWarned.delete(win);
+        times.push(now);
+        this._belowLow.set(win, times);
+        win.lower();
     }
 
     _setTrackedNoFocus(win, tracked, on) {
@@ -1112,8 +1274,11 @@ export default class XwlbridgeWindows extends Extension {
                 win.make_above();
             else
                 win.unmake_above();
+            if (!above && this._below.has(win))
+                this._belowEnforce();
             return null;
         });
+        add('SetBelow', this._setBelow);
         add('SetSkipTaskbar', (pid, [tag, skip]) => {
             const win = this._find(tag, pid);
             if (skip)

@@ -277,6 +277,14 @@ def last_changed(ext, tag):
     return None
 
 
+def stack_index(ext, tag):
+    """The tag's place in GetState's bottom-to-top order (None when it is gone)."""
+    for t, d in ext.call('GetState')[0]:
+        if t == tag:
+            return d['stack']
+    return None
+
+
 def other_process(*args, timeout=10):
     p = subprocess.run([sys.executable, os.path.abspath(__file__), *args], capture_output=True, text=True,
                        timeout=timeout)
@@ -405,6 +413,82 @@ def main():
     ext.call('Activate', '(su)', tag_a, now_ms())
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and c[4] & 32)
     check('Activate -> focused (32)', ok, last_changed(ext, tag_a))
+
+    # -- E12: keep-below (an X window with _NET_WM_STATE_BELOW, or SetBelow): under every normal window,
+    # even while focused, as on GNOME's own Xwayland
+    tag_below = 'xwlbridge:99:0x40000c'
+    tag_norm = 'xwlbridge:99:0x40000d'
+    ext.call('SetInitialPosition', '(sii)', tag_below, 120, 140)
+    ext.call('SetInitialPosition', '(sii)', tag_norm, 160, 170)
+    fb = Toplevel(wl, tag_below, size=(300, 240))
+    fnorm = Toplevel(wl, tag_norm, size=(300, 240))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_below)) is not None and s['shown'] and
+         (n := state_of(ext, tag_norm)) is not None and n['shown'])
+    ext.call('Activate', '(su)', tag_norm, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_norm)['focused'])
+    ext.signals.clear()
+    ext.call('SetBelow', '(sb)', tag_below, True)
+    ok = pump(wl, 3, lambda: (stack_index(ext, tag_below) is not None and
+                              stack_index(ext, tag_below) < stack_index(ext, tag_norm)))
+    check('SetBelow(true): B is under N in the stacking', ok,
+          (stack_index(ext, tag_below), stack_index(ext, tag_norm), ext.signals[-3:]))
+    # activating B raises it first; the extension lowers it at once in the 'raised' handler, so the Restacked
+    # that follows already has it under N
+    ext.signals.clear()
+    ext.call('Activate', '(su)', tag_below, now_ms())
+    pump(wl, 3, lambda: any(n == 'Restacked' for n, _ in ext.signals))
+    check('Activate(B): the Restacked after it has B still under N',
+          stack_index(ext, tag_below) is not None and stack_index(ext, tag_below) < stack_index(ext, tag_norm),
+          (stack_index(ext, tag_below), stack_index(ext, tag_norm), ext.signals[-3:]))
+    ok = pump(wl, 3, lambda: state_of(ext, tag_below)['focused'])
+    check('  ...and B has the focus', ok, state_of(ext, tag_below))
+    check('  ...while still under N', stack_index(ext, tag_below) < stack_index(ext, tag_norm),
+          (stack_index(ext, tag_below), stack_index(ext, tag_norm)))
+    # N lowered (an X client's XLowerWindow, E4's Lower): B would sit above it; the restack puts B under it again
+    ext.call('Lower', '(s)', tag_norm)
+    ok = pump(wl, 3, lambda: (stack_index(ext, tag_below) is not None and
+                              stack_index(ext, tag_below) < stack_index(ext, tag_norm)))
+    check('Lower(N): B goes under N again (restack enforcement)', ok,
+          (stack_index(ext, tag_below), stack_index(ext, tag_norm)))
+    # a client that keeps raising B: the loop guard lowers at most BELOW_LOWERS_PER_SECOND times a second, and
+    # once the guard's second has passed it is under N again
+    ext.signals.clear()
+    lowers = []
+    t0 = time.time()
+    while time.time() - t0 < 1.0:
+        ext.signals.clear()
+        ext.call('Raise', '(s)', tag_below)
+        pump(wl, 0.05)
+        for name, args in ext.signals:
+            if name == 'Restacked' and tag_below in args[0] and tag_norm in args[0] and \
+                    args[0].index(tag_below) < args[0].index(tag_norm):
+                lowers.append(time.time())
+    window = [t for t in lowers if t - t0 < 1.0]
+    check('a raise loop on B: at most 4 lowers in the first second', len(window) <= 4, lowers)
+    pump(wl, 1.3)
+    ext.call('Raise', '(s)', tag_below)
+    ok = pump(wl, 3, lambda: (stack_index(ext, tag_below) is not None and
+                              stack_index(ext, tag_below) < stack_index(ext, tag_norm)))
+    check('  ...and B ends under N', ok, (stack_index(ext, tag_below), stack_index(ext, tag_norm)))
+    # SetBelow(false) gives the window back: an activation raises it above N
+    ext.call('SetBelow', '(sb)', tag_below, False)
+    ext.call('Activate', '(su)', tag_below, now_ms())
+    ok = pump(wl, 3, lambda: state_of(ext, tag_below)['focused'])
+    check('SetBelow(false) then Activate(B): B is on top', ok and
+          stack_index(ext, tag_below) > stack_index(ext, tag_norm),
+          (stack_index(ext, tag_below), stack_index(ext, tag_norm)))
+    # the rest of the test expects A to have the keyboard
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    ok = pump(wl, 3, lambda: state_of(ext, tag_a)['focused'])
+    check('E12: A has the keyboard again', ok, state_of(ext, tag_a))
+    fb.destroy()
+    pump(wl, 1, lambda: any(n == 'WindowGone' and a_[0] == tag_below for n, a_ in ext.signals))
+    fnorm.destroy()
+    pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_norm for n, a_ in ext.signals))
+    check('the below windows are gone, A is still there',
+          state_of(ext, tag_a) is not None and state_of(ext, tag_below) is None and
+          state_of(ext, tag_norm) is None)
+    ext.signals.clear()
 
     # -- E5: Focus moves the keyboard only between windows of the process that has it
     tag_f = 'xwlbridge:99:0x400009'

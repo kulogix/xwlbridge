@@ -116,7 +116,11 @@ While the extension is there:
   `_NET_WM_STATE_STAYS_ON_TOP` alone does not (mutter has no such atom; Qt writes both), and a TOGGLE of ABOVE
   makes a window above unless it demands attention (mutter's rule). A keep-above or attention the desktop missed
   because it was told before the window reached the desktop (a client that asks for it before its window is
-  mapped) is told again when the desktop first reports the window.
+  mapped) is told again when the desktop first reports the window. `_NET_WM_STATE_BELOW` keeps a window under
+  every normal window on its workspace, even while focused (`SetBelow`, feature `below`): mutter 50.1 has no
+  `make_below`, so the extension emulates mutter's BOTTOM layer by lowering the window when it is raised and on
+  a restack, with a loop guard (at most four lowers per window per second); a window that is also above is left
+  to the TOP layer, as mutter's ABOVE wins.
 - **Attention.** WM_HINTS UrgencyHint or `_NET_WM_STATE_DEMANDS_ATTENTION` -> `SetDemandsAttention`. When
   the window gets the keyboard, the bridge removes `_NET_WM_STATE_DEMANDS_ATTENTION` (EWMH makes that the
   window manager's job). An activation GNOME's rule refuses sets it too, as mutter's refusal
@@ -167,8 +171,8 @@ where `window-type` is there), `Stick` (all workspaces) and `MoveResize` (when t
 without the work-area clamp other windows get) calls for it; `SetNoFocus` (where the extension has
 `no-focus`) keeps a click from giving it the keyboard. That needs `initial-position` and `move-resize`; without
 them such a window is not shown, as before. Not yet supported: workspaces, sticky for ordinary toplevels (the extension's
-`Stick` is used for override-redirect toplevels), minimise through the extension, keep-below (mutter has no call
-for it).
+`Stick` is used for override-redirect toplevels) and minimise through the extension. Keep-below is emulated (mutter 50.1 has no
+`make_below`); the extension uses the native calls where a later mutter exports them.
 
 The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own connection (the owner of
 `org.gnome.Shell`): the name is free while the screen is locked, and another process could take it.
@@ -209,7 +213,7 @@ rectangle.
 | method | |
 |---|---|
 | `Version() -> u` | API version: 1 |
-| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `initial-state`, `activate`, `focus`, `raise`, `restack`, `above`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `pointer`, `map-focus`, `no-focus`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, and `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods (GNOME 50.1); empty on a mutter without window tags |
+| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `initial-state`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `pointer`, `map-focus`, `no-focus`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, and `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods (GNOME 50.1); empty on a mutter without window tags |
 | `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)` | Moves and resizes. `w` or `h` 0 keeps the size. Flags: 1 = clamp into the work area of the monitor the rectangle is (mostly) on (shrinking it to fit; a rectangle that is exactly a monitor is left alone), 2 = user-initiated (mutter's user-action constraints). Returns the rectangle applied: a move is applied at once and the reply is mutter's result; a new size waits for the app to draw it, so the reply is the rectangle asked for after the clamp, and `Changed` carries the final one. A maximized or fullscreen window is not changed; the reply is its rectangle. |
 | `SetInitialPosition(s tag, i x, i y)` | Where the window opens. Before the window exists it waits (up to 60 s) and is applied when GNOME first shows it, after GNOME's own placement and before the first frame is drawn, so the window appears there without a jump. For a window already shown, it moves it now. |
 | `SetInitialState(s tag, a{sv} state)` | The window's state at map, so it is in force from its first frame (as mutter applies an X window's initial state at manage). Before the window exists it waits (up to 60 s) and is applied when its tag is seen, before GNOME first shows it; for a window already shown it is applied now. Keys: `above` (b) makes it / stops it being always on top; `attention` (b) sets / clears GNOME's "is ready" attention; `type` (u) gives it the type mutter would see for the X window (1 UTILITY, 2 TOOLBAR, 3 SPLASHSCREEN, 4 DIALOG; 0 or an unknown value is no change), applied with `Meta.Window.set_type` as `meta_window_type_changed`, so mutter's focus-on-map, layer and stacking rules follow; `skip_taskbar` (b) hides it from / shows it in the window list (`hide_from_window_list`/`show_in_window_list`); `user_time` (u) is the window's `_NET_WM_USER_TIME` in compositor time (0: explicitly no focus on map) and `no_input` (b) says its `WM_HINTS` input is false and it has no `WM_TAKE_FOCUS`. On the first show after the state was applied, a `no_input` window, or one whose `user_time` is 0 or older than the previously focused window's user time, gives the keyboard back to that window (as GNOME's own Xwayland's focus-on-map rule does), raises it above the new window when they overlap, and makes the new window demand attention for the user-time cases; a window whose `type` the extension set to UTILITY, TOOLBAR or SPLASHSCREEN is left to mutter's own rule (`Features` lists the map-focus rule as `map-focus`). Keys this version does not know are ignored, and so is a known key with the wrong type or an unknown type value, so later keys need no version bump. |
@@ -221,6 +225,7 @@ rectangle.
 | `RaiseIf(s tag, u timestamp)` | Raises within its layer only while the caller's process has the keyboard, or `timestamp` (the window's `_NET_WM_USER_TIME` in compositor time) is not older than the focused window's user time; otherwise nothing. Mutter's X11 ConfigureRequest rule; the bridge uses it for an X app's raise without focus (feature `restack`). |
 | `Lower(s tag)` | Lowers within its layer. The bridge uses it when an X app lowers its shown toplevel (feature `restack`). |
 | `SetAbove(s tag, b)` | Always on top on / off. |
+| `SetBelow(s tag, b)` | Keep below on / off: the window stays under every normal window on its workspace, even while focused, as mutter's BOTTOM layer. Before the window exists it waits (up to 60 s) like the other calls. mutter 50.1 has no `make_below`, so the extension lowers the window when it is raised (at once, in the `raised` handler) and on a restack; a loop guard lowers at most four times per window per second. ABOVE wins when both are set: such a window is left to the TOP layer. `Features` lists `below`. |
 | `SetDemandsAttention(s tag, b)` | GNOME's "is ready" attention on / off. |
 | `Stick(s tag, b)` | On all workspaces on / off. |
 | `SetWorkspace(s tag, i index)` | Moves it to that workspace (0-based; an index that does not exist is an error). |
@@ -257,7 +262,7 @@ Wayland client that tags its toplevels and calls the API from the same process: 
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
 lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (58 checks; only the scale-up row tells
+`MonitorsChanged` must come before the `Changed` of the window it moved (103 checks; only the scale-up row tells
 the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
@@ -308,7 +313,8 @@ the map and a maximise and a fullscreen asked back to back at run time (FULLSCRE
 the request, as on mutter, which carries a fullscreen request out at once), a maximise and restore asked back to
 back, a refused activation and a client's
 `_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
-again), and after the extension went away and came back a keep-above two clients removed meanwhile (told once,
-with no flap) and the user's next Always on Top change, also on a window that opened while it was away (68
-checks on Xvnc, 71 with PyQt6). A held-button drag is not covered: the headless shell has no
+again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
+extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
+user's next Always on Top change, also on a window that opened while it was away (95 checks on Xvnc, 98 with
+PyQt6). A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.
