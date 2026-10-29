@@ -20,6 +20,10 @@
 //! (INCR), and INCR answers are read the same way; one that ends with no bytes
 //! is a 0-byte value, answered as a 0-length property at once, and an owner
 //! that goes away mid-transfer is refused at once, not when a timeout expires.
+//! An INCR answer over [`MAX_SELECTION_BYTES`] is not collected: it is streamed
+//! straight through to the requestor, one chunk at a time, each asked from the
+//! owner only once the requestor has taken the previous one. The owner's
+//! 0-length chunk ends it; an aborted stream is never terminated.
 //!
 //! Our own ownership comes back from each display as an owner change naming
 //! our window, which is how the relay tells it from a real one (no loop).
@@ -206,6 +210,19 @@ struct Forward {
     retries: u32,
     /// The value so far, once the owner answered with INCR: (type, format, bytes).
     incr: Option<(Atom, u8, Vec<u8>)>,
+    /// An INCR answer over [`MAX_SELECTION_BYTES`] is streamed straight to the
+    /// requestor instead of being collected: the incoming and outgoing INCR
+    /// transfers are paced by each other, so `incr` stays unused and at most
+    /// one chunk waits here.
+    stream: Option<StreamIn>,
+}
+
+struct StreamIn {
+    /// Chunks from the owner waiting for the requestor to take the previous
+    /// one, in order; an empty chunk is the end of the value. Normally at most
+    /// one, but a buffered value that switched to streaming may already have
+    /// had the owner asked for the next chunk.
+    pending: Vec<(Atom, u8, Vec<u8>)>,
 }
 
 /// A value going out to a requestor in INCR steps.
@@ -220,6 +237,15 @@ struct Outgoing {
     /// The final zero-length step was written.
     finished: bool,
     since: Instant,
+    /// Streaming from an INCR answer over the cap: the owner's transfer
+    /// property, deleted to ask for the next chunk once the requestor has
+    /// taken the previous one. `data` then holds at most one chunk.
+    stream: Option<Atom>,
+    /// The current chunk has been taken and the next one is awaited.
+    waiting: bool,
+    /// A streaming transfer's INCR header has been taken by the requestor;
+    /// nothing may be written into its property before that.
+    header_done: bool,
 }
 
 #[derive(Default, Clone, Copy)]
@@ -574,15 +600,34 @@ impl Relay {
                 continue;
             }
             let f = self.forwards.remove(k);
-            crate::cliplog!(
-                "relay: {} {}: owner went away mid-transfer; refusing",
-                SIDE_NAMES[side],
-                self.sel_names[i]
-            );
-            if f.retries > 0 {
-                self.cooling.push((f.src, f.prop, Instant::now()));
+            if f.stream.is_some() {
+                // never finish a truncated stream: the requestor's own
+                // timeout ends its side
+                let dst = other(f.src);
+                if let Some(op) = self.outgoing.iter().position(|o| {
+                    o.side == dst
+                        && o.requestor == f.req.requestor
+                        && o.property == f.req.property
+                        && o.stream.is_some()
+                }) {
+                    self.outgoing.remove(op);
+                }
+                crate::cliplog!(
+                    "relay: {} {}: owner went away mid-stream; stream abandoned (no end)",
+                    SIDE_NAMES[side],
+                    self.sel_names[i]
+                );
+            } else {
+                crate::cliplog!(
+                    "relay: {} {}: owner went away mid-transfer; refusing",
+                    SIDE_NAMES[side],
+                    self.sel_names[i]
+                );
+                if f.retries > 0 {
+                    self.cooling.push((f.src, f.prop, Instant::now()));
+                }
+                let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
             }
-            let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
         }
     }
 
@@ -658,6 +703,7 @@ impl Relay {
                 asked: now,
                 retries: 0,
                 incr: None,
+                stream: None,
             };
             return self.deliver_shared(f, hit.type_, hit.format, hit.data);
         }
@@ -688,6 +734,7 @@ impl Relay {
             asked: now,
             retries: 0,
             incr: None,
+            stream: None,
         });
         Ok(())
     }
@@ -775,6 +822,15 @@ impl Relay {
             .reply()?;
         if r.type_ == s.incr {
             // the value comes in steps, each a new value of the (now deleted) property
+            let hint = r
+                .value
+                .get(..4)
+                .map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
+            if hint > MAX_SELECTION_BYTES {
+                // too big to fetch whole: stream it straight through
+                let f = self.forwards.remove(pos);
+                return self.start_stream(f, hint, None);
+            }
             self.forwards[pos].incr = Some((NONE, 8, Vec::new()));
             return Ok(());
         }
@@ -794,11 +850,9 @@ impl Relay {
 
     /// One INCR step of an answer arrived on our window on `side`.
     fn incr_chunk(&mut self, side: usize, prop: Atom) -> Result<(), AnyError> {
-        let Some(pos) = self
-            .forwards
-            .iter()
-            .position(|f| f.src == side && f.prop == prop && f.incr.is_some())
-        else {
+        let Some(pos) = self.forwards.iter().position(|f| {
+            f.src == side && f.prop == prop && (f.incr.is_some() || f.stream.is_some())
+        }) else {
             if self.cooling.iter().any(|c| c.0 == side && c.1 == prop) {
                 // a step of a late INCR answer we don't want: delete it, so
                 // the owner goes on to the end
@@ -817,12 +871,15 @@ impl Relay {
             }
             return Ok(());
         };
-        let held = self.held_bytes();
+        let streaming = self.forwards[pos].stream.is_some();
         let s = &self.sides[side];
+        // A streamed chunk is left in the property until the requestor has
+        // taken the previous one: deleting it here would ask the owner for
+        // the next chunk too early (no flow control).
         let r = s
             .conn
             .get_property(
-                true,
+                !streaming,
                 s.win,
                 prop,
                 AtomEnum::ANY,
@@ -830,35 +887,48 @@ impl Relay {
                 (MAX_SELECTION_BYTES / 4) as u32,
             )?
             .reply()?;
+        if streaming {
+            let f = &mut self.forwards[pos];
+            f.since = Instant::now();
+            let st = f.stream.as_mut().expect("checked above");
+            st.pending.push((r.type_, r.format, r.value));
+            return self.stream_advance(side, prop);
+        }
+        let held = self.held_bytes();
+        let over_cap = {
+            let f = &self.forwards[pos];
+            let (_, _, buf) = f.incr.as_ref().expect("checked above");
+            !r.value.is_empty() && buf.len() + r.value.len() > MAX_SELECTION_BYTES
+        };
+        if over_cap {
+            // too big to keep: switch this conversion to streaming and pass
+            // on what was collected so far as the first chunk
+            let mut f = self.forwards.remove(pos);
+            let (type_, format, mut all) = f.incr.take().expect("checked above");
+            all.extend_from_slice(&r.value);
+            return self.start_stream(f, all.len(), Some((type_, format, all)));
+        }
         let f = &mut self.forwards[pos];
         f.since = Instant::now();
-        let (type_, format, buf) = f.incr.as_mut().expect("checked above");
-        if !r.value.is_empty() {
-            if buf.len() + r.value.len() > MAX_SELECTION_BYTES {
-                let f = self.forwards.remove(pos);
-                crate::warning!(
-                    "xvfb: clipboard relay: a value over {MAX_SELECTION_BYTES} bytes; refused"
-                );
-                // its remaining steps are thrown away
-                self.cooling.push((side, prop, Instant::now()));
-                return refuse(&self.sides[other(side)].conn, &f.req);
-            }
-            if held + r.value.len() > INFLIGHT_CAP {
-                let f = self.forwards.remove(pos);
-                self.over_cap();
-                self.cooling.push((side, prop, Instant::now()));
-                return refuse(&self.sides[other(side)].conn, &f.req);
-            }
-            if buf.is_empty() {
-                (*type_, *format) = (r.type_, r.format);
-            }
-            buf.extend_from_slice(&r.value);
-            return Ok(());
+        if r.value.is_empty() {
+            let mut f = self.forwards.remove(pos);
+            let (type_, format, data) = f.incr.take().expect("checked above");
+            let data = self.remember(f.src, f.sel, f.target, type_, format, data);
+            return self.deliver_shared(f, type_, format, data);
         }
-        let mut f = self.forwards.remove(pos);
-        let (type_, format, data) = f.incr.take().expect("checked above");
-        let data = self.remember(f.src, f.sel, f.target, type_, format, data);
-        self.deliver_shared(f, type_, format, data)
+        if held + r.value.len() > INFLIGHT_CAP {
+            let f = self.forwards.remove(pos);
+            self.over_cap();
+            self.cooling.push((side, prop, Instant::now()));
+            return refuse(&self.sides[other(side)].conn, &f.req);
+        }
+        let f = &mut self.forwards[pos];
+        let (type_, format, buf) = f.incr.as_mut().expect("checked above");
+        if buf.is_empty() {
+            (*type_, *format) = (r.type_, r.format);
+        }
+        buf.extend_from_slice(&r.value);
+        Ok(())
     }
 
     /// Records a fetched value so later requestors are served from it, and
@@ -991,6 +1061,9 @@ impl Relay {
                 offset: 0,
                 finished: false,
                 since: Instant::now(),
+                stream: None,
+                waiting: false,
+                header_done: true,
             });
             return Ok(());
         }
@@ -1006,6 +1079,171 @@ impl Relay {
         notify(&d.conn, &f.req, f.req.property)
     }
 
+    /// Starts an outgoing INCR to the requestor and keeps the answer's
+    /// conversion, so the chunks can be passed on one at a time.
+    fn start_stream(
+        &mut self,
+        mut f: Forward,
+        hint: usize,
+        first: Option<(Atom, u8, Vec<u8>)>,
+    ) -> Result<(), AnyError> {
+        f.stream = Some(StreamIn {
+            pending: first.into_iter().collect(),
+        });
+        let dst = other(f.src);
+        let (requestor, property) = (f.req.requestor, f.req.property);
+        {
+            let d = &self.sides[dst];
+            d.conn.change_window_attributes(
+                requestor,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )?;
+            d.conn.change_property32(
+                PropMode::REPLACE,
+                requestor,
+                property,
+                d.incr,
+                &[hint.min(u32::MAX as usize) as u32],
+            )?;
+            notify(&d.conn, &f.req, property)?;
+        }
+        self.outgoing.push(Outgoing {
+            side: dst,
+            requestor,
+            property,
+            type_: NONE,
+            format: 0,
+            data: Arc::from([]),
+            offset: 0,
+            finished: false,
+            since: Instant::now(),
+            stream: Some(f.prop),
+            waiting: false,
+            header_done: false,
+        });
+        let (src, prop) = (f.src, f.prop);
+        self.forwards.push(f);
+        self.stream_advance(src, prop)
+    }
+
+    /// Passes the pending chunk of a streamed answer on to the requestor if
+    /// it is ready for one.
+    fn stream_advance(&mut self, src: usize, prop: Atom) -> Result<(), AnyError> {
+        let Some(fpos) = self
+            .forwards
+            .iter()
+            .position(|f| f.src == src && f.prop == prop && f.stream.is_some())
+        else {
+            return Ok(());
+        };
+        let (dst, requestor, property, target) = {
+            let f = &self.forwards[fpos];
+            (other(f.src), f.req.requestor, f.req.property, f.req.target)
+        };
+        let Some(opos) = self.outgoing.iter().position(|o| {
+            o.side == dst
+                && o.requestor == requestor
+                && o.property == property
+                && o.stream.is_some()
+        }) else {
+            return Ok(());
+        };
+        if !self.outgoing[opos].waiting {
+            return Ok(());
+        }
+        let Some((type_, format, data)) = ({
+            let st = self.forwards[fpos].stream.as_mut().expect("checked above");
+            if st.pending.is_empty() {
+                None
+            } else {
+                Some(st.pending.remove(0))
+            }
+        }) else {
+            return Ok(());
+        };
+        let format = format.max(8);
+        let data = self.translate_value(src, dst, target, type_, format, data)?;
+        let type_d = if type_ == NONE && data.is_empty() {
+            target
+        } else {
+            translate(&mut self.sides, src, type_)?
+        };
+        let unit = usize::from(format / 8);
+        if data.is_empty() {
+            // the owner's 0-length chunk ends the transfer: pass it on as a
+            // complete (empty) INCR step, then forget the conversion
+            let d = &self.sides[dst];
+            d.conn.change_property(
+                PropMode::REPLACE,
+                requestor,
+                property,
+                type_d,
+                format,
+                0,
+                &[],
+            )?;
+            let _ = self.sides[src]
+                .conn
+                .delete_property(self.sides[src].win, prop);
+            self.forwards.remove(fpos);
+            self.outgoing[opos].finished = true;
+            return Ok(());
+        }
+        let end = CHUNK.min(data.len());
+        {
+            let d = &self.sides[dst];
+            d.conn.change_property(
+                PropMode::REPLACE,
+                requestor,
+                property,
+                type_d,
+                format,
+                (end / unit) as u32,
+                &data[..end],
+            )?;
+        }
+        let o = &mut self.outgoing[opos];
+        o.type_ = type_d;
+        o.format = format;
+        o.data = Arc::from(data);
+        o.offset = end;
+        o.waiting = false;
+        Ok(())
+    }
+
+    /// Translates atom-valued data between the two displays.
+    fn translate_value(
+        &mut self,
+        src: usize,
+        dst: usize,
+        target: Atom,
+        type_: Atom,
+        format: u8,
+        data: Vec<u8>,
+    ) -> Result<Vec<u8>, AnyError> {
+        let atom_valued = format == 32
+            && (type_ == Atom::from(AtomEnum::ATOM)
+                || self.sides[src].name(type_)? == b"ATOM_PAIR");
+        if !atom_valued {
+            return Ok(data);
+        }
+        let mut out = Vec::with_capacity(data.len());
+        let drop_multiple = target == self.sides[dst].targets;
+        for w in data.chunks_exact(4) {
+            let a = u32::from_ne_bytes([w[0], w[1], w[2], w[3]]);
+            if a == NONE {
+                out.extend_from_slice(&a.to_ne_bytes());
+                continue;
+            }
+            let t = translate(&mut self.sides, src, a)?;
+            if drop_multiple && t == self.sides[dst].multiple {
+                continue;
+            }
+            out.extend_from_slice(&t.to_ne_bytes());
+        }
+        Ok(out)
+    }
+
     /// A requestor on `side` deleted a property: if it is one we are filling
     /// incrementally, the next step.
     fn incr_next(&mut self, side: usize, window: Window, prop: Atom) -> Result<(), AnyError> {
@@ -1016,8 +1254,50 @@ impl Relay {
         else {
             return Ok(());
         };
+        self.outgoing[pos].since = Instant::now();
+        let streaming = self.outgoing[pos].stream.is_some();
+        if streaming && !self.outgoing[pos].finished {
+            if !self.outgoing[pos].header_done {
+                // the requestor took the INCR header: only now may a chunk
+                // replace it in the same property
+                self.outgoing[pos].header_done = true;
+                self.outgoing[pos].waiting = true;
+                let owner_prop = self.outgoing[pos].stream.expect("checked above");
+                let src = other(side);
+                return self.stream_advance(src, owner_prop);
+            }
+            let (offset, total) = (self.outgoing[pos].offset, self.outgoing[pos].data.len());
+            if offset < total {
+                let (requestor, property, type_, format) = {
+                    let o = &self.outgoing[pos];
+                    (o.requestor, o.property, o.type_, o.format)
+                };
+                let unit = usize::from(format.max(8) / 8);
+                let end = (offset + CHUNK).min(total);
+                let chunk = &self.outgoing[pos].data[offset..end];
+                self.sides[side].conn.change_property(
+                    PropMode::REPLACE,
+                    requestor,
+                    property,
+                    type_,
+                    format,
+                    (chunk.len() / unit) as u32,
+                    chunk,
+                )?;
+                self.outgoing[pos].offset = end;
+                return Ok(());
+            }
+            // the requestor took the whole chunk: ask the owner for the next
+            let owner_prop = self.outgoing[pos].stream.expect("checked above");
+            self.outgoing[pos].waiting = true;
+            let src = other(side);
+            let s = &self.sides[src];
+            // deleting the property is what makes the owner send the next
+            // chunk; the chunk left in it was read but not deleted before
+            s.conn.delete_property(s.win, owner_prop)?;
+            return self.stream_advance(src, owner_prop);
+        }
         let o = &mut self.outgoing[pos];
-        o.since = Instant::now();
         let conn = &self.sides[side].conn;
         if o.finished {
             let o = self.outgoing.remove(pos);
@@ -1076,7 +1356,14 @@ impl Relay {
             .iter()
             .filter_map(|f| f.incr.as_ref())
             .map(|(_, _, b)| b.len())
-            .sum();
+            .sum::<usize>()
+            + self
+                .forwards
+                .iter()
+                .filter_map(|f| f.stream.as_ref())
+                .flat_map(|s| s.pending.iter())
+                .map(|(_, _, b)| b.len())
+                .sum::<usize>();
         let outgoing: usize = self.outgoing.iter().map(|o| o.data.len()).sum();
         incoming + outgoing
     }
@@ -1089,14 +1376,38 @@ impl Relay {
             let f = &mut self.forwards[k];
             if f.since.elapsed() > TRANSFER_TIMEOUT {
                 let f = self.forwards.remove(k);
-                crate::cliplog!("relay: {} didn't answer in time", SIDE_NAMES[f.src]);
-                if f.retries > 0 {
+                if f.stream.is_some() {
+                    // a stalled stream is abandoned, never terminated: a
+                    // truncated value must not look complete
+                    let dst = other(f.src);
+                    if let Some(op) = self.outgoing.iter().position(|o| {
+                        o.side == dst
+                            && o.requestor == f.req.requestor
+                            && o.property == f.req.property
+                            && o.stream.is_some()
+                    }) {
+                        self.outgoing.remove(op);
+                    }
                     self.cooling.push((f.src, f.prop, Instant::now()));
+                    crate::cliplog!(
+                        "relay: {} {}: stream stalled; abandoned (no end)",
+                        SIDE_NAMES[f.src],
+                        self.sel_names[f.sel]
+                    );
+                } else {
+                    crate::cliplog!("relay: {} didn't answer in time", SIDE_NAMES[f.src]);
+                    if f.retries > 0 {
+                        self.cooling.push((f.src, f.prop, Instant::now()));
+                    }
+                    let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
                 }
-                let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
                 continue;
             }
-            if f.incr.is_none() && f.retries < MAX_RETRIES && f.asked.elapsed() >= RETRY_AFTER {
+            if f.incr.is_none()
+                && f.stream.is_none()
+                && f.retries < MAX_RETRIES
+                && f.asked.elapsed() >= RETRY_AFTER
+            {
                 let s = &self.sides[f.src];
                 f.asked = Instant::now();
                 f.retries += 1;
@@ -1116,8 +1427,33 @@ impl Relay {
             }
             k += 1;
         }
-        self.outgoing
-            .retain(|o| o.since.elapsed() <= TRANSFER_TIMEOUT);
+        let mut k = 0;
+        while k < self.outgoing.len() {
+            if self.outgoing[k].since.elapsed() <= TRANSFER_TIMEOUT {
+                k += 1;
+                continue;
+            }
+            let o = self.outgoing.remove(k);
+            if o.stream.is_some() {
+                // the requestor stopped reading: stop pulling chunks from the
+                // owner too, and leave the stream without an end
+                let src = other(o.side);
+                if let Some(fp) = self.forwards.iter().position(|f| {
+                    f.stream.is_some()
+                        && f.src == src
+                        && f.req.requestor == o.requestor
+                        && f.req.property == o.property
+                }) {
+                    let f = self.forwards.remove(fp);
+                    self.cooling.push((f.src, f.prop, Instant::now()));
+                    crate::cliplog!(
+                        "relay: {} {}: requestor stopped reading the stream; abandoned (no end)",
+                        SIDE_NAMES[src],
+                        self.sel_names[f.sel]
+                    );
+                }
+            }
+        }
         self.cooling.retain(|c| c.2.elapsed() <= TRANSFER_TIMEOUT);
     }
 }
@@ -1172,6 +1508,109 @@ mod tests {
             .atom
     }
 
+    /// SHA-256, so a large delivery can be compared without another copy.
+    fn sha256(data: &[u8]) -> [u8; 32] {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+            0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+            0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+            0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+            0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+            0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+            0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+            0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+            0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+            0x5be0cd19,
+        ];
+        let bit_len = (data.len() as u64).wrapping_mul(8);
+        let total = (data.len() + 72) / 64 * 64;
+        for off in (0..total).step_by(64) {
+            let mut block = [0u8; 64];
+            for (j, b) in block.iter_mut().enumerate() {
+                let idx = off + j;
+                *b = if idx < data.len() {
+                    data[idx]
+                } else if idx == data.len() {
+                    0x80
+                } else if idx >= total - 8 {
+                    bit_len.to_be_bytes()[idx - (total - 8)]
+                } else {
+                    0
+                };
+            }
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    block[4 * i],
+                    block[4 * i + 1],
+                    block[4 * i + 2],
+                    block[4 * i + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let mut a = h;
+            for i in 0..64 {
+                let s1 = a[4].rotate_right(6) ^ a[4].rotate_right(11) ^ a[4].rotate_right(25);
+                let ch = (a[4] & a[5]) ^ (!a[4] & a[6]);
+                let t1 = a[7]
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a[0].rotate_right(2) ^ a[0].rotate_right(13) ^ a[0].rotate_right(22);
+                let maj = (a[0] & a[1]) ^ (a[0] & a[2]) ^ (a[1] & a[2]);
+                let t2 = s0.wrapping_add(maj);
+                a[7] = a[6];
+                a[6] = a[5];
+                a[5] = a[4];
+                a[4] = a[3].wrapping_add(t1);
+                a[3] = a[2];
+                a[2] = a[1];
+                a[1] = a[0];
+                a[0] = t1.wrapping_add(t2);
+            }
+            for i in 0..8 {
+                h[i] = h[i].wrapping_add(a[i]);
+            }
+        }
+        let mut out = [0u8; 32];
+        for i in 0..8 {
+            out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn sha256_matches_the_standard_vectors() {
+        assert_eq!(
+            sha256(b""),
+            [
+                0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14, 0x9a, 0xfb, 0xf4, 0xc8, 0x99, 0x6f,
+                0xb9, 0x24, 0x27, 0xae, 0x41, 0xe4, 0x64, 0x9b, 0x93, 0x4c, 0xa4, 0x95, 0x99, 0x1b,
+                0x78, 0x52, 0xb8, 0x55
+            ]
+        );
+        assert_eq!(
+            sha256(b"abc"),
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+    }
+
     fn window(conn: &RustConnection) -> Window {
         let win = conn.generate_id().unwrap();
         let root = conn.setup().roots[0].root;
@@ -1208,6 +1647,8 @@ mod tests {
         value: Vec<u8>,
         empty_incr: bool,
         force_incr: bool,
+        /// The INCR size hint, lower than the value unless set.
+        hint: Option<usize>,
         destroy_after_first_chunk: bool,
         answer_once: bool,
         answered: bool,
@@ -1235,6 +1676,7 @@ mod tests {
                 value,
                 empty_incr,
                 force_incr: false,
+                hint: None,
                 destroy_after_first_chunk: false,
                 answer_once: false,
                 answered: false,
@@ -1333,7 +1775,7 @@ mod tests {
                                 e.requestor,
                                 self.property,
                                 self.incr,
-                                &[self.value.len() as u32],
+                                &[self.hint.unwrap_or(self.value.len()) as u32],
                             )
                             .unwrap();
                         self.notify(e, self.property);
@@ -1707,6 +2149,231 @@ mod tests {
             "the reader must see a refusal, not an empty value"
         );
         assert!(requester.got.is_empty());
+    }
+
+    #[test]
+    fn an_incr_value_over_the_cap_is_streamed_byte_exact() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value: Vec<u8> = (0..(80usize << 20))
+            .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
+            .collect();
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value, false);
+        owner.force_incr = true;
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        let mut high = 0;
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            high = high.max(relay.held_bytes());
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the 80 MiB stream was not delivered"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!requester.refused, "a streamed value must not be refused");
+        assert_eq!(
+            requester.got.len(),
+            owner.value.len(),
+            "a streamed value must arrive whole"
+        );
+        assert_eq!(
+            sha256(&requester.got),
+            sha256(&owner.value),
+            "the streamed value must be byte-exact"
+        );
+        assert!(
+            high <= 4 * CHUNK,
+            "the relay held {high} bytes at once; a stream must keep at most 4 chunks"
+        );
+        assert!(relay.cache.is_empty(), "a streamed value is not cached");
+        assert!(relay.forwards.is_empty(), "the stream's forward is gone");
+    }
+
+    #[test]
+    fn a_value_that_grows_past_the_cap_switches_to_streaming() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        // the owner understates the size, so the relay collects up to the cap
+        // and then has to switch to streaming with the bytes it already has
+        let value: Vec<u8> = (0..(MAX_SELECTION_BYTES + 100_000))
+            .map(|i| (i.wrapping_mul(17).wrapping_add(3)) as u8)
+            .collect();
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value, false);
+        owner.force_incr = true;
+        owner.hint = Some(1);
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the value that grew past the cap was not delivered"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!requester.refused, "it must not be refused at the cap");
+        assert_eq!(
+            sha256(&requester.got),
+            sha256(&owner.value),
+            "the value that grew past the cap must be byte-exact"
+        );
+        assert!(relay.cache.is_empty(), "a streamed value is not cached");
+        assert!(relay.forwards.is_empty(), "the stream's forward is gone");
+    }
+
+    #[test]
+    fn an_owner_that_goes_away_mid_stream_leaves_no_end() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value = vec![b'q'; 80 << 20];
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value, false);
+        owner.force_incr = true;
+        owner.destroy_after_first_chunk = true;
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        while !relay.forwards.is_empty() {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the gone owner left its forward behind"
+            );
+            std::thread::yield_now();
+        }
+        // nothing else may arrive: no 0-length step, no refusal
+        for _ in 0..50 {
+            pump(&mut relay, &mut owner, &mut requester);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(owner.destroyed, "the owner went away");
+        assert!(
+            !requester.done,
+            "a truncated stream must not look complete to the requestor"
+        );
+        assert!(requester.got.len() < owner.value.len());
+        assert!(
+            !relay.outgoing.iter().any(|o| o.stream.is_some()),
+            "the stream's outgoing state is freed"
+        );
+    }
+
+    #[test]
+    fn a_value_at_the_cap_still_goes_the_cached_path() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let (owner_side, requester_side) = (ENGINE, DESK);
+        let value = vec![b'c'; MAX_SELECTION_BYTES];
+        let sel_owner = relay.sides[owner_side].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel_owner, value, false);
+        owner.force_incr = true;
+        let incr = relay.sides[requester_side].incr;
+        let rconn = b.connect();
+        let requester_win = window(&rconn);
+        let mut requester = Requester::new(rconn, requester_win, incr);
+        let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
+        let target = intern(&requester.conn, "UTF8_STRING");
+        for _ in 0..10 {
+            pump(&mut relay, &mut owner, &mut requester);
+        }
+        assert_eq!(relay.sels[0].source, Some(owner_side));
+        requester
+            .conn
+            .convert_selection(
+                requester.win,
+                relay.sides[requester_side].sel_atoms[0],
+                target,
+                property,
+                CURRENT_TIME,
+            )
+            .unwrap();
+        requester.conn.flush().unwrap();
+        let start = Instant::now();
+        while !requester.done {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the 64 MiB value was not served"
+            );
+            std::thread::yield_now();
+        }
+        assert!(!requester.refused, "a value at the cap must go through");
+        assert_eq!(requester.got, owner.value);
+        assert_eq!(relay.cache.len(), 1, "a value at the cap is still cached");
+        assert!(
+            relay.forwards.iter().all(|f| f.stream.is_none()),
+            "a value at the cap uses the buffered path"
+        );
     }
 
     fn entry(family: u16, number: &str, name: &str, data: &[u8]) -> Vec<u8> {

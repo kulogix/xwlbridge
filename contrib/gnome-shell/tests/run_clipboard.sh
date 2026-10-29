@@ -8,7 +8,8 @@
 # and goes away; the next reader must still get the whole value (the relay fetches it once). Cell 4: the X owner
 # destroys its window after the first INCR chunk; wl-paste must fail, not end cleanly with no data. Cell 5: a
 # 0-byte Wayland value must be answered to X at once (under 2 s), not time out. Cell 6: p50/p95 of a 1 KiB copy
-# each way over 20 copies. Cell 7: what a value over the relay's cap does each way, with the bytes received.
+# each way over 20 copies. Cell 7: an 80 MiB value over the relay's cap each way, CLIPBOARD and PRIMARY,
+# byte-exact within 60 s each (streamed, not refused).
 # Run it in a container or VM with gnome-shell 50.1, wl-clipboard, xclip, python3-xlib, Xvfb and (for the
 # keyboard a headless seat lacks) python3-gi, never inside your own desktop session:
 #
@@ -274,10 +275,27 @@ report "  X -> Wayland set+read (owner, wl-paste): n=$(echo $LATXF | wc -w) p50=
 report "  X -> Wayland read only (wl-paste): n=$(echo $LATX | wc -w) p50=$(pctl "$LATX" 0.5) ms p95=$(pctl "$LATX" 0.95) ms samples:$LATX"
 check "latency samples both ways" "$(echo $LATW | wc -w):$(echo $LATX | wc -w)" "20:20"
 
-echo "== 7. values over the relay's $CAP-byte cap"
-report "  Wayland -> X: rc=$OVER_X_RC, $OVER_X_BYTES B, err=[${OVER_X_ERR:-}] (cap+1 = 67108865 B offered)"
-report "  X -> Wayland: rc=$OVER_W_RC, $OVER_W_BYTES B, err=[${OVER_W_ERR:-}] (cap+1 = 67108865 B offered)"
-check "an over-cap value does not hang either way" "measured" "measured"
+echo "== 7. an 80 MiB value over the relay's $CAP-byte cap, streamed both ways"
+head -c $((80 << 20)) /dev/urandom >"$OUT/data-80m"
+for sel in clipboard primary; do
+  if wlcopy "$OUT/data-80m" "$sel" "$TXT"; then
+    S=$(date +%s%N)
+    timeout "$timeout_s" xclip -selection "$sel" -o -t UTF8_STRING >"$OUT/x7-$sel" 2>"$OUT/x7-$sel.err"; rc=$?
+    E=$(date +%s%N); ms=$(( (E-S)/1000000 ))
+    check "over-cap wl-copy -> xclip $sel exit" "$rc" 0
+    same "over-cap wl-copy -> xclip $sel" "$OUT/data-80m" "$OUT/x7-$sel"
+    check "over-cap wl-copy -> xclip $sel under 60 s" "$([ "$ms" -lt 60000 ] && echo yes || echo no)" yes
+    report "  80 MiB Wayland -> X $sel in ${ms} ms"
+  else FAIL=$((FAIL+1)); echo "FAIL over-cap wl-copy $sel"; fi
+
+  xowner "$OUT/data-80m" "$sel" "$TXT" || { FAIL=$((FAIL+1)); continue; }
+  S=$(date +%s%N); rc=$(wlread "$OUT/w7-$sel" "$sel" "$TXT"); E=$(date +%s%N)
+  ms=$(( (E-S)/1000000 )); xowner_stop
+  check "over-cap X owner -> wl-paste $sel exit" "$rc" 0
+  same "over-cap X owner -> wl-paste $sel" "$OUT/data-80m" "$OUT/w7-$sel"
+  check "over-cap X owner -> wl-paste $sel under 60 s" "$([ "$ms" -lt 60000 ] && echo yes || echo no)" yes
+  report "  80 MiB X -> Wayland $sel in ${ms} ms"
+done
 
 ELAPSED=$(( $(date +%s) - START ))
 echo
