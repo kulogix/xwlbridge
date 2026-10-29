@@ -21,8 +21,9 @@
 //! an ibus-daemon the user started on `:N`, is never overwritten or removed:
 //! only an absent file, our own, a stale one of ours, or one naming a dead
 //! `IBUS_DAEMON_PID` is written. The file is replaced with tmp + rename, and
-//! an inotify watcher follows the session file across an ibus-daemon restart.
-//! It is removed at exit, and only while it is still ours.
+//! a watcher follows the session file across an ibus-daemon restart (inotify,
+//! or polling where inotify instances are used up). It is removed at exit, and
+//! only while it is still ours.
 
 use std::env;
 use std::ffi::{CStr, CString, OsStr, OsString};
@@ -332,6 +333,42 @@ fn replace_global(slot: &AtomicPtr<libc::c_char>, value: Option<*mut libc::c_cha
 /// file) and rewrites the mirror. If the directory is not there yet it is
 /// retried for five minutes, then given up.
 fn watch(mirror: Mirror, dir: PathBuf, name: OsString, stop: &'static AtomicBool) {
+    watch_with(mirror, dir, name, stop, true);
+}
+
+/// `watch` with the inotify way controllable, so that the polling fallback can
+/// be tested without using up inotify instances.
+fn watch_with(
+    mirror: Mirror,
+    dir: PathBuf,
+    name: OsString,
+    stop: &'static AtomicBool,
+    inotify: bool,
+) {
+    // The first copy never depends on inotify: write it before the watch is set
+    // up (the source may only appear later; polling then writes it). The stat
+    // is taken first so that a change racing the write is still followed.
+    let initial = source_stat(&dir.join(&name));
+    let _ = mirror.sync();
+    if inotify {
+        match watch_inotify(&mirror, &dir, &name, stop) {
+            Ok(()) => return,
+            Err(e) => crate::warning!(
+                "-showwindows: following IBus restarts by polling: inotify unavailable ({e})"
+            ),
+        }
+    }
+    watch_poll(&mirror, &dir, &name, stop, initial);
+}
+
+/// Watches with inotify, as long as the kernel gives us an instance and a
+/// watch. Returns the error that made us fall back to polling.
+fn watch_inotify(
+    mirror: &Mirror,
+    dir: &Path,
+    name: &OsStr,
+    stop: &'static AtomicBool,
+) -> io::Result<()> {
     const IN_CLOSE_WRITE: u32 = libc::IN_CLOSE_WRITE;
     const IN_MOVED_TO: u32 = libc::IN_MOVED_TO;
     const IN_DELETE: u32 = libc::IN_DELETE;
@@ -340,34 +377,42 @@ fn watch(mirror: Mirror, dir: PathBuf, name: OsString, stop: &'static AtomicBool
     // SAFETY: flags only
     let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC) };
     if fd < 0 {
-        crate::warning!(
-            "-showwindows: can't watch {} for IBus restarts: {}",
-            dir.display(),
-            io::Error::last_os_error()
-        );
-        return;
+        return Err(io::Error::last_os_error());
     }
     let c_dir = match CString::new(dir.as_os_str().as_bytes()) {
         Ok(c) => c,
         Err(_) => {
+            // SAFETY: ours
             unsafe { libc::close(fd) };
-            return;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the path has a NUL",
+            ));
         }
     };
     let mut wd = -1;
     let mut tries = 0u32;
-    while !stop.load(Ordering::Acquire) {
+    let result = loop {
+        if stop.load(Ordering::Acquire) {
+            break Ok(());
+        }
         if wd < 0 {
             // SAFETY: a C path and flags
             wd = unsafe { libc::inotify_add_watch(fd, c_dir.as_ptr(), mask) };
             if wd < 0 {
+                let e = io::Error::last_os_error();
+                // A directory that is not there yet is worth retrying; any
+                // other failure (EMFILE, ENOSPC, ...) means polling.
+                if !matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) {
+                    break Err(e);
+                }
                 tries += 1;
                 if tries > 150 {
                     crate::vlog!(
                         "-showwindows: {} did not appear; the IBus mirror will not follow restarts",
                         dir.display()
                     );
-                    break;
+                    break Ok(());
                 }
                 for _ in 0..20 {
                     if stop.load(Ordering::Acquire) {
@@ -420,9 +465,74 @@ fn watch(mirror: Mirror, dir: PathBuf, name: OsString, stop: &'static AtomicBool
         if matched {
             let _ = mirror.sync();
         }
-    }
+    };
     // SAFETY: ours
     unsafe { libc::close(fd) };
+    result
+}
+
+/// What a source file's stat says about it: inode, size and modification time
+/// with nanoseconds (a tmp + rename changes the inode, a rewrite the times).
+type SourceStat = (u64, u64, i64, i64);
+
+fn source_stat(path: &Path) -> Option<SourceStat> {
+    use std::os::unix::fs::MetadataExt;
+    let m = fs::metadata(path).ok()?;
+    Some((m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+}
+
+/// Sleeps up to `total`, waking at most every 100 ms to see `stop`.
+fn sleep_until_stopped(stop: &AtomicBool, total: Duration) {
+    let step = Duration::from_millis(100);
+    let mut left = total;
+    while !left.is_zero() {
+        if stop.load(Ordering::Acquire) {
+            return;
+        }
+        let now = left.min(step);
+        thread::sleep(now);
+        left -= now;
+    }
+}
+
+/// Follows `name` without inotify: every second, stat the source and rewrite
+/// the mirror when it appeared, disappeared or changed. If the directory is not
+/// there yet it is retried for five minutes, then given up.
+fn watch_poll(
+    mirror: &Mirror,
+    dir: &Path,
+    name: &OsStr,
+    stop: &'static AtomicBool,
+    initial: Option<SourceStat>,
+) {
+    let path = dir.join(name);
+    // The first copy was written before the watch started: follow changes from
+    // the stat that was taken then. The inotify path answers a DELETE with the
+    // same sync (which leaves the mirror in place when the source is gone).
+    let mut last = initial;
+    let mut tries = 0u32;
+    while !stop.load(Ordering::Acquire) {
+        let stat = source_stat(&path);
+        if stat != last {
+            let _ = mirror.sync();
+            last = stat;
+        }
+        let wait = if dir.exists() {
+            tries = 0;
+            Duration::from_secs(1)
+        } else {
+            tries += 1;
+            if tries > 150 {
+                crate::vlog!(
+                    "-showwindows: {} did not appear; the IBus mirror will not follow restarts",
+                    dir.display()
+                );
+                break;
+            }
+            Duration::from_secs(2)
+        };
+        sleep_until_stopped(stop, wait);
+    }
 }
 
 /// Whether the mirror target file (this display's IBus address file) exists:
@@ -700,6 +810,149 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(seen, "the watcher did not follow the source within 2 s");
+        stop.store(true, Ordering::Release);
+        t.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn watcher_follows_source_replacement_without_inotify() {
+        let dir = temp("watch-poll");
+        let source = dir.join("abc-unix-wayland-0");
+        let target = dir.join("abc-unix-20");
+        let me = process::id() as i32;
+        let start = start_time(me).unwrap();
+        fs::write(&source, source_text("unix:path=/run/ibus/old")).unwrap();
+        let mirror = Mirror {
+            source: source.clone(),
+            target: target.clone(),
+            marker: marker_line(me, start).into_bytes(),
+            pid: me,
+            start,
+        };
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let name = source.file_name().unwrap().to_os_string();
+        let watch_dir = dir.clone();
+        let t = thread::spawn(move || watch_with(mirror, watch_dir, name, stop, false));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if fs::read_to_string(&target).is_ok_and(|t| t.contains("/run/ibus/old")) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            fs::read_to_string(&target)
+                .unwrap()
+                .contains("/run/ibus/old")
+        );
+
+        // ibus-daemon replaces the file: tmp + rename
+        let tmp = dir.join(".source.tmp");
+        fs::write(&tmp, source_text("unix:path=/run/ibus/new")).unwrap();
+        fs::rename(&tmp, &source).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if fs::read_to_string(&target).is_ok_and(|t| t.contains("/run/ibus/new")) {
+                seen = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(seen, "polling did not follow the source within 3 s");
+        stop.store(true, Ordering::Release);
+        t.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn polling_writes_the_first_copy() {
+        let dir = temp("poll-first");
+        let source = dir.join("abc-unix-wayland-0");
+        let target = dir.join("abc-unix-20");
+        let me = process::id() as i32;
+        let start = start_time(me).unwrap();
+        fs::write(&source, source_text("unix:path=/run/ibus/first")).unwrap();
+        let mirror = Mirror {
+            source: source.clone(),
+            target: target.clone(),
+            marker: marker_line(me, start).into_bytes(),
+            pid: me,
+            start,
+        };
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let name = source.file_name().unwrap().to_os_string();
+        let watch_dir = dir.clone();
+        let t = thread::spawn(move || watch_with(mirror, watch_dir, name, stop, false));
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut seen = false;
+        while std::time::Instant::now() < deadline {
+            if fs::read_to_string(&target).is_ok_and(|t| t.contains("/run/ibus/first")) {
+                seen = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            seen,
+            "the polling path did not write the first copy within 3 s"
+        );
+        stop.store(true, Ordering::Release);
+        t.join().unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn polling_follows_replacement_and_rewrite_in_place() {
+        let dir = temp("poll-rewrite");
+        let source = dir.join("abc-unix-wayland-0");
+        let target = dir.join("abc-unix-20");
+        let me = process::id() as i32;
+        let start = start_time(me).unwrap();
+        fs::write(&source, source_text("unix:path=/run/ibus/one")).unwrap();
+        let mirror = Mirror {
+            source: source.clone(),
+            target: target.clone(),
+            marker: marker_line(me, start).into_bytes(),
+            pid: me,
+            start,
+        };
+        let stop: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let name = source.file_name().unwrap().to_os_string();
+        let watch_dir = dir.clone();
+        let t = thread::spawn(move || watch_with(mirror, watch_dir, name, stop, false));
+
+        let wait_for = |needle: &str| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if fs::read_to_string(&target).is_ok_and(|t| t.contains(needle)) {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        assert!(wait_for("/run/ibus/one"), "the first copy was not written");
+
+        // replacement: tmp + rename
+        let tmp = dir.join(".source.tmp");
+        fs::write(&tmp, source_text("unix:path=/run/ibus/two")).unwrap();
+        fs::rename(&tmp, &source).unwrap();
+        assert!(
+            wait_for("/run/ibus/two"),
+            "polling did not follow a replacement within 3 s"
+        );
+
+        // rewrite in place
+        fs::write(&source, source_text("unix:path=/run/ibus/three-in-place")).unwrap();
+        assert!(
+            wait_for("/run/ibus/three-in-place"),
+            "polling did not follow a rewrite in place within 3 s"
+        );
+
         stop.store(true, Ordering::Release);
         t.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
