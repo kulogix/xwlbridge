@@ -1601,11 +1601,14 @@ mod tests {
             )
             .unwrap();
         first.conn.flush().unwrap();
+        // generous deadlines: the relay fetches all 20 MiB from the owner in
+        // INCR steps before the first chunk goes out, and the parallel test
+        // run can make that take seconds (measured: over 5 s under load)
         let start = Instant::now();
         while first.got.is_empty() || !first.saw_incr {
             pump(&mut relay, &mut owner, &mut first);
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "the first reader got no chunk"
             );
             std::thread::yield_now();
@@ -1635,7 +1638,7 @@ mod tests {
         while !second.done {
             pump(&mut relay, &mut owner, &mut second);
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "the second reader was not served"
             );
             std::thread::yield_now();
@@ -1680,7 +1683,9 @@ mod tests {
         while !requester.done {
             pump(&mut relay, &mut owner, &mut requester);
             assert!(
-                start.elapsed() < Duration::from_secs(3),
+                // under the relay's 10 s transfer timeout: "at once" still means
+                // it did not wait for that timeout
+                start.elapsed() < Duration::from_secs(8),
                 "the gone owner was not refused at once (waited past the transfer timeout)"
             );
             std::thread::yield_now();
