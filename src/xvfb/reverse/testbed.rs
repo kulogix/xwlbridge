@@ -132,6 +132,17 @@ pub(super) struct SubsurfaceEntry {
     pub set_desync: u32,
 }
 
+/// An `xdg_popup.reposition` the bridge sent (xdg-shell v3), with the
+/// positioner state it carried.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct Reposition {
+    pub popup: u32,
+    pub token: u32,
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub offset: (i32, i32),
+}
+
 /// The xdg_positioner state a popup was made with.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct PopupSpec {
@@ -191,6 +202,10 @@ pub(super) struct Books {
     pub destroys: Vec<u32>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
     pub popups: Vec<PopupSpec>,
+    /// Every `xdg_popup.reposition`, in request order.
+    pub reposition_requests: Vec<Reposition>,
+    /// The xdg_wm_base version the fake announces (6 unless a test asks for 2).
+    pub wm_base_version: u32,
     /// Every xdg_activation token made, in request order.
     pub activation_tokens: Vec<ActivationToken>,
     /// Every `xdg_activation_v1.activate`: (surface, token).
@@ -531,6 +546,11 @@ impl Books {
                         {
                             continue;
                         }
+                        let version = if *interface == "xdg_wm_base" {
+                            self.wm_base_version
+                        } else {
+                            *version
+                        };
                         let mut a = name.to_ne_bytes().to_vec();
                         a.extend(string(interface));
                         a.extend_from_slice(&version.to_ne_bytes());
@@ -898,6 +918,23 @@ impl Books {
                     } else if Self::apply(t, op) {
                         self.configure(id, &mut out);
                     }
+                }
+                // xdg_popup.reposition(positioner, token), since version 3
+                (_, Some(Kind::Popup), 2) => {
+                    let positioner = arg(0);
+                    let token = arg(1);
+                    let p = self
+                        .positioners
+                        .get(&positioner)
+                        .cloned()
+                        .unwrap_or_default();
+                    self.reposition_requests.push(Reposition {
+                        popup: id,
+                        token,
+                        size: p.size,
+                        anchor_rect: p.anchor_rect,
+                        offset: p.offset,
+                    });
                 }
                 (_, Some(Kind::Popup), 0) => {
                     let xdg = self.role_xdg.remove(&id).unwrap_or(0);
@@ -1362,12 +1399,14 @@ impl FakeMutter {
         waiting: impl IntoIterator<Item = u32>,
         activation: bool,
         manager_first: bool,
+        wm_base_version: u32,
     ) -> (FakeMutter, UnixStream) {
         let (client, server) = UnixStream::pair().unwrap();
         let books = Arc::new(Mutex::new(Books {
             waiting: waiting.into_iter().collect(),
             next_server_id: 0xff00_0000,
             manager_first,
+            wm_base_version,
             ..Books::default()
         }));
         let writer = Arc::new(Mutex::new(server.try_clone().unwrap()));
@@ -1422,6 +1461,45 @@ impl FakeMutter {
     /// Sends an event (object, opcode, arguments) from the fake compositor.
     pub(super) fn send_event(&self, object: u32, opcode: u16, args: &[u8]) {
         self.send(&message(object, opcode, args));
+    }
+
+    /// `xdg_toplevel.configure` for `toplevel`, with the `xdg_surface.configure`
+    /// serial that follows it.
+    pub(super) fn toplevel_configure(
+        &self,
+        toplevel: u32,
+        xdg: u32,
+        width: i32,
+        height: i32,
+        states: &[u32],
+    ) {
+        let mut args = width.to_ne_bytes().to_vec();
+        args.extend_from_slice(&height.to_ne_bytes());
+        args.extend_from_slice(&((states.len() * 4) as u32).to_ne_bytes());
+        for state in states {
+            args.extend_from_slice(&state.to_ne_bytes());
+        }
+        self.send_event(toplevel, 0, &args);
+        let serial = {
+            let mut books = self.books();
+            books.serial += 1;
+            books.serial
+        };
+        self.send_event(xdg, 0, &serial.to_ne_bytes());
+    }
+
+    /// `xdg_popup.configure` for `popup` at `(x, y)`, `width`x`height`.
+    pub(super) fn popup_configure(&self, popup: u32, x: i32, y: i32, width: i32, height: i32) {
+        let mut args = x.to_ne_bytes().to_vec();
+        args.extend_from_slice(&y.to_ne_bytes());
+        args.extend_from_slice(&width.to_ne_bytes());
+        args.extend_from_slice(&height.to_ne_bytes());
+        self.send_event(popup, 0, &args);
+    }
+
+    /// `xdg_popup.repositioned` (xdg-shell v3).
+    pub(super) fn popup_repositioned(&self, popup: u32, token: u32) {
+        self.send_event(popup, 2, &token.to_ne_bytes());
     }
 
     /// `zwp_locked_pointer_v1.locked` (or `unlocked`) for `object`.
@@ -1602,11 +1680,24 @@ impl Bed {
         activation: bool,
         manager_first: bool,
     ) -> Option<Bed> {
+        Self::with_wm_base_version(mutter, waiting, activation, manager_first, 6)
+    }
+
+    /// [`Bed::new`] with the fake compositor's xdg_wm_base at `wm_base_version`
+    /// (2: no `suspended`, no popup reposition).
+    fn with_wm_base_version(
+        mutter: bool,
+        waiting: impl IntoIterator<Item = u32>,
+        activation: bool,
+        manager_first: bool,
+        wm_base_version: u32,
+    ) -> Option<Bed> {
         let xvfb = crate::xvfb::tests::TestXvfb::start()?;
         let x = xvfb.connect();
         x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
         let devs = create_master(&x).expect("the reverse master");
-        let (fake, sock) = FakeMutter::start_with(mutter, waiting, activation, manager_first);
+        let (fake, sock) =
+            FakeMutter::start_with(mutter, waiting, activation, manager_first, wm_base_version);
         let wl = WlConnection::from_socket(sock).unwrap();
         let mut queue = wl.new_event_queue::<State>();
         let qh = queue.handle();
@@ -4770,6 +4861,203 @@ mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    #[test]
+    fn a_suspended_toplevel_holds_its_damage_and_copies_it_once_on_release() {
+        use x11rb::protocol::xproto::CreateGCAux;
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_plain(&mut bed, 200, 150);
+        let (toplevel, xdg) = {
+            let s = &bed.state.windows[&w];
+            let Role::Toplevel(t) = &s.role else {
+                panic!("not a toplevel");
+            };
+            (t.id().protocol_id(), s.xdg_surface.id().protocol_id())
+        };
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        warm_both(&mut bed, w);
+        // the compositor says it is not visible: damage is held, nothing goes out
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[9]);
+        bed.settle();
+        assert!(bed.state.windows[&w].suspended);
+        let frames = bed.state.windows[&w].frames;
+        let commits = bed.mutter.books().commits.len();
+        let images = bed.state.paint_stats.image_requests;
+        let bytes = bed.state.paint_stats.image_bytes;
+        fill_rects(&bed, w, gc, &[(10, 10, 5, 5)]);
+        bed.settle();
+        fill_rects(&bed, w, gc, &[(100, 100, 5, 5)]);
+        bed.settle();
+        assert_eq!(
+            bed.state.windows[&w].frames, frames,
+            "a suspended window commits no frame"
+        );
+        assert_eq!(
+            bed.mutter.books().commits.len(),
+            commits,
+            "a suspended window commits nothing"
+        );
+        assert_eq!(
+            bed.state.paint_stats.image_requests, images,
+            "a suspended window copies no X pixels"
+        );
+        assert_eq!(
+            bed.state.windows[&w].suspended_damage, 2,
+            "each damage event is counted while held"
+        );
+        // a configure without `suspended`: the accumulated damage is copied
+        // once into one frame, so the first visible picture is current
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[]);
+        bed.settle();
+        assert!(!bed.state.windows[&w].suspended);
+        assert_eq!(
+            bed.state.windows[&w].frames,
+            frames + 1,
+            "the release commits exactly one frame"
+        );
+        assert_eq!(bed.mutter.books().commits.len(), commits + 1);
+        assert_eq!(
+            bed.state.paint_stats.image_requests,
+            images + 2,
+            "both held rectangles are copied at once"
+        );
+        assert!(
+            bed.state.paint_stats.image_bytes >= bytes + 50 * 4,
+            "both held rectangles are in the copy, not only the last"
+        );
+        assert!(bed.state.windows[&w].damage_rects.is_empty());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_version_2_compositor_keeps_painting_a_suspended_configure() {
+        use x11rb::protocol::xproto::CreateGCAux;
+        let Some(mut bed) = Bed::with_wm_base_version(true, [], true, false, 2) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = shown_plain(&mut bed, 200, 150);
+        let (toplevel, xdg) = {
+            let s = &bed.state.windows[&w];
+            let Role::Toplevel(t) = &s.role else {
+                panic!("not a toplevel");
+            };
+            (t.id().protocol_id(), s.xdg_surface.id().protocol_id())
+        };
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x00ff00))
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[9]);
+        bed.settle();
+        assert!(!bed.state.windows[&w].suspended, "v2 has no suspended");
+        let frames = bed.state.windows[&w].frames;
+        fill_rects(&bed, w, gc, &[(30, 40, 7, 5)]);
+        bed.settle();
+        assert_eq!(
+            bed.state.windows[&w].frames,
+            frames + 1,
+            "v2 keeps painting the window"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_shown_popup_moved_by_its_client_is_repositioned_not_remade() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let menu = bed.window((100, 60, 100, 80), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(w));
+        let popup = match &bed.state.windows[&menu].role {
+            Role::Popup { popup, .. } => popup.id().protocol_id(),
+            _ => panic!("not a popup"),
+        };
+        let made = bed.mutter.books().popups_made;
+        bed.client
+            .configure_window(menu, &ConfigureWindowAux::new().x(150).y(80))
+            .unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.popups_made, made, "no popup was made again");
+        assert_eq!(books.reposition_requests.len(), 1, "one reposition");
+        assert_eq!(books.reposition_requests[0].popup, popup);
+        assert_eq!(books.reposition_requests[0].token, 1);
+        drop(books);
+        assert_eq!(bed.parent_of(menu), Some(w));
+        assert!(bed.state.windows.contains_key(&menu));
+        // the compositor answers and places it
+        bed.mutter.popup_repositioned(popup, 1);
+        bed.mutter.popup_configure(popup, 0, 0, 100, 80);
+        bed.settle();
+        assert_eq!(bed.state.windows[&menu].reposition_token, None);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_popup_that_moves_onto_another_parent_is_shown_again() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 150, 150), false, &[]);
+        let w2 = bed.window((300, 20, 150, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        bed.painted(w2);
+        let menu = bed.window((50, 50, 80, 60), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(w));
+        let made = bed.mutter.books().popups_made;
+        bed.client
+            .configure_window(menu, &ConfigureWindowAux::new().x(320).y(50))
+            .unwrap();
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(w2), "the new parent holds it");
+        assert_eq!(
+            bed.mutter.books().popups_made,
+            made + 1,
+            "the parent change keeps the hide/show path"
+        );
+        assert!(bed.mutter.books().reposition_requests.is_empty());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_version_2_compositor_keeps_the_popup_hide_show_on_a_move() {
+        let Some(mut bed) = Bed::with_wm_base_version(true, [], true, false, 2) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let menu = bed.window((100, 60, 100, 80), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(w));
+        let made = bed.mutter.books().popups_made;
+        bed.client
+            .configure_window(menu, &ConfigureWindowAux::new().x(150).y(80))
+            .unwrap();
+        bed.settle();
+        assert!(bed.mutter.books().reposition_requests.is_empty());
+        assert_eq!(
+            bed.mutter.books().popups_made,
+            made + 1,
+            "v2 keeps today's hide/show"
+        );
+        assert_eq!(bed.parent_of(menu), Some(w));
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     /// The header and shadow paints the bridge logged for `w` in `lines`, as (header, shadow) counts.
     fn paints(lines: &[(u8, String)], w: Window) -> (usize, usize) {
         let header = format!("{w:#x} header painted");
@@ -5264,6 +5552,7 @@ mod tests {
             tiles: 0,
             activated: activated && w == a || (!activated && w == b),
             resizing: false,
+            suspended: false,
         };
         let (_, lines) = crate::logcap::capture(|| {
             for i in 0..10 {
@@ -5402,6 +5691,7 @@ mod tests {
                         tiles,
                         activated: true,
                         resizing: false,
+                        suspended: false,
                     },
                     false,
                     &bed.qh,
@@ -5584,6 +5874,7 @@ mod tests {
                 tiles: crate::xvfb::decor::TILE_LEFT,
                 activated: true,
                 resizing: false,
+                suspended: false,
             },
             false,
             &bed.qh,

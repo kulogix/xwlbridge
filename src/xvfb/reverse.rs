@@ -1060,6 +1060,10 @@ struct TopStates {
     /// is set, a configure may give the X window a smaller size than the
     /// one the compositor asked for (`snap_resize`).
     resizing: bool,
+    /// The desktop does not show the window (`suspended`, xdg-shell v6):
+    /// minimised, on another workspace or fully occluded.  Its X content is
+    /// left alone (damage is held) until a configure without it.
+    suspended: bool,
 }
 
 /// One xdg_toplevel configure, as it came (`State::configures`).
@@ -1093,6 +1097,8 @@ fn toplevel_states(states: &[u8]) -> TopStates {
             6 => out.tiles |= decor::TILE_RIGHT,
             7 => out.tiles |= decor::TILE_TOP,
             8 => out.tiles |= decor::TILE_BOTTOM,
+            // SUSPENDED: `xdg_toplevel_state` 9 (xdg-shell version 6)
+            9 => out.suspended = true,
             _ => {}
         }
     }
@@ -2054,6 +2060,16 @@ struct Shown {
     /// A wl_surface.frame callback is outstanding: commit at most once per
     /// compositor frame, like Xwayland (games.md finding 1).
     frame_pending: bool,
+    /// The compositor says the window is not visible (`suspended`, xdg-shell
+    /// v6): while it is set, its X damage is held (counted in
+    /// `suspended_damage`) and no frame is copied or committed.
+    suspended: bool,
+    /// How many DamageNotify events came while `suspended`: the number the
+    /// release logs, and a reason to commit the accumulated damage then.
+    suspended_damage: u64,
+    /// The token of the last `xdg_popup.reposition` sent and not yet
+    /// answered by `repositioned` (xdg-shell v3).
+    reposition_token: Option<u32>,
     /// When the last frame was committed.
     committed_at: Option<std::time::Instant>,
     /// The X client (resource base) the window belongs to.
@@ -2974,6 +2990,8 @@ struct State {
     close: Vec<Window>,
     /// The compositor's xdg_toplevel configures, in the order they came.
     configures: Vec<Configured>,
+    /// The next `xdg_popup.reposition` token (xdg-shell v3).
+    next_reposition_token: u32,
     /// Popups the compositor dismissed.
     popup_done: Vec<Window>,
     /// Pointer-lock state changes: (window, locked).
@@ -3449,6 +3467,7 @@ fn new_state(
         throttle: std::env::var_os("XWLBRIDGE_SHOW_NOTHROTTLE").is_none_or(|v| v.is_empty()),
         close: Vec::new(),
         configures: Vec::new(),
+        next_reposition_token: 1,
         popup_done: Vec::new(),
         lock_events: Vec::new(),
         relative: Vec::new(),
@@ -5091,6 +5110,9 @@ impl State {
             damage_rects: Vec::new(),
             frames: 0,
             frame_pending: false,
+            suspended: false,
+            suspended_damage: 0,
+            reposition_token: None,
             committed_at: None,
             client,
             client_leader,
@@ -5437,6 +5459,58 @@ impl State {
             .then_some(rel)
     }
 
+    /// A shown popup's X window moved or resized itself: while it still
+    /// touches the same parent, xdg-shell v3 moves it in place with
+    /// `xdg_popup.reposition` (no new popup, no new grab, no flicker); the
+    /// parent it moved off, or a compositor older than v3, keeps the
+    /// hide/show path.
+    fn popup_moved(&mut self, w: Window, qh: &QueueHandle<State>) {
+        let Some((parent, at, size)) = self.windows.get(&w).and_then(|s| match s.role {
+            Role::Popup { parent, .. } => Some((
+                parent,
+                (i32::from(s.at.0), i32::from(s.at.1)),
+                (s.width, s.height),
+            )),
+            _ => None,
+        }) else {
+            return;
+        };
+        let Ok(origin) = self.shown_origin(parent) else {
+            return;
+        };
+        let version = self.wm_base.as_ref().map_or(0, |wm| wm.version());
+        if version >= 3 {
+            let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
+            let (dx, dy) = (
+                (at.0 - origin.0).div_euclid(scale),
+                (at.1 - origin.1).div_euclid(scale),
+            );
+            if self.popup_on(parent, origin, at, size).is_some()
+                && let Some(positioner) = self.popup_positioner(parent, dx, dy, size, qh)
+            {
+                let token = self.next_reposition_token;
+                self.next_reposition_token = self.next_reposition_token.wrapping_add(1).max(1);
+                if let Some(s) = self.windows.get_mut(&w)
+                    && let Role::Popup { popup, .. } = &s.role
+                {
+                    popup.reposition(&positioner, token);
+                    s.reposition_token = Some(token);
+                }
+                positioner.destroy();
+                crate::vlog!(
+                    "-showwindows: popup {w:#x} moved to {dx},{dy} on {parent:#x}: repositioned in place"
+                );
+                return;
+            }
+        }
+        // the parent changed, or the compositor has no reposition: hide and
+        // show it again where it now fits
+        self.rehome.begin();
+        self.hide(w, qh);
+        let again = self.rehome.end([w]);
+        self.show_again(again, qh);
+    }
+
     /// The shown popups that `w`'s new size (a popup's own, or its parent's)
     /// leaves touching no part of their parent go before their next commit,
     /// which mutter would answer by dismissing them (fatal for a popup with
@@ -5510,6 +5584,62 @@ impl State {
             "-showwindows: {w:#x} is an override-redirect toplevel but the window extension lacks {}: not shown as a toplevel",
             missing.join(" and ")
         );
+    }
+
+    /// The xdg_positioner a popup at X offset (`dx`, `dy`) from its
+    /// parent's content origin, outer size `size`, is made with: exactly
+    /// what `show_popup` and `xdg_popup.reposition` both use.
+    fn popup_positioner(
+        &self,
+        parent: Window,
+        dx: i32,
+        dy: i32,
+        size: (u16, u16),
+        qh: &QueueHandle<State>,
+    ) -> Option<xdg_positioner::XdgPositioner> {
+        let p = self.windows.get(&parent)?;
+        let (pw, ph) = self.logical_size(i32::from(p.width), i32::from(p.height));
+        let ((ax, ay), (ox, oy)) = popup_anchor(
+            dx,
+            dy,
+            u16::try_from(pw.max(1)).unwrap_or(u16::MAX),
+            u16::try_from(ph.max(1)).unwrap_or(u16::MAX),
+        );
+        // xdg_positioner's anchor rectangle is relative to the parent's
+        // *logical window geometry* (xdg-shell set_anchor_rect).  A normally
+        // framed window's geometry is the whole surface, so the (logical)
+        // content origin is added; a maximised/fullscreen window has no
+        // frame (`p.frame` is NONE) and its geometry is the content, so
+        // nothing is (measured: LibreOffice, maximised, menus were 6 px off
+        // when the frame's offset was kept).  The geometry's own origin is
+        // subtracted; it is the surface origin (`geometry_update`).  Both
+        // frame and window_geometry are logical; only the X popup
+        // coordinates above needed Space.
+        let (fx, fy) = p.frame.content_origin();
+        let (gx, gy) = geometry_origin(p.window_geometry);
+        let wm_base = self.wm_base.as_ref()?;
+        let positioner = wm_base.create_positioner(qh, ());
+        let (size_lw, size_lh) = self.logical_size(i32::from(size.0), i32::from(size.1));
+        positioner.set_size(size_lw.max(1), size_lh.max(1));
+        positioner.set_anchor_rect(ax + fx - gx, ay + fy - gy, 1, 1);
+        positioner.set_offset(ox, oy);
+        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
+        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
+        // No constraint adjustment: the X client has already placed the popup
+        // to fit the X screen, which is the size of the desktop, so the
+        // position that keeps the popup at the parent's shown offset — the
+        // invariant the reverse pointer mapping and `place_popup` assume —
+        // fits the desktop too. Letting the compositor slide it (a popup
+        // taller than the work area: a 720-line menu in a 688-px work area)
+        // breaks that invariant: the compositor shows the popup 25 px lower
+        // and reports the slid offset, the X window follows there, but the
+        // client re-asserts its own position and the mapping is then off by
+        // the adjustment — a maximised LibreOffice's Format > Paragraph...
+        // click landed one menu row off (Character opened). 0.1.0 showed
+        // these popups unadjusted and is correct; a popup that would overflow
+        // the desktop is clipped instead of misplaced.
+        positioner.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::empty());
+        Some(positioner)
     }
 
     /// An override-redirect window (menu, tooltip, combo list) as an
@@ -5626,53 +5756,17 @@ impl State {
         };
         let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
         let shape = self.window_shape(w, (width, height), border);
-        let p = self.windows.get(&parent).expect("found above");
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
             (i32::from(x) - origin.0).div_euclid(scale),
             (i32::from(y) - origin.1).div_euclid(scale),
         );
-        let (pw, ph) = self.logical_size(i32::from(p.width), i32::from(p.height));
-        let ((ax, ay), (ox, oy)) = popup_anchor(
-            dx,
-            dy,
-            u16::try_from(pw.max(1)).unwrap_or(u16::MAX),
-            u16::try_from(ph.max(1)).unwrap_or(u16::MAX),
-        );
-        // xdg_positioner's anchor rectangle is relative to the parent's
-        // *logical window geometry* (xdg-shell set_anchor_rect).  A normally
-        // framed window's geometry is the whole surface, so the (logical)
-        // content origin is added; a maximised/fullscreen window has no
-        // frame (`p.frame` is NONE) and its geometry is the content, so
-        // nothing is (measured: LibreOffice, maximised, menus were 6 px off
-        // when the frame's offset was kept).  The geometry's own origin is
-        // subtracted; it is the surface origin (`geometry_update`).  Both
-        // frame and window_geometry are logical; only the X popup
-        // coordinates above needed Space.
-        let (fx, fy) = p.frame.content_origin();
-        let (gx, gy) = geometry_origin(p.window_geometry);
-        let wm_base = self.wm_base.as_ref().expect("checked at start");
-        let positioner = wm_base.create_positioner(qh, ());
+        let Some(positioner) = self.popup_positioner(parent, dx, dy, (width, height), qh) else {
+            return Ok(());
+        };
         let (size_lw, size_lh) = self.logical_size(i32::from(width), i32::from(height));
-        positioner.set_size(size_lw.max(1), size_lh.max(1));
-        positioner.set_anchor_rect(ax + fx - gx, ay + fy - gy, 1, 1);
-        positioner.set_offset(ox, oy);
-        positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
-        positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
-        // No constraint adjustment: the X client has already placed the popup
-        // to fit the X screen, which is the size of the desktop, so the
-        // position that keeps the popup at the parent's shown offset — the
-        // invariant the reverse pointer mapping and `place_popup` assume —
-        // fits the desktop too. Letting the compositor slide it (a popup
-        // taller than the work area: a 720-line menu in a 688-px work area)
-        // breaks that invariant: the compositor shows the popup 25 px lower
-        // and reports the slid offset, the X window follows there, but the
-        // client re-asserts its own position and the mapping is then off by
-        // the adjustment — a maximised LibreOffice's Format > Paragraph...
-        // click landed one menu row off (Character opened). 0.1.0 showed
-        // these popups unadjusted and is correct; a popup that would overflow
-        // the desktop is clipped instead of misplaced.
-        positioner.set_constraint_adjustment(xdg_positioner::ConstraintAdjustment::empty());
+        let p = self.windows.get(&parent).expect("found above");
+        let wm_base = self.wm_base.as_ref().expect("checked at start");
         let compositor = self.compositor.as_ref().expect("checked at start");
         let surface = self.surfaces.create(compositor, qh, w);
         let xdg_surface = wm_base.get_xdg_surface(&surface, qh, w);
@@ -5737,6 +5831,9 @@ impl State {
                 damage_rects: Vec::new(),
                 frames: 0,
                 frame_pending: false,
+                suspended: false,
+                suspended_damage: 0,
+                reposition_token: None,
                 committed_at: None,
                 client,
                 client_leader: None,
@@ -5952,6 +6049,9 @@ impl State {
                 damage_rects: Vec::new(),
                 frames: 0,
                 frame_pending: false,
+                suspended: false,
+                suspended_damage: 0,
+                reposition_token: None,
                 committed_at: None,
                 client,
                 client_leader: None,
@@ -6349,6 +6449,10 @@ impl State {
                 let mut restacked = false;
                 let hold_now = (self.commit_clock)();
                 let scale = self.scale();
+                let popup_old = self.windows.get(&e.window).and_then(|s| match s.role {
+                    Role::Popup { parent, .. } => Some((parent, s.at, (s.width, s.height))),
+                    _ => None,
+                });
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     // X's answer to a resize the compositor asked for: the
                     // commit below may ack that configure (configack.rs)
@@ -6416,6 +6520,12 @@ impl State {
                         // its parent's) that mutter would check
                         self.keep_popups_on(e.window, qh);
                     }
+                }
+                if let Some((_, old_at, old_size)) = popup_old
+                    && (old_at != pos || old_size != (w, h))
+                    && self.windows.contains_key(&e.window)
+                {
+                    self.popup_moved(e.window, qh);
                 }
                 self.sync_x_configured(&e, seq, restacked);
                 // X's stacking changed of its own accord (no extension): the
@@ -6489,7 +6599,16 @@ impl State {
                         }
                     }
                     frame::coalesce_damage(&mut damage);
-                    s.damage_rects = damage;
+                    if s.suspended {
+                        // nobody can see it: keep what came (bounded by
+                        // `coalesce_damage`) for the one frame the release
+                        // commits, and count the events held
+                        s.suspended_damage = s.suspended_damage.saturating_add(1);
+                        s.damage_rects.extend(damage);
+                        frame::coalesce_damage(&mut s.damage_rects);
+                    } else {
+                        s.damage_rects = damage;
+                    }
                     s.dirty = true;
                     self.paint(e.drawable);
                 } else if let Some(a) = self.adopted_damage.get_mut(&e.drawable) {
@@ -6888,12 +7007,39 @@ impl State {
             tiles,
             activated,
             resizing,
+            suspended,
         } = st;
+        // `suspended` is xdg-shell version 6: a compositor that bound us lower
+        // cannot send it, and one that does is ignored as before.
+        let suspended = suspended && self.wm_base.as_ref().is_some_and(|wm| wm.version() >= 6);
         let Some(wm_before) = self.windows.get(&w).map(|s| s.wm) else {
             return;
         };
+        crate::vlog!(
+            "-showwindows: {w:#x} configure states: maximized {maximized} fullscreen {fullscreen} tiles {tiles} activated {activated} resizing {resizing} suspended {suspended}"
+        );
         if let Some(s) = self.windows.get_mut(&w) {
             s.resizing = resizing;
+            if s.suspended != suspended {
+                if suspended {
+                    s.suspended = true;
+                    s.suspended_damage = 0;
+                    crate::vlog!("-showwindows: {w:#x} suspended: its damage is held");
+                } else {
+                    s.suspended = false;
+                    if s.suspended_damage > 0 {
+                        // the accumulated damage is copied by the one commit
+                        // the dirty pass below makes, so the first frame is
+                        // current
+                        s.dirty = true;
+                    }
+                    crate::vlog!(
+                        "-showwindows: {w:#x} suspended: {} damage events held",
+                        s.suspended_damage
+                    );
+                    s.suspended_damage = 0;
+                }
+            }
         }
         // every configure carries the desktop's focus afresh:
         // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
@@ -7092,8 +7238,26 @@ impl State {
                     .configure_window(w, &ConfigureWindowAux::new().x(nx).y(ny));
                 if let Some(s) = self.windows.get_mut(&w) {
                     (s.x, s.y) = (nx as i16, ny as i16);
+                    // the compositor's placement is not the client moving
+                    // the X window: its ConfigureNotify must not reposition
+                    s.at = (nx as i16, ny as i16);
                 }
             }
+        }
+    }
+
+    /// The compositor answered a `xdg_popup.reposition` (xdg-shell v3): the
+    /// following `xdg_popup.configure` is placed by `place_popup`.
+    fn popup_repositioned(&mut self, w: Window, token: u32) {
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.reposition_token == Some(token) {
+            s.reposition_token = None;
+        } else {
+            crate::vlog!(
+                "-showwindows: popup {w:#x}: repositioned token {token} does not match the request"
+            );
         }
     }
 
@@ -11326,6 +11490,9 @@ impl State {
                 damage_rects: Vec::new(),
                 frames: 0,
                 frame_pending: false,
+                suspended: false,
+                suspended_damage: 0,
+                reposition_token: None,
                 committed_at: None,
                 client: 0,
                 client_leader: None,
@@ -11953,6 +12120,7 @@ impl Dispatch<xdg_popup::XdgPopup, Window> for State {
     ) {
         match event {
             xdg_popup::Event::Configure { x, y, .. } => state.place_popup(*w, x, y),
+            xdg_popup::Event::Repositioned { token } => state.popup_repositioned(*w, token),
             xdg_popup::Event::PopupDone => state.popup_done.push(*w),
             _ => {}
         }
@@ -13984,6 +14152,7 @@ mod tests {
             },
             activated: false,
             resizing: false,
+            suspended: false,
         };
         // Wine's SW_SHOWMAXIMIZED, then SetWindowPlacement right after the
         // map: mutter answers both in one batch, (1280x688, maximized) then
@@ -14041,6 +14210,7 @@ mod tests {
             tiles: 0,
             activated: false,
             resizing: false,
+            suspended: false,
         };
         // a window that opened maximised and fullscreen: mutter 50.1 sizes
         // both, then answers the client leaving fullscreen with a maximised
@@ -14243,9 +14413,10 @@ mod tests {
             tiles,
             activated,
             resizing,
+            suspended: false,
         };
         // xdg_toplevel_state: 1 maximized, 2 fullscreen, 3 resizing,
-        // 4 activated, 5..8 tiled
+        // 4 activated, 5..8 tiled, 9 suspended
         assert_eq!(toplevel_states(&b(&[4, 1])), t(true, false, 0, true, false));
         assert_eq!(toplevel_states(&b(&[2, 4])), t(false, true, 0, true, false));
         assert_eq!(
@@ -14264,7 +14435,11 @@ mod tests {
         );
         assert_eq!(
             toplevel_states(&b(&[3, 9])),
-            t(false, false, 0, false, true)
+            TopStates {
+                resizing: true,
+                suspended: true,
+                ..TopStates::default()
+            }
         );
         assert_eq!(toplevel_states(&b(&[])), t(false, false, 0, false, false));
         // the desktop's focus alone (an unfocused window has no 4)

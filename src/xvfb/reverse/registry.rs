@@ -33,8 +33,11 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 // set_dbus_properties is version 1, release version 4
                 "gtk_shell1" => state.gtk_shell = Some(registry.bind(name, version.min(4), qh, ())),
+                // v6 carries `xdg_toplevel` `suspended`; v3 popup
+                // reposition; a compositor older than either keeps the
+                // behaviour its version has
                 "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(2), &state.ping_qh, ()))
+                    state.wm_base = Some(registry.bind(name, version.min(6), &state.ping_qh, ()))
                 }
                 "wl_seat" if state.seat.is_none() => {
                     state.seat = Some(registry.bind(name, version.min(5), qh, ()))

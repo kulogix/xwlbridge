@@ -822,8 +822,9 @@ impl State {
         // A content repaint is pending: `try_paint` stages the chrome and
         // commits it with the content, so a resize's new header size cannot
         // go out ahead of the old content (the content's frame throttle may
-        // hold that commit for a frame).
-        if self.windows.get(&w).is_none_or(|s| s.dirty) {
+        // hold that commit for a frame). A suspended window commits nothing:
+        // its chrome waits for the release (`try_paint` stages it then).
+        if self.windows.get(&w).is_none_or(|s| s.dirty || s.suspended) {
             return;
         }
         if self.paint_chrome(w)
@@ -1040,6 +1041,12 @@ impl State {
     }
 
     pub(super) fn try_paint(&mut self, w: Window) -> Result<(), AnyError> {
+        // the compositor does not show it (`suspended`, xdg-shell v6): no X
+        // pixels are copied and no frame (nor its callback) goes out; the
+        // damage stays in `damage_rects` for the frame after the release
+        if self.windows.get(&w).is_some_and(|s| s.suspended) {
+            return Ok(());
+        }
         let shm_global = self.shm.clone().expect("checked at start");
         let compositor = self.compositor.clone();
         let feedback = self.presentation.clone();
@@ -1824,6 +1831,13 @@ impl State {
         }
         if let Some(region) = opaque_region {
             region.destroy();
+        }
+        if std::env::var_os("XWLBRIDGE_SHOW_FRAMELOG").is_some_and(|v| !v.is_empty()) {
+            crate::vlog!(
+                "-showwindows: {w:#x} committed a frame ({}x{})",
+                b.width,
+                b.height
+            );
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;

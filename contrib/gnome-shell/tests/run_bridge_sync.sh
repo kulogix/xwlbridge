@@ -15,7 +15,10 @@
 # right after the map, each request answered by its own configure, a fullscreen asked right after a maximised map
 # never out of the property again; written in mutter's order, a client's own write
 # after map ignored, HIDDEN and STAYS_ON_TOP requests ignored, the property deleted on withdraw,
-# _NET_WM_STATE_FOCUSED following the desktop's focus), ICCCM WM_STATE (Normal while shown, Withdrawn on withdraw)
+# _NET_WM_STATE_FOCUSED following the desktop's focus), ICCCM WM_STATE (Normal while shown, Withdrawn on withdraw),
+# a hidden window whose X content keeps changing (xdg-shell v6 `suspended`: the damage is held, no frames go out, and
+# the first frame after the restore is current) and a shown menu popup moved by its client (xdg-shell v3
+# xdg_popup.reposition: moved in place, no new popup),
 # and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
 # :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
 # again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
@@ -61,6 +64,7 @@ cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
 cat >"$EX/probe@test/extension.js" <<J
 import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
@@ -103,7 +107,17 @@ export default class Probe extends Extension {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
                 if (ok) {
                     GLib.unlink('$OUT/cmd');
-                    const [verb, title, a, b] = new TextDecoder().decode(c).trim().split(' ');
+                    const [verb, title, a, b, e, f] = new TextDecoder().decode(c).trim().split(' ');
+                    if (verb === 'shot') {
+                        // shot PATH X Y W H: the desktop's area, as the user sees it (the bridge's frame included)
+                        const stream = Gio.File.new_for_path(title).replace(null, false, Gio.FileCreateFlags.NONE, null);
+                        new Shell.Screenshot().screenshot_area(+a, +b, +e, +f, stream, (o, res) => {
+                            try { o.screenshot_area_finish(res); } catch (err) { log('probe: shot ' + err); }
+                            stream.close(null);
+                            GLib.file_set_contents(title + '.done', '');
+                        });
+                        return GLib.SOURCE_CONTINUE;
+                    }
                     const w = wins.find(w => w.get_title() === title);
                     if (w && verb === 'move') w.move_frame(true, +a, +b);
                     if (w && verb === 'raise') w.activate(global.get_current_time());
@@ -136,6 +150,8 @@ export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 [ "$MODE" = off ] && export XWLBRIDGE_WINDOWS_EXTENSION=off
+# state: count the frames copied (the suspended check), as the bridge's -verbose log reports them
+[ "$MODE" = state ] && export XWLBRIDGE_SHOW_FRAMELOG=1
 # nofit and state: a keyboard for the desktop (a headless shell has none, so no window would ever get the
 # keyboard), after a monitor configuration is applied (nofit: the bridge's Xvfb gets the first monitor's size; and
 # without an applied configuration the virtual keyboard never reaches Wayland clients, measured)
@@ -710,6 +726,76 @@ print(icon.to_string() if icon else "")
   check "a 60-step fade in one second: at most one update per frame (<= 60)" \
     "$([ $((N1 - N0)) -le 60 ] && echo yes)" yes
   check "... and the last value is exact (opaque, 255)" "$(desk xlogo opacity)" 255
+  # xdg-shell v3 xdg_popup.reposition: a shown menu popup moved by its client moves in place (no new popup, no new
+  # grab, no flicker), not hidden and shown again
+  env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" menu popmenu 900 200 300 240 \
+    >"$OUT/popmenu.ids" 2>&1 & MPID=$!; PIDS="$PIDS $MPID"
+  sleep 2
+  read -r PH PM <"$OUT/popmenu.ids"
+  IFS=, read -r phx phy _ <<<"$(X geom $PH)"
+  env -u WAYLAND_DISPLAY xdotool windowmove --sync $PM $((phx + 20)) $((phy + 30))
+  env -u WAYLAND_DISPLAY xdotool windowmap --sync $PM; sleep 1.5
+  popshows() { grep -c "showing $PM (override-redirect, popup_menu) as a popup of $PH" "$OUT/bridge.log"; }
+  repositions() { grep -c "popup $PM moved to .* on $PH: repositioned in place" "$OUT/bridge.log"; }
+  check "a menu popup is shown once (no reposition yet)" "$(popshows) $(repositions)" "1 0"
+  env -u WAYLAND_DISPLAY xdotool windowmove --sync $PM $((phx + 40)) $((phy + 50)); sleep 1.5
+  check "the client moves the shown menu: one xdg_popup.reposition" "$(repositions)" 1
+  check "... and no new popup (the same one, no destroy/create)" "$(popshows)" 1
+  check "... and no protocol error" "$(grep -c 'invalid window geometry' "$OUT/shell.log")" 0
+  kill $MPID 2>/dev/null; wait $MPID 2>/dev/null
+  for i in $(seq 30); do [ "$(desk popmenu title)" != popmenu ] && break; sleep 0.1; done; sleep 1
+  # xdg-shell v6 xdg_toplevel `suspended`: while mutter hides the minimised window it holds the damage (the X client
+  # keeps drawing) and commits nothing; the first configure without `suspended` copies the accumulated damage once
+  # and its frame is the current content. Mutter suspends a hidden window after a few seconds (about 3 s), so the
+  # client keeps changing its content for 10 s; the timeline is printed as the bridge's configure states arrive.
+  env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" solid solidprobe 400 300 160 120 204080 \
+    >"$OUT/solid.id" 2>&1 & SPID=$!; PIDS="$PIDS $SPID"
+  sleep 2
+  SD=$(head -1 "$OUT/solid.id")
+  commits() { grep -c -- "-showwindows: $SD committed a frame" "$OUT/bridge.log"; }
+  shotarea() { local f=$1; rm -f "$f" "$f.done"
+    printf 'shot %s %s %s %s %s\n' "$f" "$2" "$3" "$4" "$5" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"
+    for i in $(seq 50); do [ -e "$f.done" ] && return 0; sleep 0.1; done; return 1; }
+  check "the suspended probe is shown" "$(desk solidprobe title)" solidprobe
+  sleep 1
+  N0=$(commits); MARK=$(wc -l <"$OUT/bridge.log"); SUSSEC=none; NSUS=$N0
+  echo minimize solidprobe >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; T0=$(date +%s%N)
+  COLOURS="30a060 40b070 50c080 60d090 70e0a0 80f0b0 90a0c0 a0b0d0 b0c0e0 c0d0f0"
+  for i in $(seq 20); do
+    C=$(echo "$COLOURS" | cut -d' ' -f$((i % 10 + 1)))
+    X fill $SD "$C"
+    EL=$(( ($(date +%s%N) - T0) / 1000000 ))
+    while [ "$(wc -l <"$OUT/bridge.log")" -gt "$MARK" ]; do
+      MARK=$((MARK + 1))
+      case "$(sed -n "${MARK}p" "$OUT/bridge.log")" in
+        *"-showwindows: $SD configure states:"*) echo "timeline: ${EL} ms $(sed -n "${MARK}p" "$OUT/bridge.log")";;
+      esac
+    done
+    if [ "$SUSSEC" = none ] && grep -q -- "-showwindows: $SD suspended: its damage is held" "$OUT/bridge.log"; then
+      SUSSEC=$EL; NSUS=$(commits)
+      echo "suspended: state 9 seen ${SUSSEC} ms after the minimise (frames before: $N0, at the suspend: $NSUS)"
+    fi
+    LAST=$C
+    sleep 0.5
+  done
+  check "the desktop reports the hidden window suspended within 10 s" "$([ "$SUSSEC" != none ] && echo yes)" yes
+  NDUR=$(commits)
+  echo "while suspended: ${NDUR} frames committed (at the suspend: ${NSUS})"
+  check "no frame is committed while suspended" "$((NDUR - NSUS))" 0
+  echo unminimize solidprobe >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"
+  for i in $(seq 60); do grep -q -- "-showwindows: $SD suspended: .* damage events held" "$OUT/bridge.log" && break; sleep 0.1; done
+  HELD=$(sed -n "s/.*-showwindows: $SD suspended: \([0-9][0-9]*\) damage events held.*/\1/p" "$OUT/bridge.log" | tail -1)
+  echo "on restore: ${HELD:-0} damage events held while suspended"
+  check "the damage that came while suspended was held (count > 0)" "$([ "${HELD:-0}" -gt 0 ] && echo yes)" yes
+  for i in $(seq 50); do [ "$(commits)" -gt "$NDUR" ] && break; sleep 0.1; done
+  NAFTER=$(commits)
+  echo "on restore: $((NAFTER - NDUR)) frame(s) committed"
+  check "the first configure without suspended copies the damage once, in one frame" "$((NAFTER - NDUR))" 1
+  for i in $(seq 50); do [ "$(desk solidprobe minimized)" = False ] && break; sleep 0.1; done; sleep 1.5
+  IFS=, read -r sx sy sw sh <<<"$(desk solidprobe x y w h)"
+  shotarea "$OUT/solid.png" "$sx" "$sy" "$sw" "$sh"
+  PX=$(python3 "$HERE/png_pixel.py" "$OUT/solid.png" $((sw / 2)) $((sh / 2)) 2>&1)
+  check "the restored picture is the current content (${LAST})" "$PX" "$LAST"
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways

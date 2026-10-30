@@ -231,6 +231,22 @@ if cmd == 'menu':  # menu TITLE X Y W H: a window TITLE (WxH at X,Y) and, of the
     print('%#x %#x' % (top.id, menu.id), flush=True)
     while True:
         d.next_event()
+if cmd == 'solid':  # solid TITLE X Y W H RRGGBB: a managed window (WxH at X,Y) whose whole content is one colour,
+    # mapped until killed; the caller redraws it with `fill` while it is hidden; prints its id
+    title = sys.argv[2]
+    x, y, ww, hh = (int(v) for v in sys.argv[3:7])
+    colour = int(sys.argv[7], 16)
+    s = d.screen()
+    w = root.create_window(x, y, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=colour)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, title.encode())
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
 if cmd == 'noinput':  # noinput TITLE: a 200x100 window with WM_HINTS input false and no WM_TAKE_FOCUS
     # (an on-screen keyboard), mapped until killed; prints its id
     title = sys.argv[2]
@@ -270,6 +286,11 @@ xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
     print('%d,%d,%dx%d' % geom(w))
+elif cmd == 'fill':  # fill RRGGBB: the client redraws its whole window in that colour (background + clear, so an
+    # expose after it is shown again keeps the new colour)
+    w.change_attributes(background_pixel=int(sys.argv[3], 16))
+    w.clear_area()
+    d.sync()
 elif cmd == 'animate':  # x0 y0 dx steps ms: the client moves its own window, step by step
     x0, y0, dx, n, ms = (int(v) for v in sys.argv[3:8])
     for i in range(n + 1):
