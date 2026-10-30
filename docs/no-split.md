@@ -157,15 +157,21 @@ the bridge on GNOME:
   client-side-decorated window's own title-bar right click
   (`_GTK_SHOW_WINDOW_MENU`, advertised in `_NET_SUPPORTED`) opens that same
   menu at the pointer, with the press's input serial, as on GNOME's Xwayland;
-- a 6 px invisible resize margin around the content. Mutter clips pointer input
-  to the xdg window geometry, so (measured on GNOME 50.1) the window geometry
-  is the whole surface box while framed; winsync converts every rectangle at
-  its boundary, so the client area still lands exactly where it would without
-  a frame plus the header, and the header/margins take input. Maximised or
-  fullscreen the geometry becomes the content (the header is detached). The
-  geometry goes with the commit of the buffer it describes, never on a commit
-  without one (mutter would cut it to nothing and warn "invalid window
-  geometry"), as GTK and libdecor send it.
+- a 6 px invisible resize margin around the content. The xdg window geometry
+  is the visible frame, header and content, with the side and bottom margins
+  outside it, so mutter's frame rect, tiling, edge snapping and the extension's
+  rectangles line up with a native window. Mutter does not clip pointer input
+  to the window geometry (V5m: the pick is the surface's buffer box
+  intersected with its input region, `meta-wayland-pointer.c` and
+  `meta-surface-actor.c`), so the surface's input region keeps covering the
+  margins and an edge press still reaches the bridge's resize path, as a GTK 4
+  CSD window's borders do. winsync converts every rectangle at its boundary,
+  so the client area still lands exactly where it would without a frame plus
+  the header. Maximised or fullscreen the geometry becomes the content (the
+  header is detached); tiled windows keep their frame and drop the margin on
+  the tiled edges. The geometry goes with the commit of the buffer it
+  describes, never on a commit without one (mutter would cut it to nothing and
+  warn "invalid window geometry"), as GTK and libdecor send it.
   `_NET_FRAME_EXTENTS` = `0,0,header,0` and `_NET_REQUEST_FRAME_EXTENTS` are
   published as EWMH asks;
 - the client-side drop shadow GTK draws around a CSD window, outside the

@@ -5,9 +5,10 @@
 //! module holds the parts that do not know about X or Wayland:
 //!
 //! - [`FrameGeom`]: the one conversion between the *content* rectangle (the X
-//!   window and its border, which is the `xdg_surface` window geometry and the
-//!   space winsync/P1/P2 work in) and the *surface* box (content + header +
-//!   invisible resize margin);
+//!   window and its border, which is the space winsync/P1/P2 work in), the
+//!   *window* rectangle (content + header, the `xdg_surface` window geometry,
+//!   i.e. what mutter's frame rect is) and the *surface* box (content + header
+//!   + invisible resize margin);
 //! - [`decide`]: the section 5.1 decision table, from what the client declares
 //!   (`_NET_WM_WINDOW_TYPE`, `_MOTIF_WM_HINTS`, `_GTK_FRAME_EXTENTS`,
 //!   override-redirect and WM_HINTS), never from pixels;
@@ -117,24 +118,39 @@ impl FrameGeom {
         )
     }
 
-    /// The content rectangle inside a surface rectangle (the xdg window
-    /// geometry is the surface box while a window is framed normally).
-    pub fn content_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
-        let (ml, mr) = (self.left.max(0), self.right.max(0));
-        let hh = self.header.max(0);
+    /// The visible frame (xdg window geometry): the content plus the header,
+    /// with the side and bottom invisible resize margins outside it.
+    pub fn window_size(self, content: (u16, u16)) -> (u16, u16) {
+        let hh = self.header.max(0) as u32;
         (
-            x + ml,
-            y + hh,
-            (w - ml - mr).max(0),
-            (h - hh - self.bottom.max(0)).max(0),
+            content.0,
+            (u32::from(content.1) + hh).min(u32::from(u16::MAX)) as u16,
         )
     }
 
-    /// The surface rectangle around a content rectangle.
-    pub fn surface_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
-        let (ml, mr) = (self.left.max(0), self.right.max(0));
+    /// The window rectangle around a content rectangle: the content's origin,
+    /// moved up by the header; the side and bottom resize margins lie outside
+    /// it.
+    pub fn window_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let hh = self.header.max(0);
-        (x - ml, y - hh, w + ml + mr, h + hh + self.bottom.max(0))
+        (
+            x,
+            y.saturating_sub(hh),
+            w.max(0),
+            h.saturating_add(hh).max(0),
+        )
+    }
+
+    /// The content rectangle inside a window rectangle (the inverse of
+    /// [`Self::window_rect`]).
+    pub fn window_content_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
+        let hh = self.header.max(0);
+        (
+            x,
+            y.saturating_add(hh),
+            w.max(0),
+            h.saturating_sub(hh).max(0),
+        )
     }
 
     /// Where the content's outer corner is inside the surface.
@@ -1483,7 +1499,7 @@ mod tests {
                 FrameGeom::framed(TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM),
             ] {
                 let (sw, sh) = g.surface_size((w, h));
-                let (ox, oy) = g.content_origin();
+                let (_, oy) = g.content_origin();
                 assert_eq!(
                     (
                         i32::from(sw) - g.left.max(0) - g.right.max(0),
@@ -1492,12 +1508,21 @@ mod tests {
                     (i32::from(w), i32::from(h)),
                     "{g:?} {w}x{h}"
                 );
-                let (cx, cy, cw, ch) = g.content_rect(0, 0, i32::from(sw), i32::from(sh));
-                assert_eq!((cx, cy), (ox, oy));
+                // the visible frame excludes the side and bottom margins
+                // (and, for a framed window, has the header on top)
+                let (vw, vh) = g.window_size((w, h));
+                assert_eq!(i32::from(vw), i32::from(w), "{g:?} {w}x{h}");
+                assert_eq!(
+                    i32::from(vh),
+                    i32::from(h) + g.header.max(0),
+                    "{g:?} {w}x{h}"
+                );
+                let (wx, wy, ww, wh) = g.window_rect(0, 0, i32::from(w), i32::from(h));
+                assert_eq!((wx, wy), (0, -oy));
+                assert_eq!((ww, wh), (i32::from(vw), i32::from(vh)));
+                let (cx, cy, cw, ch) = g.window_content_rect(wx, wy, ww, wh);
+                assert_eq!((cx, cy), (0, 0));
                 assert_eq!((cw, ch), (i32::from(w), i32::from(h)));
-                let (sx, sy, ssw, ssh) = g.surface_rect(0, 0, i32::from(w), i32::from(h));
-                assert_eq!((sx, sy), (-ox, -oy));
-                assert_eq!((ssw, ssh), (i32::from(sw), i32::from(sh)));
             }
         }
     }

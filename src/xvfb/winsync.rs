@@ -901,6 +901,45 @@ pub fn initial_position(normal_hints: &[u32], x: i32, y: i32) -> Option<(i32, i3
     (user || program).then_some((x, y))
 }
 
+/// WM_NORMAL_HINTS' win_gravity: index 17, `NorthWestGravity` when it gives
+/// none (or `ForgetGravity`, which mutter treats as the default).
+pub fn win_gravity(normal_hints: &[u32]) -> u32 {
+    normal_hints
+        .get(17)
+        .copied()
+        .filter(|&g| g != 0)
+        .unwrap_or(1)
+}
+
+/// Where a frame goes when the client asks to open at `(x, y)` with X
+/// `win_gravity`, as mutter's `adjust_for_gravity`: the client's point is
+/// the reference point of the gravity, so it is moved by the *visible*
+/// frame's borders, `(left, right, top, bottom)` (the 6 px invisible resize
+/// margins are outside the frame and so never part of it). `NorthWest` (the
+/// default) is the frame's top-left; `Static` makes the point the content's
+/// top-left, below the header; `Center` the middle of the frame.
+pub fn adjust_for_gravity(
+    gravity: u32,
+    x: i32,
+    y: i32,
+    borders: (i32, i32, i32, i32),
+) -> (i32, i32) {
+    let (left, right, top, bottom) = borders;
+    let x = match gravity {
+        2 | 5 | 8 => x.saturating_sub((left + right) / 2),
+        3 | 6 | 9 => x.saturating_sub(left + right),
+        10 => x.saturating_sub(left),
+        _ => x,
+    };
+    let y = match gravity {
+        4..=6 => y.saturating_sub((top + bottom) / 2),
+        7..=9 => y.saturating_sub(top + bottom),
+        10 => y.saturating_sub(top),
+        _ => y,
+    };
+    (x, y)
+}
+
 /// WM_HINTS (32-bit values) has UrgencyHint set.
 pub fn urgent(wm_hints: &[u32]) -> bool {
     wm_hints.first().is_some_and(|f| f & (1 << 8) != 0)
@@ -4141,6 +4180,46 @@ mod tests {
         );
         assert_eq!(initial_position(&flags(0), 300, 200), None);
         assert_eq!(initial_position(&[], 300, 200), None, "no WM_NORMAL_HINTS");
+    }
+
+    #[test]
+    fn win_gravity_moves_the_frame_as_mutter_adjust_for_gravity() {
+        let hints = |g: u32| {
+            let mut h = vec![0; 18];
+            h[17] = g;
+            h
+        };
+        assert_eq!(win_gravity(&[]), 1, "NorthWest is the default");
+        assert_eq!(win_gravity(&hints(0)), 1, "Forget is the default");
+        assert_eq!(win_gravity(&hints(10)), 10);
+        // the visible frame has the header on top and no side/bottom border
+        let borders = (0, 0, 46, 0);
+        assert_eq!(
+            adjust_for_gravity(1, 50, 100, borders),
+            (50, 100),
+            "NorthWest: the client's point is the frame's top-left"
+        );
+        assert_eq!(
+            adjust_for_gravity(10, 50, 100, borders),
+            (50, 54),
+            "Static: the client's point is the content's top-left, below the header"
+        );
+        assert_eq!(
+            adjust_for_gravity(5, 50, 100, borders),
+            (50, 77),
+            "Center: the point is the frame's middle"
+        );
+        assert_eq!(
+            adjust_for_gravity(8, 50, 100, borders),
+            (50, 54),
+            "South: the point is the frame's bottom"
+        );
+        // with visible side borders, the horizontal gravities use them too
+        let b = (6, 4, 46, 10);
+        assert_eq!(adjust_for_gravity(10, 50, 100, b), (44, 54));
+        assert_eq!(adjust_for_gravity(5, 50, 100, b), (45, 72));
+        assert_eq!(adjust_for_gravity(9, 50, 100, b), (40, 44));
+        assert_eq!(adjust_for_gravity(6, 50, 100, b), (40, 72), "East: middle");
     }
 
     #[test]

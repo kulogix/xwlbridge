@@ -1,10 +1,11 @@
 #!/bin/bash
 # The bridge's window sync end to end: a headless gnome-shell (GNOME 49/50) with xwlbridge-windows@xwlbridge and a
-# probe extension (reports the desktop windows, moves/raises/maximises one on request), the bridge given as $1
+# probe extension (reports the desktop windows, moves/raises/maximises/tiles one on request), the bridge given as $1
 # with -showwindows on an Xvnc engine, and X clients (xlogo, xeyes) driven from the X side (bridge_sync_x.py).
-# MODE (second argument): sync (default) checks the sync of decorated windows (the bridge's frame around each X
-# window: the desktop's frame rectangle is the content plus the header on top and the resize margin on the other
-# sides, measured from both sides and checked against the _NET_FRAME_EXTENTS the bridge declares); sync-nodecorations
+# MODE (second argument): sync (default) checks the sync of decorated windows (the bridge's visible frame around each
+# X window: the desktop's frame rectangle is the X content plus the header on top; the 6 px resize margins are
+# outside it, as in the xdg window geometry, and remain in the surface's input region; checked against the
+# _NET_FRAME_EXTENTS the bridge declares); sync-nodecorations
 # runs the same checks with -nodecorations (the desktop window is the X window); off runs with
 # XWLBRIDGE_WINDOWS_EXTENSION=off and checks the 0.1.2 behaviour, and what of the window state needs no extension;
 # nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot grow: the layout no longer
@@ -123,6 +124,14 @@ export default class Probe extends Extension {
                     if (w && verb === 'raise') w.activate(global.get_current_time());
                     if (w && verb === 'max') w.maximize();
                     if (w && verb === 'unmax') w.unmaximize();
+                    if (w && verb === 'tile') {
+                        let done = false;
+                        try { w.tile(Meta.WindowTile.LEFT); done = true; } catch (e) {}
+                        if (!done) {
+                            const wa = w.get_work_area_current_monitor();
+                            w.move_resize_frame(true, wa.x, wa.y, Math.floor(wa.width / 2), wa.height);
+                        }
+                    }
                     if (w && verb === 'above') w.make_above();
                     if (w && verb === 'unabove') w.unmake_above();
                     if (w && verb === 'minimize') w.minimize();
@@ -192,13 +201,15 @@ focused() { echo "$(has_state $L _NET_WM_STATE_FOCUSED) $(has_state $E _NET_WM_S
 # 1 when the desktop reports TITLE's KEY True (what the X property must then say), else 0
 desk01() { [ "$(desk "$1" "$2")" = True ] && echo 1 || echo 0; }
 ext() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m "org.gnome.Shell.Extensions.$1" xwlbridge-windows@xwlbridge >/dev/null; }
-# The frame around a shown window's content, from both sides: the desktop's frame rectangle is the X window less FM
-# on the left and FH (the header) on top, and 2*FM wider and FH+FM taller (all 0 without decorations).
-# fr X Y: the desktop frame's position for content at X,Y; ct X Y: the content's for a frame at X,Y; fsize W H.
+# The frame around a shown window's content, from both sides: the bridge's visible frame (the xdg window geometry) is
+# the X content plus FH (the header) on top, with no resize margin in it; FM is 0 for a framed window too, the 6 px
+# margins live outside the geometry (in the surface's input region). Without decorations both are 0.
+# fr X Y: the desktop frame's position for content at X,Y; ct X Y: the content's for a frame at X,Y; fsize W H
+# is the visible frame's size for content W,H.
 frame_of() { local dw dh xw xh; IFS=, read -r dw dh <<<"$(desk "$1" w h)"; IFS=x read -r xw xh <<<"$(X geom "$2" | cut -d, -f3)"
   [[ $dw$dh$xw$xh =~ ^[0-9]+$ ]] && echo "$(( (dw - xw) / 2 )),$(( dh - xh - (dw - xw) / 2 ))" || echo "none"; }
 F=$(frame_of xlogo $L); IFS=, read -r FM FH <<<"$F"; [[ $FM$FH =~ ^[0-9]+$ ]] || { FM=0; FH=0; }
-echo "the frame around the content: margin $FM, header $FH"
+echo "the visible frame around the content: side margin $FM, header $FH"
 fr() { echo "$(( $1 - FM )),$(( $2 - FH ))"; }
 ct() { echo "$(( $1 + FM )),$(( $2 + FH ))"; }
 fsize() { echo "$(( $1 + 2 * FM )),$(( $2 + FH + FM ))"; }
@@ -276,17 +287,18 @@ fullsoon() {
 if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
   if [ "$MODE" = sync ]; then
-    check "decorated: a frame around the content (header, margin)" "$([ "$FH" -gt "$FM" ] && [ "$FM" -gt 0 ] && echo yes)" yes
+    check "decorated: the visible frame is the content plus the header, no side margin"       "$([ "$FH" -gt 0 ] && [ "$FM" -eq 0 ] && echo yes)" yes
+    check "decorated: the extension's rect of xlogo is its visible frame"       "$(desk xlogo w h)" "$(fsize $(X geom $L | cut -d, -f3 | tr x ' '))"
     check "decorated: _NET_FRAME_EXTENTS is the frame's header" "$(X extents $L)" "0,0,$FH,0"
   else
     check "-nodecorations: the desktop window is the X window" "$F" "0,0"
     check "-nodecorations: no _NET_FRAME_EXTENTS" "$(X extents $L)" none
   fi
   check "the same frame around xeyes" "$(frame_of xeyes $E)" "$FM,$FH"
-  # The bridge's rule today: where the client asks (USPosition here, its own moves below) is where its content
-  # goes, and the frame goes around it. GNOME's own Xwayland puts the frame there instead (ICCCM win_gravity,
-  # NorthWest; mutter's adjust_for_gravity in window-x11.c): a fix for that changes these expectations (fr, ct).
-  check "USPosition: xlogo opens at 50,100" "$(xpos $L) $(dpos xlogo)" "50,100 $(fr 50 100)"
+  # ICCCM win_gravity (NorthWest by default; USPosition still defaults to it): the point the client asks is the
+  # visible frame's top-left, as mutter's adjust_for_gravity places it, so the X content is the header below it.
+  check "USPosition: xlogo's visible frame opens at 50,100" "$(xpos $L) $(dpos xlogo)" \
+    "50,$((100 + FH)) 50,100"
   check "xeyes: X follows GNOME's placement" "$(xpos $E)" "$(dct xeyes)"
   X animate $L 300 200 0 0 10; sleep 1
   check "xlogo moves itself: the desktop follows" "$(dpos xlogo)" "$(fr 300 200)"
@@ -294,6 +306,7 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
   check "past the edge: the desktop clamps" "$(dpos xlogo)" "0,$(( 200 - FH ))"
   check "past the edge: X is put back" "$(xpos $L)" "$(ct 0 $(( 200 - FH )))"
   cmd move xeyes 600 400
+  check "the desktop moves xeyes to 600,400: its visible frame is there" "$(dpos xeyes)" "600,400"
   check "the desktop moves xeyes: X follows" "$(xpos $E)" "$(ct 600 400)"
   N0=$(sends); X animate $L 100 300 10 40 5; sleep 1; N=$(( $(sends) - N0 ))
   check "an animation: the desktop ends where X does" "$(dpos xlogo)" "$(fr 500 300)"
@@ -329,8 +342,27 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
     check "pre-map ABOVE, map $i of 10: above at its first Changed" "$(first repeat$i above)" True
     kill $RP 2>/dev/null; wait $RP 2>/dev/null
   done
-  cmd max xlogo; sleep 0.5
+  cmd max xlogo
+  for i in $(seq 20); do [ "$(X geom $L | tr x ,)" = "$(desk xlogo x y w h)" ] && break; sleep 0.1; done
   check "the desktop maximises xlogo: X is the desktop's rectangle" "$(X geom $L | tr x ,)" "$(desk xlogo x y w h)"
+  cmd unmax xlogo; sleep 0.5
+  # a bordered window keeps its exact size over repeated maximise/restore cycles
+  XSIZE=$(X geom $L | cut -d, -f3)
+  BAD=0
+  for i in $(seq 10); do
+    cmd max xlogo
+    cmd unmax xlogo
+    [ "$(X geom $L | cut -d, -f3)" = "$XSIZE" ] || BAD=1
+  done
+  check "10 maximise/restore cycles keep xlogo's bordered size exactly ($XSIZE)" "$BAD" 0
+  # tiling: the visible frame is exactly the left half of the work area (the shape of Meta.Window.tile)
+  cmd max xlogo; sleep 0.5
+  MAXRECT=$(desk xlogo x y w h)
+  cmd unmax xlogo; sleep 0.5
+  cmd tile xlogo; sleep 0.5
+  IFS=, read -r MX MY MW MH <<<"$MAXRECT"
+  check "tiling xlogo left: the visible frame is exactly the work area's left half" \
+    "$(desk xlogo x y w h)" "$MX,$MY,$((MW / 2)),$MH"
 elif [ "$MODE" = state ]; then
   # the bridge is the X display's window manager, so each shown window's _NET_WM_STATE is the bridge's, as it is
   # mutter's on GNOME's own Xwayland: read once at map, then written from the bridge's state in mutter's order
@@ -517,8 +549,10 @@ elif [ "$MODE" = state ]; then
   sleep 2; R=$(head -1 "$OUT/restore.id")
   check "a window mapped maximised at 200,150 400x300 opens maximised" "$(desk restore max)" True
   cmd unmax restore; sleep 1
-  check "the first unmaximise restores it to 200,150 400x300" "$(X geom $R) $(desk restore max)" \
-    "200,150,400x300 False"
+  # (V5: with NorthWest gravity the visible frame is at the asked position, as mutter places an X window's frame,
+  # so the restore is checked on the frame's desktop position; the X content is one header lower)
+  check "the first unmaximise restores its frame to 200,150 and its size to 400x300" \
+    "$(dpos restore) $(X geom $R | cut -d, -f3) $(desk restore max)" "200,150 400x300 False"
   # GTK 3 reads _NET_WM_STATE back
   env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
     --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"

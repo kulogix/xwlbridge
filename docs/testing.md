@@ -139,7 +139,8 @@ inside your own desktop session). Besides the window extension's (see [extension
   desktop's frame must be the surface its viewport makes. GNOME Shell's log must hold no `invalid window geometry`
   warning, and `window_geometry_check.py` reads both bridges' protocol logs: every `xdg_surface.set_window_geometry`
   must go with a commit that has a buffer and lie within the surface that commit makes, and the geometry in force
-  must lie within every later commit's surface. The frame (6 px margin, 46 px header, logical) and where windows
+  must lie within every later commit's surface. The visible frame (header + content; the 6 px resize margins are
+  outside it, in the surface's input region) and where windows
   open, maximise and restore are checked too, and screenshots of the frame are kept (`shot.*.png` in `OUT`) for
   comparisons between builds (49 checks on Xvnc, 44 on the other engines).
 - `run_grab_policy.sh BRIDGE [xvnc|xvfb|xwayland] [windows|screen]`: which X keyboard grabs may take the desktop's

@@ -581,17 +581,19 @@ fn shown_input_region(
     input.map(|r| r.to_logical_outward(s))
 }
 
-/// The window geometry to send with a parent commit whose buffer makes the
-/// surface `size` (logical, [`surface_logical`]), given the geometry `sent`
-/// last: the whole surface, unless that is what was sent last.
+/// The window geometry to send with a parent commit, given the geometry
+/// `sent` last: `origin` and `size` unless that is what was sent last.
 ///
-/// A `-showwindows` window's geometry is always the whole parent surface:
-/// while framed, the surface box (content, header and resize margin; mutter
-/// clips pointer input to the window geometry, so the chrome must be inside
-/// it); unframed, maximised or fullscreen, the content; presenting an
-/// emulated mode, the monitor. Only the drop shadow, a subsurface below the
-/// parent, lies outside it. The `-showscreen` window declares none
-/// ([`declares_geometry`]).
+/// A normally framed window's geometry is its visible frame: the content
+/// plus the header (mutter's frame rect), the side and bottom invisible
+/// resize margins lying outside it. Mutter does not clip pointer input to the
+/// window geometry (V5m: the pick is the surface's buffer box intersected
+/// with its input region, meta-wayland-pointer.c / meta-surface-actor.c), so
+/// the margins still take input (the surface's input region covers them).
+/// Unframed, maximised or fullscreen, the geometry is the content;
+/// presenting an emulated mode, the monitor. Only the drop shadow, a
+/// subsurface below the parent, lies outside it. The `-showscreen` window
+/// declares none ([`declares_geometry`]).
 ///
 /// It goes out with the commit that attaches that buffer, never before:
 /// the geometry is double-buffered state applied by that commit, and mutter
@@ -606,9 +608,34 @@ fn shown_input_region(
 /// Width and height are at least 1: a geometry of zero or negative size is a
 /// protocol error (`xdg_surface.invalid_size`), which would end every shown
 /// window on the connection.
-fn geometry_update(sent: Option<Geometry>, size: (i32, i32)) -> Option<Geometry> {
-    let g = (0, 0, size.0.max(1), size.1.max(1));
+fn geometry_update(
+    sent: Option<Geometry>,
+    origin: (i32, i32),
+    size: (i32, i32),
+) -> Option<Geometry> {
+    let g = (origin.0, origin.1, size.0.max(1), size.1.max(1));
     (sent != Some(g)).then_some(g)
+}
+
+/// The window geometry of a framed window whose X-pixel content is
+/// `content`: the visible frame (content + header), the side and bottom
+/// margins outside it, in logical surface coordinates.
+fn frame_geometry(
+    frame: decor::FrameGeom,
+    content: (u16, u16),
+    viewport: bool,
+    scale: u32,
+) -> Geometry {
+    let fx = frame_x(frame, scale);
+    let (w, h) = fx.window_size(content);
+    let (lw, lh) = surface_logical(viewport, i32::from(w), i32::from(h), scale);
+    let ox = if viewport {
+        let s = scale.max(1) as i32;
+        (fx.left.max(0) + s - 1) / s
+    } else {
+        fx.left.max(0)
+    };
+    (ox, 0, lw, lh)
 }
 
 /// Whether a shown window declares its window geometry: every `-showwindows`
@@ -651,24 +678,24 @@ struct Parent<'a> {
 }
 
 /// Attaches `buffer` to a shown window's parent surface, which it makes
-/// `size` (logical, [`surface_logical`]): the viewport destination, then the
-/// window geometry that size calls for ([`geometry_update`], recorded in
-/// `sent`; none for a window that declares none, [`declares_geometry`]), then
-/// the buffer. All three are double-buffered and take effect together with
-/// the commit the caller makes next (after its damage); every buffer the
-/// bridge commits on a parent goes through here, and no other path sends a
-/// window geometry.
+/// `surface` (logical, [`surface_logical`]): the viewport destination, then
+/// the window `geometry` ([`geometry_update`], recorded in `sent`; none for a
+/// window that declares none, [`declares_geometry`]), then the buffer. All
+/// three are double-buffered and take effect together with the commit the
+/// caller makes next (after its damage); every buffer the bridge commits on a
+/// parent goes through here, and no other path sends a window geometry.
 fn attach_parent(
     p: &Parent<'_>,
     sent: &mut Option<Geometry>,
     buffer: &wl_buffer::WlBuffer,
-    size: (i32, i32),
+    surface: (i32, i32),
+    geometry: Geometry,
 ) {
     if let Some(v) = p.viewport {
-        v.set_destination(size.0.max(1), size.1.max(1));
+        v.set_destination(surface.0.max(1), surface.1.max(1));
     }
     if declares_geometry(p.role)
-        && let Some(g) = geometry_update(*sent, size)
+        && let Some(g) = geometry_update(*sent, (geometry.0, geometry.1), (geometry.2, geometry.3))
     {
         p.xdg.set_window_geometry(g.0, g.1, g.2, g.3);
         *sent = Some(g);
@@ -788,15 +815,16 @@ impl StateSizes {
     }
 }
 
-/// The X content rectangle of an X-pixel surface configure: `w`/`h` are the
-/// toplevel's configure size after `Space::configure_size`, i.e. the surface
-/// box (content + the frame) in X pixels.  The frame's header and margin are
-/// logical, so they are converted to X once here (subtracting the logical
-/// values would leave the client the frame's size again: 624x504 for a
-/// 300x200 request at S = 2).
+/// The X content rectangle of an X-pixel window configure: `w`/`h` are the
+/// toplevel's configure size after `Space::configure_size`, i.e. its window
+/// geometry (content + header) in X pixels. The header is logical, so it is
+/// converted to X once here (subtracting the logical value would leave the
+/// client the frame's size again: 624x504 for a 300x200 request at S = 2);
+/// the side and bottom resize margins are outside the geometry and take
+/// nothing off the content.
 fn configure_content(frame: decor::FrameGeom, w: i32, h: i32, scale: u32) -> (i32, i32) {
-    let (_, _, cw, ch) = frame_x(frame, scale).content_rect(0, 0, w, h);
-    (cw, ch)
+    let hh = frame_x(frame, scale).header.max(0);
+    (w.max(1), h.saturating_sub(hh).max(1))
 }
 
 /// An anchor rectangle inside a parent of `pw`x`ph` for a popup at `(dx, dy)`
@@ -4814,6 +4842,35 @@ impl State {
                 frame = decor::FrameGeom::NONE;
             }
         }
+        // WM_NORMAL_HINTS win_gravity: where the client asked to open is the
+        // reference point of its gravity, as mutter's adjust_for_gravity reads
+        // it. NorthWest (the default) names the frame's top-left, so the
+        // content goes a header lower; Static names the content's top-left.
+        // The visible frame has the header and no side or bottom border (the
+        // invisible resize margins are outside it).
+        let fx = frame_x(frame, self.scale());
+        let hh = i32::from(i16::try_from(fx.header.max(0)).unwrap_or(i16::MAX));
+        let (frame_asked, frame_size) = (
+            winsync::adjust_for_gravity(
+                winsync::win_gravity(&self.normal_hints(w)),
+                asked.0,
+                asked.1,
+                (0, 0, hh, 0),
+            ),
+            frame_x(frame, self.scale()).window_size((width, height)),
+        );
+        let fitted = p2_fit(
+            frame_asked,
+            (i32::from(frame_size.0), i32::from(frame_size.1)),
+            (sw, sh),
+        )
+        .unwrap_or(frame_asked);
+        let (cx, cy) = (fitted.0, fitted.1.saturating_add(hh));
+        if (cx, cy) != (i32::from(x), i32::from(y)) {
+            self.x
+                .configure_window(w, &ConfigureWindowAux::new().x(cx).y(cy))?;
+            (x, y) = (cx as i16, cy as i16);
+        }
         let compositor = self.compositor.clone().expect("checked at start");
         let wm_base = self.wm_base.clone().expect("checked at start");
         let surface = self.surfaces.create(&compositor, qh, w);
@@ -4888,13 +4945,12 @@ impl State {
                 winsync::initial_position(&self.normal_hints(w), asked.0, asked.1)
             && let Some(sync) = self.sync.as_mut()
         {
-            let (ox, oy) = frame.content_origin();
             let space = sync.geo.space();
-            let desk = space.to_desk(Rect::new(ix, iy, 1, 1));
+            let desk = space.to_desk(Rect::new(frame_asked.0, frame_asked.1, 1, 1));
             sync.tell(Request::SetInitialPosition {
                 xid: w,
-                x: desk.x - ox,
-                y: desk.y - oy,
+                x: desk.x,
+                y: desk.y,
             });
             crate::log!(
                 "-showwindows: {w:#x} asks to open at {ix},{iy}: the desktop places it there"
@@ -4905,15 +4961,17 @@ impl State {
             // screen's rules put it (show's fit), so the desktop opens it
             // there too
             if let Some(sync) = self.sync.as_mut() {
-                let (ox, oy) = frame.content_origin();
-                let desk = sync
-                    .geo
-                    .space()
-                    .to_desk(Rect::new(i32::from(x), i32::from(y), 1, 1));
+                let (fx, fy, _, _) = frame.window_rect(
+                    i32::from(x),
+                    i32::from(y),
+                    i32::from(width),
+                    i32::from(height),
+                );
+                let desk = sync.geo.space().to_desk(Rect::new(fx, fy, 1, 1));
                 sync.tell(Request::SetInitialPosition {
                     xid: w,
-                    x: desk.x - ox,
-                    y: desk.y - oy,
+                    x: desk.x,
+                    y: desk.y,
                 });
             }
         }
@@ -4941,17 +4999,16 @@ impl State {
                 .flatten();
             if let Some(sync) = self.sync.as_mut() {
                 let space = sync.geo.space();
-                let desk = space.to_desk(Rect::new(
-                    asked.0,
-                    asked.1,
-                    i32::from(width),
-                    i32::from(height),
-                ));
-                // the frame rectangle whose content is the window's own rectangle: mutter's first
+                // the window geometry whose content is the window's own rectangle: mutter's first
                 // unmaximise places the frame there, so the X window comes back to its own geometry
-                let (rx, ry, rw, rh) = frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
-                let restore_rect = (has_initial_restore && asks.maximize && !asks.fullscreen)
-                    .then(|| Rect::new(rx, ry, rw, rh));
+                let desk = space.to_desk(Rect::new(
+                    frame_asked.0,
+                    frame_asked.1,
+                    i32::from(frame_size.0),
+                    i32::from(frame_size.1),
+                ));
+                let restore_rect =
+                    (has_initial_restore && asks.maximize && !asks.fullscreen).then_some(desk);
                 sync.tell(Request::SetInitialState {
                     xid: w,
                     above: pre_map.above,
@@ -4991,10 +5048,10 @@ impl State {
         // covers at the commit that sets it, here nothing (it logged
         // "invalid window geometry ... Working around" for every framed
         // window).  The first buffer commit sends it (`try_paint`,
-        // `geometry_update`): while framed the whole surface box, since
-        // mutter clips pointer input (the header and the resize margins) to
-        // it.  winsync still works in content coordinates; the conversion
-        // is at its boundary.
+        // `geometry_update`): while framed the visible frame (header and
+        // content), with the resize margins outside it but still in the
+        // surface's input region (V5m).  winsync still works in content
+        // coordinates; the conversion is at its boundary.
         //
         // maximised under fullscreen when both were asked, as mutter keeps
         // both. The compositor answers each request with its own configure,
@@ -5607,14 +5664,15 @@ impl State {
         );
         // xdg_positioner's anchor rectangle is relative to the parent's
         // *logical window geometry* (xdg-shell set_anchor_rect).  A normally
-        // framed window's geometry is the whole surface, so the (logical)
-        // content origin is added; a maximised/fullscreen window has no
-        // frame (`p.frame` is NONE) and its geometry is the content, so
-        // nothing is (measured: LibreOffice, maximised, menus were 6 px off
-        // when the frame's offset was kept).  The geometry's own origin is
-        // subtracted; it is the surface origin (`geometry_update`).  Both
-        // frame and window_geometry are logical; only the X popup
-        // coordinates above needed Space.
+        // framed window's geometry is the visible frame (header and content),
+        // so the content origin relative to it is (0, header), not the
+        // surface origin; a maximised/fullscreen window has no frame
+        // (`p.frame` is NONE) and its geometry is the content, so nothing is
+        // (measured: LibreOffice, maximised, menus were 6 px off when the
+        // frame's offset was kept).  The geometry's own origin is subtracted;
+        // it is the surface origin (`geometry_update`).  Both frame and
+        // window_geometry are logical; only the X popup coordinates above
+        // needed Space.
         let (fx, fy) = p.frame.content_origin();
         let (gx, gy) = geometry_origin(p.window_geometry);
         let wm_base = self.wm_base.as_ref()?;
@@ -6874,8 +6932,8 @@ impl State {
         let synced = self.synced_toplevel(w);
         let s = self.windows.get(&w)?;
         // the configure is a window-geometry size; a normally framed
-        // window's geometry is the whole surface, a maximised one's is the
-        // content (the header is detached)
+        // window's geometry is the visible frame (content + header), a
+        // maximised one's is the content (the header is detached)
         //
         // The restore configure of an unmaximised toplevel carries the
         // *surface* size (the pre-maximise window geometry), not the content
@@ -6938,14 +6996,11 @@ impl State {
             "-showwindows: configure {w:#x}: geometry {width}x{height} -> content {gw}x{gh} (frame {:?}, max {max}/{full})",
             s.frame
         );
-        // with the sync the size is the window geometry's, border included
-        // (0.1.2 sets it as the size inside the border); the client's own
-        // size is the outer one too
-        let (iw, ih) = if synced || s.frame.is_framed() || own.is_some() {
-            winsync::inner_size(gw, gh, s.border)
-        } else {
-            (gw as u32, gh as u32)
-        };
+        // the configure size is the window geometry's, border included (0.1.2
+        // set it as the size inside the border), and the client's own size is
+        // the outer one too: always subtract the border once, through
+        // `inner_size`, or a framed window comes out a border too large
+        let (iw, ih) = winsync::inner_size(gw, gh, s.border);
         let outer = |v: u32| u16::try_from(v + 2 * u32::from(s.border)).unwrap_or(u16::MAX);
         let outer = (outer(iw), outer(ih));
         let at = s.at;
@@ -7113,8 +7168,8 @@ impl State {
         if old_frame != want_frame
             && let (Some(desk), Some(sync)) = (old_desk, self.sync.as_mut())
         {
-            let (sx, sy, sw, sh) = old_frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
-            let (cx, cy, cw, ch) = want_frame.content_rect(sx, sy, sw, sh);
+            let (vx, vy, vw, vh) = old_frame.window_rect(desk.x, desk.y, desk.w, desk.h);
+            let (cx, cy, cw, ch) = want_frame.window_content_rect(vx, vy, vw, vh);
             sync.geo.reframe_desk(w, Rect::new(cx, cy, cw, ch));
         }
         // A size or state came: its content commits wait for X to have the
@@ -7220,7 +7275,7 @@ impl State {
             // window geometry, the X window to its content: convert the
             // configure point to X once through Space, then subtract the
             // parent's content origin, measured from the geometry origin
-            // (the surface origin, `geometry_update`): `(fx,fy)` for a
+            // (the surface origin, `geometry_update`): `(0, header)` for a
             // normally framed parent, zero while maximised/fullscreen.
             let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
             let (fx, fy) = frame.content_origin();
@@ -7533,7 +7588,13 @@ impl State {
             // the parent is the monitor: one black frame, then the child
             // carries every game frame; the parent's viewport destination is
             // the logical monitor size.
-            attach_parent(&shown, &mut geometry, &buffers[0], size);
+            attach_parent(
+                &shown,
+                &mut geometry,
+                &buffers[0],
+                size,
+                (0, 0, size.0, size.1),
+            );
             parent.damage_buffer(0, 0, mw, mh);
             parent.commit();
             child.commit();
@@ -7547,7 +7608,13 @@ impl State {
                 sync,
             }
         } else {
-            attach_parent(&shown, &mut geometry, &buffers[0], size);
+            attach_parent(
+                &shown,
+                &mut geometry,
+                &buffers[0],
+                size,
+                (0, 0, size.0, size.1),
+            );
             parent.damage_buffer(0, 0, mw, mh);
             parent.commit();
             PresentKind::Cpu {
@@ -9806,8 +9873,8 @@ impl State {
         }
         if let Some(mr) = sync.geo.frame(w) {
             // winsync works in content coordinates; the extension's
-            // MoveResize is the xdg window geometry (the whole surface)
-            let (sx, sy, sw, sh) = f.surface_rect(mr.rect.x, mr.rect.y, mr.rect.w, mr.rect.h);
+            // MoveResize is the xdg window geometry (the visible frame)
+            let (sx, sy, sw, sh) = f.window_rect(mr.rect.x, mr.rect.y, mr.rect.w, mr.rect.h);
             sync.tell(Request::MoveResize {
                 xid: w,
                 rect: Rect::new(sx, sy, sw, sh),
@@ -10200,7 +10267,7 @@ impl State {
                     // winsync is content coordinates (logical); the frame is
                     // logical too, so only the desktop position converts.
                     let (cx, cy, cw, ch) =
-                        f.content_rect(ws.rect.x, ws.rect.y, ws.rect.w, ws.rect.h);
+                        f.window_content_rect(ws.rect.x, ws.rect.y, ws.rect.w, ws.rect.h);
                     let rect =
                         winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
                     let back = sync.geo.resync(ws.xid, rect, ws.flags, wire);
@@ -10230,7 +10297,7 @@ impl State {
             } => {
                 let f = self.frame_of(xid);
                 let to_content = |r: Rect| {
-                    let (x, y, w, h) = f.content_rect(r.x, r.y, r.w, r.h);
+                    let (x, y, w, h) = f.window_content_rect(r.x, r.y, r.w, r.h);
                     Rect::new(x, y, w, h)
                 };
                 let (requested, applied) = (to_content(requested), to_content(applied));
@@ -10455,7 +10522,7 @@ impl State {
         // winsync is content coordinates (logical); the frame is logical
         // too, so the content rectangle stays logical and only the desktop
         // position is converted through Space.
-        let (cx, cy, cw, ch) = f.content_rect(rect.x, rect.y, rect.w, rect.h);
+        let (cx, cy, cw, ch) = f.window_content_rect(rect.x, rect.y, rect.w, rect.h);
         crate::vlog!(
             "-showwindows: sync changed {xid:#x} {f:?}: desk {}x{}+{}+{} -> content {}x{}+{}+{} (x {}x{}+{}+{})",
             rect.w,
@@ -15226,27 +15293,45 @@ mod tests {
     #[test]
     fn frame_geometry_and_configure_sizes_convert_once_at_1x_and_2x() {
         let frame = decor::FrameGeom::ADWAITA;
-        // a client 300x200 request: S = 1 -> 300x200 X, S = 2 -> 600x400 X
-        for (scale, content_x, surface_x_px, logical) in [
-            (1u32, (300u16, 200u16), (312u16, 252u16), (312, 252)),
-            (2, (600, 400), (624, 504), (312, 252)),
+        // a client 300x200 content: its window geometry (configure size) is
+        // 300x246 (content + header), S = 1 -> 300x246 X, S = 2 -> 600x492 X
+        for (scale, content_x, window_x_px, logical) in [
+            (1u32, (300u16, 200u16), (300u16, 246u16), (300, 246)),
+            (2, (600, 400), (600, 492), (300, 246)),
         ] {
-            // the surface box the xdg window geometry / configure carries
-            assert_eq!(surface_x(frame, content_x, scale), surface_x_px);
+            // the visible frame the xdg window geometry / configure carries
+            assert_eq!(frame_x(frame, scale).window_size(content_x), window_x_px);
             assert_eq!(
-                logical_x(i32::from(surface_x_px.0), i32::from(surface_x_px.1), scale),
+                logical_x(i32::from(window_x_px.0), i32::from(window_x_px.1), scale),
                 logical
             );
-            // and the configure -> X content conversion subtracts the frame
-            // in X pixels (the logical frame would give 612x452 at 2x)
+            // the configure -> X content conversion subtracts the header in X
+            // pixels (the logical header would give 300x400 at 2x, and a
+            // surface-box conversion would subtract the bottom margin too)
             assert_eq!(
                 configure_content(
                     frame,
-                    i32::from(surface_x_px.0),
-                    i32::from(surface_x_px.1),
+                    i32::from(window_x_px.0),
+                    i32::from(window_x_px.1),
                     scale
                 ),
                 (i32::from(content_x.0), i32::from(content_x.1))
+            );
+            // and configure_size subtracts the X border once, through
+            // winsync::inner_size
+            let (cw, ch) = configure_content(
+                frame,
+                i32::from(window_x_px.0),
+                i32::from(window_x_px.1),
+                scale,
+            );
+            assert_eq!(
+                winsync::inner_size(cw, ch, 2),
+                (
+                    u32::from(content_x.0).saturating_sub(4),
+                    u32::from(content_x.1).saturating_sub(4)
+                ),
+                "UX-27: the X window is exactly W x (H - header), border once"
             );
         }
         // unframed: no conversion
@@ -15657,8 +15742,18 @@ mod tests {
         /// What the bridge does to show a new buffer `i` on the parent: the
         /// attach with its size's geometry, the damage, the commit.
         fn commit_buffer(&self, i: usize, sent: &mut Option<Geometry>, size: (i32, i32)) {
+            self.commit_buffer_with(i, sent, size, (0, 0, size.0, size.1));
+        }
+
+        fn commit_buffer_with(
+            &self,
+            i: usize,
+            sent: &mut Option<Geometry>,
+            size: (i32, i32),
+            geometry: Geometry,
+        ) {
             let (b, (w, h)) = &self.buffers[i];
-            attach_parent(&self.parent(), sent, b, size);
+            attach_parent(&self.parent(), sent, b, size, geometry);
             self.surface.damage_buffer(0, 0, *w, *h);
             self.surface.commit();
         }
@@ -15743,7 +15838,8 @@ mod tests {
 
     #[test]
     fn a_shown_window_s_geometry_goes_with_its_first_buffer() {
-        // a framed 212x192 xlogo at S = 1: the surface box is 224x244
+        // a framed 212x192 xlogo at S = 1: the surface box is 224x244, its
+        // visible frame 212x238 at the left margin
         let mut s = ParentWire::new(&[(224, 244)]);
         let mut mutter = Mutter::default();
         let mut sent = None;
@@ -15754,7 +15850,7 @@ mod tests {
         assert_eq!(reqs.len(), 1, "the commit alone: {reqs:?}");
         assert_eq!(mutter.read(&s, &reqs), vec![(None, false, false)]);
         // the first buffer brings the geometry, in its own commit
-        s.commit_buffer(0, &mut sent, (224, 244));
+        s.commit_buffer_with(0, &mut sent, (224, 244), (6, 0, 212, 238));
         let reqs = s.sent();
         let ops: Vec<(u32, u16)> = reqs.iter().map(|r| (r.0, r.1)).collect();
         let (sid, xid, vid) = (
@@ -15772,16 +15868,16 @@ mod tests {
                 (sid, wl_surface::REQ_COMMIT_OPCODE),
             ]
         );
-        assert_eq!(reqs[1].2, vec![0, 0, 224, 244]);
+        assert_eq!(reqs[1].2, vec![6, 0, 212, 238]);
         assert_eq!(
             mutter.read(&s, &reqs),
-            vec![(Some((0, 0, 224, 244)), true, false)]
+            vec![(Some((6, 0, 212, 238)), true, false)]
         );
-        assert_eq!(sent, Some((0, 0, 224, 244)));
+        assert_eq!(sent, Some((6, 0, 212, 238)));
         // a commit without a new buffer (a frame callback's, a drag mark's)
         // and the next frame of the same size carry no geometry
         s.surface.commit();
-        s.commit_buffer(0, &mut sent, (224, 244));
+        s.commit_buffer_with(0, &mut sent, (224, 244), (6, 0, 212, 238));
         let reqs = s.sent();
         assert!(
             !reqs
@@ -15792,8 +15888,8 @@ mod tests {
         assert_eq!(
             mutter.read(&s, &reqs),
             vec![
-                (Some((0, 0, 224, 244)), false, false),
-                (Some((0, 0, 224, 244)), false, false)
+                (Some((6, 0, 212, 238)), false, false),
+                (Some((6, 0, 212, 238)), false, false)
             ]
         );
     }
@@ -15823,42 +15919,56 @@ mod tests {
     #[test]
     fn the_geometry_follows_every_buffer_through_maximise_restore_resize_and_2x() {
         let frame = decor::FrameGeom::ADWAITA;
-        // (X-pixel buffer, S): xlogo 212x192 framed; maximised (the frame
+        // (X content, S, framed): xlogo 212x192 framed; maximised (the frame
         // detached: the content at its old size, then the work area);
-        // restored (the box of the work area, then of the old size); the
-        // client grows; at S = 2 a framed 424x384, an odd 425x385 and the
-        // monitor of an emulated mode; a 1x1 window
-        let steps: Vec<((i32, i32), u32)> = vec![
-            (surface_xi(frame, (212, 192), 1), 1),
-            ((212, 192), 1),
-            ((1280, 688), 1),
-            (surface_xi(frame, (1280, 688), 1), 1),
-            (surface_xi(frame, (212, 192), 1), 1),
-            (surface_xi(frame, (302, 252), 1), 1),
-            (surface_xi(frame, (424, 384), 2), 2),
-            (surface_xi(frame, (425, 385), 2), 2),
-            ((1920, 1200), 2),
-            ((1, 1), 1),
+        // restored (the visible frame of the work area, then of the old
+        // size); the client grows; at S = 2 a framed 424x384, an odd 425x385
+        // and the monitor of an emulated mode; a 1x1 window
+        let steps: Vec<((i32, i32), u32, bool)> = vec![
+            ((212, 192), 1, true),
+            ((212, 192), 1, false),
+            ((1280, 688), 1, false),
+            ((1280, 688), 1, true),
+            ((212, 192), 1, true),
+            ((302, 252), 1, true),
+            ((424, 384), 2, true),
+            ((425, 385), 2, true),
+            ((1920, 1200), 2, false),
+            ((1, 1), 1, false),
         ];
-        let sizes: Vec<(i32, i32)> = steps.iter().map(|s| s.0).collect();
+        let sizes: Vec<(i32, i32)> = steps
+            .iter()
+            .map(|&((w, h), scale, framed)| {
+                let (bw, bh) = if framed {
+                    surface_xi(frame, (w as u16, h as u16), scale)
+                } else {
+                    (w, h)
+                };
+                surface_logical(true, bw, bh, scale)
+            })
+            .collect();
         let mut s = ParentWire::new(&sizes);
         let mut mutter = Mutter::default();
         let mut sent = None;
         s.surface.commit();
         let reqs = s.sent();
         mutter.read(&s, &reqs);
-        for (i, &((w, h), scale)) in steps.iter().enumerate() {
-            let size = surface_logical(true, w, h, scale);
-            s.commit_buffer(i, &mut sent, size);
+        for (i, &((w, h), scale, framed)) in steps.iter().enumerate() {
+            let size = sizes[i];
+            let want = if framed {
+                frame_geometry(frame, (w as u16, h as u16), true, scale)
+            } else {
+                (0, 0, size.0, size.1)
+            };
+            s.commit_buffer_with(i, &mut sent, size, want);
             let reqs = s.sent();
             let commits = mutter.read(&s, &reqs);
-            let want = (0, 0, size.0, size.1);
-            // the geometry is the whole surface at every commit, and mutter
-            // never cuts it nor warns
+            // the geometry is the visible frame (or the content, unframed)
+            // at every commit, and mutter never cuts it nor warns
             assert_eq!(
                 commits,
                 vec![(Some(want), true, false)],
-                "step {i}: {w}x{h} at S = {scale}"
+                "step {i}: {w}x{h} at S = {scale}, framed {framed}"
             );
             assert_eq!(sent, Some(want));
         }
@@ -15871,12 +15981,10 @@ mod tests {
     }
 
     #[test]
-    fn the_framed_geometry_is_the_surface_boxs_integer_cover() {
-        // No change in where a framed window opens or how big the desktop
-        // takes it: what the first buffer commit sends now is the surface
-        // box's integer cover (content + 2 m, content + H + m, X pixels / S
-        // rounded up), so the padded buffer's destination is exactly
-        // buffer / S.
+    fn a_framed_geometry_is_the_visible_frame_not_the_surface_box() {
+        // V5: the window geometry is the visible frame, the content plus the
+        // header; the 6 px resize margins are outside it, though the surface
+        // and its input region still cover them.
         let frame = decor::FrameGeom::ADWAITA;
         for scale in [1u32, 2, 3] {
             for content in [
@@ -15886,31 +15994,78 @@ mod tests {
                 (425, 383),
                 (1280, 688),
             ] {
-                let (sw, sh) = surface_xi(frame, content, scale);
-                let new = geometry_update(None, surface_logical(true, sw, sh, scale));
-                let (lw, lh) = logical_x(sw, sh, scale);
-                let s = scale as i32;
-                let logical = |v: i32| ((v + s - 1) / s).max(1);
-                let (mx, mh) = (frame.left * s, frame.header * s);
-                let old_paint = (
-                    0,
-                    0,
-                    logical(i32::from(content.0) + 2 * mx),
-                    logical(i32::from(content.1) + mh + mx),
+                let geometry = frame_geometry(frame, content, true, scale);
+                let (vw, vh) = frame_x(frame, scale).window_size(content);
+                let (lw, lh) = surface_logical(true, i32::from(vw), i32::from(vh), scale);
+                assert_eq!(
+                    geometry,
+                    (frame.left.max(0), 0, lw, lh),
+                    "{content:?} at S = {scale}: visible frame"
                 );
-                assert_eq!(new, Some((0, 0, lw, lh)), "{content:?} at S = {scale}");
-                assert_eq!(new, Some(old_paint), "{content:?} at S = {scale}");
+                let (sw, sh) = surface_xi(frame, content, scale);
+                let (surface_w, surface_h) = surface_logical(true, sw, sh, scale);
+                assert!(
+                    surface_w > lw && surface_h > lh,
+                    "{content:?} at S = {scale}: the margins and header are outside the geometry"
+                );
+                // the header (not the side and bottom margins) is the
+                // difference the geometry must add to the content
+                let hh = frame.header * scale as i32;
+                assert_eq!(
+                    lh,
+                    surface_logical(true, 1, i32::from(content.1) + hh, scale).1,
+                    "{content:?} at S = {scale}: header only"
+                );
             }
         }
+    }
+
+    #[test]
+    fn a_framed_input_region_still_covers_the_resize_margins() {
+        // V5m: the pick is the buffer box intersected with the input region,
+        // not the window geometry. The geometry therefore stops at the
+        // visible frame, while the input region keeps the whole surface
+        // (header and the 6 px side/bottom resize margins) so an edge press
+        // still reaches the bridge's resize path.
+        let frame = decor::FrameGeom::ADWAITA;
+        let content = (300u16, 200u16);
+        let (sw, sh) = frame.surface_size(content);
+        let region =
+            shown_input_region(None, None, false, false, frame, content, 1, false).unwrap();
+        assert!(
+            region.covers(i32::from(sw), i32::from(sh)),
+            "the whole surface takes input"
+        );
+        // every resize margin, and the content origin unchanged
+        for p in [
+            (0, 0),
+            (i32::from(sw) - 1, i32::from(sh) - 1),
+            (0, i32::from(sh) / 2),
+            (i32::from(sw) - 1, i32::from(sh) / 2),
+            (i32::from(sw) / 2, i32::from(sh) - 1),
+        ] {
+            assert!(region.contains(p.0, p.1), "{p:?} is in a resize margin");
+        }
+        assert_eq!(
+            frame.content_origin(),
+            (6, 46),
+            "the content origin is unchanged"
+        );
+        let geometry = frame_geometry(frame, content, false, 1);
+        assert_eq!(
+            (geometry.0, geometry.1, geometry.2, geometry.3),
+            (6, 0, 300, 246),
+            "geometry is the visible frame; the margins are outside it"
+        );
     }
 
     #[test]
     fn a_window_geometry_is_never_of_zero_size() {
         // xdg_surface.invalid_size is a protocol error: it would end every
         // shown window on the connection
-        assert_eq!(geometry_update(None, (0, 0)), Some((0, 0, 1, 1)));
-        assert_eq!(geometry_update(None, (-5, 7)), Some((0, 0, 1, 7)));
-        assert_eq!(geometry_update(Some((0, 0, 1, 1)), (0, -1)), None);
+        assert_eq!(geometry_update(None, (0, 0), (0, 0)), Some((0, 0, 1, 1)));
+        assert_eq!(geometry_update(None, (-5, 7), (2, 3)), Some((-5, 7, 2, 3)));
+        assert_eq!(geometry_update(Some((0, 0, 1, 1)), (0, 0), (0, -1)), None);
         assert_eq!(surface_logical(false, 0, 0, 1), (1, 1));
         assert_eq!(surface_logical(true, 1, 1, 2), (1, 1));
         let mut s = ParentWire::new(&[(1, 1)]);
@@ -15925,7 +16080,7 @@ mod tests {
         assert_eq!(dest, vec![&vec![1, 1]]);
         // and an unchanged one is not sent again; the origin reads (0, 0)
         // before the first buffer and after
-        assert_eq!(geometry_update(sent, (1, 1)), None);
+        assert_eq!(geometry_update(sent, (0, 0), (1, 1)), None);
         assert_eq!(geometry_origin(None), (0, 0));
         assert_eq!(geometry_origin(sent), (0, 0));
     }
@@ -15986,7 +16141,13 @@ mod tests {
             role: &ordinary,
         };
         let mut old_sent = None;
-        attach_parent(&old, &mut old_sent, &s.buffers[0].0, size);
+        attach_parent(
+            &old,
+            &mut old_sent,
+            &s.buffers[0].0,
+            size,
+            (0, 0, size.0, size.1),
+        );
         s.surface.damage_buffer(0, 0, 1280, 720);
         s.surface.commit();
         let reqs = s.sent();

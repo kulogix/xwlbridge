@@ -20,8 +20,8 @@ use super::shape;
 use super::{
     AnyError, BufferMark, Buffers, FeedbackMark, Fence, POOL_SHRINK_AFTER, Parent, PresentKind,
     Role, RustConnection, State, Target, attach_parent, buffer_x, content_logical, frame_bytes,
-    frame_x, letterbox, logical_x, memfd, monotonic_ns, pad_to_scale, pool_capacity,
-    surface_logical, surface_x,
+    frame_geometry, frame_x, letterbox, logical_x, memfd, monotonic_ns, pad_to_scale,
+    pool_capacity, surface_logical, surface_x,
 };
 
 /// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
@@ -1024,8 +1024,8 @@ impl State {
         } else if c.shadow_buffers.is_none() || c.shadow_dirty {
             c.shadow_dirty = true;
         }
-        // The window geometry follows the surface (whole surface while the
-        // header is drawn, content while maximised/fullscreen, because
+        // The window geometry follows the surface (the visible frame while
+        // the header is drawn, content while maximised/fullscreen, because
         // `s.frame` is NONE there and the buffer is content-sized).  It is
         // not sent here but by `try_paint`, with the commit of the buffer
         // it describes (`geometry_update`): the state change that brought
@@ -1527,7 +1527,13 @@ impl State {
                         viewport: None,
                         role: &s.role,
                     };
-                    attach_parent(&parent, &mut s.window_geometry, &buffers[j], size);
+                    attach_parent(
+                        &parent,
+                        &mut s.window_geometry,
+                        &buffers[j],
+                        size,
+                        (0, 0, size.0, size.1),
+                    );
                     s.surface.damage_buffer(0, 0, p.monitor.0, p.monitor.1);
                     p.cpu_ns = p.cpu_ns.saturating_add(started.elapsed().as_nanos() as u64);
                     p.comp_frames += 1;
@@ -1625,9 +1631,11 @@ impl State {
             // the buffer the bridge composed must stay premultiplied
             // (wl_shm ARGB8888: r, g, b at most the alpha)
             decor::debug_assert_premultiplied(&pixels[b.slot(i)..][..b.frame]);
-            // The window geometry is the whole surface box, with this buffer
-            // (the chrome takes input there; while maximised/fullscreen
-            // `s.frame` is NONE and the other branch shows the content).
+            // The window geometry is the visible frame, with this buffer
+            // (the header and content; the resize margins are outside it,
+            // but the chrome and the surface's input region take input
+            // there; while maximised/fullscreen `s.frame` is NONE and the
+            // other branch shows the content).
             // The protocol geometry is logical (X / S), the viewport's
             // destination.
             let (sw, sh) = fx.surface_size((cw, ch));
@@ -1637,13 +1645,20 @@ impl State {
                 i32::from(sh),
                 scale as u32,
             );
+            let geometry = frame_geometry(s.frame, (cw, ch), s.viewport.is_some(), scale as u32);
             let parent = Parent {
                 surface: &s.surface,
                 xdg: &s.xdg_surface,
                 viewport: s.viewport.as_ref(),
                 role: &s.role,
             };
-            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
+            attach_parent(
+                &parent,
+                &mut s.window_geometry,
+                &b.buffers[i],
+                size,
+                geometry,
+            );
             if padded && full {
                 // the transparent padding is part of the surface: clear it
                 // every full frame with the whole buffer's (padded) damage
@@ -1763,7 +1778,13 @@ impl State {
                 viewport: s.viewport.as_ref(),
                 role: &s.role,
             };
-            attach_parent(&parent, &mut s.window_geometry, &b.buffers[i], size);
+            attach_parent(
+                &parent,
+                &mut s.window_geometry,
+                &b.buffers[i],
+                size,
+                (0, 0, size.0, size.1),
+            );
             if padded && full {
                 s.surface
                     .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));

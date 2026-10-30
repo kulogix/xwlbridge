@@ -10,9 +10,10 @@
 # mutter checks the window geometry at every commit and logs "Client provided invalid window geometry for
 # xdg_surface#N (...). Working around." when the one a commit sets covers nothing of the surface (a geometry on a
 # commit without a buffer); the shell's log must hold none, and window_geometry_check.py must find every geometry the
-# bridge sent, and every one in force, within the surface of its commit. The frame around the content (6 px margin,
-# 46 px header, logical) and where a window opens, maximises and restores are checked too. Screenshots of the frame
-# (shot.*.png) are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo, xeyes,
+# bridge sent, and every one in force, within the surface of its commit. The visible frame (the xdg window geometry)
+# is the X content plus its 46 px header (logical); the 6 px resize margins are outside it and stay in the surface's
+# input region. Where a window opens, maximises and restores is checked too. Screenshots of the frame (shot.*.png)
+# are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo, xeyes,
 # xdotool and python3-xlib and python3-dbus, never inside your own desktop session (it refuses to run where a
 # gnome-shell already owns org.gnome.Shell):
 #
@@ -140,14 +141,15 @@ P
 shown() { local g; for i in $(seq 100); do g=$(desk "$1" w); [ -n "$g" ] && [ "$g" != None ] && [ "$g" != 0 ] && return 0
   sleep 0.1; done; return 1; }
 xid() { printf '%#x' "$(env -u WAYLAND_DISPLAY xdotool search --name "^$1\$" | head -1)"; }
-# The frame around a shown window's content, logical (X / S): "margin,header" from the desktop's frame rectangle of
-# title $1 and the X window $2 (the frame is the content less the margin on the left, the header on top).
+# The visible frame around a shown window's content, logical (X / S): "side-margin,header" from the desktop's frame
+# rectangle of title $1 and the X window $2. The frame is the content plus the header on top; the side margin is 0
+# because the resize margins are outside the xdg window geometry (they are the surface's, not the frame's).
 frame_of() { local dw dh xw xh; IFS=, read -r dw dh <<<"$(desk "$1" w h)"; IFS=x read -r xw xh <<<"$(X geom "$2" | cut -d, -f3)"
   [[ $dw$dh$xw$xh =~ ^[0-9]+$ ]] || { echo none; return; }; xw=$((xw / S)); xh=$((xh / S))
   echo "$(( (dw - xw) / 2 )),$(( dh - xh - (dw - xw) / 2 ))"; }
 # the X window $1 (with its border) as "x,y,w,h" in logical pixels (X / S)
 xlog() { local x y w h; IFS=, read -r x y w h <<<"$(X geom "$1" | tr x ,)"; echo "$((x / S)),$((y / S)),$((w / S)),$((h / S))"; }
-# the frame's size for the X window $1's content: "w,h" (logical)
+# the visible frame's size for the X window $1's content: "w,h" (logical)
 fsize() { local x y w h; IFS=, read -r x y w h <<<"$(xlog "$1")"; echo "$((w + 2 * FM)),$((h + FH + FM))"; }
 # a screenshot of the frame of title $1 with its shadow (26 px around it), as $OUT/shot.$2.png; with $3, only the
 # top $3 rows of the frame (a maximised window's top, without the top bar's clock or other windows)
@@ -155,7 +157,7 @@ shot() { local x y w h f=$OUT/shot.$2.png; IFS=, read -r x y w h <<<"$(desk "$1"
   rm -f "$f" "$f.done"
   if [ -n "${3:-}" ]; then cmd shot "$f" $x $y $w $3; else cmd shot "$f" $((x - 26)) $((y - 26)) $((w + 52)) $((h + 52)); fi
   for i in $(seq 50); do [ -e "$f.done" ] && break; sleep 0.1; done; }
-FM=6 FH=46 S=1
+FM=0 FH=46 S=1
 check "the shell's startup is over (no cover pane, no overview)" "$(st "s['started'] and not s['overview']")" True
 check "the bridge found the extension" "$(blog "$OUT/bridge.log" | grep -c 'window sync with the desktop: extension version')" 1
 # --- desktop scale 1
@@ -163,16 +165,16 @@ env -u WAYLAND_DISPLAY xlogo -geometry 210x190+50+100 >/dev/null 2>&1 & PIDS="$P
 env -u WAYLAND_DISPLAY xeyes -geometry 150x100+700+400 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown xlogo; shown xeyes; sleep 2
 L=$(xid xlogo); E=$(xid xeyes)
-check "1x map: xlogo is decorated (margin $FM, header $FH)" "$(frame_of xlogo $L)" "$FM,$FH"
+check "1x map: xlogo is decorated (no side margin, header $FH)" "$(frame_of xlogo $L)" "$FM,$FH"
 check "1x map: xeyes is decorated" "$(frame_of xeyes $E)" "$FM,$FH"
-check "1x map: xlogo opens where it asked, its frame around it" "$(xlog $L | cut -d, -f1,2) $(desk xlogo x y)" \
-  "50,100 $((50 - FM)),$((100 - FH))"
+check "1x map: xlogo's win_gravity frame opens at 50,100" "$(xlog $L | cut -d, -f1,2) $(desk xlogo x y)" \
+  "50,$((100 + FH)) 50,100"
 check "1x map: no invalid window geometry" "$(warnings)" 0
 shot xlogo map1x
 X resize $L 300 250; sleep 1.5
 check "1x, xlogo resizes itself: the frame follows" "$(desk xlogo w h)" "$(fsize $L)"
 cmd resize xlogo 100 120 400 352
-check "1x, the desktop resizes xlogo: X follows" "$(xlog $L)" "$((100 + FM)),$((120 + FH)),$((400 - 2 * FM)),$((352 - FH - FM))"
+check "1x, the desktop resizes xlogo's visible frame: X follows" "$(xlog $L)" "$((100 + FM)),$((120 + FH)),$((400 - 2 * FM)),$((352 - FH - FM))"
 check "1x resize: no invalid window geometry" "$(warnings)" 0
 cmd max xlogo
 check "1x, the desktop maximises xlogo" "$(desk xlogo max)" True
@@ -218,9 +220,9 @@ check "2x, across the scale change: xeyes still shown" "$(shown xeyes && echo ye
 env -u WAYLAND_DISPLAY xlogo -title xlogo2 -geometry 420x380+200+240 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown xlogo2; sleep 2
 L2=$(xid xlogo2)
-check "2x map: xlogo2 is decorated (margin $FM, header $FH logical)" "$(frame_of xlogo2 $L2)" "$FM,$FH"
-check "2x map: xlogo2 opens where it asked, its frame around it" "$(xlog $L2 | cut -d, -f1,2) $(desk xlogo2 x y)" \
-  "100,120 $((100 - FM)),$((120 - FH))"
+check "2x map: xlogo2 is decorated (no side margin, header $FH logical)" "$(frame_of xlogo2 $L2)" "$FM,$FH"
+check "2x map: xlogo2's win_gravity frame opens at 100,120" "$(xlog $L2 | cut -d, -f1,2) $(desk xlogo2 x y)" \
+  "100,$((120 + FH)) 100,120"
 check "2x map: no invalid window geometry" "$(warnings)" 0
 shot xlogo2 map2x
 X resize $L2 600 500; sleep 1.5
@@ -229,7 +231,7 @@ cmd max xlogo2
 check "2x, the desktop maximises xlogo2" "$(desk xlogo2 max)" True
 check "2x maximised: X is the desktop's rectangle (no frame)" "$(xlog $L2)" "$(desk xlogo2 x y w h)"
 cmd unmax xlogo2
-check "2x, restored: the frame is back" "$(desk xlogo2 w h)" "$(fsize $L2)"
+check "2x, restored: the visible frame is back" "$(desk xlogo2 w h)" "$(fsize $L2)"
 check "2x, restored: decorated again" "$(frame_of xlogo2 $L2)" "$FM,$FH"
 shot xlogo2 restore2x
 check "2x resize, maximise/restore: no invalid window geometry" "$(warnings)" 0

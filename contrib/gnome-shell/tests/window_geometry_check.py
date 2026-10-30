@@ -14,7 +14,8 @@
 #            destination, or its buffer / buffer scale);
 #   stale    the geometry in force no longer lies within it (a new buffer came without its geometry).
 # This is stricter than mutter, which also counts the surface's subsurfaces: the bridge's window geometry is the
-# parent surface itself (its header lies inside it; only the drop shadow lies outside the geometry).
+# parent surface's visible frame (the header lies inside it; the drop shadow and the 6 px resize margins lie outside
+# it, mutter still picks the margins through the surface's input region).
 # Usage: window_geometry_check.py [LOG] (stdin by default). Prints each violation and a summary line
 #   "geometries N commits N with-geometry N empty N outside N stale N popup-geometries N" (the last: the geometries
 #   sent for xdg_popup surfaces, which the counts before include); exit status 1 when any violation was seen.

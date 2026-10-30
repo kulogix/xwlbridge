@@ -114,6 +114,10 @@ pub(super) struct Commit {
     pub buffer_id: Option<u32>,
     pub buffer: Option<(i32, i32)>,
     pub destination: Option<(i32, i32)>,
+    /// The xdg window geometry in force at the commit (surface-local,
+    /// logical): `set_window_geometry` is double-buffered and takes effect
+    /// with the commit.
+    pub geometry: Option<(i32, i32, i32, i32)>,
     pub opaque: Option<Vec<(i32, i32, i32, i32)>>,
     pub input: Option<Vec<(i32, i32, i32, i32)>>,
     /// The parent commit that applied this state (a synchronized subsurface's
@@ -303,6 +307,7 @@ pub(super) struct Books {
     /// Pending surface state, applied by the next commit.
     pending_attach: HashMap<u32, u32>,
     pending_destination: HashMap<u32, (i32, i32)>,
+    pending_geometry: HashMap<u32, (i32, i32, i32, i32)>,
     pending_opaque: HashMap<u32, u32>,
     /// set_input_region's region rectangles as they were at the request (the
     /// region may be destroyed at once); None is the request's NULL.
@@ -310,6 +315,7 @@ pub(super) struct Books {
     /// Committed surface state.
     surface_buffer: HashMap<u32, Option<u32>>,
     surface_destination: HashMap<u32, (i32, i32)>,
+    surface_geometry: HashMap<u32, (i32, i32, i32, i32)>,
     surface_opaque: HashMap<u32, Option<u32>>,
     surface_input: HashMap<u32, Option<RegionRects>>,
     /// Each xdg_surface's wl_surface.
@@ -862,6 +868,16 @@ impl Books {
                         },
                     );
                 }
+                // xdg_surface.set_window_geometry(x, y, width, height):
+                // double-buffered, applied with the surface's next commit
+                (_, Some(Kind::XdgSurface), 3) => {
+                    if let Some(&surface) = self.xdg_surface_of.get(&id) {
+                        self.pending_geometry.insert(
+                            surface,
+                            (arg(0) as i32, arg(1) as i32, arg(2) as i32, arg(3) as i32),
+                        );
+                    }
+                }
                 // xdg_surface.get_popup(new_id, parent, positioner)
                 // xdg_surface.ack_configure(serial)
                 (_, Some(Kind::XdgSurface), 4) => {
@@ -984,6 +1000,9 @@ impl Books {
                     if let Some(destination) = self.pending_destination.remove(&id) {
                         self.surface_destination.insert(id, destination);
                     }
+                    if let Some(geometry) = self.pending_geometry.remove(&id) {
+                        self.surface_geometry.insert(id, geometry);
+                    }
                     if let Some(region) = self.pending_opaque.remove(&id) {
                         self.surface_opaque
                             .insert(id, (region != 0).then_some(region));
@@ -1006,6 +1025,7 @@ impl Books {
                     }
                     let buffer = buffer_id.and_then(|b| self.buffers.get(&b).copied());
                     let destination = self.surface_destination.get(&id).copied();
+                    let geometry = self.surface_geometry.get(&id).copied();
                     let opaque = self
                         .surface_opaque
                         .get(&id)
@@ -1018,6 +1038,7 @@ impl Books {
                         buffer_id,
                         buffer,
                         destination,
+                        geometry,
                         opaque,
                         input,
                         batch: self.batch,
@@ -5215,7 +5236,28 @@ mod tests {
 
     /// A framed window, shown and settled: its header is attached.
     fn shown_framed(bed: &mut Bed) -> Window {
-        let w = bed.window((20, 20, 220, 140), false, &[]);
+        shown_framed_with_border(bed, 0)
+    }
+
+    /// [`shown_framed`] with an X border of `border` around the content.
+    fn shown_framed_with_border(bed: &mut Bed, border: u16) -> Window {
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                border,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
         // the agent redirects every toplevel offscreen in production; the
         // testbed has none, so the content must be redirected for `try_paint`
         // to name its pixmap (the header alone does not need it)
@@ -5781,6 +5823,141 @@ mod tests {
                 count, 1,
                 "the tiled bottom corner is drawn square in the content buffer"
             );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_framed_commit_sends_the_visible_frame_as_its_geometry() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        let s = &bed.state.windows[&w];
+        let f = s.frame;
+        let content = (s.width, s.height);
+        let (vw, vh) = f.window_size(content);
+        let (sw, sh) = f.surface_size(content);
+        let surface = s.surface.id().protocol_id();
+        let commit = buffer_commit(&bed, surface);
+        assert_eq!(
+            commit.geometry,
+            Some((f.left.max(0), 0, i32::from(vw), i32::from(vh))),
+            "V5: the xdg window geometry is the visible frame (header + content)"
+        );
+        assert_eq!(
+            (vw, vh),
+            (content.0, content.1 + f.header as u16),
+            "the side margins are outside the width; only the header adds height"
+        );
+        assert!(
+            i32::from(sw) > i32::from(vw) && i32::from(sh) > i32::from(vh),
+            "the invisible margins are outside the geometry"
+        );
+        // V5m: input is the buffer box intersected with the input region; the
+        // region must keep the resize margins the geometry no longer covers.
+        let input = commit.input.expect("a framed surface has an input region");
+        let inside = |p: (i32, i32)| {
+            input
+                .iter()
+                .any(|&(x, y, rw, rh)| p.0 >= x && p.1 >= y && p.0 < x + rw && p.1 < y + rh)
+        };
+        for p in [
+            (0, 0),
+            (i32::from(sw) - 1, 0),
+            (0, i32::from(sh) / 2),
+            (i32::from(sw) - 1, i32::from(sh) / 2),
+            (i32::from(sw) / 2, i32::from(sh) - 1),
+        ] {
+            assert!(
+                inside(p),
+                "{p:?} is in a resize margin outside the geometry but takes input: {input:?}"
+            );
+        }
+        // and clicks on the content still map from the same content origin
+        assert_eq!(
+            f.content_origin(),
+            (f.left.max(0), f.header.max(0)),
+            "the content origin is unchanged"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn configure_size_gives_the_x_window_w_by_h_minus_header_border_once() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed_with_border(&mut bed, 2);
+        let header = bed.state.windows[&w].frame.header;
+        assert_eq!(bed.state.windows[&w].border, 2);
+        let states = TopStates::default();
+        let c = Configured {
+            window: w,
+            size: (400, 300),
+            states,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        bed.settle();
+        assert_eq!(
+            bed.state.windows[&w].x_size(),
+            (400, (300 - header) as u16),
+            "UX-27: the configure geometry W x H gives X W x (H - header), border once"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn win_gravity_places_the_frame_at_map_as_mutter_would() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let header = i16::try_from(crate::xvfb::decor::HEADER_HEIGHT).expect("header fits i16");
+        for (gravity, content_y) in [
+            (1u32, 100 + header),  // NorthWest: the client's point is the frame's top-left
+            (10, 100),             // Static: the client's point is the content's top-left
+            (5, 100 + header / 2), // Center: the frame's middle is at the client's point
+        ] {
+            let w = unmapped_window(&bed, (50, 100, 220, 140));
+            let mut hints = [0u32; 18];
+            hints[0] = 1; // USPosition
+            hints[17] = gravity;
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+            bed.client.sync().unwrap();
+            bed.client.map_window(w).unwrap();
+            bed.client.sync().unwrap();
+            x11rb::protocol::composite::redirect_window(
+                &bed.state.x,
+                w,
+                x11rb::protocol::composite::Redirect::MANUAL,
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+            bed.settle();
+            bed.painted(w);
+            bed.settle();
+            let s = bed.state.windows.get(&w).expect("shown");
+            assert_eq!(
+                (s.x, s.y),
+                (50, content_y),
+                "gravity {gravity}: the visible frame is at 50,100, so the X content is {header} lower at most"
+            );
+            bed.client.unmap_window(w).unwrap();
+            bed.settle();
         }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
