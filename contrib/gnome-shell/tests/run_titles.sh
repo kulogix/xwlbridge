@@ -2,9 +2,11 @@
 # Titles of shown windows under -showwindows, end to end: a headless gnome-shell (GNOME 49/50), the bridge given
 # as $1 with -showwindows on the engine given as $2 (xvnc by default), and X clients (title_probe.py) whose
 # _NET_WM_NAME / WM_NAME are set byte for byte: a 4096-byte Latin-1 WM_NAME, a _NET_WM_NAME longer than 4096 bytes,
-# titles mutter cuts to 512 characters and titles it keeps whole, NULs, invalid UTF-8, a wrong type, an empty one,
-# and live changes. Each shown window's title on the desktop must be the one mutter gives the same X window on
-# GNOME's own Xwayland (x11/window-props.c set_title_text), as far as one Wayland request carries it (4083 bytes),
+# titles whose first 513 bytes hold more than 512 characters, COMPOUND_TEXT, NULs, invalid UTF-8, a wrong type, an
+# empty one, and live changes. Each shown window's title on the desktop must be the one mutter gives the same X window
+# on GNOME's own Xwayland (x11/window-props.c set_title_text): mutter counts the characters in the first 513 BYTES and
+# cuts to 512 characters only when that is more than 512, so only a title that begins with 513 single-byte characters
+# is cut and a multi-byte title is kept whole. What one Wayland request carries (wire::SET_TITLE) cuts it further,
 # and every shown window must stay shown: one Wayland connection carries them all, and a request the compositor
 # refuses (longer than 4096 bytes) or a NUL in a string would close every one of them. Where the shell has its own
 # Xwayland (on demand), each probe also runs there and the two titles are compared, R against B. Run it in a
@@ -114,12 +116,13 @@ P
 }
 # $1 (a python expression) as JSON: the title mutter gives an X window, R
 want() { python3 -c 'import json,sys; print(json.dumps(eval(sys.argv[1])))' "$1"; }
-# JSON title $1 cut to the 4083 bytes one xdg_toplevel.set_title can carry, at a character boundary: B for R's $1
+# JSON title $1 as far as one xdg_toplevel.set_title carries it (wire::SET_TITLE, 4083 bytes): B for R's $1
 carried() {
   python3 -c '
 import json, sys
 t = json.loads(sys.argv[1])
-print(json.dumps(t.encode()[:4083].decode("utf-8", "ignore")))' "$1"
+b = t.encode("utf-8")[:4083]
+print(json.dumps(b.decode("utf-8", "ignore")))' "$1"
 }
 wait_shown() { # $1 class $2 x11
   for i in $(seq 100); do [ "$(title_of "$1" "$2")" != none ] && return 0; sleep 0.1; done; return 1
@@ -172,8 +175,7 @@ live() { # $1 name, $2 R's title (a python expression), the rest: --then-... arg
 DISPLAY=:20 probe --class tp-keeper --wm 'text:titleprobe keeper' --stop "$OUT/stop.keeper" >"$OUT/probe.keeper" 2>&1 & PIDS="$PIDS $!"
 wait_shown tp-keeper false
 check "the keeper window is shown" "$(title_of tp-keeper false)" '"titleprobe keeper"'
-# R's titles are mutter's set_title_text: cut to 512 characters only when g_utf8_strlen (title, 513), which counts
-# the characters in the first 513 BYTES, is more than 512, that is when the title begins with 513 ASCII characters
+# mutter's cut counts the characters in the first 513 bytes; the sender cuts to one request's bytes
 case_ plain '"Grüße 日本"' --net 'text:Grüße 日本'
 case_ latin1-4096 '"é" * 4096' --wm rep:e9:4096
 case_ net-4098 '"日" * 1366' --net urep:日:1366
@@ -186,6 +188,7 @@ case_ net-nul '"fallback"' --net 'text:a\0b' --wm text:fallback
 case_ net-bad-utf8 '"fallback"' --net hex:4772fcdf65 --wm text:fallback
 case_ net-wrong-type '"fallback"' --net text:not-a-net-wm-name --net-type string --wm text:fallback
 case_ net-empty '""' --net hex: --wm text:fallback
+case_ compound '"Grüße"' --wm-type compound --wm 'hex:47721b2d41fcdf65'
 live live-latin1-4096 '"é" * 4096' --then-wm rep:e9:4096
 live live-wm-nul '"first"' --then-wm 'text:first\0second'
 case_ after-all '"a window after all of them"' --net 'text:a window after all of them'

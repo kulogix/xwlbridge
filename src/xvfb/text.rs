@@ -1,23 +1,22 @@
 //! The title of a shown X window, made from its X properties as mutter makes
 //! the title of an X window on GNOME's own Xwayland (`x11/window-props.c`:
-//! `reload_net_wm_name`, `reload_wm_name` and `set_title_text`; `x11/xprops.c`
-//! for how each property is read), within what one Wayland request can carry.
+//! `reload_net_wm_name`, `reload_wm_name` and `set_title_text`). The sender
+//! then cuts it to what one Wayland request can carry.
 
-use crate::util::wire;
+use std::sync::OnceLock;
 
-/// mutter's `MAX_TITLE_LENGTH` (`x11/window-props.c:525`).
+/// mutter's `MAX_TITLE_LENGTH` (`x11/window-props.c`).
 pub const MAX_TITLE_LENGTH: usize = 512;
 
-/// How much of a title property is read, in 32-bit units: 4096 bytes, more
-/// than the 4083 bytes `xdg_toplevel.set_title` can carry (`wire::SET_TITLE`)
-/// whether the bytes are UTF-8 or Latin-1.
+/// How much of a title property is read, in 32-bit units: 4096 bytes, as
+/// mutter reads it. 512 characters may take at most 2048 bytes, so this is
+/// more than enough for a title that is sent on.
 pub const TITLE_LONGS: u32 = 1024;
 
 /// What a GetProperty of a title property returned.
 #[derive(Clone, Debug, Default)]
 pub struct Prop {
-    /// Whether the property exists with the type that was asked for (or with
-    /// any type, for WM_NAME) and format 8.
+    /// Whether the property exists with format 8.
     pub present: bool,
     /// The bytes read.
     pub value: Vec<u8>,
@@ -25,40 +24,110 @@ pub struct Prop {
     pub more: bool,
 }
 
-/// The window's title from `_NET_WM_NAME` (read as `UTF8_STRING`) and
-/// `WM_NAME` (any type), as mutter has it:
-/// - `_NET_WM_NAME` is the title when it is present and valid UTF-8 with no
-///   NUL in it, even when it is empty (`utf8_string_from_results`:
-///   `g_utf8_validate` with a length, which also fails on a NUL). Otherwise
-///   WM_NAME is (`reload_net_wm_name`, then `reload_wm_name`).
-/// - WM_NAME is read up to its first NUL (`XmbTextPropertyToTextList` returns
-///   one string per NUL-separated segment, and `text_property_to_utf8` takes
-///   the first), as ISO Latin-1, the encoding of `STRING`.
-/// - The title is cut as `set_title_text` cuts it ([`mutter_cut`]).
-/// - Then to the 4083 bytes the request can carry, at a character boundary:
-///   the one place a shown window's title can differ from GNOME's own, for a
-///   title mutter keeps longer than that (it reads and keeps any length, and
-///   one Wayland request cannot be longer than 4096 bytes).
+/// Decodes a title property by its X type, as mutter's
+/// `text_property_to_utf8` does:
+/// - `STRING` is ISO Latin-1;
+/// - `UTF8_STRING` is UTF-8, invalid sequences replaced (`U+FFFD`);
+/// - `COMPOUND_TEXT` is ISO 2022 compound text: ASCII and ISO-8859-1
+///   segments (`ESC ( B`, `ESC - A`), other ISO-8859-1-like 96-character
+///   designations, and `ESC % G` ... `ESC % @` UTF-8 segments. A segment in
+///   a character set this does not know is dropped;
+/// - any other type has no text (an empty title).
 ///
-/// A property longer than what was read ends where the read ended; a UTF-8
-/// character split by that end is dropped.
-pub fn title(net_wm_name: Prop, wm_name: impl FnOnce() -> Prop) -> String {
-    let title = net_wm_name_text(&net_wm_name)
-        .map(str::to_owned)
-        .unwrap_or_else(|| wm_name_text(wm_name()));
-    let mut title = mutter_cut(title);
-    title.truncate(wire::text(&title, wire::SET_TITLE).len());
-    title
+/// A NUL byte is dropped wherever it appears: a title travels as a Wayland
+/// C string, where it would end the string (or panic the sender).
+pub fn decode_wm_name(type_atom_name: &[u8], bytes: &[u8]) -> String {
+    let text = match type_atom_name {
+        b"STRING" => bytes.iter().map(|&b| char::from(b)).collect(),
+        b"UTF8_STRING" => String::from_utf8_lossy(bytes).into_owned(),
+        b"COMPOUND_TEXT" => compound_text(bytes),
+        _ => String::new(),
+    };
+    text.chars().filter(|&c| c != '\0').collect()
 }
 
-/// `_NET_WM_NAME`'s text, or `None` when mutter would not use it.
-fn net_wm_name_text(p: &Prop) -> Option<&str> {
+/// `s` cut to its first `max` characters.
+pub fn truncate_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((at, _)) => s[..at].to_owned(),
+        None => s.to_owned(),
+    }
+}
+
+/// mutter's `set_title_text` cut (`x11/window-props.c`): it counts the
+/// characters in the first 513 *bytes* of `s` (`g_utf8_strlen (title, 513)`)
+/// and, only when that is more than `MAX_TITLE_LENGTH`, cuts `s` to its
+/// first 512 characters. A multi-byte title is therefore kept whole however
+/// long it is; the request-size guard cuts it later, as far as one Wayland
+/// request carries it.
+pub fn mutter_title(s: &str) -> String {
+    let end = s.len().min(MAX_TITLE_LENGTH + 1);
+    let prefix = &s.as_bytes()[..end];
+    let complete = match std::str::from_utf8(prefix) {
+        Ok(p) => p,
+        Err(e) => std::str::from_utf8(&prefix[..e.valid_up_to()]).unwrap_or_default(),
+    };
+    if complete.chars().count() > MAX_TITLE_LENGTH {
+        truncate_chars(s, MAX_TITLE_LENGTH)
+    } else {
+        s.to_owned()
+    }
+}
+
+/// This host's name, as `gethostname` gives it (empty when it cannot).
+pub fn local_hostname() -> &'static str {
+    static HOST: OnceLock<String> = OnceLock::new();
+    HOST.get_or_init(|| {
+        let mut buf = [0u8; 256];
+        // SAFETY: the buffer is writable for its length
+        if unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) } != 0 {
+            return String::new();
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        String::from_utf8_lossy(&buf[..end]).into_owned()
+    })
+    .as_str()
+}
+
+/// The host named by `WM_CLIENT_MACHINE` when it is another machine than
+/// this one, for mutter's " (on HOST)" suffix: `None` for this host, a
+/// hostname's short form, `localhost`, an empty property, or no property.
+/// The comparison is case-insensitive.
+pub fn remote_host(machine: &[u8], local: &str) -> Option<String> {
+    let machine = decode_wm_name(b"STRING", machine);
+    let machine = machine.split('\0').next().unwrap_or_default().trim();
+    if machine.is_empty() || same_host(machine, local) {
+        return None;
+    }
+    // client-controlled: a host name is at most 255 bytes (HOST_NAME_MAX), so
+    // the suffix can never push a title request past its budget
+    Some(truncate_chars(machine, MAX_HOST_NAME_LENGTH))
+}
+
+/// The longest host name the " (on HOST)" suffix shows (POSIX HOST_NAME_MAX).
+const MAX_HOST_NAME_LENGTH: usize = 255;
+
+fn same_host(machine: &str, local: &str) -> bool {
+    let machine = machine.to_ascii_lowercase();
+    let local = local.to_ascii_lowercase();
+    let short = |s: &str| s.split('.').next().unwrap_or(s).to_owned();
+    machine == "localhost"
+        || machine == "127.0.0.1"
+        || machine == "::1"
+        || machine == local
+        || machine == short(&local)
+        || short(&machine) == short(&local)
+}
+
+/// `_NET_WM_NAME`'s text, or `None` when mutter would not use it: it must be
+/// present, valid UTF-8 and hold no NUL. A character split by the end of the
+/// read is fine only when the property goes on.
+pub fn net_wm_name_text(p: &Prop) -> Option<&str> {
     if !p.present || p.value.contains(&0) {
         return None;
     }
     match std::str::from_utf8(&p.value) {
         Ok(s) => Some(s),
-        // only the read cut the last character: the property goes on
         Err(e) if p.more && e.error_len().is_none() => {
             Some(std::str::from_utf8(&p.value[..e.valid_up_to()]).ok()?)
         }
@@ -66,153 +135,267 @@ fn net_wm_name_text(p: &Prop) -> Option<&str> {
     }
 }
 
-/// WM_NAME's text: its first NUL-separated string, as Latin-1.
-fn wm_name_text(p: Prop) -> String {
-    if !p.present {
-        return String::new();
+/// ISO 2022 compound text, as `XmbTextPropertyToTextList` reads it for
+/// `COMPOUND_TEXT`: the ESC designations move the G0/G1 character sets (and
+/// SO/SI move G1 into GL), and `ESC % G` switches the rest to UTF-8 until
+/// `ESC % @`. Bytes in a set this does not know are dropped.
+fn compound_text(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    let mut g0 = Charset::Ascii;
+    let mut g1 = Charset::Latin1;
+    let mut gl = g0;
+    let mut single: Option<Charset> = None;
+    let mut utf8 = Vec::new();
+    let mut in_utf8 = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_utf8 {
+            if b == 0x1b && bytes.get(i + 1..i + 3) == Some(&b"%@"[..]) {
+                out.push_str(&String::from_utf8_lossy(&utf8));
+                utf8.clear();
+                in_utf8 = false;
+                i += 3;
+            } else {
+                utf8.push(b);
+                i += 1;
+            }
+            continue;
+        }
+        if b == 0x1b {
+            let next = bytes.get(i + 1).copied();
+            match next {
+                Some(b'%') if bytes.get(i + 2) == Some(&b'G') => {
+                    in_utf8 = true;
+                    i += 3;
+                }
+                Some(b'%') if bytes.get(i + 2) == Some(&b'@') => i += 3,
+                // ESC ( F: G0, a 94-character set
+                Some(b'(') => {
+                    g0 = set94(bytes.get(i + 2).copied());
+                    gl = g0;
+                    i += 3;
+                }
+                // ESC ) * + F: G1-G3, 94-character sets
+                Some(b')' | b'*' | b'+') => {
+                    if next == Some(b')') {
+                        g1 = set94(bytes.get(i + 2).copied());
+                    }
+                    i += 3;
+                }
+                // ESC - . / F: G1-G3, 96-character sets
+                Some(b'-' | b'.' | b'/') => {
+                    if next == Some(b'-') {
+                        g1 = set96(bytes.get(i + 2).copied());
+                    }
+                    i += 3;
+                }
+                // ESC $ ( F and ESC $ ) * + F: G0-G3, 94x94 sets
+                Some(b'$') if matches!(bytes.get(i + 2), Some(b'(' | b')' | b'*' | b'+')) => {
+                    if bytes.get(i + 2) == Some(&b'(') {
+                        g0 = Charset::Unknown;
+                        gl = g0;
+                    } else if bytes.get(i + 2) == Some(&b')') {
+                        g1 = Charset::Unknown;
+                    }
+                    i += 4;
+                }
+                // ESC $ F: G0, a 94x94 set
+                Some(b'$') => {
+                    g0 = Charset::Unknown;
+                    gl = g0;
+                    i += 3;
+                }
+                // ESC N/O: the next character comes from G2/G3 (unknown here)
+                Some(b'N' | b'O') => {
+                    single = Some(Charset::Unknown);
+                    i += 2;
+                }
+                // ESC n/o: G2/G3 into GL (unknown here)
+                Some(b'n' | b'o') => {
+                    g0 = Charset::Unknown;
+                    gl = g0;
+                    i += 2;
+                }
+                // any other escape: drop its two-byte sequence
+                Some(_) => i += 2,
+                None => i += 1,
+            }
+            continue;
+        }
+        i += 1;
+        if b == 0 {
+            continue;
+        }
+        match b {
+            0x0e => {
+                gl = g1;
+                continue;
+            }
+            0x0f => {
+                gl = g0;
+                continue;
+            }
+            0x00..=0x1f => continue,
+            _ => {}
+        }
+        let set = single.take().unwrap_or(if b < 0x80 { gl } else { g1 });
+        let c = match set {
+            Charset::Ascii if b < 0x80 => char::from(b),
+            Charset::Ascii => continue,
+            Charset::Latin1 if b >= 0x80 => char::from(b),
+            // a 96-character set invoked into GL: 0x20-0x7f is its GR half
+            Charset::Latin1 => char::from(b.wrapping_add(0x80)),
+            Charset::Unknown => continue,
+        };
+        out.push(c);
     }
-    let first = p.value.split(|&b| b == 0).next().unwrap_or_default();
-    first.iter().map(|&b| char::from(b)).collect()
+    if in_utf8 && !utf8.is_empty() {
+        out.push_str(&String::from_utf8_lossy(&utf8));
+    }
+    out
 }
 
-/// `title` as `set_title_text` leaves it: cut to `MAX_TITLE_LENGTH`
-/// characters (`meta_g_utf8_strndup`) when `g_utf8_strlen (title,
-/// MAX_TITLE_LENGTH + 1)` is more than `MAX_TITLE_LENGTH`, else whole.
-/// `g_utf8_strlen`'s limit is in bytes, so this counts the characters that end
-/// within the first 513 bytes: only a title that begins with 513 ASCII
-/// characters is cut (to 512), and any other is kept whole, however long. On
-/// GNOME 50.1 (mutter 50.1) a 600-character ASCII title shows 512 characters,
-/// and 4096 'é' or 1366 '日' show all of them.
-fn mutter_cut(mut title: String) -> String {
-    if g_utf8_strlen(&title, MAX_TITLE_LENGTH + 1) > MAX_TITLE_LENGTH
-        && let Some((at, _)) = title.char_indices().nth(MAX_TITLE_LENGTH)
-    {
-        title.truncate(at);
-    }
-    title
+/// A character set designated into G0-G3 by compound text.
+#[derive(Clone, Copy, PartialEq)]
+enum Charset {
+    Ascii,
+    Latin1,
+    Unknown,
 }
 
-/// GLib's `g_utf8_strlen (p, max)` for `max` > 0: the characters that end
-/// within the first `max` bytes ("partial characters are not counted").
-fn g_utf8_strlen(s: &str, max: usize) -> usize {
-    s.char_indices()
-        .take_while(|&(at, c)| at + c.len_utf8() <= max)
-        .count()
+/// A 94-character G0/G1 set (`ESC ( F`, `ESC ) F`): ASCII, else unknown.
+fn set94(final_byte: Option<u8>) -> Charset {
+    match final_byte {
+        Some(b'B') => Charset::Ascii,
+        _ => Charset::Unknown,
+    }
+}
+
+/// A 96-character G1 set (`ESC - F`): ISO-8859-1 for `A`, the other
+/// ISO-8859 parts approximated by their Latin-1 code points, else unknown.
+fn set96(final_byte: Option<u8>) -> Charset {
+    match final_byte {
+        Some(b'A'..=b'L') => Charset::Latin1,
+        _ => Charset::Unknown,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn prop(value: &[u8]) -> Prop {
-        Prop {
-            present: true,
-            value: value.to_vec(),
-            more: false,
-        }
-    }
-
-    /// The first `value.len()` bytes of a longer property.
-    fn head(value: &[u8]) -> Prop {
-        Prop {
-            more: true,
-            ..prop(value)
-        }
-    }
-
-    fn absent() -> Prop {
-        Prop::default()
-    }
-
-    fn unused() -> Prop {
-        panic!("WM_NAME is not needed")
+    fn decode(ty: &[u8], bytes: &[u8]) -> String {
+        decode_wm_name(ty, bytes)
     }
 
     #[test]
-    fn a_4096_byte_latin1_wm_name_is_kept_up_to_what_the_request_can_carry() {
-        // 4096 bytes of 'é' (0xe9) are 8192 bytes of UTF-8, twice what one
-        // request can carry: this title ended every shown window. mutter keeps
-        // all 4096 characters (its 512 limit counts bytes, see mutter_cut); the
-        // request carries 2041 of them (4082 bytes)
-        let t = title(absent(), || prop(&[0xe9; 4096]));
-        assert_eq!(t, "\u{e9}".repeat(2041));
-        assert_eq!(t.len(), 4082);
-        assert!(t.len() <= wire::SET_TITLE);
+    fn a_string_property_is_latin1() {
+        assert_eq!(decode(b"STRING", b"Gr\xfc\xdfe"), "Grüße");
+        assert_eq!(decode(b"STRING", b"plain ASCII"), "plain ASCII");
     }
 
     #[test]
-    fn a_net_wm_name_longer_than_the_read_is_kept_up_to_what_the_request_can_carry() {
-        // 1365 x 3 bytes, then the read ends inside a character
-        let mut v = "日".repeat(1365).into_bytes();
-        v.push(0xe6);
-        let t = title(head(&v), unused);
-        assert_eq!(t, "日".repeat(1361));
-        assert_eq!(t.len(), 4083);
-        // 4-byte characters
-        let t = title(prop("😀".repeat(1024).as_bytes()), unused);
-        assert_eq!(t, "😀".repeat(1020));
+    fn a_utf8_string_property_is_utf8_and_invalid_bytes_are_replaced() {
+        assert_eq!(
+            decode(b"UTF8_STRING", "Grüße 日本".as_bytes()),
+            "Grüße 日本"
+        );
+        assert_eq!(decode(b"UTF8_STRING", b"a\xffb"), "a\u{fffd}b");
     }
 
     #[test]
-    fn a_title_that_begins_with_513_ascii_characters_is_cut_to_512() {
-        let x = |n| "x".repeat(n);
-        assert_eq!(title(prop(x(512).as_bytes()), unused), x(512));
-        assert_eq!(title(prop(x(513).as_bytes()), unused), x(512));
-        assert_eq!(title(absent(), || prop(x(600).as_bytes())), x(512));
-        assert_eq!(title(prop(x(5000).as_bytes()), unused), x(512));
-        // ASCII then anything: still the first 513 bytes decide
-        let t = format!("{}{}", x(513), "日".repeat(100));
-        assert_eq!(title(prop(t.as_bytes()), unused), x(512));
-        assert_eq!(title(prop(b"xterm"), unused), "xterm");
+    fn compound_text_plain_ascii_is_ascii() {
+        assert_eq!(decode(b"COMPOUND_TEXT", b"xterm"), "xterm");
+        assert_eq!(decode(b"COMPOUND_TEXT", b"Gr\xfc\xdfe"), "Grüße");
     }
 
     #[test]
-    fn a_title_with_any_other_character_in_its_first_513_bytes_is_kept_whole() {
-        // 600 characters, 1200 bytes: mutter counts 256 characters in 513 bytes
-        let cyrillic = "ж".repeat(600);
-        assert_eq!(title(prop(cyrillic.as_bytes()), unused), cyrillic);
-        // one 'é' among 599 ASCII characters
-        let mixed = format!("{}é{}", "x".repeat(300), "x".repeat(299));
-        assert_eq!(title(prop(mixed.as_bytes()), unused), mixed);
-        assert_eq!(mixed.chars().count(), 600);
+    fn compound_text_latin1_gr_segment_is_decoded() {
+        // ESC - A puts ISO-8859-1 in G1; the GR bytes are its right half
+        assert_eq!(decode(b"COMPOUND_TEXT", b"Gr\x1b-A\xfc\xdfe"), "Grüße");
+        // ESC ( B restores ASCII in G0 after a Latin-1 segment
+        assert_eq!(decode(b"COMPOUND_TEXT", b"\x1b-A\xfc\x1b(Bok"), "üok");
     }
 
     #[test]
-    fn g_utf8_strlen_counts_whole_characters_within_max_bytes() {
-        assert_eq!(g_utf8_strlen("abc", 513), 3);
-        assert_eq!(g_utf8_strlen(&"x".repeat(600), 513), 513);
-        assert_eq!(g_utf8_strlen(&"é".repeat(600), 513), 256);
-        assert_eq!(g_utf8_strlen(&"日".repeat(600), 513), 171);
-        assert_eq!(g_utf8_strlen("日", 2), 0);
-        assert_eq!(g_utf8_strlen("", 513), 0);
+    fn compound_text_utf8_segment_is_decoded() {
+        assert_eq!(
+            decode(b"COMPOUND_TEXT", b"a\x1b%G\xe6\x97\xa5\xe6\x9c\xac\x1b%@b"),
+            "a日本b"
+        );
     }
 
     #[test]
-    fn wm_name_ends_at_its_first_nul() {
-        // a NUL inside a string request panicked the reverse thread
-        assert_eq!(title(absent(), || prop(b"first\0second")), "first");
-        assert_eq!(title(absent(), || prop(b"\0second")), "");
-        assert_eq!(title(absent(), || prop(b"Gr\xfc\xdfe")), "Grüße");
+    fn compound_text_unknown_segment_is_dropped() {
+        // ESC $ ( D is JIS X 0208, which this does not decode: its bytes go,
+        // and ESC ( B brings ASCII back
+        assert_eq!(decode(b"COMPOUND_TEXT", b"a\x1b$(D\x24\x22\x1b(Bb"), "ab");
+        // an unknown 94-character G0 set drops its bytes too
+        assert_eq!(decode(b"COMPOUND_TEXT", b"a\x1b(F\x21\x22\x1b(Bb"), "ab");
     }
 
     #[test]
-    fn net_wm_name_with_a_nul_or_bad_utf8_gives_way_to_wm_name() {
-        let wm = || prop(b"from WM_NAME");
-        assert_eq!(title(prop(b"a\0b"), wm), "from WM_NAME");
-        assert_eq!(title(prop(b"Gr\xfc\xdfe"), wm), "from WM_NAME");
-        // a character cut by the end of the read is fine only when more follows
-        assert_eq!(title(prop(b"ab\xe6\x97"), wm), "from WM_NAME");
-        assert_eq!(title(head(b"ab\xe6\x97"), wm), "ab");
-        // a bad byte before the end is bad whatever follows
-        assert_eq!(title(head(b"a\xffb"), wm), "from WM_NAME");
-        assert_eq!(title(head(b"a\0b"), wm), "from WM_NAME");
+    fn truncation_counts_characters_at_a_4_byte_boundary() {
+        let emoji = "😀".repeat(600);
+        let cut = truncate_chars(&emoji, 512);
+        assert_eq!(cut.chars().count(), 512);
+        assert_eq!(cut.len(), 512 * 4);
+        assert_eq!(truncate_chars("abc", 512), "abc");
+        assert_eq!(truncate_chars("abc", 0), "");
+        // the character crossing the boundary is dropped, not split
+        assert_eq!(truncate_chars("a😀b", 2), "a😀");
     }
 
     #[test]
-    fn an_empty_net_wm_name_is_a_title() {
-        let wm = || prop(b"from WM_NAME");
-        assert_eq!(title(prop(b""), wm), "");
-        assert_eq!(title(absent(), wm), "from WM_NAME");
-        assert_eq!(title(absent(), absent), "");
+    fn mutters_cut_counts_the_characters_in_the_first_513_bytes() {
+        // 513 ASCII bytes already hold 513 characters: cut to 512
+        assert_eq!(mutter_title(&"x".repeat(600)), "x".repeat(512));
+        assert_eq!(mutter_title(&"x".repeat(513)), "x".repeat(512));
+        // 512 ASCII characters are kept
+        assert_eq!(mutter_title(&"x".repeat(512)), "x".repeat(512));
+    }
+
+    #[test]
+    fn mutters_cut_keeps_multibyte_titles_whole() {
+        // 600 Cyrillic letters: the first 513 bytes hold 256 complete
+        // characters, not more than 512, so nothing is cut
+        assert_eq!(mutter_title(&"ж".repeat(600)), "ж".repeat(600));
+        // 300 ASCII + 300 'é': the first 513 bytes hold 300 + 106 complete
+        // characters (and one partial 'é'), not more than 512
+        let mixed = "x".repeat(300) + &"é".repeat(300);
+        let complete = mixed
+            .char_indices()
+            .take_while(|&(i, c)| i + c.len_utf8() <= 513)
+            .count();
+        assert!(complete <= 512, "{complete}");
+        assert_eq!(mutter_title(&mixed), mixed);
+        // 4096 'é' (8192 bytes): the first 513 bytes hold 256 characters,
+        // so the rule keeps all of them; the wire guard cuts later
+        assert_eq!(mutter_title(&"é".repeat(4096)), "é".repeat(4096));
+    }
+
+    #[test]
+    fn nuls_are_dropped() {
+        assert_eq!(decode(b"STRING", b"a\0b"), "ab");
+        assert_eq!(decode(b"UTF8_STRING", b"a\0b"), "ab");
+        assert_eq!(decode(b"COMPOUND_TEXT", b"a\0b"), "ab");
+    }
+
+    #[test]
+    fn other_hosts_get_a_suffix_and_this_host_does_not() {
+        assert_eq!(remote_host(b"otherhost", "here"), Some("otherhost".into()));
+        assert_eq!(remote_host(b"OTHERHOST", "otherhost"), None);
+        assert_eq!(remote_host(b"otherhost.example", "otherhost"), None);
+        assert_eq!(remote_host(b"otherhost", "otherhost.example"), None);
+        assert_eq!(remote_host(b"localhost", "otherhost"), None);
+        assert_eq!(remote_host(b"", "otherhost"), None);
+    }
+
+    #[test]
+    fn a_client_controlled_host_name_is_capped_for_the_suffix() {
+        let long = "h".repeat(5000);
+        let host = remote_host(long.as_bytes(), "here").unwrap();
+        assert_eq!(host.chars().count(), MAX_HOST_NAME_LENGTH);
     }
 }

@@ -89,7 +89,9 @@ impl State {
                 self.gtk_sync(e.window, qh);
             }
             Event::PropertyNotify(e)
-                if (e.atom == u32::from(AtomEnum::WM_NAME) || e.atom == self.atoms.net_wm_name)
+                if (e.atom == u32::from(AtomEnum::WM_NAME)
+                    || e.atom == self.atoms.net_wm_name
+                    || e.atom == self.atoms.wm_client_machine)
                     && self.windows.contains_key(&e.window) =>
             {
                 let title = self.title(e.window);

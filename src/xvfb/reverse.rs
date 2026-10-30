@@ -1368,34 +1368,99 @@ fn find_master(conn: &RustConnection) -> Result<Option<Devices>, AnyError> {
     )
 }
 
-/// `w`'s title as mutter makes an X window's title (`text::title`), as far
-/// as one `xdg_toplevel.set_title` carries it, with no NUL. Both properties
-/// are asked for at once, so this is one round trip; WM_NAME's reply is
-/// dropped when `_NET_WM_NAME` wins.
-pub(super) fn read_title(
-    x: &RustConnection,
-    net_wm_name: u32,
-    utf8_string: u32,
-    w: Window,
-) -> String {
+/// The atoms a title is read from.
+#[derive(Clone, Copy)]
+pub(super) struct TitleAtoms {
+    pub net_wm_name: u32,
+    pub utf8_string: u32,
+    pub wm_client_machine: u32,
+    pub net_wm_visible_name: u32,
+    pub string: u32,
+    pub compound_text: u32,
+}
+
+/// `w`'s title as mutter makes an X window's title, with no NUL:
+/// `_NET_WM_NAME` when it is valid UTF-8, else `WM_NAME` decoded by its type
+/// (`text::decode_wm_name`), cut as mutter's `set_title_text` does
+/// (`text::mutter_title`), plus `" (on HOST)"` for a client of another
+/// machine. `_NET_WM_VISIBLE_NAME` is published (or removed) as mutter does.
+/// The sender cuts the result to what one `xdg_toplevel.set_title` carries.
+/// The properties are asked for at once, so this is one round trip; WM_NAME's
+/// reply is dropped when `_NET_WM_NAME` wins.
+pub(super) fn read_title(x: &RustConnection, a: TitleAtoms, w: Window, local_host: &str) -> String {
     let ask = |prop: u32, ty: u32| {
         x.get_property(false, w, prop, ty, 0, text::TITLE_LONGS)
             .ok()
     };
     let any = u32::from(AtomEnum::ANY);
-    let read = |reply: Option<GetPropertyReply>, ty: u32| match reply {
-        Some(r) if r.format == 8 && (ty == any || r.type_ == ty) => text::Prop {
+    let prop = |reply: Option<GetPropertyReply>| match reply {
+        Some(r) if r.format == 8 => text::Prop {
             present: true,
             more: r.bytes_after > 0,
             value: r.value,
         },
         _ => text::Prop::default(),
     };
-    let net = ask(net_wm_name, utf8_string);
-    let wm = ask(AtomEnum::WM_NAME.into(), any);
-    text::title(read(net.and_then(|c| c.reply().ok()), utf8_string), || {
-        read(wm.and_then(|c| c.reply().ok()), any)
-    })
+    let net = {
+        let reply = ask(a.net_wm_name, a.utf8_string).and_then(|c| c.reply().ok());
+        match reply {
+            Some(r) if r.format == 8 && r.type_ == a.utf8_string => text::Prop {
+                present: true,
+                more: r.bytes_after > 0,
+                value: r.value,
+            },
+            _ => text::Prop::default(),
+        }
+    };
+    let wm_reply = ask(AtomEnum::WM_NAME.into(), any).and_then(|c| c.reply().ok());
+    let wm = prop(wm_reply.clone());
+    let plain = match text::net_wm_name_text(&net) {
+        Some(title) => title.to_owned(),
+        None => {
+            let bytes = wm.value.split(|&b| b == 0).next().unwrap_or_default();
+            let ty = wm_reply
+                .as_ref()
+                .map(|r| title_type_name(x, a, r.type_))
+                .unwrap_or_default();
+            text::decode_wm_name(&ty, bytes)
+        }
+    };
+    let plain = text::mutter_title(&plain);
+    let machine = prop(ask(a.wm_client_machine, any).and_then(|c| c.reply().ok()));
+    let host = text::remote_host(&machine.value, local_host);
+    let shown = match host {
+        Some(host) => format!("{plain} (on {host})"),
+        None => plain.clone(),
+    };
+    if shown == plain {
+        let _ = x.delete_property(w, a.net_wm_visible_name);
+    } else {
+        let _ = x.change_property8(
+            PropMode::REPLACE,
+            w,
+            a.net_wm_visible_name,
+            a.utf8_string,
+            shown.as_bytes(),
+        );
+    }
+    shown
+}
+
+/// The X type atom of a `WM_NAME` as the name `text::decode_wm_name` takes.
+fn title_type_name(x: &RustConnection, a: TitleAtoms, atom: u32) -> Vec<u8> {
+    if atom == a.string {
+        b"STRING".to_vec()
+    } else if atom == a.utf8_string {
+        b"UTF8_STRING".to_vec()
+    } else if atom == a.compound_text {
+        b"COMPOUND_TEXT".to_vec()
+    } else {
+        x.get_atom_name(atom)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|r| r.name)
+            .unwrap_or_default()
+    }
 }
 
 // Every string the reverse thread sends to the compositor goes through one of
@@ -1405,8 +1470,12 @@ pub(super) fn read_title(
 
 /// `xdg_toplevel.set_title`, cut to what the request can carry.
 pub(super) fn send_title(toplevel: &xdg_toplevel::XdgToplevel, title: &str) {
+    let title = wire::text(title, wire::SET_TITLE);
+    // one request over the connection's 4096-byte buffer would end every
+    // shown window's connection; this must never be that request
+    debug_assert!(title.len() <= wire::SET_TITLE);
     #[allow(clippy::disallowed_methods)] // the guarded sender
-    toplevel.set_title(wire::text(title, wire::SET_TITLE).to_owned());
+    toplevel.set_title(title.to_owned());
 }
 
 /// `xdg_toplevel.set_app_id`, cut to what the request can carry.
@@ -1533,6 +1602,13 @@ struct Atoms {
     wm_delete_window: u32,
     wm_take_focus: u32,
     net_wm_name: u32,
+    /// ICCCM `WM_CLIENT_MACHINE`: mutter appends " (on HOST)" for a client of
+    /// another machine and publishes `_NET_WM_VISIBLE_NAME`.
+    wm_client_machine: u32,
+    net_wm_visible_name: u32,
+    /// The title property types `WM_NAME` may have (A12).
+    string: u32,
+    compound_text: u32,
     /// `_NET_WM_ICON`: a generated entry's own icon (A10).
     net_wm_icon: u32,
     net_wm_window_type: u32,
@@ -1630,6 +1706,17 @@ struct Atoms {
 }
 
 impl Atoms {
+    fn titles(&self) -> TitleAtoms {
+        TitleAtoms {
+            net_wm_name: self.net_wm_name,
+            utf8_string: self.utf8_string,
+            wm_client_machine: self.wm_client_machine,
+            net_wm_visible_name: self.net_wm_visible_name,
+            string: self.string,
+            compound_text: self.compound_text,
+        }
+    }
+
     /// The `_NET_WM_STATE` atoms the window manager knows.
     fn state(&self) -> wmstate::StateAtoms {
         wmstate::StateAtoms {
@@ -3290,6 +3377,10 @@ fn new_state(
         wm_delete_window: atom(b"WM_DELETE_WINDOW")?,
         wm_take_focus: atom(b"WM_TAKE_FOCUS")?,
         net_wm_name: atom(b"_NET_WM_NAME")?,
+        wm_client_machine: atom(b"WM_CLIENT_MACHINE")?,
+        net_wm_visible_name: atom(b"_NET_WM_VISIBLE_NAME")?,
+        string: atom(b"STRING")?,
+        compound_text: atom(b"COMPOUND_TEXT")?,
         net_wm_icon: atom(b"_NET_WM_ICON")?,
         net_wm_window_type: atom(b"_NET_WM_WINDOW_TYPE")?,
         group_types: [
@@ -7705,7 +7796,7 @@ impl State {
 
     /// `w`'s title as mutter would show it ([`read_title`]).
     fn title(&self, w: Window) -> String {
-        read_title(&self.x, self.atoms.net_wm_name, self.atoms.utf8_string, w)
+        read_title(&self.x, self.atoms.titles(), w, text::local_hostname())
     }
 
     /// Where a hidden entry for an unmatched X app goes: the top level of
@@ -15440,15 +15531,12 @@ mod tests {
         use crate::util::wire::{self, MAX_MESSAGE, testkit::Wire};
         let mut w = Wire::new();
         let (toplevel, tags) = w.ids();
-        // a 4096-byte Latin-1 WM_NAME, as read_title makes it: 8192 bytes of
-        // UTF-8 in full, the request that ended the connection
-        let title = text::title(text::Prop::default(), || text::Prop {
-            present: true,
-            value: vec![0xe9; 4096],
-            more: false,
-        });
+        // a 4096-byte Latin-1 WM_NAME, as read_title makes it: decoded to
+        // 8192 bytes of UTF-8 in full, which mutter's rule keeps whole; the
+        // sender cuts it to what one request carries
+        let title = text::mutter_title(&text::decode_wm_name(b"STRING", &[0xe9; 4096]));
         send_title(&w.toplevel, &title);
-        // and had the title not been cut there
+        // and a title whose own cut keeps it whole too
         send_title(&w.toplevel, &"\u{e9}".repeat(4096));
         // a NUL panicked this thread
         send_title(&w.toplevel, "first\0second");
@@ -15470,8 +15558,8 @@ mod tests {
         assert_eq!(
             w.sent(),
             vec![
-                (toplevel, 2, pad(4082)), // 2041 'é': 4096 bytes in all
-                (toplevel, 2, pad(4082)), // cut to the same by the sender
+                (toplevel, 2, pad(4082)), // 2041 'é': cut to 4083 bytes
+                (toplevel, 2, pad(4082)), // cut to 4083 bytes by the sender
                 (toplevel, 2, pad(5)),    // "first"
                 (toplevel, 3, pad(3072)),
                 (toplevel, 3, pad(wire::SET_APP_ID)),

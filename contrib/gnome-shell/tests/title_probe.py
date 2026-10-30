@@ -2,7 +2,8 @@
 # An X client with one top-level whose title properties are set byte for byte, for run_titles.sh.
 # SPDX-License-Identifier: MIT
 #
-#   title_probe.py [--net SPEC] [--net-type utf8|string] [--wm SPEC] [--class NAME]
+#   title_probe.py [--net SPEC] [--net-type utf8|string] [--wm SPEC]
+#                  [--wm-type string|compound] [--class NAME]
 #                  [--go FILE --then-net SPEC --then-wm SPEC] [--stop FILE]
 #
 # Maps a 240x120 top-level with WM_CLASS "titleprobe", NAME, the properties given (each left unset when not
@@ -14,7 +15,7 @@
 #   urep:STRING:N    STRING's UTF-8 bytes repeated N times
 #   hex:HEXBYTES     raw bytes
 # _NET_WM_NAME is set with type UTF8_STRING (--net-type string: type STRING, which is not a _NET_WM_NAME), WM_NAME
-# with type STRING; both format 8.
+# with type STRING (--wm-type compound: type COMPOUND_TEXT); both format 8.
 import argparse
 import os
 import sys
@@ -43,6 +44,7 @@ def main():
     p.add_argument('--net')
     p.add_argument('--net-type', default='utf8')
     p.add_argument('--wm')
+    p.add_argument('--wm-type', default='string')
     p.add_argument('--class', dest='klass', default='titleprobe')
     p.add_argument('--go')
     p.add_argument('--then-net')
@@ -61,7 +63,8 @@ def main():
         if net is not None:
             w.change_property(net_wm_name, utf8 if a.net_type == 'utf8' else Xatom.STRING, 8, spec(net))
         if wm is not None:
-            w.change_property(Xatom.WM_NAME, Xatom.STRING, 8, spec(wm))
+            wm_type = d.intern_atom('COMPOUND_TEXT') if a.wm_type == 'compound' else Xatom.STRING
+            w.change_property(Xatom.WM_NAME, wm_type, 8, spec(wm))
 
     set_props(a.net, a.wm)
     w.map()

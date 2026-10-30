@@ -227,6 +227,8 @@ pub(super) struct Books {
     /// Every `xdg_toplevel.set_minimized` (V26: an iconic map told to
     /// minimise before its first frame must not get a second one).
     pub minimizes: Vec<u32>,
+    /// Every `xdg_toplevel.set_title` in protocol order: (toplevel, title).
+    pub titles: Vec<(u32, String)>,
     /// Every `xdg_toplevel.set_app_id` in protocol order: (toplevel, app id).
     pub app_ids: Vec<(u32, String)>,
     /// Every keyboard-shortcuts inhibitor made: its number to (surface, seat).
@@ -911,6 +913,10 @@ impl Books {
                     self.parent_goes(xdg, "the xdg_toplevel");
                     self.toplevels.remove(&id);
                     self.destroyed(id, &mut out);
+                }
+                (_, Some(Kind::Toplevel), 2) => {
+                    let (title, _) = read_string(data, at + 8);
+                    self.titles.push((id, title));
                 }
                 (_, Some(Kind::Toplevel), 3) => {
                     let len = arg(0) as usize;
@@ -7142,6 +7148,213 @@ mod tests {
         assert_eq!(bed.mutter.books().app_ids.len(), sent);
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn toplevel_of(bed: &Bed, w: Window) -> u32 {
+        match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        }
+    }
+
+    #[test]
+    fn a_compound_text_wm_name_reaches_the_desktop_decoded() {
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let compound = bed.atom(b"COMPOUND_TEXT");
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                u32::from(AtomEnum::WM_NAME),
+                compound,
+                b"Gr\x1b-A\xfc\xdfe",
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let toplevel = toplevel_of(&bed, w);
+        let books = bed.mutter.books();
+        assert_eq!(
+            books
+                .titles
+                .iter()
+                .filter(|(t, _)| *t == toplevel)
+                .map(|(_, title)| title.as_str())
+                .next_back(),
+            Some("Grüße"),
+            "{:?}",
+            books.titles
+        );
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_4000_character_title_is_sent_cut_to_512_characters() {
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let net = bed.atom(b"_NET_WM_NAME");
+        let utf8 = bed.atom(b"UTF8_STRING");
+        bed.client
+            .change_property8(PropMode::REPLACE, w, net, utf8, "x".repeat(4000).as_bytes())
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let toplevel = toplevel_of(&bed, w);
+        let books = bed.mutter.books();
+        assert_eq!(
+            books
+                .titles
+                .iter()
+                .filter(|(t, _)| *t == toplevel)
+                .map(|(_, title)| title.as_str())
+                .next_back(),
+            Some("x".repeat(512).as_str()),
+            "{:?}",
+            books.titles
+        );
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_4000_character_multibyte_title_is_cut_only_by_the_request() {
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let net = bed.atom(b"_NET_WM_NAME");
+        let utf8 = bed.atom(b"UTF8_STRING");
+        bed.client
+            .change_property8(PropMode::REPLACE, w, net, utf8, "é".repeat(4000).as_bytes())
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let toplevel = toplevel_of(&bed, w);
+        let books = bed.mutter.books();
+        // mutter's rule keeps all 4000 (the first 513 bytes hold 256
+        // characters); one set_title carries 2041 of them, 4082 bytes
+        assert_eq!(
+            books
+                .titles
+                .iter()
+                .filter(|(t, _)| *t == toplevel)
+                .map(|(_, title)| title.as_str())
+                .next_back(),
+            Some("é".repeat(2041).as_str()),
+            "{:?}",
+            books.titles
+        );
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn another_hosts_client_gets_the_suffix_and_the_visible_name() {
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let net = bed.atom(b"_NET_WM_NAME");
+        let utf8 = bed.atom(b"UTF8_STRING");
+        let machine = bed.atom(b"WM_CLIENT_MACHINE");
+        let visible = bed.atom(b"_NET_WM_VISIBLE_NAME");
+        bed.client
+            .change_property8(PropMode::REPLACE, w, net, utf8, b"title")
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                machine,
+                AtomEnum::STRING,
+                b"otherhost",
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let toplevel = toplevel_of(&bed, w);
+        {
+            let books = bed.mutter.books();
+            assert_eq!(
+                books
+                    .titles
+                    .iter()
+                    .filter(|(t, _)| *t == toplevel)
+                    .map(|(_, title)| title.as_str())
+                    .next_back(),
+                Some("title (on otherhost)"),
+                "{:?}",
+                books.titles
+            );
+            assert_eq!(books.errors, Vec::<String>::new());
+        }
+        let shown = bed
+            .client
+            .get_property(false, w, visible, utf8, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(shown.value, b"title (on otherhost)");
+    }
+
+    #[test]
+    fn this_hosts_client_gets_no_suffix_and_no_visible_name() {
+        let mut bed = bed!(true, []);
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        let net = bed.atom(b"_NET_WM_NAME");
+        let utf8 = bed.atom(b"UTF8_STRING");
+        let machine = bed.atom(b"WM_CLIENT_MACHINE");
+        let visible = bed.atom(b"_NET_WM_VISIBLE_NAME");
+        bed.client
+            .change_property8(PropMode::REPLACE, w, net, utf8, b"title")
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                machine,
+                AtomEnum::STRING,
+                crate::xvfb::text::local_hostname().as_bytes(),
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let toplevel = toplevel_of(&bed, w);
+        {
+            let books = bed.mutter.books();
+            assert_eq!(
+                books
+                    .titles
+                    .iter()
+                    .filter(|(t, _)| *t == toplevel)
+                    .map(|(_, title)| title.as_str())
+                    .next_back(),
+                Some("title"),
+                "{:?}",
+                books.titles
+            );
+            assert_eq!(books.errors, Vec::<String>::new());
+        }
+        let reply = bed
+            .client
+            .get_property(false, w, visible, utf8, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert!(reply.value.is_empty(), "{reply:?}");
+        // a later change to another machine follows (PropertyNotify)
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                machine,
+                AtomEnum::STRING,
+                b"otherhost",
+            )
+            .unwrap();
+        bed.settle();
+        let shown = bed
+            .client
+            .get_property(false, w, visible, utf8, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(shown.value, b"title (on otherhost)");
     }
 
     #[test]

@@ -5328,11 +5328,13 @@ mod tests {
 
     /// The title of a shown window as mutter makes it, read from a real X
     /// server: a 4096-byte Latin-1 WM_NAME (the title that ended every shown
-    /// window's connection) and a `_NET_WM_NAME` longer than what is read, as
-    /// far as one request carries them, mutter's 512-character cut, and its
-    /// rules for a NUL and a wrong type.
+    /// window's connection), a `_NET_WM_NAME` longer than what is read, a
+    /// COMPOUND_TEXT WM_NAME, mutter's cut of a title whose first 513 bytes
+    /// hold more than 512 characters, its rules for a NUL and a wrong type,
+    /// and the host suffix with `_NET_WM_VISIBLE_NAME`.
     #[test]
     fn a_real_x_server_gives_shown_windows_mutters_titles() {
+        use super::reverse::TitleAtoms;
         use super::{CreateWindowAux, WindowClass};
         use x11rb::connection::Connection as _;
         use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, PropMode};
@@ -5344,7 +5346,17 @@ mod tests {
         let c = xvfb.connect();
         let atom = |n: &[u8]| c.intern_atom(false, n).unwrap().reply().unwrap().atom;
         let (net, utf8) = (atom(b"_NET_WM_NAME"), atom(b"UTF8_STRING"));
+        let (machine, visible) = (atom(b"WM_CLIENT_MACHINE"), atom(b"_NET_WM_VISIBLE_NAME"));
         let (wm_name, string) = (AtomEnum::WM_NAME.into(), AtomEnum::STRING.into());
+        let compound = atom(b"COMPOUND_TEXT");
+        let atoms = TitleAtoms {
+            net_wm_name: net,
+            utf8_string: utf8,
+            wm_client_machine: machine,
+            net_wm_visible_name: visible,
+            string,
+            compound_text: compound,
+        };
         let w = c.generate_id().unwrap();
         let root = c.setup().roots[0].root;
         c.create_window(
@@ -5367,20 +5379,23 @@ mod tests {
                 .check()
                 .unwrap();
         };
-        let title = || super::reverse::read_title(&c, net, utf8, w);
+        let title = || super::reverse::read_title(&c, atoms, w, "testhost");
         assert_eq!(title(), "");
-        // mutter keeps all 4096 characters; one request carries 2041
+        // mutter's cut counts the characters in the first 513 bytes, so a
+        // Latin-1 WM_NAME decoded to 'é' is kept whole (the wire guard cuts)
         set(wm_name, string, &[0xe9; 4096]);
-        assert_eq!(title(), "\u{e9}".repeat(2041));
-        // mutter cuts a title that begins with 513 ASCII characters to 512
+        assert_eq!(title(), "\u{e9}".repeat(4096));
         set(wm_name, string, "x".repeat(600).as_bytes());
         assert_eq!(title(), "x".repeat(512));
-        // 6000 bytes: the first 4096 are read, the last character cut, and
-        // the 4083 bytes one request carries are sent
+        // 6000 bytes: the first 4096 are read (1365 whole characters)
         set(net, utf8, "日".repeat(2000).as_bytes());
-        assert_eq!(title(), "日".repeat(1361));
+        assert_eq!(title(), "日".repeat(1365));
         set(net, utf8, "Grüße 日本".as_bytes());
         assert_eq!(title(), "Grüße 日本");
+        // COMPOUND_TEXT: an ISO-8859-1 GR segment is decoded
+        c.delete_property(w, net).unwrap().check().unwrap();
+        set(wm_name, compound, b"Gr\x1b-A\xfc\xdfe");
+        assert_eq!(title(), "Grüße");
         // a NUL: _NET_WM_NAME is invalid, WM_NAME ends there
         set(net, utf8, b"a\0b");
         set(wm_name, string, b"first\0second");
@@ -5393,6 +5408,26 @@ mod tests {
         assert_eq!(title(), "");
         c.delete_property(w, net).unwrap().check().unwrap();
         assert_eq!(title(), "first");
+        // another machine's client gets the suffix and the visible name
+        set(machine, string, b"otherhost");
+        assert_eq!(title(), "first (on otherhost)");
+        let shown = c
+            .get_property(false, w, visible, utf8, 0, 1024)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(shown.value, b"first (on otherhost)");
+        // this host's name (or localhost) gets neither
+        for local in [b"testhost".as_slice(), b"localhost"] {
+            set(machine, string, local);
+            assert_eq!(title(), "first");
+            let reply = c
+                .get_property(false, w, visible, utf8, 0, 1024)
+                .unwrap()
+                .reply()
+                .unwrap();
+            assert!(reply.value.is_empty(), "{reply:?}");
+        }
     }
 
     #[test]
