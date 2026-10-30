@@ -110,6 +110,8 @@ pub(crate) mod ime;
 // a shown GApplication's _GTK_* identity through gtk_shell1 (reverse.rs)
 pub(crate) mod gtkshell;
 mod motion;
+// a generated desktop entry's icon as a PNG, with no extra crates (identity.rs)
+mod pngout;
 mod record;
 mod reverse;
 // the distribution's Xwayland-session.d scripts for the engine display (-showwindows)

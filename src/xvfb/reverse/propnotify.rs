@@ -1,6 +1,7 @@
 //! Property changes of shown windows (PropertyNotify): the title, size
-//! hints, a CSD window's shadow margins, an emulated mode, `_NET_WM_WINDOW_OPACITY`
-//! and, with the window sync, the urgency hint. `_NET_WM_STATE` is not among them: after
+//! hints, a CSD window's shadow margins, an emulated mode, `_NET_WM_WINDOW_OPACITY`,
+//! `_NET_WM_ICON` (a generated entry's icon) and, with the window sync, the
+//! urgency hint. `_NET_WM_STATE` is not among them: after
 //! map it is the window manager's (the bridge's), and a client changes its
 //! state by asking (`clientmsg`), as on GNOME's own Xwayland, where mutter
 //! ignores a client's write of the property.
@@ -162,6 +163,31 @@ impl State {
                     && self.windows.contains_key(&e.window) =>
             {
                 self.refresh_opacity(e.window)
+            }
+            // A10: `_NET_WM_ICON` changed (Electron and Chromium rewrite it
+            // for badge counts): the generated entry's icon follows, at most
+            // once a minute. A client leader's property belongs to every
+            // shown window of that client.
+            Event::PropertyNotify(e) if e.atom == self.atoms.net_wm_icon => {
+                if self
+                    .windows
+                    .get(&e.window)
+                    .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+                {
+                    self.refresh_generated_icon(e.window);
+                } else {
+                    let tops: Vec<_> = self
+                        .windows
+                        .iter()
+                        .filter(|(_, s)| {
+                            matches!(s.role, Role::Toplevel(_)) && s.client_leader == Some(e.window)
+                        })
+                        .map(|(w, _)| *w)
+                        .collect();
+                    for w in tops {
+                        self.refresh_generated_icon(w);
+                    }
+                }
             }
             // E14: the WM_HINTS input bit or WM_PROTOCOLS changed: whether the
             // window is never focusable (an on-screen keyboard) follows

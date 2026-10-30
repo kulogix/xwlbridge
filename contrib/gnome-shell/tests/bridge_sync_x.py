@@ -125,6 +125,24 @@ def requests(w, steps):
         root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
     d.sync()
 
+if cmd == 'iconwin':  # iconwin TITLE X Y W H SIZE R G B: a window with a 64 px-style _NET_WM_ICON image of
+    # one colour before its map (an app that sets its icon as it starts); prints its id and stays mapped
+    title = sys.argv[2]
+    x, y, ww, hh, size = (int(v, 0) for v in sys.argv[3:8])
+    r, g, b = (int(v, 0) for v in sys.argv[8:11])
+    px = (0xff << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+    s = d.screen()
+    w = root.create_window(x, y, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    w.change_property(d.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL, 32,
+                      [size, size] + [px] * (size * size))
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
 if cmd in ('premap', 'place'):
     # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
     # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
@@ -290,6 +308,13 @@ elif cmd == 'extents':  # the frame extents the window's frame declares (_NET_FR
     print(','.join(str(v) for v in p.value) if p else 'none')
 elif cmd == 'setopacity':  # setopacity VALUE: _NET_WM_WINDOW_OPACITY (CARDINAL) as Qt setWindowOpacity or transset
     w.change_property(d.intern_atom('_NET_WM_WINDOW_OPACITY'), Xatom.CARDINAL, 32, [int(sys.argv[3], 0)]); d.sync()
+elif cmd == 'icon':  # icon SIZE R G B [A]: a _NET_WM_ICON image of one colour (CARDINAL, ARGB32)
+    size, r, g, b = (int(v, 0) for v in sys.argv[3:7])
+    a = int(sys.argv[7], 0) if len(sys.argv) > 7 else 255
+    px = ((a & 0xff) << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+    w.change_property(d.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL, 32,
+                      [size, size] + [px] * (size * size))
+    d.sync()
 elif cmd == 'fade':  # fade FROM TO STEPS MS: a fade that animates _NET_WM_WINDOW_OPACITY, MS per step
     a = d.intern_atom('_NET_WM_WINDOW_OPACITY')
     frm, to, steps, ms = (int(v, 0) for v in sys.argv[3:7])

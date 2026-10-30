@@ -62,13 +62,24 @@ echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shel
 cat >"$EX/probe@test/extension.js" <<J
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const opacity = w => { const a = w.get_compositor_private(); if (!a) return 255;
     for (const c of a.get_children()) if (!(c instanceof Meta.BackgroundActor)) return c.get_opacity();
     return 255; };
+const windowApp = w => { try { return Shell.WindowTracker.get_default().get_window_app(w); }
+    catch (e) { return null; } };
+const appIcon = w => { try {
+    const app = windowApp(w);
+    const info = app && app.get_app_info();
+    const icon = info && info.get_icon();
+    return icon ? icon.to_string() : '';
+} catch (e) { return ''; } };
+const appId = w => { try { const app = windowApp(w); return app ? app.get_id() : ''; }
+    catch (e) { return ''; } };
 const row = w => { const r = w.get_frame_rect();
     return JSON.stringify({title: w.get_title(), x: r.x, y: r.y, w: r.width, h: r.height,
-        opacity: opacity(w),
+        opacity: opacity(w), app: appId(w), icon: appIcon(w),
         above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
         appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen(),
         skip: w.skip_taskbar === true,
@@ -583,6 +594,43 @@ elif [ "$MODE" = state ]; then
   cmd unminimize xlogo
   check "the desktop restores xlogo: WM_STATE Normal and no HIDDEN" \
     "$(X wmstate $L) $(has_state $L _NET_WM_STATE_HIDDEN)" "Normal 0"
+  # A10: a generated entry carries the app's _NET_WM_ICON: a 64 px image of a known colour becomes the
+  # entry's Icon=, an existing PNG whose pixels decode to that colour, and GLib (GNOME Shell's desktop entry
+  # parser) reports that same icon for the entry (what the dash and Alt+Tab show)
+  X iconwin iconprobe 600 450 200 100 64 0x12 0x34 0x56 >"$OUT/iconprobe.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 5
+  IE=$HOME/.local/share/applications/xwlbridge/iconprobe.desktop
+  check "a generated entry for a window with _NET_WM_ICON has an absolute Icon=" \
+    "$([ -f "$IE" ] && sed -n 's/^Icon=\(.*\)$/\1/p' "$IE" | grep -c '^/')" 1
+  ICON=$(sed -n 's/^Icon=//p' "$IE" | head -1)
+  check "... a 64x64 PNG that exists" "$(basename "$(dirname "$(dirname "$ICON")")"),$([ -f "$ICON" ] && echo exists)" "64x64,exists"
+  ICONCOL=$(env -u WAYLAND_DISPLAY python3 -c '
+import struct, sys, zlib
+d = open(sys.argv[1], "rb").read()
+at, idat = 8, b""
+while at < len(d):
+    n = struct.unpack(">I", d[at:at+4])[0]
+    if d[at+4:at+8] == b"IDAT": idat += d[at+8:at+8+n]
+    at += 12 + n
+p = zlib.decompress(idat)[1:5]
+print("%02x%02x%02x%02x" % (p[3], p[0], p[1], p[2]))
+' "$ICON")
+  check "... whose pixels decode to the window's colour" "$ICONCOL" ff123456
+  ICONINFO=$(env -u WAYLAND_DISPLAY python3 -c '
+import gi, sys
+gi.require_version("Gio", "2.0")
+from gi.repository import Gio
+info = Gio.DesktopAppInfo.new_from_filename(sys.argv[1])
+icon = info.get_icon() if info else None
+print(icon.to_string() if icon else "")
+' "$IE")
+  check "... and GLib reports that icon for the generated entry" "$ICONINFO" "$ICON"
+  # GNOME Shell's WindowTracker resolver caches its application list; a headless shell whose app cache was filled
+  # before the bridge wrote this entry reports no app (as it does for any .desktop file added after its startup),
+  # so an empty value is not a failure; when the shell does know the app, it must be this entry's own icon
+  APPICON=$(desk iconprobe icon)
+  check "... and the shell's app for the window reports that icon when it knows the entry" \
+    "$([ -z "$APPICON" ] || [ "$APPICON" = "$ICON" ] && echo ok)" ok
   # E11: _NET_WM_WINDOW_OPACITY shows on the desktop as on GNOME's own Xwayland (mutter's 8-bit value)
   X setopacity $L $((0x7fffffff)); sleep 1
   check "xlogo's _NET_WM_WINDOW_OPACITY 0x7fffffff: the desktop shows it at 127" "$(desk xlogo opacity)" 127

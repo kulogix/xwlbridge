@@ -1499,6 +1499,8 @@ struct Atoms {
     wm_delete_window: u32,
     wm_take_focus: u32,
     net_wm_name: u32,
+    /// `_NET_WM_ICON`: a generated entry's own icon (A10).
+    net_wm_icon: u32,
     net_wm_window_type: u32,
     group_types: [u32; GROUP_TYPES.len()],
     group_normal: u32,
@@ -2785,6 +2787,21 @@ struct ActivationTarget {
     surface: wl_surface::WlSurface,
 }
 
+/// How long a generated entry's icon is trusted before `_NET_WM_ICON` is
+/// read again (Electron and Chromium rewrite it for badge counts).
+const GENERATED_ICON_RECHECK: Duration = Duration::from_secs(60);
+
+/// A generated entry's icon, as the bridge last wrote it.
+struct DesktopIcon {
+    /// [`identity::NetWmIcon::hash`] of the pixels, or None when the window
+    /// had no icon.
+    hash: Option<u64>,
+    /// The PNG [`identity::write_icon`] wrote, when there is one.
+    path: Option<PathBuf>,
+    /// When the icon was last read (a minute passes before the next read).
+    checked: Instant,
+}
+
 struct State {
     x: RustConnection,
     root: Window,
@@ -2885,6 +2902,10 @@ struct State {
     /// App ids to send again at a deadline: GNOME Shell rescans its app
     /// directories asynchronously.
     desktop_resends: Vec<(Window, String, Instant)>,
+    /// The icon of each generated entry (by the entry's file name stem), as
+    /// last read from `_NET_WM_ICON`, and when it was last checked: an icon
+    /// is reread at most once a minute.
+    desktop_icons: HashMap<String, DesktopIcon>,
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
@@ -3215,6 +3236,7 @@ fn new_state(
         wm_delete_window: atom(b"WM_DELETE_WINDOW")?,
         wm_take_focus: atom(b"WM_TAKE_FOCUS")?,
         net_wm_name: atom(b"_NET_WM_NAME")?,
+        net_wm_icon: atom(b"_NET_WM_ICON")?,
         net_wm_window_type: atom(b"_NET_WM_WINDOW_TYPE")?,
         group_types: [
             atom(b"_NET_WM_WINDOW_TYPE_UTILITY")?,
@@ -3389,6 +3411,7 @@ fn new_state(
         desktop_files_dir: None,
         desktop_files_not_ours: HashSet::new(),
         desktop_resends: Vec::new(),
+        desktop_icons: HashMap::new(),
         adopted_damage: HashMap::new(),
         paint_stats: PaintStats::default(),
         #[cfg(test)]
@@ -7388,18 +7411,144 @@ impl State {
     /// `~/.local/share`). Tests may point [`State::desktop_files_dir`] at a
     /// temporary directory.
     fn generated_desktop_dir(&self) -> Option<PathBuf> {
+        Some(
+            self.generated_data_home()?
+                .join("applications")
+                .join("xwlbridge"),
+        )
+    }
+
+    /// Where generated entries and their icons live:
+    /// `$XDG_DATA_HOME` (default `~/.local/share`). With a test's
+    /// [`State::desktop_files_dir`] the data home is two directories above it
+    /// (`<data>/applications/xwlbridge`).
+    fn generated_data_home(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.desktop_files_dir {
-            return Some(dir.clone());
+            return dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| p.to_path_buf());
         }
-        let data_home = std::env::var_os("XDG_DATA_HOME")
+        std::env::var_os("XDG_DATA_HOME")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
                 std::env::var_os("HOME")
                     .filter(|s| !s.is_empty())
                     .map(|h| PathBuf::from(h).join(".local/share"))
-            })?;
-        Some(data_home.join("applications").join("xwlbridge"))
+            })
+    }
+
+    /// `_NET_WM_ICON`'s words, when the window has the property (at most
+    /// [`identity::ICON_PROPERTY_WORDS`] of them).
+    fn read_net_wm_icon(&self, w: Window) -> Option<Vec<u32>> {
+        let reply = self
+            .x
+            .get_property(
+                false,
+                w,
+                self.atoms.net_wm_icon,
+                AtomEnum::CARDINAL,
+                0,
+                identity::ICON_PROPERTY_WORDS as u32,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        if reply.format != 32 || reply.type_ != u32::from(AtomEnum::CARDINAL) {
+            return None;
+        }
+        let words: Vec<u32> = reply.value32()?.collect();
+        (!words.is_empty()).then_some(words)
+    }
+
+    /// The icon of `w`, or of its client leader when `w` has none, as the
+    /// image closest to 256 px.
+    fn window_icon(&self, w: Window) -> Option<identity::NetWmIcon> {
+        let words = self
+            .read_net_wm_icon(w)
+            .or_else(|| self.client_leader(w).and_then(|l| self.read_net_wm_icon(l)))?;
+        let icons = identity::parse_net_wm_icon(&words);
+        identity::pick_net_wm_icon(&icons).cloned()
+    }
+
+    /// The entry's icon PNG for the window's current `_NET_WM_ICON`, writing
+    /// it when needed. An icon is read at most once a minute per entry; a
+    /// changed picture is a new file and the old one goes.
+    fn generated_icon(&mut self, w: Window, name: &str) -> Option<PathBuf> {
+        let now = Instant::now();
+        if let Some(state) = self.desktop_icons.get(name)
+            && state.hash.is_some()
+            && now.saturating_duration_since(state.checked) < GENERATED_ICON_RECHECK
+        {
+            return state.path.clone();
+        }
+        let Some(data_home) = self.generated_data_home() else {
+            return self.desktop_icons.get(name).and_then(|s| s.path.clone());
+        };
+        let old = self.desktop_icons.get(name).and_then(|s| s.path.clone());
+        let (hash, path) = match self.window_icon(w) {
+            Some(icon) => {
+                let hash = icon.hash();
+                if let Some(state) = self.desktop_icons.get(name)
+                    && state.hash == Some(hash)
+                {
+                    let path = state.path.clone();
+                    self.desktop_icons.get_mut(name).unwrap().checked = now;
+                    return path;
+                }
+                match identity::write_icon(&data_home, name, &icon) {
+                    Ok(path) => (Some(hash), Some(path)),
+                    Err(e) => {
+                        crate::warning!("-showwindows: can't write the icon for {name}: {e}");
+                        return old;
+                    }
+                }
+            }
+            None => (None, None),
+        };
+        let previous = self.desktop_icons.insert(
+            name.to_owned(),
+            DesktopIcon {
+                hash,
+                path: path.clone(),
+                checked: now,
+            },
+        );
+        if let Some(previous) = previous.and_then(|s| s.path)
+            && Some(&previous) != path.as_ref()
+        {
+            identity::remove_icon(&previous);
+        }
+        path
+    }
+
+    /// `_NET_WM_ICON` changed on `w`: refresh the generated entry of the app
+    /// it belongs to (the shown window with this client leader for a leader's
+    /// property), at most once a minute by [`State::generated_icon`].
+    fn refresh_generated_icon(&mut self, w: Window) {
+        if !self.desktop_files || self.screen_mode() || w == self.root {
+            return;
+        }
+        let (instance, class) = self.wm_class(w);
+        let app_id = identity::app_id(self.desktop_index(), &instance, &class);
+        if app_id.is_empty() || app_id == SCREEN_APP_ID {
+            return;
+        }
+        let Some(name) = identity::generated_file_name(&app_id) else {
+            return;
+        };
+        let Some(dir) = self.generated_desktop_dir() else {
+            return;
+        };
+        // only an app the bridge already wrote an entry for: an installed
+        // entry's app needs no generated icon
+        let generated = std::fs::read(dir.join(format!("{name}.desktop")))
+            .is_ok_and(|contents| identity::is_generated(&String::from_utf8_lossy(&contents)));
+        if !generated {
+            return;
+        }
+        self.ensure_generated_desktop(w, &app_id, &class);
     }
 
     /// The first `/proc/<pid>/cmdline` field of `w`'s X client, through
@@ -7440,7 +7589,14 @@ impl State {
             .unwrap_or_else(|| "xwlbridge".to_owned());
         let argv0 = self.client_argv0(w);
         let shown_name = if class.is_empty() { app_id } else { class };
-        let contents = identity::generated_entry(app_id, shown_name, &exec_bin, argv0.as_deref());
+        let icon = self.generated_icon(w, &name);
+        let contents = identity::generated_entry(
+            app_id,
+            shown_name,
+            &exec_bin,
+            argv0.as_deref(),
+            icon.as_deref(),
+        );
         let path = dir.join(format!("{name}.desktop"));
         match identity::write_generated(&path, &contents) {
             Ok(identity::WriteOutcome::Created | identity::WriteOutcome::Rewritten) => {

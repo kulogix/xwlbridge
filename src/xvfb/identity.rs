@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use super::pngout;
+
 /// A file larger than this is not a desktop entry the bridge reads (GLib
 /// itself has no such limit; a real `.desktop` is a few KiB).
 const MAX_FILE: u64 = 256 * 1024;
@@ -306,15 +308,181 @@ pub fn generated_file_name(app_id: &str) -> Option<String> {
 /// well inside GLib's limits.
 const MAX_GENERATED_NAME: usize = 200;
 
+/// The largest side of a `_NET_WM_ICON` image the bridge accepts (a larger
+/// one is refused rather than written out).
+const MAX_ICON_SIDE: u32 = 1024;
+
+/// How many words of `_NET_WM_ICON` the bridge reads at most (a 1024 by 1024
+/// image's two header words plus its pixels).
+pub const ICON_PROPERTY_WORDS: usize = 1024 * 1024 + 2;
+
+/// One image from a window's `_NET_WM_ICON`: its size and its pixels in the
+/// property's ARGB32 order (straight, not premultiplied; rows top to bottom).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetWmIcon {
+    pub width: u32,
+    pub height: u32,
+    pub argb: Vec<u32>,
+}
+
+impl NetWmIcon {
+    /// The side the icon's directory names: the larger of width and height.
+    pub fn side(&self) -> u32 {
+        self.width.max(self.height)
+    }
+
+    /// The pixels as RGBA8 rows, the PNG writer's input.
+    pub fn rgba(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.argb.len() * 4);
+        for &p in &self.argb {
+            out.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, p as u8, (p >> 24) as u8]);
+        }
+        out
+    }
+
+    /// A stable hash of the RGBA bytes (FNV-1a 64): the PNG's name changes
+    /// with every pixel, so GNOME's icon cache cannot show a stale picture.
+    pub fn hash(&self) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for b in self.rgba() {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+
+    /// The first eight hex digits of [`NetWmIcon::hash`].
+    pub fn hash8(&self) -> String {
+        format!("{:016x}", self.hash())[..8].to_owned()
+    }
+}
+
+/// Parses a `_NET_WM_ICON` property (`CARDINAL[]`: width, height, then
+/// width*height ARGB32 pixels, repeated) defensively: it stops at truncated
+/// data, skips zero-sized images and refuses one over [`MAX_ICON_SIDE`].
+pub fn parse_net_wm_icon(words: &[u32]) -> Vec<NetWmIcon> {
+    let mut icons = Vec::new();
+    let mut at = 0usize;
+    while at + 2 <= words.len() {
+        let (width, height) = (words[at], words[at + 1]);
+        if width == 0 || height == 0 {
+            at += 2;
+            continue;
+        }
+        if width > MAX_ICON_SIDE || height > MAX_ICON_SIDE {
+            break;
+        }
+        let Some(count) = (width as usize).checked_mul(height as usize) else {
+            break;
+        };
+        let Some(next) = at.checked_add(2).and_then(|n| n.checked_add(count)) else {
+            break;
+        };
+        if next > words.len() {
+            break;
+        }
+        icons.push(NetWmIcon {
+            width,
+            height,
+            argb: words[at + 2..next].to_vec(),
+        });
+        at = next;
+    }
+    icons
+}
+
+/// The image closest to 256 px by its larger side (ties: the larger), so a
+/// 256 px icon wins over a 16, 48 or 512 px one. With no image, none.
+pub fn pick_net_wm_icon(icons: &[NetWmIcon]) -> Option<&NetWmIcon> {
+    icons.iter().min_by_key(|icon| {
+        (
+            icon.side().abs_diff(256),
+            std::cmp::Reverse(icon.side()),
+            std::cmp::Reverse(icon.width as u64 * icon.height as u64),
+        )
+    })
+}
+
+/// Writes `icon` as a PNG below `data_home/icons/hicolor/<side>x<side>/apps/`
+/// and returns its absolute path. The name carries the hash of the pixels, so
+/// a new picture is a new file; an existing file with the same name is the
+/// same picture and is kept.
+pub fn write_icon(data_home: &Path, id: &str, icon: &NetWmIcon) -> io::Result<PathBuf> {
+    let side = icon.side();
+    let dir = data_home
+        .join("icons")
+        .join("hicolor")
+        .join(format!("{side}x{side}"))
+        .join("apps");
+    let path = dir.join(format!("xwlbridge-{id}-{}.png", icon.hash8()));
+    if path.is_file() {
+        return Ok(path);
+    }
+    let png = pngout::encode_rgba(icon.width, icon.height, &icon.rgba());
+    write_atomic(&path, &png)?;
+    Ok(path)
+}
+
+/// Removes a PNG [`write_icon`] wrote, and nothing else: only an absolute
+/// `xwlbridge-*.png` directly below a `hicolor/<size>x<size>/apps` directory.
+pub fn remove_icon(path: &Path) {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Some(apps) = path.parent() else { return };
+    let Some(size) = apps.parent() else { return };
+    let Some(hicolor) = size.parent() else { return };
+    let Some(icons) = hicolor.parent() else {
+        return;
+    };
+    if !path.is_absolute()
+        || !name.starts_with("xwlbridge-")
+        || !name.ends_with(".png")
+        || apps.file_name().is_none_or(|d| d != "apps")
+        || hicolor.file_name().is_none_or(|d| d != "hicolor")
+        || icons.file_name().is_none_or(|d| d != "icons")
+    {
+        return;
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// A generated entry's `Icon=` value, when it names a file.
+fn generated_icon(contents: &str) -> Option<PathBuf> {
+    let mut in_desktop_entry = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if in_desktop_entry && let Some(value) = line.strip_prefix("Icon=") {
+            let path = PathBuf::from(unescape_key_value(value));
+            return path.is_absolute().then_some(path);
+        }
+    }
+    None
+}
+
 /// A hidden entry for an X app that no installed `.desktop` entry matches, so
 /// GNOME Shell gives it its own dash icon and Alt+Tab group: `StartupWMClass`
 /// is the app id the bridge sends, and `Exec` runs the bridge's `run` command
-/// with the app's argv[0].
-pub fn generated_entry(app_id: &str, name: &str, exec_bin: &str, argv0: Option<&str>) -> String {
+/// with the app's argv[0]. `icon` is the absolute PNG path from
+/// [`write_icon`], or none for the generic icon.
+pub fn generated_entry(
+    app_id: &str,
+    name: &str,
+    exec_bin: &str,
+    argv0: Option<&str>,
+    icon: Option<&Path>,
+) -> String {
     let name = key_value(&clean(name));
     let app_id = key_value(&clean(app_id));
+    let icon = icon
+        .map(|p| format!("Icon={}\n", key_value(&p.to_string_lossy())))
+        .unwrap_or_default();
     let mut entry = format!(
-        "[Desktop Entry]\nType=Application\nName={name}\nNoDisplay=true\nStartupWMClass={app_id}\nStartupNotify=true\nX-Xwlbridge-Generated=true\n"
+        "[Desktop Entry]\nType=Application\nName={name}\nNoDisplay=true\nStartupWMClass={app_id}\nStartupNotify=true\n{icon}X-Xwlbridge-Generated=true\n"
     );
     match argv0 {
         Some(argv0) => {
@@ -370,11 +538,11 @@ pub fn write_generated(path: &Path, contents: &str) -> io::Result<WriteOutcome> 
             if existing == contents {
                 return Ok(WriteOutcome::Unchanged);
             }
-            write_atomic(path, contents)?;
+            write_atomic(path, contents.as_bytes())?;
             Ok(WriteOutcome::Rewritten)
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write_atomic(path, contents)?;
+            write_atomic(path, contents.as_bytes())?;
             Ok(WriteOutcome::Created)
         }
         Err(e) => Err(e),
@@ -441,6 +609,9 @@ pub fn clean_generated(dir: &Path) -> io::Result<usize> {
             };
         if remove && fs::remove_file(&path).is_ok() {
             removed += 1;
+            if let Some(icon) = generated_icon(&contents) {
+                remove_icon(&icon);
+            }
         }
     }
     if removed > 0 {
@@ -578,7 +749,7 @@ fn program_exists(program: &str) -> bool {
     })
 }
 
-fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -600,9 +771,7 @@ fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
             .open(&tmp)
         {
             Ok(mut file) => {
-                let result = file
-                    .write_all(contents.as_bytes())
-                    .and_then(|()| file.sync_all());
+                let result = file.write_all(contents).and_then(|()| file.sync_all());
                 drop(file);
                 if let Err(e) = result {
                     let _ = fs::remove_file(&tmp);
@@ -1003,7 +1172,7 @@ mod tests {
 
     #[test]
     fn generated_entries_parse_and_quote_like_desktop_files() {
-        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None);
+        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, None);
         let parsed = DesktopEntry::parse(&entry);
         assert!(parsed.is_application());
         assert!(parsed.no_display);
@@ -1016,6 +1185,7 @@ mod tests {
             "My App\\Name",
             "/opt/x wlbridge",
             Some("a b\"$%\\c"),
+            None,
         );
         let parsed = DesktopEntry::parse(&entry);
         assert!(parsed.is_application());
@@ -1027,7 +1197,7 @@ mod tests {
         );
         assert!(is_generated(&entry));
 
-        let entry = generated_entry("foo", "Foo\nName", "/bin/xwlbridge", Some("/bin/foo"));
+        let entry = generated_entry("foo", "Foo\nName", "/bin/xwlbridge", Some("/bin/foo"), None);
         assert!(entry.contains("Name=Foo Name\n"), "{entry}");
     }
 
@@ -1037,7 +1207,13 @@ mod tests {
         let apps = temp.applications("apps");
         let dir = apps.join("xwlbridge");
         let path = dir.join("foo.desktop");
-        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", Some("/usr/bin/foo"));
+        let entry = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
         assert_eq!(
             write_generated(&path, &entry).unwrap(),
             WriteOutcome::Created
@@ -1055,14 +1231,20 @@ mod tests {
         let path = dir.join("foo.desktop");
         let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\n";
         fs::write(&path, foreign).unwrap();
-        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", Some("/usr/bin/foo"));
+        let entry = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
         assert_eq!(
             write_generated(&path, &entry).unwrap(),
             WriteOutcome::NotOurs
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), foreign);
 
-        let ours = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None);
+        let ours = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, None);
         assert_eq!(
             write_generated(&path, &ours).unwrap(),
             WriteOutcome::NotOurs
@@ -1079,7 +1261,13 @@ mod tests {
         );
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
 
-        let changed = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", Some("/usr/bin/foo"));
+        let changed = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
         assert_eq!(
             write_generated(&path, &changed).unwrap(),
             WriteOutcome::Rewritten
@@ -1091,7 +1279,7 @@ mod tests {
         let dir = temp.path.join("applications/xwlbridge");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
-        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", argv0);
+        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", argv0, None);
         fs::write(&path, entry).unwrap();
         (dir, path)
     }
@@ -1152,7 +1340,13 @@ mod tests {
         let target = temp.path.join("outside.desktop");
         fs::write(
             &target,
-            generated_entry("foo", "Foo", "/usr/bin/xwlbridge", Some("/nonexistent/app")),
+            generated_entry(
+                "foo",
+                "Foo",
+                "/usr/bin/xwlbridge",
+                Some("/nonexistent/app"),
+                None,
+            ),
         )
         .unwrap();
         let link = dir.join("link.desktop");
@@ -1176,12 +1370,141 @@ mod tests {
 
     #[test]
     fn generated_exec_argv_reads_back_all_of_generated_entry() {
-        let entry = generated_entry("app.id", "My App", "/opt/x wlbridge", Some("a b\"$%\\c"));
+        let entry = generated_entry(
+            "app.id",
+            "My App",
+            "/opt/x wlbridge",
+            Some("a b\"$%\\c"),
+            None,
+        );
         assert!(matches!(
             generated_exec(&entry),
             GeneratedExec::Program(ref p) if p == "a b\"$%\\c"
         ));
-        let noexec = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None);
+        let noexec = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, None);
         assert!(matches!(generated_exec(&noexec), GeneratedExec::NoExec));
+    }
+    fn icon_words(sizes: &[(u32, u32, u32)]) -> Vec<u32> {
+        let mut words = Vec::new();
+        for &(w, h, argb) in sizes {
+            words.push(w);
+            words.push(h);
+            words.extend(std::iter::repeat_n(argb, (w * h) as usize));
+        }
+        words
+    }
+
+    fn a_red_icon(side: u32) -> NetWmIcon {
+        NetWmIcon {
+            width: side,
+            height: side,
+            argb: vec![0xffff_0000; (side * side) as usize],
+        }
+    }
+
+    #[test]
+    fn one_net_wm_icon_image_is_parsed() {
+        let icons = parse_net_wm_icon(&icon_words(&[(2, 1, 0x8012_3456)]));
+        assert_eq!(icons.len(), 1);
+        assert_eq!((icons[0].width, icons[0].height), (2, 1));
+        assert_eq!(icons[0].argb, [0x8012_3456, 0x8012_3456]);
+        assert_eq!(
+            icons[0].rgba(),
+            [0x12, 0x34, 0x56, 0x80, 0x12, 0x34, 0x56, 0x80]
+        );
+    }
+
+    #[test]
+    fn the_net_wm_icon_closest_to_256_wins() {
+        let icons = parse_net_wm_icon(&icon_words(&[
+            (16, 16, 1),
+            (48, 48, 2),
+            (256, 256, 3),
+            (512, 512, 4),
+        ]));
+        assert_eq!(pick_net_wm_icon(&icons).unwrap().width, 256);
+        let icons = parse_net_wm_icon(&icon_words(&[(16, 16, 1), (32, 32, 2), (128, 128, 3)]));
+        assert_eq!(pick_net_wm_icon(&icons).unwrap().width, 128);
+        let icons = parse_net_wm_icon(&icon_words(&[(16, 16, 1), (256, 128, 2), (256, 256, 3)]));
+        assert_eq!(
+            pick_net_wm_icon(&icons).unwrap().height,
+            256,
+            "the larger on a tie"
+        );
+    }
+
+    #[test]
+    fn truncated_net_wm_icon_data_stops_at_the_last_whole_image() {
+        let mut words = icon_words(&[(2, 2, 1)]);
+        words.extend_from_slice(&[2, 2, 2, 2, 2]);
+        let icons = parse_net_wm_icon(&words);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].width, 2);
+        assert!(parse_net_wm_icon(&[2, 2, 7]).is_empty());
+        assert!(parse_net_wm_icon(&[]).is_empty());
+    }
+
+    #[test]
+    fn zero_sized_and_oversized_net_wm_icons_are_skipped() {
+        let mut words = vec![0, 0];
+        words.extend(icon_words(&[(1, 1, 9)]));
+        let icons = parse_net_wm_icon(&words);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].argb, [9]);
+
+        let mut words = icon_words(&[(2, 2, 1)]);
+        words.extend_from_slice(&[2048, 2048]);
+        words.extend(std::iter::repeat_n(0, 2048 * 2048));
+        let icons = parse_net_wm_icon(&words);
+        assert_eq!(icons.len(), 1, "the 2048 px image is refused");
+    }
+
+    #[test]
+    fn a_written_icon_is_a_hashed_png_and_the_entry_names_it_absolutely() {
+        let temp = TempDir::new();
+        let icon = a_red_icon(4);
+        let path = write_icon(&temp.path, "foo", &icon).unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("xwlbridge-foo-{}.png", icon.hash8())
+        );
+        assert!(path.starts_with(temp.path.join("icons/hicolor/4x4/apps")));
+        assert!(path.is_file());
+        assert_eq!(
+            &fs::read(&path).unwrap()[..8],
+            [0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
+
+        let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, Some(&path));
+        assert!(
+            entry.contains(&format!("Icon={}\n", path.display())),
+            "{entry}"
+        );
+        assert_eq!(generated_icon(&entry).as_deref(), Some(path.as_path()));
+        let plain = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, None);
+        assert!(!plain.contains("Icon="), "{plain}");
+    }
+
+    #[test]
+    fn clean_generated_removes_the_entrys_icon_and_no_other_png() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        let dir = apps.join("xwlbridge");
+        let icon = a_red_icon(3);
+        let png = write_icon(&temp.path, "foo", &icon).unwrap();
+        let foreign = png.parent().unwrap().join("xwlbridge-other.png");
+        fs::write(&foreign, b"not ours").unwrap();
+        let other = png.parent().unwrap().join("other.png");
+        fs::write(&other, b"not ours either").unwrap();
+        let path = dir.join("foo.desktop");
+        let entry = generated_entry("foo", "Foo", "/bin/sh", None, Some(&png));
+        write_generated(&path, &entry).unwrap();
+        make_stale(&path);
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(!path.exists());
+        assert!(!png.exists(), "the generated entry's PNG goes too");
+        assert!(foreign.exists(), "another bridge PNG is not touched");
+        assert!(other.exists(), "another app's PNG is not touched");
     }
 }

@@ -6535,6 +6535,126 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_entry_carries_the_net_wm_icon_and_updates_once_a_minute() {
+        let mut bed = bed!(true, []);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-icon-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        bed.state.desktop_files = true;
+        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"unmatched\0Unmatched\0",
+            )
+            .unwrap();
+        let icon_atom = bed
+            .client
+            .intern_atom(false, b"_NET_WM_ICON")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let set_icon = |bed: &Bed, argb: u32| {
+            let mut words = vec![64, 64];
+            words.extend(std::iter::repeat_n(argb, 64 * 64));
+            bed.client
+                .change_property32(PropMode::REPLACE, id, icon_atom, AtomEnum::CARDINAL, &words)
+                .unwrap();
+        };
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        // the entry is written at map; the icon arrives after (a Chromium or
+        // Electron window sets _NET_WM_ICON once it has drawn)
+        set_icon(&bed, 0xffff_0000);
+        bed.settle();
+
+        let path = apps.join("xwlbridge/Unmatched.desktop");
+        let icon_of = || {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Icon=").map(PathBuf::from))
+                .expect("Icon= in the generated entry")
+        };
+        let first = icon_of();
+        assert!(first.is_absolute(), "{}", first.display());
+        assert!(first.is_file(), "{}", first.display());
+        assert_eq!(
+            first
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .file_name()
+                .unwrap(),
+            "64x64",
+            "{}",
+            first.display()
+        );
+        assert!(
+            first
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("xwlbridge-Unmatched-")
+        );
+
+        // different pixels within a minute: the entry keeps its icon and file
+        set_icon(&bed, 0xffff_00ff);
+        bed.settle();
+        assert_eq!(icon_of(), first);
+        assert!(first.exists());
+
+        // after a minute the icon is read again: new file, Icon= updated, old gone
+        let name = crate::xvfb::identity::generated_file_name("Unmatched").unwrap();
+        bed.state.desktop_icons.get_mut(&name).unwrap().checked =
+            Instant::now() - Duration::from_secs(61);
+        set_icon(&bed, 0xff00_ff00);
+        bed.settle();
+        let second = icon_of();
+        assert_ne!(second, first);
+        assert!(second.is_file(), "{}", second.display());
+        assert!(!first.exists(), "the old PNG goes: {}", first.display());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn nodesktopfiles_writes_no_entry() {
         let mut bed = bed!(true, []);
         let nanos = std::time::SystemTime::now()

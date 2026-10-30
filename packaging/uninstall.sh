@@ -111,6 +111,12 @@ if [ -d "$DESKTOP_DIR" ] && [ ! -L "$DESKTOP_DIR" ]; then
   for f in "$DESKTOP_DIR"/*.desktop; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     grep -qxF 'X-Xwlbridge-Generated=true' "$f" || continue
+    # the icon the entry names, only a bridge-written PNG under hicolor/*/apps
+    icon=$(sed -n 's/^Icon=//p' "$f" | head -1)
+    case $icon in
+      */icons/hicolor/*/apps/xwlbridge-*.png)
+        [ -f "$icon" ] && [ ! -L "$icon" ] && rm -f -- "$icon" ;;
+    esac
     rm -f -- "$f" && DESKTOP_N=$((DESKTOP_N + 1))
   done
   [ $DESKTOP_N -gt 0 ] && rmdir -- "$DESKTOP_DIR" 2>/dev/null
