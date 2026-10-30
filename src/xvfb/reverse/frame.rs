@@ -1870,6 +1870,7 @@ impl State {
                 b.height
             );
             if s.iconic
+                && !s.initial_minimized
                 && let Role::Toplevel(t) = &s.role
             {
                 // it asked to start iconic: minimised (review F2)

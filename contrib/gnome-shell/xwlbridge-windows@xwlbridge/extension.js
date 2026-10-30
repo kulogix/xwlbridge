@@ -74,7 +74,8 @@ const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 const BELOW_LOWERS_PER_SECOND = 4; // the loop guard: lowers of a below window per second
 
 const FEATURES = [
-    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'activate', 'focus', 'raise', 'restack',
+    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'initial-restore',
+    'initial-minimized', 'activate', 'focus', 'raise', 'restack',
     'above', 'below', 'demands-attention', 'map-focus', 'no-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
@@ -227,6 +228,18 @@ function variantBool(v) {
     if (v instanceof GLib.Variant)
         return v.get_type_string() === 'b' ? v.get_boolean() : null;
     return typeof v === 'boolean' ? v : null;
+}
+
+// An a{sv} '(iiii)' rectangle: desktop logical x, y, width, height (V26).
+function variantRect(v) {
+    if (!(v instanceof GLib.Variant) || v.get_type_string() !== '(iiii)')
+        return null;
+    const [x, y, w, h] = v.deep_unpack();
+    if (![x, y, w, h].every(Number.isInteger) ||
+        Math.abs(x) > COORD_LIMIT || Math.abs(y) > COORD_LIMIT ||
+        w <= 0 || h <= 0 || w > SIZE_LIMIT || h > SIZE_LIMIT)
+        return null;
+    return {x, y, width: w, height: h};
 }
 
 // An a{sv} unsigned integer, as variantBool reads a boolean.
@@ -408,7 +421,9 @@ export default class XwlbridgeWindows extends Extension {
         const pid = win.get_pid();
         if (!(pid > 0))
             return;
-        const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0};
+        const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0,
+            initialMinimized: false, restoreWarned: false, restoreRect: null, restorePending: false,
+            wasMaximized: false, restoreAfterPlacement: false, restoreTries: 0};
         entry.tracked = tracked;
         const dirty = () => this._markDirty(win);
         for (const signal of ['position-changed', 'size-changed', 'workspace-changed',
@@ -418,6 +433,12 @@ export default class XwlbridgeWindows extends Extension {
         // a window minimised (or restored) hides (or shows) its transient children too: report every tracked
         // window's HIDDEN/VISIBLE bits, as mutter's showing_on_its_workspace follows an ancestor
         tracked.ids.push(win.connect('notify::minimized', () => this._markAllDirty()));
+        // V26: if mutter's saved rectangle could not be set before it maximised (no public call does),
+        // place the window at restore_rect as it unmaximises, before the restored frame is shown
+        tracked.ids.push(win.connect('notify::maximized-horizontally', () => this._firstRestore(win, tracked)));
+        tracked.ids.push(win.connect('notify::maximized-vertically', () => this._firstRestore(win, tracked)));
+        tracked.ids.push(win.connect('position-changed', () => this._restoreStep(win, tracked)));
+        tracked.ids.push(win.connect('size-changed', () => this._restoreStep(win, tracked)));
         // a map/minimise/unminimise animation ends with the actor's effects-completed: the actor was
         // redirected for it, so the opacity it had when the effect started can be stale; reapply it
         const actor = win.get_compositor_private();
@@ -441,6 +462,10 @@ export default class XwlbridgeWindows extends Extension {
             // mutter's placement; measured on GNOME 50.1).
             if (!tracked.shown) {
                 tracked.shown = true;
+                // V26: a window asked to start minimised must not paint a frame. If minimising it at
+                // track time (before its map) was refused, this is the last point before its first frame.
+                if (tracked.initialMinimized && !win.minimized)
+                    win.minimize();
                 this._applyPending(win, tracked);
                 this._applyMapFocus(win, tracked);
             }
@@ -697,12 +722,19 @@ export default class XwlbridgeWindows extends Extension {
             const noInput = variantBool(state.no_input);
             if (noInput !== null)
                 parsed.no_input = noInput;
+            const restoreRect = variantRect(state.restore_rect);
+            if (restoreRect !== null)
+                parsed.restore_rect = restoreRect;
+            const minimized = variantBool(state.minimized);
+            if (minimized !== null)
+                parsed.minimized = minimized;
         }
         // unknown keys (later tasks add more) and wrong-typed values are
         // ignored: no error, and nothing to apply for them
         if (parsed.above === undefined && parsed.attention === undefined &&
             parsed.type === undefined && parsed.skip_taskbar === undefined &&
-            parsed.user_time === undefined && parsed.no_input === undefined)
+            parsed.user_time === undefined && parsed.no_input === undefined &&
+            parsed.restore_rect === undefined && parsed.minimized === undefined)
             return null;
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
@@ -983,6 +1015,68 @@ export default class XwlbridgeWindows extends Extension {
             else
                 win.show_in_window_list();
         }
+        if (state.restore_rect !== undefined) {
+            // The rectangle the first unmaximise restores to. Placing an unmapped window here is
+            // deferred by mutter until after the bridge's own set_maximized, where it can cancel the
+            // maximise (it did, for a fullscreen map); the first-unmaximise handlers below place it
+            // instead, when mutter has finished unmaximising. A window already shown and maximised
+            // when the key arrives keeps that fallback too, and is told once.
+            if (tracked) {
+                tracked.restoreRect = state.restore_rect;
+                tracked.restorePending = true;
+                // already maximised when the key arrives: its first unmaximise still places it
+                if (isMaximized(win))
+                    tracked.wasMaximized = true;
+                if (tracked.shown && (isMaximized(win) || win.is_fullscreen()) && !tracked.restoreWarned) {
+                    tracked.restoreWarned = true;
+                    console.warn(`${this.uuid}: ${tracked.tag} was already maximised: its saved rectangle is set on its first unmaximise`);
+                }
+            }
+        }
+        if (state.minimized === true) {
+            // V26: at track time the window is not mapped yet, so this is before its first frame; if
+            // mutter refuses it for an unmapped window, the 'shown' handler asks again before the paint.
+            if (tracked)
+                tracked.initialMinimized = true;
+            win.minimize();
+        }
+    }
+
+    _firstRestore(win, tracked) {
+        if (isMaximized(win)) {
+            tracked.wasMaximized = true;
+            return;
+        }
+        if (!tracked.shown || !tracked.restorePending || !tracked.wasMaximized || win.is_fullscreen() ||
+            win.maximized_horizontally || win.maximized_vertically)
+            return;
+        tracked.restorePending = false;
+        tracked.restoreAfterPlacement = true;
+        tracked.restoreTries = 0;
+        this._restoreStep(win, tracked);
+    }
+
+    // mutter places the unmaximised window after the state change; until that placement has happened the
+    // frame rectangle is still the maximised one, and a move now would be undone. Each position/size change
+    // retries until the frame is at restore_rect, then stops.
+    _restoreStep(win, tracked) {
+        if (!tracked.restoreAfterPlacement || isMaximized(win) || win.is_fullscreen())
+            return;
+        const rect = tracked.restoreRect;
+        if (!rect) {
+            tracked.restoreAfterPlacement = false;
+            return;
+        }
+        const r = win.get_frame_rect();
+        if (r.x === rect.x && r.y === rect.y && r.width === rect.width && r.height === rect.height) {
+            tracked.restoreAfterPlacement = false;
+            return;
+        }
+        if (tracked.restoreTries++ >= 8) {
+            tracked.restoreAfterPlacement = false;
+            return;
+        }
+        win.move_resize_frame(false, rect.x, rect.y, rect.width, rect.height);
     }
 
     // E3/W11: mutter has just focused the new toplevel on map. When GNOME's

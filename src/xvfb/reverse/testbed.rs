@@ -205,6 +205,9 @@ pub(super) struct Books {
     pub pointer_grab: Option<(u32, u32)>,
     /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
     pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
+    /// Every `xdg_toplevel.set_minimized` (V26: an iconic map told to
+    /// minimise before its first frame must not get a second one).
+    pub minimizes: Vec<u32>,
     /// Every `xdg_toplevel.set_app_id` in protocol order: (toplevel, app id).
     pub app_ids: Vec<(u32, String)>,
     /// Every keyboard-shortcuts inhibitor made: its number to (surface, seat).
@@ -887,6 +890,7 @@ impl Books {
                     self.show_window_menus
                         .push((id, arg(0), arg(1), arg(2) as i32, arg(3) as i32));
                 }
+                (_, Some(Kind::Toplevel), 13) => self.minimizes.push(id),
                 (_, Some(Kind::Toplevel), op @ 9..=12) => {
                     let t = self.toplevels.get_mut(&id).expect("a toplevel");
                     if !t.committed {
@@ -2198,6 +2202,8 @@ mod tests {
                     skip_taskbar: None,
                     user_time: None,
                     no_input: None,
+                    restore_rect: None,
+                    minimized: None,
                 },
                 Request::SetBelow { xid: w, on: true },
             ],
@@ -2449,8 +2455,181 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             }],
             "one SetInitialState at map, and no SetAbove"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_mapped_maximised_is_told_its_own_rectangle_to_restore_to() {
+        use crate::xvfb::winsync::{Rect, Request};
+
+        // V26, UX-06: mutter saves the rectangle it places a toplevel at
+        // before maximising it. The bridge sends the window's own requested
+        // rectangle with the initial state, so the desktop can place it
+        // there first and the first unmaximise restores to it.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "initial-restore"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((200, 150, 400, 300), false, &[vert, horz]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: Some(Rect::new(200, 150, 400, 300)),
+                minimized: None,
+            }],
+            "the window's own rectangle goes with the initial state"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_initial_restore_a_maximised_map_is_told_no_restore_rectangle() {
+        use crate::xvfb::winsync::Request;
+
+        // V26: an extension without the feature keeps today's behaviour: no
+        // restore_rect key (mutter's placement is the first unmaximise)
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((200, 150, 400, 300), false, &[vert, horz]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: None,
+            }],
+            "no restore_rect without the feature"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_iconic_map_is_minimised_before_its_first_frame_and_not_again_after() {
+        use crate::xvfb::winsync::Request;
+
+        // V26, UX-07: a WM_HINTS IconicState window must not paint a frame.
+        // With `initial-minimized` the initial state asks the desktop to
+        // minimise it before its first show, and E6's after-first-frame
+        // minimise is skipped for it.
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "initial-minimized"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_iconic(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: Some(true),
+            }],
+            "the initial state asks for the pre-map minimise"
+        );
+        // let the first frame be painted: the after-first-frame minimise
+        // must not come
+        redirect(&bed, w);
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.frames = 0;
+            s.first_size = false;
+            s.commit_hold.clear();
+            s.dirty = true;
+        }
+        bed.settle();
+        bed.state.paint(w);
+        bed.settle();
+        assert!(
+            bed.mutter.books().minimizes.is_empty(),
+            "no second minimise after the first frame: {:?}",
+            bed.mutter.books().minimizes
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_initial_minimized_an_iconic_map_is_still_minimised_after_its_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // V26: an extension without the feature keeps E6's behaviour (the
+        // initial state carries no minimized key, the first frame then
+        // minimises)
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        set_wm_hints_iconic(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: None,
+            }],
+            "no minimized key without the feature"
+        );
+        redirect(&bed, w);
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.frames = 0;
+            s.first_size = false;
+            s.commit_hold.clear();
+            s.dirty = true;
+        }
+        bed.settle();
+        bed.state.paint(w);
+        bed.settle();
+        let toplevel = match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        assert_eq!(
+            bed.mutter.books().minimizes,
+            [toplevel],
+            "E6 minimises it after the first frame"
         );
     }
 
@@ -2496,6 +2675,8 @@ mod tests {
                     skip_taskbar: None,
                     user_time: None,
                     no_input: None,
+                    restore_rect: None,
+                    minimized: None,
                 },
             ],
             "UTILITY as type 1, before the first show"
@@ -2525,6 +2706,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             }],
             "NORMAL is 0: no key"
         );
@@ -2559,6 +2742,8 @@ mod tests {
                     skip_taskbar: Some(true),
                     user_time: None,
                     no_input: None,
+                    restore_rect: None,
+                    minimized: None,
                 },
             ],
             "an old extension: no type key, but the type's skip is told"
@@ -2587,6 +2772,8 @@ mod tests {
                 skip_taskbar: Some(true),
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             }]
         );
     }
@@ -2622,6 +2809,8 @@ mod tests {
                     skip_taskbar: Some(true),
                     user_time: None,
                     no_input: None,
+                    restore_rect: None,
+                    minimized: None,
                 },
             ],
             "no WINDOW_TYPE feature, but the type still forces the skip"
@@ -2694,6 +2883,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             }],
             "WM_HINTS urgency is attention at map, and no SetDemandsAttention"
         );
@@ -2705,6 +2896,20 @@ mod tests {
         let prop = bed.atom(b"_NET_WM_USER_TIME");
         bed.client
             .change_property32(PropMode::REPLACE, w, prop, AtomEnum::CARDINAL, &[time])
+            .unwrap();
+    }
+
+    /// Sets `w`'s WM_HINTS initial_state to IconicState (StateHint present).
+    #[cfg(feature = "gnome")]
+    fn set_wm_hints_iconic(bed: &Bed, w: Window) {
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &[2, 0, 3, 0, 0, 0, 0, 0, 0],
+            )
             .unwrap();
     }
 
@@ -2747,6 +2952,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: Some(0),
                 no_input: Some(false),
+                restore_rect: None,
+                minimized: None,
             }),
             "user_time 0 goes to the extension"
         );
@@ -2781,6 +2988,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: Some(10_500),
                 no_input: Some(false),
+                restore_rect: None,
+                minimized: None,
             }),
             "the property is translated with the last input's clocks"
         );
@@ -2829,6 +3038,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: Some(0),
                 no_input: Some(false),
+                restore_rect: None,
+                minimized: None,
             }),
             "the time on _NET_WM_USER_TIME_WINDOW is the window's"
         );
@@ -2866,6 +3077,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: Some(true),
+                restore_rect: None,
+                minimized: None,
             }),
             "WM_HINTS input false without WM_TAKE_FOCUS is no_input"
         );
@@ -2913,6 +3126,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: Some(false),
+                restore_rect: None,
+                minimized: None,
             }),
             "WM_TAKE_FOCUS: the window takes input"
         );
@@ -3098,6 +3313,8 @@ mod tests {
                 skip_taskbar: None,
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             }),
             "an old extension gets neither map-focus key"
         );
@@ -3579,6 +3796,8 @@ mod tests {
                     skip_taskbar: Some(true),
                     user_time: None,
                     no_input: Some(true),
+                    restore_rect: None,
+                    minimized: None,
                 },
                 Request::Stick { xid: w, on: true },
             ],

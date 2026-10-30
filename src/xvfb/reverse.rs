@@ -2074,6 +2074,9 @@ struct Shown {
     gtk_props: gtkshell::Properties,
     /// Asked to start iconic: minimise once the first frame is up.
     iconic: bool,
+    /// The desktop was asked to minimise it before its first frame (V26):
+    /// the after-first-frame minimise is not done for it.
+    initial_minimized: bool,
     /// The transient parent whose first frame ours waits for.
     parent: Option<Window>,
     /// A modal dialog's xdg_dialog_v1 (GNOME attaches it to its parent).
@@ -4753,6 +4756,20 @@ impl State {
             pre_map.skip_pager,
         );
         let starts_iconic = iconic;
+        // V26: with the extension's keys a maximised window is placed at its
+        // own requested rectangle before it maximises (so the first
+        // unmaximise restores there), and an iconic map is minimised before
+        // its first frame instead of after it
+        let synced_initial_state =
+            self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state"));
+        let has_initial_restore =
+            synced_initial_state && self.sync.as_ref().is_some_and(|s| s.has("initial-restore"));
+        let has_initial_minimized = synced_initial_state
+            && self
+                .sync
+                .as_ref()
+                .is_some_and(|s| s.has("initial-minimized"));
+        let initial_minimized = has_initial_minimized && (starts_iconic || asks.minimize);
         let iconic = iconic || asks.minimize;
         self.adopt_client(w);
         // the section 5.1 decision, from what the client declares; the frame
@@ -4886,7 +4903,7 @@ impl State {
         // extension's pending initial state: mutter applies an X window's
         // initial state at manage, so its first frame already has it and the
         // request cannot race the window's tag (winstate audit C2)
-        if self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state")) {
+        if synced_initial_state {
             let attention = pre_map.attention || winsync::urgent(&self.wm_hints(w));
             // E2: the type and skip-taskbar go with the same pending state,
             // before the first show, so the desktop applies them as mutter
@@ -4904,6 +4921,18 @@ impl State {
                 .then(|| activation::map_user_time(self.user_time(w), self.last_input))
                 .flatten();
             if let Some(sync) = self.sync.as_mut() {
+                let space = sync.geo.space();
+                let desk = space.to_desk(Rect::new(
+                    asked.0,
+                    asked.1,
+                    i32::from(width),
+                    i32::from(height),
+                ));
+                // the frame rectangle whose content is the window's own rectangle: mutter's first
+                // unmaximise places the frame there, so the X window comes back to its own geometry
+                let (rx, ry, rw, rh) = frame.surface_rect(desk.x, desk.y, desk.w, desk.h);
+                let restore_rect = (has_initial_restore && asks.maximize && !asks.fullscreen)
+                    .then(|| Rect::new(rx, ry, rw, rh));
                 sync.tell(Request::SetInitialState {
                     xid: w,
                     above: pre_map.above,
@@ -4916,6 +4945,9 @@ impl State {
                     skip_taskbar: has_skip.then_some(skip_taskbar),
                     user_time: map_user_time,
                     no_input: map_focus.then_some(no_input),
+                    restore_rect,
+                    minimized: (has_initial_minimized && (starts_iconic || asks.minimize))
+                        .then_some(true),
                 });
                 // sync_flags at map finds the window told already: no second
                 // SetAbove/SetDemandsAttention for it
@@ -5067,6 +5099,7 @@ impl State {
             gtk_surface: None,
             gtk_props: gtkshell::Properties::default(),
             iconic,
+            initial_minimized,
             parent,
             dialog,
             maximized: false,
@@ -5712,6 +5745,7 @@ impl State {
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,
+                initial_minimized: false,
                 parent: None,
                 dialog: None,
                 maximized: false,
@@ -5852,6 +5886,8 @@ impl State {
                     skip_taskbar: has_skip.then_some(true),
                     user_time: None,
                     no_input: has_focus.then_some(true),
+                    restore_rect: None,
+                    minimized: None,
                 });
             }
             if has_stick {
@@ -5911,6 +5947,7 @@ impl State {
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,
+                initial_minimized: false,
                 parent: None,
                 dialog: None,
                 maximized: false,
@@ -11284,6 +11321,7 @@ impl State {
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,
+                initial_minimized: false,
                 parent: None,
                 dialog: None,
                 maximized: false,

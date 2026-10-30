@@ -1753,6 +1753,14 @@ pub enum Request {
         /// WM_HINTS input false and no WM_TAKE_FOCUS, when the extension
         /// has `map-focus`.
         no_input: Option<bool>,
+        /// The window's own requested rectangle in desktop (logical) space:
+        /// where the desktop places it before it maximises it, so the first
+        /// unmaximise restores there (V26), when the extension has
+        /// `initial-restore`.
+        restore_rect: Option<Rect>,
+        /// Minimise before the window's first frame (V26), when the
+        /// extension has `initial-minimized`.
+        minimized: Option<bool>,
     },
     /// The window's `_NET_WM_WINDOW_OPACITY` as mutter's 8-bit value
     /// (`wmstate::opacity_u8`), 255 opaque, when the extension has
@@ -2012,7 +2020,8 @@ pub mod bus {
 ///   until the client has drawn it);
 /// - `SetInitialPosition(s tag, i x, i y)`,
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
-///   `type`, `skip_taskbar`, `user_time`, `no_input`),
+///   `type`, `skip_taskbar`, `user_time`, `no_input`, `restore_rect`,
+///   `minimized`),
 ///   `SetNoFocus(s tag, b on)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
@@ -2506,6 +2515,8 @@ pub mod bus {
                     skip_taskbar,
                     user_time,
                     no_input,
+                    restore_rect,
+                    minimized,
                 } => {
                     let mut state = HashMap::new();
                     state.insert("above", zbus::zvariant::Value::from(above));
@@ -2523,6 +2534,15 @@ pub mod bus {
                     }
                     if let Some(no_input) = no_input {
                         state.insert("no_input", zbus::zvariant::Value::from(no_input));
+                    }
+                    if let Some(rect) = restore_rect {
+                        state.insert(
+                            "restore_rect",
+                            zbus::zvariant::Value::from((rect.x, rect.y, rect.w, rect.h)),
+                        );
+                    }
+                    if let Some(minimized) = minimized {
+                        state.insert("minimized", zbus::zvariant::Value::from(minimized));
                     }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
@@ -4987,6 +5007,12 @@ const windows = {
             text += `,user_time=${u(state.user_time)}`;
         if (state.no_input !== undefined)
             text += `,no_input=${b(state.no_input)}`;
+        if (state.restore_rect !== undefined) {
+            const [x, y, w, h] = state.restore_rect.deep_unpack();
+            text += `,restore=${x},${y} ${w}x${h}`;
+        }
+        if (state.minimized !== undefined)
+            text += `,minimized=${b(state.minimized)}`;
         calls.push(`SetInitialState ${tag} ${text}`);
         if (mine(tag, inv))
             inv.return_value(null);
@@ -5317,6 +5343,8 @@ new GLib.MainLoop(null, false).run();
                 skip_taskbar: None,
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             },
             // E2: only what is set is on the wire, as keys of the same a{sv}
             Request::SetInitialState {
@@ -5327,6 +5355,8 @@ new GLib.MainLoop(null, false).run();
                 skip_taskbar: Some(true),
                 user_time: None,
                 no_input: None,
+                restore_rect: None,
+                minimized: None,
             },
             // E3: the map-focus keys, absent when not asked
             Request::SetInitialState {
@@ -5337,6 +5367,21 @@ new GLib.MainLoop(null, false).run();
                 skip_taskbar: None,
                 user_time: Some(0),
                 no_input: Some(false),
+                restore_rect: None,
+                minimized: None,
+            },
+            // V26: the restore rectangle and the pre-map minimise, gated by
+            // their features and absent when not asked
+            Request::SetInitialState {
+                xid: mine,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: Some(Rect::new(200, 150, 400, 300)),
+                minimized: Some(true),
             },
             Request::SetNoFocus {
                 xid: mine,
@@ -5414,6 +5459,7 @@ new GLib.MainLoop(null, false).run();
                 format!("SetInitialState {t} true,false"),
                 format!("SetInitialState {t} false,false,type=1,skip=true"),
                 format!("SetInitialState {t} false,false,user_time=0,no_input=false"),
+                format!("SetInitialState {t} false,false,restore=200,150 400x300,minimized=true"),
                 format!("SetNoFocus {t} true"),
                 format!("SetSkipTaskbar {t} true"),
                 format!("Activate {t} 1234"),

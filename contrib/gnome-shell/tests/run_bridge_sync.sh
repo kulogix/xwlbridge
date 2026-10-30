@@ -470,6 +470,22 @@ elif [ "$MODE" = state ]; then
   # then the window extension's report of the minimise keeps it), as on mutter
   check "... managed: WM_STATE Iconic and _NET_WM_STATE_HIDDEN" \
     "$(X wmstate $H) $(has_state $H _NET_WM_STATE_HIDDEN)" "Iconic 1"
+  # V26: xterm -iconic (WM_HINTS IconicState) is minimised before its first frame, so no visible frame is ever
+  # painted; the app sees Iconic from the start
+  X premap iconic iconic >"$OUT/iconic.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; I=$(head -1 "$OUT/iconic.id")
+  check "WM_HINTS IconicState: minimised before any visible report (never shown)" \
+    "$(first iconic minimized) $(desk iconic minimized)" "None True"
+  check "... managed: WM_STATE Iconic and _NET_WM_STATE_HIDDEN" \
+    "$(X wmstate $I) $(has_state $I _NET_WM_STATE_HIDDEN)" "Iconic 1"
+  # V26: a window mapped maximised at its own 400x300+200+150 restores there on the first unmaximise (mutter's
+  # saved rectangle is the bridge's restore_rect, not its placement)
+  X place restore 200 150 400 300 $MAX2 >"$OUT/restore.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; R=$(head -1 "$OUT/restore.id")
+  check "a window mapped maximised at 200,150 400x300 opens maximised" "$(desk restore max)" True
+  cmd unmax restore; sleep 1
+  check "the first unmaximise restores it to 200,150 400x300" "$(X geom $R) $(desk restore max)" \
+    "200,150,400x300 False"
   # GTK 3 reads _NET_WM_STATE back
   env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
     --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"

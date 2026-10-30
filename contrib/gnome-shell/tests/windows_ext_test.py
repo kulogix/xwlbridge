@@ -128,11 +128,12 @@ class Wayland:
 class Toplevel:
     """One xdg_toplevel with an shm buffer, redrawn at every configured size."""
 
-    def __init__(self, wl, tag, title='xwlbridge extension test', size=(400, 300)):
+    def __init__(self, wl, tag, title='xwlbridge extension test', size=(400, 300), maximized=False):
         self.wl = wl
         self.size = size
         self.pending = None
         self.configured = 0
+        self.frames = 0
         self.closed = False
         if not hasattr(wl, 'compositor'):
             wl.compositor = wl.bind('wl_compositor', 4)
@@ -151,6 +152,8 @@ class Toplevel:
             if wl.tagmgr is None:
                 raise RuntimeError('the compositor offers no xdg_toplevel_tag_manager_v1')
             wl.send(wl.tagmgr, 1, struct.pack('<I', self.toplevel) + wl_string(tag))
+        if maximized:
+            wl.send(self.toplevel, 9)  # set_maximized, before the first commit
         wl.send(self.surface, 6)  # commit, no buffer: asks for the first configure
 
     @staticmethod
@@ -196,7 +199,12 @@ class Toplevel:
         wl.send(self.xdg_surface, 3, struct.pack('<iiii', 0, 0, w, h))  # set_window_geometry
         wl.send(self.surface, 1, struct.pack('<Iii', buf, 0, 0))  # attach
         wl.send(self.surface, 2, struct.pack('<iiii', 0, 0, w, h))  # damage
+        cb = wl.new(lambda op, data: setattr(self, 'frames', self.frames + 1))
+        wl.send(self.surface, 3, struct.pack('<I', cb))  # frame: counts painted frames
         wl.send(self.surface, 6)  # commit
+
+    def unmaximize(self):
+        self.wl.send(self.toplevel, 10)
 
     def destroy(self):
         wl = self.wl
@@ -306,6 +314,8 @@ def main():
     check('Features() lists restack (E4)', 'restack' in feats, feats)
     check('Features() lists opacity (E11)', 'opacity' in feats, feats)
     check('Features() lists apps-changed', 'apps-changed' in feats, feats)
+    check('Features() lists initial-restore and initial-minimized (V26)',
+          all(f in feats for f in ('initial-restore', 'initial-minimized')), feats)
 
     # -- AppsChanged: the shell rescanned its application directories (the bridge uses this to resend the app
     # id of a window whose generated entry loaded after the window was mapped). Signals are unicast to the
@@ -678,6 +688,39 @@ def main():
     s = state_of(ext, tag_u)
     check('SetInitialState{type: unknown} before the window: it stays NORMAL',
           s is not None and s['type'] == 0 and s['skip_taskbar'] is False, s)
+
+    # -- V26 UX-06: a window that maps maximised restores to its own rectangle. Placing it there before
+    # mutter maximises it makes that rectangle mutter's saved one.
+    tag_r = 'xwlbridge:99:0x400023'
+    restore = (250, 180, 360, 240)
+    ext.call('SetInitialState', '(sa{sv})', tag_r, {'restore_rect': GLib.Variant('(iiii)', restore)})
+    r = Toplevel(wl, tag_r, size=restore[2:], maximized=True)
+    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_r)) is not None and s['shown'] and s['maximized'])
+    check('restore_rect: the window maps maximised', ok, state_of(ext, tag_r))
+    r.unmaximize()
+    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_r)) is not None and not s['maximized'])
+    s = state_of(ext, tag_r)
+    check('restore_rect: the first unmaximise restores to it',
+          ok and tuple(s['rect']) == restore, s and s['rect'])
+    r.destroy()
+    pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_r for n, a_ in ext.signals))
+    ext.signals.clear()
+
+    # -- V26 UX-07: a window asked to start minimised paints no frame, and its first report is already
+    # minimised and never VISIBLE
+    tag_m = 'xwlbridge:99:0x400024'
+    ext.call('SetInitialState', '(sa{sv})', tag_m, {'minimized': GLib.Variant('b', True)})
+    m = Toplevel(wl, tag_m, size=(400, 300))
+    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_m)) is not None and s['minimized'])
+    s = state_of(ext, tag_m)
+    changes = [a_ for n, a_ in ext.signals if n == 'Changed' and a_[0] == tag_m]
+    check('initial minimized: minimised from its first report',
+          ok and s is not None and bool(changes) and changes[0][4] & 2, (s, changes[:3]))
+    check('initial minimized: never VISIBLE (not showing), and no frame painted',
+          all(not a_[4] & 128 for a_ in changes) and m.frames == 0, (changes[:3], m.frames))
+    m.destroy()
+    pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_m for n, a_ in ext.signals))
+    ext.signals.clear()
     u.destroy()
     pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_u for n, a_ in ext.signals))
     ext.signals.clear()
