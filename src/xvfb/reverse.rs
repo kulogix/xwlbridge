@@ -985,6 +985,21 @@ fn helper_window(x: i32, y: i32, w: i32, h: i32, screen: (u16, u16)) -> bool {
     x + w <= 0 || y + h <= 0 || x >= sw || y >= sh || (w <= 2 && h <= 2)
 }
 
+/// The name `decor::decide` knows a recalcuated window type by.
+fn type_name(kind: wmstate::Type) -> &'static str {
+    match kind {
+        wmstate::Type::Normal => "normal",
+        wmstate::Type::Desktop => "desktop",
+        wmstate::Type::Dock => "dock",
+        wmstate::Type::Dialog => "dialog",
+        wmstate::Type::ModalDialog => "modal_dialog",
+        wmstate::Type::Toolbar => "toolbar",
+        wmstate::Type::Menu => "menu",
+        wmstate::Type::Utility => "utility",
+        wmstate::Type::Splashscreen => "splash",
+    }
+}
+
 /// WM_NORMAL_HINTS (as 32-bit values) -> ((min w, h), (max w, h)), 0 = none;
 /// values that are no window size (Qt's 16777215, negative) count as none.
 fn size_limits(v: &[u32]) -> ((i32, i32), (i32, i32)) {
@@ -1635,6 +1650,19 @@ struct Atoms {
     /// `_NET_WM_STATE_FOCUSED`: the window appears focused on the desktop
     /// (GTK 3 shows `:backdrop` without it once it is announced).
     net_wm_state_focused: u32,
+    /// `_NET_WM_ALLOWED_ACTIONS` and the `_NET_WM_ACTION_*` atoms it names
+    /// (mutter writes the hint from its features, `wmstate::allowed_actions`).
+    net_wm_allowed_actions: u32,
+    net_wm_action_move: u32,
+    net_wm_action_resize: u32,
+    net_wm_action_minimize: u32,
+    net_wm_action_maximize_horz: u32,
+    net_wm_action_maximize_vert: u32,
+    net_wm_action_close: u32,
+    net_wm_action_change_desktop: u32,
+    net_wm_action_above: u32,
+    net_wm_action_below: u32,
+    net_wm_action_fullscreen: u32,
     motif_wm_hints: u32,
     wm_change_state: u32,
     net_wm_moveresize: u32,
@@ -1732,6 +1760,24 @@ impl Atoms {
             attention: self.net_wm_state_demands_attention,
             sticky: self.net_wm_state_sticky,
             focused: self.net_wm_state_focused,
+        }
+    }
+
+    /// The atom of an `_NET_WM_ACTION_*` name from
+    /// [`wmstate::allowed_actions`].
+    fn action(&self, name: &str) -> u32 {
+        match name {
+            "_NET_WM_ACTION_MOVE" => self.net_wm_action_move,
+            "_NET_WM_ACTION_RESIZE" => self.net_wm_action_resize,
+            "_NET_WM_ACTION_MINIMIZE" => self.net_wm_action_minimize,
+            "_NET_WM_ACTION_MAXIMIZE_HORZ" => self.net_wm_action_maximize_horz,
+            "_NET_WM_ACTION_MAXIMIZE_VERT" => self.net_wm_action_maximize_vert,
+            "_NET_WM_ACTION_CLOSE" => self.net_wm_action_close,
+            "_NET_WM_ACTION_CHANGE_DESKTOP" => self.net_wm_action_change_desktop,
+            "_NET_WM_ACTION_ABOVE" => self.net_wm_action_above,
+            "_NET_WM_ACTION_BELOW" => self.net_wm_action_below,
+            "_NET_WM_ACTION_FULLSCREEN" => self.net_wm_action_fullscreen,
+            _ => 0,
         }
     }
 }
@@ -2247,6 +2293,8 @@ struct Shown {
     skip_pager: bool,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
+    /// `_NET_WM_ALLOWED_ACTIONS` as last written (`publish_allowed_actions`).
+    allowed: wmstate::Property,
     /// What was asked of the compositor at map (`wmstate::at_map`) and is
     /// still to be answered, each request by its own configure
     /// (`wmstate::configured`).
@@ -2773,6 +2821,19 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         // sent it would leave every window unfocused here (GTK 3:
         // `:backdrop`)
         (a.net_wm_state_focused, Bridge),
+        // W10: the allowed actions follow mutter's features; BELOW and
+        // CHANGE_DESKTOP need the extension features that carry them out
+        (a.net_wm_allowed_actions, Bridge),
+        (a.net_wm_action_move, Bridge),
+        (a.net_wm_action_resize, Bridge),
+        (a.net_wm_action_minimize, Bridge),
+        (a.net_wm_action_maximize_horz, Bridge),
+        (a.net_wm_action_maximize_vert, Bridge),
+        (a.net_wm_action_fullscreen, Bridge),
+        (a.net_wm_action_close, Bridge),
+        (a.net_wm_action_change_desktop, Extension("workspace")),
+        (a.net_wm_action_above, Bridge),
+        (a.net_wm_action_below, Extension("below")),
         // W7: HIDDEN follows the desktop's report (the window extension's
         // `hidden` feature); without it the bridge cannot know a minimise
         (a.net_wm_state_hidden, Extension("hidden")),
@@ -3405,6 +3466,17 @@ fn new_state(
         net_wm_state_below: atom(b"_NET_WM_STATE_BELOW")?,
         net_wm_state_sticky: atom(b"_NET_WM_STATE_STICKY")?,
         net_wm_state_focused: atom(b"_NET_WM_STATE_FOCUSED")?,
+        net_wm_allowed_actions: atom(b"_NET_WM_ALLOWED_ACTIONS")?,
+        net_wm_action_move: atom(b"_NET_WM_ACTION_MOVE")?,
+        net_wm_action_resize: atom(b"_NET_WM_ACTION_RESIZE")?,
+        net_wm_action_minimize: atom(b"_NET_WM_ACTION_MINIMIZE")?,
+        net_wm_action_maximize_horz: atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ")?,
+        net_wm_action_maximize_vert: atom(b"_NET_WM_ACTION_MAXIMIZE_VERT")?,
+        net_wm_action_close: atom(b"_NET_WM_ACTION_CLOSE")?,
+        net_wm_action_change_desktop: atom(b"_NET_WM_ACTION_CHANGE_DESKTOP")?,
+        net_wm_action_above: atom(b"_NET_WM_ACTION_ABOVE")?,
+        net_wm_action_below: atom(b"_NET_WM_ACTION_BELOW")?,
+        net_wm_action_fullscreen: atom(b"_NET_WM_ACTION_FULLSCREEN")?,
         motif_wm_hints: atom(b"_MOTIF_WM_HINTS")?,
         wm_change_state: atom(b"WM_CHANGE_STATE")?,
         net_wm_moveresize: atom(b"_NET_WM_MOVERESIZE")?,
@@ -4111,6 +4183,156 @@ impl State {
         let motif = self.motif_hints(w);
         let gtk = self.gtk_frame_extents(w);
         decor::decide(Some(kind.as_str()), &motif, gtk, no_input)
+    }
+
+    /// The work area in X pixels, or the X screen while the desktop's layout
+    /// is not known.
+    fn work_area_size(&self) -> (i32, i32) {
+        self.sync
+            .as_ref()
+            .and_then(|s| s.work_area(self.screen))
+            .map_or((i32::from(self.screen.0), i32::from(self.screen.1)), |r| {
+                (r.w, r.h)
+            })
+    }
+
+    /// mutter's features for `w` (`wmstate::features`), from what it declares
+    /// and the type and skip-taskbar the bridge keeps for it.
+    fn features_for(
+        &self,
+        w: Window,
+        kind: wmstate::Type,
+        skip_taskbar: bool,
+        fullscreen: bool,
+    ) -> wmstate::Features {
+        let motif = self.motif_hints(w);
+        let ((minw, minh), (maxw, maxh)) = size_limits(&self.normal_hints(w));
+        wmstate::features(
+            &motif,
+            (minw, minh),
+            (maxw, maxh),
+            self.work_area_size(),
+            kind,
+            skip_taskbar,
+            fullscreen,
+        )
+    }
+
+    /// mutter's features for shown toplevel `w`.
+    fn window_features(&self, w: Window) -> wmstate::Features {
+        self.windows
+            .get(&w)
+            .filter(|s| matches!(s.role, Role::Toplevel(_)))
+            .map_or_else(wmstate::Features::default, |s| {
+                self.features_for(w, s.kind, s.skip_taskbar, s.fullscreen || s.wm.fullscreen)
+            })
+    }
+
+    /// Re-reads `w`'s features (after `WM_NORMAL_HINTS`, `_MOTIF_WM_HINTS`,
+    /// `_NET_WM_WINDOW_TYPE`, skip-taskbar or the extension's features
+    /// changed): the header's buttons follow them, and
+    /// `_NET_WM_ALLOWED_ACTIONS` is published.
+    fn refresh_actions(&mut self, w: Window) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let fullscreen = s.fullscreen || s.wm.fullscreen;
+        if fullscreen {
+            // the header is hidden: only the allowed-actions hint follows
+            // (the buttons are worked out again when it leaves fullscreen)
+            self.publish_allowed_actions(w);
+            return;
+        }
+        let kind = s.kind;
+        let skip_taskbar = s.skip_taskbar;
+        let motif = self.motif_hints(w);
+        let gtk = self.gtk_frame_extents(w);
+        let no_input = self.takes_no_input(w);
+        let features = self.features_for(w, kind, skip_taskbar, fullscreen);
+        let decision =
+            decor::decide(Some(type_name(kind)), &motif, gtk, no_input).actions(&features);
+        let layout = self.button_layout.clone();
+        let mut changed = false;
+        if let Some(s) = self.windows.get_mut(&w) {
+            if s.decision != decision {
+                s.decision = decision;
+                changed = true;
+            }
+            if let Some(c) = s.chrome.as_mut() {
+                let allowed = layout.allowed(&s.decision);
+                if c.state.layout != allowed {
+                    c.state.layout = allowed;
+                    c.drop_buffers();
+                    c.dirty = true;
+                    c.shadow_dirty = true;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.paint_header(w);
+        }
+        self.publish_allowed_actions(w);
+    }
+
+    /// Writes `_NET_WM_ALLOWED_ACTIONS` for shown toplevel `w` from its
+    /// features, as mutter's `set_allowed_actions_hint` does, when it differs
+    /// from what was written last. BELOW and CHANGE_DESKTOP are left out when
+    /// the window extension lacks the feature that carries them out.
+    fn publish_allowed_actions(&mut self, w: Window) {
+        if !self.wm_announced {
+            return;
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let features =
+            self.features_for(w, s.kind, s.skip_taskbar, s.fullscreen || s.wm.fullscreen);
+        let (below, workspace) = self.sync.as_ref().map_or((false, false), |sync| {
+            (
+                self.reach().state && sync.has("below"),
+                self.reach().state && sync.has("workspace"),
+            )
+        });
+        let names = wmstate::allowed_actions(features, below, workspace);
+        let atoms: Vec<u32> = names.iter().map(|name| self.atoms.action(name)).collect();
+        let vlog = names.join(" ");
+        // mutter writes the hint whenever recalc_features runs while it
+        // constructs the window, and the initial load of WM_NORMAL_HINTS runs
+        // it when the client set any (core/window.c recalc_features,
+        // x11/window-props.c reload_normal_hints); afterwards when the
+        // actions change. A window without WM_NORMAL_HINTS and with every
+        // action allowed therefore carries no hint (measured, S4: the plain
+        // probe has none, xlogo and a one-axis-fixed window carry the full list)
+        let default: Vec<u32> = wmstate::allowed_actions(wmstate::Features::default(), true, true)
+            .iter()
+            .map(|name| self.atoms.action(name))
+            .collect();
+        let has_normal_hints = !self.normal_hints(w).is_empty();
+        let key = atoms.clone();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.allowed.is_unwritten() && !has_normal_hints {
+            s.allowed = wmstate::Property::assumed(default);
+        }
+        if s.allowed.write(key).is_some() {
+            let v = atoms;
+            crate::vlog!("-showwindows: {w:#x}'s _NET_WM_ALLOWED_ACTIONS: [{vlog}]");
+            let _ = self.x.change_property32(
+                PropMode::REPLACE,
+                w,
+                self.atoms.net_wm_allowed_actions,
+                AtomEnum::ATOM,
+                &v,
+            );
+        }
     }
 
     /// Publishes `_NET_FRAME_EXTENTS` on a framed client (and removes it when
@@ -4911,14 +5133,11 @@ impl State {
         let iconic = iconic || asks.minimize;
         self.adopt_client(w);
         // the section 5.1 decision, from what the client declares; the frame
-        // needs wl_subcompositor for its own header surface
-        let mut decision = self.frame_decision(w, no_input);
-        // W6: a skip-taskbar window has no minimise function in mutter ("to
-        // prevent users from losing windows"): its header shows no minimise
-        // button, as GNOME's own Xwayland's frame does not
-        if skip_taskbar {
-            decision.minimize = false;
-        }
+        // needs wl_subcompositor for its own header surface. Its buttons and
+        // drag handles come from mutter's features (W6: a skip-taskbar window
+        // has no minimise function, "to prevent users from losing windows")
+        let features = self.features_for(w, kind, skip_taskbar, managed_wm.fullscreen);
+        let decision = self.frame_decision(w, no_input).actions(&features);
         let mut frame = if self.decorations && decision.framed && self.subcompositor.is_some() {
             decor::FrameGeom::ADWAITA
         } else {
@@ -5286,6 +5505,7 @@ impl State {
             skip_taskbar,
             skip_pager,
             property: wmstate::Property::default(),
+            allowed: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
             fullscreen_due: Vec::new(),
             first_size: false,
@@ -5346,6 +5566,7 @@ impl State {
         // (over the client's pre-map atoms) even when sync_flags had nothing
         // to tell
         self.publish_state(w);
+        self.publish_allowed_actions(w);
         // a tray click may make the application show a new window instead of
         // raising one: GNOME's token still activates it
         self.tray_activation(w, "mapped");
@@ -5444,23 +5665,26 @@ impl State {
         );
         let (skip_taskbar, skip_pager) =
             wmstate::skip_hints(kind, transient_for, s.wm.skip_taskbar, s.wm.skip_pager);
-        if (s.kind, s.skip_taskbar, s.skip_pager) == (kind, skip_taskbar, skip_pager) {
-            return;
+        let changed = (s.kind, s.skip_taskbar, s.skip_pager) != (kind, skip_taskbar, skip_pager);
+        if changed {
+            let told = self.state_synced_toplevel(w)
+                && self.sync.as_ref().is_some_and(|s| s.has("skip-taskbar"));
+            if let Some(s) = self.windows.get_mut(&w) {
+                s.kind = kind;
+                s.skip_taskbar = skip_taskbar;
+                s.skip_pager = skip_pager;
+            }
+            if told && let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::SetSkipTaskbar {
+                    xid: w,
+                    on: skip_taskbar,
+                });
+            }
+            self.publish_state(w);
         }
-        let told = self.state_synced_toplevel(w)
-            && self.sync.as_ref().is_some_and(|s| s.has("skip-taskbar"));
-        if let Some(s) = self.windows.get_mut(&w) {
-            s.kind = kind;
-            s.skip_taskbar = skip_taskbar;
-            s.skip_pager = skip_pager;
-        }
-        if told && let Some(sync) = self.sync.as_mut() {
-            sync.tell(Request::SetSkipTaskbar {
-                xid: w,
-                on: skip_taskbar,
-            });
-        }
-        self.publish_state(w);
+        // the type's features (and a skip-taskbar change) may take buttons
+        // and allowed actions away even when the effective skips did not move
+        self.refresh_actions(w);
     }
 
     /// P1: whether `w` may be a main window: NORMAL or untyped, with no
@@ -6005,6 +6229,7 @@ impl State {
                 skip_taskbar: false,
                 skip_pager: false,
                 property: wmstate::Property::default(),
+                allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
                 first_size: false,
@@ -6223,6 +6448,7 @@ impl State {
                 skip_taskbar: true,
                 skip_pager: true,
                 property: wmstate::Property::default(),
+                allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
                 first_size: false,
@@ -7241,6 +7467,7 @@ impl State {
             .windows
             .get(&w)
             .map(|s| (s.maximized, s.fullscreen, s.tiles));
+        let old_fullscreen = old_state.map(|(_, fullscreen, _)| fullscreen);
         let changed = self.windows.get_mut(&w).is_some_and(|s| {
             let c = (s.maximized, s.fullscreen, s.tiles) != (maximized, fullscreen, tiles);
             (s.maximized, s.fullscreen) = (maximized, fullscreen);
@@ -7316,6 +7543,16 @@ impl State {
         }
         if self.windows.get(&w).is_some_and(|s| s.wm != wm_before) {
             self.publish_state(w);
+        }
+        if old_fullscreen != Some(fullscreen) {
+            // a fullscreen window loses move, resize and maximise, and gets
+            // them back when it leaves fullscreen (measured on GNOME 50.1);
+            // entering it keeps its hidden header off
+            if fullscreen {
+                self.publish_allowed_actions(w);
+            } else {
+                self.refresh_actions(w);
+            }
         }
         if changed {
             crate::log!(
@@ -10712,6 +10949,7 @@ impl State {
             // too): normally nothing to rewrite
             for w in tops {
                 self.publish_state(w);
+                self.publish_allowed_actions(w);
             }
             crate::vlog!("-showwindows: window state no longer follows the desktop");
             return;
@@ -10732,6 +10970,7 @@ impl State {
         // a new extension may lack a feature the old one had
         for w in tops {
             self.publish_state(w);
+            self.publish_allowed_actions(w);
         }
         crate::vlog!(
             "-showwindows: window state follows the desktop (keep-above, attention, activation)"
@@ -11673,6 +11912,7 @@ impl State {
                 skip_taskbar: false,
                 skip_pager: false,
                 property: wmstate::Property::default(),
+                allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
                 first_size: false,
@@ -14260,6 +14500,54 @@ mod tests {
         u.sort_unstable();
         u.dedup();
         assert_eq!(u.len(), v.len());
+    }
+
+    #[test]
+    fn net_supported_announces_allowed_actions_and_the_actions_it_offers() {
+        let a = super::Atoms {
+            net_supported: 1,
+            net_wm_allowed_actions: 50,
+            net_wm_action_move: 51,
+            net_wm_action_resize: 52,
+            net_wm_action_minimize: 53,
+            net_wm_action_maximize_horz: 54,
+            net_wm_action_maximize_vert: 55,
+            net_wm_action_fullscreen: 56,
+            net_wm_action_close: 57,
+            net_wm_action_change_desktop: 58,
+            net_wm_action_above: 59,
+            net_wm_action_below: 60,
+            ..Default::default()
+        };
+        let features = ["workspace".to_owned(), "below".to_owned()];
+        let at = |reach, features: &[String]| {
+            super::supported(
+                &a,
+                super::Carries {
+                    decorations: false,
+                    reach,
+                    features,
+                    work_area: false,
+                    activation: false,
+                },
+            )
+        };
+        let state = winsync::Reach::new(true, false);
+        for v in [at(winsync::Reach::default(), &[]), at(state, &features)] {
+            assert!(
+                [50, 51, 52, 53, 54, 55, 56, 57, 59]
+                    .iter()
+                    .all(|x| v.contains(x)),
+                "{v:?}"
+            );
+        }
+        // BELOW and CHANGE_DESKTOP only with their extension features
+        assert!(!at(winsync::Reach::default(), &[]).contains(&58));
+        assert!(!at(winsync::Reach::default(), &[]).contains(&60));
+        assert!(at(state, &features).contains(&58));
+        assert!(at(state, &features).contains(&60));
+        assert!(!at(state, &["workspace".to_owned()]).contains(&60));
+        assert!(!at(state, &["below".to_owned()]).contains(&58));
     }
 
     #[test]

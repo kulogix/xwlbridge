@@ -277,6 +277,22 @@ impl Decision {
         minimize: false,
         maximize: false,
     };
+
+    /// Takes the buttons and drag handles from the window's features
+    /// (`wmstate::features`, mutter's `recalc_features`), not from Motif
+    /// alone: a fixed-size or minimise-less window loses the buttons its
+    /// `_NET_WM_ALLOWED_ACTIONS` does not name, as GNOME's own frame does.
+    /// A window that is not framed keeps no buttons.
+    pub fn actions(mut self, features: &super::wmstate::Features) -> Decision {
+        if self.framed {
+            self.move_ = features.move_;
+            self.resize = features.resize;
+            self.close = features.close;
+            self.minimize = features.minimize;
+            self.maximize = features.maximize;
+        }
+        self
+    }
 }
 
 const MWM_HINTS_FUNCTIONS: u32 = 1 << 0;

@@ -2751,6 +2751,172 @@ mod tests {
         );
     }
 
+    /// `_NET_WM_ALLOWED_ACTIONS` of `w` on the X server.
+    fn allowed_action_atoms(bed: &Bed, w: Window) -> Vec<u32> {
+        let prop = bed.atom(b"_NET_WM_ALLOWED_ACTIONS");
+        bed.client
+            .get_property(false, w, prop, AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|v| v.collect())
+            .unwrap_or_default()
+    }
+
+    /// Sets `WM_NORMAL_HINTS`' minimum and maximum size (`0`: none).
+    fn set_size_hints(bed: &Bed, w: Window, min: (u32, u32), max: (u32, u32)) {
+        let flags = (1 << 4) | (1 << 5);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &[flags, 0, 0, 0, 0, min.0, min.1, max.0, max.1],
+            )
+            .unwrap();
+    }
+
+    /// Sets `_MOTIF_WM_HINTS.functions` (flags 1, the given function bits).
+    fn set_motif_functions(bed: &Bed, w: Window, funcs: u32) {
+        let prop = bed.atom(b"_MOTIF_WM_HINTS");
+        bed.client
+            .change_property32(PropMode::REPLACE, w, prop, prop, &[1, funcs, 0, 0, 0])
+            .unwrap();
+    }
+
+    #[test]
+    fn a_fixed_size_dialog_publishes_no_resize_or_maximize_actions() {
+        // S4/W10: the bridge publishes mutter's allowed actions; a DIALOG
+        // that declared a fixed size may not be resized or maximised
+        // (nor minimised: mutter's dialog rule)
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let resize = bed.atom(b"_NET_WM_ACTION_RESIZE");
+        let max_horz = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ");
+        let max_vert = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_VERT");
+        let minimize = bed.atom(b"_NET_WM_ACTION_MINIMIZE");
+        let close = bed.atom(b"_NET_WM_ACTION_CLOSE");
+        let dialog = bed.atom(b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let w = unmapped_window(&bed, (20, 20, 200, 120));
+        let prop = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        bed.client
+            .change_property32(PropMode::REPLACE, w, prop, AtomEnum::ATOM, &[dialog])
+            .unwrap();
+        set_size_hints(&bed, w, (200, 120), (200, 120));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let allowed = allowed_action_atoms(&bed, w);
+        assert!(allowed.contains(&close), "{allowed:?}");
+        for atom in [resize, max_horz, max_vert, minimize] {
+            assert!(!allowed.contains(&atom), "allowed actions: {allowed:?}");
+        }
+        // a maximise request for it is refused: the window stays normal
+        let (vert, horz) = (
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+        );
+        bed.ask_state(w, 1, vert, horz);
+        bed.settle();
+        assert!(!bed.state.windows[&w].maximized, "not maximised");
+        assert!(!bed.state.windows[&w].wm.max_horz);
+        assert!(!bed.state.windows[&w].wm.max_vert);
+    }
+
+    #[test]
+    fn a_skip_taskbar_window_has_no_minimize_button() {
+        // W6/S4: a skip-taskbar window loses the minimise function, so its
+        // title bar has no minimise button (it would be lost otherwise)
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let w = bed.window((20, 20, 220, 140), false, &[skip]);
+        bed.settle();
+        let d = bed.state.windows[&w].decision;
+        assert!(!d.minimize, "no minimise button: {d:?}");
+        assert!(d.close && d.maximize && d.move_ && d.resize, "{d:?}");
+        let min = bed.atom(b"_NET_WM_ACTION_MINIMIZE");
+        assert!(!allowed_action_atoms(&bed, w).contains(&min));
+    }
+
+    #[test]
+    fn motif_no_maximize_removes_the_button_and_the_atoms() {
+        // S4/W10: Motif's MWM_FUNC_ALL removes the listed functions; the
+        // header and _NET_WM_ALLOWED_ACTIONS follow the same features, also
+        // when the hint changes after the map
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        bed.settle();
+        let (vert, horz) = (
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_VERT"),
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ"),
+        );
+        assert!(allowed_action_atoms(&bed, w).contains(&horz));
+        assert!(bed.state.windows[&w].decision.maximize);
+        let all = 1;
+        let maximize = 1 << 4;
+        set_motif_functions(&bed, w, all | maximize);
+        bed.settle();
+        let d = bed.state.windows[&w].decision;
+        assert!(!d.maximize, "no maximise button: {d:?}");
+        assert!(d.close && d.minimize && d.resize && d.move_, "{d:?}");
+        let allowed = allowed_action_atoms(&bed, w);
+        assert!(
+            !allowed.contains(&horz) && !allowed.contains(&vert),
+            "{allowed:?}"
+        );
+        for atom in [
+            b"_NET_WM_ACTION_CLOSE".as_slice(),
+            b"_NET_WM_ACTION_MINIMIZE".as_slice(),
+            b"_NET_WM_ACTION_RESIZE".as_slice(),
+        ] {
+            assert!(allowed.contains(&bed.atom(atom)), "{allowed:?}");
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_plain_window_has_no_allowed_actions_hint_as_on_mutter() {
+        // S4: mutter writes _NET_WM_ALLOWED_ACTIONS only when the actions
+        // differ from its cached default (every action): a plain window has
+        // none on GNOME's own Xwayland (measured); a restriction writes it,
+        // and lifting it again writes the full list
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["below", "workspace", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        bed.settle();
+        assert_eq!(allowed_action_atoms(&bed, w), Vec::<u32>::new(), "no hint");
+        set_motif_functions(&bed, w, 1 | (1 << 4));
+        bed.settle();
+        let horz = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ");
+        let restricted = allowed_action_atoms(&bed, w);
+        assert!(
+            !restricted.is_empty() && !restricted.contains(&horz),
+            "{restricted:?}"
+        );
+        set_motif_functions(&bed, w, 1);
+        bed.settle();
+        assert!(
+            allowed_action_atoms(&bed, w).contains(&horz),
+            "the full list again"
+        );
+        // a client that set WM_NORMAL_HINTS (every Xt/GTK/Qt app) gets the
+        // hint at manage, with every action, as mutter's initial
+        // recalc_features writes it (measured: xlogo, a one-axis-fixed window)
+        let hinted = unmapped_window(&bed, (300, 20, 220, 140));
+        set_size_hints(&bed, hinted, (220, 0), (220, 0));
+        bed.client.map_window(hinted).unwrap();
+        bed.settle();
+        assert!(
+            allowed_action_atoms(&bed, hinted).contains(&horz),
+            "WM_NORMAL_HINTS set: written at manage, with maximise"
+        );
+    }
+
     /// Sets `_NET_WM_WINDOW_TYPE` (before the map) to the atoms `names`.
     #[cfg(feature = "gnome")]
     fn set_window_type(bed: &Bed, w: Window, names: &[&[u8]]) {

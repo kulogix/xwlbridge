@@ -61,7 +61,25 @@ impl State {
             // to WM_CHANGE_STATE), nor do STAYS_ON_TOP and SHADED, which
             // mutter does not know
             let mut wm = s.wm;
-            let asks = wmstate::request(&mut wm, d[0], d[1], d[2], &a.state());
+            let mut asks = wmstate::request(&mut wm, d[0], d[1], d[2], &a.state());
+            // W9d: mutter refuses the requests its features do not allow
+            // (`has_maximize_func`, `has_fullscreen_func`); the refused part
+            // of the request changes nothing
+            let features = self.window_features(e.window);
+            if asks.fullscreen.is_some() && !features.fullscreen {
+                crate::vlog!(
+                    "-showwindows: {:#x} asks for fullscreen but may not be fullscreen: refused",
+                    e.window
+                );
+                asks.fullscreen = None;
+            }
+            if asks.maximize.is_some() && !features.maximize {
+                crate::vlog!(
+                    "-showwindows: {:#x} asks to be maximised but may not be: refused",
+                    e.window
+                );
+                asks.maximize = None;
+            }
             let mut mark = None;
             if let Some(on) = asks.fullscreen {
                 // the compositor's configures sent before it reads this
@@ -112,6 +130,14 @@ impl State {
                 s.answers.superseded(&asks);
                 s.fullscreen_due.extend(mark);
             }
+            if asks.fullscreen == Some(true) {
+                // a fullscreen window loses move, resize and maximise; its
+                // header is hidden, so only the hint is rewritten
+                self.publish_allowed_actions(e.window);
+            } else if asks.fullscreen == Some(false) {
+                // leaving fullscreen gives the functions back to the header
+                self.refresh_actions(e.window);
+            }
             if asks.attention {
                 // told again even when it was (mutter decides afresh)
                 self.ask_attention(e.window);
@@ -124,6 +150,14 @@ impl State {
             self.sync_flags(e.window);
             self.publish_state(e.window);
         } else if e.type_ == a.wm_change_state && d[0] == 3 {
+            // W9d: mutter refuses the iconify without `has_minimize_func`
+            if !self.window_features(e.window).minimize {
+                crate::vlog!(
+                    "-showwindows: {:#x} asks to be minimised but may not be: refused",
+                    e.window
+                );
+                return;
+            }
             t.set_minimized();
             let _ = self.x.delete_property(e.window, self.atoms.emulated_mode);
             crate::log!("-showwindows: {:#x} iconifies itself: minimised", e.window);
@@ -173,6 +207,9 @@ impl State {
             if self.buttons_down.is_empty() {
                 return;
             }
+            // W9d: mutter refuses a move without `has_move_func` and a resize
+            // without `has_resize_func`
+            let features = self.window_features(e.window);
             let edge = match d[2] {
                 0 => xdg_toplevel::ResizeEdge::TopLeft,
                 1 => xdg_toplevel::ResizeEdge::Top,
@@ -183,6 +220,13 @@ impl State {
                 6 => xdg_toplevel::ResizeEdge::BottomLeft,
                 7 => xdg_toplevel::ResizeEdge::Left,
                 8 => {
+                    if !features.move_ {
+                        crate::vlog!(
+                            "-showwindows: {:#x} asks for a move but may not be moved: refused",
+                            e.window
+                        );
+                        return;
+                    }
                     t._move(seat, self.press_serial);
                     crate::log!(
                         "-showwindows: {:#x} asks for a move: the desktop moves its window",
@@ -194,6 +238,13 @@ impl State {
                 }
                 _ => return,
             };
+            if !features.resize {
+                crate::vlog!(
+                    "-showwindows: {:#x} asks for a resize but may not be resized: refused",
+                    e.window
+                );
+                return;
+            }
             t.resize(seat, self.press_serial, edge);
             crate::log!(
                 "-showwindows: {:#x} asks for a resize ({edge:?}): the desktop resizes its window",

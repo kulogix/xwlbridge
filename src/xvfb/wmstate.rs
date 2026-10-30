@@ -129,6 +129,172 @@ pub fn skip_hints(
     (hint_taskbar || always || dialog, hint_pager || always)
 }
 
+/// What a window may be asked to do: mutter's `recalc_features` for an X
+/// window (`core/window.c`, applied by `set_allowed_actions_hint`,
+/// `x11/window-x11.c`). The window manager's own buttons and the client
+/// requests those actions guard both come from these flags, so a window that
+/// may not be maximised has no maximise button and its `_NET_WM_STATE`
+/// maximise request is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Features {
+    pub close: bool,
+    pub minimize: bool,
+    pub maximize: bool,
+    pub move_: bool,
+    pub resize: bool,
+    pub fullscreen: bool,
+}
+
+impl Default for Features {
+    /// mutter starts every function allowed (`meta_window_recalc_features`).
+    fn default() -> Features {
+        Features {
+            close: true,
+            minimize: true,
+            maximize: true,
+            move_: true,
+            resize: true,
+            fullscreen: true,
+        }
+    }
+}
+
+const MWM_HINTS_FUNCTIONS: u32 = 1 << 0;
+const MWM_FUNC_ALL: u32 = 1 << 0;
+#[cfg(test)]
+const MWM_FUNC_RESIZE: u32 = 1 << 1;
+const MWM_FUNC_MOVE: u32 = 1 << 2;
+const MWM_FUNC_MINIMIZE: u32 = 1 << 3;
+const MWM_FUNC_MAXIMIZE: u32 = 1 << 4;
+const MWM_FUNC_CLOSE: u32 = 1 << 5;
+
+/// mutter's `meta_window_recalc_features` for an X window, transcribed from
+/// `core/window.c` and `x11/window-x11.c` (mutter 50.1): every function
+/// starts allowed, then `_MOTIF_WM_HINTS`, `WM_NORMAL_HINTS` (a fixed size or
+/// a minimum larger than the work area), the window type and skip-taskbar
+/// take functions away. `min` and `max` are `WM_NORMAL_HINTS`' minimum and
+/// maximum size (0: none), `work_area` the desktop's work area in X pixels
+/// (0: unknown), `kind` mutter's recalculated type and `skip_taskbar` the
+/// effective skip (`skip_hints`). A fullscreen window loses move, resize and
+/// maximise (measured); leaving fullscreen gives them back.
+pub fn features(
+    motif: &[u32],
+    min: (i32, i32),
+    max: (i32, i32),
+    work_area: (i32, i32),
+    kind: Type,
+    skip_taskbar: bool,
+    fullscreen: bool,
+) -> Features {
+    let mut f = Features::default();
+    // _MOTIF_WM_HINTS: with MWM_FUNC_ALL the listed bits remove functions,
+    // otherwise only the listed bits are allowed. Measured on GNOME 50.1's
+    // own Xwayland: the hint controls close, minimise, maximise and move;
+    // the resize bit changes nothing, and fullscreen stays.
+    let flags = motif.first().copied().unwrap_or(0);
+    if flags & MWM_HINTS_FUNCTIONS != 0 && motif.len() >= 2 {
+        let funcs = motif[1];
+        let all = funcs & MWM_FUNC_ALL != 0;
+        let may = |bit: u32| {
+            if all {
+                funcs & bit == 0
+            } else {
+                funcs & bit != 0
+            }
+        };
+        f.close &= may(MWM_FUNC_CLOSE);
+        f.minimize &= may(MWM_FUNC_MINIMIZE);
+        f.maximize &= may(MWM_FUNC_MAXIMIZE);
+        f.move_ &= may(MWM_FUNC_MOVE);
+    }
+    // a fixed size cannot be resized (measured: only when both axes are
+    // fixed, and it also loses maximise and fullscreen; one fixed axis
+    // changes nothing)
+    let fixed = |lo: i32, hi: i32| lo > 0 && hi > 0 && lo == hi;
+    if fixed(min.0, max.0) && fixed(min.1, max.1) {
+        f.resize = false;
+        f.maximize = false;
+        f.fullscreen = false;
+    }
+    // a minimum larger than the work area cannot be fitted maximised
+    if (work_area.0 > 0 && min.0 > work_area.0) || (work_area.1 > 0 && min.1 > work_area.1) {
+        f.maximize = false;
+    }
+    // mutter's type rules (window.c:recalc_features), as measured on GNOME
+    // 50.1's own Xwayland: DESKTOP, DOCK and TOOLBAR take every function;
+    // UTILITY, DIALOG, MODAL_DIALOG and MENU keep close, move and resize;
+    // SPLASHSCREEN keeps everything, as a NORMAL window
+    match kind {
+        Type::Desktop | Type::Dock | Type::Toolbar => {
+            f.close = false;
+            f.minimize = false;
+            f.maximize = false;
+            f.move_ = false;
+            f.resize = false;
+            f.fullscreen = false;
+        }
+        Type::Dialog | Type::ModalDialog | Type::Utility | Type::Menu => {
+            f.minimize = false;
+            f.maximize = false;
+            f.fullscreen = false;
+        }
+        Type::Splashscreen | Type::Normal => {}
+    }
+    // a fullscreen window may only leave fullscreen: measured, it keeps
+    // fullscreen, minimise and close but loses move, resize and maximise
+    if fullscreen {
+        f.move_ = false;
+        f.resize = false;
+        f.maximize = false;
+    }
+    // a skip-taskbar window cannot be minimised: it would be lost
+    if skip_taskbar {
+        f.minimize = false;
+    }
+    f
+}
+
+/// The `_NET_WM_ALLOWED_ACTIONS` atoms for `f`, in the order mutter writes
+/// them (`set_allowed_actions_hint`, x11/window-x11.c, measured on GNOME
+/// 50.1's own Xwayland): move, resize, fullscreen, minimise, maximise on both
+/// axes, change-desktop, close, above and below. STICK and SHADE are never wanted. The bridge cannot carry out
+/// BELOW without the extension's `below` feature, nor CHANGE_DESKTOP without
+/// `workspace`, so those two atoms are left out when it lacks them.
+pub fn allowed_actions(
+    f: Features,
+    ext_has_below: bool,
+    ext_has_workspace: bool,
+) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if f.move_ {
+        v.push("_NET_WM_ACTION_MOVE");
+    }
+    if f.resize {
+        v.push("_NET_WM_ACTION_RESIZE");
+    }
+    if f.fullscreen {
+        v.push("_NET_WM_ACTION_FULLSCREEN");
+    }
+    if f.minimize {
+        v.push("_NET_WM_ACTION_MINIMIZE");
+    }
+    if f.maximize {
+        v.push("_NET_WM_ACTION_MAXIMIZE_HORZ");
+        v.push("_NET_WM_ACTION_MAXIMIZE_VERT");
+    }
+    if ext_has_workspace {
+        v.push("_NET_WM_ACTION_CHANGE_DESKTOP");
+    }
+    if f.close {
+        v.push("_NET_WM_ACTION_CLOSE");
+    }
+    v.push("_NET_WM_ACTION_ABOVE");
+    if ext_has_below {
+        v.push("_NET_WM_ACTION_BELOW");
+    }
+    v
+}
+
 /// The atoms of `_NET_WM_STATE` the window manager knows (mutter's
 /// `atomnames.h` has these twelve, and neither `_STAYS_ON_TOP` nor
 /// `_SHADED`).
@@ -685,6 +851,20 @@ impl Property {
         }
         self.last = Some(v.clone());
         Some(v)
+    }
+
+    /// A property taken as already written with `v`: the first `write` of
+    /// the same value writes nothing. mutter writes `_NET_WM_ALLOWED_ACTIONS`
+    /// only when the actions differ from its cached default (every action),
+    /// so a plain window has no such property on GNOME's own Xwayland
+    /// (measured, S4).
+    pub fn assumed(v: Vec<u32>) -> Property {
+        Property { last: Some(v) }
+    }
+
+    /// Whether nothing was written (or assumed) yet.
+    pub fn is_unwritten(&self) -> bool {
+        self.last.is_none()
     }
 }
 
@@ -1259,6 +1439,502 @@ mod tests {
         }
     }
 
+    /// The action atoms `features` allows, written out independently of
+    /// `allowed_actions`, for the rule table.
+    fn expected_actions(f: Features, below: bool, workspace: bool) -> Vec<&'static str> {
+        let mut v = Vec::new();
+        for (on, names) in [
+            (f.move_, &["_NET_WM_ACTION_MOVE"][..]),
+            (f.resize, &["_NET_WM_ACTION_RESIZE"][..]),
+            (f.fullscreen, &["_NET_WM_ACTION_FULLSCREEN"][..]),
+            (f.minimize, &["_NET_WM_ACTION_MINIMIZE"][..]),
+            (
+                f.maximize,
+                &[
+                    "_NET_WM_ACTION_MAXIMIZE_HORZ",
+                    "_NET_WM_ACTION_MAXIMIZE_VERT",
+                ][..],
+            ),
+        ] {
+            if on {
+                v.extend_from_slice(names);
+            }
+        }
+        if workspace {
+            v.push("_NET_WM_ACTION_CHANGE_DESKTOP");
+        }
+        if f.close {
+            v.push("_NET_WM_ACTION_CLOSE");
+        }
+        v.push("_NET_WM_ACTION_ABOVE");
+        if below {
+            v.push("_NET_WM_ACTION_BELOW");
+        }
+        v
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn features_are_mutters_recalc_features_and_their_actions() {
+        // Measured on GNOME 50.1's own Xwayland (2026-10-30): the same client
+        // mapped on GNOME's Xwayland (R) and the property xprop reads there.
+        // Every row names the inputs, the features it leaves, and the actions
+        // of those features. The measurement corrected the round-1 rules:
+        // Motif's resize bit changes nothing, one fixed axis changes nothing,
+        // a fixed size in both axes also loses fullscreen, TOOLBAR loses every
+        // function, SPLASHSCREEN keeps them all, MENU loses maximise and
+        // fullscreen, and a fullscreen window loses move, resize and maximise.
+        // CHANGE_DESKTOP also comes before CLOSE in mutter's order.
+        let area = (1280, 720);
+        let none = (0, 0);
+        let all = Features::default();
+        let no_max = Features {
+            maximize: false,
+            ..all
+        };
+        let no_min_close = Features {
+            close: false,
+            minimize: false,
+            ..all
+        };
+        let only_move_close = Features {
+            close: true,
+            minimize: false,
+            maximize: false,
+            move_: true,
+            resize: true,
+            fullscreen: true,
+        };
+        let only_close = Features {
+            close: true,
+            minimize: false,
+            maximize: false,
+            move_: false,
+            resize: true,
+            fullscreen: true,
+        };
+        let only_resize = Features {
+            close: false,
+            minimize: false,
+            maximize: false,
+            move_: false,
+            resize: true,
+            fullscreen: true,
+        };
+        let fixed_both = Features {
+            maximize: false,
+            resize: false,
+            fullscreen: false,
+            ..all
+        };
+        let no_functions = Features {
+            close: false,
+            minimize: false,
+            maximize: false,
+            move_: false,
+            resize: false,
+            fullscreen: false,
+        };
+        let keep_three = Features {
+            minimize: false,
+            maximize: false,
+            fullscreen: false,
+            ..all
+        };
+        let skip = Features {
+            minimize: false,
+            ..all
+        };
+        let full = Features {
+            move_: false,
+            resize: false,
+            maximize: false,
+            ..all
+        };
+        let mwm_all = 1 | MWM_FUNC_ALL;
+        let mwm_remove_max = mwm_all | MWM_FUNC_MAXIMIZE;
+        let mwm_remove_min_close = mwm_all | MWM_FUNC_MINIMIZE | MWM_FUNC_CLOSE;
+        let mwm_remove_resize = mwm_all | MWM_FUNC_RESIZE;
+        let mwm_only_move_close = MWM_FUNC_MOVE | MWM_FUNC_CLOSE;
+        let mwm_only_close = MWM_FUNC_CLOSE;
+        let mwm_only_resize = MWM_FUNC_RESIZE;
+        let cases: &[(
+            &str,
+            Vec<u32>,
+            (i32, i32),
+            (i32, i32),
+            (i32, i32),
+            Type,
+            bool,
+            bool,
+            Features,
+        )] = &[
+            (
+                "NORMAL, nothing declared",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "Motif ALL + remove maximize",
+                vec![1, mwm_remove_max],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                no_max,
+            ),
+            (
+                "Motif ALL + remove minimize and close",
+                vec![1, mwm_remove_min_close],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                no_min_close,
+            ),
+            (
+                "Motif only move and close are listed",
+                vec![1, mwm_only_move_close],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                only_move_close,
+            ),
+            (
+                "Motif only close is listed",
+                vec![1, mwm_only_close],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                only_close,
+            ),
+            (
+                "Motif only resize is listed: resize and fullscreen stay",
+                vec![1, mwm_only_resize],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                only_resize,
+            ),
+            (
+                "Motif ALL + remove resize: resize stays",
+                vec![1, mwm_remove_resize],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "Motif functions absent (decorations only)",
+                vec![2, 0, 1],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "fixed size in both axes",
+                vec![],
+                (300, 200),
+                (300, 200),
+                area,
+                Type::Normal,
+                false,
+                false,
+                fixed_both,
+            ),
+            (
+                "fixed width only: nothing is taken away",
+                vec![],
+                (300, 100),
+                (300, 400),
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "fixed height only: nothing is taken away",
+                vec![],
+                (100, 200),
+                (400, 200),
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "minimum wider than the work area",
+                vec![],
+                (1400, 100),
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                no_max,
+            ),
+            (
+                "minimum taller than the work area",
+                vec![],
+                (100, 900),
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                no_max,
+            ),
+            (
+                "minimum exactly the work area: still maximisable",
+                vec![],
+                (1280, 720),
+                none,
+                area,
+                Type::Normal,
+                false,
+                false,
+                all,
+            ),
+            (
+                "DESKTOP",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Desktop,
+                false,
+                false,
+                no_functions,
+            ),
+            (
+                "DOCK",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Dock,
+                false,
+                false,
+                no_functions,
+            ),
+            (
+                "SPLASHSCREEN keeps every function",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Splashscreen,
+                false,
+                false,
+                all,
+            ),
+            (
+                "DIALOG",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Dialog,
+                false,
+                false,
+                keep_three,
+            ),
+            (
+                "MODAL_DIALOG",
+                vec![],
+                none,
+                none,
+                area,
+                Type::ModalDialog,
+                false,
+                false,
+                keep_three,
+            ),
+            (
+                "UTILITY",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Utility,
+                false,
+                false,
+                keep_three,
+            ),
+            (
+                "TOOLBAR loses every function",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Toolbar,
+                false,
+                false,
+                no_functions,
+            ),
+            (
+                "MENU: no minimise, maximise or fullscreen",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Menu,
+                false,
+                false,
+                keep_three,
+            ),
+            (
+                "skip-taskbar",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Normal,
+                true,
+                false,
+                skip,
+            ),
+            (
+                "fullscreen: no move, resize or maximise",
+                vec![],
+                none,
+                none,
+                area,
+                Type::Normal,
+                false,
+                true,
+                full,
+            ),
+            (
+                "fixed size and skip-taskbar together",
+                vec![],
+                (300, 200),
+                (300, 200),
+                area,
+                Type::Normal,
+                true,
+                false,
+                Features {
+                    minimize: false,
+                    ..fixed_both
+                },
+            ),
+        ];
+        assert!(cases.len() >= 20);
+        for (name, motif, min, max, work, kind, skip, fullscreen, want) in cases {
+            let got = features(motif, *min, *max, *work, *kind, *skip, *fullscreen);
+            assert_eq!(got, *want, "{name}: features");
+            assert_eq!(
+                allowed_actions(got, true, true),
+                expected_actions(*want, true, true),
+                "{name}: actions"
+            );
+            assert_eq!(
+                allowed_actions(got, false, false),
+                expected_actions(*want, false, false),
+                "{name}: actions without the extension features"
+            );
+        }
+    }
+
+    #[test]
+    fn the_extension_features_drop_below_and_change_desktop() {
+        let all = Features::default();
+        let with = allowed_actions(all, true, true);
+        assert_eq!(
+            with,
+            [
+                "_NET_WM_ACTION_MOVE",
+                "_NET_WM_ACTION_RESIZE",
+                "_NET_WM_ACTION_FULLSCREEN",
+                "_NET_WM_ACTION_MINIMIZE",
+                "_NET_WM_ACTION_MAXIMIZE_HORZ",
+                "_NET_WM_ACTION_MAXIMIZE_VERT",
+                "_NET_WM_ACTION_CHANGE_DESKTOP",
+                "_NET_WM_ACTION_CLOSE",
+                "_NET_WM_ACTION_ABOVE",
+                "_NET_WM_ACTION_BELOW",
+            ]
+        );
+        // no `below`: BELOW goes; no `workspace`: CHANGE_DESKTOP goes; the
+        // other atoms keep their places
+        assert_eq!(
+            allowed_actions(all, false, true),
+            [
+                "_NET_WM_ACTION_MOVE",
+                "_NET_WM_ACTION_RESIZE",
+                "_NET_WM_ACTION_FULLSCREEN",
+                "_NET_WM_ACTION_MINIMIZE",
+                "_NET_WM_ACTION_MAXIMIZE_HORZ",
+                "_NET_WM_ACTION_MAXIMIZE_VERT",
+                "_NET_WM_ACTION_CHANGE_DESKTOP",
+                "_NET_WM_ACTION_CLOSE",
+                "_NET_WM_ACTION_ABOVE",
+            ]
+        );
+        assert_eq!(
+            allowed_actions(all, true, false),
+            [
+                "_NET_WM_ACTION_MOVE",
+                "_NET_WM_ACTION_RESIZE",
+                "_NET_WM_ACTION_FULLSCREEN",
+                "_NET_WM_ACTION_MINIMIZE",
+                "_NET_WM_ACTION_MAXIMIZE_HORZ",
+                "_NET_WM_ACTION_MAXIMIZE_VERT",
+                "_NET_WM_ACTION_CLOSE",
+                "_NET_WM_ACTION_ABOVE",
+                "_NET_WM_ACTION_BELOW",
+            ]
+        );
+        assert_eq!(
+            allowed_actions(all, false, false),
+            [
+                "_NET_WM_ACTION_MOVE",
+                "_NET_WM_ACTION_RESIZE",
+                "_NET_WM_ACTION_FULLSCREEN",
+                "_NET_WM_ACTION_MINIMIZE",
+                "_NET_WM_ACTION_MAXIMIZE_HORZ",
+                "_NET_WM_ACTION_MAXIMIZE_VERT",
+                "_NET_WM_ACTION_CLOSE",
+                "_NET_WM_ACTION_ABOVE",
+            ]
+        );
+        // never STICK or SHADE
+        assert!(
+            !with
+                .iter()
+                .any(|a| a.contains("STICK") || a.contains("SHADE"))
+        );
+    }
+
     #[test]
     fn a_pre_map_maximise_and_fullscreen_are_asked_before_the_first_commit() {
         // mutter applies them at manage (window-props.c:819-855): the
@@ -1803,5 +2479,19 @@ mod tests {
         assert_eq!(wm_state(Icccm::Normal), [1, 0]);
         assert_eq!(wm_state(Icccm::Iconic), [3, 0]);
         assert_eq!(wm_state(Icccm::Withdrawn), [0, 0]);
+    }
+
+    #[test]
+    fn an_assumed_property_writes_only_a_change() {
+        let mut p = Property::assumed(vec![1, 2, 3]);
+        assert!(!p.is_unwritten());
+        assert_eq!(p.write(vec![1, 2, 3]), None, "the default is not written");
+        assert_eq!(p.write(vec![1, 2]), Some(vec![1, 2]), "a change is");
+        assert_eq!(
+            p.write(vec![1, 2, 3]),
+            Some(vec![1, 2, 3]),
+            "and back again"
+        );
+        assert!(Property::default().is_unwritten());
     }
 }

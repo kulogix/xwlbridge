@@ -126,6 +126,20 @@ impl State {
                     s.dirty = true;
                 }
                 self.paint(e.window);
+                // a fixed size (or a minimum larger than the work area) takes
+                // resize/maximise away, and the header's buttons follow
+                self.refresh_actions(e.window);
+            }
+            // S4/W10: the Motif functions changed: mutter recalculates the
+            // window's features and its allowed actions
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.motif_wm_hints
+                    && self
+                        .windows
+                        .get(&e.window)
+                        .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
+            {
+                self.refresh_actions(e.window)
             }
             // a CSD window's shadow margins changed: refresh the cached
             // resize border (no X round-trip on every pointer motion)
