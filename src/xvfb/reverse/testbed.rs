@@ -3818,6 +3818,47 @@ mod tests {
 
     #[cfg(feature = "gnome")]
     #[test]
+    fn an_override_redirect_toplevel_inside_the_top_bar_is_placed_as_a_user_move() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        let mut features = OR_FEATURES.to_vec();
+        features.push("or-unconstrained");
+        sync_features(&mut bed, &features);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        let s = bed.state.windows.get(&w).expect("shown");
+        assert!(s.or_toplevel);
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPositionUnconstrained {
+                    xid: w,
+                    x: 400,
+                    y: 30,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    above: true,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                    user_time: None,
+                    no_input: Some(true),
+                    restore_rect: None,
+                    minimized: None,
+                },
+                Request::Stick { xid: w, on: true },
+            ],
+            "the user-move position, before the first frame"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
     fn a_notification_of_a_client_with_a_shown_window_is_a_toplevel_not_a_popup_of_it() {
         let mut bed = bed!(true, []);
         set_sync_scale(&mut bed, 1);
@@ -3891,7 +3932,7 @@ mod tests {
             [Request::MoveResize {
                 xid: w,
                 rect: Rect::new(700, 40, 200, 100),
-                flags: 0,
+                flags: crate::xvfb::winsync::mr::USER,
             }]
         );
         // its reply, then the desktop reporting the position it already has
@@ -3949,7 +3990,7 @@ mod tests {
             [Request::MoveResize {
                 xid: w,
                 rect: Rect::new(710, 40, 200, 100),
-                flags: 0,
+                flags: crate::xvfb::winsync::mr::USER,
             }]
         );
     }

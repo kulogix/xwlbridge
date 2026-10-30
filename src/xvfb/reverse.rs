@@ -5824,18 +5824,19 @@ impl State {
         let auto_empty = kind == "tooltip" || kind == "notification";
         let declared = self.declared_kind(w);
         let type_ = declared.map_or(0, wmstate::initial_type);
-        let (has_state, has_type, has_skip, has_focus, has_stick) =
-            self.sync
-                .as_ref()
-                .map_or((false, false, false, false, false), |s| {
-                    (
-                        s.has("initial-state"),
-                        s.has("window-type"),
-                        s.has("skip-taskbar"),
-                        s.has("map-focus"),
-                        s.has("stick"),
-                    )
-                });
+        let (has_state, has_type, has_skip, has_focus, has_stick, has_unconstrained) = self
+            .sync
+            .as_ref()
+            .map_or((false, false, false, false, false, false), |s| {
+                (
+                    s.has("initial-state"),
+                    s.has("window-type"),
+                    s.has("skip-taskbar"),
+                    s.has("map-focus"),
+                    s.has("stick"),
+                    s.has("or-unconstrained"),
+                )
+            });
         let compositor = self.compositor.clone().expect("checked at start");
         let wm_base = self.wm_base.clone().expect("checked at start");
         let surface = self.surfaces.create(&compositor, qh, w);
@@ -5872,11 +5873,23 @@ impl State {
                 .geo
                 .space()
                 .to_desk(Rect::new(i32::from(x), i32::from(y), 1, 1));
-            sync.tell(Request::SetInitialPosition {
-                xid: w,
-                x: desk.x,
-                y: desk.y,
-            });
+            // V35: a user move is not kept out of the top bar by the
+            // work-area constraint, so an override-redirect window at y < the
+            // top bar's height stays at its exact X position, as on GNOME's
+            // own Xwayland.
+            if has_unconstrained {
+                sync.tell(Request::SetInitialPositionUnconstrained {
+                    xid: w,
+                    x: desk.x,
+                    y: desk.y,
+                });
+            } else {
+                sync.tell(Request::SetInitialPosition {
+                    xid: w,
+                    x: desk.x,
+                    y: desk.y,
+                });
+            }
             if has_state {
                 sync.tell(Request::SetInitialState {
                     xid: w,

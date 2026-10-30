@@ -587,12 +587,12 @@ impl Geometry {
         w.late = None;
         // a held-button move is the client's own drag: mutter's user-move
         // constraints apply (it may cross monitors); an override-redirect
-        // toplevel is never constrained at all; anything else stays in the
-        // work area of the monitor it goes to
-        let flags = if w.held {
+        // toplevel is never constrained at all: a user move is the one mutter
+        // does not keep out of the top bar (V35 measured 0,0 stays 0,0), as
+        // mutter never constrains an override-redirect window; anything else
+        // stays in the work area of the monitor it goes to
+        let flags = if w.held || w.free {
             mr::USER
-        } else if w.free {
-            0
         } else {
             mr::CLAMP
         };
@@ -1738,6 +1738,15 @@ pub enum Request {
         x: i32,
         y: i32,
     },
+    /// Like `SetInitialPosition`, but as a user move: mutter does not keep
+    /// the first frame out of the work area (an override-redirect window
+    /// inside GNOME's top bar stays at its X position), when the extension
+    /// has `or-unconstrained`.
+    SetInitialPositionUnconstrained {
+        xid: Xid,
+        x: i32,
+        y: i32,
+    },
     SetInitialState {
         xid: Xid,
         above: bool,
@@ -1837,6 +1846,7 @@ impl Request {
         match self {
             Request::MoveResize { .. } => "MoveResize",
             Request::SetInitialPosition { .. } => "SetInitialPosition",
+            Request::SetInitialPositionUnconstrained { .. } => "SetInitialPositionUnconstrained",
             Request::SetInitialState { .. } => "SetInitialState",
             Request::SetOpacity { .. } => "SetOpacity",
             Request::SetNoFocus { .. } => "SetNoFocus",
@@ -1862,6 +1872,7 @@ impl Request {
         match *self {
             Request::MoveResize { xid, .. }
             | Request::SetInitialPosition { xid, .. }
+            | Request::SetInitialPositionUnconstrained { xid, .. }
             | Request::SetInitialState { xid, .. }
             | Request::SetOpacity { xid, .. }
             | Request::SetNoFocus { xid, .. }
@@ -2019,6 +2030,8 @@ pub mod bus {
 ///   rectangle applied (after clamping; a new size is the one asked for
 ///   until the client has drawn it);
 /// - `SetInitialPosition(s tag, i x, i y)`,
+///   `SetInitialPositionUnconstrained(s tag, i x, i y)` (a user move, so
+///   mutter keeps it out of the work area's constraint),
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`, `restore_rect`,
 ///   `minimized`),
@@ -2504,7 +2517,8 @@ pub mod bus {
                             wire: wire(&m),
                         }))
                     }),
-                Request::SetInitialPosition { xid, x, y } => {
+                Request::SetInitialPosition { xid, x, y }
+                | Request::SetInitialPositionUnconstrained { xid, x, y } => {
                     proxy.call(method, &(t(xid), x, y)).map(none)
                 }
                 Request::SetInitialState {
@@ -2861,7 +2875,7 @@ mod tests {
         // (the free windows are independent: this also shows the ordinary
         // one keeps its clamp in the same frame)
         g.x_configured(7, r(310, 20), 2, t);
-        assert_eq!(g.frame(7).map(|m| m.flags), Some(0));
+        assert_eq!(g.frame(7).map(|m| m.flags), Some(mr::USER));
         assert_eq!(g.frame(XID).map(|m| m.flags), Some(mr::CLAMP));
     }
 
@@ -4933,6 +4947,8 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
   <arg type="u" direction="in"/><arg type="(iiii)" name="applied" direction="out"/></method>
  <method name="SetInitialPosition"><arg type="s" direction="in"/><arg type="i" direction="in"/>
   <arg type="i" direction="in"/></method>
+ <method name="SetInitialPositionUnconstrained"><arg type="s" direction="in"/><arg type="i" direction="in"/>
+  <arg type="i" direction="in"/></method>
  <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
  <method name="SetNoFocus"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
@@ -4992,6 +5008,11 @@ const windows = {
     },
     SetInitialPositionAsync([tag, x, y], inv) {
         calls.push(`SetInitialPosition ${tag} ${x},${y}`);
+        if (mine(tag, inv))
+            inv.return_value(null);
+    },
+    SetInitialPositionUnconstrainedAsync([tag, x, y], inv) {
+        calls.push(`SetInitialPositionUnconstrained ${tag} ${x},${y}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },

@@ -74,8 +74,8 @@ const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 const BELOW_LOWERS_PER_SECOND = 4; // the loop guard: lowers of a below window per second
 
 const FEATURES = [
-    'move-resize', 'clamp-work-area', 'initial-position', 'initial-state', 'initial-restore',
-    'initial-minimized', 'activate', 'focus', 'raise', 'restack',
+    'move-resize', 'clamp-work-area', 'initial-position', 'or-unconstrained', 'initial-state',
+    'initial-restore', 'initial-minimized', 'activate', 'focus', 'raise', 'restack',
     'above', 'below', 'demands-attention', 'map-focus', 'no-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
@@ -108,6 +108,11 @@ const IFACE_XML = `
       <arg type="(iiii)" name="applied" direction="out"/>
     </method>
     <method name="SetInitialPosition">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="i" name="x" direction="in"/>
+      <arg type="i" name="y" direction="in"/>
+    </method>
+    <method name="SetInitialPositionUnconstrained">
       <arg type="s" name="tag" direction="in"/>
       <arg type="i" name="x" direction="in"/>
       <arg type="i" name="y" direction="in"/>
@@ -681,21 +686,32 @@ export default class XwlbridgeWindows extends Extension {
             return;
         const r = win.get_frame_rect();
         if (r.x !== p.x || r.y !== p.y)
-            win.move_frame(false, p.x, p.y);
+            win.move_frame(p.unconstrained === true, p.x, p.y);
     }
 
     _setInitialPosition(pid, [tag, x, y]) {
+        return this._placeInitial(pid, tag, x, y, false);
+    }
+
+    // V35: an override-redirect toplevel inside the top bar stays there. A
+    // user move (`move_frame(true, ...)`) is not constrained to the work
+    // area, while mutter's placement of a plain toplevel is.
+    _setInitialPositionUnconstrained(pid, [tag, x, y]) {
+        return this._placeInitial(pid, tag, x, y, true);
+    }
+
+    _placeInitial(pid, tag, x, y, unconstrained) {
         checkTag(tag);
         checkPosition(x, y);
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
             if (t && t.tag === tag && t.pid === pid && t.shown) {
                 if (!win.is_fullscreen() && !isMaximized(win))
-                    win.move_frame(false, x, y);
+                    win.move_frame(unconstrained, x, y);
                 return null;
             }
         }
-        this._storePending(pid, tag, {x, y});
+        this._storePending(pid, tag, {x, y, unconstrained});
         return null;
     }
 
@@ -1413,6 +1429,7 @@ export default class XwlbridgeWindows extends Extension {
         add('Features', () => new GLib.Variant('(as)', [this._features()]), false);
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);
+        add('SetInitialPositionUnconstrained', this._setInitialPositionUnconstrained);
         add('SetInitialState', this._setInitialState);
         add('SetNoFocus', this._setNoFocus);
         add('SetOpacity', this._setOpacity);

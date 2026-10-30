@@ -348,10 +348,27 @@ elif [ "$MODE" = state ]; then
   echo "plain override-redirect window measured at $OP (asked for 0,0)"
   check "a plain override-redirect window at 0,0 is shown" "$(desk or-window title)" "or-window"
   # mutter keeps a toplevel's top edge out of the top bar (a constraint it never applies to a real
-  # override-redirect window): 0,0 or just below the top bar, and X keeps the client's 0,0 either way
-  case "$OP" in 0,0|0,32) OPPOS=ok ;; *) OPPOS=$OP ;; esac
-  check "a plain override-redirect window at 0,0 is shown at 0,0 or just below the top bar" "$OPPOS" "ok"
+  # override-redirect window): with the extension's or-unconstrained feature the initial position is
+  # a user move, so it stays at 0,0; without it, 0,0 or just below the top bar. X keeps the client's
+  # 0,0 either way.
+  if gdbus call --session -d org.xwlbridge.Windows -o /org/xwlbridge/Windows \
+       -m org.xwlbridge.Windows1.Features | grep -q "'or-unconstrained'"; then
+    check "a plain override-redirect window at 0,0 is shown at exactly 0,0" "$OP" "0,0"
+  else
+    case "$OP" in 0,0|0,32) OPPOS=ok ;; *) OPPOS=$OP ;; esac
+    check "a plain override-redirect window at 0,0 is shown at 0,0 or just below the top bar" "$OPPOS" "ok"
+  fi
   check "... and X keeps the client's position" "$(xpos "$(head -1 "$OUT/orplain.id")")" "0,0"
+  if gdbus call --session -d org.xwlbridge.Windows -o /org/xwlbridge/Windows \
+       -m org.xwlbridge.Windows1.Features | grep -q "'or-unconstrained'"; then
+    # the client moves its own override-redirect window away and back into the top bar (a notification
+    # sliding in): its moves are user moves too, so mutter does not push it below the top bar
+    ORW=$(head -1 "$OUT/orplain.id")
+    X animate "$ORW" 300 300 0 0 10; sleep 1
+    check "the client moves its override-redirect window to 300,300: the desktop follows" "$(dpos or-window)" "300,300"
+    X animate "$ORW" 0 0 0 0 10; sleep 1
+    check "... and back to 0,0: exactly 0,0, not below the top bar" "$(dpos or-window)" "0,0"
+  fi
   # E2/BL-3: a palette that maps does not take the keyboard (mutter never focuses a UTILITY on map), and its
   # type forces skip-taskbar (out of Alt+Tab and the dash) with no hint from the client
   X premap palette type:_NET_WM_WINDOW_TYPE_UTILITY >"$OUT/palette.id" 2>&1 & PIDS="$PIDS $!"
