@@ -286,11 +286,10 @@ impl DesktopIndex {
     }
 }
 
-/// The file name a generated entry for `app_id` gets below the applications
-/// directory: its bytes, with everything outside `[A-Za-z0-9._-]` replaced by
-/// `_`, no leading dot and at most [`MAX_GENERATED_NAME`] bytes. Its desktop id
-/// is `xwlbridge-<name>.desktop` (the file is in the `xwlbridge`
-/// subdirectory, as GLib reads subdirectory ids).
+/// The file name a generated entry for `app_id` gets, before the
+/// `xwlbridge-` prefix and `.desktop`: its bytes, with everything outside
+/// `[A-Za-z0-9._-]` replaced by `_`, no leading dot and at most
+/// [`MAX_GENERATED_NAME`] bytes.
 pub fn generated_file_name(app_id: &str) -> Option<String> {
     let mut name: String = app_id
         .bytes()
@@ -302,6 +301,22 @@ pub fn generated_file_name(app_id: &str) -> Option<String> {
     name = name.trim_start_matches('.').to_owned();
     name.truncate(MAX_GENERATED_NAME);
     (!name.is_empty()).then_some(name)
+}
+
+/// The desktop id of a generated entry for `app_id`:
+/// `xwlbridge-<name>.desktop`. It is the same at the top level of the
+/// applications directory and in the old `xwlbridge` subdirectory (GLib
+/// prefixes subdirectory ids), so moving an entry keeps its id.
+pub fn generated_desktop_id(app_id: &str) -> Option<String> {
+    generated_file_name(app_id).map(|name| format!("xwlbridge-{name}.desktop"))
+}
+
+/// Where a generated entry for `app_id` lives in `applications`: at the top
+/// level, as `xwlbridge-<name>.desktop`, where GNOME's app monitor sees a file
+/// added after the shell started (it watches only the top level of each
+/// applications directory).
+pub fn generated_path(applications: &Path, app_id: &str) -> Option<PathBuf> {
+    generated_desktop_id(app_id).map(|id| applications.join(id))
 }
 
 /// The longest generated file name (before `.desktop`): a desktop id stays
@@ -563,12 +578,78 @@ enum GeneratedExec {
     Unknown,
 }
 
+/// The subdirectory earlier versions wrote generated entries into; GLib gives
+/// its files the `xwlbridge-` desktop-id prefix.
+const LEGACY_GENERATED_DIR: &str = "xwlbridge";
+
+/// Moves generated entries from the old `applications/xwlbridge/`
+/// subdirectory to the top level of `applications`, where GNOME's app monitor
+/// sees a file added after the shell started. Only regular `*.desktop` files
+/// carrying [`is_generated`]'s marker are moved, to the name their old desktop
+/// id already had (`xwlbridge-<file name>`). A foreign top-level file is never
+/// overwritten; an old entry whose top-level target is already generated is
+/// dropped as the duplicate it is. The subdirectory is removed only when it is
+/// empty. Returns how many old files were moved or dropped.
+pub fn migrate_generated(applications: &Path) -> io::Result<usize> {
+    let legacy = applications.join(LEGACY_GENERATED_DIR);
+    let entries = match fs::read_dir(&legacy) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let _ = fs::remove_dir(&legacy);
+            return Ok(0);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut moved = 0;
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !name.ends_with(".desktop") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(contents) = fs::read(&path) else {
+            continue;
+        };
+        if !is_generated(&String::from_utf8_lossy(&contents)) {
+            continue;
+        }
+        let target = applications.join(format!("xwlbridge-{name}"));
+        match fs::read(&target) {
+            Ok(existing) => {
+                // Never remove or replace a file that is not ours. A top-level
+                // entry that is ours is the current one; the old copy is a
+                // duplicate of the same desktop id.
+                if is_generated(&String::from_utf8_lossy(&existing))
+                    && fs::remove_file(&path).is_ok()
+                {
+                    moved += 1;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if fs::rename(&path, &target).is_ok() {
+                    moved += 1;
+                }
+            }
+            Err(_) => {}
+        }
+    }
+    let _ = fs::remove_dir(&legacy);
+    Ok(moved)
+}
+
 /// Removes the generated entries in `dir` that no longer serve: regular
 /// `*.desktop` files carrying [`is_generated`]'s marker whose `Exec` program is
 /// gone, or that have not been modified for 30 days. A file without the marker
-/// is never touched, and symlinks are neither followed nor removed. Returns how
-/// many files were removed; the directory goes too when it was left empty.
-pub fn clean_generated(dir: &Path) -> io::Result<usize> {
+/// is never touched, and symlinks are neither followed nor removed.
+fn clean_generated_in(dir: &Path, remove_when_empty: bool) -> io::Result<usize> {
     let now = SystemTime::now();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -614,9 +695,21 @@ pub fn clean_generated(dir: &Path) -> io::Result<usize> {
             }
         }
     }
-    if removed > 0 {
+    if remove_when_empty {
         let _ = fs::remove_dir(dir);
     }
+    Ok(removed)
+}
+
+/// Removes the generated entries in both places that no longer serve: the top
+/// level of `applications` (where new entries go) and the old
+/// `applications/xwlbridge/` subdirectory. Only files carrying
+/// [`is_generated`]'s marker are touched; the applications directory itself is
+/// never removed, and the old subdirectory goes when it is left empty.
+/// Returns how many files were removed.
+pub fn clean_generated(applications: &Path) -> io::Result<usize> {
+    let mut removed = clean_generated_in(applications, false)?;
+    removed += clean_generated_in(&applications.join(LEGACY_GENERATED_DIR), true)?;
     Ok(removed)
 }
 
@@ -1171,6 +1264,25 @@ mod tests {
     }
 
     #[test]
+    fn a_generated_entry_lives_at_the_top_level_with_the_same_desktop_id() {
+        let temp = TempDir::new();
+        let apps = temp.applications("applications");
+        assert_eq!(
+            generated_desktop_id("xclock").as_deref(),
+            Some("xwlbridge-xclock.desktop")
+        );
+        assert_eq!(
+            generated_path(&apps, "My App").unwrap(),
+            apps.join("xwlbridge-My_App.desktop")
+        );
+        assert_eq!(
+            generated_path(&apps, "..foo").unwrap(),
+            apps.join("xwlbridge-foo.desktop")
+        );
+        assert_eq!(generated_path(&apps, ""), None);
+    }
+
+    #[test]
     fn generated_entries_parse_and_quote_like_desktop_files() {
         let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", None, None);
         let parsed = DesktopEntry::parse(&entry);
@@ -1205,8 +1317,7 @@ mod tests {
     fn a_generated_entry_resolves_as_a_startup_wmclass_app() {
         let temp = TempDir::new();
         let apps = temp.applications("apps");
-        let dir = apps.join("xwlbridge");
-        let path = dir.join("foo.desktop");
+        let path = generated_path(&apps, "foo").unwrap();
         let entry = generated_entry(
             "foo",
             "Foo",
@@ -1226,9 +1337,9 @@ mod tests {
     #[test]
     fn generated_files_are_written_only_when_ours_and_different() {
         let temp = TempDir::new();
-        let dir = temp.path.join("applications/xwlbridge");
+        let dir = temp.path.join("applications");
         fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("foo.desktop");
+        let path = dir.join("xwlbridge-foo.desktop");
         let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\n";
         fs::write(&path, foreign).unwrap();
         let entry = generated_entry(
@@ -1276,12 +1387,95 @@ mod tests {
     }
 
     fn generated_at(temp: &TempDir, name: &str, argv0: Option<&str>) -> (PathBuf, PathBuf) {
-        let dir = temp.path.join("applications/xwlbridge");
+        let dir = temp.path.join("applications");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(name);
         let entry = generated_entry("foo", "Foo", "/usr/bin/xwlbridge", argv0, None);
         fs::write(&path, entry).unwrap();
         (dir, path)
+    }
+
+    #[test]
+    fn migration_moves_generated_entries_to_the_top_level_and_removes_the_empty_subdirectory() {
+        let temp = TempDir::new();
+        let apps = temp.applications("applications");
+        let legacy = apps.join("xwlbridge");
+        fs::create_dir_all(&legacy).unwrap();
+        let entry = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
+        fs::write(legacy.join("foo.desktop"), &entry).unwrap();
+
+        assert_eq!(migrate_generated(&apps).unwrap(), 1);
+        let top = apps.join("xwlbridge-foo.desktop");
+        assert_eq!(fs::read_to_string(&top).unwrap(), entry);
+        assert!(!legacy.exists(), "the emptied old subdirectory goes too");
+
+        // The desktop id is the one the old subdirectory file had.
+        let index = build(vec![apps]);
+        assert!(index.apps.contains_key("xwlbridge-foo.desktop"));
+        assert_eq!(index.resolve("foo", "Foo"), Some("foo".to_owned()));
+    }
+
+    #[test]
+    fn migration_leaves_foreign_files_and_their_subdirectory_alone() {
+        let temp = TempDir::new();
+        let apps = temp.applications("applications");
+        let legacy = apps.join("xwlbridge");
+        fs::create_dir_all(&legacy).unwrap();
+        let ours = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
+        fs::write(legacy.join("foo.desktop"), &ours).unwrap();
+        let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\n";
+        fs::write(legacy.join("other.desktop"), foreign).unwrap();
+
+        assert_eq!(migrate_generated(&apps).unwrap(), 1);
+        assert!(apps.join("xwlbridge-foo.desktop").exists());
+        assert!(!legacy.join("foo.desktop").exists());
+        assert!(legacy.join("other.desktop").exists());
+        assert_eq!(
+            fs::read_to_string(legacy.join("other.desktop")).unwrap(),
+            foreign
+        );
+        assert!(legacy.exists(), "a foreign file keeps the old directory");
+    }
+
+    #[test]
+    fn migration_never_overwrites_a_foreign_top_level_file() {
+        let temp = TempDir::new();
+        let apps = temp.applications("applications");
+        let legacy = apps.join("xwlbridge");
+        fs::create_dir_all(&legacy).unwrap();
+        let ours = generated_entry(
+            "foo",
+            "Foo",
+            "/usr/bin/xwlbridge",
+            Some("/usr/bin/foo"),
+            None,
+        );
+        fs::write(legacy.join("foo.desktop"), &ours).unwrap();
+        let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\n";
+        fs::write(apps.join("xwlbridge-foo.desktop"), foreign).unwrap();
+
+        assert_eq!(migrate_generated(&apps).unwrap(), 0);
+        assert_eq!(
+            fs::read_to_string(apps.join("xwlbridge-foo.desktop")).unwrap(),
+            foreign
+        );
+        assert_eq!(
+            fs::read_to_string(legacy.join("foo.desktop")).unwrap(),
+            ours
+        );
+        assert!(legacy.exists());
     }
 
     fn make_stale(path: &Path) {
@@ -1293,10 +1487,14 @@ mod tests {
     #[test]
     fn generated_entries_whose_program_is_gone_are_removed() {
         let temp = TempDir::new();
-        let (dir, path) = generated_at(&temp, "gone.desktop", Some("/nonexistent/xwlbridge-app"));
+        let (dir, path) = generated_at(
+            &temp,
+            "xwlbridge-gone.desktop",
+            Some("/nonexistent/xwlbridge-app"),
+        );
         assert_eq!(clean_generated(&dir).unwrap(), 1);
         assert!(!path.exists());
-        assert!(!dir.exists(), "an empty directory we left goes too");
+        assert!(dir.exists(), "the applications directory itself stays");
     }
 
     #[test]
@@ -1322,7 +1520,7 @@ mod tests {
     #[test]
     fn a_file_without_the_marker_is_kept_byte_identical() {
         let temp = TempDir::new();
-        let dir = temp.path.join("applications/xwlbridge");
+        let dir = temp.path.join("applications");
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("foreign.desktop");
         let foreign = "[Desktop Entry]\nType=Application\nName=Not ours\nExec=\"/nonexistent/app\" run \"x\"\n";
@@ -1335,7 +1533,7 @@ mod tests {
     #[test]
     fn a_symlink_is_neither_followed_nor_removed() {
         let temp = TempDir::new();
-        let dir = temp.path.join("applications/xwlbridge");
+        let dir = temp.path.join("applications");
         fs::create_dir_all(&dir).unwrap();
         let target = temp.path.join("outside.desktop");
         fs::write(
@@ -1487,21 +1685,66 @@ mod tests {
     }
 
     #[test]
+    fn clean_generated_removes_entries_in_both_places_and_no_foreign_file() {
+        let temp = TempDir::new();
+        let apps = temp.applications("applications");
+        let legacy = apps.join("xwlbridge");
+        fs::create_dir_all(&legacy).unwrap();
+        let top = apps.join("xwlbridge-top.desktop");
+        let old = legacy.join("old.desktop");
+        let top_foreign = apps.join("xwlbridge-foreign.desktop");
+        let old_foreign = legacy.join("foreign.desktop");
+        let entry = generated_entry(
+            "top",
+            "Top",
+            "/usr/bin/xwlbridge",
+            Some("/nonexistent/top"),
+            None,
+        );
+        fs::write(&top, &entry).unwrap();
+        let old_entry = generated_entry(
+            "old",
+            "Old",
+            "/usr/bin/xwlbridge",
+            Some("/nonexistent/old"),
+            None,
+        );
+        fs::write(&old, &old_entry).unwrap();
+        fs::write(
+            &top_foreign,
+            "[Desktop Entry]\nType=Application\nName=Not ours\n",
+        )
+        .unwrap();
+        fs::write(
+            &old_foreign,
+            "[Desktop Entry]\nType=Application\nName=Not ours\n",
+        )
+        .unwrap();
+
+        assert_eq!(clean_generated(&apps).unwrap(), 2);
+        assert!(!top.exists());
+        assert!(!old.exists());
+        assert!(top_foreign.exists());
+        assert!(old_foreign.exists());
+        assert!(apps.exists(), "the applications directory itself stays");
+        assert!(legacy.exists(), "a foreign file keeps the old directory");
+    }
+
+    #[test]
     fn clean_generated_removes_the_entrys_icon_and_no_other_png() {
         let temp = TempDir::new();
         let apps = temp.applications("apps");
-        let dir = apps.join("xwlbridge");
         let icon = a_red_icon(3);
         let png = write_icon(&temp.path, "foo", &icon).unwrap();
         let foreign = png.parent().unwrap().join("xwlbridge-other.png");
         fs::write(&foreign, b"not ours").unwrap();
         let other = png.parent().unwrap().join("other.png");
         fs::write(&other, b"not ours either").unwrap();
-        let path = dir.join("foo.desktop");
+        let path = apps.join("xwlbridge-foo.desktop");
         let entry = generated_entry("foo", "Foo", "/bin/sh", None, Some(&png));
         write_generated(&path, &entry).unwrap();
         make_stale(&path);
-        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert_eq!(clean_generated(&apps).unwrap(), 1);
         assert!(!path.exists());
         assert!(!png.exists(), "the generated entry's PNG goes too");
         assert!(foreign.exists(), "another bridge PNG is not touched");

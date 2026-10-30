@@ -815,20 +815,28 @@ session_env() {
   printf '%s' "$v"
 }
 
-# the hidden entries the bridge writes for unmatched X apps (-showwindows)
+# the hidden entries the bridge writes for unmatched X apps (-showwindows): at
+# the top level of applications/ and in the old xwlbridge/ subdirectory
 generated_entries_dir() {
   local d; d=$(session_env XDG_DATA_HOME)
   [ -n "$d" ] || d=$HOME/.local/share
-  printf '%s/applications/xwlbridge\n' "$d"
+  printf '%s/applications\n' "$d"
 }
 
 generated_entries_count() {
-  local dir=$1 n=0 f
-  [ -d "$dir" ] && [ ! -L "$dir" ] || { printf '0\n'; return; }
-  for f in "$dir"/*.desktop; do
+  local root=$1 old n=0 f
+  [ -d "$root" ] && [ ! -L "$root" ] || { printf '0\n'; return; }
+  for f in "$root"/xwlbridge-*.desktop; do
     [ -f "$f" ] && [ ! -L "$f" ] || continue
     grep -qxF 'X-Xwlbridge-Generated=true' "$f" && n=$((n + 1))
   done
+  old=$root/xwlbridge
+  if [ -d "$old" ] && [ ! -L "$old" ]; then
+    for f in "$old"/*.desktop; do
+      [ -f "$f" ] && [ ! -L "$f" ] || continue
+      grep -qxF 'X-Xwlbridge-Generated=true' "$f" && n=$((n + 1))
+    done
+  fi
   printf '%s\n' "$n"
 }
 
@@ -1170,7 +1178,7 @@ cmd_doctor() {
   if [ "$de_n" -gt 0 ]; then
     if [ "${CFG[desktopfiles]}" = off ]; then
       report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir" \
-        "desktopfiles=off: these are left from an earlier run; uninstall.sh removes them, or delete $de_dir"
+        "desktopfiles=off: these are left from an earlier run; uninstall.sh removes them"
     else
       report info bridge.desktop_entries "desktop entries: $de_n generated in $de_dir"
     fi

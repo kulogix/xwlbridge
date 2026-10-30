@@ -33,6 +33,7 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
+import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
@@ -81,6 +82,10 @@ const FEATURES = [
     'pointer',
     // _NET_WM_WINDOW_OPACITY on the window actor (E11)
     'opacity',
+    // AppsChanged: the shell rescanned its application directories, so the
+    // bridge can send the app id of windows the shell may have grouped
+    // wrongly (a generated entry loaded after its window was mapped)
+    'apps-changed',
 ];
 
 const IFACE_XML = `
@@ -191,6 +196,7 @@ const IFACE_XML = `
       <arg type="as" name="tags"/>
     </signal>
     <signal name="MonitorsChanged"/>
+    <signal name="AppsChanged"/>
     <signal name="WindowGone">
       <arg type="s" name="tag"/>
     </signal>
@@ -272,6 +278,7 @@ export default class XwlbridgeWindows extends Extension {
         this._restoreId = 0;
         this._serial = 0;
         this._flushId = 0;
+        this._appsChangedId = 0;
 
         this._hasTags = typeof Meta.Window.prototype.get_tag === 'function';
         if (!this._hasTags)
@@ -305,6 +312,10 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(display, 'notify::focus-window', () => this._focusChanged());
         this._connect(display, 'workareas-changed', () => this._queueMonitors());
         this._connect(global.backend.get_monitor_manager(), 'monitors-changed', () => this._queueMonitors());
+        // the shell rescanned its application directories (a generated
+        // .desktop entry was picked up): tell the bridge, so it sends the app
+        // id of the windows the shell may have grouped under another app
+        this._connect(Shell.AppSystem.get_default(), 'installed-changed', () => this._queueAppsChanged());
         // what is showing changes the order (windows that are not showing go to the bottom) and each window's
         // HIDDEN/VISIBLE bits (a workspace switch changes which windows are on the active workspace)
         this._connect(global.workspace_manager, 'active-workspace-changed', () => {
@@ -321,6 +332,9 @@ export default class XwlbridgeWindows extends Extension {
         if (this._flushId)
             GLib.source_remove(this._flushId);
         this._flushId = 0;
+        if (this._appsChangedId)
+            GLib.source_remove(this._appsChangedId);
+        this._appsChangedId = 0;
         if (this._restoreId)
             GLib.source_remove(this._restoreId);
         this._restoreId = 0;
@@ -1099,6 +1113,20 @@ export default class XwlbridgeWindows extends Extension {
     _queueMonitors() {
         this._monitorsDirty = true;
         this._scheduleFlush();
+    }
+
+    // AppsChanged is coalesced: a scan of the application directories may
+    // report several changes in a burst, and one signal 500 ms after the
+    // first is enough for the bridge to resend the app ids.
+    _queueAppsChanged() {
+        if (this._appsChangedId)
+            return;
+        this._appsChangedId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
+            this._appsChangedId = 0;
+            for (const name of this._subscribers.keys())
+                this._emit(name, 'AppsChanged', null);
+            return GLib.SOURCE_REMOVE;
+        });
     }
 
     // Changes are coalesced: a drag moves the window on every pointer motion and one change sets several

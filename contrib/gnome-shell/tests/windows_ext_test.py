@@ -305,6 +305,42 @@ def main():
           all(f in feats for f in ('window-type', 'skip-taskbar')), feats)
     check('Features() lists restack (E4)', 'restack' in feats, feats)
     check('Features() lists opacity (E11)', 'opacity' in feats, feats)
+    check('Features() lists apps-changed', 'apps-changed' in feats, feats)
+
+    # -- AppsChanged: the shell rescanned its application directories (the bridge uses this to resend the app
+    # id of a window whose generated entry loaded after the window was mapped). Signals are unicast to the
+    # callers the extension remembers, so subscribe first (as the bridge does with its first GetState).
+    check('GetState() before any window is empty', ext.call('GetState')[0] == [])
+    apps_dir = os.path.join(GLib.get_user_data_dir(), 'applications')
+    os.makedirs(apps_dir, exist_ok=True)
+
+    def write_desktop(name):
+        path = os.path.join(apps_dir, f'xwlbridge-{name}.desktop')
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(f'[Desktop Entry]\nType=Application\nName={name}\nExec=true\n')
+        return path
+
+    ext.signals.clear()
+    t0 = time.time()
+    write_desktop('extprobe1')
+    ok = pump(wl, 10, lambda: any(name == 'AppsChanged' for name, _ in ext.signals))
+    took = int((time.time() - t0) * 1000)
+    n = sum(1 for name, _ in ext.signals if name == 'AppsChanged')
+    check(f'a .desktop entry written at the top level sends AppsChanged within 10 s ({took} ms)',
+          ok and n == 1, (took, n, ext.signals[-3:]))
+    # let the first scan settle, then two writes in one burst: one signal
+    pump(wl, 1)
+    ext.signals.clear()
+    t0 = time.time()
+    write_desktop('extprobe2')
+    write_desktop('extprobe3')
+    wrote = time.time() - t0
+    ok = pump(wl, 10, lambda: any(name == 'AppsChanged' for name, _ in ext.signals))
+    pump(wl, 1.2)
+    n = sum(1 for name, _ in ext.signals if name == 'AppsChanged')
+    check('two .desktop writes within 200 ms send one AppsChanged',
+          wrote < 0.2 and ok and n == 1, (wrote, n, ext.signals[-3:]))
+
     mons = ext.call('GetMonitors')[0]
     check('GetMonitors(): two virtual monitors, one primary', len(mons) == 2 and sum(1 for m in mons if m[4]) == 1, mons)
     print('     monitors:', mons)

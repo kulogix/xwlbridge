@@ -594,15 +594,56 @@ elif [ "$MODE" = state ]; then
   cmd unminimize xlogo
   check "the desktop restores xlogo: WM_STATE Normal and no HIDDEN" \
     "$(X wmstate $L) $(has_state $L _NET_WM_STATE_HIDDEN)" "Normal 0"
-  # A10: a generated entry carries the app's _NET_WM_ICON: a 64 px image of a known colour becomes the
-  # entry's Icon=, an existing PNG whose pixels decode to that colour, and GLib (GNOME Shell's desktop entry
-  # parser) reports that same icon for the entry (what the dash and Alt+Tab show)
+  # A8b/A10: a generated entry carries the app's _NET_WM_ICON and is written at the top level of
+  # applications/ (GNOME's app monitor watches only that level, so a new file in a subdirectory was not
+  # picked up until the next login). An X window mapped after the shell started gets its generated app in
+  # WindowTracker within 10 s (GNOME loads the new entry about 5 s later; the extension's AppsChanged then
+  # makes the bridge resend the app id), with the icon's PNG as the app icon, and is never left attributed
+  # to another generated app (att1/att2 are generated entries of this test's other windows).
+  T0=$(date +%s%N)
   X iconwin iconprobe 600 450 200 100 64 0x12 0x34 0x56 >"$OUT/iconprobe.id" 2>&1 & PIDS="$PIDS $!"
-  sleep 5
-  IE=$HOME/.local/share/applications/xwlbridge/iconprobe.desktop
+  IE=$HOME/.local/share/applications/xwlbridge-iconprobe.desktop
+  OLD=$HOME/.local/share/applications/xwlbridge/iconprobe.desktop
+  for i in $(seq 100); do [ -f "$IE" ] && break; sleep 0.1; done
+  ICON=$(sed -n 's/^Icon=//p' "$IE" 2>/dev/null | head -1)
+  APPID= APPICON= WRONG="" LOADED=0
+  for i in $(seq 100); do
+    APPID=$(desk iconprobe app); APPICON=$(desk iconprobe icon)
+    if [ "$APPID" = xwlbridge-iconprobe.desktop ]; then LOADED=1; fi
+    if [ "$LOADED" = 1 ]; then
+      case "$APPID" in
+        xwlbridge-*.desktop)
+          if [ "$APPID" != xwlbridge-iconprobe.desktop ]; then
+            case " $WRONG " in *" $APPID "*) ;; *) WRONG="$WRONG $APPID";; esac
+          fi;;
+      esac
+    fi
+    [ "$APPID" = xwlbridge-iconprobe.desktop ] && [ -n "$ICON" ] && [ "$APPICON" = "$ICON" ] && break
+    sleep 0.1
+  done
+  # and it stays its own app for another second (the same rule: once its entry loaded, never another app)
+  for i in $(seq 10); do
+    APPID=$(desk iconprobe app)
+    if [ "$LOADED" = 1 ]; then
+      case "$APPID" in
+        xwlbridge-*.desktop)
+          if [ "$APPID" != xwlbridge-iconprobe.desktop ]; then
+            case " $WRONG " in *" $APPID "*) ;; *) WRONG="$WRONG $APPID";; esac
+          fi;;
+      esac
+    fi
+    sleep 0.1
+  done
+  TOOK=$(( ($(date +%s%N) - T0) / 1000000 ))
+  echo "A8b: WindowTracker gave the generated app ${APPID:-none} after ${TOOK} ms"
+  check "an X window mapped after the shell started gets its generated app within 10 s (${TOOK} ms)" \
+    "$([ "$APPID" = xwlbridge-iconprobe.desktop ] && [ "$TOOK" -le 10000 ] && echo yes)" yes
+  check "the window is never attributed to another generated app after its own entry loaded" \
+    "${WRONG:-none}" none
+  check "the generated entry is at the top level of applications/, not in a subdirectory" \
+    "$([ -f "$IE" ] && [ ! -e "$OLD" ] && echo yes)" yes
   check "a generated entry for a window with _NET_WM_ICON has an absolute Icon=" \
     "$([ -f "$IE" ] && sed -n 's/^Icon=\(.*\)$/\1/p' "$IE" | grep -c '^/')" 1
-  ICON=$(sed -n 's/^Icon=//p' "$IE" | head -1)
   check "... a 64x64 PNG that exists" "$(basename "$(dirname "$(dirname "$ICON")")"),$([ -f "$ICON" ] && echo exists)" "64x64,exists"
   ICONCOL=$(env -u WAYLAND_DISPLAY python3 -c '
 import struct, sys, zlib
@@ -625,12 +666,7 @@ icon = info.get_icon() if info else None
 print(icon.to_string() if icon else "")
 ' "$IE")
   check "... and GLib reports that icon for the generated entry" "$ICONINFO" "$ICON"
-  # GNOME Shell's WindowTracker resolver caches its application list; a headless shell whose app cache was filled
-  # before the bridge wrote this entry reports no app (as it does for any .desktop file added after its startup),
-  # so an empty value is not a failure; when the shell does know the app, it must be this entry's own icon
-  APPICON=$(desk iconprobe icon)
-  check "... and the shell's app for the window reports that icon when it knows the entry" \
-    "$([ -z "$APPICON" ] || [ "$APPICON" = "$ICON" ] && echo ok)" ok
+  check "... and the shell's app for the window reports the same icon" "$APPICON" "$ICON"
   # E11: _NET_WM_WINDOW_OPACITY shows on the desktop as on GNOME's own Xwayland (mutter's 8-bit value)
   X setopacity $L $((0x7fffffff)); sleep 1
   check "xlogo's _NET_WM_WINDOW_OPACITY 0x7fffffff: the desktop shows it at 127" "$(desk xlogo opacity)" 127

@@ -103,24 +103,26 @@ elif [ $PURGE = 1 ] && [ -d "$HOME/.vnc" ] && [ ! -L "$HOME/.vnc" ]; then
   say "removed $n RealVNC per-user file(s) created since the install"
 fi
 
-# 2b. the hidden .desktop entries the bridge wrote for unmatched X apps: only
-# files carrying its marker, then their directory when it is left empty
-DESKTOP_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/applications/xwlbridge
+# 2b. the hidden .desktop entries the bridge wrote for unmatched X apps: at the
+# top level of applications/ and in the old xwlbridge/ subdirectory, only files
+# carrying its marker, then the old subdirectory when it is left empty (the
+# applications directory itself stays)
+DESKTOP_ROOT=${XDG_DATA_HOME:-$HOME/.local/share}/applications
+DESKTOP_OLD=$DESKTOP_ROOT/xwlbridge
 DESKTOP_N=0
-if [ -d "$DESKTOP_DIR" ] && [ ! -L "$DESKTOP_DIR" ]; then
-  for f in "$DESKTOP_DIR"/*.desktop; do
-    [ -f "$f" ] && [ ! -L "$f" ] || continue
-    grep -qxF 'X-Xwlbridge-Generated=true' "$f" || continue
-    # the icon the entry names, only a bridge-written PNG under hicolor/*/apps
-    icon=$(sed -n 's/^Icon=//p' "$f" | head -1)
-    case $icon in
-      */icons/hicolor/*/apps/xwlbridge-*.png)
-        [ -f "$icon" ] && [ ! -L "$icon" ] && rm -f -- "$icon" ;;
-    esac
-    rm -f -- "$f" && DESKTOP_N=$((DESKTOP_N + 1))
-  done
-  [ $DESKTOP_N -gt 0 ] && rmdir -- "$DESKTOP_DIR" 2>/dev/null
-fi
+for f in "$DESKTOP_ROOT"/xwlbridge-*.desktop "$DESKTOP_OLD"/*.desktop; do
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  case $f in "$DESKTOP_OLD"/*) [ -d "$DESKTOP_OLD" ] && [ ! -L "$DESKTOP_OLD" ] || continue;; esac
+  grep -qxF 'X-Xwlbridge-Generated=true' "$f" || continue
+  # the icon the entry names, only a bridge-written PNG under hicolor/*/apps
+  icon=$(sed -n 's/^Icon=//p' "$f" | head -1)
+  case $icon in
+    */icons/hicolor/*/apps/xwlbridge-*.png)
+      [ -f "$icon" ] && [ ! -L "$icon" ] && rm -f -- "$icon" ;;
+  esac
+  rm -f -- "$f" && DESKTOP_N=$((DESKTOP_N + 1))
+done
+[ -d "$DESKTOP_OLD" ] && [ ! -L "$DESKTOP_OLD" ] && rmdir -- "$DESKTOP_OLD" 2>/dev/null
 say "removed $DESKTOP_N generated desktop entry(s)"
 
 # 3. files from the manifest (settings unless --keep-config)

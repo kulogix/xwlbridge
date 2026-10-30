@@ -6435,7 +6435,7 @@ mod tests {
         )
         .unwrap();
         bed.state.desktop_files = true;
-        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_files_dir = Some(apps.clone());
         bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
             vec![apps.clone()],
             vec!["GNOME".to_owned()],
@@ -6470,7 +6470,11 @@ mod tests {
             .unwrap();
         bed.client.map_window(matched).unwrap();
         bed.settle();
-        assert!(!apps.join("xwlbridge/matched.desktop").exists());
+        assert!(!apps.join("xwlbridge-matched.desktop").exists());
+        let matched_toplevel = match &bed.state.windows[&matched].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
 
         let unmatched = bed.client.generate_id().unwrap();
         bed.client
@@ -6499,7 +6503,7 @@ mod tests {
             .unwrap();
         bed.client.map_window(unmatched).unwrap();
         bed.settle();
-        let path = apps.join("xwlbridge/Unmatched.desktop");
+        let path = apps.join("xwlbridge-Unmatched.desktop");
         let entry = std::fs::read_to_string(&path).unwrap();
         assert!(entry.contains("StartupWMClass=Unmatched"), "{entry}");
         assert!(crate::xvfb::identity::is_generated(&entry));
@@ -6507,7 +6511,7 @@ mod tests {
             Role::Toplevel(t) => t.id().protocol_id(),
             _ => panic!("not a toplevel"),
         };
-        let app_ids = |bed: &Bed| {
+        let app_ids = |bed: &Bed, toplevel: u32| {
             bed.mutter
                 .books()
                 .app_ids
@@ -6516,20 +6520,47 @@ mod tests {
                 .map(|(_, id)| id.clone())
                 .collect::<Vec<_>>()
         };
-        assert_eq!(app_ids(&bed), ["Unmatched"]);
-        assert_eq!(bed.state.desktop_resends.len(), 2);
+        assert_eq!(app_ids(&bed, toplevel), ["Unmatched"]);
+        assert_eq!(app_ids(&bed, matched_toplevel), ["matched"]);
+        // the extension is not there, so the 1 s and 3 s resends have the 8 s
+        // fallback behind them
+        assert_eq!(bed.state.desktop_resends.len(), 3);
+        assert!(
+            bed.state.desktop_resends[2]
+                .2
+                .saturating_duration_since(Instant::now())
+                > Duration::from_secs(7)
+        );
 
-        bed.state.desktop_resends[0].2 = Instant::now() - Duration::from_millis(1);
-        bed.state.desktop_resends_due();
-        bed.settle();
-        assert_eq!(app_ids(&bed), ["Unmatched", "Unmatched"]);
-        assert_eq!(bed.state.desktop_resends.len(), 1);
-
-        bed.state.desktop_resends[0].2 = Instant::now() - Duration::from_millis(1);
-        bed.state.desktop_resends_due();
-        bed.settle();
-        assert_eq!(app_ids(&bed), ["Unmatched", "Unmatched", "Unmatched"]);
+        for expected in 2..=4 {
+            bed.state.desktop_resends[0].2 = Instant::now() - Duration::from_millis(1);
+            bed.state.desktop_resends_due();
+            bed.settle();
+            let got = app_ids(&bed, toplevel);
+            assert_eq!(got.len(), expected, "{got:?}");
+            assert!(got.iter().all(|id| id == "Unmatched"), "{got:?}");
+        }
         assert!(bed.state.desktop_resends.is_empty());
+
+        // the shell rescanned its applications: the generated window's app id
+        // is sent once more, while the one matching an installed app is left
+        // alone
+        let generated_before = app_ids(&bed, toplevel).len();
+        let matched_before = app_ids(&bed, matched_toplevel).len();
+        bed.state
+            .sync_event(crate::xvfb::winsync::Event::AppsChanged(0));
+        bed.settle();
+        let generated = app_ids(&bed, toplevel);
+        assert_eq!(generated.len(), generated_before + 1, "{generated:?}");
+        assert!(
+            generated.iter().all(|id| id == "Unmatched"),
+            "{generated:?}"
+        );
+        assert_eq!(
+            app_ids(&bed, matched_toplevel).len(),
+            matched_before,
+            "an installed app's window is not resent"
+        );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -6548,7 +6579,7 @@ mod tests {
         let apps = root.join("applications");
         std::fs::create_dir_all(&apps).unwrap();
         bed.state.desktop_files = true;
-        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_files_dir = Some(apps.clone());
         bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
             vec![apps.clone()],
             vec!["GNOME".to_owned()],
@@ -6602,7 +6633,7 @@ mod tests {
         set_icon(&bed, 0xffff_0000);
         bed.settle();
 
-        let path = apps.join("xwlbridge/Unmatched.desktop");
+        let path = apps.join("xwlbridge-Unmatched.desktop");
         let icon_of = || {
             std::fs::read_to_string(&path)
                 .unwrap()
@@ -6668,7 +6699,7 @@ mod tests {
         let apps = root.join("applications");
         std::fs::create_dir_all(&apps).unwrap();
         bed.state.desktop_files = false;
-        bed.state.desktop_files_dir = Some(apps.join("xwlbridge"));
+        bed.state.desktop_files_dir = Some(apps.clone());
         bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
             vec![apps.clone()],
             vec!["GNOME".to_owned()],
@@ -6703,7 +6734,7 @@ mod tests {
             .unwrap();
         bed.client.map_window(id).unwrap();
         bed.settle();
-        assert!(!apps.join("xwlbridge/Unmatched.desktop").exists());
+        assert!(!apps.join("xwlbridge-Unmatched.desktop").exists());
         assert!(bed.state.desktop_resends.is_empty());
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&root);

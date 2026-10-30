@@ -1357,6 +1357,7 @@ impl Reach {
             | Event::Unavailable
             | Event::Failed { .. }
             | Event::MonitorsChanged(_)
+            | Event::AppsChanged(_)
             | Event::MonitorsFailed
             | Event::WindowGone(_)
             | Event::Monitors(_)
@@ -1947,6 +1948,9 @@ pub enum Event {
     /// The monitors or work areas changed (and the order stamp: the reports
     /// after it are in the new layout, `LayoutGate`).
     MonitorsChanged(u32),
+    /// The shell rescanned its application directories (a generated desktop
+    /// entry was picked up), and the order stamp.
+    AppsChanged(u32),
     /// `GetMonitors` failed (no answer is coming for it).
     MonitorsFailed,
     WindowGone(Xid),
@@ -2027,7 +2031,9 @@ pub mod bus {
 ///   u serial)` (coalesced, one per window per main-loop turn, only when
 ///   something differs; the serial is one counter for all), `Restacked(as
 ///   tags)` (bottom to top), `Stacking(as tags)` (the true order, hidden
-///   windows at their real position), `MonitorsChanged()`, `WindowGone(s tag)`;
+///   windows at their real position), `MonitorsChanged()`, `AppsChanged()` (the
+///   shell rescanned its application directories, coalesced to at most one
+///   per 500 ms), `WindowGone(s tag)`;
 /// - errors: `org.xwlbridge.Windows1.Error.NoSuchWindow` for a tag that is
 ///   not a window of the caller's process.
 #[cfg(feature = "gnome")]
@@ -2650,6 +2656,7 @@ pub mod bus {
                 stamp,
             )),
             "MonitorsChanged" => Some(Event::MonitorsChanged(stamp)),
+            "AppsChanged" => Some(Event::AppsChanged(stamp)),
             "WindowGone" => Some(Event::WindowGone(tag_window(
                 &body.deserialize::<String>().ok()?,
                 display,

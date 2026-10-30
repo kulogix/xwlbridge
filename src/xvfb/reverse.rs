@@ -2063,6 +2063,10 @@ struct Shown {
     /// The `xdg_toplevel` app id last sent to the compositor (empty until a
     /// toplevel gets one, and for popups and the screen).
     app_id: String,
+    /// Whether an installed application matched the window's `WM_CLASS` at
+    /// map: an unmatched window may be grouped under another generated app
+    /// until its own entry is loaded (`AppsChanged`).
+    app_matched: bool,
     /// The toplevel's `gtk_surface1`, once its GApplication identity has been
     /// sent (`gtkshell`); at most one per `wl_surface`.
     gtk_surface: Option<gtk_surface1::GtkSurface1>,
@@ -2894,8 +2898,9 @@ struct State {
     /// `-showwindows`: write hidden entries for unmatched X apps
     /// (`-nodesktopfiles` turns it off).
     desktop_files: bool,
-    /// Where those entries go (the `xwlbridge` directory under the user's
-    /// applications directory); a test may set it.
+    /// Where those entries go (the top level of the user's applications
+    /// directory, or the old `xwlbridge` subdirectory it is moved out of); a
+    /// test may set it to a temporary applications directory.
     desktop_files_dir: Option<PathBuf>,
     /// Files without the generated marker seen already: logged once.
     desktop_files_not_ours: HashSet<PathBuf>,
@@ -3574,19 +3579,32 @@ fn run(
     // must not wait on the filesystem
     if desktop_files
         && !screen_mode
-        && let Some(dir) = state.generated_desktop_dir()
+        && let Some(dir) = state.generated_applications_dir()
     {
         let _ = std::thread::Builder::new()
             .name("xvfb-desktop-clean".into())
-            .spawn(move || match identity::clean_generated(&dir) {
-                Ok(n) => crate::vlog!(
-                    "-showwindows: removed {n} stale generated desktop entry(s) from {}",
-                    dir.display()
-                ),
-                Err(e) => crate::vlog!(
-                    "-showwindows: can't clean generated desktop entries in {}: {e}",
-                    dir.display()
-                ),
+            .spawn(move || {
+                match identity::migrate_generated(&dir) {
+                    Ok(0) => {}
+                    Ok(n) => crate::vlog!(
+                        "-showwindows: moved {n} generated desktop entry(s) out of {}",
+                        dir.join("xwlbridge").display()
+                    ),
+                    Err(e) => crate::vlog!(
+                        "-showwindows: can't move generated desktop entries in {}: {e}",
+                        dir.join("xwlbridge").display()
+                    ),
+                }
+                match identity::clean_generated(&dir) {
+                    Ok(n) => crate::vlog!(
+                        "-showwindows: removed {n} stale generated desktop entry(s) from {}",
+                        dir.display()
+                    ),
+                    Err(e) => crate::vlog!(
+                        "-showwindows: can't clean generated desktop entries in {}: {e}",
+                        dir.display()
+                    ),
+                }
             });
     }
     wake.roundtrip(&wl, &mut queue, &mut state, wlwait::SLOW_ROUNDTRIP)?;
@@ -5045,6 +5063,7 @@ impl State {
             client,
             client_leader,
             app_id,
+            app_matched: matched,
             gtk_surface: None,
             gtk_props: gtkshell::Properties::default(),
             iconic,
@@ -5689,6 +5708,7 @@ impl State {
                 client,
                 client_leader: None,
                 app_id: String::new(),
+                app_matched: false,
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,
@@ -5887,6 +5907,7 @@ impl State {
                 client,
                 client_leader: None,
                 app_id: String::new(),
+                app_matched: false,
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,
@@ -7406,28 +7427,20 @@ impl State {
         read_title(&self.x, self.atoms.net_wm_name, self.atoms.utf8_string, w)
     }
 
-    /// Where a hidden entry for an unmatched X app goes:
-    /// `$XDG_DATA_HOME/applications/xwlbridge` (the default
-    /// `~/.local/share`). Tests may point [`State::desktop_files_dir`] at a
-    /// temporary directory.
-    fn generated_desktop_dir(&self) -> Option<PathBuf> {
-        Some(
-            self.generated_data_home()?
-                .join("applications")
-                .join("xwlbridge"),
-        )
+    /// Where a hidden entry for an unmatched X app goes: the top level of
+    /// `$XDG_DATA_HOME/applications` (the default `~/.local/share`), as
+    /// `xwlbridge-<name>.desktop`. Tests may point
+    /// [`State::desktop_files_dir`] at a temporary applications directory.
+    fn generated_applications_dir(&self) -> Option<PathBuf> {
+        Some(self.generated_data_home()?.join("applications"))
     }
 
-    /// Where generated entries and their icons live:
-    /// `$XDG_DATA_HOME` (default `~/.local/share`). With a test's
-    /// [`State::desktop_files_dir`] the data home is two directories above it
-    /// (`<data>/applications/xwlbridge`).
+    /// Where generated entries and their icons live: `$XDG_DATA_HOME` (default
+    /// `~/.local/share`). With a test's [`State::desktop_files_dir`] the data
+    /// home is its parent (`<data>/applications`).
     fn generated_data_home(&self) -> Option<PathBuf> {
         if let Some(dir) = &self.desktop_files_dir {
-            return dir
-                .parent()
-                .and_then(|p| p.parent())
-                .map(|p| p.to_path_buf());
+            return dir.parent().map(|p| p.to_path_buf());
         }
         std::env::var_os("XDG_DATA_HOME")
             .filter(|s| !s.is_empty())
@@ -7535,15 +7548,15 @@ impl State {
         if app_id.is_empty() || app_id == SCREEN_APP_ID {
             return;
         }
-        let Some(name) = identity::generated_file_name(&app_id) else {
+        let Some(dir) = self.generated_applications_dir() else {
             return;
         };
-        let Some(dir) = self.generated_desktop_dir() else {
+        let Some(path) = identity::generated_path(&dir, &app_id) else {
             return;
         };
         // only an app the bridge already wrote an entry for: an installed
         // entry's app needs no generated icon
-        let generated = std::fs::read(dir.join(format!("{name}.desktop")))
+        let generated = std::fs::read(&path)
             .is_ok_and(|contents| identity::is_generated(&String::from_utf8_lossy(&contents)));
         if !generated {
             return;
@@ -7568,7 +7581,9 @@ impl State {
     /// no installed entry matches its own app in GNOME Shell. A file without
     /// the generated marker is never changed; after a write the index is
     /// rebuilt and the app id is sent again after 1 s and 3 s, when the shell
-    /// has rescanned its application directories.
+    /// has rescanned its application directories. Without the window
+    /// extension's `apps-changed` feature it is sent once more after 8 s
+    /// (the measured ~5 s reload plus margin).
     fn ensure_generated_desktop(&mut self, w: Window, app_id: &str, class: &str) {
         if !self.desktop_files || self.screen_mode() || w == self.root || app_id.is_empty() {
             return;
@@ -7579,8 +7594,11 @@ impl State {
         let Some(name) = identity::generated_file_name(app_id) else {
             return;
         };
-        let Some(dir) = self.generated_desktop_dir() else {
+        let Some(dir) = self.generated_applications_dir() else {
             crate::vlog!("-showwindows: no data directory for a desktop entry of {app_id:?}");
+            return;
+        };
+        let Some(path) = identity::generated_path(&dir, app_id) else {
             return;
         };
         let exec_bin = std::env::current_exe()
@@ -7597,7 +7615,6 @@ impl State {
             argv0.as_deref(),
             icon.as_deref(),
         );
-        let path = dir.join(format!("{name}.desktop"));
         match identity::write_generated(&path, &contents) {
             Ok(identity::WriteOutcome::Created | identity::WriteOutcome::Rewritten) => {
                 crate::log!(
@@ -7612,6 +7629,10 @@ impl State {
                     .push((w, app_id.to_owned(), now + Duration::from_secs(1)));
                 self.desktop_resends
                     .push((w, app_id.to_owned(), now + Duration::from_secs(3)));
+                if !self.sync.as_ref().is_some_and(|s| s.has("apps-changed")) {
+                    self.desktop_resends
+                        .push((w, app_id.to_owned(), now + Duration::from_secs(8)));
+                }
             }
             Ok(identity::WriteOutcome::Unchanged) => {}
             Ok(identity::WriteOutcome::NotOurs) => {
@@ -7629,8 +7650,49 @@ impl State {
         }
     }
 
-    /// Sends the app id again for the windows whose 1 s or 3 s deadline has
-    /// passed (only while they are still shown with that id).
+    /// Sends the app id again after the shell rescanned its application
+    /// directories (`AppsChanged`): for every shown toplevel whose app id is
+    /// a generated entry's, and for one that matched no installed app when it
+    /// was mapped. GNOME's `WindowTracker` keeps a fallback app (another
+    /// generated entry with the same `Exec`) until the id is sent again, and
+    /// the 1 s/3 s resends end before the new entry is loaded (~5 s).
+    fn desktop_rematch(&mut self) {
+        if !self.desktop_files || self.screen_mode() {
+            return;
+        }
+        let Some(dir) = self.generated_applications_dir() else {
+            return;
+        };
+        let mut resend = Vec::new();
+        for (w, s) in &self.windows {
+            if s.app_id.is_empty()
+                || s.app_id == SCREEN_APP_ID
+                || !matches!(s.role, Role::Toplevel(_))
+            {
+                continue;
+            }
+            let generated = identity::generated_path(&dir, &s.app_id).is_some_and(|path| {
+                std::fs::read(&path).is_ok_and(|contents| {
+                    identity::is_generated(&String::from_utf8_lossy(&contents))
+                })
+            });
+            if s.app_matched && !generated {
+                continue;
+            }
+            resend.push((*w, s.app_id.clone()));
+        }
+        for (w, app_id) in resend {
+            if let Some(s) = self.windows.get(&w)
+                && s.app_id == app_id
+                && let Role::Toplevel(t) = &s.role
+            {
+                send_app_id(t, &app_id);
+            }
+        }
+    }
+
+    /// Sends the app id again for the windows whose 1 s, 3 s or 8 s deadline
+    /// has passed (only while they are still shown with that id).
     fn desktop_resends_due(&mut self) {
         if self.desktop_resends.is_empty() {
             return;
@@ -9809,6 +9871,7 @@ impl State {
                 self.sync_available(true);
             }
             E::Unavailable => self.sync_available(false),
+            E::AppsChanged(_) => self.desktop_rematch(),
             E::WorkArea(_) => {
                 if let Some(sync) = self.sync.as_mut()
                     && let E::WorkArea(r) = e
@@ -11217,6 +11280,7 @@ impl State {
                 client: 0,
                 client_leader: None,
                 app_id: String::new(),
+                app_matched: false,
                 gtk_surface: None,
                 gtk_props: gtkshell::Properties::default(),
                 iconic: false,

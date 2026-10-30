@@ -21,6 +21,9 @@ if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedeskt
 fi
 export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d) XDG_CONFIG_HOME= XDG_DATA_HOME=
 chmod 700 "$XDG_RUNTIME_DIR"
+# the applications directory exists before the shell starts, as it does in a
+# real session (the AppsChanged check writes entries into it)
+mkdir -p "$HOME/.local/share/applications"
 unset WAYLAND_DISPLAY DISPLAY
 GS="" SYSBUS=""
 trap 'kill $GS $SYSBUS 2>/dev/null; wait $GS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT

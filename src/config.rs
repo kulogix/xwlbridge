@@ -41,7 +41,7 @@ define_config! {
         showscreen: bool = flag,
         /// with -showwindows: draw no decorations (title bar, buttons, resize edges) around X windows
         nodecorations: bool = flag,
-        /// with -showwindows: write a hidden .desktop entry for an X app that no installed entry matches, so GNOME Shell gives it its own dash icon and Alt+Tab group (in ~/.local/share/applications/xwlbridge/, marked as generated); -nodesktopfiles turns it off
+        /// with -showwindows: write a hidden .desktop entry for an X app that no installed entry matches, so GNOME Shell gives it its own dash icon and Alt+Tab group (in ~/.local/share/applications/ as xwlbridge-<name>.desktop, marked as generated); -nodesktopfiles turns it off
         desktopfiles: bool = noflag,
         /// with -showwindows: use this GNOME button layout (e.g. ":minimize,maximize,close") instead of the desktop's live button-layout setting
         windowbuttons: Option<String> = value("layout"),
