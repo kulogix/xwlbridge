@@ -204,7 +204,8 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
   are remembered (4 per process; a process crowds out only its own) and 256 waiting initial positions and
   states (64 per process; each expires after 60 s).
 - **Lock screen.** GNOME disables extensions while the screen is locked; the service then goes away and comes
-  back at unlock, and the bridge resyncs.
+  back at unlock, and the bridge resyncs. Just before it goes, `Disabling` names the session mode, so a close of
+  the bridge's remote-desktop session next to it is known to be a lock, not the local user's Stop.
 
 ## D-Bus API
 
@@ -216,7 +217,7 @@ rectangle.
 | method | |
 |---|---|
 | `Version() -> u` | API version: 1 |
-| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, and `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods (GNOME 50.1); empty on a mutter without window tags |
+| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `session-mode`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, and `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods (GNOME 50.1); empty on a mutter without window tags |
 | `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)` | Moves and resizes. `w` or `h` 0 keeps the size. Flags: 1 = clamp into the work area of the monitor the rectangle is (mostly) on (shrinking it to fit; a rectangle that is exactly a monitor is left alone), 2 = user-initiated (mutter's user-action constraints). Returns the rectangle applied: a move is applied at once and the reply is mutter's result; a new size waits for the app to draw it, so the reply is the rectangle asked for after the clamp, and `Changed` carries the final one. A maximized or fullscreen window is not changed; the reply is its rectangle. |
 | `SetInitialPosition(s tag, i x, i y)` | Where the window opens. Before the window exists it waits (up to 60 s) and is applied when GNOME first shows it, after GNOME's own placement and before the first frame is drawn, so the window appears there without a jump. For a window already shown, it moves it now. |
 | `SetInitialPositionUnconstrained(s tag, i x, i y)` | The same, as a user move (`Meta.Window.move_frame(true, x, y)`): mutter does not keep the window's top edge out of the work area, so an override-redirect window asked for inside GNOME's top bar (0,0) is shown there, as on GNOME's own Xwayland. The bridge uses it for override-redirect toplevels when `Features` lists `or-unconstrained`; without the feature the plain call keeps them just below the top bar. |
@@ -246,6 +247,7 @@ rectangle.
 | `Stacking(as tags)` | The caller's windows in GNOME's true stacking order, bottom to top, hidden windows at their real position (the root's `_NET_CLIENT_LIST_STACKING`). |
 | `MonitorsChanged()` | Monitors or work areas changed: call `GetMonitors`. It comes before the `Changed` of the windows the change moved (the same main-loop turn's signals), so a `Changed` after it is in the new layout. |
 | `AppsChanged()` | GNOME Shell rescanned its application directories (`Shell.AppSystem`'s `installed-changed`), for example because a generated `.desktop` entry was picked up. The bridge sends the app id of each shown window whose entry is generated, or that matched no installed app, so `Shell.WindowTracker` does not keep a fallback app. Coalesced to at most one signal per 500 ms (`Features` lists `apps-changed`). |
+| `Disabling(s mode)` | The extension is being disabled, with `Main.sessionMode.currentMode` (`unlock-dialog` or `lock-screen` on a lock). Emitted before it unowns its name, so the bridge can tell a screen lock from the local user's Stop at once (`Features` lists `session-mode`). |
 | `WindowGone(s tag)` | The window was closed or lost its tag. |
 
 Errors: `org.freedesktop.DBus.Error.InvalidArgs` (a tag without the `xwlbridge:` prefix, an out-of-range

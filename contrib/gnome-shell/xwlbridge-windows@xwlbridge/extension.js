@@ -36,6 +36,7 @@ import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const BUS_NAME = 'org.xwlbridge.Windows';
 const OBJECT_PATH = '/org/xwlbridge/Windows';
@@ -87,6 +88,9 @@ const FEATURES = [
     // bridge can send the app id of windows the shell may have grouped
     // wrongly (a generated entry loaded after its window was mapped)
     'apps-changed',
+    // Disabling: the session mode that had the extension turned off, so the
+    // bridge can tell a screen lock from the user's Stop at once
+    'session-mode',
 ];
 
 const IFACE_XML = `
@@ -203,6 +207,9 @@ const IFACE_XML = `
     </signal>
     <signal name="MonitorsChanged"/>
     <signal name="AppsChanged"/>
+    <signal name="Disabling">
+      <arg type="s" name="mode"/>
+    </signal>
     <signal name="WindowGone">
       <arg type="s" name="tag"/>
     </signal>
@@ -375,6 +382,10 @@ export default class XwlbridgeWindows extends Extension {
         this._belowEnforcing = false;
         this._grabWindow = null;
         this._setPrevFocus(null);
+        // The session mode that is turning us off (GNOME pushes
+        // 'unlock-dialog' before it disables extensions): emitted before the
+        // name goes, so the bridge can tell a lock from the user's Stop.
+        this._emit(null, 'Disabling', new GLib.Variant('(s)', [Main.sessionMode?.currentMode ?? '']));
         if (this._nameId)
             Gio.bus_unown_name(this._nameId);
         this._nameId = 0;

@@ -104,6 +104,17 @@ const CLOSE_CLASSIFY: Duration = Duration::from_secs(3);
 /// How often the lock state is polled meanwhile (`ActiveChanged` usually
 /// answers first).
 const LOCK_POLL: Duration = Duration::from_millis(250);
+/// How close a `Disabling` from the window extension must be to `Closed`, in
+/// either order, to declare that the close was a lock (gnome-shell emits
+/// both on its one connection, back to back).
+const LOCK_DISABLING: Duration = Duration::from_millis(500);
+/// How long after `Closed` the window extension must still own its name
+/// (and offer `session-mode`) for the close to be the user's Stop at once.
+const EXTENSION_STOP: Duration = Duration::from_millis(500);
+/// A screen shield up this soon after a Stop taken by the timer (not by the
+/// extension's declared fact) is that lock, late enough that the timer beat
+/// its `ActiveChanged`; resume after unlock.
+const LATE_LOCK: Duration = Duration::from_secs(10);
 
 /// What a close of our session by gnome-shell meant, as far as is known
 /// [`CLOSE_CLASSIFY`] after it.
@@ -120,8 +131,32 @@ enum CloseVerdict {
     Reclaim,
 }
 
-/// Decides what a close by gnome-shell meant, `since_close` after it, with
-/// the screen shield up or not (`locked`) and `-reclaim` given or not.
+/// What the bundled window extension declared about a close: it emits
+/// `Disabling(mode)` from `disable()`, before it unowns its name, so on a
+/// lock gnome-shell's `Closed` and this signal arrive back to back.
+#[derive(Clone, Copy, Debug)]
+struct CloseFacts<'a> {
+    /// How long ago gnome-shell closed our session.
+    since_close: Duration,
+    /// When `Disabling` came, in milliseconds from the close: negative
+    /// before it, positive after; `None` when none was seen.
+    disabling_at: Option<i64>,
+    /// Its session mode (`lock-screen`, `unlock-dialog`, ...).
+    disabling_mode: Option<&'a str>,
+    /// The extension still owned `org.xwlbridge.Windows` at
+    /// [`EXTENSION_STOP`] after the close.
+    owner_alive_after_500ms: bool,
+    /// It offered `session-mode` then.
+    session_mode_feature: bool,
+    /// The screen shield is up now.
+    locked: bool,
+    /// A shield came up within [`LATE_LOCK`] after a Stop the timer took.
+    late_lock_after_timer_stop: bool,
+    /// `-reclaim` was given.
+    reclaim: bool,
+}
+
+/// Decides what a close by gnome-shell meant from [`CloseFacts`].
 ///
 /// A monitor change is deliberately not an input (F9, SE8). mutter 46 to
 /// 50.1 never closes a remote-desktop session for one: a RecordArea stream
@@ -134,15 +169,25 @@ enum CloseVerdict {
 /// any `Closed`. (0.3.0 took a close within 2 s after, or up to 3 s before,
 /// any monitor change for that change's doing and recreated the session,
 /// which overrode the user's Stop.)
-fn close_verdict(since_close: Duration, locked: bool, reclaim: bool) -> CloseVerdict {
-    if locked {
-        CloseVerdict::Locked
-    } else if since_close < CLOSE_CLASSIFY {
-        CloseVerdict::Wait
-    } else if reclaim {
-        CloseVerdict::Reclaim
+fn close_verdict(facts: CloseFacts<'_>) -> CloseVerdict {
+    let declared_lock = facts.disabling_at.is_some_and(|at| {
+        at.unsigned_abs() <= LOCK_DISABLING.as_millis() as u64
+            && matches!(facts.disabling_mode, Some("lock-screen" | "unlock-dialog"))
+    });
+    if declared_lock || facts.late_lock_after_timer_stop || facts.locked {
+        return CloseVerdict::Locked;
+    }
+    let declared_stop = facts.session_mode_feature
+        && facts.owner_alive_after_500ms
+        && facts.since_close >= EXTENSION_STOP;
+    if declared_stop || facts.since_close >= CLOSE_CLASSIFY {
+        if facts.reclaim {
+            CloseVerdict::Reclaim
+        } else {
+            CloseVerdict::Stopped
+        }
     } else {
-        CloseVerdict::Stopped
+        CloseVerdict::Wait
     }
 }
 
@@ -445,6 +490,11 @@ struct Backend {
     /// whether the screen was locked or the local user stopped sharing.
     closed_pending: Option<Instant>,
     last_lock_poll: Option<Instant>,
+    /// The last `Disabling(mode)` from the window extension and when it came.
+    disabling: Option<(Instant, String)>,
+    /// When a close was taken for the user's Stop by the timer, not by the
+    /// extension's declared fact: a late shield may still turn it into a lock.
+    timer_stopped_at: Option<Instant>,
     /// A `MonitorsChanged` waiting for its burst to end, and when it
     /// arrived.
     monitors_pending: Option<Instant>,
@@ -792,6 +842,8 @@ impl Backend {
             stopped_by_user: false,
             closed_pending: None,
             last_lock_poll: None,
+            disabling: None,
+            timer_stopped_at: None,
             monitors_pending: None,
             session_layout: None,
             refresh_retry: None,
@@ -1052,6 +1104,7 @@ impl Backend {
             }
             crate::log!("gnome: viewers gone; sharing will resume for the next one");
             self.stopped_by_user = false;
+            self.timer_stopped_at = None;
             self.server.input.accept_pending();
         }
         if let Some((at, why)) = self.active.as_ref().and_then(|a| a.broken)
@@ -1291,6 +1344,9 @@ impl Backend {
     }
 
     fn start_session(&mut self) {
+        // a `Disabling` belongs to the close it came with, never to this
+        // session
+        self.disabling = None;
         if self.monitors.is_empty() {
             if let Err(e) = self.refresh_outputs(true) {
                 crate::warning!("gnome: can't read the monitor layout: {e}");
@@ -1477,9 +1533,38 @@ impl Backend {
                     self.clip_watch_retry = Some(Instant::now() + RETRY_WATCH);
                 }
             }
+            Signal::ExtensionDisabling { mode } => {
+                crate::vlog!("gnome: window extension disabling ({mode})");
+                self.disabling = Some((Instant::now(), mode));
+                self.classify_close();
+            }
             Signal::ScreenLocked(true) => {
                 crate::vlog!("gnome: screen shield up");
                 if self.closed_pending.take().is_some() {
+                    self.on_locked();
+                } else if let Some(at) = self.timer_stopped_at
+                    && close_verdict(CloseFacts {
+                        since_close: at.elapsed(),
+                        disabling_at: None,
+                        disabling_mode: None,
+                        owner_alive_after_500ms: false,
+                        session_mode_feature: false,
+                        // the shield being up is what makes this a late lock
+                        // after the timer's Stop; the field says so
+                        locked: false,
+                        late_lock_after_timer_stop: at.elapsed() <= LATE_LOCK,
+                        reclaim: self.server.config.reclaim,
+                    }) == CloseVerdict::Locked
+                {
+                    // The timer beat the shield's ActiveChanged: this close was
+                    // a lock after all, so resume after unlock.
+                    crate::log!(
+                        "gnome: screen shield up after a close taken for the user's Stop: \
+                         it was the screen locking; resuming after unlock"
+                    );
+                    self.stopped_by_user = false;
+                    self.timer_stopped_at = None;
+                    self.disabling = None;
                     self.on_locked();
                 } else if self.active.is_none() {
                     // nobody watching: don't keep the pre-lock desktop for the
@@ -1489,6 +1574,7 @@ impl Backend {
             }
             Signal::ScreenLocked(false) => {
                 crate::vlog!("gnome: screen shield down");
+                self.timer_stopped_at = None;
                 if self.active.is_none() && !self.stopped_by_user {
                     self.retry_at = Instant::now();
                 }
@@ -1839,17 +1925,22 @@ impl Backend {
         self.stop_session("closed by gnome-shell");
         self.closed_pending = Some(Instant::now());
         self.last_lock_poll = None;
+        self.timer_stopped_at = None;
         self.classify_close();
     }
 
-    /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`] and
-    /// [`close_verdict`]): the screen shield coming up within the window is a
-    /// lock; anything else is the local user's "stop".
+    /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`],
+    /// [`LOCK_DISABLING`], [`EXTENSION_STOP`] and [`close_verdict`]): the
+    /// extension's `Disabling` or the screen shield coming up within their
+    /// windows is a lock; the extension still owning its name after
+    /// [`EXTENSION_STOP`] is the local user's "stop" at once; without it the
+    /// old [`CLOSE_CLASSIFY`] poll decides.
     fn classify_close(&mut self) {
         let Some(at) = self.closed_pending else {
             return;
         };
         let now = Instant::now();
+        let since_close = now - at;
         // the shield is asked for at most every LOCK_POLL (ActiveChanged
         // usually answers first, see on_signal)
         let poll = self.last_lock_poll.is_none_or(|t| now - t >= LOCK_POLL);
@@ -1857,7 +1948,43 @@ impl Backend {
             self.last_lock_poll = Some(now);
         }
         let locked = poll && self.screen_locked();
-        match close_verdict(now - at, locked, self.server.config.reclaim) {
+        let disabling_at = self.disabling.as_ref().map(|(when, _)| {
+            if *when >= at {
+                (*when - at).as_millis() as i64
+            } else {
+                -((at - *when).as_millis() as i64)
+            }
+        });
+        let disabling_mode = self.disabling.as_ref().map(|(_, mode)| mode.as_str());
+        // Only ask at the moment the extension must still be there: a lock
+        // disables and unowns it, its `Disabling` says so at once.
+        let (owner_alive_after_500ms, session_mode_feature) =
+            if poll && since_close >= EXTENSION_STOP {
+                let alive = dbus::windows_owner_alive(&self.conn);
+                let feature = alive && dbus::windows_has_feature(&self.conn, "session-mode");
+                (alive, feature)
+            } else {
+                (false, false)
+            };
+        let facts = CloseFacts {
+            since_close,
+            disabling_at,
+            disabling_mode,
+            owner_alive_after_500ms,
+            session_mode_feature,
+            locked,
+            late_lock_after_timer_stop: false,
+            reclaim: self.server.config.reclaim,
+        };
+        let declared_stop =
+            session_mode_feature && owner_alive_after_500ms && since_close >= EXTENSION_STOP;
+        let verdict = close_verdict(facts);
+        if verdict != CloseVerdict::Wait {
+            // the close it was about is decided: it must never classify a
+            // later one
+            self.disabling = None;
+        }
+        match verdict {
             CloseVerdict::Wait => {}
             CloseVerdict::Locked => {
                 self.closed_pending = None;
@@ -1877,6 +2004,9 @@ impl Backend {
                      the current viewers disconnect (-reclaim overrides)"
                 );
                 self.stopped_by_user = true;
+                if !declared_stop {
+                    self.timer_stopped_at = Some(now);
+                }
                 if self.active.is_none() {
                     crate::bridge::placeholder::paint(
                         &self.server,
@@ -1892,6 +2022,7 @@ impl Backend {
     /// access until someone unlocks at the computer (unless the lock-screen
     /// extension keeps it open, in which case the session isn't closed at all).
     fn on_locked(&mut self) {
+        self.timer_stopped_at = None;
         // The extension can be switched off behind our back after we started:
         // GNOME turns every user extension off when gnome-shell fails soon
         // after it starts (org.gnome.Shell-disable-extensions.service), and the
@@ -2579,7 +2710,10 @@ impl Backend {
 
 #[cfg(test)]
 mod close_tests {
-    use super::{CLOSE_CLASSIFY, CloseVerdict, close_verdict};
+    use super::{
+        CLOSE_CLASSIFY, CloseFacts, CloseVerdict, EXTENSION_STOP, LATE_LOCK, LOCK_DISABLING,
+        close_verdict,
+    };
     use std::time::Duration;
 
     use CloseVerdict::{Locked, Reclaim, Stopped, Wait};
@@ -2588,32 +2722,167 @@ mod close_tests {
         Duration::from_millis(n)
     }
 
-    /// F9: a close is the lock screen or the local user's Stop; a Stop is
-    /// known once [`CLOSE_CLASSIFY`] has passed without the shield.
-    #[test]
-    fn a_close_is_a_lock_or_the_users_stop() {
-        assert_eq!(close_verdict(ms(500), false, false), Wait);
-        assert_eq!(close_verdict(ms(3100), false, false), Stopped);
-        assert_eq!(close_verdict(ms(1000), true, false), Locked);
-        assert_eq!(close_verdict(ms(1000), true, true), Locked);
-        assert_eq!(close_verdict(ms(3100), false, true), Reclaim);
-        // the window's edges
-        assert_eq!(close_verdict(Duration::ZERO, false, false), Wait);
-        assert_eq!(close_verdict(CLOSE_CLASSIFY - ms(1), false, false), Wait);
-        assert_eq!(close_verdict(CLOSE_CLASSIFY, false, false), Stopped);
-        assert_eq!(close_verdict(CLOSE_CLASSIFY, false, true), Reclaim);
-        // the shield seen on the last poll still makes it a lock
-        assert_eq!(close_verdict(CLOSE_CLASSIFY, true, false), Locked);
+    fn facts(since_close: Duration) -> CloseFacts<'static> {
+        CloseFacts {
+            since_close,
+            disabling_at: None,
+            disabling_mode: None,
+            owner_alive_after_500ms: false,
+            session_mode_feature: false,
+            locked: false,
+            late_lock_after_timer_stop: false,
+            reclaim: false,
+        }
     }
 
-    /// F9 / SE8: what a close meant is decided from the time since it, the
-    /// shield and `-reclaim` alone. This pins `close_verdict`'s inputs (a
-    /// monitor change, or its time, as an input again does not compile); the
-    /// whole path, `classify_close` included, is `backend_tests`'.
+    fn disabling(at: i64, mode: &'static str, since_close: Duration) -> CloseFacts<'static> {
+        CloseFacts {
+            disabling_at: Some(at),
+            disabling_mode: Some(mode),
+            ..facts(since_close)
+        }
+    }
+
+    fn extension(since_close: Duration) -> CloseFacts<'static> {
+        CloseFacts {
+            owner_alive_after_500ms: true,
+            session_mode_feature: true,
+            ..facts(since_close)
+        }
+    }
+
+    /// F9: a close is the lock screen or the local user's Stop; without the
+    /// extension's declared fact a Stop is known once [`CLOSE_CLASSIFY`] has
+    /// passed without the shield.
+    #[test]
+    fn a_close_is_a_lock_or_the_users_stop() {
+        assert_eq!(close_verdict(facts(ms(500))), Wait);
+        assert_eq!(close_verdict(facts(ms(3100))), Stopped);
+        assert_eq!(
+            close_verdict(CloseFacts {
+                locked: true,
+                ..facts(ms(1000))
+            }),
+            Locked
+        );
+        assert_eq!(
+            close_verdict(CloseFacts {
+                locked: true,
+                reclaim: true,
+                ..facts(ms(1000))
+            }),
+            Locked
+        );
+        assert_eq!(
+            close_verdict(CloseFacts {
+                reclaim: true,
+                ..facts(ms(3100))
+            }),
+            Reclaim
+        );
+        // the window's edges
+        assert_eq!(close_verdict(facts(Duration::ZERO)), Wait);
+        assert_eq!(close_verdict(facts(CLOSE_CLASSIFY - ms(1))), Wait);
+        assert_eq!(close_verdict(facts(CLOSE_CLASSIFY)), Stopped);
+        assert_eq!(
+            close_verdict(CloseFacts {
+                reclaim: true,
+                ..facts(CLOSE_CLASSIFY)
+            }),
+            Reclaim
+        );
+        // the shield seen on the last poll still makes it a lock
+        assert_eq!(
+            close_verdict(CloseFacts {
+                locked: true,
+                ..facts(CLOSE_CLASSIFY)
+            }),
+            Locked
+        );
+    }
+
+    /// The extension's `Disabling` declares a lock when it comes within
+    /// [`LOCK_DISABLING`] of the close, either order (both are on
+    /// gnome-shell's one connection), and only in a lock session mode.
+    #[test]
+    fn a_declared_lock_is_locked_at_once() {
+        let edge = LOCK_DISABLING.as_millis() as i64;
+        assert_eq!(edge, 500);
+        for mode in ["unlock-dialog", "lock-screen"] {
+            // before the close, after the close, at the edges
+            assert_eq!(close_verdict(disabling(-edge, mode, ms(0))), Locked);
+            assert_eq!(close_verdict(disabling(-499, mode, ms(0))), Locked);
+            assert_eq!(close_verdict(disabling(-501, mode, ms(0))), Wait);
+            assert_eq!(close_verdict(disabling(0, mode, ms(0))), Locked);
+            assert_eq!(close_verdict(disabling(499, mode, ms(499))), Locked);
+            assert_eq!(close_verdict(disabling(501, mode, ms(501))), Wait);
+        }
+        // another session mode is not a lock
+        assert_eq!(close_verdict(disabling(0, "user", ms(0))), Wait);
+    }
+
+    /// The extension still owning its name, with `session-mode`, after
+    /// [`EXTENSION_STOP`] is the user's Stop at once (`-reclaim` takes it
+    /// back at once); before that it waits, and without the feature the old
+    /// timer decides.
+    #[test]
+    fn a_declared_stop_is_stopped_at_500_ms() {
+        let edge = EXTENSION_STOP;
+        assert_eq!(edge, ms(500));
+        assert_eq!(close_verdict(extension(ms(499))), Wait);
+        assert_eq!(close_verdict(extension(ms(500))), Stopped);
+        assert_eq!(
+            close_verdict(CloseFacts {
+                reclaim: true,
+                ..extension(ms(500))
+            }),
+            Reclaim
+        );
+        // no feature, or the owner is gone: the timer still decides
+        assert_eq!(
+            close_verdict(CloseFacts {
+                session_mode_feature: false,
+                ..extension(ms(500))
+            }),
+            Wait
+        );
+        assert_eq!(
+            close_verdict(CloseFacts {
+                owner_alive_after_500ms: false,
+                ..extension(ms(500))
+            }),
+            Wait
+        );
+        assert_eq!(
+            close_verdict(CloseFacts {
+                session_mode_feature: false,
+                ..extension(CLOSE_CLASSIFY)
+            }),
+            Stopped
+        );
+    }
+
+    /// A shield up within [`LATE_LOCK`] of a Stop the timer took is that
+    /// lock, late enough that the timer beat its `ActiveChanged`.
+    #[test]
+    fn a_late_shield_turns_a_timer_stop_into_a_lock() {
+        assert_eq!(LATE_LOCK, Duration::from_secs(10));
+        assert_eq!(
+            close_verdict(CloseFacts {
+                late_lock_after_timer_stop: true,
+                ..facts(CLOSE_CLASSIFY)
+            }),
+            Locked
+        );
+    }
+
+    /// F9 / SE8: what a close meant is decided from [`CloseFacts`] alone
+    /// (a monitor change, or its time, as an input again does not compile).
+    /// The whole path, `classify_close` included, is `backend_tests`'.
     #[test]
     fn close_verdict_takes_no_monitor_input() {
-        let verdict: fn(Duration, bool, bool) -> CloseVerdict = close_verdict;
-        assert_eq!(verdict(CLOSE_CLASSIFY, false, false), Stopped);
+        let verdict: fn(CloseFacts<'_>) -> CloseVerdict = close_verdict;
+        assert_eq!(verdict(facts(CLOSE_CLASSIFY)), Stopped);
     }
 }
 
@@ -2652,6 +2921,49 @@ mod backend_tests {
             rx,
             Arc::new(Wake::new().unwrap()),
         )
+    }
+
+    /// The same, with the real signal pump running, for tests that emit a
+    /// real D-Bus signal (the window extension's `Disabling`).
+    fn backend_with_pump(bus: &TestBus, args: &[&str]) -> Backend {
+        let conn = connect(bus);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wake = Arc::new(Wake::new().unwrap());
+        super::dbus::spawn_signal_pump(&conn, tx, wake.clone()).unwrap();
+        Backend::new(Server::for_test(args), conn, rx, wake)
+    }
+
+    /// A fake window extension owning its name and offering `session-mode`
+    /// (staying until the returned connection goes).
+    fn fake_extension(bus: &TestBus) -> zbus::blocking::Connection {
+        struct FakeWindows;
+
+        #[zbus::interface(name = "org.xwlbridge.Windows1")]
+        impl FakeWindows {
+            fn features(&self) -> Vec<String> {
+                vec!["session-mode".into()]
+            }
+        }
+
+        let conn = connect(bus);
+        conn.object_server()
+            .at("/org/xwlbridge/Windows", FakeWindows)
+            .unwrap();
+        conn.request_name("org.xwlbridge.Windows").unwrap();
+        conn
+    }
+
+    /// Takes signals from the pump into the backend, until `done` or the
+    /// timeout: how long that took.
+    fn drive(b: &mut Backend, timeout: Duration, done: impl Fn(&Backend) -> bool) -> Duration {
+        let t0 = Instant::now();
+        while !done(b) && t0.elapsed() < timeout {
+            while let Ok(sig) = b.signals.try_recv() {
+                b.on_signal(sig);
+            }
+            std::thread::sleep(ms(5));
+        }
+        t0.elapsed()
     }
 
     // ---- what a close of the session meant (`on_signal`, `monitors_changed`,
@@ -2742,6 +3054,164 @@ mod backend_tests {
         assert!(b.closed_pending.is_none());
         assert!(!b.stopped_by_user);
         assert!(b.placeholder == Some(Kind::Locked));
+    }
+
+    /// The extension's `Disabling` (a lock mode) next to `Closed`, in either
+    /// order, is the lock at once: gnome-shell sends both on one connection.
+    #[test]
+    fn a_declared_lock_before_or_after_closed_is_locked_within_600_ms() {
+        let Some(bus) = bus() else { return };
+        let shell = fake_extension(&bus);
+        // Disabling first
+        let mut b = backend_with_pump(&bus, &[]);
+        shell
+            .emit_signal(
+                None::<&str>,
+                "/org/xwlbridge/Windows",
+                "org.xwlbridge.Windows1",
+                "Disabling",
+                &("unlock-dialog",),
+            )
+            .unwrap();
+        let before = drive(&mut b, ms(600), |b| b.disabling.is_some());
+        assert!(before < ms(600), "Disabling not heard: {before:?}");
+        b.closed_by_shell();
+        assert!(b.closed_pending.is_none());
+        assert!(!b.stopped_by_user);
+        assert!(b.placeholder == Some(Kind::Locked));
+        // Closed first
+        let mut b = backend_with_pump(&bus, &[]);
+        let t0 = Instant::now();
+        b.closed_by_shell();
+        shell
+            .emit_signal(
+                None::<&str>,
+                "/org/xwlbridge/Windows",
+                "org.xwlbridge.Windows1",
+                "Disabling",
+                &("lock-screen",),
+            )
+            .unwrap();
+        let took = drive(&mut b, ms(600), |b| b.closed_pending.is_none());
+        assert!(took < ms(600), "not locked within 600 ms: {took:?}");
+        assert!(t0.elapsed() < ms(600));
+        assert!(!b.stopped_by_user);
+        assert!(b.placeholder == Some(Kind::Locked));
+    }
+
+    /// The extension still owning its name (with `session-mode`) 500 ms
+    /// after `Closed` is the user's Stop at once.
+    #[test]
+    fn a_declared_stop_with_the_extension_alive_is_stopped_within_600_ms() {
+        let Some(bus) = bus() else { return };
+        let _shell = fake_extension(&bus);
+        let mut b = backend(&bus, &[]);
+        b.closed_by_shell();
+        let t0 = Instant::now();
+        let took = classify(&mut b);
+        assert!(took < ms(600), "not stopped within 600 ms: {took:?}");
+        assert!(b.closed_pending.is_none());
+        assert!(b.stopped_by_user);
+        assert!(b.placeholder == Some(Kind::Stopped));
+        assert!(t0.elapsed() < ms(600));
+        assert!(
+            b.timer_stopped_at.is_none(),
+            "taken by the timer, not the fact"
+        );
+    }
+
+    /// Without the extension the old 3 s poll still decides.
+    #[test]
+    fn without_the_extension_a_close_keeps_the_3_s_poll() {
+        let Some(bus) = bus() else { return };
+        let mut b = backend(&bus, &[]);
+        b.closed_by_shell();
+        let took = classify(&mut b);
+        assert_stopped(&b, took);
+        assert!(took >= super::CLOSE_CLASSIFY, "classed too early: {took:?}");
+        assert!(b.timer_stopped_at.is_some());
+    }
+
+    fn emit_shield_up(conn: &zbus::blocking::Connection) {
+        conn.emit_signal(
+            None::<&str>,
+            "/org/gnome/ScreenSaver",
+            "org.gnome.ScreenSaver",
+            "ActiveChanged",
+            &(true,),
+        )
+        .unwrap();
+    }
+
+    /// A shield that comes up 2 s after a Stop the timer took (no extension)
+    /// is that lock, late enough that the timer beat its `ActiveChanged`:
+    /// resume after unlock.
+    #[test]
+    fn a_late_shield_after_the_timers_stop_resumes_after_unlock() {
+        let Some(bus) = bus() else { return };
+        let shell = connect(&bus);
+        let mut b = backend_with_pump(&bus, &[]);
+        b.closed_by_shell();
+        classify(&mut b);
+        assert!(b.stopped_by_user);
+        assert!(b.timer_stopped_at.is_some());
+        std::thread::sleep(ms(2000));
+        emit_shield_up(&shell);
+        let took = drive(&mut b, ms(600), |b| !b.stopped_by_user);
+        assert!(took < ms(600), "late shield not taken as a lock: {took:?}");
+        assert!(!b.stopped_by_user);
+        assert!(b.timer_stopped_at.is_none());
+        assert!(b.placeholder == Some(Kind::Locked));
+    }
+
+    /// The same shield 11 s after the timer's Stop is past [`super::LATE_LOCK`]:
+    /// the Stop stands.
+    #[test]
+    fn a_shield_11_s_after_the_timers_stop_leaves_it_stopped() {
+        let Some(bus) = bus() else { return };
+        let shell = connect(&bus);
+        let mut b = backend_with_pump(&bus, &[]);
+        b.closed_by_shell();
+        classify(&mut b);
+        assert!(b.stopped_by_user);
+        // 11 s after the Stop without sleeping through them
+        b.timer_stopped_at = Instant::now().checked_sub(ms(11000));
+        assert!(b.timer_stopped_at.is_some());
+        emit_shield_up(&shell);
+        drive(&mut b, ms(300), |_| false);
+        assert!(b.stopped_by_user, "a late shield undid the Stop");
+        assert!(b.placeholder.is_some());
+    }
+
+    /// A `Disabling` decides the close it came with and is cleared; it must
+    /// never classify a later close.
+    #[test]
+    fn a_stale_disabling_never_classifies_a_later_close() {
+        let Some(bus) = bus() else { return };
+        let shell = fake_extension(&bus);
+        let mut b = backend_with_pump(&bus, &[]);
+        shell
+            .emit_signal(
+                None::<&str>,
+                "/org/xwlbridge/Windows",
+                "org.xwlbridge.Windows1",
+                "Disabling",
+                &("unlock-dialog",),
+            )
+            .unwrap();
+        drive(&mut b, ms(600), |b| b.disabling.is_some());
+        assert!(b.disabling.is_some(), "Disabling not heard");
+        b.closed_by_shell();
+        assert!(b.closed_pending.is_none());
+        assert!(!b.stopped_by_user);
+        assert!(b.disabling.is_none(), "the decision did not clear it");
+        // a later close has no declared fact: it waits for the shield/timer
+        b.closed_by_shell();
+        assert!(
+            b.closed_pending.is_some(),
+            "the stale Disabling classified a later close"
+        );
+        assert!(!b.stopped_by_user);
     }
 
     // ---- what `Backend::new` records and how it gets the cursor, with

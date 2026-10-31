@@ -166,6 +166,13 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
   `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
   DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.
+- `run_lock_stop.sh BRIDGE`: lock versus the local user's Stop, with `CYCLES` (default 10) each. It first asks
+  whether the scratch headless session can lock (`org.gnome.ScreenSaver.Lock` or `loginctl lock-session`) and
+  whether `org.gnome.Mutter.RemoteDesktop.Session.Stop` is permitted for a bus connection other than the session's
+  creator (as GNOME's sharing indicator is inside gnome-shell; a headless shell without GDM/logind has no screen
+  shield, and mutter answers `AccessDenied` to an outside Stop). Only what the session supports is run: Lock must
+  log the bridge's Locked verdict within 600 ms of `Closed`, Stop its Stopped verdict within 600 ms; unsupported
+  checks are reported and skipped, never faked by closing the bridge's own session.
 - `run_role_cycles.sh BRIDGE [xwayland|xvnc|xvfb]`: the surface roles of shown windows. `CYCLES` (default 500)
   maps and unmaps, after random delays (`SEED`), of new clients' top-levels (which reuse the last one's XID), framed
   and unframed ones, a top-level unmapped and mapped again, its decorations flipped while unmapped, dialogs,

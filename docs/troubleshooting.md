@@ -153,9 +153,12 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   30 s have passed since then (`-linger`), whichever is later; the bridge then logs `viewers gone; sharing will
   resume for the next one` (`-reclaim` takes it back at once; with `-warm always` it resumes only when the bridge
   restarts). When gnome-shell closes the session (`closed by gnome-shell`), the bridge
-  decides within 3 s what it meant: the screen shield coming up is a lock (`the screen locked and GNOME closed
-  remote access ...`; sharing resumes after unlock, and viewers see a padlock meanwhile), and anything else is the
-  user's Stop. A Stop also holds right after or right before a monitor change: GNOME never closes a
+  decides what it meant: with the bundled window extension, its `Disabling(session-mode)` next to the close is a
+  lock at once, and the extension still owning its name 500 ms later is the user's Stop at once (`-reclaim` takes
+  it back); without the extension, or without its `session-mode` feature, it decides within 3 s: the screen shield
+  coming up is a lock (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and
+  viewers see a padlock meanwhile), and anything else is the user's Stop. A Stop also holds right after or right
+  before a monitor change: GNOME never closes a
   remote-desktop session for a monitor change (the bridge restarts its own session when the layout it serves
   changes, which is logged as `the monitor layout changed ...; restarting the session`).
 - X bells (a terminal's `\a`, `xkbbell`, scrot's shutter bell) ring the desktop's system bell through

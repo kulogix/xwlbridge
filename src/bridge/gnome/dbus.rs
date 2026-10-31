@@ -144,6 +144,29 @@ const WINDOWS_IFACE: &str = "org.xwlbridge.Windows1";
 /// the logical rectangle, the work area, the scale and the `primary` flag.
 type ShellMonitor = (i32, (i32, i32, i32, i32), (i32, i32, i32, i32), f64, bool);
 
+/// Whether the window extension still owns its name (it unowns it when
+/// gnome-shell disables it on the lock screen).
+pub fn windows_owner_alive(conn: &Connection) -> bool {
+    let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(conn) else {
+        return false;
+    };
+    zbus::names::BusName::try_from(WINDOWS_BUS_NAME)
+        .ok()
+        .and_then(|n| dbus.name_has_owner(n).ok())
+        .unwrap_or(false)
+}
+
+/// Whether the window extension offers `feature` (`Features()`): `false`
+/// when it isn't there or can't be asked.
+pub fn windows_has_feature(conn: &Connection, feature: &str) -> bool {
+    let Ok(p) = Proxy::new(conn, WINDOWS_BUS_NAME, WINDOWS_PATH, WINDOWS_IFACE) else {
+        return false;
+    };
+    p.call::<_, _, Vec<String>>("Features", &())
+        .map(|features| features.iter().any(|f| f == feature))
+        .unwrap_or(false)
+}
+
 /// GNOME Shell's monitors (`GetMonitors`): each one's index, logical
 /// rectangle, work area, scale and `primary` flag, and the index of the
 /// primary one. `None` when GNOME Shell cannot be asked or does not flag
@@ -337,6 +360,10 @@ pub enum Signal {
     /// gnome-shell's screen shield came up (true) or went away (false):
     /// `org.gnome.ScreenSaver.ActiveChanged`.
     ScreenLocked(bool),
+    /// The window extension is being disabled, with `Main.sessionMode`'s
+    /// current mode (`lock-screen`, `unlock-dialog`, ...): a lock when it is
+    /// one of those and next to our session's `Closed`.
+    ExtensionDisabling { mode: String },
     /// The CLIPBOARD owner changed. `None` mimes: cleared.
     SelectionOwnerChanged {
         path: String,
@@ -441,7 +468,40 @@ pub fn spawn_signal_pump(
             }
         })
         .map_err(|e| zbus::Error::Failure(e.to_string()))?;
-    spawn_screensaver_pump(conn, tx2, wake2)
+    spawn_screensaver_pump(conn, tx2.clone(), wake2.clone())?;
+    spawn_extension_pump(conn, tx2, wake2)
+}
+
+/// Forwards the window extension's `Disabling(mode)`: it lives under
+/// `/org/xwlbridge/Windows`, not mutter's namespace.
+fn spawn_extension_pump(
+    conn: &Connection,
+    tx: Sender<Signal>,
+    wake: Arc<Wake>,
+) -> zbus::Result<()> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(MsgType::Signal)
+        .path(WINDOWS_PATH)?
+        .interface(WINDOWS_IFACE)?
+        .member("Disabling")?
+        .build();
+    let iter = MessageIterator::for_match_rule(rule, conn, Some(16))?;
+    std::thread::Builder::new()
+        .name("gnome-extension-signals".into())
+        .spawn(move || {
+            for msg in iter {
+                let Ok(msg) = msg else { continue };
+                let Ok(mode) = msg.body().deserialize::<String>() else {
+                    continue;
+                };
+                if tx.send(Signal::ExtensionDisabling { mode }).is_err() {
+                    return;
+                }
+                wake.wake();
+            }
+        })
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+    Ok(())
 }
 
 /// Forwards gnome-shell's lock-screen changes. A separate subscription: the
