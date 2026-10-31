@@ -321,15 +321,19 @@ back, a refused activation and a client's
 `_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
 again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
 extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
-user's next Always on Top change, also on a window that opened while it was away (95 checks on Xvnc, 98 with
-PyQt6); `primary` starts the shell with two virtual monitors
+user's next Always on Top change, also on a window that opened while it was away, and a drag from 3 px outside a
+framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (128 checks on
+Xvnc); `primary` starts the shell with two virtual monitors
 (`--virtual-monitor 1280x800 --virtual-monitor 1024x768`), flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 ->
 Meta-1 through `org.gnome.Mutter.DisplayConfig` (`primary_flip.py`: `GetCurrentState`, then `ApplyMonitorsConfig`
 method 1 with only the primary flag moved, checked against the extension's `GetMonitors`), and after each flip
 checks within 3 s - printing how long it took - that X's RandR primary (`GetOutputPrimary` on Xvnc; the primary
 RandR 1.5 monitor on Xvfb) is the output at the desktop primary monitor's rectangle (`primary_x.py`); `ENGINE=xvnc`
-(default) or `ENGINE=xvfb` picks the engine. A held-button drag is not covered: the headless shell has no
-pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.
+(default) or `ENGINE=xvfb` picks the engine. `contrib/gnome-shell/tests/run_ct_input.sh` proves real input in the
+headless shell through RemoteDesktop's `ConnectToEIS` (libei driven through ctypes): a click at a known desktop
+position arrives at the native GTK 4 and Xwayland windows' local position, a title-bar drag moves each window,
+a key reaches the focused one, and a drag from 3 px outside either frame starts a left-edge resize (10 checks);
+`src/xvfb/selfdrag.rs` checks the bridge's own held-drag rule against a simulation of the compositor.
 
 
 ### Initial bounds and `clamp-work-area`

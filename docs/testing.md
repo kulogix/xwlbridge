@@ -45,8 +45,15 @@ Also test the commands listed in [troubleshooting](./troubleshooting.md#ensuring
 ## Container checks against a headless GNOME Shell
 
 `contrib/gnome-shell/tests/` holds scripts that run in a scratch headless gnome-shell (a container or VM, never
-inside your own desktop session). Besides the window extension's (see [extension.md](./extension.md#tested)):
+inside your own desktop session). The window-extension suite (`run_bridge_sync.sh`) needs gnome-shell, Xvnc or Xvfb,
+xlogo, xeyes, xdotool, python3-xlib and, for `state`, python3-gi with GTK 3 and GTK 4 (`gi Gtk 4.0`), libei.so.1 and
+libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX11 is missing). Besides the window extension's
+(see [extension.md](./extension.md#tested)):
 
+- `run_ct_input.sh`: real pointer and keyboard input in the headless shell: libei through RemoteDesktop's
+  `ConnectToEIS` drives the absolute pointer and buttons, and keys go through `NotifyKeyboardKeysym` because mutter's
+  EIS device has no keyboard capability; clicks must land at the right window-local position, a title-bar drag must
+  move the window and a key must reach the focused native GTK 4 and Xwayland windows (10 checks).
 - `run_cursor_hidpi.sh BRIDGE [xvnc|xvfb|xwayland]`: X cursors of shown windows at desktop scales 1, 2 and 1.25
   against GNOME's own Xwayland in the same session. The same X window with the same cursor (ARGB images with even
   and odd sizes and hotspots, Adwaita's `xterm` and `hand2` at `XCURSOR_SIZE` 24 x S) is hovered on each display, and

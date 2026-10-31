@@ -32,8 +32,10 @@
 # nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
 # -nodecorations for state, off or nofit).
 # Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state,
-# primary) python3-gi with GTK 3 (PyQt6 optional), never inside your own desktop session (it refuses to run where a
-# gnome-shell already owns org.gnome.Shell):
+# primary) python3-gi with GTK 3 (PyQt6 optional); state also needs python3-gi with GTK 4 (gi Gtk 4.0), libei.so.1
+# and libX11 for its resize-margin checks, which are skipped (not failed) when GTK 4, libei.so.1 or libX11 is
+# missing. Never run it inside your own desktop session (it refuses to run where a gnome-shell already owns
+# org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_bridge_sync.sh /xwlbridge sync
@@ -196,8 +198,9 @@ order() { X order "$OUT/desk.jsonl" xlogo xeyes; }
 # a command for the probe, whole (renamed into place: written in place, the probe could read the file between its
 # creation and the write, take it as empty and remove it, and the command was lost)
 cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 1; }
-PASS=0 FAIL=0
+PASS=0 FAIL=0 SKIPPED=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
+skipcheck() { SKIPPED=$((SKIPPED+1)); echo "skipped: $1"; }
 xpos() { X geom $1 | cut -d, -f1,2; }
 dpos() { desk "$1" x y; }
 # (low enough that a decorated frame clears the top bar)
@@ -865,6 +868,46 @@ print(icon.to_string() if icon else "")
   shotarea "$OUT/solid.png" "$sx" "$sy" "$sw" "$sh"
   PX=$(python3 "$HERE/png_pixel.py" "$OUT/solid.png" $((sw / 2)) $((sh / 2)) 2>&1)
   check "the restored picture is the current content (${LAST})" "$PX" "$LAST"
+  # V5m: input reaches clients through the headless session's EIS socket (ct_input.py), and a drag
+  # from 3 px outside a framed window's visible frame is inside mutter's 6 px resize margin.  The
+  # bridge's framed X window must start a resize there too, like a native GTK 4 window next to it.
+  CT_MISSING=
+  python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' \
+    >/dev/null 2>&1 || CT_MISSING="GTK 4 (gi Gtk 4.0)"
+  python3 -c 'import ctypes; ctypes.CDLL("libei.so.1")' >/dev/null 2>&1 \
+    || CT_MISSING="${CT_MISSING:+$CT_MISSING and }libei.so.1"
+  python3 -c 'import ctypes.util; ctypes.CDLL(ctypes.util.find_library("X11") or "libX11.so.6")' \
+    >/dev/null 2>&1 || CT_MISSING="${CT_MISSING:+$CT_MISSING and }libX11"
+  if [ -n "$CT_MISSING" ]; then
+    skipcheck "the bridge window starts a resize from 3 px outside its visible frame (V5m): $CT_MISSING is missing"
+    skipcheck "the native GTK 4 window's resize at the same distance: $CT_MISSING is missing"
+  else
+    env -u DISPLAY GDK_BACKEND=wayland python3 "$HERE/ct_clients.py" gtk4 "$OUT/ctgtk.jsonl" ctgtk \
+      >"$OUT/ctgtk.log" 2>&1 & CPID=$!; PIDS="$PIDS $CPID"
+    for i in $(seq 100); do [ "$(desk ctgtk title)" = ctgtk ] && break; sleep 0.1; done
+    for i in $(seq 100); do grep -q '"kind": "mapped"' "$OUT/ctgtk.jsonl" && break; sleep 0.1; done
+    sleep 1
+    cmd move xlogo 160 220; cmd raise xlogo
+    for i in $(seq 20); do
+      echo "move ctgtk 620 220" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 0.5
+      [ "$(desk ctgtk x y)" = 620,220 ] && break
+    done
+    sleep 1
+    # the state suite leaves a maximised GTK 3 probe on top of the desktop: it would take the
+    # clicks meant for the two windows below (its pointer log showed 0x2800008 at both points)
+    cmd minimize gtkprobe
+    margin() { local title=$1 fx fy fw fh dx dy nw nh
+      cmd raise "$title"
+      IFS=, read -r fx fy fw fh <<<"$(desk "$title" x y w h)"
+      python3 "$HERE/ct_input.py" drag $((fx - 3)) $((fy + fh / 2)) $((fx - 43)) $((fy + fh / 2)) \
+        >>"$OUT/ctinput.log" 2>&1
+      sleep 1
+      IFS=, read -r dx dy nw nh <<<"$(desk "$title" x y w h)"
+      echo "$((dx - fx)),$((nw - fw))"
+    }
+    check "a drag from 3 px outside the bridge window's visible frame starts a resize (V5m)" "$(margin xlogo)" "-40,40"
+    check "... as a drag from 3 px outside a native GTK 4 window does at the same distance" "$(margin ctgtk)" "-40,40"
+  fi
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways
@@ -987,6 +1030,6 @@ else
   X withdraw $P; sleep 1
   check "extension=off: withdrawn: WM_STATE Withdrawn" "$(X wmstate $P)" Withdrawn
 fi
-echo "run_bridge_sync.sh ($MODE): $PASS passed, $FAIL failed"
+echo "run_bridge_sync.sh ($MODE): $PASS passed, $FAIL failed${SKIPPED:+, $SKIPPED skipped}"
 [ $FAIL -eq 0 ] || { echo "--- bridge log (tail)"; tail -40 "$OUT/bridge.log"; }
 [ $FAIL -eq 0 ]
