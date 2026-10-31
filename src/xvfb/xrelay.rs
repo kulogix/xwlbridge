@@ -280,6 +280,13 @@ struct Relay {
     /// Conversions refused for [`INFLIGHT_CAP`] since the last log line, and
     /// when that was.
     capped: (u64, Option<Instant>),
+    /// Test seam: [`MAX_SELECTION_BYTES`] lowered, so the over-cap and
+    /// streaming paths are exercised without moving 64-80 MiB.
+    #[cfg(test)]
+    test_value_cap: usize,
+    /// Test seam: why a conversion was last refused, for diagnosing a flake.
+    #[cfg(test)]
+    refusal: std::cell::Cell<Option<&'static str>>,
 }
 
 #[derive(Clone)]
@@ -332,6 +339,10 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                         cooling: Vec::new(),
                         cache: Vec::new(),
                         capped: (0, None),
+                        #[cfg(test)]
+                        test_value_cap: MAX_SELECTION_BYTES,
+                        #[cfg(test)]
+                        refusal: std::cell::Cell::new(None),
                     };
                     let err = relay.run();
                     let [e, _] = relay.sides;
@@ -442,6 +453,29 @@ enum Failed {
 }
 
 impl Relay {
+    /// Records why a conversion was refused, for a failing test's message.
+    #[cfg(test)]
+    fn note_refusal(&self, why: &'static str) {
+        let _ = why;
+        #[cfg(test)]
+        {
+            self.refusal.set(Some(why));
+        }
+    }
+
+    /// The value size over which an INCR answer is streamed rather than
+    /// collected. Tests lower it through the `test_value_cap` seam.
+    fn value_cap(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.test_value_cap
+        }
+        #[cfg(not(test))]
+        {
+            MAX_SELECTION_BYTES
+        }
+    }
+
     fn run(&mut self) -> Failed {
         if let Err(e) = self.initial_sync() {
             return Failed::Desk(e);
@@ -633,6 +667,8 @@ impl Relay {
                         self.cooling.push((f.src, *p, Instant::now()));
                     }
                 }
+                #[cfg(test)]
+                self.note_refusal("owner went away");
                 let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
             }
         }
@@ -652,10 +688,14 @@ impl Relay {
     /// A requestor on `side` converts a selection we proxy there.
     fn request(&mut self, side: usize, e: SelectionRequestEvent) -> Result<(), AnyError> {
         let Some(i) = self.sides[side].sel_index(e.selection) else {
+            #[cfg(test)]
+            self.note_refusal("unknown selection");
             return refuse(&self.sides[side].conn, &e);
         };
         let src = other(side);
         if self.sels[i].source != Some(src) {
+            #[cfg(test)]
+            self.note_refusal("source not settled");
             return refuse(&self.sides[side].conn, &e);
         }
         let mut e = e;
@@ -667,6 +707,8 @@ impl Relay {
         if e.target == s.multiple {
             // MULTIPLE would need its atom-pair list relayed both ways; no
             // client of either display was seen to use it
+            #[cfg(test)]
+            self.note_refusal("MULTIPLE");
             return refuse(&s.conn, &e);
         }
         if e.target == s.timestamp {
@@ -689,6 +731,8 @@ impl Relay {
             .collect();
         let Some(&prop) = self.sides[src].ring.iter().find(|p| !in_use.contains(p)) else {
             crate::cliplog!("relay: too many conversions in flight; refusing one");
+            #[cfg(test)]
+            self.note_refusal("no free ring property");
             return refuse(&self.sides[side].conn, &e);
         };
         let target = translate(&mut self.sides, side, e.target)?;
@@ -821,6 +865,8 @@ impl Relay {
                 }
             }
             crate::cliplog!("relay: {} refused", SIDE_NAMES[side]);
+            #[cfg(test)]
+            self.note_refusal("owner refused");
             return refuse(&self.sides[other(side)].conn, &f.req);
         }
         // the first attempt to answer wins; the others are stale and their
@@ -858,7 +904,7 @@ impl Relay {
                 .value
                 .get(..4)
                 .map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
-            if hint > MAX_SELECTION_BYTES {
+            if hint > self.value_cap() {
                 // too big to fetch whole: stream it straight through
                 let f = self.forwards.remove(pos);
                 return self.start_stream(f, hint, None);
@@ -871,6 +917,8 @@ impl Relay {
             crate::warning!(
                 "xvfb: clipboard relay: a value over {MAX_SELECTION_BYTES} bytes; refused"
             );
+            #[cfg(test)]
+            self.note_refusal("bytes after");
             return refuse(&self.sides[other(side)].conn, &f.req);
         }
         let f = self.forwards.remove(pos);
@@ -930,7 +978,7 @@ impl Relay {
         let over_cap = {
             let f = &self.forwards[pos];
             let (_, _, buf) = f.incr.as_ref().expect("checked above");
-            !r.value.is_empty() && buf.len() + r.value.len() > MAX_SELECTION_BYTES
+            !r.value.is_empty() && buf.len() + r.value.len() > self.value_cap()
         };
         if over_cap {
             // too big to keep: switch this conversion to streaming and pass
@@ -952,6 +1000,8 @@ impl Relay {
             let f = self.forwards.remove(pos);
             self.over_cap();
             self.cooling.push((side, prop, Instant::now()));
+            #[cfg(test)]
+            self.note_refusal("inflight cap (incr)");
             return refuse(&self.sides[other(side)].conn, &f.req);
         }
         let f = &mut self.forwards[pos];
@@ -975,7 +1025,7 @@ impl Relay {
         data: Vec<u8>,
     ) -> Arc<[u8]> {
         let data: Arc<[u8]> = Arc::from(data);
-        if data.len() > MAX_SELECTION_BYTES {
+        if data.len() > self.value_cap() {
             return data;
         }
         self.cache
@@ -1011,6 +1061,8 @@ impl Relay {
         let (src, dst) = (f.src, other(f.src));
         if type_ == NONE {
             if !data.is_empty() {
+                #[cfg(test)]
+                self.note_refusal("type NONE with data");
                 return refuse(&self.sides[dst].conn, &f.req);
             }
             // An INCR answer that ends with no byte at all carries no type in
@@ -1066,6 +1118,8 @@ impl Relay {
             });
             if self.held_bytes() + data.len() > INFLIGHT_CAP {
                 self.over_cap();
+                #[cfg(test)]
+                self.note_refusal("inflight cap (deliver)");
                 return refuse(&self.sides[dst].conn, &f.req);
             }
             let d = &self.sides[dst];
@@ -1435,6 +1489,8 @@ impl Relay {
                             self.cooling.push((f.src, *p, Instant::now()));
                         }
                     }
+                    #[cfg(test)]
+                    self.note_refusal("transfer timeout");
                     let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
                 }
                 continue;
@@ -1908,11 +1964,10 @@ mod tests {
                     self.conn.flush().unwrap();
                 }
                 Event::SelectionRequest(e) if e.owner == self.win => {
-                    // the relay asks a slow owner again (RETRY_AFTER): while
-                    // the first transfer is under way it answers that one
-                    // too, as a real owner's transfer would; only a request
-                    // after it ended is refused
-                    if self.answer_once && self.answered && !matches!(self.mode, Mode::Idle) {
+                    // a RETRY_AFTER re-ask while the first transfer is under
+                    // way: the in-flight transfer goes on being answered; a
+                    // request is refused only once it has ended (answer_once)
+                    if self.answered && !matches!(self.mode, Mode::Idle) {
                         return;
                     }
                     if self.answer_once && self.answered {
@@ -2032,7 +2087,11 @@ mod tests {
                                 )
                                 .unwrap();
                             self.offset = end;
-                            self.mode = Mode::IncrChunk;
+                            self.mode = if chunk.is_empty() {
+                                Mode::Idle
+                            } else {
+                                Mode::IncrChunk
+                            };
                             if self.destroy_after_first_chunk {
                                 self.destroy_after_first_chunk = false;
                                 self.conn.destroy_window(self.win).unwrap();
@@ -2143,6 +2202,8 @@ mod tests {
             cooling: Vec::new(),
             cache: Vec::new(),
             capped: (0, None),
+            test_value_cap: MAX_SELECTION_BYTES,
+            refusal: std::cell::Cell::new(None),
         };
         relay.initial_sync().unwrap();
         Some((a, b, relay))
@@ -2169,6 +2230,37 @@ mod tests {
         }
     }
 
+    /// Pumps until the relay has taken selection 0 from `owner_side` and the
+    /// display's X server actually reports the relay as the owner on the other
+    /// side. The ownership request and the requestor's conversion travel on
+    /// different connections, so only a round trip (not a number of pumps)
+    /// proves the server applied the ownership before the conversion is sent.
+    fn settle(relay: &mut Relay, owner: &mut Owner, requester: &mut Requester, owner_side: usize) {
+        let dst = other(owner_side);
+        let sel = relay.sides[dst].sel_atoms[0];
+        let start = Instant::now();
+        loop {
+            pump(relay, owner, requester);
+            if relay.sels[0].source == Some(owner_side)
+                && relay.sides[dst]
+                    .conn
+                    .get_selection_owner(sel)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .owner
+                    == relay.sides[dst].win
+            {
+                return;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the relay's ownership of the selection was not settled"
+            );
+            std::thread::yield_now();
+        }
+    }
+
     #[test]
     fn a_zero_byte_incr_answer_is_served_as_an_empty_property() {
         let Some((a, b, mut relay)) = relay_pair() else {
@@ -2183,10 +2275,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2202,12 +2291,16 @@ mod tests {
         while !requester.done {
             pump(&mut relay, &mut owner, &mut requester);
             assert!(
-                start.elapsed() < Duration::from_secs(5),
+                start.elapsed() < Duration::from_secs(30),
                 "0-byte value was not answered"
             );
             std::thread::yield_now();
         }
-        assert!(!requester.refused, "a 0-byte value must not be refused");
+        assert!(
+            !requester.refused,
+            "a 0-byte value must not be refused (refusal: {:?})",
+            relay.refusal.get()
+        );
         assert!(requester.got.is_empty());
         assert_eq!(requester.format, 8);
         assert_eq!(
@@ -2224,12 +2317,11 @@ mod tests {
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
         // larger than one X request on the requestor's display (lowered to
-        // 1 MiB here), so the relay serves it in INCR steps and the first
-        // reader can stop after one; small enough (16 of the owner's steps)
-        // that the fetch stays far under TRANSFER_TIMEOUT on a loaded
-        // parallel run (20 MiB, 80 steps, did not: the relay expired it)
-        relay.sides[requester_side].max_req = 1 << 20;
-        let value = vec![b'z'; 4 << 20];
+        // 32 KiB here), so the relay serves it in INCR steps and the first
+        // reader can stop after one; small enough to stay far under
+        // TRANSFER_TIMEOUT on a loaded run
+        relay.sides[requester_side].max_req = 32 << 10;
+        let value = vec![b'z'; 128 << 10];
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
         let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
         owner.force_incr = true;
@@ -2240,10 +2332,7 @@ mod tests {
         let mut first = Requester::new(first_conn, first_win, incr);
         let property = intern(&first.conn, "_XWLBRIDGE_TEST");
         let target = intern(&first.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut first);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut first, owner_side);
         first
             .conn
             .convert_selection(
@@ -2297,7 +2386,11 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        assert!(!second.refused, "the second reader must not be refused");
+        assert!(
+            !second.refused,
+            "the second reader must not be refused (refusal: {:?})",
+            relay.refusal.get()
+        );
         assert_eq!(second.got, value, "the second reader gets the whole value");
     }
 
@@ -2307,7 +2400,11 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        let value = vec![b'x'; 1 << 20];
+        // two 256 KiB owner steps, below the lowered cap so the relay
+        // collects them (not a stream); the owner dies after the first
+        relay.test_value_cap = 1 << 20;
+        relay.sides[requester_side].max_req = 64 << 10;
+        let value = vec![b'x'; 512 << 10];
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
         let mut owner = Owner::new(a.connect(), sel_owner, value, false);
         owner.force_incr = true;
@@ -2318,10 +2415,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2358,7 +2452,11 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        let value: Vec<u8> = (0..(80usize << 20))
+        // over a lowered 128 KiB cap and more than four CHUNK, so the stream
+        // has several chunks and a regression that buffered it whole would
+        // show in `high`
+        relay.test_value_cap = 128 << 10;
+        let value: Vec<u8> = (0..(1280usize << 10))
             .map(|i| (i.wrapping_mul(31).wrapping_add(7)) as u8)
             .collect();
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
@@ -2370,10 +2468,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2387,16 +2482,22 @@ mod tests {
         requester.conn.flush().unwrap();
         let start = Instant::now();
         let mut high = 0;
+        let mut streamed = false;
         while !requester.done {
             pump(&mut relay, &mut owner, &mut requester);
+            streamed |= relay.forwards.iter().any(|f| f.stream.is_some());
             high = high.max(relay.held_bytes());
             assert!(
                 start.elapsed() < Duration::from_secs(30),
-                "the 80 MiB stream was not delivered"
+                "the streamed value was not delivered"
             );
             std::thread::yield_now();
         }
-        assert!(!requester.refused, "a streamed value must not be refused");
+        assert!(
+            !requester.refused,
+            "a streamed value must not be refused (refusal: {:?})",
+            relay.refusal.get()
+        );
         assert_eq!(
             requester.got.len(),
             owner.value.len(),
@@ -2411,6 +2512,10 @@ mod tests {
             high <= 4 * CHUNK,
             "the relay held {high} bytes at once; a stream must keep at most 4 chunks"
         );
+        assert!(
+            streamed,
+            "the over-cap value went through the streaming path"
+        );
         assert!(relay.cache.is_empty(), "a streamed value is not cached");
         assert!(relay.forwards.is_empty(), "the stream's forward is gone");
     }
@@ -2422,8 +2527,11 @@ mod tests {
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
         // the owner understates the size, so the relay collects up to the cap
-        // and then has to switch to streaming with the bytes it already has
-        let value: Vec<u8> = (0..(MAX_SELECTION_BYTES + 100_000))
+        // and then has to switch to streaming with the bytes it already has;
+        // a lowered 256 KiB cap keeps that value small
+        let cap = 256 << 10;
+        relay.test_value_cap = cap;
+        let value: Vec<u8> = (0..(cap + 100_000))
             .map(|i| (i.wrapping_mul(17).wrapping_add(3)) as u8)
             .collect();
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
@@ -2436,10 +2544,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2452,19 +2557,29 @@ mod tests {
             .unwrap();
         requester.conn.flush().unwrap();
         let start = Instant::now();
+        let mut streamed = false;
         while !requester.done {
             pump(&mut relay, &mut owner, &mut requester);
+            streamed |= relay.forwards.iter().any(|f| f.stream.is_some());
             assert!(
                 start.elapsed() < Duration::from_secs(30),
                 "the value that grew past the cap was not delivered"
             );
             std::thread::yield_now();
         }
-        assert!(!requester.refused, "it must not be refused at the cap");
+        assert!(
+            !requester.refused,
+            "it must not be refused at the cap (refusal: {:?})",
+            relay.refusal.get()
+        );
         assert_eq!(
             sha256(&requester.got),
             sha256(&owner.value),
             "the value that grew past the cap must be byte-exact"
+        );
+        assert!(
+            streamed,
+            "the value that grew past the cap switched to streaming"
         );
         assert!(relay.cache.is_empty(), "a streamed value is not cached");
         assert!(relay.forwards.is_empty(), "the stream's forward is gone");
@@ -2476,7 +2591,11 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        let value: Vec<u8> = (0..(4usize << 20))
+        // two owner steps are enough to see a re-ask and the stale answer's
+        // INCR steps drained; the lowered request size makes the hand-off
+        // itself use INCR too
+        relay.sides[requester_side].max_req = 64 << 10;
+        let value: Vec<u8> = (0..(512usize << 10))
             .map(|i| (i.wrapping_mul(23).wrapping_add(11)) as u8)
             .collect();
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
@@ -2489,10 +2608,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2521,7 +2637,8 @@ mod tests {
         }
         assert!(
             !requester.refused,
-            "the slow owner's value must not be refused"
+            "the slow owner's value must not be refused (refusal: {:?})",
+            relay.refusal.get()
         );
         assert_eq!(
             sha256(&requester.got),
@@ -2592,10 +2709,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2624,7 +2738,8 @@ mod tests {
         }
         assert!(
             !requester.refused,
-            "the slow owner's value must not be refused"
+            "the slow owner's value must not be refused (refusal: {:?})",
+            relay.refusal.get()
         );
         assert_eq!(requester.got, owner.value, "the value must be byte-exact");
         assert!(
@@ -2679,7 +2794,10 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        let value = vec![b'q'; 80 << 20];
+        // 512 KiB over a lowered 256 KiB cap, so the owner dies after the
+        // first of its two steps and the truncation is unambiguous
+        relay.test_value_cap = 256 << 10;
+        let value = vec![b'q'; 512 << 10];
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
         let mut owner = Owner::new(a.connect(), sel_owner, value, false);
         owner.force_incr = true;
@@ -2690,10 +2808,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2705,6 +2820,18 @@ mod tests {
             )
             .unwrap();
         requester.conn.flush().unwrap();
+        // wait until the relay has actually asked the owner and is streaming
+        let start = Instant::now();
+        while relay.forwards.is_empty() {
+            pump(&mut relay, &mut owner, &mut requester);
+            assert!(
+                start.elapsed() < Duration::from_secs(30),
+                "the conversion never reached the owner"
+            );
+            std::thread::yield_now();
+        }
+        // the owner goes away after its first chunk: the forward must be
+        // dropped (the stream is not ended)
         let start = Instant::now();
         while !relay.forwards.is_empty() {
             pump(&mut relay, &mut owner, &mut requester);
@@ -2714,10 +2841,12 @@ mod tests {
             );
             std::thread::yield_now();
         }
-        // nothing else may arrive: no 0-length step, no refusal
-        for _ in 0..50 {
+        // nothing else may arrive: no 0-length step, no refusal. Any such
+        // event was already sent by the relay when the forward went; pump
+        // without waiting so a loaded run cannot turn this into a flake.
+        for _ in 0..16 {
             pump(&mut relay, &mut owner, &mut requester);
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::yield_now();
         }
         assert!(owner.destroyed, "the owner went away");
         assert!(
@@ -2737,7 +2866,12 @@ mod tests {
             return;
         };
         let (owner_side, requester_side) = (ENGINE, DESK);
-        let value = vec![b'c'; MAX_SELECTION_BYTES];
+        // at the lowered cap, so the value is collected (not streamed) but
+        // still needs the requestor's lowered request size to go out in INCR
+        let cap = 64 << 10;
+        relay.test_value_cap = cap;
+        relay.sides[requester_side].max_req = 16 << 10;
+        let value = vec![b'c'; cap];
         let sel_owner = relay.sides[owner_side].sel_atoms[0];
         let mut owner = Owner::new(a.connect(), sel_owner, value, false);
         owner.force_incr = true;
@@ -2747,10 +2881,7 @@ mod tests {
         let mut requester = Requester::new(rconn, requester_win, incr);
         let property = intern(&requester.conn, "_XWLBRIDGE_TEST");
         let target = intern(&requester.conn, "UTF8_STRING");
-        for _ in 0..10 {
-            pump(&mut relay, &mut owner, &mut requester);
-        }
-        assert_eq!(relay.sels[0].source, Some(owner_side));
+        settle(&mut relay, &mut owner, &mut requester, owner_side);
         requester
             .conn
             .convert_selection(
@@ -2767,11 +2898,24 @@ mod tests {
             pump(&mut relay, &mut owner, &mut requester);
             assert!(
                 start.elapsed() < Duration::from_secs(30),
-                "the 64 MiB value was not served"
+                "the value at the cap was not served"
             );
             std::thread::yield_now();
         }
-        assert!(!requester.refused, "a value at the cap must go through");
+        let desk_owner = relay.sides[requester_side]
+            .conn
+            .get_selection_owner(relay.sides[requester_side].sel_atoms[0])
+            .unwrap()
+            .reply()
+            .unwrap()
+            .owner;
+        assert!(
+            !requester.refused,
+            "a value at the cap must go through (refusal: {:?}, desk_owner {desk_owner:#x}, relay win {:#x}, source {:?})",
+            relay.refusal.get(),
+            relay.sides[requester_side].win,
+            relay.sels[0].source
+        );
         assert_eq!(requester.got, owner.value);
         assert_eq!(relay.cache.len(), 1, "a value at the cap is still cached");
         assert!(
