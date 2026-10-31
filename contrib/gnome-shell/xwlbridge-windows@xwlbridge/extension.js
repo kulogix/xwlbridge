@@ -79,6 +79,8 @@ const FEATURES = [
     'initial-restore', 'initial-minimized', 'activate', 'focus', 'raise', 'restack',
     'above', 'below', 'demands-attention', 'map-focus', 'no-focus',
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
+    // the root workspace properties and each window's _NET_WM_DESKTOP (E7)
+    'workspaces',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
     'pointer',
@@ -188,6 +190,9 @@ const IFACE_XML = `
     <method name="GetWorkArea">
       <arg type="(iiii)" name="workArea" direction="out"/>
     </method>
+    <method name="GetWorkspaces">
+      <arg type="(ia(s(iiii)a(iiii)))" name="workspaces" direction="out"/>
+    </method>
     <method name="GetPointer">
       <arg type="(iib)" name="pointer" direction="out"/>
     </method>
@@ -206,6 +211,8 @@ const IFACE_XML = `
       <arg type="as" name="tags"/>
     </signal>
     <signal name="MonitorsChanged"/>
+    <signal name="WorkspaceSwitched"/>
+    <signal name="WorkspacesChanged"/>
     <signal name="AppsChanged"/>
     <signal name="Disabling">
       <arg type="s" name="mode"/>
@@ -295,6 +302,8 @@ export default class XwlbridgeWindows extends Extension {
         this._dirty = new Set();        // tracked windows whose state may have changed
         this._restackDirty = false;
         this._monitorsDirty = false;
+        this._workspacesDirty = false;
+        this._workspaceSwitched = false;
         this._lastStack = new Map();    // pid -> tags bottom-to-top, joined with '\n'
         this._lastTrueStack = new Map(); // pid -> tags in the desktop's true order (Stacking)
         this._grabWindow = null;
@@ -335,8 +344,25 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(display, 'grab-op-begin', (_d, win) => this._grabChanged(win));
         this._connect(display, 'grab-op-end', () => this._grabChanged(null));
         this._connect(display, 'notify::focus-window', () => this._focusChanged());
-        this._connect(display, 'workareas-changed', () => this._queueMonitors());
+        this._connect(display, 'workareas-changed', () => {
+            this._queueMonitors();
+            this._queueWorkspaces();
+        });
         this._connect(global.backend.get_monitor_manager(), 'monitors-changed', () => this._queueMonitors());
+        // The workspace mirror: a workspace added or removed, reordered, another one active, or work areas
+        // changed. Removed and reordered change the index of windows without a workspace-changed of their
+        // own, so every tracked window is reported again.
+        const wm = global.workspace_manager;
+        this._connect(wm, 'workspace-added', () => this._queueWorkspaces());
+        for (const signal of ['workspace-removed', 'workspaces-reordered']) {
+            this._connect(wm, signal, () => {
+                this._markAllDirty();
+                this._queueWorkspaces();
+            });
+        }
+        this._connect(wm, 'notify::n-workspaces', () => this._queueWorkspaces());
+        this._wmPrefs = new Gio.Settings({schema_id: 'org.gnome.desktop.wm.preferences'});
+        this._connect(this._wmPrefs, 'changed::workspace-names', () => this._queueWorkspaces());
         // the shell rescanned its application directories (a generated
         // .desktop entry was picked up): tell the bridge, so it sends the app
         // id of the windows the shell may have grouped under another app
@@ -346,6 +372,8 @@ export default class XwlbridgeWindows extends Extension {
         this._connect(global.workspace_manager, 'active-workspace-changed', () => {
             this._markAllDirty();
             this._queueRestack();
+            this._workspaceSwitched = true;
+            this._queueWorkspaces();
         });
         this._connect(display, 'showing-desktop-changed', () => this._markAllDirty());
         for (const win of display.list_all_windows())
@@ -1236,6 +1264,11 @@ export default class XwlbridgeWindows extends Extension {
         this._scheduleFlush();
     }
 
+    _queueWorkspaces() {
+        this._workspacesDirty = true;
+        this._scheduleFlush();
+    }
+
     // AppsChanged is coalesced: a scan of the application directories may
     // report several changes in a burst, and one signal 500 ms after the
     // first is enough for the bridge to resend the app ids.
@@ -1267,6 +1300,20 @@ export default class XwlbridgeWindows extends Extension {
     }
 
     _flush() {
+        // A switch goes first: it is when mutter publishes _NET_CURRENT_DESKTOP (it leaves it unset until
+        // then), and the bridge needs to know that this WorkspacesChanged was a switch.
+        if (this._workspaceSwitched) {
+            this._workspaceSwitched = false;
+            for (const name of this._subscribers.keys())
+                this._emit(name, 'WorkspaceSwitched', null);
+        }
+        // WorkspacesChanged goes first: the root's workspace properties are published before the Changed
+        // reports that may name their indices.
+        if (this._workspacesDirty) {
+            this._workspacesDirty = false;
+            for (const name of this._subscribers.keys())
+                this._emit(name, 'WorkspacesChanged', null);
+        }
         // MonitorsChanged goes first: the windows a layout change moved are reported after it, so a caller that
         // converts with the layout's scale (the bridge's X = logical x S) knows which reports are in the new
         // layout and waits for GetMonitors before taking them
@@ -1548,6 +1595,7 @@ export default class XwlbridgeWindows extends Extension {
         add('GetState', this._getState);
         add('GetMonitors', this._getMonitors);
         add('GetWorkArea', this._getWorkArea);
+        add('GetWorkspaces', this._getWorkspaces);
         add('GetPointer', this._getPointer);
         return m;
     }
@@ -1654,6 +1702,24 @@ export default class XwlbridgeWindows extends Extension {
     _getWorkArea() {
         const ws = global.workspace_manager.get_active_workspace();
         return new GLib.Variant('((iiii))', [rectArray(ws.get_work_area_all_monitors())]);
+    }
+
+    // Every workspace the desktop has: its name, its work area across every monitor and on each monitor.
+    // The bridge publishes these as the root's _NET_* workspace properties and each window's _NET_WM_DESKTOP.
+    _getWorkspaces() {
+        const wm = global.workspace_manager;
+        const display = global.display;
+        const n = wm.get_n_workspaces();
+        const out = [];
+        for (let i = 0; i < n; i++) {
+            const ws = wm.get_workspace_by_index(i);
+            const perMonitor = [];
+            for (let m = 0; m < display.get_n_monitors(); m++)
+                perMonitor.push(rectArray(ws.get_work_area_for_monitor(m)));
+            out.push([Meta.prefs_get_workspace_name(i),
+                rectArray(ws.get_work_area_all_monitors()), perMonitor]);
+        }
+        return new GLib.Variant('((ia(s(iiii)a(iiii))))', [[wm.get_active_workspace_index(), out]]);
     }
 
     // The pointer's position, and whether a button is held: what a status icon's menu needs to open

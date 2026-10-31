@@ -2225,6 +2225,296 @@ mod tests {
 
     #[cfg(feature = "gnome")]
     #[test]
+    fn workspaces_changed_asks_for_the_workspaces_and_publishes_their_root_and_window_properties() {
+        use crate::xvfb::winsync::{self, Event, Request, WorkspaceInfo, Workspaces, st};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "workspaces"]);
+        // a MockExtension's WorkspacesChanged: the bridge asks GetWorkspaces
+        bed.state.sync_event_from(Event::WorkspacesChanged(1));
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::GetWorkspaces)
+        );
+        // a longer workspace list was published before: D2 and D3 stay stale
+        let d2 = bed.atom(b"_GTK_WORKAREAS_D2");
+        let d3 = bed.atom(b"_GTK_WORKAREAS_D3");
+        for atom in [d2, d3] {
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    bed.root,
+                    atom,
+                    AtomEnum::CARDINAL,
+                    &[9, 9, 9, 9],
+                )
+                .unwrap();
+        }
+        bed.client.sync().unwrap();
+        bed.state.sync.as_mut().unwrap().workspace_slots = 4;
+        // its answer: two workspaces, the second on two monitors
+        let ws = Workspaces {
+            active: 0,
+            list: vec![
+                WorkspaceInfo {
+                    name: "First".into(),
+                    area: winsync::Rect::new(0, 32, 1280, 688),
+                    monitors: vec![winsync::Rect::new(0, 32, 1280, 688)],
+                },
+                WorkspaceInfo {
+                    name: "Ünïcode".into(),
+                    area: winsync::Rect::new(0, 0, 2304, 800),
+                    monitors: vec![
+                        winsync::Rect::new(0, 0, 1280, 800),
+                        winsync::Rect::new(1280, 0, 1024, 800),
+                    ],
+                },
+            ],
+        };
+        bed.state.sync_event_from(Event::Workspaces(ws.clone()));
+        bed.state.x.sync().unwrap();
+        let card = |name: &[u8]| -> Vec<u32> {
+            bed.client
+                .get_property(false, bed.root, bed.atom(name), AtomEnum::CARDINAL, 0, 64)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .value32()
+                .map(|v| v.collect())
+                .unwrap_or_default()
+        };
+        assert_eq!(card(b"_NET_NUMBER_OF_DESKTOPS"), [2]);
+        assert!(
+            bed.client
+                .get_property(
+                    false,
+                    bed.root,
+                    bed.atom(b"_NET_CURRENT_DESKTOP"),
+                    AtomEnum::ANY,
+                    0,
+                    4
+                )
+                .unwrap()
+                .reply()
+                .unwrap()
+                .value32()
+                .is_none_or(|mut v| v.next().is_none()),
+            "mutter leaves _NET_CURRENT_DESKTOP unset until the first switch"
+        );
+        assert_eq!(
+            card(b"_NET_WORKAREA"),
+            [0, 32, 1280, 688, 0, 0, 2304, 800],
+            "one rectangle per workspace"
+        );
+        assert_eq!(card(b"_GTK_WORKAREAS_D0"), [0, 32, 1280, 688]);
+        assert_eq!(
+            card(b"_GTK_WORKAREAS_D1"),
+            [0, 0, 1280, 800, 1280, 0, 1024, 800]
+        );
+        let gone = |atom| {
+            bed.client
+                .get_property(false, bed.root, atom, AtomEnum::ANY, 0, 64)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .type_
+                == 0
+        };
+        assert!(
+            gone(d2) && gone(d3),
+            "the stale D<i> properties are deleted"
+        );
+        assert_eq!(
+            card(b"_NET_DESKTOP_GEOMETRY"),
+            [u32::from(bed.state.screen.0), u32::from(bed.state.screen.1)]
+        );
+        assert_eq!(card(b"_NET_DESKTOP_VIEWPORT"), [0, 0]);
+        let names = bed
+            .client
+            .get_property(
+                false,
+                bed.root,
+                bed.atom(b"_NET_DESKTOP_NAMES"),
+                AtomEnum::ANY,
+                0,
+                1024,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(names.value, b"First\0\xc3\x9cn\xc3\xafcode\0");
+        // the first workspace switch publishes _NET_CURRENT_DESKTOP (mutter
+        // leaves it unset until then, whatever the first answer's index)
+        let mut switched = ws.clone();
+        switched.active = 1;
+        bed.state.sync_event_from(Event::WorkspaceSwitched);
+        bed.state.sync_event_from(Event::Workspaces(switched));
+        bed.state.x.sync().unwrap();
+        assert_eq!(
+            bed.client
+                .get_property(
+                    false,
+                    bed.root,
+                    bed.atom(b"_NET_CURRENT_DESKTOP"),
+                    AtomEnum::CARDINAL,
+                    0,
+                    4
+                )
+                .unwrap()
+                .reply()
+                .unwrap()
+                .value32()
+                .map(|v| v.collect::<Vec<_>>()),
+            Some(vec![1])
+        );
+
+        // and a Changed's workspace is the window's _NET_WM_DESKTOP; all
+        // workspaces is the 0xFFFFFFFF sentinel
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.state.sync_event_from(Event::Changed {
+            xid: w,
+            rect: winsync::Rect::new(20, 20, 200, 150),
+            monitor: 0,
+            workspace: -1,
+            flags: 0,
+            serial: 1,
+            wire: 1,
+        });
+        fn desktop_at(bed: &Bed, w: Window) -> Option<Vec<u32>> {
+            let r = bed
+                .client
+                .get_property(
+                    false,
+                    w,
+                    bed.atom(b"_NET_WM_DESKTOP"),
+                    AtomEnum::CARDINAL,
+                    0,
+                    4,
+                )
+                .unwrap()
+                .reply()
+                .unwrap();
+            (r.type_ != 0).then(|| r.value32().unwrap().collect())
+        }
+        bed.state.x.sync().unwrap();
+        assert_eq!(desktop_at(&bed, w), Some(vec![u32::MAX]));
+        bed.state.sync_event_from(Event::Changed {
+            xid: w,
+            rect: winsync::Rect::new(20, 20, 200, 150),
+            monitor: 0,
+            workspace: 1,
+            flags: 0,
+            serial: 2,
+            wire: 2,
+        });
+        bed.state.x.sync().unwrap();
+        assert_eq!(desktop_at(&bed, w), Some(vec![1]));
+        let _ = st::FOCUSED;
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_workspace_mirror_a_work_area_change_replaces_net_workarea_once() {
+        use crate::xvfb::winsync::{self, Event};
+        use x11rb::protocol::xproto::Property;
+
+        // the no-feature path must stay byte-for-byte the parent's: one
+        // PropertyNotify (NewValue) for _NET_WORKAREA, no Delete first
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["work-area"]);
+        let r = winsync::Rect::new(0, 0, 1280, 800);
+        {
+            let sync = bed.state.sync.as_mut().unwrap();
+            sync.monitors = Some(vec![winsync::MonitorInfo {
+                index: 0,
+                rect: r,
+                work_area: r,
+                scale: 1.0,
+                primary: true,
+            }]);
+            sync.work_area_value = Some(r);
+        }
+        bed.state.sync_event_from(Event::WorkArea(r));
+        bed.state.x.sync().unwrap();
+        while bed.client.poll_for_event().unwrap().is_some() {}
+        bed.client
+            .change_window_attributes(
+                bed.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let workarea = bed.atom(b"_NET_WORKAREA");
+        bed.state
+            .sync_event_from(Event::WorkArea(winsync::Rect::new(0, 32, 1280, 768)));
+        bed.state.x.sync().unwrap();
+        let mut changes = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::PropertyNotify(e) = ev
+                && e.window == bed.root
+                && e.atom == workarea
+            {
+                changes.push(e.state);
+            }
+        }
+        assert_eq!(
+            changes,
+            vec![Property::NEW_VALUE],
+            "_NET_WORKAREA is replaced in place, with no Delete"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_workspaces_answer_the_mirror_stops_announcing_the_work_area() {
+        use crate::xvfb::winsync::{self, Event};
+
+        // the single path published _NET_WORKAREA for an older extension;
+        // when the extension offers `workspaces` but GetWorkspaces has not
+        // answered yet, the mirror deletes what it can and must not keep
+        // announcing the work-area hints in _NET_SUPPORTED
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["work-area"]);
+        let r = winsync::Rect::new(0, 0, 1280, 800);
+        {
+            let sync = bed.state.sync.as_mut().unwrap();
+            sync.monitors = Some(vec![winsync::MonitorInfo {
+                index: 0,
+                rect: r,
+                work_area: r,
+                scale: 1.0,
+                primary: true,
+            }]);
+            sync.work_area_value = Some(r);
+        }
+        bed.state.sync_event_from(Event::WorkArea(r));
+        bed.state.x.sync().unwrap();
+        let workarea = bed.atom(b"_NET_WORKAREA");
+        let d0 = bed.atom(b"_GTK_WORKAREAS_D0");
+        let supported = root_atoms(&bed, b"_NET_SUPPORTED");
+        assert!(
+            supported.contains(&workarea) && supported.contains(&d0),
+            "the single path announces its work area: {supported:?}"
+        );
+        // the extension now offers the mirror; no GetWorkspaces answer yet
+        sync_features(&mut bed, &["work-area", "workspaces"]);
+        bed.state
+            .sync_event_from(Event::WorkArea(winsync::Rect::new(0, 32, 1280, 768)));
+        bed.state.x.sync().unwrap();
+        let supported = root_atoms(&bed, b"_NET_SUPPORTED");
+        assert!(
+            !supported.contains(&workarea) && !supported.contains(&d0),
+            "the mirror without an answer announces no work area: {supported:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
     fn a_hidden_report_sets_wm_state_iconic_and_hidden_and_a_visible_one_clears_them() {
         use crate::xvfb::winsync::st;
 
@@ -5617,6 +5907,10 @@ mod tests {
             work_area: false,
             features: Vec::new(),
             work_area_value: None,
+            workspaces: None,
+            workspace_slots: 0,
+            workspaces_published: false,
+            current_desktop: false,
             layout_why: None,
             order_stamp: None,
             geo: winsync::Geometry::new(),

@@ -188,8 +188,28 @@ pub fn showing(flags: u32) -> Showing {
 }
 
 /// `Changed`'s and `GetState`'s workspace of a window on every workspace.
-#[allow(dead_code)] // the extension's API (workspaces are a later phase)
 pub const ALL_WORKSPACES: i32 = -1;
+
+/// The workspace's mirror of the desktop's workspaces (`GetWorkspaces`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Workspaces {
+    /// The active workspace's index.
+    pub active: i32,
+    /// One per workspace, in index order.
+    pub list: Vec<WorkspaceInfo>,
+}
+
+/// A workspace as `GetWorkspaces` reports it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceInfo {
+    /// The desktop's name for it (mutter's `Meta.prefs_get_workspace_name`;
+    /// may be empty when the extension says so).
+    pub name: String,
+    /// Its work area across every monitor.
+    pub area: Rect,
+    /// Its work area on each monitor, in monitor order.
+    pub monitors: Vec<Rect>,
+}
 
 /// Whether desktop serial `a` is later than `b` (the extension's counter is
 /// a u32 that may wrap).
@@ -1401,6 +1421,9 @@ impl Reach {
             | Event::WindowGone(_)
             | Event::Monitors(_)
             | Event::WorkArea(_)
+            | Event::WorkspaceSwitched
+            | Event::WorkspacesChanged(_)
+            | Event::Workspaces(_)
             | Event::Restacked(..)
             | Event::Stacking(..) => Parts {
                 state: true,
@@ -1877,6 +1900,7 @@ pub enum Request {
     GetState,
     GetMonitors,
     GetWorkArea,
+    GetWorkspaces,
 }
 
 #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // the D-Bus client's
@@ -1904,6 +1928,7 @@ impl Request {
             Request::GetState => "GetState",
             Request::GetMonitors => "GetMonitors",
             Request::GetWorkArea => "GetWorkArea",
+            Request::GetWorkspaces => "GetWorkspaces",
         }
     }
 
@@ -1927,7 +1952,10 @@ impl Request {
             | Request::Stick { xid, .. }
             | Request::SetWorkspace { xid, .. }
             | Request::Minimize { xid, .. } => Some(xid),
-            Request::GetState | Request::GetMonitors | Request::GetWorkArea => None,
+            Request::GetState
+            | Request::GetMonitors
+            | Request::GetWorkArea
+            | Request::GetWorkspaces => None,
         }
     }
 }
@@ -2017,6 +2045,14 @@ pub enum Event {
     Monitors(Vec<MonitorInfo>),
     /// The active workspace's work area across every monitor (`GetWorkArea`).
     WorkArea(Rect),
+    /// Another workspace became active (the first switch is when mutter
+    /// publishes `_NET_CURRENT_DESKTOP`).
+    WorkspaceSwitched,
+    /// The desktop's workspaces changed (and the order stamp): ask
+    /// `GetWorkspaces`.
+    WorkspacesChanged(u32),
+    /// The desktop's workspaces (`GetWorkspaces`' reply).
+    Workspaces(Workspaces),
 }
 
 /// An order stamp: the extension's D-Bus message serial. Its replies and
@@ -2092,7 +2128,8 @@ pub mod bus {
 ///   u serial)` (coalesced, one per window per main-loop turn, only when
 ///   something differs; the serial is one counter for all), `Restacked(as
 ///   tags)` (bottom to top), `Stacking(as tags)` (the true order, hidden
-///   windows at their real position), `MonitorsChanged()`, `AppsChanged()` (the
+///   windows at their real position), `MonitorsChanged()`,
+///   `WorkspacesChanged()` (call `GetWorkspaces`), `AppsChanged()` (the
 ///   shell rescanned its application directories, coalesced to at most one
 ///   per 500 ms), `WindowGone(s tag)`;
 /// - errors: `org.xwlbridge.Windows1.Error.NoSuchWindow` for a tag that is
@@ -2111,7 +2148,7 @@ pub mod bus {
     use zbus::proxy::CacheProperties;
     use zbus::zvariant::OwnedValue;
 
-    use super::{Rect, Xid, tag, tag_window};
+    use super::{Rect, WorkspaceInfo, Workspaces, Xid, tag, tag_window};
 
     pub const BUS_NAME: &str = "org.xwlbridge.Windows";
     pub const PATH: &str = "/org/xwlbridge/Windows";
@@ -2132,6 +2169,7 @@ pub mod bus {
     pub(super) type ChangedBody = (String, Quad, i32, i32, u32, u32);
     pub(super) type StateBody = Vec<(String, HashMap<String, OwnedValue>)>;
     pub(super) type MonitorBody = (i32, Quad, Quad, f64, bool);
+    pub(super) type WorkspacesBody = (i32, Vec<(String, Quad, Vec<Quad>)>);
 
     fn rect(q: Quad) -> Rect {
         Rect::new(q.0, q.1, q.2, q.3)
@@ -2190,6 +2228,21 @@ pub mod bus {
                 })
                 .collect(),
         )
+    }
+
+    pub(super) fn workspaces_event(b: WorkspacesBody) -> Event {
+        Event::Workspaces(Workspaces {
+            active: b.0,
+            list: b
+                .1
+                .into_iter()
+                .map(|(name, area, monitors)| WorkspaceInfo {
+                    name,
+                    area: rect(area),
+                    monitors: monitors.into_iter().map(rect).collect(),
+                })
+                .collect(),
+        })
     }
 
     pub(super) fn restacked_event(display: u32, tags: Vec<String>, wire: u32) -> Event {
@@ -2631,6 +2684,9 @@ pub mod bus {
                 Request::GetWorkArea => proxy
                     .call::<_, _, (i32, i32, i32, i32)>(method, &())
                     .map(|r| Some(Event::WorkArea(rect(r)))),
+                Request::GetWorkspaces => proxy
+                    .call::<_, _, WorkspacesBody>(method, &())
+                    .map(|b| Some(workspaces_event(b))),
             };
             match result {
                 Ok(Some(e)) => self.shared.emit(e),
@@ -2729,6 +2785,8 @@ pub mod bus {
                 stamp,
             )),
             "MonitorsChanged" => Some(Event::MonitorsChanged(stamp)),
+            "WorkspaceSwitched" => Some(Event::WorkspaceSwitched),
+            "WorkspacesChanged" => Some(Event::WorkspacesChanged(stamp)),
             "AppsChanged" => Some(Event::AppsChanged(stamp)),
             "WindowGone" => Some(Event::WindowGone(tag_window(
                 &body.deserialize::<String>().ok()?,
@@ -5041,16 +5099,20 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="Minimize"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="GetState"><arg type="a(sa{sv})" direction="out"/></method>
  <method name="GetMonitors"><arg type="a(i(iiii)(iiii)db)" direction="out"/></method>
+ <method name="GetWorkspaces"><arg type="(ia(s(iiii)a(iiii)))" direction="out"/></method>
  <signal name="Changed"><arg type="s"/><arg type="(iiii)"/><arg type="i"/><arg type="i"/>
   <arg type="u"/><arg type="u"/></signal>
  <signal name="Restacked"><arg type="as"/></signal>
  <signal name="Stacking"><arg type="as"/></signal>
  <signal name="MonitorsChanged"/>
+ <signal name="WorkspaceSwitched"/>
  <signal name="WindowGone"><arg type="s"/></signal>
 </interface></node>`;
 const TEST = `<node><interface name="org.xwlbridge.Test">
  <method name="Calls"><arg type="as" direction="out"/></method>
  <method name="Emit"/>
+ <method name="EmitSwitch"/>
+ <method name="EmitWorkspaces"/>
 </interface></node>`;
 const MINE = 'xwlbridge:5:0x400001';
 const calls = [];
@@ -5141,6 +5203,12 @@ const windows = {
             ['xwlbridge:5:0x400002', {monitor: v('i', 0)}],
         ]]));
     },
+    GetWorkspacesAsync(_, inv) {
+        inv.return_value(new GLib.Variant('((ia(s(iiii)a(iiii))))', [[1, [
+            ['First', [0, 32, 1280, 688], [[0, 32, 1280, 688]]],
+            ['Ünïcode', [0, 0, 2304, 800], [[0, 0, 1280, 800], [1280, 0, 1024, 800]]],
+        ]]]));
+    },
     GetMonitorsAsync(_, inv) {
         if (monitors === 'fail') {
             inv.return_dbus_error('org.xwlbridge.Windows1.Error.Failed', 'no monitor layout');
@@ -5155,6 +5223,16 @@ const windows = {
 const test = {
     CallsAsync(_, inv) {
         inv.return_value(new GLib.Variant('(as)', [calls]));
+    },
+    EmitSwitchAsync(_, inv) {
+        conn.emit_signal(subscriber, '/org/xwlbridge/Windows', 'org.xwlbridge.Windows1',
+            'WorkspaceSwitched', null);
+        inv.return_value(null);
+    },
+    EmitWorkspacesAsync(_, inv) {
+        conn.emit_signal(subscriber, '/org/xwlbridge/Windows', 'org.xwlbridge.Windows1',
+            'WorkspacesChanged', null);
+        inv.return_value(null);
     },
     EmitAsync(_, inv) {
         const e = (name, sig, vals) => conn.emit_signal(subscriber, '/org/xwlbridge/Windows',
@@ -5359,6 +5437,47 @@ new GLib.MainLoop(null, false).run();
             matches!(e, Event::MonitorsFailed | Event::Monitors(_))
         });
         assert_eq!(e, Some(Event::MonitorsFailed), "{seen:?}");
+    }
+
+    #[test]
+    fn workspaces_changed_asks_for_the_workspaces_and_reads_them() {
+        let Some(bus) = private_bus() else {
+            eprintln!("no dbus-daemon or gjs: skipped");
+            return;
+        };
+        let c = Client::spawn_at(DISPLAY, Some(bus.address.clone())).unwrap();
+        let mut seen = Vec::new();
+        let _ext = serve(&bus, 1, "move-resize,workspaces");
+        assert!(
+            wait_for(&c, &mut seen, |e| matches!(e, Event::Available { .. })).is_some(),
+            "{seen:?}"
+        );
+        // a WorkspaceSwitched says mutter has now published
+        // _NET_CURRENT_DESKTOP (it leaves it unset until the first switch)
+        let test = connect(&bus);
+        test_call(&test, "EmitSwitch");
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::WorkspaceSwitched));
+        assert_eq!(e, Some(Event::WorkspaceSwitched), "{seen:?}");
+        // a WorkspacesChanged tells the bridge to ask; GetWorkspaces' reply
+        // carries the active index, and each workspace's name and work areas
+        test_call(&test, "EmitWorkspaces");
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::WorkspacesChanged(_)));
+        assert!(matches!(e, Some(Event::WorkspacesChanged(_))), "{seen:?}");
+        c.send(Request::GetWorkspaces);
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Workspaces(_)));
+        let Some(Event::Workspaces(ws)) = e else {
+            panic!("{e:?}")
+        };
+        assert_eq!(ws.active, 1);
+        assert_eq!(ws.list.len(), 2);
+        assert_eq!(ws.list[0].name, "First");
+        assert_eq!(ws.list[0].area, Rect::new(0, 32, 1280, 688));
+        assert_eq!(ws.list[0].monitors, [Rect::new(0, 32, 1280, 688)]);
+        assert_eq!(ws.list[1].name, "Ünïcode");
+        assert_eq!(
+            ws.list[1].monitors,
+            [Rect::new(0, 0, 1280, 800), Rect::new(1280, 0, 1024, 800)]
+        );
     }
 
     #[test]
