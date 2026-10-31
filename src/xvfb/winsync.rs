@@ -167,6 +167,10 @@ pub mod st {
     /// workspace and located on the active one (mutter's `iconic` is its
     /// negation).
     pub const VISIBLE: u32 = 1 << 7;
+    /// The window is on all workspaces by request (`on_all_workspaces_requested`;
+    /// mutter's `_NET_WM_STATE_STICKY`), not because a secondary monitor is
+    /// always on all workspaces while workspaces are only on the primary.
+    pub const STICKY: u32 = 1 << 10;
 }
 
 /// What a state report's showing bits say about the window: whether it is
@@ -1832,6 +1836,10 @@ pub enum Request {
         /// Minimise before the window's first frame (V26), when the
         /// extension has `initial-minimized`.
         minimized: Option<bool>,
+        /// The workspace the window opens on (`_NET_WM_DESKTOP`, read once
+        /// at manage): an index, or -1 for all workspaces (sticky), when the
+        /// extension has `workspace-requests` or `sticky`.
+        workspace: Option<i32>,
     },
     /// The window's `_NET_WM_WINDOW_OPACITY` as mutter's 8-bit value
     /// (`wmstate::opacity_u8`), 255 opaque, when the extension has
@@ -1893,6 +1901,23 @@ pub enum Request {
         xid: Xid,
         index: i32,
     },
+    /// Activate workspace `index`, as mutter's `_NET_CURRENT_DESKTOP`
+    /// client message does. `timestamp` is the X message's time as mutter
+    /// takes it (0: the current time).
+    ActivateWorkspace {
+        index: i32,
+        timestamp: u32,
+    },
+    /// Set the workspace count preference, as mutter's
+    /// `_NET_NUMBER_OF_DESKTOPS` client message does.
+    SetNumWorkspaces {
+        count: i32,
+    },
+    /// Set the workspace names preference, as mutter's write of
+    /// `_NET_DESKTOP_NAMES` does.
+    SetWorkspaceNames {
+        names: Vec<String>,
+    },
     Minimize {
         xid: Xid,
         on: bool,
@@ -1924,6 +1949,9 @@ impl Request {
             Request::SetDemandsAttention { .. } => "SetDemandsAttention",
             Request::Stick { .. } => "Stick",
             Request::SetWorkspace { .. } => "SetWorkspace",
+            Request::ActivateWorkspace { .. } => "ActivateWorkspace",
+            Request::SetNumWorkspaces { .. } => "SetNumWorkspaces",
+            Request::SetWorkspaceNames { .. } => "SetWorkspaceNames",
             Request::Minimize { .. } => "Minimize",
             Request::GetState => "GetState",
             Request::GetMonitors => "GetMonitors",
@@ -1955,7 +1983,10 @@ impl Request {
             Request::GetState
             | Request::GetMonitors
             | Request::GetWorkArea
-            | Request::GetWorkspaces => None,
+            | Request::GetWorkspaces
+            | Request::ActivateWorkspace { .. }
+            | Request::SetNumWorkspaces { .. }
+            | Request::SetWorkspaceNames { .. } => None,
         }
     }
 }
@@ -2109,12 +2140,14 @@ pub mod bus {
 ///   mutter keeps it out of the work area's constraint),
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`, `restore_rect`,
-///   `minimized`),
+///   `minimized`, `workspace` i: -1 for all workspaces),
 ///   `SetNoFocus(s tag, b on)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
 ///   `SetAbove(s tag, b)`, `SetBelow(s tag, b)`, `SetDemandsAttention(s tag, b)`,
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
+///   `ActivateWorkspace(i index, u timestamp)`,
+///   `SetNumWorkspaces(i count)`, `SetWorkspaceNames(as names)`,
 ///   `Minimize(s tag, b)`;
 /// - `GetState() -> a(sa{sv})`: the caller's windows bottom to top, each
 ///   with `rect` (iiii), `monitor` i, `workspace` i, `flags` u (`st` bits),
@@ -2623,6 +2656,7 @@ pub mod bus {
                     no_input,
                     restore_rect,
                     minimized,
+                    workspace,
                 } => {
                     let mut state = HashMap::new();
                     state.insert("above", zbus::zvariant::Value::from(above));
@@ -2650,6 +2684,9 @@ pub mod bus {
                     if let Some(minimized) = minimized {
                         state.insert("minimized", zbus::zvariant::Value::from(minimized));
                     }
+                    if let Some(workspace) = workspace {
+                        state.insert("workspace", zbus::zvariant::Value::from(workspace));
+                    }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
                 Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
@@ -2674,6 +2711,11 @@ pub mod bus {
                 Request::SetWorkspace { xid, index } => {
                     proxy.call(method, &(t(xid), index)).map(none)
                 }
+                Request::ActivateWorkspace { index, timestamp } => {
+                    proxy.call(method, &(index, timestamp)).map(none)
+                }
+                Request::SetNumWorkspaces { count } => proxy.call(method, &(count)).map(none),
+                Request::SetWorkspaceNames { ref names } => proxy.call(method, &(names)).map(none),
                 Request::GetState => proxy.call_method(method, &()).and_then(|m| {
                     let b: StateBody = m.body().deserialize()?;
                     Ok(Some(state_event(d, b, wire(&m))))
@@ -5556,6 +5598,7 @@ new GLib.MainLoop(null, false).run();
             },
             Request::SetInitialState {
                 xid: mine,
+                workspace: None,
                 above: true,
                 attention: false,
                 type_: 0,
@@ -5568,6 +5611,7 @@ new GLib.MainLoop(null, false).run();
             // E2: only what is set is on the wire, as keys of the same a{sv}
             Request::SetInitialState {
                 xid: mine,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 1,
@@ -5580,6 +5624,7 @@ new GLib.MainLoop(null, false).run();
             // E3: the map-focus keys, absent when not asked
             Request::SetInitialState {
                 xid: mine,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -5593,6 +5638,7 @@ new GLib.MainLoop(null, false).run();
             // their features and absent when not asked
             Request::SetInitialState {
                 xid: mine,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,

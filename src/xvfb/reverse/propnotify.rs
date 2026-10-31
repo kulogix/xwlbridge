@@ -11,14 +11,53 @@ use std::time::Instant;
 use wayland_client::QueueHandle;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::AtomEnum;
+use x11rb::protocol::xproto::ConnectionExt as _;
 
-use super::{Role, Shown, State};
+use super::{Role, Shown, State, desktop_names_bytes};
+use crate::xvfb::winsync::Request;
 
 impl State {
     /// `x_event`'s PropertyNotify arms, in their order; any other
     /// property is ignored, as it was there.
     pub(super) fn property_notify(&mut self, ev: Event, qh: &QueueHandle<State>) {
         match ev {
+            // E8: a client wrote the root's _NET_DESKTOP_NAMES (as xprop or a
+            // pager does): rename the workspaces in GNOME's preference. The
+            // bridge's own republish of the mirror's names is not a request.
+            Event::PropertyNotify(e)
+                if e.window == self.root && e.atom == self.atoms.net_desktop_names =>
+            {
+                if !self.state_synced()
+                    || !self
+                        .sync
+                        .as_ref()
+                        .is_some_and(|s| s.has("workspace-requests"))
+                {
+                    return;
+                }
+                let Some(value) = self.root_desktop_names() else {
+                    return;
+                };
+                let current = self
+                    .sync
+                    .as_ref()
+                    .and_then(|s| s.workspaces.as_ref())
+                    .map(|w| {
+                        let names = w.list.iter().map(|x| x.name.as_str()).collect::<Vec<_>>();
+                        desktop_names_bytes(&names)
+                    });
+                if current.as_deref() == Some(value.as_slice()) {
+                    return;
+                }
+                let names = desktop_names(&value);
+                crate::vlog!(
+                    "-showwindows: _NET_DESKTOP_NAMES asks for the workspace names {:?}: the desktop sets the preference",
+                    names
+                );
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.tell(Request::SetWorkspaceNames { names });
+                }
+            }
             // GNOME Shell's startup id for a launch (A4): on the shown
             // toplevel or on its client leader (GTK 3 writes it there too).
             Event::PropertyNotify(e) if e.atom == self.atoms.net_startup_id => {
@@ -227,4 +266,40 @@ impl State {
             _ => {}
         }
     }
+}
+
+impl State {
+    /// The root's `_NET_DESKTOP_NAMES` bytes as a client last wrote them.
+    fn root_desktop_names(&self) -> Option<Vec<u8>> {
+        self.x
+            .get_property(
+                false,
+                self.root,
+                self.atoms.net_desktop_names,
+                AtomEnum::ANY,
+                0,
+                1024,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|r| r.format == 8)
+            .map(|r| r.value)
+    }
+}
+
+/// The workspace names in `_NET_DESKTOP_NAMES`' bytes: each NUL-terminated,
+/// with a final name that may not be terminated. Empty names are kept.
+fn desktop_names(value: &[u8]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut start = 0;
+    for (i, b) in value.iter().enumerate() {
+        if *b == 0 {
+            names.push(String::from_utf8_lossy(&value[start..i]).into_owned());
+            start = i + 1;
+        }
+    }
+    if start < value.len() {
+        names.push(String::from_utf8_lossy(&value[start..]).into_owned());
+    }
+    names
 }

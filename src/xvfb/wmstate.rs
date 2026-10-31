@@ -707,6 +707,9 @@ pub struct Asks {
     /// request (it sets the flag only for a window that is covered), so the
     /// desktop is told again even when the state already has it.
     pub attention: bool,
+    /// The on-all-workspaces request: on or off, as mutter's STICKY handler
+    /// makes it (TOGGLE tests the current request).
+    pub sticky: Option<bool>,
 }
 
 /// A maximise request: on or off, on the axes it names.
@@ -778,6 +781,7 @@ pub fn request(s: &mut WinState, action: u32, first: u32, second: u32, a: &State
     }
     if names(a.sticky) {
         s.sticky = make(s.sticky);
+        asks.sticky = Some(s.sticky);
     }
     asks
 }
@@ -807,6 +811,9 @@ pub struct Carried {
     /// extension's `hidden` feature): the window is minimised, on another
     /// workspace, or the desktop is showing it hidden.
     pub hidden: bool,
+    /// `_NET_WM_STATE_STICKY` follows on_all_workspaces_requested (the
+    /// window extension's `sticky` feature).
+    pub sticky: bool,
 }
 
 impl WinState {
@@ -816,8 +823,7 @@ impl WinState {
     /// asked for after map stays the client's declaration, as in mutter,
     /// although only a window modal at map is shown as a modal dialog);
     /// keep-above, keep-below, attention (see [`Carried::attention`]),
-    /// skip-taskbar and hidden as told; skip-pager and sticky not yet
-    /// (nothing on the desktop does them for the bridge's windows, and the
+    /// skip-taskbar, hidden and sticky as told; skip-pager not yet (the
     /// shell reads no skip-pager).
     pub fn published(&self, c: Carried) -> WinState {
         WinState {
@@ -825,7 +831,7 @@ impl WinState {
             skip_taskbar: self.skip_taskbar && c.skip_taskbar,
             hidden: self.hidden && c.hidden,
             below: self.below && c.below,
-            sticky: false,
+            sticky: self.sticky && c.sticky,
             above: self.above && c.above,
             attention: self.attention && c.attention,
             ..*self
@@ -1106,10 +1112,12 @@ mod tests {
                     // DEMANDS_ATTENTION: mutter's meta_window_set_demands_attention
                     // for every "make" (it decides afresh: told again)
                     let attention = atom == 10 && want;
+                    let sticky = (atom == 11).then_some(want);
                     assert_eq!(
                         asks,
                         Asks {
                             attention,
+                            sticky,
                             ..Asks::default()
                         },
                         "atom {atom} from {start} action {action}"
@@ -1166,7 +1174,8 @@ mod tests {
                 Asks {
                     fullscreen: Some(false),
                     maximize: None,
-                    attention: false
+                    attention: false,
+                    sticky: None
                 }
             )
         );
@@ -1240,7 +1249,8 @@ mod tests {
                     below: false,
                     attention: true,
                     skip_taskbar: false,
-                    hidden: false
+                    hidden: false,
+                    sticky: false
                 }),
                 &A
             ),
@@ -1253,7 +1263,8 @@ mod tests {
                     below: false,
                     attention: false,
                     skip_taskbar: false,
-                    hidden: false
+                    hidden: false,
+                    sticky: false
                 }),
                 &A
             ),
@@ -1267,7 +1278,8 @@ mod tests {
                     below: false,
                     attention: true,
                     skip_taskbar: true,
-                    hidden: false
+                    hidden: false,
+                    sticky: false
                 }),
                 &A
             ),
@@ -1299,7 +1311,8 @@ mod tests {
                     below: false,
                     attention: true,
                     skip_taskbar: true,
-                    hidden: false
+                    hidden: false,
+                    sticky: false
                 }),
                 &A
             )
@@ -1375,6 +1388,30 @@ mod tests {
         assert_eq!(recalc_type(None, false, false), Type::Normal);
         assert_eq!(recalc_type(None, true, true), Type::ModalDialog);
         assert_eq!(recalc_type(None, true, false), Type::ModalDialog);
+    }
+
+    #[test]
+    fn sticky_is_published_only_when_the_desktop_carries_the_request() {
+        let sticky = WinState {
+            sticky: true,
+            ..WinState::default()
+        };
+        assert_eq!(
+            net_wm_state(&sticky.published(Carried::default()), &A),
+            Vec::<u32>::new(),
+            "nothing on the desktop carries it"
+        );
+        assert_eq!(
+            net_wm_state(
+                &sticky.published(Carried {
+                    sticky: true,
+                    ..Carried::default()
+                }),
+                &A
+            ),
+            vec![11],
+            "the requested sticky is _NET_WM_STATE_STICKY"
+        );
     }
 
     #[test]
@@ -2375,6 +2412,7 @@ mod tests {
             fullscreen: Some(true),
             maximize: Some(Maximize::default()),
             attention: false,
+            sticky: None,
         });
         assert_eq!(a, Answers::default());
     }

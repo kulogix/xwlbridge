@@ -2224,6 +2224,44 @@ mod tests {
     }
 
     #[cfg(feature = "gnome")]
+    fn sync_workspaces(bed: &mut Bed, n: usize) {
+        use crate::xvfb::winsync::{Rect, WorkspaceInfo, Workspaces};
+        let list = (0..n)
+            .map(|i| WorkspaceInfo {
+                name: format!("Workspace {}", i + 1),
+                area: Rect::new(0, 0, 640, 480),
+                monitors: vec![Rect::new(0, 0, 640, 480)],
+            })
+            .collect();
+        bed.state.sync.as_mut().unwrap().workspaces = Some(Workspaces { active: 0, list });
+    }
+
+    #[cfg(feature = "gnome")]
+    fn send_client_message(bed: &Bed, window: Window, atom: &[u8], data: [u32; 5]) {
+        let ev = ClientMessageEvent::new(32, window, bed.atom(atom), data);
+        bed.client
+            .send_event(
+                false,
+                bed.root,
+                EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY,
+                ev,
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "gnome")]
+    fn state_atoms(bed: &Bed, w: Window) -> Vec<u32> {
+        bed.client
+            .get_property(false, w, bed.atom(b"_NET_WM_STATE"), AtomEnum::ATOM, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .value32()
+            .map(|v| v.collect())
+            .unwrap_or_default()
+    }
+
+    #[cfg(feature = "gnome")]
     #[test]
     fn workspaces_changed_asks_for_the_workspaces_and_publishes_their_root_and_window_properties() {
         use crate::xvfb::winsync::{self, Event, Request, WorkspaceInfo, Workspaces, st};
@@ -2413,6 +2451,294 @@ mod tests {
         bed.state.x.sync().unwrap();
         assert_eq!(desktop_at(&bed, w), Some(vec![1]));
         let _ = st::FOCUSED;
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_windows_desktop_request_moves_it_and_the_all_sentinel_sticks_it() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &["move-resize", "workspaces", "workspace-requests", "sticky"],
+        );
+        sync_workspaces(&mut bed, 3);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        send_client_message(&bed, w, b"_NET_WM_DESKTOP", [1, 2, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetWorkspace { xid: w, index: 1 }),
+            "an index request goes to the extension"
+        );
+
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        send_client_message(&bed, w, b"_NET_WM_DESKTOP", [u32::MAX, 2, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::Stick { xid: w, on: true }),
+            "0xFFFFFFFF sticks it"
+        );
+
+        // an index that does not exist is ignored, and logged once
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        send_client_message(&bed, w, b"_NET_WM_DESKTOP", [99, 2, 0, 0, 0]);
+        send_client_message(&bed, w, b"_NET_WM_DESKTOP", [98, 2, 0, 0, 0]);
+        bed.settle();
+        assert!(
+            bed.state.sync.as_ref().unwrap().sent.is_empty(),
+            "out-of-range workspaces send nothing: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_sticky_state_request_toggles_from_the_current_request_and_publishes_sticky() {
+        use crate::xvfb::winsync::{Request, st};
+        use crate::xvfb::wmstate;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "sticky"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let sticky = bed.atom(b"_NET_WM_STATE_STICKY");
+        assert!(!state_atoms(&bed, w).contains(&sticky));
+
+        // the desktop's first report says it is not sticky (this is not the
+        // user's change); then ADD asks for it
+        bed.state.desktop_state(w, 0, 1);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.ask_state(w, wmstate::ADD, sticky, 0);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::Stick { xid: w, on: true })
+        );
+        // the extension reports the request: _NET_WM_STATE_STICKY follows
+        bed.state.desktop_state(w, st::STICKY, 2);
+        bed.state.x.sync().unwrap();
+        assert!(
+            state_atoms(&bed, w).contains(&sticky),
+            "the requested sticky is in _NET_WM_STATE"
+        );
+
+        // TOGGLE tests that current request, not the property alone
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.ask_state(w, wmstate::TOGGLE, sticky, 0);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::Stick { xid: w, on: false })
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn root_workspace_messages_activate_set_the_count_and_rename() {
+        use crate::xvfb::winsync::Request;
+        use x11rb::protocol::xproto::{Property, PropertyNotifyEvent};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &["move-resize", "workspaces", "workspace-requests", "sticky"],
+        );
+        sync_workspaces(&mut bed, 3);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+
+        send_client_message(&bed, bed.root, b"_NET_CURRENT_DESKTOP", [1, 1234, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::ActivateWorkspace {
+                index: 1,
+                timestamp: 1234
+            })
+        );
+
+        // an index that does not exist is ignored
+        send_client_message(&bed, bed.root, b"_NET_CURRENT_DESKTOP", [99, 1234, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::ActivateWorkspace {
+                index: 1,
+                timestamp: 1234
+            })
+        );
+
+        send_client_message(&bed, bed.root, b"_NET_NUMBER_OF_DESKTOPS", [4, 0, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetNumWorkspaces { count: 4 })
+        );
+
+        // a client's write of the names is a request; the mirror's own write
+        // (the same bytes) is not
+        let atom = bed.atom(b"_NET_DESKTOP_NAMES");
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                bed.root,
+                atom,
+                bed.atom(b"UTF8_STRING"),
+                b"One\0Two\0Three\0",
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let ev = x11rb::protocol::Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: x11rb::protocol::xproto::PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window: bed.root,
+            atom,
+            time: 0,
+            state: Property::NEW_VALUE,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.property_notify(ev, &bed.qh);
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent.last(),
+            Some(&Request::SetWorkspaceNames {
+                names: vec!["One".into(), "Two".into(), "Three".into()]
+            })
+        );
+        // GNOME took the names and the mirror republished them: the
+        // property event for that write is not another request
+        let ws = bed
+            .state
+            .sync
+            .as_mut()
+            .unwrap()
+            .workspaces
+            .as_mut()
+            .unwrap();
+        ws.list[0].name = "One".into();
+        ws.list[1].name = "Two".into();
+        ws.list[2].name = "Three".into();
+        let ev = x11rb::protocol::Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: x11rb::protocol::xproto::PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window: bed.root,
+            atom,
+            time: 0,
+            state: Property::NEW_VALUE,
+        });
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.property_notify(ev, &bed.qh);
+        assert!(
+            bed.state.sync.as_ref().unwrap().sent.is_empty(),
+            "the mirror's own names write asks for nothing: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_with_an_initial_desktop_opens_on_it_before_its_first_show() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &[
+                "move-resize",
+                "workspaces",
+                "workspace-requests",
+                "sticky",
+                "initial-state",
+            ],
+        );
+        sync_workspaces(&mut bed, 3);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 200, 150));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_DESKTOP"),
+                AtomEnum::CARDINAL,
+                &[1],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(
+                    r,
+                    Request::SetInitialState {
+                        workspace: Some(1),
+                        ..
+                    }
+                )),
+            "the initial workspace goes with SetInitialState: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+
+        // 0xFFFFFFFF and a pre-map STICKY both ask for all workspaces
+        for (desktop, sticky) in [(Some(u32::MAX), false), (None, true)] {
+            let w = unmapped_window(&bed, (40, 20, 200, 150));
+            if let Some(v) = desktop {
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        bed.atom(b"_NET_WM_DESKTOP"),
+                        AtomEnum::CARDINAL,
+                        &[v],
+                    )
+                    .unwrap();
+            }
+            if sticky {
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        bed.atom(b"_NET_WM_STATE"),
+                        AtomEnum::ATOM,
+                        &[bed.atom(b"_NET_WM_STATE_STICKY")],
+                    )
+                    .unwrap();
+            }
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            assert!(
+                bed.state
+                    .sync
+                    .as_ref()
+                    .unwrap()
+                    .sent
+                    .iter()
+                    .any(|r| matches!(
+                        r,
+                        Request::SetInitialState {
+                            workspace: Some(-1),
+                            ..
+                        }
+                    )),
+                "initial all-workspaces asks SetInitialState workspace -1: {:?}",
+                bed.state.sync.as_ref().unwrap().sent
+            );
+        }
     }
 
     #[cfg(feature = "gnome")]
@@ -2633,6 +2959,7 @@ mod tests {
             [
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: true,
                     attention: false,
                     type_: 0,
@@ -2901,6 +3228,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: true,
                 attention: false,
                 type_: 0,
@@ -2935,6 +3263,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -2967,6 +3296,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3001,6 +3331,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3052,6 +3383,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3402,6 +3734,7 @@ mod tests {
                 },
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: false,
                     attention: false,
                     type_: 1,
@@ -3433,6 +3766,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3469,6 +3803,7 @@ mod tests {
                 },
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: false,
                     attention: false,
                     type_: 0,
@@ -3499,6 +3834,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3536,6 +3872,7 @@ mod tests {
                 },
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: false,
                     attention: false,
                     type_: 0,
@@ -3610,6 +3947,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent,
             [Request::SetInitialState {
                 xid: id,
+                workspace: None,
                 above: false,
                 attention: true,
                 type_: 0,
@@ -3679,6 +4017,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3715,6 +4054,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3765,6 +4105,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3804,6 +4145,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -3853,6 +4195,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -4040,6 +4383,7 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.last(),
             Some(&Request::SetInitialState {
                 xid: w,
+                workspace: None,
                 above: false,
                 attention: false,
                 type_: 0,
@@ -4523,6 +4867,7 @@ mod tests {
                 },
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: true,
                     attention: false,
                     type_: 0,
@@ -4574,6 +4919,7 @@ mod tests {
                 },
                 Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: true,
                     attention: false,
                     type_: 0,
@@ -5925,6 +6271,7 @@ mod tests {
             workspaces: None,
             workspace_slots: 0,
             workspaces_published: false,
+            workspace_refused: false,
             current_desktop: false,
             layout_why: None,
             order_stamp: None,

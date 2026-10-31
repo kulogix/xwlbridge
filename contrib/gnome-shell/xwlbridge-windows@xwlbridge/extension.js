@@ -63,6 +63,7 @@ const STATE_ABOVE = 16;
 const STATE_FOCUSED = 32;
 const STATE_HIDDEN = 64;        // not showing on its workspace: minimised, on another workspace, or showing the desktop
 const STATE_VISIBLE = 128;      // showing on its own workspace and located on the active one (mutter's `iconic` is its negation)
+const STATE_STICKY = 1024;      // on all workspaces by request (`on_all_workspaces_requested`)
 
 const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
 const SIZE_LIMIT = 1 << 16;     // width, height
@@ -81,6 +82,11 @@ const FEATURES = [
     'stick', 'workspace', 'minimize', 'state', 'monitors', 'restacked', 'stacking', 'work-area',
     // the root workspace properties and each window's _NET_WM_DESKTOP (E7)
     'workspaces',
+    // workspace requests from X clients: _NET_CURRENT_DESKTOP,
+    // _NET_NUMBER_OF_DESKTOPS and _NET_DESKTOP_NAMES (E8)
+    'workspace-requests',
+    // _NET_WM_STATE_STICKY mirrors on_all_workspaces_requested (E8/W4)
+    'sticky',
     // a feature is advertised only once its method exists: callers ask Features first (GetPointer: the
     // pointer's position, which the session's status icon menu needs to place its icon's own menu)
     'pointer',
@@ -193,6 +199,16 @@ const IFACE_XML = `
     <method name="GetWorkspaces">
       <arg type="(ia(s(iiii)a(iiii)))" name="workspaces" direction="out"/>
     </method>
+    <method name="ActivateWorkspace">
+      <arg type="i" name="index" direction="in"/>
+      <arg type="u" name="timestamp" direction="in"/>
+    </method>
+    <method name="SetNumWorkspaces">
+      <arg type="i" name="count" direction="in"/>
+    </method>
+    <method name="SetWorkspaceNames">
+      <arg type="as" name="names" direction="in"/>
+    </method>
     <method name="GetPointer">
       <arg type="(iib)" name="pointer" direction="out"/>
     </method>
@@ -266,6 +282,13 @@ function variantUint(v) {
     if (v instanceof GLib.Variant)
         return v.get_type_string() === 'u' ? v.get_uint32() : null;
     return Number.isInteger(v) && v >= 0 ? v : null;
+}
+
+// An a{sv} signed integer (SetInitialState's `workspace`: -1 on all).
+function variantInt(v) {
+    if (v instanceof GLib.Variant)
+        return v.get_type_string() === 'i' ? v.get_int32() : null;
+    return Number.isInteger(v) ? v : null;
 }
 
 // SetInitialState's `type`: the MetaWindowType the desktop applies to the
@@ -477,6 +500,7 @@ export default class XwlbridgeWindows extends Extension {
         // a window minimised (or restored) hides (or shows) its transient children too: report every tracked
         // window's HIDDEN/VISIBLE bits, as mutter's showing_on_its_workspace follows an ancestor
         tracked.ids.push(win.connect('notify::minimized', () => this._markAllDirty()));
+        tracked.ids.push(win.connect('notify::on-all-workspaces', () => this._syncSticky(win, tracked)));
         // V26: if mutter's saved rectangle could not be set before it maximised (no public call does),
         // place the window at restore_rect as it unmaximises, before the restored frame is shown
         tracked.ids.push(win.connect('notify::maximized-horizontally', () => this._firstRestore(win, tracked)));
@@ -497,6 +521,9 @@ export default class XwlbridgeWindows extends Extension {
         // handler, such as the probe's, runs before this one). The position still waits for 'shown' below
         // (mutter's placement undoes a move before it)
         this._applyPendingState(win, tracked);
+        // E8/W4: the requested-sticky flag as it was when the window was
+        // first tracked (an already-sticky window keeps its request).
+        this._syncSticky(win, tracked);
         // showing or not moves it in the order Restacked reports
         for (const signal of ['workspace-changed', 'notify::minimized', 'notify::on-all-workspaces'])
             tracked.ids.push(win.connect(signal, () => this._queueRestack()));
@@ -657,6 +684,9 @@ export default class XwlbridgeWindows extends Extension {
             if (showing && win.located_on_workspace(global.workspace_manager.get_active_workspace()))
                 flags |= STATE_VISIBLE;
         }
+        const tracked = this._windows.get(win)?.tracked;
+        if (tracked?.sticky)
+            flags |= STATE_STICKY;
         const workspace = win.is_on_all_workspaces() ? -1 : win.get_workspace()?.index() ?? -1;
         return {rect: rectArray(r), monitor: win.get_monitor(), workspace, flags};
     }
@@ -783,13 +813,17 @@ export default class XwlbridgeWindows extends Extension {
             const minimized = variantBool(state.minimized);
             if (minimized !== null)
                 parsed.minimized = minimized;
+            const workspace = variantInt(state.workspace);
+            if (workspace !== null)
+                parsed.workspace = workspace;
         }
         // unknown keys (later tasks add more) and wrong-typed values are
         // ignored: no error, and nothing to apply for them
         if (parsed.above === undefined && parsed.attention === undefined &&
             parsed.type === undefined && parsed.skip_taskbar === undefined &&
             parsed.user_time === undefined && parsed.no_input === undefined &&
-            parsed.restore_rect === undefined && parsed.minimized === undefined)
+            parsed.restore_rect === undefined && parsed.minimized === undefined &&
+            parsed.workspace === undefined)
             return null;
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
@@ -860,6 +894,87 @@ export default class XwlbridgeWindows extends Extension {
             return null;
         }
         this._storePending(pid, tag, {opacity});
+        return null;
+    }
+
+    // E8/W4: on_all_workspaces_requested, as mutter reports it for a window
+    // the user stuck: on all workspaces and not always so only because it is
+    // on a secondary monitor while workspaces are on the primary one. While
+    // the window is on a secondary monitor with workspaces only on the
+    // primary monitor, "on all" says nothing about the request, so the flag
+    // stays as it was.
+    _syncSticky(win, tracked) {
+        const display = global.display;
+        const primary = display.get_primary_monitor();
+        if (win.get_monitor() !== primary && Meta.prefs_get_workspaces_only_on_primary())
+            return;
+        const requested = win.is_on_all_workspaces() && !win.is_always_on_all_workspaces();
+        if (tracked.sticky !== requested) {
+            tracked.sticky = requested;
+            this._markDirty(win);
+        }
+    }
+
+    _setStick(pid, [tag, on]) {
+        const win = this._find(tag, pid);
+        const tracked = this._windows.get(win)?.tracked;
+        if (tracked)
+            tracked.sticky = on === true;
+        if (on)
+            win.stick();
+        else
+            win.unstick();
+        if (tracked)
+            this._markDirty(win);
+        return null;
+    }
+
+    _setWorkspace(pid, [tag, index]) {
+        const win = this._find(tag, pid);
+        const n = global.workspace_manager.get_n_workspaces();
+        if (!Number.isInteger(index) || index < 0 || index >= n)
+            throw new DBusError(ERR_INVALID_ARGS, `workspace ${index} does not exist (0-${n - 1})`);
+        const tracked = this._windows.get(win)?.tracked;
+        if (tracked)
+            tracked.sticky = false;
+        win.change_workspace_by_index(index, false);
+        if (tracked)
+            this._markDirty(win);
+        return null;
+    }
+
+    _requireTracked(pid) {
+        if (this._trackedWindows(pid).length === 0)
+            throw new DBusError(ERR_ACCESS_DENIED,
+                'workspace requests are only for callers that track a window');
+    }
+
+    _activateWorkspace(pid, [index, timestamp]) {
+        this._requireTracked(pid);
+        const wm = global.workspace_manager;
+        if (!Number.isInteger(index) || index < 0 || index >= wm.get_n_workspaces())
+            return null;
+        // as mutter's _NET_CURRENT_DESKTOP handler: the X message's time,
+        // with 0 replaced by the current time
+        if (!timestamp)
+            timestamp = global.display.get_current_time_roundtrip();
+        wm.get_workspace_by_index(index).activate(timestamp);
+        return null;
+    }
+
+    _setNumWorkspaces(pid, [count]) {
+        this._requireTracked(pid);
+        if (!Number.isInteger(count) || count < 1 || count > 36)
+            throw new DBusError(ERR_INVALID_ARGS, `workspace count out of range: ${count}`);
+        this._wmPrefs.set_int('num-workspaces', count);
+        return null;
+    }
+
+    _setWorkspaceNames(pid, [names]) {
+        this._requireTracked(pid);
+        if (!Array.isArray(names) || !names.every(n => typeof n === 'string'))
+            throw new DBusError(ERR_INVALID_ARGS, 'workspace names must be strings');
+        this._wmPrefs.set_strv('workspace-names', names);
         return null;
     }
 
@@ -1094,6 +1209,22 @@ export default class XwlbridgeWindows extends Extension {
             if (tracked)
                 tracked.initialMinimized = true;
             win.minimize();
+        }
+        if (state.workspace !== undefined) {
+            // E8: the workspace the client asked to open on (-1: on all
+            // workspaces, mutter's sticky request). It is applied before the
+            // first show, so the window never appears on the current
+            // workspace first.
+            const n = global.workspace_manager.get_n_workspaces();
+            if (state.workspace < 0) {
+                if (tracked)
+                    tracked.sticky = true;
+                win.stick();
+            } else if (state.workspace < n) {
+                if (tracked)
+                    tracked.sticky = false;
+                win.change_workspace_by_index(state.workspace, false);
+            }
         }
     }
 
@@ -1568,22 +1699,11 @@ export default class XwlbridgeWindows extends Extension {
                 win.unset_demands_attention();
             return null;
         });
-        add('Stick', (pid, [tag, stick]) => {
-            const win = this._find(tag, pid);
-            if (stick)
-                win.stick();
-            else
-                win.unstick();
-            return null;
-        });
-        add('SetWorkspace', (pid, [tag, index]) => {
-            const win = this._find(tag, pid);
-            const n = global.workspace_manager.get_n_workspaces();
-            if (!Number.isInteger(index) || index < 0 || index >= n)
-                throw new DBusError(ERR_INVALID_ARGS, `workspace ${index} does not exist (0-${n - 1})`);
-            win.change_workspace_by_index(index, false);
-            return null;
-        });
+        add('Stick', this._setStick);
+        add('SetWorkspace', this._setWorkspace);
+        add('ActivateWorkspace', this._activateWorkspace);
+        add('SetNumWorkspaces', this._setNumWorkspaces);
+        add('SetWorkspaceNames', this._setWorkspaceNames);
         add('Minimize', (pid, [tag, minimize]) => {
             const win = this._find(tag, pid);
             if (minimize)

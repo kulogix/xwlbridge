@@ -7,7 +7,8 @@ use x11rb::protocol::xproto::{
     ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, StackMode,
 };
 
-use super::{FullscreenMark, Role, State, Window, menu_surface_point, wmstate};
+use super::{FullscreenMark, Role, State, Window, menu_surface_point, monotonic_ms, wmstate};
+use crate::xvfb::winsync::Request;
 
 impl State {
     /// A client's request to the window manager: `_NET_WM_STATE` (as
@@ -35,6 +36,15 @@ impl State {
         // it and X goes back to the desktop's order)
         if e.type_ == self.atoms.net_restack_window {
             self.net_restack_window(&e);
+            return;
+        }
+        // E8: the root's workspace requests. These come before the
+        // per-window lookup: their window is the root, which is not a shown
+        // toplevel.
+        if e.window == self.root && self.workspace_root_message(&e) {
+            return;
+        }
+        if self.workspace_window_message(&e) {
             return;
         }
         if (self.state_synced_toplevel(e.window) || self.activation_toplevel(e.window))
@@ -141,6 +151,19 @@ impl State {
             if asks.attention {
                 // told again even when it was (mutter decides afresh)
                 self.ask_attention(e.window);
+            }
+            if let Some(on) = asks.sticky
+                && self.state_synced()
+                && self.sync.as_ref().is_some_and(|s| s.has("sticky"))
+            {
+                if let Some(sync) = self.sync.as_mut() {
+                    sync.tell(Request::Stick { xid: e.window, on });
+                }
+                crate::log!(
+                    "-showwindows: {:#x} asks to {} on all workspaces",
+                    e.window,
+                    if on { "be" } else { "stop being" }
+                );
             }
             // a SKIP_* request may change the effective skip-taskbar
             // (E2: the type's forced skips are mutter's too)
@@ -294,6 +317,132 @@ impl State {
             "-showwindows: {w:#x} asks to restack (detail {detail}, sibling {sibling:#x?})"
         );
         self.x_restacked(w);
+    }
+
+    /// E8: a workspace request on the root: `_NET_CURRENT_DESKTOP` activates
+    /// a workspace and `_NET_NUMBER_OF_DESKTOPS` sets the count preference,
+    /// as mutter's client-message handlers do. True: it was one of ours.
+    fn workspace_root_message(&mut self, e: &ClientMessageEvent) -> bool {
+        let current = e.type_ == self.atoms.net_current_desktop;
+        if !current && e.type_ != self.atoms.net_number_of_desktops {
+            return false;
+        }
+        let d = e.data.as_data32();
+        let Some(sync) = self.sync.as_ref() else {
+            return true;
+        };
+        if !self.state_synced() || !sync.has("workspace-requests") {
+            return true;
+        }
+        if current {
+            let index = d[0] as i32;
+            if d[0] >= 0x8000_0000
+                || sync
+                    .workspaces
+                    .as_ref()
+                    .is_some_and(|w| index as usize >= w.list.len())
+            {
+                self.workspace_refused("_NET_CURRENT_DESKTOP", index);
+                return true;
+            }
+            // as mutter's handler: the X message's time, with 0 replaced by
+            // the current time
+            let timestamp = if d[1] == 0 {
+                monotonic_ms().unwrap_or(0)
+            } else {
+                d[1]
+            };
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::ActivateWorkspace { index, timestamp });
+            }
+            crate::vlog!(
+                "-showwindows: _NET_CURRENT_DESKTOP asks for workspace {index} (timestamp {timestamp}): the desktop switches"
+            );
+        } else if let Some(sync) = self.sync.as_mut() {
+            let count = d[0] as i32;
+            sync.tell(Request::SetNumWorkspaces { count });
+            crate::vlog!(
+                "-showwindows: _NET_NUMBER_OF_DESKTOPS asks for {count} workspaces: the desktop sets the preference"
+            );
+        }
+        true
+    }
+
+    /// E8/W4: a window's `_NET_WM_DESKTOP` request: move it to that workspace
+    /// (an index that does not exist is ignored, as mutter ignores it) or,
+    /// for 0xFFFFFFFF, stick it. True: it was this request.
+    fn workspace_window_message(&mut self, e: &ClientMessageEvent) -> bool {
+        if e.type_ != self.atoms.net_wm_desktop || !self.is_toplevel(e.window) {
+            return e.type_ == self.atoms.net_wm_desktop;
+        }
+        let d = e.data.as_data32();
+        let Some(sync) = self.sync.as_ref() else {
+            return true;
+        };
+        if !self.state_synced() {
+            return true;
+        }
+        if d[0] == u32::MAX {
+            if !sync.has("sticky") {
+                return true;
+            }
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::Stick {
+                    xid: e.window,
+                    on: true,
+                });
+            }
+            if let Some(s) = self.windows.get_mut(&e.window) {
+                s.wm.sticky = true;
+            }
+            crate::log!("-showwindows: {:#x} asks to be on all workspaces", e.window);
+            self.publish_state(e.window);
+            return true;
+        }
+        if !sync.has("workspace-requests") {
+            return true;
+        }
+        let index = d[0] as i32;
+        if sync
+            .workspaces
+            .as_ref()
+            .is_some_and(|w| index as usize >= w.list.len())
+        {
+            self.workspace_refused("_NET_WM_DESKTOP", index);
+            return true;
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetWorkspace {
+                xid: e.window,
+                index,
+            });
+        }
+        // mutter's change_workspace clears the sticky request
+        if let Some(s) = self.windows.get_mut(&e.window) {
+            s.wm.sticky = false;
+        }
+        crate::log!("-showwindows: {:#x} asks for workspace {index}", e.window);
+        self.publish_state(e.window);
+        true
+    }
+
+    /// Logs an out-of-range workspace request once (then ignores it, as
+    /// mutter ignores it).
+    fn workspace_refused(&mut self, what: &str, index: i32) {
+        let first = self.sync.as_mut().is_some_and(|s| {
+            let first = !s.workspace_refused;
+            s.workspace_refused = true;
+            first
+        });
+        if first {
+            crate::log!(
+                "-showwindows: {what} asks for workspace {index}, which does not exist: ignored"
+            );
+        } else {
+            crate::vlog!(
+                "-showwindows: {what} asks for workspace {index}, which does not exist: ignored"
+            );
+        }
     }
 
     /// With window state synced (the extension, whether or not the layout

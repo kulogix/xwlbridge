@@ -2532,6 +2532,9 @@ struct Sync {
     /// the no-feature path retires only what the mirror wrote (and leaves
     /// the single `_NET_WORKAREA` path as it was).
     workspaces_published: bool,
+    /// An out-of-range workspace request was logged once (later ones are
+    /// ignored silently, as mutter ignores them).
+    workspace_refused: bool,
     /// The desktop has published `_NET_CURRENT_DESKTOP`: mutter leaves it
     /// unset until the first workspace switch (measured on GNOME 50.1), so
     /// the mirror writes it only once the active workspace changes.
@@ -2938,6 +2941,9 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_state_above, Extension("above")),
         // E12: keep-below is carried out by the window extension's `SetBelow`
         (a.net_wm_state_below, Extension("below")),
+        // E8/W4: STICKY mirrors on_all_workspaces_requested through the
+        // window extension's `Stick`
+        (a.net_wm_state_sticky, Extension("sticky")),
         // W6/E2: skip-taskbar is carried out by the window extension
         // (`SetSkipTaskbar`, and the initial state); skip-pager alone stays
         // the property's, as the shell ignores it
@@ -3009,6 +3015,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             workspaces: None,
             workspace_slots: 0,
             workspaces_published: false,
+            workspace_refused: false,
             current_desktop: false,
             layout_why: None,
             order_stamp: None,
@@ -3527,8 +3534,11 @@ fn new_state(
     )?;
     x.change_window_attributes(
         root,
-        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-            .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY),
+        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(
+            EventMask::SUBSTRUCTURE_NOTIFY
+                | EventMask::STRUCTURE_NOTIFY
+                | EventMask::PROPERTY_CHANGE,
+        ),
     )?;
     x.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)?;
     let atom =
@@ -5204,7 +5214,14 @@ impl State {
         // the client's pre-map _NET_WM_STATE, read once as mutter reads it at
         // manage time; from here on the property is the bridge's
         // (`publish_state`)
-        let pre_map = wmstate::initial(&self.net_wm_state(w), &self.atoms.state());
+        let mut pre_map = wmstate::initial(&self.net_wm_state(w), &self.atoms.state());
+        // E8/W4: initial _NET_WM_DESKTOP = 0xFFFFFFFF asks for all
+        // workspaces, as the client message's sentinel does; the pre-map
+        // property is read once here, as mutter reads it at manage.
+        let initial_workspace = self.initial_workspace(w, pre_map.sticky);
+        if initial_workspace == Some(-1) {
+            pre_map.sticky = true;
+        }
         // what of it the compositor carries out is asked for before the
         // first commit, as mutter applies it at manage (winstate audit W9a);
         // a pre-map HIDDEN is minimised after the first frame, as a WM_HINTS
@@ -5236,6 +5253,13 @@ impl State {
         // its first frame instead of after it
         let synced_initial_state =
             self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state"));
+        let workspace_requests = self
+            .sync
+            .as_ref()
+            .is_some_and(|s| s.has("workspace-requests") || s.has("sticky"));
+        let initial_workspace = (self.state_synced() && workspace_requests)
+            .then_some(initial_workspace)
+            .flatten();
         let has_initial_restore =
             synced_initial_state && self.sync.as_ref().is_some_and(|s| s.has("initial-restore"));
         let has_initial_minimized = synced_initial_state
@@ -5435,6 +5459,7 @@ impl State {
                     (has_initial_restore && asks.maximize && !asks.fullscreen).then_some(desk);
                 sync.tell(Request::SetInitialState {
                     xid: w,
+                    workspace: initial_workspace,
                     above: pre_map.above,
                     attention,
                     type_: if has_type {
@@ -5453,6 +5478,23 @@ impl State {
                 // SetAbove/SetDemandsAttention for it
                 sync.layers.mark_told(w, pre_map.above);
                 sync.attention.mark_told(w, attention);
+            }
+        } else if let Some(workspace) = initial_workspace {
+            // an extension without `initial-state` but with the workspace
+            // request still opens the window on the workspace it asked for.
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::SetInitialState {
+                    xid: w,
+                    workspace: Some(workspace),
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: None,
+                    user_time: None,
+                    no_input: None,
+                    restore_rect: None,
+                    minimized: None,
+                });
             }
         }
         // E14: a window whose WM_HINTS input is false and that has no WM_TAKE_FOCUS is never
@@ -6484,6 +6526,7 @@ impl State {
             if has_state {
                 sync.tell(Request::SetInitialState {
                     xid: w,
+                    workspace: None,
                     above: true,
                     attention: false,
                     type_: if has_type { type_ } else { 0 },
@@ -9106,6 +9149,53 @@ impl State {
             .unwrap_or_default()
     }
 
+    /// `w`'s `_NET_WM_DESKTOP` as the client wrote it before map, read once
+    /// at manage as mutter reads it (`u32::MAX`: on all workspaces).
+    fn net_wm_desktop(&self, w: Window) -> Option<u32> {
+        self.x
+            .get_property(
+                false,
+                w,
+                self.atoms.net_wm_desktop,
+                AtomEnum::CARDINAL,
+                0,
+                1,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().and_then(|mut v| v.next()))
+    }
+
+    /// The workspace an X client asked its window to open on: its pre-map
+    /// `_NET_WM_DESKTOP` (an index, or 0xFFFFFFFF for all workspaces) or a
+    /// pre-map `_NET_WM_STATE_STICKY`, as mutter reads them at manage. An
+    /// index that does not exist is ignored (mutter's rule for the client
+    /// message).
+    fn initial_workspace(&self, w: Window, sticky: bool) -> Option<i32> {
+        if sticky {
+            return Some(-1);
+        }
+        let desktop = self.net_wm_desktop(w)?;
+        if desktop == u32::MAX {
+            return Some(-1);
+        }
+        if let Some(n) = self.workspace_count()
+            && desktop as usize >= n
+        {
+            return None;
+        }
+        Some(desktop as i32)
+    }
+
+    /// The workspace count the extension last mirrored, when it has one.
+    fn workspace_count(&self) -> Option<usize> {
+        self.sync
+            .as_ref()?
+            .workspaces
+            .as_ref()
+            .map(|w| w.list.len())
+    }
+
     /// Whether `w` asks to be modal: `_NET_WM_STATE_MODAL` (`state_modal`,
     /// from the client's pre-map property), or Motif's `_MOTIF_WM_HINTS` with
     /// a modal input mode.
@@ -9214,6 +9304,7 @@ impl State {
                 attention: s.has("demands-attention") && s.attention.told(w),
                 skip_taskbar: s.has("skip-taskbar"),
                 hidden: s.has("hidden"),
+                sticky: s.has("sticky"),
             });
         wmstate::Carried {
             attention: extension.attention
@@ -10900,8 +10991,19 @@ impl State {
             return; // stale, or a repeat
         }
         let on = flags & winsync::st::ABOVE != 0;
+        let sticky = flags & winsync::st::STICKY != 0;
+        let sticky_changed = self
+            .windows
+            .get(&xid)
+            .is_some_and(|s| s.wm.sticky != sticky);
+        if let Some(s) = self.windows.get_mut(&xid) {
+            s.wm.sticky = sticky;
+        }
         if first {
             self.desktop_first_report(xid, on, flags);
+            if sticky_changed {
+                self.publish_state(xid);
+            }
             return;
         }
         let above = sync.layers.desktop(xid, on);
@@ -10918,6 +11020,13 @@ impl State {
                     "is no longer always on top"
                 }
             );
+        }
+        if sticky_changed {
+            crate::vlog!(
+                "-showwindows: {xid:#x} {} on all workspaces by request on the desktop",
+                if sticky { "is" } else { "is no longer" }
+            );
+            self.publish_state(xid);
         }
         self.desktop_showing(xid, flags);
     }
@@ -11021,8 +11130,19 @@ impl State {
                 return;
             };
             if sync.stamps.snapshot(ws.xid, ws.serial, wire) {
+                let sticky = ws.flags & winsync::st::STICKY != 0;
+                let sticky_changed = self
+                    .windows
+                    .get(&ws.xid)
+                    .is_some_and(|s| s.wm.sticky != sticky);
+                if let Some(s) = self.windows.get_mut(&ws.xid) {
+                    s.wm.sticky = sticky;
+                }
                 first += 1;
                 self.desktop_first_report(ws.xid, ws.flags & winsync::st::ABOVE != 0, ws.flags);
+                if sticky_changed {
+                    self.publish_state(ws.xid);
+                }
             }
         }
         if first > 0 {
@@ -14784,6 +14904,7 @@ mod tests {
             net_active_window: 10,
             net_wm_state_above: 11,
             net_wm_state_demands_attention: 12,
+            net_wm_state_sticky: 14,
             net_workarea: 20,
             gtk_workareas: 21,
             gtk_workareas_d0: 22,
@@ -14868,6 +14989,22 @@ mod tests {
         assert!(v.contains(&9), "{v:?}");
         let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
         assert!(!v.contains(&9), "{v:?}");
+        // E8/W4: STICKY only with the extension's `sticky` feature
+        let mut with = features_030();
+        with.push("sticky".to_owned());
+        let v = super::supported(
+            &a,
+            super::Carries {
+                decorations: false,
+                reach: winsync::Reach::new(true, false),
+                features: &with,
+                work_area: false,
+                activation: false,
+            },
+        );
+        assert!(v.contains(&14), "{v:?}");
+        let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
+        assert!(!v.contains(&14), "{v:?}");
     }
 
     #[test]
