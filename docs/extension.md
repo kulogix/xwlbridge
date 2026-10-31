@@ -330,3 +330,15 @@ checks within 3 s - printing how long it took - that X's RandR primary (`GetOutp
 RandR 1.5 monitor on Xvfb) is the output at the desktop primary monitor's rectangle (`primary_x.py`); `ENGINE=xvnc`
 (default) or `ENGINE=xvfb` picks the engine. A held-button drag is not covered: the headless shell has no
 pointer; `src/xvfb/selfdrag.rs` checks the bridge's rule for it against a simulation of the compositor.
+
+
+### Initial bounds and `clamp-work-area`
+
+mutter's `xdg_toplevel.configure_bounds` (xdg-shell v4) is the largest window
+geometry the monitor's work area takes. The bridge cuts a shown toplevel's
+first size to it, as GNOME's own Xwayland does at manage. The extension's
+`clamp-work-area` flag keeps a window inside the work area when it moves or
+resizes it; both use the same work area, and the bridge applies its initial
+clamp once, so a window is not cut twice. `xdg_toplevel.wm_capabilities`
+(xdg-shell v5) gates the maximise, fullscreen and minimise buttons and
+`_NET_WM_ALLOWED_ACTIONS`; the extension's own features are unchanged by it.

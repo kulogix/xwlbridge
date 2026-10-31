@@ -241,3 +241,38 @@ maximise/restore to the same content size. GTK 4/3 apps that declare their own
 frame are not framed by the bridge, so they do not get a second bar. The pixel
 bar for the header is in `tests/p4_decor/compare_headers.py` and
 `tests/out/release/p4_decor/`.
+
+
+## An over-tall window's first size
+
+mutter sends `xdg_toplevel.configure_bounds` (xdg-shell v4) before a
+window's first configure: the largest window geometry its monitor's work area
+takes. GNOME's own Xwayland cuts an over-tall window's first size to it at
+manage (measured on R: an undecorated 1000x2000 window first becomes
+1000x688, 1280x2000 becomes 1280x688, and 3000x400 becomes 1280x400, each
+dimension cut separately; a window inside the bounds keeps its size). The
+bridge does the same for a shown toplevel's first configure that asks for no
+size, and tells the X window that size with a ConfigureWindow (the same
+ConfigureNotify path as any other compositor-chosen size), so the first frame
+the desktop shows is already the clamped one. The frame cut is the window
+geometry in X pixels, so a decorated window's header counts at its X size
+under HiDPI. The bounds are used once; a later configure is the compositor's.
+A compositor older than v4, or one that sends no bounds (width and height 0),
+leaves the size as the client's. An override-redirect toplevel is unmanaged on
+GNOME's own Xwayland and is not cut.
+
+With the window extension on, its own `clamp-work-area` path keeps that
+window in the work area when it moves or resizes it; the initial clamp and
+that path agree (both cut to the same work area), and the bridge's clamp runs
+once, so the size is not cut twice.
+
+## What the compositor carries out: wm_capabilities
+
+xdg-shell v5's `xdg_toplevel.wm_capabilities` says which of `window_menu`,
+`maximize`, `fullscreen` and `minimize` the compositor carries out. mutter 50.1
+announces all four. The bridge stores them per toplevel: when one is missing,
+the matching header button is not shown and `_NET_WM_ALLOWED_ACTIONS` drops
+the matching action (`MAXIMIZE_HORZ`, `MAXIMIZE_VERT`, `FULLSCREEN` or
+`MINIMIZE`), as a client of a compositor that does not carry it out would not
+offer it. A compositor older than v5 sends no such event (nothing is gated),
+and an override-redirect toplevel has no header or allowed-actions property.

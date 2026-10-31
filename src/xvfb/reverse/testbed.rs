@@ -210,6 +210,15 @@ pub(super) struct Books {
     pub reposition_requests: Vec<Reposition>,
     /// The xdg_wm_base version the fake announces (6 unless a test asks for 2).
     pub wm_base_version: u32,
+    /// The `configure_bounds` the fake sends before a configure (v4); `None`
+    /// sends none, and 0x0 would mean unknown.
+    pub bounds: Option<(i32, i32)>,
+    /// The `wm_capabilities` the fake sends before a configure (v5); `None`
+    /// sends none, and an empty list announces no capability.
+    pub capabilities: Option<Vec<u32>>,
+    /// Send `capabilities` below v5 too: the v4 test proves the bridge's own
+    /// version gate ignores an event a compositor should never send.
+    pub capabilities_any_version: bool,
     /// Every xdg_activation token made, in request order.
     pub activation_tokens: Vec<ActivationToken>,
     /// Every `xdg_activation_v1.activate`: (surface, token).
@@ -438,13 +447,31 @@ impl Books {
         if t.full {
             states.push(2u32);
         }
+        let xdg = t.xdg;
+        // as mutter: the bounds and the capabilities come before the
+        // configure and its xdg_surface.configure
+        if self.wm_base_version >= 4
+            && let Some((bw, bh)) = self.bounds
+        {
+            let mut a = bw.to_ne_bytes().to_vec();
+            a.extend_from_slice(&bh.to_ne_bytes());
+            out.extend(message(id, 2, &a));
+        }
+        if (self.wm_base_version >= 5 || self.capabilities_any_version)
+            && let Some(caps) = &self.capabilities
+        {
+            let mut a = ((caps.len() * 4) as u32).to_ne_bytes().to_vec();
+            for c in caps {
+                a.extend_from_slice(&c.to_ne_bytes());
+            }
+            out.extend(message(id, 3, &a));
+        }
         let mut args = w.to_ne_bytes().to_vec();
         args.extend_from_slice(&h.to_ne_bytes());
         args.extend_from_slice(&((states.len() * 4) as u32).to_ne_bytes());
         for s in states {
             args.extend_from_slice(&s.to_ne_bytes());
         }
-        let xdg = t.xdg;
         out.extend(message(id, 0, &args));
         self.serial += 1;
         out.extend(message(xdg, 0, &self.serial.to_ne_bytes()));
@@ -1434,6 +1461,8 @@ impl FakeMutter {
             next_server_id: 0xff00_0000,
             manager_first,
             wm_base_version,
+            bounds: Some((1280, 688)),
+            capabilities: Some(vec![1, 2, 3, 4]),
             ..Books::default()
         }));
         let writer = Arc::new(Mutex::new(server.try_clone().unwrap()));
@@ -2874,6 +2903,121 @@ mod tests {
         ] {
             assert!(allowed.contains(&bed.atom(atom)), "{allowed:?}");
         }
+    }
+
+    #[test]
+    fn configure_bounds_clamp_the_first_size_of_an_over_tall_window() {
+        // S9b: mutter sends the work area (1280x688) as configure_bounds
+        // before the first configure; GNOME's own Xwayland cuts an over-tall
+        // window's first size to it at manage (measured on R: 1000x2000 ->
+        // 1000x688, 1280x2000 -> 1280x688, 3000x400 -> 1280x400, before its
+        // later maximise configure). The X window is told that size with a
+        // ConfigureWindow (its ConfigureNotify is the size read back here).
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        for (asked, expected) in [
+            ((20, 20, 1000, 2000), (1000, 688)),
+            ((20, 20, 1280, 2000), (1280, 688)),
+            ((20, 20, 3000, 400), (1280, 400)),
+            ((20, 20, 1290, 400), (1280, 400)),
+            // inside the bounds: no shrink
+            ((20, 20, 1000, 600), (1000, 600)),
+        ] {
+            let w = bed.window(asked, false, &[]);
+            bed.settle();
+            assert_eq!(x_size(&bed, w), expected, "asked {asked:?}");
+            bed.client.destroy_window(w).unwrap();
+            bed.settle();
+        }
+    }
+
+    #[test]
+    fn a_v3_compositor_leaves_an_over_tall_window_at_its_size() {
+        // S9b: without configure_bounds (xdg-shell v3) the first size is the
+        // client's, as before
+        let Some(mut bed) = Bed::with_wm_base_version(true, [], true, false, 3) else {
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 1280, 2000), false, &[]);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (1280, 2000));
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn configure_bounds_counts_the_header_in_x_pixels_at_hidpi() {
+        // S9b: the window geometry cut to the bounds is in X pixels, so the
+        // header adds its X size (46 logical -> 92 X at S=2), not its logical
+        // size. Bounds 500x300 logical are 1000x600 X: this window's geometry
+        // is 500x612, so only the header is cut (content 500x508).
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 2);
+        bed.mutter.books().bounds = Some((500, 300));
+        let w = bed.window((20, 20, 500, 520), false, &[]);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (500, 508));
+    }
+
+    #[test]
+    fn wm_capabilities_gate_the_buttons_and_allowed_actions() {
+        // S9b: mutter 50.1 announces all four; a compositor that does not
+        // announce maximize has no maximise button and no MAXIMIZE_* atom.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        // window_menu, fullscreen, minimize: no maximize
+        bed.mutter.books().capabilities = Some(vec![1, 3, 4]);
+        let w = unmapped_window(&bed, (20, 20, 220, 140));
+        // WM_NORMAL_HINTS makes mutter (and the bridge) write the hint
+        set_size_hints(&bed, w, (0, 0), (0, 0));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let d = bed.state.windows[&w].decision;
+        assert!(!d.maximize, "no maximise button: {d:?}");
+        assert!(d.minimize && d.close && d.move_ && d.resize, "{d:?}");
+        let allowed = allowed_action_atoms(&bed, w);
+        let (horz, vert) = (
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ"),
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_VERT"),
+        );
+        assert!(
+            !allowed.contains(&horz) && !allowed.contains(&vert),
+            "{allowed:?}"
+        );
+        for atom in [
+            b"_NET_WM_ACTION_MINIMIZE".as_slice(),
+            b"_NET_WM_ACTION_FULLSCREEN".as_slice(),
+            b"_NET_WM_ACTION_CLOSE".as_slice(),
+        ] {
+            assert!(allowed.contains(&bed.atom(atom)), "{allowed:?}");
+        }
+    }
+
+    #[test]
+    fn a_v4_compositor_does_not_gate_wm_capabilities() {
+        // S9b: v4 has configure_bounds but no wm_capabilities; a capability
+        // list sent by mistake is ignored, so the buttons stay as before.
+        let Some(mut bed) = Bed::with_wm_base_version(true, [], true, false, 4) else {
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        bed.mutter.books().capabilities = Some(Vec::new());
+        bed.mutter.books().capabilities_any_version = true;
+        let w = unmapped_window(&bed, (20, 20, 1280, 2000));
+        set_size_hints(&bed, w, (0, 0), (0, 0));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        // v4 bounds still clamp the first size
+        assert_eq!(x_size(&bed, w), (1280, 688));
+        let d = bed.state.windows[&w].decision;
+        assert!(d.maximize && d.minimize, "{d:?}");
+        let allowed = allowed_action_atoms(&bed, w);
+        assert!(
+            allowed.contains(&bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ")),
+            "{allowed:?}"
+        );
     }
 
     #[cfg(feature = "gnome")]

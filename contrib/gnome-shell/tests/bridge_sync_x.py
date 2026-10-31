@@ -236,15 +236,54 @@ if cmd == 'solid':  # solid TITLE X Y W H RRGGBB: a managed window (WxH at X,Y) 
     title = sys.argv[2]
     x, y, ww, hh = (int(v) for v in sys.argv[3:7])
     colour = int(sys.argv[7], 16)
+    nodeco = len(sys.argv) > 8 and sys.argv[8] == 'nodeco'
     s = d.screen()
     w = root.create_window(x, y, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=colour)
     w.set_wm_name(title)
     w.set_wm_class(title, title)
+    if nodeco:
+        m = d.intern_atom('_MOTIF_WM_HINTS')
+        w.change_property(m, m, 32, [2, 0, 0, 0, 0])
     w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, title.encode())
     w.map()
     d.sync()
     print('%#x' % w.id, flush=True)
+    while True:
+        d.next_event()
+if cmd == 'firstsize':  # firstsize TITLE W H [nodeco]: a managed window that prints its id and the first size X
+    # tells it after the map (the first ConfigureNotify whose size differs from the one asked for, or its final size
+    # when it is not resized); for comparing the configure_bounds clamp with GNOME's own Xwayland
+    title = sys.argv[2]
+    ww, hh = (int(v) for v in sys.argv[3:5])
+    nodeco = len(sys.argv) > 5 and sys.argv[5] == 'nodeco'
+    s = d.screen()
+    w = root.create_window(0, 0, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel,
+                           event_mask=X.StructureNotifyMask | X.ExposureMask)
+    w.set_wm_name(title)
+    w.set_wm_class(title, title)
+    if nodeco:
+        m = d.intern_atom('_MOTIF_WM_HINTS')
+        w.change_property(m, m, 32, [2, 0, 0, 0, 0])
+    w.map()
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    t0 = time.monotonic()
+    first = None
+    while time.monotonic() - t0 < 2.5:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.ConfigureNotify and (e.width, e.height) != (ww, hh):
+                first = (e.width, e.height)
+                break
+        if first is not None:
+            break
+        time.sleep(0.01)
+    if first is None:
+        g = w.get_geometry()
+        first = (g.width, g.height)
+    print('%dx%d' % first, flush=True)
     while True:
         d.next_event()
 if cmd == 'noinput':  # noinput TITLE: a 200x100 window with WM_HINTS input false and no WM_TAKE_FOCUS

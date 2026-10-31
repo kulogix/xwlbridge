@@ -2160,6 +2160,18 @@ struct AdoptedDamage {
     drawn: bool,
 }
 
+/// What a compositor bound at xdg-shell v5 says it carries out
+/// (`xdg_toplevel.wm_capabilities`): the header's buttons and
+/// `_NET_WM_ALLOWED_ACTIONS` follow it. `None` before the event (or on a
+/// compositor older than v5): nothing is gated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WmCapabilities {
+    window_menu: bool,
+    maximize: bool,
+    fullscreen: bool,
+    minimize: bool,
+}
+
 struct Shown {
     /// Where pointer positions on the surface map from (root = this +
     /// surface-local): the outer position as the X server has it, held
@@ -2317,6 +2329,16 @@ struct Shown {
     /// compositor sizes itself (maximised, fullscreen, tiled) was worked:
     /// what its first restore gives it back (`first_restore`).
     own_size: Option<(u16, u16)>,
+    /// The compositor's recommended window geometry bounds (logical pixels,
+    /// `xdg_toplevel.configure_bounds`, v4): its monitor's work area. Used
+    /// once, for a shown window's first configure that asks for no size, as
+    /// GNOME's own Xwayland clamps an over-tall window at manage.
+    bounds: Option<(i32, i32)>,
+    /// Whether the first configure was worked already: later bounds do not
+    /// clamp the initial size again.
+    bounds_used: bool,
+    /// What the compositor carries out (`wm_capabilities`, v5), if it said.
+    capabilities: Option<WmCapabilities>,
     /// The X size (border included) the bridge last configured the window
     /// to for a configure of the compositor's, and that request's sequence
     /// number, until the X server's ConfigureNotify for it (or a later one)
@@ -4207,7 +4229,7 @@ impl State {
     ) -> wmstate::Features {
         let motif = self.motif_hints(w);
         let ((minw, minh), (maxw, maxh)) = size_limits(&self.normal_hints(w));
-        wmstate::features(
+        let mut f = wmstate::features(
             &motif,
             (minw, minh),
             (maxw, maxh),
@@ -4215,7 +4237,16 @@ impl State {
             kind,
             skip_taskbar,
             fullscreen,
-        )
+        );
+        // xdg-shell v5: the compositor says which actions it carries out. A
+        // request it does not support is ignored, so its button and allowed
+        // action are not shown either.
+        if let Some(c) = self.windows.get(&w).and_then(|s| s.capabilities) {
+            f.maximize &= c.maximize;
+            f.fullscreen &= c.fullscreen;
+            f.minimize &= c.minimize;
+        }
+        f
     }
 
     /// mutter's features for shown toplevel `w`.
@@ -5510,6 +5541,9 @@ impl State {
             fullscreen_due: Vec::new(),
             first_size: false,
             own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
+            bounds: None,
+            bounds_used: false,
+            capabilities: None,
             resized: None,
             state_sizes: StateSizes::default(),
             p1_grouped: grouped,
@@ -6234,6 +6268,9 @@ impl State {
                 fullscreen_due: Vec::new(),
                 first_size: false,
                 own_size: None,
+                bounds: None,
+                bounds_used: false,
+                capabilities: None,
                 resized: None,
                 state_sizes: StateSizes::default(),
                 p1_grouped: false,
@@ -6453,6 +6490,9 @@ impl State {
                 fullscreen_due: Vec::new(),
                 first_size: false,
                 own_size: None,
+                bounds: None,
+                bounds_used: false,
+                capabilities: None,
                 resized: None,
                 state_sizes: StateSizes::default(),
                 p1_grouped: false,
@@ -7190,6 +7230,40 @@ impl State {
         for w in dirty {
             self.paint(w);
         }
+    }
+
+    /// The first size of a shown toplevel whose first configure asks for
+    /// none (`size` is 0x0): its frame's window geometry cut to the
+    /// compositor's `configure_bounds`, as GNOME's own Xwayland clamps an
+    /// over-tall window at manage. A window already inside the bounds keeps
+    /// its size, and a compositor older than v4 (or one that sent none)
+    /// leaves it entirely alone. The bounds are used once; a later configure
+    /// is the compositor's.
+    fn first_bounds_size(&mut self, w: Window, size: (i32, i32)) -> (i32, i32) {
+        let scale = self.scale();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return size;
+        };
+        if s.bounds_used || !matches!(s.role, Role::Toplevel(_)) {
+            return size;
+        }
+        s.bounds_used = true;
+        // an override-redirect toplevel is unmanaged on GNOME's own
+        // Xwayland: mutter never sizes it
+        if s.or_toplevel || size != (0, 0) {
+            return size;
+        }
+        let Some((bw, bh)) = s.bounds else {
+            return size;
+        };
+        if bw <= 0 || bh <= 0 {
+            return size;
+        }
+        let bounds = winsync::Space::new(scale).configure_size(bw, bh);
+        let current = frame_x(s.frame, scale).window_size(s.x_size());
+        let (cw, ch) = (i32::from(current.0), i32::from(current.1));
+        let (nw, nh) = (cw.min(bounds.0).max(0), ch.min(bounds.1).max(0));
+        if (nw, nh) == (cw, ch) { size } else { (nw, nh) }
     }
 
     /// The X size for one xdg_toplevel configure `c` of a shown toplevel:
@@ -11917,6 +11991,9 @@ impl State {
                 fullscreen_due: Vec::new(),
                 first_size: false,
                 own_size: None,
+                bounds: None,
+                bounds_used: false,
+                capabilities: None,
                 resized: None,
                 state_sizes: StateSizes::default(),
                 p1_grouped: false,
@@ -12397,6 +12474,34 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
     ) {
         match event {
             xdg_toplevel::Event::Close => state.close.push(*w),
+            xdg_toplevel::Event::ConfigureBounds { width, height } => {
+                // xdg-shell v4: the largest window geometry the compositor
+                // recommends (its monitor's work area). It comes before the
+                // first configure; the initial clamp uses it once.
+                if state.wm_base.as_ref().is_some_and(|wm| wm.version() >= 4)
+                    && let Some(s) = state.windows.get_mut(w)
+                    && !s.bounds_used
+                {
+                    s.bounds = (width > 0 && height > 0).then_some((width, height));
+                }
+            }
+            xdg_toplevel::Event::WmCapabilities { capabilities } => {
+                // xdg-shell v5: what the compositor carries out. Its buttons
+                // and _NET_WM_ALLOWED_ACTIONS follow.
+                if state.wm_base.as_ref().is_some_and(|wm| wm.version() >= 5) {
+                    let has = |c: xdg_toplevel::WmCapabilities| capabilities.contains(&(c as u8));
+                    let caps = WmCapabilities {
+                        window_menu: has(xdg_toplevel::WmCapabilities::WindowMenu),
+                        maximize: has(xdg_toplevel::WmCapabilities::Maximize),
+                        fullscreen: has(xdg_toplevel::WmCapabilities::Fullscreen),
+                        minimize: has(xdg_toplevel::WmCapabilities::Minimize),
+                    };
+                    if let Some(s) = state.windows.get_mut(w) {
+                        s.capabilities = Some(caps);
+                    }
+                    state.refresh_actions(*w);
+                }
+            }
             xdg_toplevel::Event::Configure {
                 width,
                 height,
@@ -12431,6 +12536,14 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                     (0, 0)
                 } else {
                     size
+                };
+                // the first configure (0x0) of an over-tall window: the
+                // size GNOME's own Xwayland gives it at manage is its
+                // geometry cut to the compositor's configure_bounds
+                let size = if *w == state.root {
+                    size
+                } else {
+                    state.first_bounds_size(*w, size)
                 };
                 if *w != state.root
                     && kind == Configure::Request

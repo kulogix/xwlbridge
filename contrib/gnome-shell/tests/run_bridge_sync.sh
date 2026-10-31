@@ -152,10 +152,23 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 # both at startup, the probe first: two quick EnableExtension calls race on this key, and disabling an
 # extension disables the ones enabled after it too
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
+rm -f /tmp/.X11-unix/X* 2>/dev/null
+ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
 # shellcheck disable=SC2086 # MONITORS is a word list
 gnome-shell --headless --wayland $MONITORS >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
+# GNOME's own Xwayland (R) appears after the shell starts; state compares configure_bounds with it
+RX=""
+for i in $(seq 100); do
+  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  [ -n "$RX" ] && { RX=:$RX; break; }
+  sleep 0.1
+done
+RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+if [ "$MODE" = state ] && { [ -z "$RX" ] || [ -z "$RXAUTH" ]; }; then
+  echo "run_bridge_sync.sh: GNOME's own Xwayland did not appear" >&2; exit 2
+fi
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 [ "$MODE" = off ] && export XWLBRIDGE_WINDOWS_EXTENSION=off
@@ -376,6 +389,28 @@ elif [ "$MODE" = state ]; then
     "$(supported -e _NET_WM_STATE_SKIP_TASKBAR)" 1
   check "_NET_SUPPORTED: _NET_WM_STATE_BELOW (the window extension carries it out)" \
     "$(supported -e _NET_WM_STATE_BELOW)" 1
+  # S9b: configure_bounds (xdg-shell v4) cuts an over-tall window's first size to the work area at manage, as
+  # GNOME's own Xwayland does. The same undecorated client is mapped on both displays; the first size X is told
+  # (not a later maximise configure) must be the same.
+  bounds_pair() { # $1 label, $2 width, $3 height
+    local label=$1 ww=$2 hh=$3 pb pr
+    env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" firstsize "boundsB$label" "$ww" "$hh" nodeco \
+      >"$OUT/bounds.b.$label" 2>&1 & pb=$!; PIDS="$PIDS $pb"
+    DISPLAY=$RX XAUTHORITY=$RXAUTH python3 "$HERE/bridge_sync_x.py" firstsize "boundsR$label" "$ww" "$hh" nodeco \
+      >"$OUT/bounds.r.$label" 2>&1 & pr=$!; PIDS="$PIDS $pr"
+    local i
+    for i in $(seq 50); do [ "$(wc -l <"$OUT/bounds.b.$label")" -ge 2 ] && \
+      [ "$(wc -l <"$OUT/bounds.r.$label")" -ge 2 ] && break; sleep 0.1; done
+    local bs rs
+    bs=$(sed -n '2p' "$OUT/bounds.b.$label")
+    rs=$(sed -n '2p' "$OUT/bounds.r.$label")
+    echo "over-tall ${ww}x${hh}: B first size $bs, R first size $rs"
+    check "over-tall ${ww}x${hh}: B's first size is R's" "$bs" "$rs"
+    kill "$pb" "$pr" 2>/dev/null; wait "$pb" "$pr" 2>/dev/null
+  }
+  bounds_pair one 1000 2000
+  bounds_pair two 1280 2000
+  bounds_pair three 3000 400
   cmd raise xlogo
   check "the desktop focuses xlogo: _NET_WM_STATE_FOCUSED on xlogo only" "$(focused)" "1 0"
   check "... as the desktop shows them focused" "$(desk01 xlogo appears) $(desk01 xeyes appears)" "1 0"
