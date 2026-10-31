@@ -1331,9 +1331,8 @@ mod tests {
         let write_end = Some(wr);
         let mut fed = 0;
         let mut destroyed = false;
-        let mut quiet = 0;
         let mut result = None;
-        let start = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(30);
         while result.is_none() {
             if let (false, Some(fd)) = (destroyed, write_end.as_ref()) {
                 feed(fd.as_raw_fd(), &value, &mut fed);
@@ -1361,23 +1360,16 @@ mod tests {
             }
             if !destroyed && requester.saw_incr && !requester.got.is_empty() {
                 peer.destroy_window(requestor).unwrap();
-                peer.flush().unwrap();
+                // The round trip proves the server applied the destruction and
+                // queued its DestroyNotify before the engine is expected to act
+                // on it. Whether the engine has read it is the real condition:
+                // wait for its result, not for a number of loop passes.
+                peer.sync().unwrap();
                 destroyed = true;
             }
-            if destroyed && result.is_none() {
-                quiet += 1;
-                if quiet >= 8 {
-                    // No DestroyNotify handled: a real deadline still ends it,
-                    // but as a timeout rather than as the requestor going away.
-                    result = engine
-                        .on_deadline(&engine_conn, now.get() + TIMEOUT + Duration::from_secs(1))
-                        .into_iter()
-                        .next();
-                }
-            }
             assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "write took too long"
+                Instant::now() < deadline,
+                "the engine did not see the destroyed requestor within 30 s"
             );
             std::thread::yield_now();
         }

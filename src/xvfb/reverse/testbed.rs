@@ -2740,7 +2740,7 @@ mod tests {
     #[cfg(feature = "gnome")]
     #[test]
     fn opacity_changes_within_a_frame_are_one_update_with_the_last_value() {
-        use crate::xvfb::winsync::Request;
+        use crate::xvfb::winsync::{FRAME_INTERVAL, Request};
         use std::time::{Duration, Instant};
 
         let mut bed = bed!(false, []);
@@ -2752,9 +2752,14 @@ mod tests {
         let atom = bed.atom(b"_NET_WM_WINDOW_OPACITY");
         let sync = bed.state.sync.as_mut().unwrap();
         sync.sent.clear();
-        // the 30 changes are in one frame: the last send was just now, so
-        // their first waits for the frame's pacing time
-        sync.opacity_sent_at.insert(w, Instant::now());
+        // The 30 changes are in one frame: the last send is paced to one
+        // frame later. Put that send far enough in the future that a loaded
+        // machine cannot turn the events past the due time under us; the test
+        // controls the frame boundary instead of sleeping and hoping the
+        // scheduler stayed inside it.
+        let sent_at = Instant::now() + Duration::from_secs(1);
+        let due = sent_at + FRAME_INTERVAL;
+        sync.opacity_sent_at.insert(w, sent_at);
         for i in 0..30u32 {
             let v = if i == 29 {
                 0xffff_fffe
@@ -2765,8 +2770,16 @@ mod tests {
                 .change_property32(PropMode::REPLACE, w, atom, AtomEnum::CARDINAL, &[v])
                 .unwrap();
         }
+        // Both round trips prove the server applied the writes and the bridge
+        // has the PropertyNotify events before the frame's due time is checked.
         bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
         bed.turn();
+        assert!(
+            Instant::now() < due,
+            "turning the events took past the frame's pacing time"
+        );
+        bed.state.sync_poll();
         assert!(
             !bed.state
                 .sync
@@ -2777,7 +2790,9 @@ mod tests {
                 .any(|r| matches!(r, Request::SetOpacity { .. })),
             "nothing goes before the frame's pacing time"
         );
-        std::thread::sleep(Duration::from_millis(20));
+        while Instant::now() < due {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         bed.state.sync_poll();
         let ops: Vec<u8> = bed
             .state
@@ -10704,26 +10719,39 @@ mod tests {
         settle_serving(&mut bed, &mut serve);
         let (r, wr) = pipe();
         let name = std::fs::read_link(format!("/proc/self/fd/{}", r.as_raw_fd())).unwrap();
-        assert_eq!(
-            pipe_fds(&name),
-            vec![r.as_raw_fd() as u32, wr.as_raw_fd() as u32]
-        );
+        let mut fds = pipe_fds(&name);
+        fds.sort_unstable();
+        let mut want = vec![r.as_raw_fd() as u32, wr.as_raw_fd() as u32];
+        want.sort_unstable();
+        assert_eq!(fds, want);
+        // Keep one descriptor on this pipe until after the check: otherwise
+        // the kernel could reuse the pipe's inode for another test's pipe and
+        // /proc/self/fd would attribute that test's descriptors to this drag.
+        let keeper = r.try_clone().unwrap();
+        let keeper_fd = keeper.as_raw_fd() as u32;
         bed.mutter
             .source_send(source, "text/uri-list", wr.as_raw_fd());
         drop(wr);
         assert_eq!(read_transfer(&mut bed, &mut serve, r), payload);
         bed.mutter.source_finished(source);
         settle_serving(&mut bed, &mut serve);
-        drop(serve);
 
-        let mut left = pipe_fds(&name);
-        for _ in 0..100 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let mut left = pipe_fds(&name);
+            left.retain(|fd| *fd != keeper_fd);
             if left.is_empty() {
-                return;
+                break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            left = pipe_fds(&name);
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the drag's fds {left:?} are still open"
+            );
+            // The close can be queued behind more X or Wayland work.
+            settle_serving(&mut bed, &mut serve);
+            std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(left.is_empty(), "the drag's fds {left:?} are still open");
+        drop(serve);
+        drop(keeper);
     }
 }
