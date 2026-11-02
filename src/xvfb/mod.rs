@@ -699,8 +699,9 @@ impl Drop for Engine {
         let _ = self.child.wait();
         if let Some(h) = &self.host {
             let (commits, frames, configures) = h.resizer().stats();
+            let cursor_frames = h.resizer().cursor_frames();
             crate::vlog!(
-                "xwayland: its compositor saw {commits} commits, answered {frames} frame callbacks, sent {configures} configures"
+                "xwayland: its compositor saw {commits} commits, answered {frames} frame callbacks (and {cursor_frames} on the cursor), sent {configures} configures"
             );
         }
         // the directory goes after this, with `_dir`, and the compositor with `host`
@@ -5169,6 +5170,8 @@ mod tests {
         pub(super) display: String,
         /// -engine xwayland's private compositor, the rootful Xwayland's.
         _host: Option<super::wlhost::Host>,
+        /// The registry name of its seat's wl_seat, when it was made with one.
+        seat: Option<u32>,
         /// Xvnc's RFB socket's directory.
         _dir: Option<super::PrivateDir>,
     }
@@ -5183,6 +5186,20 @@ mod tests {
         /// socket, or a rootful Xwayland on the bridge's private compositor.
         /// None where that server is not installed.
         pub(super) fn start_engine(engine: crate::config::EngineType) -> Option<TestXvfb> {
+            Self::spawn(engine, None)
+        }
+
+        /// A rootful Xwayland as [`TestXvfb::start_engine`] starts it, on a
+        /// compositor whose seat was made with `caps` before Xwayland
+        /// started (as the input router will), with the wl_seat global's
+        /// registry name. None where Xwayland is not installed.
+        pub(super) fn start_xwayland_with_seat(caps: u32) -> Option<(TestXvfb, u32)> {
+            let x = Self::spawn(crate::config::EngineType::Xwayland, Some(caps))?;
+            let name = x.seat.expect("the compositor made the seat");
+            Some((x, name))
+        }
+
+        fn spawn(engine: crate::config::EngineType, seat_caps: Option<u32>) -> Option<TestXvfb> {
             raise_fd_limit();
             use crate::config::EngineType;
             use std::io::BufRead;
@@ -5196,7 +5213,7 @@ mod tests {
                 let _ =
                     std::fs::set_permissions(socket_dir, std::fs::Permissions::from_mode(0o1777));
             }
-            let (mut host, mut dir, mut wl_sock) = (None, None, None);
+            let (mut host, mut dir, mut wl_sock, mut seat) = (None, None, None, None);
             let mut cmd = match engine {
                 EngineType::Xvnc => {
                     let d = super::PrivateDir(
@@ -5213,6 +5230,9 @@ mod tests {
                 }
                 EngineType::Xwayland => {
                     let (h, sock) = super::wlhost::Host::start(640, 480).ok()?;
+                    if let Some(caps) = seat_caps {
+                        seat = Some(h.seat().create_seat(caps)?);
+                    }
                     let mut c = std::process::Command::new("Xwayland");
                     c.args(["-geometry", "640x480", "-shm"])
                         .env("WAYLAND_SOCKET", sock.as_raw_fd().to_string())
@@ -5259,6 +5279,7 @@ mod tests {
                 child,
                 display: String::new(),
                 _host: host,
+                seat,
                 _dir: dir,
             };
             let out = x.child.stdout.take().expect("the X server's stdout");
