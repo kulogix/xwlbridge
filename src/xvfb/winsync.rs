@@ -1869,6 +1869,15 @@ pub enum Request {
         xid: Xid,
         granted: bool,
     },
+    /// Whether showing the desktop hides the window on GNOME's own Xwayland
+    /// (`wmstate::show_desktop_hides`; an override-redirect window never), so
+    /// the desktop hides it too although its skip-taskbar keeps mutter from
+    /// doing so, when the extension has `show-desktop-hides` (E9b). Told at
+    /// map, on a change, and again when the extension comes back.
+    SetShowDesktopHides {
+        xid: Xid,
+        hides: bool,
+    },
     Activate {
         xid: Xid,
         timestamp: u32,
@@ -1961,6 +1970,7 @@ impl Request {
             Request::SetOpacity { .. } => "SetOpacity",
             Request::SetNoFocus { .. } => "SetNoFocus",
             Request::SetShortcutsInhibitGrant { .. } => "SetShortcutsInhibitGrant",
+            Request::SetShowDesktopHides { .. } => "SetShowDesktopHides",
             Request::Activate { .. } => "Activate",
             Request::Focus { .. } => "Focus",
             Request::Raise { .. } => "Raise",
@@ -1993,6 +2003,7 @@ impl Request {
             | Request::SetOpacity { xid, .. }
             | Request::SetNoFocus { xid, .. }
             | Request::SetShortcutsInhibitGrant { xid, .. }
+            | Request::SetShowDesktopHides { xid, .. }
             | Request::Activate { xid, .. }
             | Request::Focus { xid, .. }
             | Request::Raise { xid }
@@ -2172,7 +2183,7 @@ pub mod bus {
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`, `restore_rect`,
 ///   `minimized`, `workspace` i: -1 for all workspaces),
-///   `SetNoFocus(s tag, b on)`,
+///   `SetNoFocus(s tag, b on)`, `SetShowDesktopHides(s tag, b hides)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
 ///   `SetAbove(s tag, b)`, `SetBelow(s tag, b)`, `SetDemandsAttention(s tag, b)`,
@@ -2736,6 +2747,9 @@ pub mod bus {
                 Request::SetShortcutsInhibitGrant { xid, granted } => proxy
                     .call(method, &(t(xid), granted))
                     .map(|_: ()| Some(Event::ShortcutsGrant { xid, granted })),
+                Request::SetShowDesktopHides { xid, hides } => {
+                    proxy.call(method, &(t(xid), hides)).map(none)
+                }
                 Request::Raise { xid } | Request::Lower { xid } => {
                     proxy.call(method, &(t(xid),)).map(none)
                 }
@@ -5183,6 +5197,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
   <arg type="i" direction="in"/></method>
  <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
  <method name="SetNoFocus"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
+ <method name="SetShowDesktopHides"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Focus"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
  <method name="Raise"><arg type="s" direction="in"/></method>
@@ -5277,6 +5292,11 @@ const windows = {
     },
     SetNoFocusAsync([tag, on], inv) {
         calls.push(`SetNoFocus ${tag} ${on}`);
+        if (mine(tag, inv))
+            inv.return_value(null);
+    },
+    SetShowDesktopHidesAsync([tag, hides], inv) {
+        calls.push(`SetShowDesktopHides ${tag} ${hides}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },
@@ -5750,6 +5770,10 @@ new GLib.MainLoop(null, false).run();
                 xid: mine,
                 on: true,
             },
+            Request::SetShowDesktopHides {
+                xid: mine,
+                hides: true,
+            },
             Request::SetSkipTaskbar {
                 xid: mine,
                 on: true,
@@ -5824,6 +5848,7 @@ new GLib.MainLoop(null, false).run();
                 format!("SetInitialState {t} false,false,user_time=0,no_input=false"),
                 format!("SetInitialState {t} false,false,restore=200,150 400x300,minimized=true"),
                 format!("SetNoFocus {t} true"),
+                format!("SetShowDesktopHides {t} true"),
                 format!("SetSkipTaskbar {t} true"),
                 format!("Activate {t} 1234"),
                 format!("SetAbove {t} true"),

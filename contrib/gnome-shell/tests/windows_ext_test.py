@@ -483,6 +483,8 @@ def main():
     ws = ext.call('GetWorkspaces')[0]
     check('GetWorkspaces() carries the show-desktop flag, unset (E9)', len(ws) == 3 and ws[2] is False, ws)
     check('Features() lists shortcuts-inhibit (I3)', 'shortcuts-inhibit' in feats, feats)
+    # E9b: SetShowDesktopHides, carried out with Meta.Window.inhibit_mapped (mutter 50.1)
+    check('Features() lists show-desktop-hides (E9b)', 'show-desktop-hides' in feats, feats)
 
     only = None
     if '--only' in sys.argv:
@@ -783,6 +785,8 @@ def main():
     ext.signals.clear()
     out = other_process('--call', 'SetNoFocus', tag_a, 'True')
     check('SetNoFocus for another process\'s window -> NoSuchWindow', 'NoSuchWindow' in out, out)
+    out = other_process('--call', 'SetShowDesktopHides', tag_a, 'True')
+    check('SetShowDesktopHides for another process\'s window -> NoSuchWindow (E9b)', 'NoSuchWindow' in out, out)
     # the activation may still have a configure on the way: drain it before destroying the surface
     pump(wl, 1)
     fn.destroy()
@@ -1139,7 +1143,7 @@ def helper_call(method, *args):
         params = GLib.Variant('(siiiiu)', (args[0], 0, 0, 100, 100, 0))
     elif method in ('Activate', 'Focus', 'RaiseIf'):
         params = GLib.Variant('(su)', (args[0], int(args[1])))
-    elif method == 'SetNoFocus':
+    elif method in ('SetNoFocus', 'SetShowDesktopHides'):
         params = GLib.Variant('(sb)', (args[0], args[1].lower() == 'true'))
     elif method == 'SetShortcutsInhibitGrant':
         params = GLib.Variant('(sb)', (args[0], args[1].lower() == 'true'))

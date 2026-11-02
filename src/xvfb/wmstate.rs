@@ -129,6 +129,25 @@ pub fn skip_hints(
     (hint_taskbar || always || dialog, hint_pager || always)
 }
 
+/// Whether showing the desktop hides a managed X window of type `kind` on
+/// GNOME's own Xwayland, whose transient ancestors (parent first) have the
+/// types `ancestors` (E9b). mutter leaves a desktop component shown
+/// (`is_desktop_or_dock_foreach`, core/window.c: a DESKTOP, a DOCK, or a
+/// window hidden from the window list, which nothing does for an X window),
+/// and it asks the window itself only when it has no transient parent:
+/// `meta_window_showing_on_its_workspace` and `maybe_leave_show_desktop_mode`
+/// ask the window, then `meta_window_foreach_ancestor` overwrites that answer
+/// with the ancestors' walk (stopping at the first component). So a dialog
+/// of a dock stays, and a dock with a transient parent that is no dock hides.
+pub fn show_desktop_hides(kind: Type, ancestors: &[Type]) -> bool {
+    let component = |k: &Type| matches!(k, Type::Desktop | Type::Dock);
+    if ancestors.is_empty() {
+        !component(&kind)
+    } else {
+        !ancestors.iter().any(component)
+    }
+}
+
 /// What a window may be asked to do: mutter's `recalc_features` for an X
 /// window (`core/window.c`, applied by `set_allowed_actions_hint`,
 /// `x11/window-x11.c`). The window manager's own buttons and the client
@@ -1474,6 +1493,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn show_desktop_hides_all_but_desktop_components_asked_as_mutter_asks() {
+        // E9b, core/window.c (mutter 50.1): is_desktop_or_dock_foreach on the
+        // window, then meta_window_foreach_ancestor over its transient
+        // parents, which overwrites the window's own answer (it stops at the
+        // first component). Skip-taskbar plays no part for an X window.
+        const ALL: &[Type] = &[
+            Type::Normal,
+            Type::Desktop,
+            Type::Dock,
+            Type::Dialog,
+            Type::ModalDialog,
+            Type::Toolbar,
+            Type::Menu,
+            Type::Utility,
+            Type::Splashscreen,
+        ];
+        let component = |k: Type| matches!(k, Type::Desktop | Type::Dock);
+        for &kind in ALL {
+            // no transient parent: the window's own type
+            assert_eq!(show_desktop_hides(kind, &[]), !component(kind), "{kind:?}");
+            for &parent in ALL {
+                // a parent: its type, not the window's
+                assert_eq!(
+                    show_desktop_hides(kind, &[parent]),
+                    !component(parent),
+                    "{kind:?} of a {parent:?}"
+                );
+                // a component anywhere up the chain keeps it
+                for &grand in ALL {
+                    assert_eq!(
+                        show_desktop_hides(kind, &[parent, grand]),
+                        !(component(parent) || component(grand)),
+                        "{kind:?} of a {parent:?} of a {grand:?}"
+                    );
+                }
+            }
+        }
+        // the cases by name: a palette, a splash screen and a skip-taskbar
+        // window hide; a panel and its settings dialog stay; a dock that is a
+        // transient of a plain window hides with it
+        assert!(show_desktop_hides(Type::Utility, &[]));
+        assert!(show_desktop_hides(Type::Splashscreen, &[]));
+        assert!(show_desktop_hides(Type::Normal, &[]));
+        assert!(!show_desktop_hides(Type::Dock, &[]));
+        assert!(!show_desktop_hides(Type::Dialog, &[Type::Dock]));
+        assert!(show_desktop_hides(Type::Dock, &[Type::Normal]));
     }
 
     /// The action atoms `features` allows, written out independently of

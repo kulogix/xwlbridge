@@ -4061,6 +4061,242 @@ pub(super) mod tests {
         );
     }
 
+    /// The `SetShowDesktopHides` the bridge sent, in order.
+    #[cfg(feature = "gnome")]
+    fn desktop_hides_sent(bed: &Bed) -> Vec<(Window, bool)> {
+        use crate::xvfb::winsync::Request;
+        bed.state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter_map(|r| match *r {
+                Request::SetShowDesktopHides { xid, hides } => Some((xid, hides)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[cfg(feature = "gnome")]
+    fn transient_for(bed: &Bed, w: Window, parent: Window) {
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[parent],
+            )
+            .unwrap();
+    }
+
+    /// E9b: at map the window extension is told whether showing the desktop
+    /// hides the window on GNOME's own Xwayland: every managed window but a
+    /// desktop component (DESKTOP or DOCK), asked of its transient ancestors
+    /// when it has any, of itself when not (mutter 50.1 core/window.c,
+    /// is_desktop_or_dock_foreach then meta_window_foreach_ancestor), whatever
+    /// its skip-taskbar; only with `show-desktop-hides`.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn show_desktop_hides_is_told_at_map_for_what_gnomes_own_xwayland_hides() {
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &[
+                "initial-state",
+                "window-type",
+                "skip-taskbar",
+                "show-desktop-hides",
+            ],
+        );
+        bed.state.announce_wm().unwrap();
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let main = bed.window((20, 20, 200, 150), false, &[]);
+        let conky = bed.window((240, 20, 100, 100), false, &[skip]);
+        bed.settle();
+        let typed = |bed: &mut Bed, kind: &[u8], parent: Option<Window>| {
+            let w = unmapped_window(bed, (20, 200, 100, 60));
+            set_window_type(bed, w, &[kind]);
+            if let Some(p) = parent {
+                transient_for(bed, w, p);
+            }
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            w
+        };
+        let splash = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_SPLASH", None);
+        let palette = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_UTILITY", Some(main));
+        let dialog = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_DIALOG", Some(conky));
+        let dock = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_DOCK", None);
+        let settings = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_DIALOG", Some(dock));
+        let docked = typed(&mut bed, b"_NET_WM_WINDOW_TYPE_DOCK", Some(main));
+        assert_eq!(
+            desktop_hides_sent(&bed),
+            [
+                (main, true),
+                (conky, true),
+                (splash, true),
+                (palette, true),
+                (dialog, true),
+                (dock, false),
+                (settings, false),
+                (docked, true),
+            ],
+            "a skip-taskbar window, a splash, a palette and a dialog of a skip-taskbar window hide; a \
+             dock and its dialog stay; a dock that is a plain window's transient hides"
+        );
+
+        // an extension without the feature is not told
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "skip-taskbar"]);
+        bed.state.announce_wm().unwrap();
+        bed.window((240, 20, 100, 100), false, &[skip]);
+        bed.settle();
+        assert_eq!(
+            desktop_hides_sent(&bed),
+            [],
+            "no show-desktop-hides: nothing"
+        );
+    }
+
+    /// E9b: a new transient parent (or type) is a new answer, told; one that
+    /// does not change it tells nothing.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_new_transient_parent_tells_what_showing_the_desktop_now_does() {
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &[
+                "initial-state",
+                "window-type",
+                "skip-taskbar",
+                "show-desktop-hides",
+            ],
+        );
+        bed.state.announce_wm().unwrap();
+        let main = bed.window((20, 20, 200, 150), false, &[]);
+        let dock = unmapped_window(&bed, (20, 400, 200, 40));
+        set_window_type(&bed, dock, &[b"_NET_WM_WINDOW_TYPE_DOCK"]);
+        bed.client.map_window(dock).unwrap();
+        let dialog = unmapped_window(&bed, (40, 40, 100, 60));
+        set_window_type(&bed, dialog, &[b"_NET_WM_WINDOW_TYPE_DIALOG"]);
+        transient_for(&bed, dialog, main);
+        bed.client.map_window(dialog).unwrap();
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        transient_for(&bed, dialog, dock);
+        bed.settle();
+        assert_eq!(
+            desktop_hides_sent(&bed),
+            [(dialog, false)],
+            "a dock's dialog now"
+        );
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        set_window_type(&bed, dialog, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.settle();
+        assert_eq!(desktop_hides_sent(&bed), [], "still a dock's transient");
+    }
+
+    /// E9b: an extension that comes back (the lock screen) knows neither the
+    /// window-list exemptions mutter keeps on the windows nor what showing
+    /// the desktop hides: both are told again.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_extension_back_is_told_skip_taskbar_and_show_desktop_hides_again() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(
+            &mut bed,
+            &["initial-state", "skip-taskbar", "show-desktop-hides"],
+        );
+        bed.state.announce_wm().unwrap();
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let main = bed.window((20, 20, 200, 150), false, &[]);
+        let conky = bed.window((240, 20, 100, 100), false, &[skip]);
+        bed.settle();
+        bed.state.sync_available(false);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_available(true);
+        bed.settle();
+        let sent = &bed.state.sync.as_ref().unwrap().sent;
+        for r in [
+            Request::SetSkipTaskbar {
+                xid: conky,
+                on: true,
+            },
+            Request::SetSkipTaskbar {
+                xid: main,
+                on: false,
+            },
+            Request::SetShowDesktopHides {
+                xid: conky,
+                hides: true,
+            },
+            Request::SetShowDesktopHides {
+                xid: main,
+                hides: true,
+            },
+        ] {
+            assert!(sent.contains(&r), "{r:?} told again: {sent:?}");
+        }
+    }
+
+    /// E9b: an override-redirect toplevel is never hidden by showing the
+    /// desktop (mutter recalculates managed windows only), and it is on every
+    /// workspace from its map: with the extension's workspace key it is asked
+    /// with the initial state, which waits for the window, not with a `Stick`
+    /// that reaches an extension that does not know the window yet.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_stays_with_the_desktop_on_every_workspace() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        let mut features = OR_FEATURES.to_vec();
+        features.extend(["sticky", "show-desktop-hides"]);
+        sync_features(&mut bed, &features);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        assert!(bed.state.windows[&w].or_toplevel);
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [
+                Request::SetInitialPosition {
+                    xid: w,
+                    x: 400,
+                    y: 30,
+                },
+                Request::SetInitialState {
+                    xid: w,
+                    workspace: Some(-1),
+                    above: true,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: Some(true),
+                    user_time: None,
+                    no_input: Some(true),
+                    restore_rect: None,
+                    minimized: None,
+                },
+                Request::SetShowDesktopHides {
+                    xid: w,
+                    hides: false,
+                },
+            ],
+            "on every workspace with the initial state (no Stick), and left by show desktop"
+        );
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn a_utility_window_skips_the_taskbar_without_a_hint() {

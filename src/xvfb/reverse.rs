@@ -2570,6 +2570,10 @@ struct Shown {
     /// told, and what `_NET_WM_STATE` says.
     skip_taskbar: bool,
     skip_pager: bool,
+    /// Whether showing the desktop hides it on GNOME's own Xwayland, as the
+    /// window extension was last told (`SetShowDesktopHides`, E9b); `None`:
+    /// not told (no feature, or the extension came back and is told again).
+    desktop_hides: Option<bool>,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
     /// `_NET_WM_ALLOWED_ACTIONS` as last written (`publish_allowed_actions`).
@@ -6059,6 +6063,7 @@ impl State {
             kind,
             skip_taskbar,
             skip_pager,
+            desktop_hides: None,
             property: wmstate::Property::default(),
             allowed: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
@@ -6124,6 +6129,7 @@ impl State {
         }
         self.p1_shown(w);
         self.sync_flags(w);
+        self.sync_desktop_hides(w);
         // the property is the window manager's from the map on: written now
         // (over the client's pre-map atoms) even when sync_flags had nothing
         // to tell
@@ -6244,9 +6250,85 @@ impl State {
             }
             self.publish_state(w);
         }
+        // a new type or parent may change what showing the desktop does to it
+        // and to its transients
+        self.sync_desktop_hides_all();
         // the type's features (and a skip-taskbar change) may take buttons
         // and allowed actions away even when the effective skips did not move
         self.refresh_actions(w);
+    }
+
+    /// The types of `w`'s transient ancestors, parent first, as mutter on
+    /// GNOME's own Xwayland walks them (`meta_window_foreach_ancestor`):
+    /// each `WM_TRANSIENT_FOR` that names a window the bridge shows as a
+    /// managed toplevel (mutter's `transient_for` is a managed window: the
+    /// root, an override-redirect or an unknown window is none).
+    fn x_ancestor_kinds(&self, w: Window) -> Vec<wmstate::Type> {
+        let mut out = Vec::new();
+        let mut seen = vec![w];
+        let mut at = w;
+        while let Some(p) = self.transient_for(at) {
+            if seen.contains(&p) || out.len() >= 32 {
+                break;
+            }
+            let Some(s) = self.windows.get(&p) else {
+                break;
+            };
+            if !matches!(s.role, Role::Toplevel(_)) || s.or_toplevel {
+                break;
+            }
+            out.push(s.kind);
+            seen.push(p);
+            at = p;
+        }
+        out
+    }
+
+    /// E9b: tells the window extension whether showing the desktop hides
+    /// shown toplevel `w` on GNOME's own Xwayland (`SetShowDesktopHides`),
+    /// when that changed since the last telling: unless mutter counts it as
+    /// a desktop component there (`wmstate::show_desktop_hides`, from its
+    /// type and its X ancestors'); never an override-redirect window, which
+    /// show desktop leaves alone (`queue_windows_showing` recalculates
+    /// managed windows only, `META_LIST_DEFAULT`). The extension then keeps
+    /// such a window hidden with the desktop although its skip-taskbar makes
+    /// it a desktop component for mutter here.
+    fn sync_desktop_hides(&mut self, w: Window) {
+        if !self.state_synced_toplevel(w)
+            || !self
+                .sync
+                .as_ref()
+                .is_some_and(|s| s.has("show-desktop-hides"))
+        {
+            return;
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        let (or_toplevel, kind, told) = (s.or_toplevel, s.kind, s.desktop_hides);
+        let hides = !or_toplevel && wmstate::show_desktop_hides(kind, &self.x_ancestor_kinds(w));
+        if told == Some(hides) {
+            return;
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::SetShowDesktopHides { xid: w, hides });
+        }
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.desktop_hides = Some(hides);
+        }
+    }
+
+    /// `sync_desktop_hides` for every shown toplevel.
+    fn sync_desktop_hides_all(&mut self) {
+        let tops: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
+            .map(|(w, _)| *w)
+            .collect();
+        for w in tops {
+            self.sync_desktop_hides(w);
+        }
     }
 
     /// P1: whether `w` may be a main window: NORMAL or untyped, with no
@@ -6791,6 +6873,7 @@ impl State {
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,
+                desktop_hides: None,
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -6864,19 +6947,26 @@ impl State {
         let auto_empty = kind == "tooltip" || kind == "notification";
         let declared = self.declared_kind(w);
         let type_ = declared.map_or(0, wmstate::initial_type);
-        let (has_state, has_type, has_skip, has_focus, has_stick, has_unconstrained) = self
-            .sync
-            .as_ref()
-            .map_or((false, false, false, false, false, false), |s| {
-                (
-                    s.has("initial-state"),
-                    s.has("window-type"),
-                    s.has("skip-taskbar"),
-                    s.has("map-focus"),
-                    s.has("stick"),
-                    s.has("or-unconstrained"),
-                )
-            });
+        let (has_state, has_type, has_skip, has_focus, has_stick, has_unconstrained, has_workspace) =
+            self.sync
+                .as_ref()
+                .map_or((false, false, false, false, false, false, false), |s| {
+                    (
+                        s.has("initial-state"),
+                        s.has("window-type"),
+                        s.has("skip-taskbar"),
+                        s.has("map-focus"),
+                        s.has("stick"),
+                        s.has("or-unconstrained"),
+                        s.has("workspace-requests") || s.has("sticky"),
+                    )
+                });
+        // on every workspace, as an override-redirect window is part of none
+        // on GNOME's own Xwayland: asked with the initial state where the
+        // extension has its workspace key, which waits for the window (a
+        // `Stick` sent now reaches an extension that does not know the window
+        // yet: NoSuchWindow); else `Stick`, as before
+        let sticky_at_map = has_state && has_workspace;
         let compositor = self.compositor.clone().expect("checked at start");
         let wm_base = self.wm_base.clone().expect("checked at start");
         let surface = self.surfaces.create(&compositor, qh, w);
@@ -6933,7 +7023,7 @@ impl State {
             if has_state {
                 sync.tell(Request::SetInitialState {
                     xid: w,
-                    workspace: None,
+                    workspace: sticky_at_map.then_some(-1),
                     above: true,
                     attention: false,
                     type_: if has_type { type_ } else { 0 },
@@ -6944,7 +7034,7 @@ impl State {
                     minimized: None,
                 });
             }
-            if has_stick {
+            if has_stick && !sticky_at_map {
                 sync.tell(Request::Stick { xid: w, on: true });
             }
         }
@@ -7018,6 +7108,7 @@ impl State {
                 kind: declared.unwrap_or(wmstate::Type::Normal),
                 skip_taskbar: true,
                 skip_pager: true,
+                desktop_hides: None,
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
@@ -7068,6 +7159,7 @@ impl State {
         }
         self.refresh_input_region(w, qh);
         self.resolve_pending_keyboard_grabs();
+        self.sync_desktop_hides(w);
         crate::log!(
             "-showwindows: showing {w:#x} (override-redirect {kind}) as a borderless toplevel at {x},{y} {width}x{height}"
         );
@@ -11858,6 +11950,22 @@ impl State {
                 self.opacity_now(w);
             }
         }
+        // E9b: a new extension knows neither which windows the bridge hid
+        // from the window list (mutter keeps that on the window, and a window
+        // shown while the extension was away was never told) nor which ones
+        // showing the desktop hides: both are told again
+        let has_skip = self.sync.as_ref().is_some_and(|s| s.has("skip-taskbar"));
+        for &w in &tops {
+            let Some(s) = self.windows.get_mut(&w) else {
+                continue;
+            };
+            s.desktop_hides = None;
+            let on = s.skip_taskbar;
+            if has_skip && let Some(sync) = self.sync.as_mut() {
+                sync.tell(Request::SetSkipTaskbar { xid: w, on });
+            }
+        }
+        self.sync_desktop_hides_all();
         // the desktop's report of every window it has (`desktop_snapshot`),
         // after the tellings (one thread sends them in order, so it says
         // what they did): the extension reported each window when it was
@@ -12991,6 +13099,7 @@ impl State {
                 kind: wmstate::Type::Normal,
                 skip_taskbar: false,
                 skip_pager: false,
+                desktop_hides: None,
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
