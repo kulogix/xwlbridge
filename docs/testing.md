@@ -160,6 +160,17 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   across an unmap, then `XGrabKeyboard`. mutter's system list, deny rules, `*` and `?` and the user's
   `xwayland-grab-access-rules`, changed live with `gsettings` between cases, must give the bridge mutter's verdict (147
   checks). `screen` runs it under `-showscreen`. The bridge acts on no grab here.
+- `run_grabs.sh BRIDGE [xvnc|xvfb]`: X clients' grabs on the bridge against GNOME's own Xwayland in the same
+  session. A mapped, focused client asks for `GrabPointer` (both `owner_events`), `GrabKeyboard`, `XIGrabDevice` on
+  the core master pointer and keyboard and on its own `XIGetClientPointer` device and its paired master keyboard,
+  then arms a passive `GrabButton` and gets a real click from `ct_input.py`; a client that maps no window and one
+  that maps only an override-redirect window ask for `GrabPointer` and `XIGrabDevice` of their ClientPointer and
+  wait for a real click on a helper X window, and the override-redirect one grabs the keyboard and waits for a
+  real key; a GTK 3 menu is opened with a real click, must hold the GTK toplevel's ClientPointer and close on an
+  outside click. Both displays' outputs are printed. The known differences are asserted as such: on the bridge an
+  X client's `XIGrabDevice` of device 2 and the unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where
+  Xwayland grants them (0), and the override-redirect client's keyboard grab gets no real key (the focused helper
+  window does); toolkit grabs from a client with a shown window match Xwayland (28 checks).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

@@ -6232,6 +6232,247 @@ mod agent_restart_tests {
         assert_eq!(created(), vec![base(&next)]);
         assert_eq!(core_focus(&next), s);
     }
+
+    /// A display client's XTest moves the core pointer while the agent holds
+    /// it: the agent grabs the master, not its slaves (an XI2 grab floats a
+    /// slave, which would leave the core pointer at the screen centre).
+    #[test]
+    fn a_display_client_moves_the_core_pointer_while_the_bridge_holds_it() {
+        use super::Agent;
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        use x11rb::protocol::xtest;
+        use x11rb::wrapper::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let bridge = xvfb.connect();
+        bridge
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let root = bridge.setup().roots[0].root;
+        Agent::setup_reverse(&bridge, root).unwrap();
+        // this connection maps nothing, so its ClientPointer stays the core
+        // pointer (device 2)
+        let client = xvfb.connect();
+        xtest::fake_input(&client, super::MOTION_NOTIFY, 0, 0, root, 123, 77, 0)
+            .unwrap()
+            .check()
+            .unwrap();
+        client.sync().unwrap();
+        let p = client.query_pointer(root).unwrap().reply().unwrap();
+        assert_eq!(
+            (p.root_x, p.root_y),
+            (123, 77),
+            "the core pointer did not follow the display client's XTest motion"
+        );
+    }
+
+    /// A window mapped under the parked core pointer gets no crossing events
+    /// from it: device 2 is grabbed by the agent, so its XI_Enter/XI_Motion go
+    /// to the grab, not to the window (a free master would give the window a
+    /// phantom XI_Enter with deviceid 2, and a core EnterNotify, at map).
+    #[test]
+    fn a_window_under_the_parked_core_pointer_gets_no_crossing_events_from_it() {
+        use super::{Agent, CORE_POINTER, CreateWindowAux, Event, EventMask, WindowClass, xinput};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let bridge = xvfb.connect();
+        bridge
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let root = bridge.setup().roots[0].root;
+        let (devs, _kfocus) = Agent::setup_reverse(&bridge, root).unwrap();
+        // the reverse master's pointer away from where the window will be
+        bridge
+            .xinput_xi_warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 0, 0, devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        // a client that maps nothing reads the core pointer's position
+        let query = xvfb.connect();
+        let p = query.query_pointer(root).unwrap().reply().unwrap();
+        let (cx, cy) = (i32::from(p.root_x), i32::from(p.root_y));
+        let client = xvfb.connect();
+        client
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let w = client.generate_id().unwrap();
+        client
+            .create_window(
+                0,
+                w,
+                root,
+                i16::try_from(cx - 100).unwrap(),
+                i16::try_from(cy - 100).unwrap(),
+                200,
+                200,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(
+                    EventMask::ENTER_WINDOW | EventMask::LEAVE_WINDOW | EventMask::POINTER_MOTION,
+                ),
+            )
+            .unwrap();
+        client
+            .xinput_xi_select_events(
+                w,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::ENTER
+                            | xinput::XIEventMask::LEAVE
+                            | xinput::XIEventMask::MOTION,
+                    ],
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        client.map_window(w).unwrap().check().unwrap();
+        // the map may send crossing events from the masters; wait a moment
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+        let mut bad = Vec::new();
+        while std::time::Instant::now() < deadline {
+            while let Some(ev) = client.poll_for_event().unwrap() {
+                match &ev {
+                    Event::EnterNotify(_) | Event::MotionNotify(_) => bad.push(format!("{ev:?}")),
+                    Event::XinputEnter(e) if e.deviceid == CORE_POINTER => {
+                        bad.push(format!("{ev:?}"))
+                    }
+                    Event::XinputLeave(e) if e.deviceid == CORE_POINTER => {
+                        bad.push(format!("{ev:?}"))
+                    }
+                    Event::XinputMotion(e) if e.deviceid == CORE_POINTER => {
+                        bad.push(format!("{ev:?}"))
+                    }
+                    _ => {}
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            bad.is_empty(),
+            "the window under the parked core pointer got {bad:?}"
+        );
+    }
+
+    /// A display client's core WarpPointer reaches the agent through its grab
+    /// of the core pointer, which forwards it to the desktop: the agent sees
+    /// XI_Motion for device 2, and the window it warped over sees nothing (an
+    /// ungrabbed master would move over the window: the window would get the
+    /// events and the agent none).
+    #[test]
+    fn a_display_clients_warp_reaches_the_agent_as_the_core_pointer() {
+        use super::{Agent, CORE_POINTER, CreateWindowAux, Event, EventMask, WindowClass, xinput};
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let bridge = xvfb.connect();
+        bridge
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let root = bridge.setup().roots[0].root;
+        let (devs, _kfocus) = Agent::setup_reverse(&bridge, root).unwrap();
+        bridge
+            .xinput_xi_warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 0, 0, devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        // a window covering the warp target (200, 150), not (0, 0)
+        let watcher = xvfb.connect();
+        watcher
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let w = watcher.generate_id().unwrap();
+        watcher
+            .create_window(
+                0,
+                w,
+                root,
+                100,
+                100,
+                200,
+                200,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .event_mask(EventMask::POINTER_MOTION | EventMask::ENTER_WINDOW),
+            )
+            .unwrap();
+        watcher
+            .xinput_xi_select_events(
+                w,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![xinput::XIEventMask::MOTION | xinput::XIEventMask::ENTER],
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        watcher.map_window(w).unwrap().check().unwrap();
+        // a display client that maps nothing: its ClientPointer stays device 2
+        let client = xvfb.connect();
+        client
+            .warp_pointer(x11rb::NONE, root, 0, 0, 0, 0, 200, 150)
+            .unwrap()
+            .check()
+            .unwrap();
+        // the agent's grab receives the warp as XI_Motion for device 2 (the loop ends as
+        // soon as it does; the long bound only keeps a loaded run from failing)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let mut got = None;
+        while std::time::Instant::now() < deadline && got.is_none() {
+            while let Some(ev) = bridge.poll_for_event().unwrap() {
+                if let Event::XinputMotion(e) = ev
+                    && e.deviceid == CORE_POINTER
+                {
+                    got = Some((e.root_x >> 16, e.root_y >> 16));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(
+            got,
+            Some((200, 150)),
+            "the agent's core-pointer grab did not receive the display client's warp"
+        );
+        // and the window under the warp target got nothing from it
+        let mut bad = Vec::new();
+        while let Some(ev) = watcher.poll_for_event().unwrap() {
+            match &ev {
+                Event::EnterNotify(_) | Event::MotionNotify(_) => bad.push(format!("{ev:?}")),
+                Event::XinputEnter(e) if e.deviceid == CORE_POINTER => bad.push(format!("{ev:?}")),
+                Event::XinputMotion(e) if e.deviceid == CORE_POINTER => bad.push(format!("{ev:?}")),
+                _ => {}
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "the warped-over window got {bad:?} instead of nothing"
+        );
+    }
 }
 
 #[cfg(test)]

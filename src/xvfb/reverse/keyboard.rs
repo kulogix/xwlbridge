@@ -40,8 +40,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.focus_left = None;
                 // mutter never gives an override-redirect window (or, with the extension's
                 // `no-focus`, an on-screen keyboard) the focus on its own Xwayland: the X focus
-                // stays where it was, and keys still go into the engine, where an X keyboard grab
-                // (rofi, dmenu) redirects them
+                // stays where it was. Real keys arrive on the reverse keyboard, so an X keyboard
+                // grab here (rofi, dmenu) gets none of them; display clients' XTest keys on
+                // device 3 do reach the grab.
                 if state.no_focus_window(w) {
                     crate::vlog!(
                         "-showwindows: keyboard entered {w:#x} (never focusable): X focus stays"
