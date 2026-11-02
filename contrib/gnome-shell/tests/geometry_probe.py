@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # V5m probe client: one xdg_toplevel of 400x300 whose xdg_surface window geometry is (6,6,388,288), i.e. a
-# 6 px margin outside the geometry all round (the bridge's frame). --kind says where the margin lives:
+# 6 px margin outside the geometry all round (the bridge's frame before V5m; it has 12 px now). --kind says where the
+# margin lives:
 #
 #   main        the margin is on the toplevel's OWN surface: buffer 400x300, geometry (6,6,388,288), input
 #               region = the whole surface (the default, nothing set)

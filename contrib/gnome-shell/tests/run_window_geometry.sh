@@ -11,10 +11,10 @@
 # xdg_surface#N (...). Working around." when the one a commit sets covers nothing of the surface (a geometry on a
 # commit without a buffer); the shell's log must hold none, and window_geometry_check.py must find every geometry the
 # bridge sent, and every one in force, within the surface of its commit. The visible frame (the xdg window geometry)
-# is the X content plus its 46 px header (logical); the 6 px resize margins are outside it and stay in the surface's
-# input region. Where a window opens, maximises and restores is checked too. Screenshots of the frame (shot.*.png)
-# are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo, xeyes,
-# xdotool and python3-xlib and python3-dbus, never inside your own desktop session (it refuses to run where a
+# is the X content plus its 46 px header (logical); the resize margins, 12 px on every side, are outside it and stay
+# in the surface's input region. Where a window opens, maximises and restores is checked too. Screenshots of the
+# frame (shot.*.png) are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo,
+# xeyes, xdotool and python3-xlib and python3-dbus, never inside your own desktop session (it refuses to run where a
 # gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \

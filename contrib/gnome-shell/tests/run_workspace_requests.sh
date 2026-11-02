@@ -134,6 +134,14 @@ check_roots() { local label=$1; shift; local b r; b=$(root "$BD" "" "$@" | sed '
 check_windows() { local label=$1; shift; local p b r; for p in "$@"; do b=$(value "$(win "$BD" "" "$idb" "$p")"); r=$(value "$(win "$RX" "$RXAUTH" "$idr" "$p")"); check "$label $p" "$b" "$r"; done; }
 step() { local label=$1; shift; check_roots "$label" "$@"; check_windows "$label" _NET_WM_DESKTOP; }
 sticky_step() { local label=$1; shift; step "$label" "$@"; check_windows "$label" _NET_WM_STATE; }
+# wait_desktop DISPLAY AUTH ID: until window ID has a _NET_WM_DESKTOP (3 s at most); prints how long that took
+wait_desktop() { local t0 ms; t0=$(date +%s%N)
+  while :; do
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    win "$1" "$2" "$3" _NET_WM_DESKTOP | grep -q ' = ' && { echo "set after $ms ms"; return 0; }
+    [ "$ms" -ge 3000 ] && { echo "not set after $ms ms"; return 1; }
+    sleep 0.05
+  done; }
 
 # The requests themselves: wmctrl where it is installed, else the same
 # EWMH client messages through Python/Xlib (this sandbox has xdotool but no wmctrl).
@@ -205,6 +213,9 @@ wait_mirror() { for i in $(seq 100); do DISPLAY=$BD xprop -root _NET_NUMBER_OF_D
 wait_mirror
 echo "--- initial (static 3 workspaces, one xlogo on 0)"
 check_roots initial _NET_NUMBER_OF_DESKTOPS _NET_WORKAREA
+# B's _NET_WM_DESKTOP is written from the window extension's first report of the shown window (about 0.4 s after
+# xdotool finds the window, past 0.7 s under host load), R's by mutter at manage: wait for each, 3 s at most
+echo "initial _NET_WM_DESKTOP: B's $(wait_desktop "$BD" "" "$idb"), R's $(wait_desktop "$RX" "$RXAUTH" "$idr")"
 check_windows initial _NET_WM_DESKTOP
 
 echo "--- move each window to workspace 1"

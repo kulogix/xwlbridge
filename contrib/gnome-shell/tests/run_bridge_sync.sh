@@ -3,9 +3,9 @@
 # probe extension (reports the desktop windows, moves/raises/maximises/tiles one on request), the bridge given as $1
 # with -showwindows on an Xvnc engine, and X clients (xlogo, xeyes) driven from the X side (bridge_sync_x.py).
 # MODE (second argument): sync (default) checks the sync of decorated windows (the bridge's visible frame around each
-# X window: the desktop's frame rectangle is the X content plus the header on top; the 6 px resize margins are
-# outside it, as in the xdg window geometry, and remain in the surface's input region; checked against the
-# _NET_FRAME_EXTENTS the bridge declares); sync-nodecorations
+# X window: the desktop's frame rectangle is the X content plus the header on top; the resize margins, 12 px on
+# every side, are outside it, as in the xdg window geometry, and remain in the surface's input region; checked
+# against the _NET_FRAME_EXTENTS the bridge declares); sync-nodecorations
 # runs the same checks with -nodecorations (the desktop window is the X window); off runs with
 # XWLBRIDGE_WINDOWS_EXTENSION=off and checks the 0.1.2 behaviour, and what of the window state needs no extension;
 # nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot grow: the layout no longer
@@ -232,6 +232,18 @@ appsince() { awk -v t0="$1" '{ ms = ($1 * 1000 - t0) / 1000000; if (ms >= 0) pri
   "$OUT/apps.log" 2>/dev/null; }
 # wrote ID: how many times the bridge wrote (created or rewrote) the generated entry xwlbridge-ID.desktop
 wrote() { grep -cF "/xwlbridge-$1.desktop so " "$OUT/bridge.log"; }
+# probe_ready FILE TITLE NAME: wait (30 s at most) until a state probe has written FILE, which it does only once its
+# window is shown, and the desktop shows a window titled TITLE; says what it waited for and how long
+probe_ready() { local t0 ms; t0=$(date +%s%N)
+  while :; do
+    ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+    if [ -s "$1" ] && [ -n "$(desk "$2" title)" ]; then echo "$3: its report and its desktop window after $ms ms"; return 0; fi
+    if [ "$ms" -ge 30000 ]; then
+      echo "$3: after 30 s, report: $([ -s "$1" ] && echo written || echo none), desktop window: [$(desk "$2" title)]"
+      return 1
+    fi
+    sleep 0.2
+  done; }
 PASS=0 FAIL=0 SKIPPED=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 skipcheck() { SKIPPED=$((SKIPPED+1)); echo "skipped: $1"; }
@@ -252,8 +264,9 @@ focused() { echo "$(has_state $L _NET_WM_STATE_FOCUSED) $(has_state $E _NET_WM_S
 desk01() { [ "$(desk "$1" "$2")" = True ] && echo 1 || echo 0; }
 ext() { gdbus call --session -d org.gnome.Shell -o /org/gnome/Shell -m "org.gnome.Shell.Extensions.$1" xwlbridge-windows@xwlbridge >/dev/null; }
 # The frame around a shown window's content, from both sides: the bridge's visible frame (the xdg window geometry) is
-# the X content plus FH (the header) on top, with no resize margin in it; FM is 0 for a framed window too, the 6 px
-# margins live outside the geometry (in the surface's input region). Without decorations both are 0.
+# the X content plus FH (the header) on top, with no resize margin in it; FM is 0 for a framed window too, the resize
+# margins (12 px on every side) live outside the geometry (in the surface's input region). Without decorations both
+# are 0.
 # fr X Y: the desktop frame's position for content at X,Y; ct X Y: the content's for a frame at X,Y; fsize W H
 # is the visible frame's size for content W,H.
 frame_of() { local dw dh xw xh; IFS=, read -r dw dh <<<"$(desk "$1" w h)"; IFS=x read -r xw xh <<<"$(X geom "$2" | cut -d, -f3)"
@@ -628,7 +641,9 @@ elif [ "$MODE" = state ]; then
   # GTK 3 reads _NET_WM_STATE back
   env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
     --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"
-  for i in $(seq 50); do [ -s "$OUT/gtk.jsonl" ] && [ -n "$(desk gtkprobe title)" ] && break; sleep 0.2; done; sleep 2
+  # the probe writes its file only once its window is shown: wait for that and for the desktop's window (30 s at
+  # most; a client start took over 12 s under host load), then 2 s in which GTK reads the state back
+  probe_ready "$OUT/gtk.jsonl" gtkprobe "the GTK 3 probe"; sleep 2
   G() { X desk "$OUT/gtk.jsonl" gtkprobe "$@"; }
   check "GTK 3 gtk_window_maximize() before show: the desktop opens it maximised (its first frame)" \
     "$(first gtkprobe max)" True
@@ -640,7 +655,7 @@ elif [ "$MODE" = state ]; then
   if python3 -c 'import PyQt6.QtWidgets' 2>/dev/null; then
     env -u WAYLAND_DISPLAY QT_QPA_PLATFORM=xcb python3 "$HERE/qt_state_probe.py" "$OUT/qt.jsonl" qtprobe \
       --maximized >"$OUT/qt.log" 2>&1 & PIDS="$PIDS $!"
-    for i in $(seq 50); do [ -s "$OUT/qt.jsonl" ] && [ -n "$(desk qtprobe title)" ] && break; sleep 0.2; done; sleep 2
+    probe_ready "$OUT/qt.jsonl" qtprobe "the Qt probe"; sleep 2
     Q() { X desk "$OUT/qt.jsonl" qtprobe "$@"; }
     QW=$(printf '%#x' "$(env -u WAYLAND_DISPLAY xdotool search --name '^qtprobe$' | head -1)")
     check "Qt showMaximized(): the desktop opens it maximised (its first frame)" "$(first qtprobe max)" True
@@ -965,8 +980,9 @@ print(icon.to_string() if icon else "")
   PX=$(python3 "$HERE/png_pixel.py" "$OUT/solid.png" $((sw / 2)) $((sh / 2)) 2>&1)
   check "the restored picture is the current content (${LAST})" "$PX" "$LAST"
   # V5m: input reaches clients through the headless session's EIS socket (ct_input.py), and a drag
-  # from 3 px outside a framed window's visible frame is inside mutter's 6 px resize margin.  The
-  # bridge's framed X window must start a resize there too, like a native GTK 4 window next to it.
+  # from 3 px outside a framed window's left edge is inside the resize zone there (12 px deep on the
+  # left, as in GNOME's own frame of an X window).  The bridge's framed X window must start a resize
+  # there, like a native GTK 4 window next to it.
   CT_MISSING=
   python3 -c 'import gi; gi.require_version("Gtk", "4.0"); from gi.repository import Gtk' \
     >/dev/null 2>&1 || CT_MISSING="GTK 4 (gi Gtk 4.0)"
