@@ -5,8 +5,8 @@ root before XGrabKeyboard), then an active keyboard grab held for a second.
 
   grab_probe.py --title T --stop FILE [--class-hex HEX] [--class-type STRING|UTF8_STRING]
                 [--announce FORMAT:BYTE ...] [--announce-before-map] [--to-user-time-window]
-                [--self-user-time-window] [--named-by-other] [--remap] [--grab] [--id-offset N]
-                [--override-redirect]
+                [--self-user-time-window] [--named-by-other] [--remap] [--grab] [--hold]
+                [--grab-gap MS] [--id-offset N] [--override-redirect]
 
 --announce 32:0 sends format 32 with byte 0 of the data set to 1 (l[0] = 1, as SDL does); 32:none sends all zero;
 8:5 sends format 8 with byte 5 set; 16:7 format 16 with byte 7 set. Several are sent in order.
@@ -16,7 +16,9 @@ toplevel, once the window is mapped, that names the window as its _NET_WM_USER_T
 resource ids first, so that the window's XID is the client's base + N. --override-redirect makes the window
 override-redirect (a menu's kind), after a managed toplevel of the same client (its owner, mapped first, at XID
 base + N), and places it over that owner where the desktop put it (GNOME dismisses a popup outside its parent).
-Prints "window 0x..." once mapped and "grab N" (the GrabKeyboard status) after the grab.
+--hold keeps the grab until --stop exists (otherwise one second). --grab-gap MS waits that long after the
+announcements before the grab (default 300; 0 announces right before it, as SDL 3). Prints "window 0x..." once
+mapped, "grab N" (the GrabKeyboard status) after the grab, and "key <keysym>" for every KeyPress it receives.
 SPDX-License-Identifier: MIT
 """
 import argparse
@@ -25,7 +27,7 @@ import struct
 import sys
 import time
 
-from Xlib import X, Xatom, display
+from Xlib import X, XK, Xatom, display
 from Xlib.protocol import event
 
 
@@ -53,6 +55,8 @@ def main():
     ap.add_argument('--named-by-other', action='store_true')
     ap.add_argument('--remap', action='store_true')
     ap.add_argument('--grab', action='store_true')
+    ap.add_argument('--hold', action='store_true')
+    ap.add_argument('--grab-gap', type=int, default=300)
     ap.add_argument('--id-offset', type=int, default=0)
     ap.add_argument('--override-redirect', action='store_true')
     a = ap.parse_args()
@@ -155,18 +159,38 @@ def main():
         wait_event(d, X.MapNotify, w)
         print('remapped', flush=True)
         time.sleep(0.5)
+    def keys():
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.KeyPress:
+                ks = d.keycode_to_keysym(e.detail, 0)
+                names = {
+                    0xffe1: 'Shift_L', 0xffe2: 'Shift_R', 0xffe3: 'Control_L',
+                    0xffe4: 'Control_R', 0xffe9: 'Alt_L', 0xffea: 'Alt_R',
+                    0xffeb: 'Super_L', 0xffec: 'Super_R', 0xffe7: 'Meta_L',
+                    0xffe8: 'Meta_R', 0xff1b: 'Escape', 0xff09: 'Tab',
+                }
+                print(f'key {names.get(ks) or XK.keysym_to_string(ks) or hex(ks)}', flush=True)
+
     if a.grab:
-        time.sleep(0.3)
+        if a.grab_gap:
+            time.sleep(a.grab_gap / 1000.0)
         status = w.grab_keyboard(True, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
         d.sync()
         print(f'grab {status}', flush=True)
-        time.sleep(1.0)
+        if not a.hold:
+            end = time.time() + 1.0
+            while time.time() < end:
+                keys()
+                time.sleep(0.02)
+            d.ungrab_keyboard(X.CurrentTime)
+            d.sync()
+    while not os.path.exists(a.stop):
+        keys()
+        time.sleep(0.05)
+    if a.grab and a.hold:
         d.ungrab_keyboard(X.CurrentTime)
         d.sync()
-    while not os.path.exists(a.stop):
-        while d.pending_events():
-            d.next_event()
-        time.sleep(0.05)
     return 0
 
 

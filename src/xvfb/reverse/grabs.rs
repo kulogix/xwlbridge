@@ -3,7 +3,7 @@
 //! an active grab of a shown window would be granted.
 
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols::wp::keyboard_shortcuts_inhibit::zv1::client::{
@@ -15,6 +15,7 @@ use x11rb::protocol::xproto::{AtomEnum, ClientMessageEvent, ConnectionExt as _, 
 use x11rb::rust_connection::RustConnection;
 
 use super::super::grabpolicy::{self, Rules, Verdict, WmClass};
+use super::super::winsync::Request;
 use super::super::wmfacts::{Fact, What};
 use super::{Role, State};
 
@@ -99,6 +100,7 @@ impl State {
                 "-showwindows: {w:#x} ({class}) sets _XWAYLAND_MAY_GRAB_KEYBOARD {v}; {effect} ({verdict})"
             ),
         }
+        self.announce_shortcuts_grant(w);
     }
 
     /// The announcement last recorded for the shown window `w` (None in it:
@@ -128,6 +130,99 @@ impl State {
                 .as_ref()
                 .and_then(|c| c.members.get(&w))
                 .is_some_and(|m| m.override_redirect),
+        }
+    }
+
+    /// Whether the extension is there with `shortcuts-inhibit`: its
+    /// `SetShortcutsInhibitGrant` makes a granted grab's inhibitor silent.
+    fn has_shortcuts_grant(&self) -> bool {
+        self.sync
+            .as_ref()
+            .is_some_and(|s| s.available && s.has("shortcuts-inhibit"))
+    }
+
+    /// Tells the desktop `w`'s grant verdict when it differs from what was
+    /// told: true (grant), or false only to revoke a told true.
+    fn tell_shortcuts_grant(&mut self, w: Window, granted: bool) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        let told = s.grant_told;
+        if told == Some(granted) || (!granted && told != Some(true)) {
+            return;
+        }
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
+        sync.tell(Request::SetShortcutsInhibitGrant { xid: w, granted });
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.grant_told = Some(granted);
+            if !granted {
+                s.grant_confirmed = Some(false);
+            }
+        }
+    }
+
+    /// Tells `w`'s verdict now, when the extension has the feature (at show,
+    /// on an announcement, and when the rules change).
+    pub(super) fn announce_shortcuts_grant(&mut self, w: Window) {
+        if !self.has_shortcuts_grant() {
+            return;
+        }
+        // Only a toplevel is tracked by the extension: a popup's tag never
+        // is, so telling it would park a pending entry there for 60 s.
+        if !self
+            .windows
+            .get(&w)
+            .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+        {
+            return;
+        }
+        if let Some((_, verdict)) = self.grab_verdict(w) {
+            self.tell_shortcuts_grant(w, verdict.granted());
+        }
+    }
+
+    /// A toplevel was just shown: tell its verdict if the rules are already
+    /// known (never wait for the first rules here: `apply_grab_rules` tells
+    /// them once they come).
+    pub(super) fn announce_shortcuts_grant_at_show(&mut self, w: Window) {
+        if self.grab_rules.is_none()
+            || !self
+                .windows
+                .get(&w)
+                .is_some_and(|s| matches!(s.role, Role::Toplevel(_)))
+        {
+            return;
+        }
+        self.announce_shortcuts_grant(w);
+    }
+
+    /// The extension answered `SetShortcutsInhibitGrant` for `w`: a true
+    /// grant makes a waiting grab's inhibitor now; false is only a revoke.
+    pub(super) fn shortcuts_grant(&mut self, w: Window, granted: bool) {
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.grant_confirmed = Some(granted);
+            s.grant_failed = false;
+        }
+        if !granted {
+            return;
+        }
+        let clients: Vec<u32> = self.keyboard_grabs.targeting(w).collect();
+        for c in clients {
+            self.resolve_grab(c);
+        }
+    }
+
+    /// The extension refused `SetShortcutsInhibitGrant` for `w`: a grab that
+    /// waited falls back to GNOME's dialog at once.
+    pub(super) fn shortcuts_grant_failed(&mut self, w: Window) {
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.grant_failed = true;
+        }
+        let clients: Vec<u32> = self.keyboard_grabs.targeting(w).collect();
+        for c in clients {
+            self.resolve_grab(c);
         }
     }
 
@@ -213,7 +308,22 @@ impl State {
                 list(r.denied().collect()),
             );
         }
+        let changed = self.grab_rules.as_ref() != Some(&r);
         self.grab_rules = Some(r);
+        if changed {
+            // A rule change may change every shown toplevel's verdict: tell
+            // the desktop only what differs (a denied one only revokes a
+            // told grant).
+            let windows: Vec<Window> = self
+                .windows
+                .iter()
+                .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
+                .map(|(w, _)| *w)
+                .collect();
+            for w in windows {
+                self.announce_shortcuts_grant(w);
+            }
+        }
     }
 }
 
@@ -294,6 +404,11 @@ pub(super) struct KeyboardGrab {
     /// The user restored the desktop's shortcuts (the inhibitor's
     /// `inactive`, Super+Escape): no inhibitor until a new grab.
     pub restored: bool,
+    /// When the grab fact arrived (the wait for the inhibitor is measured
+    /// from here).
+    pub started: Instant,
+    /// The "waiting for the extension's grant" line was logged for it.
+    pub waited: bool,
 }
 
 /// The active keyboard grabs, one per client (a later grab by the same client
@@ -476,6 +591,8 @@ impl State {
             time,
             target: None,
             restored: false,
+            started: Instant::now(),
+            waited: false,
         });
         if let Some(old) = old {
             self.destroy_grab_inhibitor(
@@ -724,7 +841,27 @@ impl State {
             .is_some_and(|s| s.shortcuts.is_some());
         if granted {
             if !held {
-                self.inhibit_shortcuts_on(client, &g, target);
+                let (confirmed, failed) = self.windows.get(&target).map_or((false, false), |s| {
+                    (s.grant_confirmed == Some(true), s.grant_failed)
+                });
+                if !self.has_shortcuts_grant() || confirmed || failed {
+                    self.inhibit_shortcuts_on(client, &g, target);
+                } else {
+                    // A granted grab with the extension's feature: make the
+                    // inhibitor only once the desktop has the grant, so no
+                    // dialog appears (R shows none). Tell true once; the
+                    // request that overtakes the reply is handled after the
+                    // grant (gnome-shell runs the method first).
+                    self.tell_shortcuts_grant(target, true);
+                    if let Some(e) = self.keyboard_grabs.get_mut(client)
+                        && !e.waited
+                    {
+                        e.waited = true;
+                        crate::vlog!(
+                            "-showwindows: {target:#x} waiting for the extension's grant for {client:#x}'s keyboard grab"
+                        );
+                    }
+                }
             }
         } else if held {
             self.destroy_grab_inhibitor(
@@ -804,7 +941,18 @@ impl State {
     /// effect.
     pub(super) fn shortcuts_active(&mut self, inhibitor: &ZwpKeyboardShortcutsInhibitorV1) {
         if let Some(w) = self.shortcut_window(inhibitor) {
-            crate::vlog!("-showwindows: {w:#x} keyboard shortcuts are inhibited now");
+            let ms = self
+                .keyboard_grabs
+                .targeting(w)
+                .filter_map(|c| self.keyboard_grabs.get(c))
+                .map(|g| g.started.elapsed().as_secs_f64() * 1000.0)
+                .reduce(f64::max);
+            match ms {
+                Some(ms) => crate::vlog!(
+                    "-showwindows: {w:#x} keyboard shortcuts are inhibited now ({ms:.1} ms after the grab fact)"
+                ),
+                None => crate::vlog!("-showwindows: {w:#x} keyboard shortcuts are inhibited now"),
+            }
         }
     }
 
@@ -1177,6 +1325,8 @@ mod tests {
             time: 7,
             target: None,
             restored: false,
+            started: Instant::now(),
+            waited: false,
         };
         assert!(g.start(first.clone()).is_none());
         // a later grab by the same client replaces it
@@ -1206,6 +1356,8 @@ mod tests {
             time: 8,
             target: None,
             restored: false,
+            started: Instant::now(),
+            waited: false,
         });
         assert_eq!(g.end(1), Some(first));
         assert_eq!(g.clients().collect::<Vec<_>>(), vec![2]);
@@ -1468,5 +1620,406 @@ mod tests {
         });
         bed.settle();
         assert!(bed.mutter.books().inhibitors.is_empty());
+    }
+
+    #[cfg(feature = "gnome")]
+    use super::super::testbed::Bed;
+
+    #[cfg(feature = "gnome")]
+    fn grant_features(bed: &mut Bed, features: &[&str]) {
+        let sync = bed.state.sync.as_mut().expect("a window sync");
+        sync.available = true;
+        sync.on = true;
+        sync.features = features.iter().map(|f| (*f).to_owned()).collect();
+    }
+
+    #[cfg(feature = "gnome")]
+    fn grant_rules(deny: &[&str]) -> Rules {
+        Rules::new(
+            grabpolicy::UPSTREAM_SYSTEM_RULES,
+            "test",
+            deny.iter().map(|s| (*s).to_owned()).collect(),
+            "test",
+        )
+    }
+
+    #[cfg(feature = "gnome")]
+    fn window_with_class(bed: &mut Bed, class: &[u8]) -> Window {
+        let c = &bed.client;
+        let id = c.generate_id().unwrap();
+        c.create_window(
+            0,
+            id,
+            bed.root,
+            20,
+            20,
+            120,
+            90,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new(),
+        )
+        .unwrap();
+        c.change_property8(
+            PropMode::REPLACE,
+            id,
+            AtomEnum::WM_CLASS,
+            AtomEnum::STRING,
+            class,
+        )
+        .unwrap();
+        c.map_window(id).unwrap();
+        bed.settle();
+        id
+    }
+
+    #[cfg(feature = "gnome")]
+    fn grants(bed: &Bed) -> Vec<(Window, bool)> {
+        bed.state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter_map(|r| match r {
+                Request::SetShortcutsInhibitGrant { xid, granted } => Some((*xid, *granted)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn the_grant_verdict_is_told_at_show_and_on_an_announcement() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+
+        // WM_CLASS remote-viewer is in mutter's system list: granted, told
+        // when the window is shown (its first blocker would be silent)
+        let viewer = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        assert_eq!(grants(&bed), vec![(viewer, true)]);
+
+        // an unlisted class is not told at show; its announcement makes it
+        // granted, and the verdict is told then
+        let game = window_with_class(&mut bed, b"game\0Game\0");
+        assert_eq!(grants(&bed), vec![(viewer, true)]);
+        bed.state.set_may_grab(game, true);
+        assert_eq!(grants(&bed), vec![(viewer, true), (game, true)]);
+
+        // a first rules read tells every shown toplevel's verdict (the show
+        // path could not wait for it)
+        let late = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        assert_eq!(grants(&bed).len(), 3);
+        assert_eq!(grants(&bed)[2], (late, true));
+
+        // a deny rule tells false only for a window told true
+        bed.state.apply_grab_rules(grant_rules(&["!*"]));
+        let denied: Vec<(Window, bool)> = grants(&bed)
+            .into_iter()
+            .filter(|(_, granted)| !granted)
+            .collect();
+        assert_eq!(denied.len(), 3);
+        assert!(denied.iter().any(|(w, _)| *w == viewer));
+        assert!(denied.iter().any(|(w, _)| *w == game));
+        assert!(denied.iter().any(|(w, _)| *w == late));
+        assert_eq!(grants(&bed).iter().filter(|(w, _)| *w == game).count(), 2);
+
+        // and the same rules again tell nothing
+        let before = grants(&bed).len();
+        bed.state.apply_grab_rules(grant_rules(&["!*"]));
+        assert_eq!(grants(&bed).len(), before);
+
+        // granting rules again revoke nothing but tell true where false was
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        assert_eq!(grants(&bed).len(), before + 3);
+
+        // the extension going and coming back forgets what was told: every
+        // toplevel is told once more
+        let before = grants(&bed).len();
+        bed.state.sync_event_from(SyncEvent::Unavailable);
+        bed.state.sync_event_from(SyncEvent::Available {
+            version: 1,
+            features: vec!["move-resize".into(), "shortcuts-inhibit".into()],
+        });
+        assert_eq!(grants(&bed).len(), before + 3);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_granted_grab_waits_for_the_confirmed_grant_and_then_inhibits() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        let client = bed.state.client_of(w);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        assert_eq!(grants(&bed), vec![(w, true)]);
+
+        // not confirmed yet: no inhibitor, and no second telling over many
+        // dispatches of the same grab
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        for _ in 0..8 {
+            bed.state.refresh_keyboard_grabs();
+        }
+        bed.settle();
+        assert!(bed.mutter.books().inhibits.is_empty());
+        assert_eq!(grants(&bed), vec![(w, true)]);
+
+        // the extension's confirmed grant makes the inhibitor
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: true,
+        });
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(books.inhibits.len(), 1);
+        assert_eq!(books.inhibits[0].1, surface);
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_confirmed_grant_inhibits_at_the_grab_and_failures_fall_back_to_the_dialog() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        let client = bed.state.client_of(w);
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: true,
+        });
+        // confirmed before the grab: the inhibitor is made at once
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+        bed.state.keyboard_grab_fact(&ungrab_fact(client, 11));
+
+        // a refused grant falls back to GNOME's dialog: with no confirmed
+        // true grant, the next grab makes its inhibitor at once
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: false,
+        });
+        bed.state.sync_event_from(SyncEvent::Failed {
+            xid: w,
+            method: "SetShortcutsInhibitGrant",
+            error: "NoSuchWindow".into(),
+            answered: true,
+        });
+        bed.state.keyboard_grab_fact(&grab_fact(client, 12, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 2);
+
+        // the extension gone: at once too (no feature)
+        bed.state.keyboard_grab_fact(&ungrab_fact(client, 13));
+        bed.state.sync_event_from(SyncEvent::Unavailable);
+        bed.state.keyboard_grab_fact(&grab_fact(client, 14, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 3);
+
+        // and an extension without the feature: at once
+        grant_features(&mut bed, &["move-resize"]);
+        bed.state.keyboard_grab_fact(&ungrab_fact(client, 15));
+        bed.state.keyboard_grab_fact(&grab_fact(client, 16, w, 0));
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 4);
+    }
+
+    /// A waiting granted grab with a remote-viewer toplevel told true (at
+    /// show) and not yet confirmed.
+    #[cfg(feature = "gnome")]
+    fn waiting_granted_grab(bed: &mut Bed) -> (Window, u32) {
+        grant_features(bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let w = window_with_class(bed, b"remote-viewer\0Remote-viewer\0");
+        let client = bed.state.client_of(w);
+        assert_eq!(grants(bed), vec![(w, true)]);
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        assert!(bed.state.windows[&w].shortcuts.is_none(), "it waits");
+        (w, client)
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_waiting_grab_inhibits_immediately_when_its_grant_is_confirmed() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        let (w, _) = waiting_granted_grab(&mut bed);
+        // No settle/turn: the ShortcutsGrant path must resolve the grab
+        // itself (the real loop's second poll would otherwise wait 1 s).
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: true,
+        });
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_waiting_grab_inhibits_immediately_when_the_grant_fails() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        let (w, _) = waiting_granted_grab(&mut bed);
+        bed.state.sync_event_from(SyncEvent::Failed {
+            xid: w,
+            method: "SetShortcutsInhibitGrant",
+            error: "NoSuchWindow".into(),
+            answered: true,
+        });
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_waiting_grab_inhibits_immediately_when_the_extension_goes() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        let (w, _) = waiting_granted_grab(&mut bed);
+        bed.state.sync_event_from(SyncEvent::Unavailable);
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_waiting_grab_inhibits_immediately_when_the_extension_returns_without_the_feature() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        let (w, _) = waiting_granted_grab(&mut bed);
+        bed.state.sync_event_from(SyncEvent::Available {
+            version: 1,
+            features: vec!["move-resize".into()],
+        });
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_window_shown_before_the_first_rules_is_told_once_the_rules_come() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        // no rules read yet: the show path does not wait for them, and it
+        // tells nothing
+        let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        assert!(grants(&bed).is_empty());
+        // the first rules read tells every shown toplevel's verdict
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        assert_eq!(grants(&bed), vec![(w, true)]);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_window_gone_forgets_the_grant_and_tells_the_new_one() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        let client = bed.state.client_of(w);
+        assert_eq!(grants(&bed), vec![(w, true)]);
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: true,
+        });
+        assert_eq!(bed.state.windows[&w].grant_confirmed, Some(true));
+
+        // the old MetaWindow goes (a re-show raced it): the grant is not in
+        // force for the new one, so it is told again
+        bed.state.sync_event_from(SyncEvent::WindowGone(w));
+        assert_eq!(grants(&bed), vec![(w, true), (w, true)]);
+        assert_eq!(bed.state.windows[&w].grant_confirmed, None);
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        assert!(bed.state.windows[&w].shortcuts.is_none(), "it waits again");
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            granted: true,
+        });
+        assert!(bed.state.windows[&w].shortcuts.is_some());
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
+    fn a_popup_announcement_tells_no_grant() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let parent = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        bed.painted(parent);
+        let popup = bed.window((30, 30, 60, 40), true, &[]);
+        bed.settle();
+        assert!(matches!(
+            bed.state.windows.get(&popup).map(|s| &s.role),
+            Some(Role::Popup { parent: p, .. }) if *p == parent
+        ));
+        let before = grants(&bed);
+        bed.state.set_may_grab(popup, true);
+        assert_eq!(
+            grants(&bed),
+            before,
+            "no SetShortcutsInhibitGrant for a popup"
+        );
     }
 }

@@ -2089,7 +2089,7 @@ impl Bed {
     }
 }
 
-mod tests {
+pub(super) mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::OnceLock;
@@ -6468,7 +6468,7 @@ mod tests {
     /// conversion follows.  None of the sync's own behaviour turns on
     /// (`available` and `on` stay false; it never talks to a bus).
     #[cfg(feature = "gnome")]
-    fn set_sync_scale(bed: &mut Bed, scale: u32) {
+    pub(crate) fn set_sync_scale(bed: &mut Bed, scale: u32) {
         use crate::xvfb::winsync;
         bed.state.sync = Some(Sync {
             client: winsync::bus::Client::spawn_at(0, None).unwrap(),

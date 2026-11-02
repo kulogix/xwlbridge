@@ -2651,6 +2651,15 @@ struct Shown {
     /// The keyboard-shortcuts inhibitor on this surface (`grabs`): one per
     /// surface and seat, while a granted active keyboard grab holds it.
     shortcuts: Option<zwp_keyboard_shortcuts_inhibitor_v1::ZwpKeyboardShortcutsInhibitorV1>,
+    /// The grant last told the extension for this window (`SetShortcutsInhibitGrant`),
+    /// while it had the `shortcuts-inhibit` feature.
+    grant_told: Option<bool>,
+    /// The extension's last `ShortcutsGrant` for this window: `Some(true)` when
+    /// the window's own process granted its grabs silently.
+    grant_confirmed: Option<bool>,
+    /// The extension refused the grant (`Failed` for `SetShortcutsInhibitGrant`):
+    /// fall back to GNOME's dialog until it is available again.
+    grant_failed: bool,
     /// Its S as committed and as the compositor has it (`livescale`).
     scales: livescale::SurfaceScale,
     /// The configure it has not acked yet (`configack`): a toplevel's ack
@@ -6073,6 +6082,9 @@ impl State {
             window_geometry: None,
             may_grab_keyboard: None,
             shortcuts: None,
+            grant_told: None,
+            grant_confirmed: None,
+            grant_failed: false,
             scales,
             ack: configack::ConfigureAck::default(),
             commit_hold: {
@@ -6100,6 +6112,7 @@ impl State {
         self.client_list.shown(w);
         self.publish_client_list();
         self.note_grab_verdict(w);
+        self.announce_shortcuts_grant_at_show(w);
         self.resolve_pending_keyboard_grabs();
         if frame.is_framed() {
             self.publish_frame_extents(w);
@@ -6809,6 +6822,9 @@ impl State {
                 window_geometry: None,
                 may_grab_keyboard: None,
                 shortcuts: None,
+                grant_told: None,
+                grant_confirmed: None,
+                grant_failed: false,
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: {
@@ -7025,6 +7041,9 @@ impl State {
                 window_geometry: None,
                 may_grab_keyboard: None,
                 shortcuts: None,
+                grant_told: None,
+                grant_confirmed: None,
+                grant_failed: false,
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: {
@@ -11234,8 +11253,39 @@ impl State {
                     sync.features = features;
                 }
                 self.sync_available(true);
+                // A new (or returning) extension has no grant for any
+                // surface: forget what was told and confirmed, and tell the
+                // verdicts again (a waiting grab re-tells at once).
+                let windows: Vec<Window> = self
+                    .windows
+                    .iter()
+                    .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
+                    .map(|(w, _)| *w)
+                    .collect();
+                for w in &windows {
+                    if let Some(s) = self.windows.get_mut(w) {
+                        s.grant_told = None;
+                        s.grant_confirmed = None;
+                        s.grant_failed = false;
+                    }
+                }
+                // Before the first rules are read, telling a verdict would
+                // wait for them (up to 500 ms): the first apply_grab_rules
+                // tells every shown toplevel.
+                if self.grab_rules.is_some() {
+                    for w in windows {
+                        self.announce_shortcuts_grant(w);
+                    }
+                }
+                self.refresh_keyboard_grabs();
             }
-            E::Unavailable => self.sync_available(false),
+            E::Unavailable => {
+                self.sync_available(false);
+                // No feature: a grab that waited makes its inhibitor now
+                // (GNOME's dialog, as without the extension).
+                self.refresh_keyboard_grabs();
+            }
+            E::ShortcutsGrant { xid, granted } => self.shortcuts_grant(xid, granted),
             E::AppsChanged(_) => self.desktop_rematch(),
             E::WorkArea(_) => {
                 if let Some(sync) = self.sync.as_mut()
@@ -11271,6 +11321,9 @@ impl State {
                     }
                 }
                 crate::vlog!("-showwindows: window sync: {method} of {xid:#x} failed: {error}");
+                if method == "SetShortcutsInhibitGrant" {
+                    self.shortcuts_grant_failed(xid);
+                }
                 if kick {
                     self.sync_kick(xid);
                 }
@@ -11432,6 +11485,21 @@ impl State {
                 self.publish_client_list();
             }
             E::WindowGone(xid) => {
+                // A re-shown X window can put a grant on its old MetaWindow
+                // (the tag is per xid, and the old window's destroy races
+                // the new window's SetShortcutsInhibitGrant): forget what it
+                // was told and tell the new window once more.
+                let retell = self.windows.get(&xid).is_some_and(|s| {
+                    matches!(s.role, Role::Toplevel(_)) && s.grant_told == Some(true)
+                });
+                if retell {
+                    if let Some(s) = self.windows.get_mut(&xid) {
+                        s.grant_told = None;
+                        s.grant_confirmed = None;
+                        s.grant_failed = false;
+                    }
+                    self.announce_shortcuts_grant_at_show(xid);
+                }
                 crate::vlog!("-showwindows: the desktop's window of {xid:#x} is gone")
             }
             E::WorkspaceSwitched => {
@@ -12954,6 +13022,9 @@ impl State {
                 window_geometry: None,
                 may_grab_keyboard: None,
                 shortcuts: None,
+                grant_told: None,
+                grant_confirmed: None,
+                grant_failed: false,
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: CommitHold::default(),

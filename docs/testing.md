@@ -176,6 +176,16 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   across an unmap, then `XGrabKeyboard`. mutter's system list, deny rules, `*` and `?` and the user's
   `xwayland-grab-access-rules`, changed live with `gsettings` between cases, must give the bridge mutter's verdict (147
   checks). `screen` runs it under `-showscreen`. The bridge acts on no grab here.
+- `run_inhibit_grant.sh BRIDGE`: whether a granted X keyboard grab is silent like on GNOME's own Xwayland, on
+  the bridge (B, xvnc) and on the shell's Xwayland (R) in the same headless session, one display at a time.
+  `grab_probe.py --hold` keeps the grab while a persistent seat keyboard sends Super_L (evdev 125) and then
+  Alt+Tab; gnome-shell's `Eval` (`--unsafe-mode`) reports the "Allow inhibiting shortcuts" dialog, the focus
+  window and the overview, and the shell log (`MUTTER_DEBUG=wayland`) shows R's "has a grab granted" line. Cases:
+  a system-list `WM_CLASS` (remote-viewer), an unlisted class with `_XWAYLAND_MAY_GRAB_KEYBOARD` and no gap, and
+  an unlisted class without an announcement (control). The discriminating check is Alt+Tab: its Tab KeyPress
+  reaches the grabbing client only when the grab's shortcuts are inhibited (Super_L always reaches it, a delivery
+  check only). B must equal R in every case, log no waiting for the extension's grant in the viewer case, and
+  each of its inhibitors must be active within 16.7 ms of that case's grab fact (the log is sliced per case).
 - `run_grabs.sh BRIDGE [xvnc|xvfb]`: X clients' grabs on the bridge against GNOME's own Xwayland in the same
   session. A mapped, focused client asks for `GrabPointer` (both `owner_events`), `GrabKeyboard`, `XIGrabDevice` on
   the core master pointer and keyboard and on its own `XIGetClientPointer` device and its paired master keyboard,

@@ -11,6 +11,7 @@
 #   windows_ext_test.py --listen SECONDS    helper: subscribes to the extension's signals without calling it
 #   windows_ext_test.py --call METHOD ARGS  helper: one call from another process (prints the reply/error)
 # SPDX-License-Identifier: MIT
+import json
 import mmap
 import os
 import select
@@ -213,6 +214,29 @@ class Toplevel:
         wl.send(self.surface, 0)
 
 
+class Inhibitor:
+    """One zwp_keyboard_shortcuts_inhibitor_v1; active (0) / inactive (1)."""
+
+    def __init__(self, wl, manager, seat, surface, events):
+        self.wl = wl
+        self.surface = surface
+        self.active = False
+        self.events = events
+        self.id = wl.new(self._event)
+        wl.send(manager, 1, struct.pack('<III', self.id, surface, seat))
+
+    def _event(self, op, data):
+        if op == 0:
+            self.active = True
+            self.events.append(('active', self.surface))
+        elif op == 1:
+            self.active = False
+            self.events.append(('inactive', self.surface))
+
+    def destroy(self):
+        self.wl.send(self.id, 0)
+
+
 # ---------------------------------------------------------------------------------------------- D-Bus
 
 
@@ -299,10 +323,146 @@ def other_process(*args, timeout=10):
     return p.stdout.strip()
 
 
+def i3_checks(wl, ext, seat, shortcuts, shell_ext):
+    # -- I3: shortcut-inhibit grants. A fresh toplevel per case: mutter
+    # remembers its last answer per surface, so a reused surface would not
+    # ask the shell again.
+    def shell_eval(code):
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        r = bus.call_sync('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell', 'Eval',
+                          GLib.Variant('(s)', (code,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+        return r.unpack()
+
+    def modal_dialogs():
+        ok, value = shell_eval(
+            "(() => { const St = imports.gi.St; const walk = a => { if (!a.visible) return 0; "
+            "let n = (a instanceof St.Label && a.text === 'Allow inhibiting shortcuts') ? 1 : 0; "
+            "for (const c of a.get_children()) n += walk(c); return n; }; "
+            "const g = Main.layoutManager.modalDialogGroup; let n = walk(g); "
+            "return [n, g.get_n_children()]; })()")
+        if not ok:
+            return (-1, -1)
+        value = json.loads(value) if isinstance(value, str) else value
+        return (int(value[0]), int(value[1]))
+
+    def dialog_visible():
+        return modal_dialogs()[0] > 0
+
+    def fresh(tag, title, size=(300, 200)):
+        t = Toplevel(wl, tag, title=title, size=size)
+        pump(wl, 5, lambda: (s := state_of(ext, tag)) is not None and s['shown'] and t.configured >= 1)
+        return t
+
+    def grant(tag, granted):
+        ext.call('SetShortcutsInhibitGrant', '(sb)', tag, granted)
+
+    if shortcuts is not None and seat is not None:
+        # a grant sent before the window exists is applied when it appears
+        tag_g = 'xwlbridge:99:0x4a0001'
+        grant(tag_g, True)
+        wg = fresh(tag_g, 'grant-before-window')
+        ev_g = []
+        inh_g = Inhibitor(wl, shortcuts, seat, wg.surface, ev_g)
+        wl.roundtrip()
+        check('I3: own granted tag (sent before the window): inhibitor active', inh_g.active, ev_g)
+        check('I3: ...and no dialog is visible', not dialog_visible(), modal_dialogs())
+
+        # the bridge's normal order: the window is shown (and tracked) first,
+        # then its own process grants it, then the inhibitor is requested;
+        # mutter's auto-allow is synchronous inside that request.
+        tag_t = 'xwlbridge:99:0x4a0009'
+        wt = fresh(tag_t, 'grant-after-window')
+        grant(tag_t, True)
+        ev_t = []
+        inh_t = Inhibitor(wl, shortcuts, seat, wt.surface, ev_t)
+        wl.roundtrip()
+        check('I3: tracked window granted after it is shown: inhibitor active in one roundtrip', inh_t.active, ev_t)
+        check('I3: ...and no dialog is visible', not dialog_visible(), modal_dialogs())
+
+        # tagged but not granted -> GNOME's dialog, no inhibitor
+        tag_ng = 'xwlbridge:99:0x4a0002'
+        wng = fresh(tag_ng, 'not-granted')
+        ev_ng = []
+        inh_ng = Inhibitor(wl, shortcuts, seat, wng.surface, ev_ng)
+        pump(wl, 1)
+        check('I3: tagged but not granted: no inhibitor', not inh_ng.active, ev_ng)
+        check('I3: tagged but not granted: GNOME\'s dialog is visible', dialog_visible())
+        wng.destroy()
+        pump(wl, 1)
+
+        # untagged -> the dialog too
+        tag_un = 'notours:1'
+        wun = fresh(tag_un, 'untagged')
+        ev_un = []
+        inh_un = Inhibitor(wl, shortcuts, seat, wun.surface, ev_un)
+        pump(wl, 1)
+        check('I3: untagged window: no inhibitor', not inh_un.active, ev_un)
+        check('I3: untagged window: GNOME\'s dialog is visible', dialog_visible())
+        wun.destroy()
+        pump(wl, 1)
+
+        # only the owning process may grant a tag
+        out = other_process('--call', 'SetShortcutsInhibitGrant', tag_g, 'true')
+        check('I3: another process granting our tag -> NoSuchWindow', 'NoSuchWindow' in out, out)
+
+        # a grant does not survive DisableExtension: a new surface gets the
+        # dialog; EnableExtension makes one silent again
+        tag_dis = 'xwlbridge:99:0x4a0003'
+        wdis = fresh(tag_dis, 'disable')
+        grant(tag_dis, True)
+        pump(wl, 0.5)
+        shell_ext.call_sync('DisableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0,
+                            5000, None)
+        pump(wl, 1)
+        check('I3: disabled: Version is gone', ext.error('Version') is not None)
+        ev_dis = []
+        inh_dis = Inhibitor(wl, shortcuts, seat, wdis.surface, ev_dis)
+        pump(wl, 1)
+        check('I3: disabled: a new granted surface gets the dialog', not inh_dis.active and dialog_visible(),
+              (ev_dis, modal_dialogs()))
+        wdis.destroy()
+        pump(wl, 1)
+        shell_ext.call_sync('EnableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0,
+                            5000, None)
+        for _ in range(50):
+            pump(wl, 0.2)
+            try:
+                if ext.call('Version') == (1,):
+                    break
+            except GLib.Error:
+                pass
+        check('I3: enabled again: Version answers', ext.call('Version') == (1,))
+        tag_en = 'xwlbridge:99:0x4a0004'
+        grant(tag_en, True)
+        wen = fresh(tag_en, 'enabled-again')
+        ev_en = []
+        inh_en = Inhibitor(wl, shortcuts, seat, wen.surface, ev_en)
+        check('I3: enabled again: a granted surface is silent', pump(wl, 1, lambda: inh_en.active), ev_en)
+
+        # auto-allowed requests do not build (and leak) shell dialogs
+        before = modal_dialogs()[1]
+        for i in range(5):
+            tag_n = f'xwlbridge:99:0x4a01{i:02x}'
+            grant(tag_n, True)
+            wn = fresh(tag_n, f'auto-allow-{i}')
+            ev_n = []
+            inh_n = Inhibitor(wl, shortcuts, seat, wn.surface, ev_n)
+            pump(wl, 0.5, lambda: inh_n.active)
+        after = modal_dialogs()[1]
+        check('I3: five auto-allowed requests do not grow modalDialogGroup', after <= before, (before, after))
+        check('I3: ...and they were all silent', before == after and not dialog_visible(), (before, after))
+
+
+
 def main():
     wl = Wayland()
     ext = Ext()
     check('compositor offers xdg_toplevel_tag_manager_v1', 'xdg_toplevel_tag_manager_v1' in wl.globals)
+    seat = wl.bind('wl_seat', 5) if 'wl_seat' in wl.globals else None
+    shortcuts = (wl.bind('zwp_keyboard_shortcuts_inhibit_manager_v1', 1)
+                 if 'zwp_keyboard_shortcuts_inhibit_manager_v1' in wl.globals else None)
+    check('compositor offers wl_seat and zwp_keyboard_shortcuts_inhibit_manager_v1',
+          seat is not None and shortcuts is not None, wl.globals.keys())
 
     # -- public calls
     check('Version() == 1', ext.call('Version') == (1,))
@@ -322,6 +482,20 @@ def main():
           'showing-desktop' in feats and 'show-desktop' not in feats, feats)
     ws = ext.call('GetWorkspaces')[0]
     check('GetWorkspaces() carries the show-desktop flag, unset (E9)', len(ws) == 3 and ws[2] is False, ws)
+    check('Features() lists shortcuts-inhibit (I3)', 'shortcuts-inhibit' in feats, feats)
+
+    only = None
+    if '--only' in sys.argv:
+        i = sys.argv.index('--only')
+        if i + 1 < len(sys.argv):
+            only = sys.argv[i + 1]
+    if only == 'i3':
+        shell_ext = Gio.DBusProxy.new_sync(ext.bus, Gio.DBusProxyFlags.NONE, None, 'org.gnome.Shell.Extensions',
+                                           '/org/gnome/Shell/Extensions', 'org.gnome.Shell.Extensions', None)
+        i3_checks(wl, ext, seat, shortcuts, shell_ext)
+        check('no Wayland protocol error', not wl.errors, wl.errors)
+        print(f'\n{PASS} passed, {FAIL} failed')
+        return 1 if FAIL else 0
 
     # -- AppsChanged: the shell rescanned its application directories (the bridge uses this to resend the app
     # id of a window whose generated entry loaded after the window was mapped). Signals are unicast to the
@@ -890,6 +1064,8 @@ def main():
           ext.error('SetOpacity', '(su)', tag_a, 128) == 'org.freedesktop.DBus.Error.InvalidArgs')
     ext.call('SetOpacity', '(sy)', tag_a, 255)
 
+    i3_checks(wl, ext, seat, shortcuts, shell_ext)
+
     helper.terminate()
     helper.wait(5)
     check('no Wayland protocol error', not wl.errors, wl.errors)
@@ -964,6 +1140,8 @@ def helper_call(method, *args):
     elif method in ('Activate', 'Focus', 'RaiseIf'):
         params = GLib.Variant('(su)', (args[0], int(args[1])))
     elif method == 'SetNoFocus':
+        params = GLib.Variant('(sb)', (args[0], args[1].lower() == 'true'))
+    elif method == 'SetShortcutsInhibitGrant':
         params = GLib.Variant('(sb)', (args[0], args[1].lower() == 'true'))
     try:
         r = bus.call_sync(BUS_NAME, PATH, IFACE, method, params, None, Gio.DBusCallFlags.NONE, 5000, None)

@@ -1426,6 +1426,7 @@ impl Reach {
             | Event::MonitorsChanged(_)
             | Event::AppsChanged(_)
             | Event::MonitorsFailed
+            | Event::ShortcutsGrant { .. }
             | Event::WindowGone(_)
             | Event::Monitors(_)
             | Event::WorkArea(_)
@@ -1859,6 +1860,15 @@ pub enum Request {
         xid: Xid,
         on: bool,
     },
+    /// Whether a granted keyboard grab of the window may inhibit the
+    /// desktop's shortcuts silently (`shortcuts-inhibit`): the window's own
+    /// process granted its tagged window, so GNOME's dialog is skipped where
+    /// its own Xwayland shows none. The extension applies it before it
+    /// replies, so a request sent after the reply is handled after the grant.
+    SetShortcutsInhibitGrant {
+        xid: Xid,
+        granted: bool,
+    },
     Activate {
         xid: Xid,
         timestamp: u32,
@@ -1950,6 +1960,7 @@ impl Request {
             Request::SetInitialState { .. } => "SetInitialState",
             Request::SetOpacity { .. } => "SetOpacity",
             Request::SetNoFocus { .. } => "SetNoFocus",
+            Request::SetShortcutsInhibitGrant { .. } => "SetShortcutsInhibitGrant",
             Request::Activate { .. } => "Activate",
             Request::Focus { .. } => "Focus",
             Request::Raise { .. } => "Raise",
@@ -1981,6 +1992,7 @@ impl Request {
             | Request::SetInitialState { xid, .. }
             | Request::SetOpacity { xid, .. }
             | Request::SetNoFocus { xid, .. }
+            | Request::SetShortcutsInhibitGrant { xid, .. }
             | Request::Activate { xid, .. }
             | Request::Focus { xid, .. }
             | Request::Raise { xid }
@@ -2084,6 +2096,11 @@ pub enum Event {
     AppsChanged(u32),
     /// `GetMonitors` failed (no answer is coming for it).
     MonitorsFailed,
+    /// The extension applied `SetShortcutsInhibitGrant` for `xid`.
+    ShortcutsGrant {
+        xid: Xid,
+        granted: bool,
+    },
     WindowGone(Xid),
     /// Our display's windows, bottom to top, and the reply's order stamp.
     State(Vec<WindowState>, u32),
@@ -2716,6 +2733,9 @@ pub mod bus {
                     proxy.call(method, &(t(xid), opacity)).map(none)
                 }
                 Request::SetNoFocus { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
+                Request::SetShortcutsInhibitGrant { xid, granted } => proxy
+                    .call(method, &(t(xid), granted))
+                    .map(|_: ()| Some(Event::ShortcutsGrant { xid, granted })),
                 Request::Raise { xid } | Request::Lower { xid } => {
                     proxy.call(method, &(t(xid),)).map(none)
                 }

@@ -22,6 +22,9 @@
 //   exactly like a tag that does not exist, so callers cannot probe other processes' windows.
 // - Activate focuses the window only while the keyboard is on none of the other apps' windows (no focus, or a
 //   window of the caller's process); otherwise the window demands attention. A timestamp of 0 is refused.
+// - A process grants shortcut inhibition only for its own tagged windows (SetShortcutsInhibitGrant is pid-scoped
+//   like every other method). That matches the unprivileged _XWAYLAND_MAY_GRAB_KEYBOARD announcement, which any
+//   X client can already send on GNOME's own Xwayland; Super+Escape stays non-maskable either way.
 // - Signals about windows are sent to the owning process's bus names only (unicast), not broadcast.
 // - Version, Features, GetMonitors and GetPointer carry nothing private and answer anyone. Per-process caps keep one
 //   process from crowding out another's subscriptions or initial positions.
@@ -31,6 +34,7 @@
 import Clutter from 'gi://Clutter';
 import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
+import GObject from 'gi://GObject';
 import Meta from 'gi://Meta';
 import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
@@ -74,6 +78,23 @@ const MAX_PENDING = 256;        // SetInitialPosition/SetInitialState/SetNoFocus
 const MAX_PENDING_PER_PID = 64;
 const PENDING_TTL_US = 60 * GLib.USEC_PER_SEC;
 const BELOW_LOWERS_PER_SECOND = 4; // the loop guard: lowers of a below window per second
+const INHIBIT_SIGNAL = 'create-inhibit-shortcuts-dialog';
+
+// The answer mutter would get from GNOME's own Xwayland: no dialog. Its
+// show() emits ALLOW synchronously, as gnome-shell's allow-list path does.
+const AutoAllowDialog = GObject.registerClass({
+    Implements: [Meta.InhibitShortcutsDialog],
+    Properties: {
+        window: GObject.ParamSpec.override('window', Meta.InhibitShortcutsDialog),
+    },
+}, class AutoAllowDialog extends GObject.Object {
+    vfunc_show() {
+        this.emit('response', Meta.InhibitShortcutsDialogResponse.ALLOW);
+    }
+
+    vfunc_hide() {
+    }
+});
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'or-unconstrained', 'initial-state',
@@ -141,6 +162,10 @@ const IFACE_XML = `
     <method name="SetNoFocus">
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="on" direction="in"/>
+    </method>
+    <method name="SetShortcutsInhibitGrant">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="granted" direction="in"/>
     </method>
     <method name="SetOpacity">
       <arg type="s" name="tag" direction="in"/>
@@ -341,6 +366,7 @@ export default class XwlbridgeWindows extends Extension {
         this._serial = 0;
         this._flushId = 0;
         this._appsChangedId = 0;
+        this._inhibitSwap = null;        // {shellHandler, ours} while GNOME's dialog handler is blocked
 
         this._hasTags = typeof Meta.Window.prototype.get_tag === 'function';
         if (!this._hasTags)
@@ -363,6 +389,7 @@ export default class XwlbridgeWindows extends Extension {
         // without tags no window can be ours: only Version and Features are served (Features is empty)
         if (!this._hasTags)
             return;
+        this._enableInhibitShortcuts();
         const display = global.display;
         this._connect(display, 'window-created', (_d, win) => this._watchWindow(win));
         this._connect(display, 'restacked', () => {
@@ -422,6 +449,14 @@ export default class XwlbridgeWindows extends Extension {
         if (this._restoreId)
             GLib.source_remove(this._restoreId);
         this._restoreId = 0;
+        // Unblock GNOME's dialog handler first, then take ours away: the
+        // signal must never be left without an unblocked handler.
+        if (this._inhibitSwap) {
+            const wm = global.window_manager;
+            GObject.signal_handler_unblock(wm, this._inhibitSwap.shellHandler);
+            wm.disconnect(this._inhibitSwap.ours);
+            this._inhibitSwap = null;
+        }
         for (const [obj, id] of this._handlers)
             obj.disconnect(id);
         this._handlers = [];
@@ -497,6 +532,7 @@ export default class XwlbridgeWindows extends Extension {
         if (!(pid > 0))
             return;
         const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0,
+            grant: false,
             initialMinimized: false, restoreWarned: false, restoreRect: null, restorePending: false,
             wasMaximized: false, restoreAfterPlacement: false, restoreTries: 0};
         entry.tracked = tracked;
@@ -725,6 +761,10 @@ export default class XwlbridgeWindows extends Extension {
             this._applyOpacity(win, tracked, p.opacity);
             delete p.opacity;
         }
+        if (p.grant !== undefined) {
+            tracked.grant = p.grant;
+            delete p.grant;
+        }
         if (p.state) {
             this._applyInitialState(win, p.state, tracked);
             delete p.state;
@@ -754,6 +794,10 @@ export default class XwlbridgeWindows extends Extension {
         if (p.opacity !== undefined) {
             this._applyOpacity(win, tracked, p.opacity);
             delete p.opacity;
+        }
+        if (p.grant !== undefined) {
+            tracked.grant = p.grant;
+            delete p.grant;
         }
         if (p.state)
             this._applyInitialState(win, p.state, tracked);
@@ -842,7 +886,7 @@ export default class XwlbridgeWindows extends Extension {
                 const p = this._pending.get(key);
                 if (p) {
                     delete p.state;
-                    if (p.x === undefined)
+                    if (p.x === undefined && p.grant === undefined)
                         this._pending.delete(key);
                 }
                 return null;
@@ -869,12 +913,39 @@ export default class XwlbridgeWindows extends Extension {
             const p = this._pending.get(key);
             if (p) {
                 delete p.noFocus;
-                if (p.x === undefined && !p.state)
+                if (p.x === undefined && !p.state && p.grant === undefined)
                     this._pending.delete(key);
             }
             return null;
         }
         this._storePending(pid, tag, {noFocus: on});
+        return null;
+    }
+
+    _setShortcutsInhibitGrant(pid, [tag, granted]) {
+        checkTag(tag);
+        if (typeof granted !== 'boolean')
+            throw new DBusError(ERR_INVALID_ARGS, `grant needs a boolean: ${String(granted)}`);
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (!t || t.tag !== tag)
+                continue;
+            // another process's window with this tag is "no such window" too; only the
+            // caller's own untracked tag waits for its window
+            if (t.pid !== pid)
+                throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+            t.grant = granted;
+            const key = `${pid}\n${tag}`;
+            const p = this._pending.get(key);
+            if (p) {
+                delete p.grant;
+                if (p.x === undefined && !p.state && p.noFocus === undefined && p.below === undefined &&
+                    p.opacity === undefined)
+                    this._pending.delete(key);
+            }
+            return null;
+        }
+        this._storePending(pid, tag, {grant: granted});
         return null;
     }
 
@@ -896,7 +967,8 @@ export default class XwlbridgeWindows extends Extension {
             const p = this._pending.get(key);
             if (p) {
                 delete p.opacity;
-                if (p.x === undefined && !p.state && p.noFocus === undefined && p.below === undefined)
+                if (p.x === undefined && !p.state && p.noFocus === undefined && p.below === undefined &&
+                    p.grant === undefined)
                     this._pending.delete(key);
             }
             return null;
@@ -1038,7 +1110,7 @@ export default class XwlbridgeWindows extends Extension {
             const p = this._pending.get(key);
             if (p) {
                 delete p.below;
-                if (p.x === undefined && !p.state && p.noFocus === undefined)
+                if (p.x === undefined && !p.state && p.noFocus === undefined && p.grant === undefined)
                     this._pending.delete(key);
             }
             return null;
@@ -1353,6 +1425,60 @@ export default class XwlbridgeWindows extends Extension {
             ra.y < rb.y + rb.height && rb.y < ra.y + ra.height;
     }
 
+    // GNOME shows its modal dialog from ShellWM's
+    // 'create-inhibit-shortcuts-dialog'. Take its handler out for a window of
+    // a process that granted it (mutter then makes the inhibitor silently,
+    // as for its own Xwayland); every other window, and any failure, gets
+    // GNOME's dialog. Blocking the shell's handler is required: it builds a
+    // ModalDialog in _init, which would leak an actor on every auto-allow.
+    _enableInhibitShortcuts() {
+        const wm = global.window_manager;
+        const signalId = GObject.signal_lookup(INHIBIT_SIGNAL, wm.constructor.$gtype);
+        if (!signalId || typeof Main.wm._createInhibitShortcutsDialog !== 'function') {
+            console.warn(`${this.uuid}: this gnome-shell has no ${INHIBIT_SIGNAL}; keyboard-grab grants are not available`);
+            return;
+        }
+        const shellHandler = GObject.signal_handler_find(wm, {signalId: INHIBIT_SIGNAL});
+        if (!shellHandler) {
+            console.warn(`${this.uuid}: the shell's ${INHIBIT_SIGNAL} handler was not found; keyboard-grab grants are not available`);
+            return;
+        }
+        let ours = 0, blocked = false;
+        try {
+            ours = wm.connect(INHIBIT_SIGNAL, (shellwm, win) => this._createInhibitShortcutsDialog(shellwm, win));
+            GObject.signal_handler_block(wm, shellHandler);
+            blocked = true;
+            this._inhibitSwap = {shellHandler, ours};
+        } catch (e) {
+            // Leave the signal as it was: never without an unblocked handler.
+            if (blocked) {
+                try {
+                    GObject.signal_handler_unblock(wm, shellHandler);
+                } catch (e2) {
+                }
+            }
+            if (ours) {
+                try {
+                    wm.disconnect(ours);
+                } catch (e2) {
+                }
+            }
+            this._inhibitSwap = null;
+            console.warn(`${this.uuid}: taking over ${INHIBIT_SIGNAL} failed: ${e}`);
+        }
+    }
+
+    _createInhibitShortcutsDialog(shellwm, win) {
+        try {
+            const tracked = this._windows.get(win)?.tracked;
+            if (tracked?.grant === true)
+                return new AutoAllowDialog({window: win});
+        } catch (e) {
+            console.warn(`${this.uuid}: auto-allowing a shortcut inhibitor failed: ${e}`);
+        }
+        return Main.wm._createInhibitShortcutsDialog(shellwm, win);
+    }
+
     // The D-Bus `Features`: what this mutter can carry out (a feature is
     // advertised only once its method exists).
     _features() {
@@ -1367,6 +1493,8 @@ export default class XwlbridgeWindows extends Extension {
         if (typeof proto.hide_from_window_list === 'function' &&
             typeof proto.show_in_window_list === 'function')
             out.push('skip-taskbar');
+        if (this._inhibitSwap)
+            out.push('shortcuts-inhibit');
         return out;
     }
 
@@ -1664,6 +1792,7 @@ export default class XwlbridgeWindows extends Extension {
         add('SetInitialPositionUnconstrained', this._setInitialPositionUnconstrained);
         add('SetInitialState', this._setInitialState);
         add('SetNoFocus', this._setNoFocus);
+        add('SetShortcutsInhibitGrant', this._setShortcutsInhibitGrant);
         add('SetOpacity', this._setOpacity);
         add('Activate', (pid, [tag, timestamp]) => {
             const win = this._find(tag, pid);
