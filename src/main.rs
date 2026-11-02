@@ -434,6 +434,23 @@ fn main() {
         Ordering::Relaxed,
     );
     CLIP_TRACE.store(config.cliptrace, Ordering::Relaxed);
+    // `xwlbridge-ctl doctor` asks the same selection code for its clipboard
+    // line: print it and stop before anything starts. The query may start
+    // GNOME's on-demand Xwayland, as a run does (the relay's reachability
+    // probe).
+    if config.clipboardpath {
+        let path = clipboard_path_from_env(&config);
+        let backend = bridge::backend::runtime_backend(&config);
+        #[cfg(feature = "xvfb")]
+        let reachable = xvfb::xrelay::reachable;
+        #[cfg(not(feature = "xvfb"))]
+        let reachable = |_: &uidisplay::UiDisplay| true;
+        println!(
+            "{}",
+            clipboard_doctor_line(&config, &path, backend, reachable)
+        );
+        process::exit(0);
+    }
     if config.showwindows {
         crate::log!(
             "-showwindows: HiDPI scaling is {} (S = the largest monitor scale, rounded up)",
@@ -944,8 +961,40 @@ fn setup_ui(
 
 /// Where the stock engines' clipboard goes: relayed with the desktop's
 /// Xwayland (`-clipboard xwayland`, and `auto` on GNOME when the desktop's X
-/// display answers), or `None` for the backend's own clipboard.
-fn xwayland_clipboard(config: &Config) -> Option<uidisplay::UiDisplay> {
+/// display answers), or the backend's own clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardPath {
+    Relay(uidisplay::UiDisplay),
+    Session(SessionFallback),
+    /// `-clipboard xwayland` named, but no display could be resolved: the run stops.
+    Unavailable(String),
+}
+
+/// Why a run falls back to the backend's own clipboard.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SessionFallback {
+    /// The settings do not ask for the relay (`none`/`wlr`/`ext`/`session`, or
+    /// `auto` on a backend that is not GNOME).
+    NotWanted,
+    /// `-clipboard xwayland` needs a stock engine.
+    BuiltinEngine,
+    /// `-xwayland` resolves to the bridge's own display.
+    OwnDisplay(uidisplay::UiDisplay),
+    /// There is no DISPLAY to resolve (`auto` with no `DISPLAY`).
+    NoDisplay,
+    /// The desktop's display does not answer (`auto`).
+    Unreachable(uidisplay::UiDisplay),
+}
+
+/// The one pure decision behind [`xwayland_clipboard`] and the doctor line.
+/// `resolve` and `reachable` are injected so every case can be tested without
+/// an X server.
+fn clipboard_path(
+    config: &Config,
+    current_desktop: Option<&str>,
+    resolve: impl FnOnce(&str) -> Result<uidisplay::UiDisplay, String>,
+    reachable: impl FnOnce(&uidisplay::UiDisplay) -> bool,
+) -> ClipboardPath {
     use config::{BackendType, ClipboardType, EngineType};
     let wanted = match config.clipboard {
         ClipboardType::Xwayland => true,
@@ -953,7 +1002,7 @@ fn xwayland_clipboard(config: &Config) -> Option<uidisplay::UiDisplay> {
             let gnome = match config.backend {
                 BackendType::Gnome => true,
                 BackendType::Wlr => false,
-                BackendType::Auto => std::env::var("XDG_CURRENT_DESKTOP")
+                BackendType::Auto => current_desktop
                     .unwrap_or_default()
                     .split(':')
                     .any(|d| d.eq_ignore_ascii_case("GNOME")),
@@ -963,16 +1012,13 @@ fn xwayland_clipboard(config: &Config) -> Option<uidisplay::UiDisplay> {
         _ => false,
     };
     if !wanted {
-        return None;
+        return ClipboardPath::Session(SessionFallback::NotWanted);
     }
     if config.engine == EngineType::Builtin {
-        crate::warning!(
-            "-clipboard xwayland needs -engine xvfb or xvnc; using the session clipboard"
-        );
-        return None;
+        return ClipboardPath::Session(SessionFallback::BuiltinEngine);
     }
     let arg = config.xwayland.as_deref().unwrap_or("auto");
-    match uidisplay::resolve(arg) {
+    match resolve(arg) {
         // our own display, or a stale DISPLAY pointing at one of ours, would relay with itself
         Ok(d)
             if config.display.is_some_and(|n| {
@@ -984,28 +1030,233 @@ fn xwayland_clipboard(config: &Config) -> Option<uidisplay::UiDisplay> {
                     == Some(&n.to_string())
             }) =>
         {
-            crate::warning!(
-                "-xwayland {}: that is the bridge's own display; using the session clipboard",
-                d.display.to_string_lossy()
-            );
-            None
+            ClipboardPath::Session(SessionFallback::OwnDisplay(d))
         }
-        #[cfg(feature = "xvfb")]
-        Ok(d) if config.clipboard == ClipboardType::Auto && !xvfb::xrelay::reachable(&d) => {
-            crate::log!(
-                "the desktop's X display {} doesn't answer; using the session clipboard",
-                d.display.to_string_lossy()
-            );
-            None
+        Ok(d) if config.clipboard == ClipboardType::Auto && !reachable(&d) => {
+            ClipboardPath::Session(SessionFallback::Unreachable(d))
         }
-        Ok(d) => Some(d),
+        Ok(d) => ClipboardPath::Relay(d),
         Err(_) if config.clipboard == ClipboardType::Auto => {
-            crate::log!(
-                "no desktop X display to relay the clipboard with (no DISPLAY); using the session clipboard"
+            ClipboardPath::Session(SessionFallback::NoDisplay)
+        }
+        Err(e) => ClipboardPath::Unavailable(e),
+    }
+}
+
+/// [`clipboard_path`] for this process's environment and build.
+fn clipboard_path_from_env(config: &Config) -> ClipboardPath {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    #[cfg(feature = "xvfb")]
+    let reachable = xvfb::xrelay::reachable;
+    #[cfg(not(feature = "xvfb"))]
+    let reachable = |_: &uidisplay::UiDisplay| true;
+    clipboard_path(config, desktop.as_deref(), uidisplay::resolve, reachable)
+}
+
+/// The doctor's one line: which clipboard path a run with this configuration
+/// and environment uses, what it carries, and how to get the relay. `backend`
+/// is the one a run would choose now ([`bridge::backend::runtime_backend`]),
+/// not just the XDG name [`clipboard_path`] tests for `auto`; `reachable` is
+/// only probed for an explicit `-clipboard xwayland` (a run retries forever
+/// there, so the line says the clipboard is idle until it answers).
+fn clipboard_doctor_line(
+    config: &Config,
+    path: &ClipboardPath,
+    backend: bridge::backend::RuntimeBackend,
+    reachable: impl FnOnce(&uidisplay::UiDisplay) -> bool,
+) -> String {
+    use bridge::backend::RuntimeBackend;
+    use config::{ClipboardType, EngineType};
+    let builtin = config.engine == EngineType::Builtin;
+    let size_limit = if builtin {
+        "Wayland values up to 64 MiB are carried (larger ones are refused)"
+    } else {
+        "a Wayland value larger than one X request is refused instead of sent with INCR"
+    };
+    match path {
+        ClipboardPath::Relay(d) => {
+            let carries = if config.noprimary {
+                "CLIPBOARD only (-noprimary), every type for it both ways (INCR, aliases; \
+                 MULTIPLE refused as mutter does)"
+            } else {
+                "every selection type both ways (CLIPBOARD and PRIMARY, INCR, aliases; \
+                 MULTIPLE refused as mutter does)"
+            };
+            let mut line = format!(
+                "clipboard: relay with the desktop's Xwayland ({}): {carries}, no \
+                 remote-desktop session needed.",
+                d.display.to_string_lossy()
             );
+            if config.clipboard == ClipboardType::Xwayland && !reachable(d) {
+                line.push_str(
+                    " It does not answer now: the relay retries, and X apps have no clipboard \
+                     until it answers.",
+                );
+            }
+            line
+        }
+        ClipboardPath::Session(why) => {
+            let reason = match why {
+                SessionFallback::NotWanted => match config.clipboard {
+                    ClipboardType::None => "clipboard=none".to_string(),
+                    ClipboardType::Wlr => "clipboard=wlr".to_string(),
+                    ClipboardType::Ext => "clipboard=ext".to_string(),
+                    ClipboardType::Session => "clipboard=session".to_string(),
+                    ClipboardType::Auto if builtin => {
+                        "clipboard=auto with the built-in engine".to_string()
+                    }
+                    ClipboardType::Auto if backend == RuntimeBackend::Gnome => {
+                        "clipboard=auto; XDG_CURRENT_DESKTOP does not name GNOME".to_string()
+                    }
+                    ClipboardType::Auto => "clipboard=auto".to_string(),
+                    ClipboardType::Xwayland => "clipboard=xwayland".to_string(),
+                },
+                SessionFallback::BuiltinEngine => "the built-in engine".to_string(),
+                SessionFallback::OwnDisplay(d) => format!(
+                    "-xwayland {} is the bridge's own display",
+                    d.display.to_string_lossy()
+                ),
+                SessionFallback::NoDisplay => "no DISPLAY".to_string(),
+                SessionFallback::Unreachable(d) => {
+                    format!("DISPLAY {} does not answer", d.display.to_string_lossy())
+                }
+            };
+            if config.clipboard == ClipboardType::None {
+                return "clipboard: off (-clipboard none): X apps have no clipboard exchange \
+                        with the desktop. Use -clipboard auto to share text."
+                    .to_string();
+            }
+            let data_control = backend == RuntimeBackend::Wlr
+                && (config.clipboard.wants_wlr() || config.clipboard.wants_ext());
+            let hint = if backend == RuntimeBackend::Wlr && !data_control {
+                "Use -clipboard auto to share text with the desktop.".to_string()
+            } else if builtin {
+                if backend == RuntimeBackend::Wlr && data_control {
+                    "-clipboard xwayland with a stock engine (engine=xvnc with TigerVNC, or \
+                     xvfb) relays every type with the X display DISPLAY or -xwayland names."
+                        .to_string()
+                } else if backend == RuntimeBackend::Gnome
+                    && why == &SessionFallback::NotWanted
+                    && matches!(
+                        config.clipboard,
+                        ClipboardType::Session | ClipboardType::Wlr | ClipboardType::Ext
+                    )
+                {
+                    "-clipboard auto (or xwayland) with a stock engine (engine=xvnc with \
+                     TigerVNC, or xvfb) relays every type."
+                        .to_string()
+                } else {
+                    "The relay needs a stock engine (engine=xvnc with TigerVNC, or xvfb)."
+                        .to_string()
+                }
+            } else {
+                match why {
+                    SessionFallback::BuiltinEngine => {
+                        "The relay needs a stock engine (engine=xvnc with TigerVNC, or xvfb)."
+                            .to_string()
+                    }
+                    SessionFallback::OwnDisplay(_) => {
+                        "Point -xwayland at the desktop's Xwayland display.".to_string()
+                    }
+                    SessionFallback::NoDisplay | SessionFallback::Unreachable(_) => {
+                        "Run in the GNOME session with DISPLAY set to the desktop's Xwayland \
+                         (running or startable on demand)."
+                            .to_string()
+                    }
+                    SessionFallback::NotWanted
+                        if config.clipboard == ClipboardType::Auto
+                            && backend == RuntimeBackend::Gnome =>
+                    {
+                        "Set XDG_CURRENT_DESKTOP, use -backend gnome, or use -clipboard \
+                         xwayland to get the relay."
+                            .to_string()
+                    }
+                    SessionFallback::NotWanted if backend == RuntimeBackend::Gnome => {
+                        "-clipboard auto (or xwayland) on the GNOME backend with a stock engine \
+                         relays every type."
+                            .to_string()
+                    }
+                    SessionFallback::NotWanted => {
+                        "-clipboard xwayland relays with whatever DISPLAY or -xwayland names."
+                            .to_string()
+                    }
+                }
+            };
+            let mut line = if data_control {
+                let selection = if config.noprimary {
+                    "CLIPBOARD only (-noprimary)"
+                } else {
+                    "CLIPBOARD and PRIMARY"
+                };
+                format!(
+                    "clipboard: wlr data-control fallback ({reason}): text only, {selection}, \
+                     at any time, without a session; {size_limit}."
+                )
+            } else if backend == RuntimeBackend::Wlr {
+                format!(
+                    "clipboard: no clipboard ({reason}): the wlr backend bridges through \
+                     data-control only with -clipboard auto, wlr or ext; X apps have no \
+                     clipboard exchange with the desktop."
+                )
+            } else {
+                let when = if config.showwindows {
+                    "at any time while the desktop is unlocked, through a remote-desktop \
+                     session the bridge creates and never starts (no sharing indicator)"
+                } else {
+                    "only while a remote-desktop session runs"
+                };
+                format!(
+                    "clipboard: GNOME fallback through a remote-desktop session ({reason}): \
+                     text only, CLIPBOARD only, {when}; {size_limit}."
+                )
+            };
+            if !hint.is_empty() {
+                line.push(' ');
+                line.push_str(&hint);
+            }
+            line
+        }
+        ClipboardPath::Unavailable(_) => {
+            "clipboard: -clipboard xwayland and no DISPLAY to relay with: the run stops \
+             (exit 2)."
+                .to_string()
+        }
+    }
+}
+
+/// Where the stock engines' clipboard goes, or `None` for the backend's own.
+fn xwayland_clipboard(config: &Config) -> Option<uidisplay::UiDisplay> {
+    match clipboard_path_from_env(config) {
+        ClipboardPath::Relay(d) => Some(d),
+        ClipboardPath::Session(why) => {
+            match why {
+                SessionFallback::NotWanted => {}
+                SessionFallback::BuiltinEngine => {
+                    crate::warning!(
+                        "-clipboard xwayland needs -engine xvfb or xvnc; using the session clipboard"
+                    );
+                }
+                SessionFallback::OwnDisplay(d) => {
+                    crate::warning!(
+                        "-xwayland {}: that is the bridge's own display; using the session clipboard",
+                        d.display.to_string_lossy()
+                    );
+                }
+                SessionFallback::NoDisplay => {
+                    crate::log!(
+                        "no desktop X display to relay the clipboard with (no DISPLAY); using the session clipboard"
+                    );
+                }
+                SessionFallback::Unreachable(d) => {
+                    crate::log!(
+                        "the desktop's X display {} doesn't answer; using the session clipboard",
+                        d.display.to_string_lossy()
+                    );
+                }
+            }
             None
         }
-        Err(e) => {
+        ClipboardPath::Unavailable(e) => {
             crate::warning!("-clipboard xwayland: {e}");
             process::exit(2);
         }
@@ -1144,7 +1395,12 @@ fn bind_sockets(path: &str) -> io::Result<Vec<UnixListener>> {
 
 #[cfg(test)]
 mod tests {
-    use super::decide_exit;
+    use super::{
+        ClipboardPath, SessionFallback, clipboard_doctor_line, clipboard_path, decide_exit,
+    };
+    use crate::bridge::backend::RuntimeBackend;
+    use crate::config::Config;
+    use std::ffi::OsString;
     use std::io;
     use std::os::unix::process::ExitStatusExt;
     use std::process::ExitStatus;
@@ -1154,6 +1410,573 @@ mod tests {
     }
     fn killed(sig: i32) -> Option<io::Result<ExitStatus>> {
         Some(Ok(ExitStatus::from_raw(sig)))
+    }
+
+    fn clipboard_config(args: &[&str]) -> Config {
+        let argv: Vec<OsString> = args.iter().map(OsString::from).collect();
+        Config::parse_args("xwlbridge", &argv).unwrap().0
+    }
+
+    fn clipboard_display(name: &str) -> crate::uidisplay::UiDisplay {
+        crate::uidisplay::UiDisplay {
+            display: OsString::from(name),
+            xauthority: None,
+        }
+    }
+
+    fn select_path(
+        config: &Config,
+        desktop: Option<&str>,
+        resolved: Result<&str, &str>,
+        reachable: bool,
+    ) -> ClipboardPath {
+        let resolved = resolved.map(str::to_string).map_err(str::to_string);
+        clipboard_path(
+            config,
+            desktop,
+            move |_| match resolved {
+                Ok(d) => Ok(clipboard_display(&d)),
+                Err(e) => Err(e),
+            },
+            |_| reachable,
+        )
+    }
+
+    /// Every row of the selection table; breaking a decision branch breaks its row.
+    #[test]
+    fn clipboard_path_selects_relay_or_session_fallback() {
+        let relay = clipboard_display(":0");
+        // auto: the GNOME backend with a stock engine relays through DISPLAY
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+                Some("GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Relay(relay.clone())
+        );
+        // auto: a desktop named GNOME makes backend=auto GNOME
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-engine", "xvnc"]),
+                Some("ubuntu:GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Relay(relay.clone())
+        );
+        // explicit xwayland relays even when auto would not have checked reachability
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-clipboard", "xwayland", "-engine", "xvfb"]),
+                None,
+                Ok(":0"),
+                false,
+            ),
+            ClipboardPath::Relay(relay.clone())
+        );
+        // auto on a non-GNOME backend does not relay
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "wlr", "-engine", "xvfb"]),
+                Some("GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NotWanted)
+        );
+        // -clipboard session does not relay
+        assert_eq!(
+            select_path(
+                &clipboard_config(&[
+                    "-clipboard",
+                    "session",
+                    "-backend",
+                    "gnome",
+                    "-engine",
+                    "xvfb"
+                ]),
+                Some("GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NotWanted)
+        );
+        // auto with the built-in engine does not relay
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "builtin"]),
+                Some("GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NotWanted)
+        );
+        // explicit xwayland still refuses the built-in engine
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-clipboard", "xwayland", "-engine", "builtin"]),
+                None,
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::BuiltinEngine)
+        );
+        // auto with no DISPLAY falls back
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+                Some("GNOME"),
+                Err("no DISPLAY"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NoDisplay)
+        );
+        // auto with a DISPLAY that does not answer falls back
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+                Some("GNOME"),
+                Ok(":0"),
+                false,
+            ),
+            ClipboardPath::Session(SessionFallback::Unreachable(relay.clone()))
+        );
+        // our own display would relay with itself, so it falls back
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-display", "20"]),
+                Some("GNOME"),
+                Ok(":20.0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::OwnDisplay(clipboard_display(":20.0")))
+        );
+        // explicit xwayland without a display is fatal, not a fallback
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-clipboard", "xwayland", "-engine", "xvfb"]),
+                None,
+                Err("boom"),
+                true,
+            ),
+            ClipboardPath::Unavailable("boom".to_string())
+        );
+        // backend=auto with no GNOME name is not GNOME (kills Auto => true)
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-engine", "xvfb"]),
+                None,
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NotWanted)
+        );
+        // ... and neither is a desktop named KDE
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-engine", "xvfb"]),
+                Some("KDE"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::NotWanted)
+        );
+        // one component of a colon list, case-insensitively
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-engine", "xvfb"]),
+                Some("ubuntu:gnome"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Relay(relay.clone())
+        );
+        // a different display number is not our own (kills display.is_some() and a prefix match)
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-display", "20"]),
+                Some("GNOME"),
+                Ok(":2"),
+                true,
+            ),
+            ClipboardPath::Relay(clipboard_display(":2"))
+        );
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-display", "20"]),
+                Some("GNOME"),
+                Ok(":0"),
+                true,
+            ),
+            ClipboardPath::Relay(clipboard_display(":0"))
+        );
+        // ... but "unix:20" is
+        assert_eq!(
+            select_path(
+                &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-display", "20"]),
+                Some("GNOME"),
+                Ok("unix:20"),
+                true,
+            ),
+            ClipboardPath::Session(SessionFallback::OwnDisplay(clipboard_display("unix:20")))
+        );
+    }
+
+    /// The resolver receives the `-xwayland` value (or "auto"), not a constant.
+    #[test]
+    fn clipboard_path_passes_the_xwayland_argument() {
+        let seen = |args: &[&str]| {
+            let config = clipboard_config(args);
+            let mut arg = String::new();
+            let path = clipboard_path(
+                &config,
+                None,
+                |a: &str| {
+                    arg.push_str(a);
+                    Ok(clipboard_display(":0"))
+                },
+                |_| true,
+            );
+            assert!(matches!(path, ClipboardPath::Relay(_)));
+            arg
+        };
+        assert_eq!(seen(&["-backend", "gnome", "-engine", "xvfb"]), "auto");
+        assert_eq!(
+            seen(&["-backend", "gnome", "-engine", "xvfb", "-xwayland", ":5"]),
+            ":5"
+        );
+    }
+
+    fn doctor_line(
+        config: &Config,
+        path: ClipboardPath,
+        backend: RuntimeBackend,
+        reachable: bool,
+    ) -> String {
+        clipboard_doctor_line(config, &path, backend, |_| reachable)
+    }
+
+    fn line_has(line: &str, present: &[&str], absent: &[&str]) {
+        for p in present {
+            assert!(line.contains(p), "missing {p:?} in {line:?}");
+        }
+        for a in absent {
+            assert!(!line.contains(a), "unexpected {a:?} in {line:?}");
+        }
+    }
+
+    /// One row per case the doctor line must distinguish.
+    #[test]
+    fn clipboard_doctor_line_reports_each_case() {
+        use RuntimeBackend::{Gnome, Wlr};
+
+        // relay, every type
+        let relay = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+            ClipboardPath::Relay(clipboard_display(":0")),
+            Gnome,
+            true,
+        );
+        line_has(
+            &relay,
+            &[
+                "relay with the desktop's Xwayland (:0)",
+                "every selection type both ways",
+                "CLIPBOARD and PRIMARY",
+                "no remote-desktop session needed",
+            ],
+            &["one X request", "fallback", "retries"],
+        );
+
+        // relay under -noprimary: CLIPBOARD only
+        let noprimary = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-noprimary"]),
+            ClipboardPath::Relay(clipboard_display(":0")),
+            Gnome,
+            true,
+        );
+        line_has(
+            &noprimary,
+            &["CLIPBOARD only (-noprimary)"],
+            &["CLIPBOARD and PRIMARY"],
+        );
+
+        // explicit relay whose display does not answer: retries, clipboard idle
+        let retrying = doctor_line(
+            &clipboard_config(&["-clipboard", "xwayland", "-engine", "xvfb"]),
+            ClipboardPath::Relay(clipboard_display(":0")),
+            Gnome,
+            false,
+        );
+        line_has(
+            &retrying,
+            &[
+                "does not answer now",
+                "the relay retries",
+                "no clipboard until it answers",
+            ],
+            &["fallback"],
+        );
+
+        // -clipboard none: off
+        let none = doctor_line(
+            &clipboard_config(&["-clipboard", "none", "-backend", "gnome"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &none,
+            &[
+                "off (-clipboard none)",
+                "no clipboard exchange with the desktop",
+                "Use -clipboard auto",
+            ],
+            &["fallback", "remote-desktop session"],
+        );
+
+        // GNOME fallback without -showwindows: only while a session runs
+        let session = doctor_line(
+            &clipboard_config(&[
+                "-clipboard",
+                "session",
+                "-backend",
+                "gnome",
+                "-engine",
+                "xvfb",
+            ]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &session,
+            &[
+                "GNOME fallback through a remote-desktop session",
+                "text only, CLIPBOARD only",
+                "only while a remote-desktop session runs",
+                "a Wayland value larger than one X request",
+            ],
+            &[
+                "at any time while the desktop is unlocked",
+                "wlr data-control",
+                "nothing normally keeps",
+            ],
+        );
+
+        // ... with -showwindows: through the unstarted session, while unlocked
+        let shown = doctor_line(
+            &clipboard_config(&[
+                "-clipboard",
+                "session",
+                "-backend",
+                "gnome",
+                "-engine",
+                "xvfb",
+                "-showwindows",
+            ]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &shown,
+            &[
+                "at any time while the desktop is unlocked",
+                "creates and never starts",
+                "no sharing indicator",
+            ],
+            &["nothing normally keeps", "no clipboard exchange"],
+        );
+
+        // built-in engine: its 64 MiB store, not the stock one-request limit,
+        // and the stock-engine hint
+        let builtin = doctor_line(
+            &clipboard_config(&[
+                "-clipboard",
+                "session",
+                "-backend",
+                "gnome",
+                "-engine",
+                "builtin",
+            ]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &builtin,
+            &[
+                "64 MiB",
+                "-clipboard auto (or xwayland)",
+                "with a stock engine",
+                "engine=xvnc with TigerVNC, or xvfb",
+            ],
+            &["one X request"],
+        );
+
+        // built-in engine on the wlr data-control path: only the X display
+        // relay (with a stock engine) carries every type
+        let builtin_wlr = doctor_line(
+            &clipboard_config(&["-backend", "wlr", "-engine", "builtin"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Wlr,
+            true,
+        );
+        line_has(
+            &builtin_wlr,
+            &[
+                "wlr data-control fallback",
+                "-clipboard xwayland with a stock engine",
+                "DISPLAY or -xwayland names",
+            ],
+            &["one X request"],
+        );
+
+        // auto with the built-in engine: the reason is the engine, not the
+        // desktop name, and the hint is the plain stock-engine one
+        let builtin_auto = doctor_line(
+            &clipboard_config(&["-engine", "builtin"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &builtin_auto,
+            &["with the built-in engine", "stock engine"],
+            &["XDG_CURRENT_DESKTOP", "(("],
+        );
+        let builtin_auto_gnome = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "builtin"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &builtin_auto_gnome,
+            &["with the built-in engine", "stock engine"],
+            &["XDG_CURRENT_DESKTOP", "(("],
+        );
+
+        // wlr backend: data-control, at any time, no session
+        let wlr = doctor_line(
+            &clipboard_config(&["-backend", "wlr", "-engine", "xvfb"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Wlr,
+            true,
+        );
+        line_has(
+            &wlr,
+            &[
+                "wlr data-control fallback",
+                "CLIPBOARD and PRIMARY",
+                "at any time",
+                "text only",
+            ],
+            &["remote-desktop session", "GNOME fallback"],
+        );
+
+        // -clipboard session on wlr bridges nothing
+        let wlr_session = doctor_line(
+            &clipboard_config(&[
+                "-clipboard",
+                "session",
+                "-backend",
+                "wlr",
+                "-engine",
+                "xvfb",
+            ]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Wlr,
+            true,
+        );
+        line_has(
+            &wlr_session,
+            &["no clipboard", "-clipboard auto"],
+            &["remote-desktop session", "wlr data-control fallback"],
+        );
+
+        // auto that failed only the XDG name test, with mutter on the bus, is
+        // still the GNOME RD clipboard (not wlr data-control)
+        let auto_gnome = doctor_line(
+            &clipboard_config(&["-engine", "xvfb"]),
+            ClipboardPath::Session(SessionFallback::NotWanted),
+            Gnome,
+            true,
+        );
+        line_has(
+            &auto_gnome,
+            &[
+                "GNOME fallback through a remote-desktop session",
+                "Set XDG_CURRENT_DESKTOP",
+                "use -backend gnome",
+            ],
+            &["wlr data-control", "not GNOME"],
+        );
+
+        // no DISPLAY
+        let nodisplay = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+            ClipboardPath::Session(SessionFallback::NoDisplay),
+            Gnome,
+            true,
+        );
+        line_has(
+            &nodisplay,
+            &[
+                "no DISPLAY",
+                "DISPLAY set to the desktop's Xwayland",
+                "startable on demand",
+            ],
+            &["wlr data-control"],
+        );
+
+        // DISPLAY that does not answer
+        let unreachable = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "xvfb"]),
+            ClipboardPath::Session(SessionFallback::Unreachable(clipboard_display(":0"))),
+            Gnome,
+            true,
+        );
+        line_has(
+            &unreachable,
+            &[
+                "DISPLAY :0 does not answer",
+                "DISPLAY set to the desktop's Xwayland",
+            ],
+            &["wlr data-control"],
+        );
+
+        // our own display
+        let own = doctor_line(
+            &clipboard_config(&["-backend", "gnome", "-engine", "xvfb", "-display", "20"]),
+            ClipboardPath::Session(SessionFallback::OwnDisplay(clipboard_display(":20.0"))),
+            Gnome,
+            true,
+        );
+        line_has(
+            &own,
+            &[
+                ":20.0 is the bridge's own display",
+                "Point -xwayland at the desktop's",
+            ],
+            &["wlr data-control"],
+        );
+
+        // unavailable: stops, and no resolve()/RealVNC text
+        let unavailable = doctor_line(
+            &clipboard_config(&["-clipboard", "xwayland", "-engine", "xvfb"]),
+            ClipboardPath::Unavailable("-uidisplay auto: RealVNC's UI needs a DISPLAY".to_string()),
+            Gnome,
+            true,
+        );
+        line_has(
+            &unavailable,
+            &["no DISPLAY to relay with", "stops (exit 2)"],
+            &["RealVNC", "uidisplay", "fallback"],
+        );
     }
 
     #[test]

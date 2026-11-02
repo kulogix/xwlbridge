@@ -66,7 +66,8 @@ X server engines available (and refuses RealVNC's own `Xvnc`), RealVNC Server's
 version, licence, authentication and encryption, RealVNC's system service and
 the port, the AppIndicator extension (tray icon), the window extension
 (installed, enabled, running, version), GNOME's own Remote Desktop
-settings, automatic login, the screen lock, and the service's state.
+settings, automatic login, the screen lock, the service's state, and the
+clipboard path a run would use (relay or backend fallback).
 
 ## RealVNC's system service and port 5900
 

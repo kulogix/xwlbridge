@@ -1209,6 +1209,32 @@ cmd_doctor() {
     report fail engine.selected "${ERR:-cannot build the command}"
   fi
 
+  # The bridge's own clipboard answer, for the command the service would run.
+  # The argv is CMD's, so the option goes right after argv[0]: parse_args sees
+  # it before the wrapped command. The query may start GNOME's on-demand
+  # Xwayland, as a run does.
+  section "Clipboard"
+  local clip_line clip_rc
+  if [ $brc -ne 0 ]; then
+    report info bridge.clipboard "clipboard path not checked: ${ERR:-cannot build the command}"
+  elif ! grep -q -- '-clipboardpath' <<<"$help"; then
+    report info bridge.clipboard "clipboard path not checked: $bridge is older than the clipboard query"
+  else
+    local -a cenv=()
+    local d cd xr xa
+    d=$(session_env DISPLAY); cenv+=("DISPLAY=$d")
+    cd=$(session_env XDG_CURRENT_DESKTOP); cenv+=("XDG_CURRENT_DESKTOP=$cd")
+    xr=$(session_env XDG_RUNTIME_DIR); cenv+=("XDG_RUNTIME_DIR=$xr")
+    xa=$(session_env XAUTHORITY); [ -n "$xa" ] && cenv+=("XAUTHORITY=$xa")
+    clip_line=$(t5 env "${cenv[@]}" "${CMD_ENV[@]}" "${CMD[0]}" -clipboardpath "${CMD[@]:1}" 2>/dev/null)
+    clip_rc=$?
+    if [ $clip_rc -ne 0 ] || [ -z "$clip_line" ]; then
+      report info bridge.clipboard "clipboard path not checked: the bridge did not answer its clipboard query"
+    else
+      report info bridge.clipboard "$clip_line"
+    fi
+  fi
+
   local port=""
   if [ "$MODE" = realvnc ]; then
   # -------------------------------------------------------------- RealVNC

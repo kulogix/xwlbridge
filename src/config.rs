@@ -21,6 +21,8 @@ define_config! {
         screen: ScreenType = choice("auto"),
         /// clipboard protocol
         clipboard: ClipboardType = choice("auto"),
+        /// print which clipboard path this run would take and exit (for xwlbridge-ctl doctor)
+        clipboardpath: bool = flag,
         /// output configuration protocol (used for dynamic resolution; gnome: DisplayConfig, one of the monitor's own modes)
         outmgr: OutMgrType = choice("auto"),
         /// cursor source (if none, it's baked into the screen capture)

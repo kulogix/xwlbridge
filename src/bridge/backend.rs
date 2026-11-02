@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::bridge::Server;
-use crate::config::BackendType;
+use crate::config::{BackendType, Config};
 
 pub fn spawn(server: Arc<Server>) {
     match server.config.backend {
@@ -110,6 +110,71 @@ fn gnome_detected() -> bool {
     }
 }
 
+/// The backend a run would use right now, without [`gnome_detected`]'s wait.
+/// The doctor needs this to describe the clipboard fallback: a run decides by
+/// mutter's RemoteDesktop API on the bus, then by the desktop's name and the
+/// compositor's capture protocols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RuntimeBackend {
+    Gnome,
+    Wlr,
+}
+
+/// [`RuntimeBackend`] for this process's environment and build.
+pub(crate) fn runtime_backend(config: &Config) -> RuntimeBackend {
+    let desktop = std::env::var("XDG_CURRENT_DESKTOP").ok();
+    #[cfg(feature = "gnome")]
+    {
+        runtime_backend_with(
+            config,
+            desktop.as_deref(),
+            true,
+            crate::bridge::gnome::available,
+            compositor_has_capture,
+        )
+    }
+    #[cfg(not(feature = "gnome"))]
+    {
+        runtime_backend_with(config, desktop.as_deref(), false, || false, || None)
+    }
+}
+
+/// The pure part of [`runtime_backend`], with the probes injected. A build
+/// without the gnome feature always ends on the wayland backend (an explicit
+/// `-backend gnome` warns and falls back), as [`spawn_gnome`] does.
+pub(crate) fn runtime_backend_with(
+    config: &Config,
+    current_desktop: Option<&str>,
+    build_has_gnome: bool,
+    available: impl FnOnce() -> bool,
+    has_capture: impl FnOnce() -> Option<bool>,
+) -> RuntimeBackend {
+    match config.backend {
+        BackendType::Wlr => RuntimeBackend::Wlr,
+        BackendType::Gnome if build_has_gnome => RuntimeBackend::Gnome,
+        BackendType::Gnome => RuntimeBackend::Wlr,
+        BackendType::Auto => {
+            if !build_has_gnome {
+                return RuntimeBackend::Wlr;
+            }
+            if available() {
+                return RuntimeBackend::Gnome;
+            }
+            let names_gnome = current_desktop
+                .unwrap_or_default()
+                .split(':')
+                .any(|d| d.eq_ignore_ascii_case("GNOME"));
+            if !names_gnome {
+                return RuntimeBackend::Wlr;
+            }
+            match has_capture() {
+                Some(true) => RuntimeBackend::Wlr,
+                _ => RuntimeBackend::Gnome,
+            }
+        }
+    }
+}
+
 #[cfg(feature = "gnome")]
 fn spawn_gnome(server: Arc<Server>) {
     crate::bridge::gnome::spawn(server)
@@ -135,4 +200,66 @@ fn gnome_detected() -> bool {
         );
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RuntimeBackend, runtime_backend_with};
+    use crate::config::Config;
+
+    fn config(args: &[&str]) -> Config {
+        let argv: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
+        Config::parse_args("xwlbridge", &argv).unwrap().0
+    }
+
+    /// The doctor's backend choice: mutter's API first, then the name and the
+    /// compositor's capture protocols, and never the 30 s wait.
+    #[test]
+    fn runtime_backend_matches_a_runs_choice_without_waiting() {
+        use RuntimeBackend::{Gnome, Wlr};
+        let auto = config(&[]);
+        assert_eq!(
+            runtime_backend_with(&auto, None, true, || true, || None),
+            Gnome,
+            "mutter's RemoteDesktop API means GNOME whatever the name says"
+        );
+        assert_eq!(
+            runtime_backend_with(&auto, Some("KDE"), true, || false, || None),
+            Wlr
+        );
+        assert_eq!(
+            runtime_backend_with(&auto, Some("ubuntu:gnome"), true, || false, || Some(false)),
+            Gnome
+        );
+        assert_eq!(
+            runtime_backend_with(&auto, Some("GNOME:Phosh"), true, || false, || Some(true)),
+            Wlr,
+            "a GNOME name over a compositor with wlroots capture is wlr"
+        );
+        assert_eq!(
+            runtime_backend_with(&auto, Some("GNOME"), true, || false, || None),
+            Gnome
+        );
+        assert_eq!(
+            runtime_backend_with(
+                &config(&["-backend", "gnome"]),
+                None,
+                false,
+                || true,
+                || None
+            ),
+            Wlr,
+            "a build without the gnome feature falls back to wayland"
+        );
+        assert_eq!(
+            runtime_backend_with(
+                &config(&["-backend", "wlr"]),
+                Some("GNOME"),
+                true,
+                || true,
+                || None
+            ),
+            Wlr
+        );
+    }
 }

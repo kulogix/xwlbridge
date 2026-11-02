@@ -32,6 +32,7 @@ for f in /etc/xwlbridge/xwlbridge.conf /etc/vnc/config.d/common /etc/vnc/config.
   [ -r "$f" ] && grep -qvE '^[[:space:]]*($|#)' "$f" 2>/dev/null && printf 'note this machine has settings in %s\n' "$f"
 done
 MARK=$T/EXECUTED
+export BRIDGE_RAN=$T/BRIDGE_RAN
 
 # fake bridge: prints its argv and what "Xvnc"/"Xvfb" resolve to on its PATH
 mkdir -p "$T/pkg/bin"
@@ -39,6 +40,7 @@ cat >"$T/pkg/bin/xwlbridge" <<'EOF'
 #!/bin/bash
 [ "${1:-}" = -version ] && { echo "xwlbridge 0.0.8"; exit 0; }
 [ "${1:-}" = -help ] && { echo " -backend auto|wlr|gnome"; echo " -engine builtin|xvfb|xvnc"; echo " -uidisplay display|auto"; exit 0; }
+touch "$BRIDGE_RAN"
 printf 'ARG=%s\n' "$@"
 printf 'XVNC=%s\n' "$(readlink -f "$(command -v Xvnc)" 2>/dev/null)"
 printf 'XVFB=%s\n' "$(readlink -f "$(command -v Xvfb)" 2>/dev/null)"
@@ -484,6 +486,45 @@ if command -v python3 >/dev/null; then
   check "doctor reports the RealVNC Xvnc as never used" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert any(c["id"]=="engine.realvnc_xvnc" and "never used" in c["summary"] for c in d["checks"])' "$T/doctor.json"
 fi
 check "doctor never executed a decoy" test ! -e "$MARK"
+
+# ---- doctor: the clipboard line asks the bridge with its -clipboardpath option
+rm -f "$BRIDGE_RAN"
+PATH="$T/empty:$SYS" "$C" --display doctor --json >"$T/doctor_clip_old.json" 2>/dev/null
+check "doctor: old bridge without -clipboardpath -> not checked" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d.get("bridge.clipboard"); assert c is not None and c["status"]=="info" and "older than the clipboard query" in c["summary"], c' "$T/doctor_clip_old.json"
+check "doctor: old bridge never ran the clipboard query" test ! -e "$BRIDGE_RAN"
+
+mkdir -p "$T/newpkg"
+cp "$CTL" "$T/newpkg/xwlbridge-ctl"; chmod 755 "$T/newpkg/xwlbridge-ctl"
+cat >"$T/newpkg/xwlbridge" <<'EOF'
+#!/bin/bash
+[ "${1:-}" = -version ] && { echo "xwlbridge 0.0.9"; exit 0; }
+[ "${1:-}" = -help ] && { echo " -backend auto|wlr|gnome"; echo " -engine builtin|xvfb|xvnc"; echo " -uidisplay display|auto"; echo " -clipboardpath"; exit 0; }
+if [ "${1:-}" = -clipboardpath ]; then shift; printf 'CLIP:'; printf ' %s' "$@"; printf '\n'; exit 0; fi
+touch "$BRIDGE_RAN"
+printf 'ARG=%s\n' "$@"
+EOF
+chmod 755 "$T/newpkg/xwlbridge"; NEWC=$T/newpkg/xwlbridge-ctl
+PATH="$T/empty:$SYS" "$NEWC" --display doctor --json >"$T/doctor_clip_new.json" 2>/dev/null
+check "doctor: new bridge clipboard line is its answer" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d.get("bridge.clipboard"); assert c is not None and c["status"]=="info" and c["summary"].startswith("CLIP: "), c' "$T/doctor_clip_new.json"
+newargs=$(PATH="$T/empty:$SYS" "$NEWC" --display command 2>/dev/null)
+newargs=${newargs#"$T/newpkg/xwlbridge"}; newargs=${newargs# }
+check "doctor: the clipboard query gets the service's argv" python3 -c 'import json,sys; c=[c for c in json.load(open(sys.argv[1]))["checks"] if c["id"]=="bridge.clipboard"][0]; assert c["summary"]=="CLIP: "+sys.argv[2], (c, sys.argv[2])' "$T/doctor_clip_new.json" "$newargs"
+
+mkdir -p "$T/slowpkg"
+cp "$CTL" "$T/slowpkg/xwlbridge-ctl"; chmod 755 "$T/slowpkg/xwlbridge-ctl"
+cat >"$T/slowpkg/xwlbridge" <<'EOF'
+#!/bin/bash
+[ "${1:-}" = -version ] && { echo "xwlbridge 0.0.9"; exit 0; }
+[ "${1:-}" = -help ] && { echo " -backend auto|wlr|gnome"; echo " -engine builtin|xvfb|xvnc"; echo " -uidisplay display|auto"; echo " -clipboardpath"; exit 0; }
+if [ "${1:-}" = -clipboardpath ]; then sleep 30; echo LATE; exit 0; fi
+touch "$BRIDGE_RAN"
+EOF
+chmod 755 "$T/slowpkg/xwlbridge"; SLOWC=$T/slowpkg/xwlbridge-ctl
+clip_start=$SECONDS
+PATH="$T/empty:$SYS" "$SLOWC" --display doctor --json >"$T/doctor_clip_slow.json" 2>/dev/null
+clip_elapsed=$((SECONDS - clip_start))
+check "doctor: a bridge that hangs on -clipboardpath -> not checked in t5" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d.get("bridge.clipboard"); assert c is not None and c["status"]=="info" and "not checked" in c["summary"] and "did not answer" in c["summary"] and "LATE" not in c["summary"], c' "$T/doctor_clip_slow.json"
+check "doctor: the hanging clipboard query finishes under t5, not after 30 s" test "$clip_elapsed" -lt 25
 
 # ---- generated .desktop entries: the doctor counts the marked ones, with a hint when they are off
 if command -v python3 >/dev/null; then
