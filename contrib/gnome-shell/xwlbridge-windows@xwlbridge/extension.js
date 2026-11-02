@@ -99,6 +99,11 @@ const FEATURES = [
     // Disabling: the session mode that had the extension turned off, so the
     // bridge can tell a screen lock from the user's Stop at once
     'session-mode',
+    // GetWorkspaces says whether the active workspace shows the desktop, and
+    // WorkspacesChanged comes when that changes (E9/W13: the root's
+    // _NET_SHOWING_DESKTOP). Showing or unshowing it is not offered: mutter
+    // 50.1 exports no way to (meta_workspace_manager_show_desktop is private)
+    'showing-desktop',
 ];
 
 const IFACE_XML = `
@@ -197,7 +202,7 @@ const IFACE_XML = `
       <arg type="(iiii)" name="workArea" direction="out"/>
     </method>
     <method name="GetWorkspaces">
-      <arg type="(ia(s(iiii)a(iiii)))" name="workspaces" direction="out"/>
+      <arg type="(ia(s(iiii)a(iiii))b)" name="workspaces" direction="out"/>
     </method>
     <method name="ActivateWorkspace">
       <arg type="i" name="index" direction="in"/>
@@ -398,7 +403,10 @@ export default class XwlbridgeWindows extends Extension {
             this._workspaceSwitched = true;
             this._queueWorkspaces();
         });
-        this._connect(display, 'showing-desktop-changed', () => this._markAllDirty());
+        // show desktop (W13): the workspace manager's signal (MetaDisplay declares one of the same name but
+        // mutter 50.1 never emits it)
+        this._showingDesktop = this._readShowingDesktop() ?? false;
+        this._connect(wm, 'showing-desktop-changed', () => this._showingDesktopChanged());
         for (const win of display.list_all_windows())
             this._watchWindow(win);
         this._setPrevFocus(display.focus_window);
@@ -960,6 +968,41 @@ export default class XwlbridgeWindows extends Extension {
             timestamp = global.display.get_current_time_roundtrip();
         wm.get_workspace_by_index(index).activate(timestamp);
         return null;
+    }
+
+    // The active workspace's show-desktop flag, read off a witness: mutter keeps the flag private
+    // (MetaWorkspace.showing_desktop), but a NORMAL window on the active workspace with no transient parent,
+    // not skipping the taskbar (so not hidden from the window list), not minimised and not mapped-inhibited
+    // is not showing on its workspace exactly while that workspace shows the desktop
+    // (meta_window_showing_on_its_workspace). null: no such window, nothing to read it by.
+    _readShowingDesktop() {
+        if (!this._hasVisibility)
+            return null;
+        const active = global.workspace_manager.get_active_workspace();
+        const witness = global.display.list_all_windows().find(win =>
+            win.get_window_type() === Meta.WindowType.NORMAL && !win.get_transient_for() &&
+            !win.is_skip_taskbar() && !win.minimized &&
+            !(typeof win.is_mapped_inhibited === 'function' && win.is_mapped_inhibited()) &&
+            win.get_workspace() === active);
+        return witness ? !witness.showing_on_its_workspace() : null;
+    }
+
+    // The flag the root's _NET_SHOWING_DESKTOP says on GNOME's own Xwayland (meta-x11-display.c): read off a
+    // witness where there is one, else as tracked. mutter emits showing-desktop-changed exactly when the
+    // active workspace's flag changes (a show or an unshow that changes it, a switch between workspaces whose
+    // flags differ: meta-workspace-manager.c, workspace.c), so without a witness each signal flips it; a
+    // workspace starts with it unset.
+    _showingDesktopNow() {
+        this._showingDesktop = this._readShowingDesktop() ?? this._showingDesktop;
+        return this._showingDesktop;
+    }
+
+    _showingDesktopChanged() {
+        this._showingDesktop = this._readShowingDesktop() ?? !this._showingDesktop;
+        // each window's HIDDEN/VISIBLE bits, and the order (windows that are not showing go to the bottom)
+        this._markAllDirty();
+        this._queueRestack();
+        this._queueWorkspaces();
     }
 
     _setNumWorkspaces(pid, [count]) {
@@ -1839,7 +1882,9 @@ export default class XwlbridgeWindows extends Extension {
             out.push([Meta.prefs_get_workspace_name(i),
                 rectArray(ws.get_work_area_all_monitors()), perMonitor]);
         }
-        return new GLib.Variant('((ia(s(iiii)a(iiii))))', [[wm.get_active_workspace_index(), out]]);
+        // and whether the active workspace shows the desktop (the root's _NET_SHOWING_DESKTOP)
+        return new GLib.Variant('((ia(s(iiii)a(iiii))b))',
+            [[wm.get_active_workspace_index(), out, this._showingDesktopNow()]]);
     }
 
     // The pointer's position, and whether a button is held: what a status icon's menu needs to open

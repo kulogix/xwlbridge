@@ -1740,6 +1740,10 @@ struct Atoms {
     /// change (override-redirect windows too) and applies mutter's 8-bit
     /// value to the window's surface.
     net_wm_window_opacity: u32,
+    /// E9/W13: the root's `_NET_SHOWING_DESKTOP`, the active workspace's
+    /// show-desktop flag (feature `showing-desktop`), and the root client
+    /// message that asks to show or unshow the desktop.
+    net_showing_desktop: u32,
 }
 
 impl Atoms {
@@ -2541,6 +2545,10 @@ struct Sync {
     /// unset until the first workspace switch (measured on GNOME 50.1), so
     /// the mirror writes it only once the active workspace changes.
     current_desktop: bool,
+    /// The root's `_NET_SHOWING_DESKTOP` as the mirror last wrote it
+    /// (feature `showing-desktop`): written only when it changes, as mutter
+    /// writes it only on `showing-desktop-changed`.
+    showing_desktop: Option<bool>,
     /// Why the layout keeps the sync off, as last logged.
     layout_why: Option<String>,
     /// The order stamp of the stacking order in `order`.
@@ -2967,6 +2975,10 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_desktop_names, Extension("workspaces")),
         (a.net_desktop_geometry, Extension("workspaces")),
         (a.net_desktop_viewport, Extension("workspaces")),
+        // E9/W13: the active workspace's show-desktop flag, carried out by
+        // the extension's `GetWorkspaces` (a show-desktop request from an X
+        // client is not: mutter 50.1 exports no way to show the desktop)
+        (a.net_showing_desktop, Extension("showing-desktop")),
     ]
 }
 
@@ -3019,6 +3031,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             workspaces_published: false,
             workspace_refused: false,
             current_desktop: false,
+            showing_desktop: None,
             layout_why: None,
             order_stamp: None,
             geo: winsync::Geometry::new(),
@@ -3176,6 +3189,9 @@ struct State {
     master_keyboards: Option<std::collections::HashSet<u16>>,
     /// Warned that the compositor has no keyboard-shortcuts-inhibit manager.
     shortcuts_missing_logged: bool,
+    /// An X client's `_NET_SHOWING_DESKTOP` request was ignored and logged
+    /// (once: later ones are verbose only).
+    showing_desktop_ignored: bool,
     /// xdg_toplevel_tag_v1: every shown toplevel is tagged
     /// `xwlbridge:<display>:<xid>` (`winsync::tag`), the name the desktop
     /// side of the window sync finds it by.
@@ -3634,6 +3650,7 @@ fn new_state(
         net_startup_id: atom(b"_NET_STARTUP_ID")?,
         wm_client_leader: atom(b"WM_CLIENT_LEADER")?,
         net_wm_window_opacity: atom(b"_NET_WM_WINDOW_OPACITY")?,
+        net_showing_desktop: atom(b"_NET_SHOWING_DESKTOP")?,
     };
 
     // The drag-and-drop source window D: InputOnly, override-redirect, never
@@ -3735,6 +3752,7 @@ fn new_state(
         confined: None,
         master_keyboards: None,
         shortcuts_missing_logged: false,
+        showing_desktop_ignored: false,
         tags: None,
         activation: None,
         activation_tokens: Vec::new(),
@@ -11537,7 +11555,8 @@ impl State {
     /// count, active index, names, X screen geometry and viewport, one
     /// `_NET_WORKAREA` rectangle per workspace and `_GTK_WORKAREAS_D<i>` per
     /// workspace, and the stale per-workspace properties from a longer list
-    /// deleted. Work areas are logical in the extension and X pixels here.
+    /// deleted; with `showing-desktop` also `_NET_SHOWING_DESKTOP`. Work
+    /// areas are logical in the extension and X pixels here.
     fn publish_workspaces(&mut self) {
         let screen = self.screen;
         let Some(sync) = self.sync.as_ref() else {
@@ -11570,6 +11589,18 @@ impl State {
             &[u32::from(screen.0), u32::from(screen.1)],
         );
         set(self.atoms.net_desktop_viewport, &[0, 0]);
+        // the show-desktop flag only when it changes (E9/W13)
+        let showing = ws.showing_desktop.filter(|_| sync.has("showing-desktop"));
+        if showing != sync.showing_desktop {
+            match showing {
+                Some(on) => set(self.atoms.net_showing_desktop, &[u32::from(on)]),
+                None => {
+                    let _ = self
+                        .x
+                        .delete_property(self.root, self.atoms.net_showing_desktop);
+                }
+            }
+        }
         set(self.atoms.net_workarea, &areas);
         for (i, per_monitor) in per_workspace.iter().enumerate() {
             if let Some(atom) = self.gtk_workareas_atom(i) {
@@ -11592,6 +11623,7 @@ impl State {
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = n;
             sync.workspaces_published = true;
+            sync.showing_desktop = showing;
         }
         self.announce_work_area(true);
     }
@@ -11613,6 +11645,7 @@ impl State {
             self.atoms.net_desktop_names,
             self.atoms.net_desktop_geometry,
             self.atoms.net_desktop_viewport,
+            self.atoms.net_showing_desktop,
         ] {
             if property != 0 {
                 let _ = self.x.delete_property(self.root, property);
@@ -11627,6 +11660,7 @@ impl State {
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = 0;
             sync.workspaces_published = false;
+            sync.showing_desktop = None;
         }
     }
 
@@ -11642,6 +11676,7 @@ impl State {
             self.atoms.net_desktop_names,
             self.atoms.net_desktop_geometry,
             self.atoms.net_desktop_viewport,
+            self.atoms.net_showing_desktop,
             self.atoms.net_workarea,
         ] {
             if property != 0 {
@@ -11659,6 +11694,7 @@ impl State {
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = 0;
             sync.workspaces_published = false;
+            sync.showing_desktop = None;
         }
     }
 
@@ -14883,6 +14919,7 @@ mod tests {
     fn workspace_areas_are_one_work_area_per_desktop_and_stale_ones_go() {
         let ws = winsync::Workspaces {
             active: 1,
+            showing_desktop: None,
             list: vec![
                 winsync::WorkspaceInfo {
                     name: "one".into(),
@@ -14943,6 +14980,7 @@ mod tests {
             net_desktop_names: 53,
             net_desktop_geometry: 54,
             net_desktop_viewport: 55,
+            net_showing_desktop: 56,
             ..Default::default()
         };
         let state = [10, 11, 12];
@@ -14986,6 +15024,22 @@ mod tests {
             },
         );
         assert!(has(&v, &workspace), "{v:?}");
+        // E9: _NET_SHOWING_DESKTOP follows `showing-desktop` (an E7
+        // extension's GetWorkspaces does not carry the flag)
+        assert!(none(&v, &[56]), "{v:?}");
+        let mut with_showing = with_workspaces.clone();
+        with_showing.push("showing-desktop".to_owned());
+        let v = super::supported(
+            &a,
+            super::Carries {
+                decorations: false,
+                reach: winsync::Reach::new(true, true),
+                features: &with_showing,
+                work_area: false,
+                activation: false,
+            },
+        );
+        assert!(has(&v, &workspace) && has(&v, &[56]), "{v:?}");
         // the extension went (the lock screen) while the layout still fits
         let v = super::supported(
             &a,

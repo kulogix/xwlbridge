@@ -316,6 +316,12 @@ def main():
     check('Features() lists apps-changed', 'apps-changed' in feats, feats)
     check('Features() lists initial-restore and initial-minimized (V26)',
           all(f in feats for f in ('initial-restore', 'initial-minimized')), feats)
+    # E9: GetWorkspaces carries the active workspace's show-desktop flag (unset: nothing shows the desktop
+    # here); no ShowDesktop is offered (mutter 50.1 exports no way to show the desktop)
+    check('Features() lists showing-desktop, not show-desktop (E9)',
+          'showing-desktop' in feats and 'show-desktop' not in feats, feats)
+    ws = ext.call('GetWorkspaces')[0]
+    check('GetWorkspaces() carries the show-desktop flag, unset (E9)', len(ws) == 3 and ws[2] is False, ws)
 
     # -- AppsChanged: the shell rescanned its application directories (the bridge uses this to resend the app
     # id of a window whose generated entry loaded after the window was mapped). Signals are unicast to the

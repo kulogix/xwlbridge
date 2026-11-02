@@ -2238,7 +2238,11 @@ mod tests {
                 monitors: vec![Rect::new(0, 0, 640, 480)],
             })
             .collect();
-        bed.state.sync.as_mut().unwrap().workspaces = Some(Workspaces { active: 0, list });
+        bed.state.sync.as_mut().unwrap().workspaces = Some(Workspaces {
+            active: 0,
+            showing_desktop: None,
+            list,
+        });
     }
 
     #[cfg(feature = "gnome")]
@@ -2299,6 +2303,7 @@ mod tests {
         // its answer: two workspaces, the second on two monitors
         let ws = Workspaces {
             active: 0,
+            showing_desktop: None,
             list: vec![
                 WorkspaceInfo {
                     name: "First".into(),
@@ -2647,6 +2652,151 @@ mod tests {
             bed.state.sync.as_ref().unwrap().sent.is_empty(),
             "the mirror's own names write asks for nothing: {:?}",
             bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    /// E9/W13: the extension's show-desktop flag is the root's
+    /// `_NET_SHOWING_DESKTOP` (CARDINAL 0/1), published with the mirror's
+    /// first answer (mutter writes it when its X11 display starts) and then
+    /// written only when it changes, as mutter writes it only on
+    /// `showing-desktop-changed`. An extension without `showing-desktop`
+    /// leaves it unpublished, and a retired mirror deletes it.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_show_desktop_flag_is_the_roots_net_showing_desktop_written_when_it_changes() {
+        use crate::xvfb::winsync::{Event, Rect, WorkspaceInfo, Workspaces};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "workspaces", "showing-desktop"]);
+        let atom = bed.atom(b"_NET_SHOWING_DESKTOP");
+        let read = |bed: &Bed| -> Option<(u32, Vec<u32>)> {
+            let r = bed
+                .client
+                .get_property(false, bed.root, atom, AtomEnum::ANY, 0, 4)
+                .unwrap()
+                .reply()
+                .unwrap();
+            (r.type_ != 0).then(|| {
+                (
+                    r.type_,
+                    r.value32().map(|v| v.collect()).unwrap_or_default(),
+                )
+            })
+        };
+        let ws = |showing_desktop| Workspaces {
+            active: 0,
+            showing_desktop,
+            list: vec![WorkspaceInfo {
+                name: "One".into(),
+                area: Rect::new(0, 0, 640, 480),
+                monitors: vec![Rect::new(0, 0, 640, 480)],
+            }],
+        };
+        let answer = |bed: &mut Bed, showing| {
+            bed.state.sync_event_from(Event::Workspaces(ws(showing)));
+            bed.state.x.sync().unwrap();
+        };
+        let cardinal = u32::from(AtomEnum::CARDINAL);
+        answer(&mut bed, Some(false));
+        assert_eq!(
+            read(&bed),
+            Some((cardinal, vec![0])),
+            "published with the first answer"
+        );
+        // a client may overwrite it, as on R; an answer with the same flag
+        // (a rename, a work area change) does not write it again
+        bed.client
+            .change_property32(PropMode::REPLACE, bed.root, atom, AtomEnum::CARDINAL, &[7])
+            .unwrap();
+        bed.client.sync().unwrap();
+        answer(&mut bed, Some(false));
+        assert_eq!(
+            read(&bed),
+            Some((cardinal, vec![7])),
+            "written only when it changes"
+        );
+        answer(&mut bed, Some(true));
+        assert_eq!(read(&bed), Some((cardinal, vec![1])), "shown");
+        answer(&mut bed, Some(false));
+        assert_eq!(read(&bed), Some((cardinal, vec![0])), "unshown");
+        // an extension without the feature: nothing to say, nothing published
+        sync_features(&mut bed, &["move-resize", "workspaces"]);
+        answer(&mut bed, Some(true));
+        assert_eq!(read(&bed), None, "no showing-desktop: not published");
+        answer(&mut bed, None);
+        assert_eq!(read(&bed), None);
+        // the feature back, then the mirror retired (the extension went)
+        sync_features(&mut bed, &["move-resize", "workspaces", "showing-desktop"]);
+        answer(&mut bed, Some(true));
+        assert_eq!(read(&bed), Some((cardinal, vec![1])));
+        bed.state.sync.as_mut().unwrap().available = false;
+        bed.state.publish_work_area();
+        bed.state.x.sync().unwrap();
+        assert_eq!(read(&bed), None, "the retired mirror deletes it");
+        // and comes back: published again at its first answer
+        bed.state.sync.as_mut().unwrap().available = true;
+        answer(&mut bed, Some(true));
+        assert_eq!(read(&bed), Some((cardinal, vec![1])));
+    }
+
+    /// E9/W13: an X client's `_NET_SHOWING_DESKTOP` request goes to a desktop
+    /// that can show the desktop (`show-desktop`: data[0] != 0 shows, 0
+    /// unshows, as mutter's handler reads it) and is ignored otherwise (GNOME
+    /// 50.1: mutter exports no way to), logged once and never emulated by
+    /// minimising the windows.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn net_showing_desktop_requests_go_to_a_desktop_that_can_and_are_ignored_otherwise() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        let base = [
+            "move-resize",
+            "workspaces",
+            "workspace-requests",
+            "minimize",
+            "showing-desktop",
+        ];
+        sync_features(&mut bed, &base);
+        sync_workspaces(&mut bed, 2);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w));
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        for data0 in [1, 0, 1] {
+            send_client_message(&bed, bed.root, b"_NET_SHOWING_DESKTOP", [data0, 0, 0, 0, 0]);
+            bed.settle();
+        }
+        let asked = |bed: &Bed| -> Vec<Request> {
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .filter(|r| matches!(r, Request::ShowDesktop { .. } | Request::Minimize { .. }))
+                .cloned()
+                .collect()
+        };
+        assert_eq!(asked(&bed), [], "ignored: no request, no minimise");
+        assert!(bed.state.showing_desktop_ignored, "logged");
+
+        let mut can = base.to_vec();
+        can.push("show-desktop");
+        sync_features(&mut bed, &can);
+        send_client_message(&bed, bed.root, b"_NET_SHOWING_DESKTOP", [2, 1234, 0, 0, 0]);
+        bed.settle();
+        send_client_message(&bed, bed.root, b"_NET_SHOWING_DESKTOP", [0, 1234, 0, 0, 0]);
+        bed.settle();
+        assert_eq!(
+            asked(&bed),
+            [
+                Request::ShowDesktop { on: true },
+                Request::ShowDesktop { on: false }
+            ]
         );
     }
 
@@ -6278,6 +6428,7 @@ mod tests {
             workspaces_published: false,
             workspace_refused: false,
             current_desktop: false,
+            showing_desktop: None,
             layout_why: None,
             order_stamp: None,
             geo: winsync::Geometry::new(),

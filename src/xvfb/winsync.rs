@@ -199,6 +199,10 @@ pub const ALL_WORKSPACES: i32 = -1;
 pub struct Workspaces {
     /// The active workspace's index.
     pub active: i32,
+    /// Whether the active workspace shows the desktop (the root's
+    /// `_NET_SHOWING_DESKTOP`); `None` from an extension without the
+    /// `showing-desktop` feature, whose reply does not carry it.
+    pub showing_desktop: Option<bool>,
     /// One per workspace, in index order.
     pub list: Vec<WorkspaceInfo>,
 }
@@ -1918,6 +1922,14 @@ pub enum Request {
     SetWorkspaceNames {
         names: Vec<String>,
     },
+    /// Show or unshow the desktop, as mutter's `_NET_SHOWING_DESKTOP`
+    /// client message does (an unshow also focuses the default window), at
+    /// the desktop's current time: mutter ignores the message's data past
+    /// the flag. Only to an extension with `show-desktop` (none yet: mutter
+    /// 50.1 exports no way to show the desktop).
+    ShowDesktop {
+        on: bool,
+    },
     Minimize {
         xid: Xid,
         on: bool,
@@ -1952,6 +1964,7 @@ impl Request {
             Request::ActivateWorkspace { .. } => "ActivateWorkspace",
             Request::SetNumWorkspaces { .. } => "SetNumWorkspaces",
             Request::SetWorkspaceNames { .. } => "SetWorkspaceNames",
+            Request::ShowDesktop { .. } => "ShowDesktop",
             Request::Minimize { .. } => "Minimize",
             Request::GetState => "GetState",
             Request::GetMonitors => "GetMonitors",
@@ -1986,7 +1999,8 @@ impl Request {
             | Request::GetWorkspaces
             | Request::ActivateWorkspace { .. }
             | Request::SetNumWorkspaces { .. }
-            | Request::SetWorkspaceNames { .. } => None,
+            | Request::SetWorkspaceNames { .. }
+            | Request::ShowDesktop { .. } => None,
         }
     }
 }
@@ -2202,7 +2216,11 @@ pub mod bus {
     pub(super) type ChangedBody = (String, Quad, i32, i32, u32, u32);
     pub(super) type StateBody = Vec<(String, HashMap<String, OwnedValue>)>;
     pub(super) type MonitorBody = (i32, Quad, Quad, f64, bool);
-    pub(super) type WorkspacesBody = (i32, Vec<(String, Quad, Vec<Quad>)>);
+    pub(super) type WorkspaceBody = (String, Quad, Vec<Quad>);
+    /// `GetWorkspaces`' reply from an extension with `showing-desktop`.
+    pub(super) type WorkspacesBody = (i32, Vec<WorkspaceBody>, bool);
+    /// `GetWorkspaces`' reply from one without it (E7).
+    pub(super) type WorkspacesBodyE7 = (i32, Vec<WorkspaceBody>);
 
     fn rect(q: Quad) -> Rect {
         Rect::new(q.0, q.1, q.2, q.3)
@@ -2263,11 +2281,13 @@ pub mod bus {
         )
     }
 
-    pub(super) fn workspaces_event(b: WorkspacesBody) -> Event {
+    pub(super) fn workspaces_event(
+        (active, list, showing_desktop): (i32, Vec<WorkspaceBody>, Option<bool>),
+    ) -> Event {
         Event::Workspaces(Workspaces {
-            active: b.0,
-            list: b
-                .1
+            active,
+            showing_desktop,
+            list: list
                 .into_iter()
                 .map(|(name, area, monitors)| WorkspaceInfo {
                     name,
@@ -2716,6 +2736,7 @@ pub mod bus {
                 }
                 Request::SetNumWorkspaces { count } => proxy.call(method, &(count)).map(none),
                 Request::SetWorkspaceNames { ref names } => proxy.call(method, &(names)).map(none),
+                Request::ShowDesktop { on } => proxy.call(method, &(on, 0u32)).map(none),
                 Request::GetState => proxy.call_method(method, &()).and_then(|m| {
                     let b: StateBody = m.body().deserialize()?;
                     Ok(Some(state_event(d, b, wire(&m))))
@@ -2726,9 +2747,17 @@ pub mod bus {
                 Request::GetWorkArea => proxy
                     .call::<_, _, (i32, i32, i32, i32)>(method, &())
                     .map(|r| Some(Event::WorkArea(rect(r)))),
-                Request::GetWorkspaces => proxy
-                    .call::<_, _, WorkspacesBody>(method, &())
-                    .map(|b| Some(workspaces_event(b))),
+                Request::GetWorkspaces => proxy.call_method(method, &()).and_then(|m| {
+                    let body = m.body();
+                    let b = match body.deserialize::<WorkspacesBody>() {
+                        Ok((active, list, showing)) => (active, list, Some(showing)),
+                        Err(_) => {
+                            let (active, list): WorkspacesBodyE7 = body.deserialize()?;
+                            (active, list, None)
+                        }
+                    };
+                    Ok(Some(workspaces_event(b)))
+                }),
             };
             match result {
                 Ok(Some(e)) => self.shared.emit(e),
@@ -5118,6 +5147,10 @@ import GLib from 'gi://GLib';
 import System from 'system';
 
 const [address, version, features, squat, monitors] = System.programArgs;
+// GetWorkspaces' reply carries the show-desktop flag from an extension with
+// 'showing-desktop' (E9); an E7 one has the shorter reply
+const SHOWING = (features || '').split(',').includes('showing-desktop');
+const WORKSPACES = SHOWING ? '(ia(s(iiii)a(iiii))b)' : '(ia(s(iiii)a(iiii)))';
 const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="Version"><arg type="u" direction="out"/></method>
  <method name="Features"><arg type="as" direction="out"/></method>
@@ -5141,7 +5174,8 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="Minimize"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="GetState"><arg type="a(sa{sv})" direction="out"/></method>
  <method name="GetMonitors"><arg type="a(i(iiii)(iiii)db)" direction="out"/></method>
- <method name="GetWorkspaces"><arg type="(ia(s(iiii)a(iiii)))" direction="out"/></method>
+ <method name="GetWorkspaces"><arg type="${WORKSPACES}" direction="out"/></method>
+ <method name="ShowDesktop"><arg type="b" direction="in"/><arg type="u" direction="in"/></method>
  <signal name="Changed"><arg type="s"/><arg type="(iiii)"/><arg type="i"/><arg type="i"/>
   <arg type="u"/><arg type="u"/></signal>
  <signal name="Restacked"><arg type="as"/></signal>
@@ -5246,10 +5280,15 @@ const windows = {
         ]]));
     },
     GetWorkspacesAsync(_, inv) {
-        inv.return_value(new GLib.Variant('((ia(s(iiii)a(iiii))))', [[1, [
+        const list = [
             ['First', [0, 32, 1280, 688], [[0, 32, 1280, 688]]],
             ['Ünïcode', [0, 0, 2304, 800], [[0, 0, 1280, 800], [1280, 0, 1024, 800]]],
-        ]]]));
+        ];
+        inv.return_value(new GLib.Variant(`(${WORKSPACES})`, [SHOWING ? [1, list, true] : [1, list]]));
+    },
+    ShowDesktopAsync([on, timestamp], inv) {
+        calls.push(`ShowDesktop ${on} ${timestamp}`);
+        inv.return_value(null);
     },
     GetMonitorsAsync(_, inv) {
         if (monitors === 'fail') {
@@ -5520,6 +5559,45 @@ new GLib.MainLoop(null, false).run();
             ws.list[1].monitors,
             [Rect::new(0, 0, 1280, 800), Rect::new(1280, 0, 1024, 800)]
         );
+        // an E7 extension (no showing-desktop) has no show-desktop flag
+        assert_eq!(ws.showing_desktop, None);
+    }
+
+    /// E9: with `showing-desktop`, `GetWorkspaces`' reply also carries the
+    /// active workspace's show-desktop flag, and a `ShowDesktop` goes out as
+    /// (flag, 0): the desktop takes its current time, as mutter does for
+    /// the X message.
+    #[test]
+    fn workspaces_carry_the_show_desktop_flag_and_show_desktop_goes_out() {
+        let Some(bus) = private_bus() else {
+            eprintln!("no dbus-daemon or gjs: skipped");
+            return;
+        };
+        let c = Client::spawn_at(DISPLAY, Some(bus.address.clone())).unwrap();
+        let mut seen = Vec::new();
+        let _ext = serve(&bus, 1, "move-resize,workspaces,showing-desktop");
+        assert!(
+            wait_for(&c, &mut seen, |e| matches!(e, Event::Available { .. })).is_some(),
+            "{seen:?}"
+        );
+        c.send(Request::GetWorkspaces);
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Workspaces(_)));
+        let Some(Event::Workspaces(ws)) = e else {
+            panic!("{e:?} {seen:?}")
+        };
+        assert_eq!(ws.showing_desktop, Some(true));
+        assert_eq!((ws.active, ws.list.len()), (1, 2));
+        assert_eq!(ws.list[1].name, "Ünïcode");
+        c.send(Request::ShowDesktop { on: true });
+        c.send(Request::ShowDesktop { on: false });
+        let test = connect(&bus);
+        let end = Instant::now() + WAIT;
+        let mut calls: Vec<String> = Vec::new();
+        while Instant::now() < end && calls.len() < 2 {
+            calls = test_call(&test, "Calls").body().deserialize().unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(calls, ["ShowDesktop true 0", "ShowDesktop false 0"]);
     }
 
     #[test]

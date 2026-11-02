@@ -323,6 +323,10 @@ impl State {
     /// a workspace and `_NET_NUMBER_OF_DESKTOPS` sets the count preference,
     /// as mutter's client-message handlers do. True: it was one of ours.
     fn workspace_root_message(&mut self, e: &ClientMessageEvent) -> bool {
+        if e.type_ == self.atoms.net_showing_desktop {
+            self.showing_desktop_message(e);
+            return true;
+        }
         let current = e.type_ == self.atoms.net_current_desktop;
         if !current && e.type_ != self.atoms.net_number_of_desktops {
             return false;
@@ -366,6 +370,29 @@ impl State {
             );
         }
         true
+    }
+
+    /// E9/W13: a `_NET_SHOWING_DESKTOP` request on the root shows (data[0]
+    /// != 0) or unshows the desktop, as mutter's handler does, where the
+    /// extension can (`show-desktop`, `ShowDesktop`). mutter 50.1 exports no
+    /// way to, so on GNOME 50.1 it is ignored (logged once). It is not
+    /// emulated by minimising every window: that is another state (each
+    /// window minimised, the flag unset, and no unshow brings them back).
+    fn showing_desktop_message(&mut self, e: &ClientMessageEvent) {
+        let on = e.data.as_data32()[0] != 0;
+        let what = if on { "show" } else { "unshow" };
+        let can = self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("show-desktop"));
+        if can && let Some(sync) = self.sync.as_mut() {
+            sync.tell(Request::ShowDesktop { on });
+            crate::vlog!("-showwindows: _NET_SHOWING_DESKTOP asks to {what} the desktop");
+        } else if !self.showing_desktop_ignored {
+            self.showing_desktop_ignored = true;
+            crate::log!(
+                "-showwindows: an X client's _NET_SHOWING_DESKTOP ({what} the desktop) is ignored: the desktop offers no way to show the desktop (the window extension has no show-desktop; GNOME 50.1 exports none)"
+            );
+        } else {
+            crate::vlog!("-showwindows: _NET_SHOWING_DESKTOP ({what} the desktop) ignored");
+        }
     }
 
     /// E8/W4: a window's `_NET_WM_DESKTOP` request: move it to that workspace
