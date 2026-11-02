@@ -594,12 +594,44 @@ fn shown_input_region(
     input.map(|r| r.to_logical_outward(s))
 }
 
+/// Gives a shown window's content surface the input region its shapes and
+/// frame make (`shown_input_region`) at S, and records what it was made for.
+fn apply_input_region(
+    s: &mut Shown,
+    compositor: &wl_compositor::WlCompositor,
+    qh: &QueueHandle<State>,
+    scale: u32,
+) {
+    let region = shown_input_region(
+        s.shape.as_ref(),
+        s.input.as_ref(),
+        s.input_shaped,
+        s.auto_empty,
+        s.frame,
+        (s.width, s.height),
+        scale,
+        s.viewport.is_some(),
+    );
+    match region {
+        None => s.surface.set_input_region(None),
+        Some(region) => {
+            let wl_region = compositor.create_region(qh, ());
+            for r in region.rects() {
+                wl_region.add(r.x, r.y, r.w, r.h);
+            }
+            s.surface.set_input_region(Some(&wl_region));
+            wl_region.destroy();
+        }
+    }
+    s.input_for = Some((s.frame, (s.width, s.height), scale));
+}
+
 /// The window geometry to send with a parent commit, given the geometry
 /// `sent` last: `origin` and `size` unless that is what was sent last.
 ///
 /// A normally framed window's geometry is its visible frame: the content
-/// plus the header (mutter's frame rect), the side and bottom invisible
-/// resize margins lying outside it. Mutter does not clip pointer input to the
+/// plus the header (mutter's frame rect), the invisible resize margins lying
+/// outside it on all four sides. Mutter does not clip pointer input to the
 /// window geometry (V5m: the pick is the surface's buffer box intersected
 /// with its input region, meta-wayland-pointer.c / meta-surface-actor.c), so
 /// the margins still take input (the surface's input region covers them).
@@ -631,8 +663,10 @@ fn geometry_update(
 }
 
 /// The window geometry of a framed window whose X-pixel content is
-/// `content`: the visible frame (content + header), the side and bottom
-/// margins outside it, in logical surface coordinates.
+/// `content`: the visible frame (content + header), the resize margins
+/// outside it on all four sides, in logical surface coordinates: its origin
+/// is the left and top margins (the X-pixel margins rounded up to logical
+/// pixels under a viewport, as the surface is X / S).
 fn frame_geometry(
     frame: decor::FrameGeom,
     content: (u16, u16),
@@ -642,13 +676,14 @@ fn frame_geometry(
     let fx = frame_x(frame, scale);
     let (w, h) = fx.window_size(content);
     let (lw, lh) = surface_logical(viewport, i32::from(w), i32::from(h), scale);
-    let ox = if viewport {
+    let (mx, my) = fx.frame_origin();
+    let (ox, oy) = if viewport {
         let s = scale.max(1) as i32;
-        (fx.left.max(0) + s - 1) / s
+        ((mx + s - 1) / s, (my + s - 1) / s)
     } else {
-        fx.left.max(0)
+        (mx, my)
     };
-    (ox, 0, lw, lh)
+    (ox, oy, lw, lh)
 }
 
 /// Whether a shown window declares its window geometry: every `-showwindows`
@@ -838,6 +873,18 @@ impl StateSizes {
 fn configure_content(frame: decor::FrameGeom, w: i32, h: i32, scale: u32) -> (i32, i32) {
     let hh = frame_x(frame, scale).header.max(0);
     (w.max(1), h.saturating_sub(hh).max(1))
+}
+
+/// The surface-local point (logical) where GNOME opens the window menu for a
+/// header press at the content-local `p`: xdg_toplevel.show_window_menu is
+/// surface-local, and R's frame sends the pointer's root pixel, so the point
+/// is the content origin plus `p`, floored to the pixel.
+fn window_menu_point(frame: decor::FrameGeom, p: (f64, f64)) -> (i32, i32) {
+    let (ox, oy) = frame.content_origin();
+    (
+        ((p.0 + f64::from(ox)).floor() as i32).max(0),
+        ((p.1 + f64::from(oy)).floor() as i32).max(0),
+    )
 }
 
 /// An anchor rectangle inside a parent of `pw`x`ph` for a popup at `(dx, dy)`
@@ -2415,6 +2462,10 @@ struct Shown {
     /// The client declared an input shape that limits input (not the whole
     /// window). A tooltip/notification without one keeps its empty region.
     input_shaped: bool,
+    /// What the surface's input region was made for: the frame, the X
+    /// content size and S (`apply_input_region`).  A framed window's region
+    /// is its whole surface box, so it is made again when they change.
+    input_for: Option<(decor::FrameGeom, (u16, u16), u32)>,
     /// A tooltip or notification popup: empty input unless it declares one.
     auto_empty: bool,
     damage: u32,
@@ -3534,8 +3585,9 @@ struct State {
     /// wp_cursor_shape_v1, if the compositor offers it (edge cursors).
     cursor_shape_manager: Option<wp_cursor_shape_manager_v1::WpCursorShapeManagerV1>,
     cursor_shape: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
-    /// The resize edge the pointer is on (the cursor shape in force).
-    edge_cursor: Option<decor::Edge>,
+    /// The frame's cursor shape in force (the pointer is on the frame:
+    /// `frame_cursor`); None over the content, where the X cursor is.
+    edge_cursor: Option<wp_cursor_shape_device_v1::Shape>,
     /// When the last header move/resize press went to mutter, and when a
     /// title change was seen (the latency log, `-verbose`).
     header_press_at: Option<Instant>,
@@ -4920,12 +4972,58 @@ impl State {
         false
     }
 
+    /// The frame under the content-local point `p` (logical) of shown
+    /// window `w`: R's zones ([`decor::FrameGeom::hit`]), and none on a
+    /// window that cannot be resized: R's frame is not resizable when the
+    /// client's WM_NORMAL_HINTS minimum is its maximum (mutter-x11-frames
+    /// `frame_sync_wm_normal_hints` calls `gtk_window_set_resizable`), so its
+    /// margins take the press and do nothing, under the default cursor
+    /// (README-margins.md, the fixed-size table).  `decision.resize` is
+    /// mutter's `recalc_features` (`Decision::actions`).
+    fn frame_hit(&self, w: Window, p: (f64, f64)) -> decor::Hit {
+        let Some(s) = self.windows.get(&w) else {
+            return decor::Hit::Outside;
+        };
+        if !s.frame.is_framed() {
+            return decor::Hit::Content;
+        }
+        // the hit test and the header's button layout are logical; the X
+        // content size is X pixels (S times too large at 2x)
+        let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
+        let (ox, oy) = s.frame.content_origin();
+        match s
+            .frame
+            .hit((p.0 + f64::from(ox), p.1 + f64::from(oy)), content)
+        {
+            decor::Hit::Edge(_) if !s.decision.resize => decor::Hit::Border,
+            h => h,
+        }
+    }
+
+    /// The header button under the content-local point `p`, if any: the
+    /// header is the content wide at the left margin (make_chrome), the band
+    /// above the content, so its buttons are laid out on the content width
+    /// at header-local `(p.0, p.1 + header)`.
+    fn header_button_at(&self, w: Window, p: (f64, f64)) -> Option<decor::Button> {
+        let s = self.windows.get(&w)?;
+        if !s.frame.is_framed() {
+            return None;
+        }
+        let hh = f64::from(s.frame.header.max(0));
+        let hp = (p.0, p.1 + hh);
+        let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
+        if !(hp.1 >= 0.0 && hp.1 < hh && hp.0 >= 0.0 && hp.0 < f64::from(content.0)) {
+            return None;
+        }
+        let layout = s.chrome.as_ref().map(|c| &c.state.layout)?;
+        decor::hit_button(&self.decor_metrics(), f64::from(content.0), layout, hp)
+    }
+
     /// The header action of a press at content-local `p`: true when the
-    /// header consumed it (the press never reaches X). `serial` is the
+    /// frame consumed it (the press never reaches X). `serial` is the
     /// wl_pointer press serial, which `move`/`resize`/`show_window_menu`
     /// need.
     fn header_press(&mut self, w: Window, button: u32, serial: u32, p: (f64, f64)) -> bool {
-        let m = self.decor_metrics();
         let Some(s) = self.windows.get(&w) else {
             return false;
         };
@@ -4936,30 +5034,10 @@ impl State {
             return false;
         };
         let t = t.clone();
-        let frame = s.frame;
         let decision = s.decision;
         let maximized = s.maximized;
-        // the header hit-test and its button layout are logical; the X
-        // content size is X pixels (S times too large at 2x)
-        let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
-        let (ox, oy) = frame.content_origin();
-        let sp = (p.0 + f64::from(ox), p.1 + f64::from(oy));
-        let layout = s
-            .chrome
-            .as_ref()
-            .map(|c| c.state.layout.clone())
-            .unwrap_or_default();
-        // a button first (the whole header band): the header is the content
-        // wide and sits at the left margin (make_chrome), so its buttons are
-        // laid out on the content width, at the header's own x
-        if sp.1 < f64::from(frame.header)
-            && let Some(b) = decor::hit_button(
-                &m,
-                f64::from(content.0),
-                &layout,
-                (sp.0 - f64::from(frame.left.max(0)), sp.1),
-            )
-        {
+        // a button first (the whole header band)
+        if let Some(b) = self.header_button_at(w, p) {
             if button != 1 {
                 return true;
             }
@@ -4985,13 +5063,13 @@ impl State {
                 }
                 decor::Button::Menu => {
                     crate::log!("-showwindows: {w:#x} header: window menu button");
-                    self.show_window_menu(&t, serial, p);
+                    self.show_window_menu(w, &t, serial, p);
                 }
                 _ => {}
             }
             return true;
         }
-        match frame.hit(sp, content) {
+        match self.frame_hit(w, p) {
             decor::Hit::Title => {
                 let (action, double) = if button == 1 {
                     let now = Instant::now();
@@ -5030,42 +5108,67 @@ impl State {
                     action.as_str(),
                     if double { " (double)" } else { "" }
                 );
-                self.titlebar_action(&t, action, serial, p, maximized, decision);
+                self.titlebar_action(w, &t, action, serial, p, maximized, decision);
                 true
             }
             decor::Hit::Edge(e) if button == 1 => {
-                if let Some(seat) = self.seat.as_ref()
-                    && decision.resize
-                {
+                if let Some(seat) = self.seat.as_ref() {
                     crate::log!(
-                        "-showwindows: {w:#x} header: resize {e:?} at the press (serial {serial})"
+                        "-showwindows: {w:#x} frame: resize {e:?} at the press (serial {serial})"
                     );
                     self.header_press_at = Some(Instant::now());
                     t.resize(seat, serial, resize_edge(e));
                 }
                 true
             }
-            decor::Hit::Edge(_) => true,
-            _ => false,
+            // R's frame takes a press on its other pixels and does nothing:
+            // other buttons on a zone, its dead bands, a fixed-size window's
+            // margins
+            decor::Hit::Edge(_) | decor::Hit::Border => {
+                crate::vlog!("-showwindows: {w:#x} frame: press on the frame's border swallowed");
+                true
+            }
+            decor::Hit::Content | decor::Hit::Outside => false,
         }
     }
 
     /// GNOME's window menu (minimise, maximise, move, resize, always on top,
-    /// workspace, close) at a content-local point.
-    fn show_window_menu(&self, t: &xdg_toplevel::XdgToplevel, serial: u32, p: (f64, f64)) {
+    /// workspace, close) at the content-local point `p`.  xdg_toplevel's
+    /// show_window_menu takes a *surface-local* point (mutter opens the menu
+    /// at the surface's buffer rect plus it, meta-wayland-xdg-shell.c
+    /// xdg_toplevel_show_window_menu), so the content origin is added; R's
+    /// frame sends the pointer's whole root pixel (`_GTK_SHOW_WINDOW_MENU`),
+    /// so the menu opens at the pointer's pixel: floored, as R's.
+    fn show_window_menu(
+        &self,
+        w: Window,
+        t: &xdg_toplevel::XdgToplevel,
+        serial: u32,
+        p: (f64, f64),
+    ) {
+        self.show_window_menu_at(t, serial, window_menu_point(self.frame_of(w), p));
+    }
+
+    /// GNOME's window menu at the surface-local point `at` (logical).
+    pub(super) fn show_window_menu_at(
+        &self,
+        t: &xdg_toplevel::XdgToplevel,
+        serial: u32,
+        at: (i32, i32),
+    ) {
         let Some(seat) = self.seat.as_ref() else {
             return;
         };
-        let x = p.0.round() as i32;
-        let y = p.1.round() as i32;
-        t.show_window_menu(seat, serial, x.max(0), y.max(0));
+        t.show_window_menu(seat, serial, at.0.max(0), at.1.max(0));
     }
 
     /// Carries out a titlebar click action. `lower` has no xdg_toplevel
     /// request (mutter owns stacking), so it is consumed and logged rather
     /// than emulated.
+    #[allow(clippy::too_many_arguments)]
     fn titlebar_action(
         &mut self,
+        w: Window,
         t: &xdg_toplevel::XdgToplevel,
         action: decor::TitlebarAction,
         serial: u32,
@@ -5083,7 +5186,7 @@ impl State {
             }
             decor::TitlebarAction::Maximize if decision.maximize => t.set_maximized(),
             decor::TitlebarAction::Minimize if decision.minimize => t.set_minimized(),
-            decor::TitlebarAction::Menu => self.show_window_menu(t, serial, p),
+            decor::TitlebarAction::Menu => self.show_window_menu(w, t, serial, p),
             decor::TitlebarAction::Lower => {
                 crate::vlog!("-showwindows: titlebar lower: mutter owns stacking; nothing to send")
             }
@@ -5093,33 +5196,14 @@ impl State {
 
     /// Repaints the header when the pointer enters/leaves a button.
     fn update_hover(&mut self) {
-        let m = self.decor_metrics();
         let on = self.pointer_on;
         let p = self.pointer_s.unwrap_or((0.0, 0.0));
-        let scale = self.scale();
+        let hovered = on.and_then(|w| self.header_button_at(w, p));
         for (w, s) in self.windows.iter_mut() {
             let Some(c) = s.chrome.as_mut() else {
                 continue;
             };
-            let hover = if Some(*w) == on && s.frame.is_framed() {
-                let (ox, oy) = s.frame.content_origin();
-                let sp = (p.0 + f64::from(ox), p.1 + f64::from(oy));
-                let content = content_logical(i32::from(s.width), i32::from(s.height), scale);
-                if sp.1 < f64::from(s.frame.header) {
-                    // the header is the content wide, at the left margin:
-                    // its buttons are laid out on the content width
-                    decor::hit_button(
-                        &m,
-                        f64::from(content.0),
-                        &c.state.layout,
-                        (sp.0 - f64::from(s.frame.left.max(0)), sp.1),
-                    )
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            let hover = if Some(*w) == on { hovered } else { None };
             if c.state.hover != hover {
                 c.state.hover = hover;
                 c.dirty = true;
@@ -5140,37 +5224,40 @@ impl State {
         }
     }
 
-    /// The resize edge under the pointer, if any (for the edge cursor).
-    fn edge_at(&self) -> Option<decor::Edge> {
+    /// The cursor of the frame under the pointer: R's frame shows a resize
+    /// cursor on its zones and the default cursor everywhere else on it (the
+    /// header, its buttons, the dead bands, a fixed-size window's margins);
+    /// None over the content, which shows the X client's cursor.  A CSD
+    /// client's shadow border has its edge cursors (`csd_edge`).
+    fn frame_cursor(&self) -> Option<wp_cursor_shape_device_v1::Shape> {
         let w = self.pointer_on?;
         let s = self.windows.get(&w)?;
-        if !s.frame.is_framed() {
-            return self.csd_edge(w, self.pointer_s?);
-        }
         let p = self.pointer_s?;
-        let (ox, oy) = s.frame.content_origin();
-        let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
-        match s
-            .frame
-            .hit((p.0 + f64::from(ox), p.1 + f64::from(oy)), content)
-        {
-            decor::Hit::Edge(e) => Some(e),
-            _ => None,
+        if !s.frame.is_framed() {
+            return self.csd_edge(w, p).map(cursor_shape);
+        }
+        match self.frame_hit(w, p) {
+            decor::Hit::Edge(e) => Some(cursor_shape(e)),
+            decor::Hit::Title | decor::Hit::Border => {
+                Some(wp_cursor_shape_device_v1::Shape::Default)
+            }
+            decor::Hit::Content | decor::Hit::Outside => None,
         }
     }
 
-    /// Sets the edge cursor through wp_cursor_shape_v1 when the pointer moves
-    /// onto an edge, and restores the X cursor when it leaves it.
+    /// Sets the frame's cursor through wp_cursor_shape_v1 when the pointer
+    /// moves onto the frame or between its zones, and restores the X cursor
+    /// when it is back over the content.
     fn update_edge_cursor(&mut self) {
-        let edge = self.edge_at();
-        if edge == self.edge_cursor {
+        let shape = self.frame_cursor();
+        if shape == self.edge_cursor {
             return;
         }
-        self.edge_cursor = edge;
-        if let Some(e) = edge
+        self.edge_cursor = shape;
+        if let Some(e) = shape
             && let Some(dev) = self.cursor_shape.as_ref()
         {
-            dev.set_shape(self.enter_serial, cursor_shape(e));
+            dev.set_shape(self.enter_serial, e);
             return;
         }
         // back over the client (or no cursor-shape protocol): the X cursor
@@ -5199,7 +5286,9 @@ impl State {
         let frame = self.frame_of(w);
         let (ox, oy) = frame.content_origin();
         let p = if header {
-            (x, y - f64::from(oy))
+            // the header subsurface is at the visible frame's origin, the
+            // content wide: its x is the content's, its y a header above it
+            (x, y - f64::from(frame.header.max(0)))
         } else {
             (x - f64::from(ox), y - f64::from(oy))
         };
@@ -5422,33 +5511,34 @@ impl State {
         };
         s.input = shape::effective_input(s.shape.as_ref(), declared.as_ref());
         s.input_shaped = declared.is_some();
-        let region = shown_input_region(
-            s.shape.as_ref(),
-            s.input.as_ref(),
-            s.input_shaped,
-            s.auto_empty,
-            s.frame,
-            (s.width, s.height),
-            scale,
-            s.viewport.is_some(),
-        );
         let Some(compositor) = compositor.as_ref() else {
             return;
         };
-        match region {
-            None => s.surface.set_input_region(None),
-            Some(region) => {
-                let wl_region = compositor.create_region(qh, ());
-                for r in region.rects() {
-                    wl_region.add(r.x, r.y, r.w, r.h);
-                }
-                s.surface.set_input_region(Some(&wl_region));
-                wl_region.destroy();
-            }
-        }
+        apply_input_region(s, compositor, qh, scale);
         if s.frames > 0 {
             s.surface.commit();
         }
+    }
+
+    /// Makes a shown window's input region again when what it was made for
+    /// changed (`Shown::input_for`): a framed window's region is its frame's
+    /// band plus its shape, the size of its surface box, so after a resize,
+    /// a tiling or maximise change or a new S the grown part of the window
+    /// was click-through (and a tiled window's content took no press).  No
+    /// commit here: the frame being painted, which has the new size, carries
+    /// it (the region is double-buffered state).
+    pub(super) fn follow_input_region(&mut self, w: Window) {
+        let scale = self.scale();
+        let (Some(compositor), qh) = (self.compositor.clone(), self.qh.clone()) else {
+            return;
+        };
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.input_for == Some((s.frame, (s.width, s.height), scale)) {
+            return;
+        }
+        apply_input_region(s, &compositor, &qh, scale);
     }
 
     /// Query rather than use a ConfigureNotify that may still be queued (for
@@ -5916,6 +6006,7 @@ impl State {
             shape,
             input: None,
             input_shaped: false,
+            input_for: None,
             auto_empty: false,
             damage: dmg,
             pixmap: None,
@@ -6642,6 +6733,7 @@ impl State {
                 shape,
                 input: None,
                 input_shaped: false,
+                input_for: None,
                 auto_empty: kind == "tooltip" || kind == "notification",
                 damage: dmg,
                 pixmap: None,
@@ -6869,6 +6961,7 @@ impl State {
                 shape,
                 input: None,
                 input_shaped: false,
+                input_for: None,
                 auto_empty,
                 damage: dmg,
                 pixmap: None,
@@ -8121,12 +8214,15 @@ impl State {
             // xdg_popup.configure is relative to the parent's *logical*
             // window geometry, the X window to its content: convert the
             // configure point to X once through Space, then subtract the
-            // parent's content origin, measured from the geometry origin
-            // (the surface origin, `geometry_update`): `(0, header)` for a
-            // normally framed parent, zero while maximised/fullscreen.
+            // parent's content origin, measured from the parent's geometry
+            // origin (`frame_geometry`: the left and top margins):
+            // `(0, header)` for a normally framed parent, zero while
+            // maximised/fullscreen.  (It was the popup's own geometry origin,
+            // the popup's surface origin: a framed parent's popup went the
+            // left margin too far left in X.)
             let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
             let (fx, fy) = frame.content_origin();
-            let (gx, gy) = geometry_origin(s.window_geometry);
+            let (gx, gy) = geometry_origin(p.and_then(|p| p.window_geometry));
             let (ox, oy) = ((fx - gx) * scale, (fy - gy) * scale);
             let (nx, ny) = popup_position(origin, (px * scale - ox, py * scale - oy));
             if (nx, ny) != (i32::from(s.x), i32::from(s.y)) {
@@ -9551,10 +9647,14 @@ impl State {
     fn apply_size_hints(&self, w: Window, t: &xdg_toplevel::XdgToplevel, f: decor::FrameGeom) {
         let v = self.normal_hints(w);
         let ((minw, minh), (maxw, maxh)) = size_limits(&v);
-        // the toplevel's size limits are window-geometry sizes: the X
-        // client's hint plus the frame.  FrameGeom is logical, so convert it
-        // to X once, add it there, then convert the sum to the compositor's
-        // logical pixels once (Space).
+        // the toplevel's size limits are window-geometry sizes (xdg-shell:
+        // "in window geometry coordinates"): the X client's hint plus the
+        // header, the visible frame's only part beyond the content; the
+        // invisible margins are outside the geometry and are not added
+        // (they were, from when the geometry was the surface box: a
+        // fixed-size window's limits were the margins too large).
+        // FrameGeom is logical, so convert it to X once, add it there, then
+        // convert the sum to the compositor's logical pixels once (Space).
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let round = |v: i32| {
             if v > 0 {
@@ -9570,10 +9670,7 @@ impl State {
                 0
             }
         };
-        let (dminw, dminh) = (
-            (f.left.max(0) + f.right.max(0)) * scale,
-            (f.header.max(0) + f.bottom.max(0)) * scale,
-        );
+        let (dminw, dminh) = (0, f.header.max(0) * scale);
         t.set_min_size(add(minw, dminw), add(minh, dminh));
         t.set_max_size(add(maxw, dminw), add(maxh, dminh));
         if (minw, minh, maxw, maxh) != (0, 0, 0, 0) {
@@ -10338,6 +10435,12 @@ impl State {
             return;
         };
         if self.pointer_on.is_none() || c.serial == 0 {
+            return;
+        }
+        // on the frame, the frame's cursor stays (`update_edge_cursor`): an X
+        // cursor change, or the pointer entering the surface right on the
+        // frame, must not put the X client's cursor over a resize zone
+        if self.edge_cursor.is_some() && self.cursor_shape.is_some() {
             return;
         }
         if c.blank {
@@ -12779,6 +12882,7 @@ impl State {
                 shape: None,
                 input: None,
                 input_shaped: false,
+                input_for: None,
                 auto_empty: false,
                 damage: 0,
                 pixmap: None,
@@ -16730,34 +16834,62 @@ mod tests {
         let m = decor::Metrics::adwaita(50, false);
         let frame = decor::FrameGeom::ADWAITA;
         // the 2x repro's xterm: 378x318 X content is 189x159 logical, so the
-        // frame is 201x211 logical, not 402x422.
+        // header is 189 logical wide (the content's width) and the surface
+        // 213x229 logical (V5m: 12 px margins on all four sides), not 426x...
         for scale in [1u32, 2] {
-            let content = content_logical(189 * scale as i32, 159 * scale as i32, scale);
+            let s = scale as i32;
+            let content = content_logical(189 * s, 159 * s, scale);
             assert_eq!(content, (189, 159), "S = {scale}");
-            let surface_w = f64::from(frame.surface_size(content).0);
-            assert_eq!(surface_w, 201.0, "S = {scale}");
+            assert_eq!(
+                frame.surface_size(content),
+                (213, 12 + 46 + 159 + 12),
+                "S = {scale}"
+            );
+            // V5m: the window geometry (the visible frame) starts at the left
+            // and top margins, logical at both S (the X-pixel margins / S)
+            let x = (189 * s as u16, 159 * s as u16);
+            assert_eq!(
+                frame_geometry(frame, x, true, scale),
+                (12, 12, 189, 205),
+                "S = {scale}"
+            );
+            let header_w = f64::from(content.0);
+            let (hx, hy) = frame.frame_origin();
+            let hh = f64::from(frame.header);
             // every button's centre hits that button, and the title band
-            // outside the button group is the title
+            // outside the button group is the title; the header's own point
+            // is the surface point less the frame origin
             for layout in [
                 decor::Layout::parse(":minimize,maximize,close"),
                 decor::Layout::parse("minimize,maximize,close:"),
             ] {
-                let rects = decor::button_rects(&m, surface_w, &layout);
+                let rects = decor::button_rects(&m, header_w, &layout);
                 assert_eq!(rects.len(), 3);
                 for &(b, x, y, w, h) in &rects {
                     let p = (x + w / 2.0, y + h / 2.0);
-                    assert_eq!(decor::hit_button(&m, surface_w, &layout, p), Some(b));
-                    assert!(matches!(frame.hit(p, content), decor::Hit::Title));
+                    assert_eq!(decor::hit_button(&m, header_w, &layout, p), Some(b));
+                    let sp = (p.0 + f64::from(hx), p.1 + f64::from(hy));
+                    assert!(
+                        matches!(frame.hit(sp, content), decor::Hit::Title),
+                        "S = {scale}"
+                    );
                 }
                 // a point on the free side of the header: title, not a
                 // button
                 let p = if layout.left.is_empty() {
-                    (10.0, f64::from(frame.header) / 2.0)
+                    (10.0, hh / 2.0)
                 } else {
-                    (surface_w - 10.0, f64::from(frame.header) / 2.0)
+                    (header_w - 10.0, hh / 2.0)
                 };
-                assert_eq!(decor::hit_button(&m, surface_w, &layout, p), None);
-                assert!(matches!(frame.hit(p, content), decor::Hit::Title));
+                assert_eq!(decor::hit_button(&m, header_w, &layout, p), None);
+                let sp = (p.0 + f64::from(hx), p.1 + f64::from(hy));
+                assert!(matches!(frame.hit(sp, content), decor::Hit::Title));
+                // and the rows above the header are the north zone (V5m)
+                let above = (f64::from(hx) + header_w / 2.0, f64::from(hy) - 3.5);
+                assert_eq!(
+                    frame.hit(above, content),
+                    decor::Hit::Edge(decor::Edge::North)
+                );
             }
         }
         // the old bug: the X content size (378) was used as the logical
@@ -17461,8 +17593,10 @@ mod tests {
     #[test]
     fn a_framed_geometry_is_the_visible_frame_not_the_surface_box() {
         // V5: the window geometry is the visible frame, the content plus the
-        // header; the 6 px resize margins are outside it, though the surface
-        // and its input region still cover them.
+        // header; the resize margins (V5m: 12 px on all four sides, the top
+        // one above the header) are outside it, though the surface and its
+        // input region still cover them.  Its origin is the left and top
+        // margins at every S (logical under the viewport).
         let frame = decor::FrameGeom::ADWAITA;
         for scale in [1u32, 2, 3] {
             for content in [
@@ -17477,14 +17611,23 @@ mod tests {
                 let (lw, lh) = surface_logical(true, i32::from(vw), i32::from(vh), scale);
                 assert_eq!(
                     geometry,
-                    (frame.left.max(0), 0, lw, lh),
-                    "{content:?} at S = {scale}: visible frame"
+                    (frame.left.max(0), frame.top.max(0), lw, lh),
+                    "{content:?} at S = {scale}: visible frame, below the top margin"
+                );
+                assert_eq!(
+                    (geometry.0, geometry.1),
+                    (12, 12),
+                    "{content:?} at S = {scale}"
                 );
                 let (sw, sh) = surface_xi(frame, content, scale);
                 let (surface_w, surface_h) = surface_logical(true, sw, sh, scale);
-                assert!(
-                    surface_w > lw && surface_h > lh,
-                    "{content:?} at S = {scale}: the margins and header are outside the geometry"
+                assert_eq!(
+                    (surface_w, surface_h),
+                    (
+                        geometry.0 + lw + frame.right,
+                        geometry.1 + lh + frame.bottom
+                    ),
+                    "{content:?} at S = {scale}: the margins are outside the geometry on all four sides"
                 );
                 // the header (not the side and bottom margins) is the
                 // difference the geometry must add to the content
@@ -17503,8 +17646,9 @@ mod tests {
         // V5m: the pick is the buffer box intersected with the input region,
         // not the window geometry. The geometry therefore stops at the
         // visible frame, while the input region keeps the whole surface
-        // (header and the 6 px side/bottom resize margins) so an edge press
-        // still reaches the bridge's resize path.
+        // (header and the 12 px resize margins on all four sides, the rows
+        // above the header too) so an edge press still reaches the bridge's
+        // resize path.
         let frame = decor::FrameGeom::ADWAITA;
         let content = (300u16, 200u16);
         let (sw, sh) = frame.surface_size(content);
@@ -17517,6 +17661,8 @@ mod tests {
         // every resize margin, and the content origin unchanged
         for p in [
             (0, 0),
+            (i32::from(sw) / 2, 0),
+            (i32::from(sw) / 2, 11),
             (i32::from(sw) - 1, i32::from(sh) - 1),
             (0, i32::from(sh) / 2),
             (i32::from(sw) - 1, i32::from(sh) / 2),
@@ -17526,15 +17672,31 @@ mod tests {
         }
         assert_eq!(
             frame.content_origin(),
-            (6, 46),
-            "the content origin is unchanged"
+            (12, 12 + 46),
+            "the content origin: the margins and the header"
         );
         let geometry = frame_geometry(frame, content, false, 1);
         assert_eq!(
             (geometry.0, geometry.1, geometry.2, geometry.3),
-            (6, 0, 300, 246),
+            (12, 12, 300, 246),
             "geometry is the visible frame; the margins are outside it"
         );
+        // with a client bounding shape, the band (margins and header) still
+        // takes input around it, the top margin included
+        let shaped = shape::Region::from_rects([shape::Rect::new(0, 0, 300, 200)]);
+        let region =
+            shown_input_region(Some(&shaped), None, false, false, frame, content, 1, false)
+                .unwrap();
+        for p in [
+            (0, 0),
+            (150, 5),
+            (150, 30),
+            (5, 100),
+            (318, 100),
+            (150, 265),
+        ] {
+            assert!(region.contains(p.0, p.1), "{p:?}: the frame's band");
+        }
     }
 
     #[test]

@@ -584,9 +584,10 @@ impl Chrome {
 }
 
 impl State {
-    /// The header subsurface of a framed window: above the content, at
-    /// `(left margin, 0)` — exactly as wide as the content, like a native
-    /// Adwaita header (the side margins stay the parent's, for resizing).
+    /// The header subsurface of a framed window: above the content, at the
+    /// visible frame's origin `(left margin, top margin)` — exactly as wide
+    /// as the content, like a native Adwaita header (the margins around it
+    /// stay the parent's, for resizing).
     pub(super) fn make_chrome(
         &self,
         w: Window,
@@ -600,7 +601,8 @@ impl State {
         let compositor = self.compositor.as_ref()?;
         let surface = self.surfaces.create(compositor, qh, Target::Header(w));
         let subsurface = sub.get_subsurface(&surface, parent, qh, ());
-        subsurface.set_position(frame.left.max(0), 0);
+        let (hx, hy) = frame.frame_origin();
+        subsurface.set_position(hx, hy);
         // The header is synchronized: its state applies with the parent's
         // commit, so the header, the shadow and the content go out together
         // (one frame, one size). Its own commit only stages that state.
@@ -630,9 +632,12 @@ impl State {
             v.set_destination(lw, frame.header.max(1) + overlap);
         }
         // The drop shadow is its own surface *below* the parent: it extends
-        // SHADOW_PAD px outside the window geometry, which is visual only
-        // (empty input region), exactly where GNOME clips pointer input.  It
-        // is painted once per size/focus/scheme change, never per frame.
+        // SHADOW_PAD px outside the surface box, which is visual only (an
+        // empty input region: mutter picks a surface by its box and input
+        // region, never by the window geometry, so the parent's margins take
+        // the pointer and the shadow beyond them is click-through, as R's
+        // frame shadow beyond its input region is).  It is painted once per
+        // size/focus/scheme change, never per frame.
         let shadow_surface = self.surfaces.create(compositor, qh, Target::Shadow(w));
         let shadow_subsurface = sub.get_subsurface(&shadow_surface, parent, qh, ());
         shadow_subsurface.set_position(-decor::SHADOW_PAD, -decor::SHADOW_PAD);
@@ -986,9 +991,11 @@ impl State {
         };
         let want = !s.maximized && !s.fullscreen;
         let shadow = want;
-        // the header sits at the current left margin (0 on a tiled edge) and
-        // squares the corners that touch a tiled edge
-        c.subsurface.set_position(s.frame.left.max(0), 0);
+        // the header sits at the visible frame's origin (the current left and
+        // top margins, 0 on a tiled edge) and squares the corners that touch
+        // a tiled edge
+        let (hx, hy) = s.frame.frame_origin();
+        c.subsurface.set_position(hx, hy);
         if c.state.tiles != s.frame.tiles {
             c.state.tiles = s.frame.tiles;
             c.dirty = true;
@@ -1047,6 +1054,9 @@ impl State {
         if self.windows.get(&w).is_some_and(|s| s.suspended) {
             return Ok(());
         }
+        // a resize or a frame change: the input region follows the surface
+        // box this frame commits
+        self.follow_input_region(w);
         let shm_global = self.shm.clone().expect("checked at start");
         let compositor = self.compositor.clone();
         let feedback = self.presentation.clone();
@@ -2092,7 +2102,8 @@ mod tests {
 
     /// The frame path's placement (try_paint's GetImage, `arrange_content`
     /// and the damage rectangle): the buffer is the surface box in X pixels,
-    /// so the content's first pixel sits at `(margin*S, header*S)` — the
+    /// so the content's first pixel sits at `(margin*S, (margin +
+    /// header)*S)` (V5m: the top margin above the header) — the
     /// X-pixel frame (`frame_x`), not the logical one.  `FrameGeom` is
     /// logical (decor.rs); with the logical origin in the X-pixel buffer the
     /// content hid its top band under the header and left a see-through
@@ -2103,16 +2114,19 @@ mod tests {
         for s in [1u32, 2, 3] {
             let (sw, sh) = surface_x(decor::FrameGeom::ADWAITA, content, s);
             let (base, damage, fx) = content_placement(decor::FrameGeom::ADWAITA, content, s);
-            let (ox, oy) = (fx.left.max(0) as usize, fx.header.max(0) as usize);
+            let (ox, oy) = (
+                fx.left.max(0) as usize,
+                (fx.top.max(0) + fx.header.max(0)) as usize,
+            );
             // the X-pixel frame, stated outright (not taken from the code under test)
             let want = (
                 (decor::RESIZE_MARGIN as u32 * s) as usize,
-                (decor::HEADER_HEIGHT as u32 * s) as usize,
+                ((decor::RESIZE_MARGIN + decor::HEADER_HEIGHT) as u32 * s) as usize,
             );
             assert_eq!(
                 (ox, oy),
                 want,
-                "S = {s}: the content origin is (margin*S, header*S)"
+                "S = {s}: the content origin is (margin*S, (margin + header)*S)"
             );
             assert_eq!(
                 base,
@@ -2158,21 +2172,22 @@ mod tests {
             assert_eq!(
                 at(ox, oy),
                 [0, 0, 7, 0xff],
-                "S = {s}: the content's first pixel at (margin*S, header*S)"
+                "S = {s}: the content's first pixel at (margin*S, (margin + header)*S)"
             );
             assert_eq!(
                 at(ox + 31, oy + 23),
                 [31, 23, 7, 0xff],
                 "S = {s}: the content's last pixel"
             );
-            // the header band above the content belongs to the header's own
-            // subsurface: transparent here (it was never written)
+            // the top margin and the header band above the content (the
+            // header's own subsurface covers the band): transparent here
+            // (never written)
             for y in 0..oy {
                 assert!(
                     buf[y * usize::from(sw) * 4..][..usize::from(sw) * 4]
                         .iter()
                         .all(|&b| b == 0),
-                    "S = {s}: header row {y}"
+                    "S = {s}: margin/header row {y}"
                 );
             }
             // the side margins of every content row are transparent
@@ -2269,7 +2284,7 @@ mod tests {
                 (ox, oy),
                 (
                     decor::RESIZE_MARGIN * s as i32,
-                    decor::HEADER_HEIGHT * s as i32
+                    (decor::RESIZE_MARGIN + decor::HEADER_HEIGHT) * s as i32
                 ),
                 "S = {s}: the paint's origin is the X-pixel frame's"
             );

@@ -10,7 +10,7 @@ translation.
   ct_input.py move X Y                 absolute pointer motion on the desktop
   ct_input.py click [BUTTON]           button 1 (left) by default
   ct_input.py drag X1 Y1 X2 Y2 [BUTTON]
-  ct_input.py key KEYSYM               a keysym name ('a', 'Return', ...) or a number
+  ct_input.py key KEYSYM               press and release a keysym name ('a', 'Return', ...) or a number
   ct_input.py keydown KEYSYM           press only (NotifyKeyboardKeysym, state true): held until keyup; for a
                                        chord: `keydown Super_L key d keyup Super_L`
   ct_input.py keyup KEYSYM             release only (state false); both pause 30 ms after the event, as key does
@@ -18,10 +18,15 @@ translation.
   ct_input.py release [BUTTON]
   ct_input.py sleep MS
   ct_input.py waitfile PATH            until PATH exists (25 s at most), keys held meanwhile stay held
+  ct_input.py serve                    one session for a whole test: each stdin line is a chain of
+                                       the commands above, answered by "ok" (or "error ...") on
+                                       stdout once it has been sent; "quit" or EOF ends it
 
-Commands may be chained in one invocation (one session, one pointer): `ct_input.py move 10 20
-click 1 key a`.  Without arguments, one command per line is read from stdin.  Run it inside the
-scratch session whose gnome-shell should receive the input (as run_ct_input.sh does).
+Coordinates are desktop pixels and may be fractional (libei's absolute motion takes doubles): an
+exact integer is a pixel's top-left corner, X.5 its centre.  Commands may be chained in one
+invocation (one session, one pointer): `ct_input.py move 10 20 click 1 key a`.  Without
+arguments, one command per line is read from stdin.  Run it inside the scratch session whose
+gnome-shell should receive the input (as run_ct_input.sh does).
 SPDX-License-Identifier: MIT
 """
 import ctypes
@@ -175,6 +180,16 @@ class Input:
                 if self.absdev is not None:
                     self.deadline = time.monotonic() + 0.2
 
+    def pump(self):
+        # handle what libei has without waiting (a serving session stays responsive)
+        LI.ei_dispatch(self.ei)
+        while True:
+            ev = LI.ei_get_event(self.ei)
+            if not ev:
+                break
+            self.event(LI.ei_event_get_type(ev), ev)
+            LI.ei_event_unref(ev)
+
     def read_regions(self, dev):
         out = []
         for i in range(16):
@@ -246,6 +261,14 @@ def commands(argv):
         i += 1
         return value
 
+    def coord():
+        # libei's absolute motion takes doubles: integer and centre (+0.5)
+        # boundary rows are separate measurements
+        nonlocal i
+        value = float(words[i])
+        i += 1
+        return value
+
     def button(default=1):
         nonlocal i
         if i < len(words) and _is_int(words[i]):
@@ -256,16 +279,16 @@ def commands(argv):
         verb = words[i]
         i += 1
         if verb == 'move':
-            out.append(('move', number(), number()))
+            out.append(('move', coord(), coord()))
         elif verb == 'click':
             out.append(('click', button()))
         elif verb == 'drag':
-            out.append(('drag', number(), number(), number(), number(), button()))
+            out.append(('drag', coord(), coord(), coord(), coord(), button()))
         elif verb in ('key', 'keydown', 'keyup'):
             out.append((verb, words[i]))
             i += 1
         elif verb == 'press':
-            out.append(('press', number(), number(), button()))
+            out.append(('press', coord(), coord(), button()))
         elif verb == 'release':
             out.append(('release', button()))
         elif verb == 'sleep':
@@ -286,10 +309,7 @@ def _is_int(word):
         return False
 
 
-def main():
-    cmds = commands(sys.argv[1:])
-    inp = Input()
-    inp.wait()
+def run(inp, cmds):
     for cmd in cmds:
         if cmd[0] == 'move':
             inp.move(cmd[1], cmd[2])
@@ -331,7 +351,47 @@ def main():
             end = time.time() + 25
             while not os.path.exists(cmd[1]) and time.time() < end:
                 time.sleep(0.02)
-    time.sleep(0.1)
+
+
+def serve(inp):
+    # stdin is read raw (select on a buffered sys.stdin can miss a line already buffered)
+    buf = b''
+    while True:
+        ready, _, _ = select.select([0, inp.ei_fd], [], [], 1.0)
+        if inp.ei_fd in ready:
+            inp.pump()
+        if 0 not in ready:
+            continue
+        chunk = os.read(0, 4096)
+        if not chunk:
+            return
+        buf += chunk
+        while b'\n' in buf:
+            line, buf = buf.split(b'\n', 1)
+            words = line.decode().split()
+            if not words:
+                continue
+            if words == ['quit']:
+                return
+            try:
+                run(inp, commands(words))
+                print('ok', flush=True)
+            except SystemExit as e:
+                print(f'error {e}', flush=True)
+
+
+def main():
+    if sys.argv[1:] == ['serve']:
+        inp = Input()
+        inp.wait()
+        print('ready', flush=True)
+        serve(inp)
+    else:
+        cmds = commands(sys.argv[1:])
+        inp = Input()
+        inp.wait()
+        run(inp, cmds)
+        time.sleep(0.1)
     inp.close()
 
 

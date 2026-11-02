@@ -60,7 +60,7 @@ On the bridge they capture correctly but their windows are invisible; on the des
 
 These options keep an X app entirely on the engine and still show it on GNOME. They need a stock engine (xvnc, xvfb or xwayland).
 
-- `-showwindows` (experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. Each shown window gets a bridge-drawn Adwaita-style header and invisible resize edges (see below).
+- `-showwindows` (experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. Each shown window gets a bridge-drawn Adwaita-style header and invisible resize zones outside it on all four sides, where GNOME's own Xwayland has them (see below).
 - `-showscreen` (experimental, used with `-showwindows`): the whole X screen as one window (no per-window header; it is one window).
 - The accessibility proxy (`tools/x11-a11y-proxy`, supported): shows each X top-level window as a GNOME window with live pixels and accessible objects.
 
@@ -109,7 +109,7 @@ Ubuntu 26.04 VM: `-showwindows` with xcalc and a GTK 3 app passed 6/6. Both GNOM
 ## Limits of `-showwindows`
 
 - Grabs. The agent holds the engine's core pointer for the display clients, so a client that creates no top-level window other than override-redirect ones (`xprop`/`xwininfo`/`xkill`-style click to select, rofi, dmenu) cannot grab the pointer; its keyboard grab is of the core keyboard, which gets the desktop's keys while the grab lasts, as on GNOME's own Xwayland. The X server also withholds the desktop pointer's core crossing events from the window under the core pointer's sprite (a rule of the X server's multi-pointer code, read in its source): [accessibility.md](accessibility.md#-reverseinput-a-master-device-for-input-that-comes-from-the-desktop) has the measured costs and that rule.
-- Decorations are drawn by the bridge by default: a header with the title and GNOME's button layout, drag by the header, double-click to maximise, resize from the invisible margin. Its close, minimise and maximise buttons follow the window's features (the same ones behind `_NET_WM_ALLOWED_ACTIONS`), so a fixed-size window has no maximise button, a dialog has neither minimise nor maximise, and a skip-taskbar window has no minimise button. A window that declares its own title bar (`_GTK_FRAME_EXTENTS`, `_MOTIF_WM_HINTS` decorations 0) keeps it. `-nodecorations`/`decorations=off` restores the 0.2.0 look (no header; Super+drag still moves a window).
+- Decorations are drawn by the bridge by default: a header with the title and GNOME's button layout, drag by the header, double-click to maximise, resize from outside the visible frame on all four sides, as on GNOME's own Xwayland. Its close, minimise and maximise buttons follow the window's features (the same ones behind `_NET_WM_ALLOWED_ACTIONS`), so a fixed-size window has no maximise button, a dialog has neither minimise nor maximise, and a skip-taskbar window has no minimise button. A window that declares its own title bar (`_GTK_FRAME_EXTENTS`, `_MOTIF_WM_HINTS` decorations 0) keeps it. `-nodecorations`/`decorations=off` restores the 0.2.0 look (no header; Super+drag still moves a window).
 - Shaped windows keep their shape: an XShape bounding region (xeyes, oclock, round clocks, shaped splash screens and OSDs) masks the pixels outside it to transparent, the same as GNOME's own Xwayland, and a shape change while the window is shown follows within a frame. The input shape (and the bounding shape, which also limits input) becomes the surface's input region, at the desktop scale, so clicks in a shape hole and on a click-through overlay (Electron's `setIgnoreMouseEvents`, game crosshairs) reach the window below instead of the shaped one; a framed window keeps its own header and resize margin, and a press in a client input-shape hole inside its content is not injected. The clip shape needs no mapping (the X server already clips the window's contents, and mutter ignores it).
 - Window opacity. `_NET_WM_WINDOW_OPACITY` on a shown X window (Qt's `setWindowOpacity`, GTK's `gtk_widget_set_opacity`, Java's `Window.setOpacity`, Electron's `setOpacity`, `transset 0.5`, a fade that animates it) makes the window translucent on the desktop at mutter's own 8-bit value, `(guint8)(v * 255 / 0xffffffff)`: the client's property is read at map and on every change, and the change reaches the desktop at most once per frame. The extension sets it on the window actor's content and the bridge's header alike (the frame is covered too), as mutter sets it on the window's surface; a map, minimise or restore animation does not lose it. Popups stay opaque (GNOME's own Xwayland applies the property to the window the popup belongs to as well; the window extension does not reach a popup's actor). Needs the window extension's `opacity` feature; without it shown windows stay opaque, as before 0.4.0. There is no alpha modifier on this mutter (the registry has no `wp_alpha_modifier_v1`), so the extension is the mechanism.
 - Window positions. With the window extension running ([extension.md](extension.md), installed and enabled by default) an X window and its GNOME window keep one position: a window that moves or resizes itself (a drag handle, a Qt dock, an animation) moves on the desktop too, kept inside the monitor's work area, and the X window follows the desktop's moves, tiling and maximising; a window that asks for a position (USPosition, PPosition other than 0,0) opens there; the X stacking order is the desktop's (a `_NET_WM_STATE_BELOW` window is lowered under every normal window, even while focused); an app's raise (XRaiseWindow) is a raise without focus while the app holds the keyboard or its `_NET_WM_USER_TIME` is not older than the focused window's, else it demands attention, and its lower (XLowerWindow, or a ConfigureWindow Below without a sibling) lowers the window (both need the extension's `restack` feature); an activation request is decided by GNOME's own rule: an app holding the keyboard activates its own windows at any time, another app's request only when its timestamp (translated from X server time) is not older than the last user input desktop-wide, and a pager request is trusted like the keyboard's owner; otherwise the window demands attention (at most once per 3 s per window). Focus on map follows GNOME's rules too, with the window extension: a window whose `_NET_WM_USER_TIME` is 0 or older than the focused window's, or whose `WM_HINTS` input is false and has no `WM_TAKE_FOCUS` (an on-screen keyboard such as onboard), does not take the keyboard when it opens; clicking such a window, or an override-redirect toplevel, raises it but leaves the keyboard where it was. The root's `_NET_CLIENT_LIST` lists the managed shown toplevels in management order and `_NET_CLIENT_LIST_STACKING` bottom to top (the desktop's true order with the extension, else X's), and the pagers' `_NET_CLOSE_WINDOW` (WM_DELETE_WINDOW, else the client's connection goes) and `_NET_RESTACK_WINDOW` work, so wmctrl -l/-c and xdotool search find and close them. Without the extension (as in 0.1.2) X window positions are not kept when a window opens: GNOME places toplevels, and a client that moves its own window with a button held moves it inside X only: the window does not follow on the desktop, and the pointer mapping is held steady until release. Activation and attention still reach GNOME through `xdg_activation_v1`: a granted `_NET_ACTIVE_WINDOW` request activates the window with a token naming the surface that has the input and its serial, as GNOME checks it, while urgency, `_NET_WM_STATE_DEMANDS_ATTENTION` and a refused cross-app activation ask GNOME to show the window is ready (a raise that would not take focus is the one request not carried out, and an urgency the app clears cannot be withdrawn on the desktop). An app started from a GNOME launcher (the dash, the app grid, a `StartupNotify=true` .desktop or a notification action) completes its launch through its `_NET_STARTUP_ID`: the spinner ends at once, focus follows GNOME's rule and the launch workspace is used, as on GNOME's own Xwayland. Either way a client's move-resize (`_NET_WM_MOVERESIZE`), maximise, fullscreen and iconify (`WM_CHANGE_STATE`, as `xdotool windowminimize` sends it) requests are carried out; `_NET_WM_MOVERESIZE_CANCEL` is accepted as a no-op (the desktop's interactive move or resize is mutter's own grab, so there is nothing in the bridge to cancel). An interactive resize of a window whose `WM_NORMAL_HINTS` give resize increments (terminal cells), a base size or an aspect ratio (video players) ends on a whole step: while the desktop resizes it the bridge gives the X window the configured size snapped down to the hints, as GNOME's Xwayland does. Popups are shown where the X client placed them, anchored to the parent's current position; one that does not fit the monitor is clipped, not slid. A popup whose X window moves while it is up (a combo list re-placed, a menu the client moves) is moved in place with xdg-shell v3's `xdg_popup.reposition`, keeping its grab without a new popup or flicker; a move onto another parent, and a compositor older than v3, still hides and shows it again. While the desktop says a shown window is `suspended` (xdg-shell v6: minimised, on another workspace or fully occluded), its X damage is held and no buffer is copied or committed, so the first frame after it shows again is current. An override-redirect window that is not a menu of a shown window (a splash screen, an OSD or notification toast, rofi/dmenu, a Wine unmanaged popup, conky's `own_window_type override`, a screenshot selector, a tray app's own menu with no window of its own) is shown as a borderless toplevel at its exact X position instead, above normal windows and on every workspace, never in the taskbar or Alt+Tab and never given the keyboard, as mutter shows every mapped override-redirect X window on GNOME's own Xwayland; the client's own moves and resizes follow it without being kept inside the work area, an override-redirect window that asks for a position inside the top bar is shown there exactly (0,0 stays 0,0, with the window extension's `or-unconstrained` feature: the position is applied as a user move, which mutter does not constrain to the work area) while X keeps the client's position; without the feature it is shown just below the top bar (mutter's constraint for toplevels), and when the desktop gives such a window the keyboard the X focus stays where it was (a keyboard grab such as rofi's gets the desktop's keys while an X window has the keyboard, as on GNOME's own Xwayland, and display clients' XTest keys too). A SPLASHSCREEN, NOTIFICATION, DOCK, DESKTOP, TOOLBAR or UTILITY window, an explicitly NORMAL window and a DIALOG always become such a toplevel; an untyped window, MENU, POPUP_MENU, DROPDOWN_MENU, TOOLTIP or COMBO stays a popup while it touches a shown window of its client. This needs the window extension's `initial-position` and `move-resize` features; without them such a window is not shown, as before 0.4.0. With `initial-state`/`stick` missing but those two there, it is shown and the state or all-workspaces parts are left to the desktop. Keyboard enter sets X focus for input-taking windows (including clients advertising WM_TAKE_FOCUS, which also receive that notification); leaving all shown windows still clears X focus, and an X client's own `XSetInputFocus` to another of its shown windows moves the desktop's keyboard there too (without a raise), as on GNOME's own Xwayland, while the client has the keyboard.
@@ -157,31 +157,47 @@ the bridge on GNOME:
   painted with cairo and pango through `dlopen` (no new build dependency);
 - a press on the header is `xdg_toplevel.move`/`resize` at that press: mutter
   owns the drag, so there is no bridge-side move loop and no extra latency;
-  double click toggles maximise, right click opens GNOME's window menu, and the
-  close/minimise/maximise buttons follow `_MOTIF_WM_HINTS` functions; a GTK 3
-  client-side-decorated window's own title-bar right click
+  double click toggles maximise, right click opens GNOME's window menu at the
+  pointer, and the close/minimise/maximise buttons follow `_MOTIF_WM_HINTS`
+  functions; a GTK 3 client-side-decorated window's own title-bar right click
   (`_GTK_SHOW_WINDOW_MENU`, advertised in `_NET_SUPPORTED`) opens that same
   menu at the pointer, with the press's input serial, as on GNOME's Xwayland;
-- a 6 px invisible resize margin around the content. The xdg window geometry
-  is the visible frame, header and content, with the side and bottom margins
-  outside it, so mutter's frame rect, tiling, edge snapping and the extension's
-  rectangles line up with a native window. Mutter does not clip pointer input
-  to the window geometry (V5m: the pick is the surface's buffer box
-  intersected with its input region, `meta-wayland-pointer.c` and
-  `meta-surface-actor.c`), so the surface's input region keeps covering the
-  margins and an edge press still reaches the bridge's resize path, as a GTK 4
-  CSD window's borders do. winsync converts every rectangle at its boundary,
-  so the client area still lands exactly where it would without a frame plus
-  the header. Maximised or fullscreen the geometry becomes the content (the
-  header is detached); tiled windows keep their frame and drop the margin on
-  the tiled edges. The geometry goes with the commit of the buffer it
-  describes, never on a commit without one (mutter would cut it to nothing and
-  warn "invalid window geometry"), as GTK and libdecor send it.
-  `_NET_FRAME_EXTENTS` = `0,0,header,0` and `_NET_REQUEST_FRAME_EXTENTS` are
-  published as EWMH asks;
+- resize zones outside the visible frame on all four sides, exactly where
+  GNOME's own Xwayland has them for the same X window (there mutter frames it
+  with mutter-x11-frames, a GTK 4 window; measured on GNOME 50.1 with real
+  pointer input, contrib/gnome-shell/tests/README-margins.md): 12 px deep on
+  the left and above the title bar, 11 px on the right and below after a
+  first column and row that take the press and do nothing (GTK's `x > width`
+  on whole pixels), diagonal within 24 px of the top and left edges and 23 px
+  of the right and bottom ones, and in the rounding (radius 8) of the title
+  bar's top corners. Inside the visible frame there is no resize: the title
+  bar moves the window at the press (its top and bottom 4 rows and left 4
+  columns take a press and do nothing, as GNOME's frame header's do), and a
+  window that cannot be resized (`WM_NORMAL_HINTS` minimum = maximum) has no
+  zones at all; its margins take the press and do nothing. Each zone shows
+  its resize cursor and the rest of the frame the default cursor, as GNOME's
+  frame does; a zone that would move a tiled edge is none. The surface is
+  the visible frame plus a 12 px invisible margin on every side; the xdg
+  window geometry is the visible frame, header and content, so mutter's frame
+  rect, tiling, edge snapping and the extension's rectangles line up with a
+  native window. Mutter does not clip pointer input to the window geometry
+  (V5m: the pick is the surface's buffer box intersected with its input
+  region, `meta-surface-actor.c`), so the surface's input region keeps
+  covering the margins and an edge press still reaches the bridge's resize
+  path. winsync converts every rectangle at its boundary, so the client area
+  still lands exactly where it would without a frame plus the header.
+  Maximised or fullscreen the geometry becomes the content (the header is
+  detached); tiled windows keep their frame and drop the margin on the tiled
+  edges (tiled on top: no margin above the header). The geometry goes with the
+  commit of the buffer it describes, never on a commit without one (mutter
+  would cut it to nothing and warn "invalid window geometry"), as GTK and
+  libdecor send it. `_NET_FRAME_EXTENTS` = `0,0,header,0` (GNOME's own
+  Xwayland: `0,0,39,0`, its header being 39 px) and
+  `_NET_REQUEST_FRAME_EXTENTS` are published as EWMH asks;
 - the client-side drop shadow GTK draws around a CSD window, outside the
-  window geometry: its own synchronized `wl_subsurface` *below* the parent,
-  26 px larger on every side with an empty input region (visual only), painted
+  window geometry and hugging the visible frame on all four sides: its own
+  synchronized `wl_subsurface` *below* the parent, 26 px larger than the
+  surface on every side with an empty input region (visual only), painted
   once per size/state/scheme change (the active and the backdrop variant are
   each cached per size, so a focus change only re-attaches one). The header
   and shadow commits are staged before the content's, so one parent commit

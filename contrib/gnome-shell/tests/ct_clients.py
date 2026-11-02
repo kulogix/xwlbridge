@@ -1,8 +1,15 @@
 #!/usr/bin/env python3
 """ct_clients.py: two event-logging clients for run_ct_input.sh.
 
-  ct_clients.py gtk4 LOG TITLE   a native GTK 4 window on the headless shell's Wayland socket
-  ct_clients.py x11 LOG TITLE    an Xlib window on GNOME's own Xwayland (DISPLAY/XAUTHORITY)
+  ct_clients.py gtk4 LOG TITLE [plain|header|shadow]
+                                 a native GTK 4 window on the headless shell's Wayland socket;
+                                 header adds a GtkHeaderBar, shadow is undecorated with a CSS
+                                 box-shadow (the CSD shadow margin a GtkWindow resizes from)
+  ct_clients.py x11 LOG TITLE [fixed]
+                                 an Xlib window on GNOME's own Xwayland (DISPLAY/XAUTHORITY) or
+                                 the bridge's display; fixed sets WM_NORMAL_HINTS min = max =
+                                 320x220 (a window that cannot be resized).  It also logs its
+                                 _NET_FRAME_EXTENTS ({"kind": "extents"}) whenever they change
 
 Every received event is one JSON line in LOG: {"kind": "motion"|"press"|"release"|"key"|
 "geometry", ...}.  Pointer positions are window-local (the content's origin, below the desktop's
@@ -29,9 +36,28 @@ def main():
         gi.require_version('Gtk', '4.0')
         from gi.repository import Gdk, GLib, Gtk
 
+        variant = sys.argv[4] if len(sys.argv) > 4 else 'plain'
         w = Gtk.Window()
         w.set_title(title)
         w.set_default_size(320, 220)
+        if variant == 'header':
+            w.set_titlebar(Gtk.HeaderBar())
+            w.set_child(Gtk.Label(label='header'))
+        elif variant == 'shadow':
+            # no visible decoration (an empty, hidden header bar), but GTK keeps the CSD
+            # shadow margin that a client-side-decorated window resizes from
+            bar = Gtk.HeaderBar()
+            bar.set_visible(False)
+            w.set_titlebar(bar)
+            w.add_css_class('csd')
+            css = Gtk.CssProvider()
+            css.load_from_data(b'window.csd { box-shadow: 0 0 24px 24px rgba(0,0,0,0.6); '
+                               b'border-radius: 8px; }')
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            w.set_child(Gtk.Label(label='shadow'))
+        elif variant != 'plain':
+            sys.exit(f'ct_clients.py: unknown gtk4 variant {variant!r}')
         motion = Gtk.EventControllerMotion()
         motion.connect('motion', lambda _c, x, y: record('motion', x=x, y=y))
         w.add_controller(motion)
@@ -68,7 +94,8 @@ def main():
     if mode == 'x11':
         import Xlib.display
         import Xlib.X
-        from Xlib import XK, error
+        import Xlib.Xutil
+        from Xlib import error
 
         d = Xlib.display.Display()
         screen = d.screen()
@@ -81,10 +108,24 @@ def main():
                                                   Xlib.X.StructureNotifyMask))
         w.set_wm_name(title)
         w.set_wm_class('ct', 'ct')
+        if len(sys.argv) > 4 and sys.argv[4] == 'fixed':
+            w.set_wm_normal_hints(flags=Xlib.Xutil.PMinSize | Xlib.Xutil.PMaxSize,
+                                  min_width=320, min_height=220, max_width=320, max_height=220)
+        elif len(sys.argv) > 4:
+            sys.exit(f'ct_clients.py: unknown x11 variant {sys.argv[4]!r}')
+        w.change_attributes(event_mask=(Xlib.X.ExposureMask | Xlib.X.ButtonPressMask |
+                                        Xlib.X.ButtonReleaseMask | Xlib.X.PointerMotionMask |
+                                        Xlib.X.KeyPressMask | Xlib.X.KeyReleaseMask |
+                                        Xlib.X.StructureNotifyMask | Xlib.X.PropertyChangeMask))
+        extents_atom = d.intern_atom('_NET_FRAME_EXTENTS')
         w.map()
         d.flush()
         g = w.get_geometry()
         record('geometry', width=g.width, height=g.height)
+
+        def extents():
+            prop = w.get_full_property(extents_atom, Xlib.X.AnyPropertyType)
+            record('extents', value=list(prop.value) if prop else None)
         while True:
             try:
                 if not d.pending_events():
@@ -95,7 +136,10 @@ def main():
                         record('motion', x=e.event_x, y=e.event_y,
                                root_x=e.root_x, root_y=e.root_y)
                     elif e.type == Xlib.X.ButtonPress:
-                        record('press', button=e.detail, x=e.event_x, y=e.event_y)
+                        record('press', button=e.detail, x=e.event_x, y=e.event_y,
+                               root_x=e.root_x, root_y=e.root_y)
+                    elif e.type == Xlib.X.PropertyNotify and e.atom == extents_atom:
+                        extents()
                     elif e.type == Xlib.X.ButtonRelease:
                         record('release', button=e.detail, x=e.event_x, y=e.event_y)
                     elif e.type == Xlib.X.KeyPress:

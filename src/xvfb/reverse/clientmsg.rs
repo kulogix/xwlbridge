@@ -209,7 +209,8 @@ impl State {
                 p.0.round() as i32,
                 p.1.round() as i32
             );
-            self.show_window_menu(t, serial, p);
+            // (menu_surface_point is surface-local already)
+            self.show_window_menu_at(t, serial, (p.0.round() as i32, p.1.round() as i32));
         } else if e.type_ == a.net_wm_moveresize {
             // [x_root, y_root, direction, button, source]: an interactive move
             // or resize for the press that is down now, as the desktop does it

@@ -78,6 +78,11 @@ enum Kind {
     Other,
     Activation,
     ActivationToken,
+    /// wl_pointer (its set_cursor is recorded).
+    Pointer,
+    /// wp_cursor_shape_manager_v1 and the devices it makes.
+    CursorShapeManager,
+    CursorShapeDevice,
 }
 
 /// An `xdg_activation_token_v1` as the fake mutter saw it.
@@ -134,6 +139,8 @@ pub(super) struct SubsurfaceEntry {
     pub sync: bool,
     pub set_sync: u32,
     pub set_desync: u32,
+    /// The last `set_position` (parent-local, logical): None before one.
+    pub position: Option<(i32, i32)>,
 }
 
 /// An `xdg_popup.reposition` the bridge sent (xdg-shell v3), with the
@@ -233,6 +240,17 @@ pub(super) struct Books {
     pub pointer_grab: Option<(u32, u32)>,
     /// Every `xdg_toplevel.show_window_menu`: (toplevel, seat, serial, x, y).
     pub show_window_menus: Vec<(u32, u32, u32, i32, i32)>,
+    /// Every `xdg_toplevel.move`: the toplevel.
+    pub moves: Vec<u32>,
+    /// Every `xdg_toplevel.resize`: (toplevel, edges).
+    pub resizes: Vec<(u32, u32)>,
+    /// Every `xdg_toplevel.set_min_size` / `set_max_size`: (toplevel, w, h).
+    pub min_sizes: Vec<(u32, i32, i32)>,
+    pub max_sizes: Vec<(u32, i32, i32)>,
+    /// Every `wp_cursor_shape_device_v1.set_shape`: (serial, shape).
+    pub cursor_shapes: Vec<(u32, u32)>,
+    /// Every `wl_pointer.set_cursor`: (serial, surface, 0 for none).
+    pub set_cursors: Vec<(u32, u32)>,
     /// Every `xdg_toplevel.set_minimized` (V26: an iconic map told to
     /// minimise before its first frame must not get a second one).
     pub minimizes: Vec<u32>,
@@ -348,7 +366,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 12] = [
+const GLOBALS: [(u32, &str, u32, Kind); 13] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -378,6 +396,13 @@ const GLOBALS: [(u32, &str, u32, Kind); 12] = [
         Kind::RelativeManager,
     ),
     (12, "wl_data_device_manager", 3, Kind::DataDeviceManager),
+    // mutter's edge and frame cursors (the bridge sets the frame's shapes)
+    (
+        13,
+        "wp_cursor_shape_manager_v1",
+        1,
+        Kind::CursorShapeManager,
+    ),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -711,8 +736,25 @@ impl Books {
                     self.destroyed(id, &mut out);
                 }
                 // wl_seat.get_pointer/get_keyboard/get_touch
-                (_, Some(Kind::Seat), 0..=2) => {
+                (_, Some(Kind::Seat), 0) => {
+                    self.objects.insert(arg(0), Kind::Pointer);
+                }
+                (_, Some(Kind::Seat), 1..=2) => {
                     self.objects.insert(arg(0), Kind::Other);
+                }
+                // wl_pointer.set_cursor(serial, surface, hotspot)
+                (_, Some(Kind::Pointer), 0) => self.set_cursors.push((arg(0), arg(1))),
+                (_, Some(Kind::Pointer), 1) => self.destroyed(id, &mut out),
+                // wp_cursor_shape_manager_v1.get_pointer(new_id, pointer)
+                (_, Some(Kind::CursorShapeManager), 1) => {
+                    self.objects.insert(arg(0), Kind::CursorShapeDevice);
+                }
+                (_, Some(Kind::CursorShapeManager), 2) => {
+                    self.objects.insert(arg(0), Kind::Other);
+                }
+                (_, Some(Kind::CursorShapeDevice), 1) => self.cursor_shapes.push((arg(0), arg(1))),
+                (_, Some(Kind::CursorShapeManager | Kind::CursorShapeDevice), 0) => {
+                    self.destroyed(id, &mut out)
                 }
                 // gtk_shell1.get_gtk_surface(new_id, surface): mutter refuses
                 // a second gtk_surface1 for one wl_surface
@@ -842,6 +884,7 @@ impl Books {
                             sync: true,
                             set_sync: 0,
                             set_desync: 0,
+                            position: None,
                         },
                     );
                 }
@@ -850,7 +893,12 @@ impl Books {
                     self.subsurfaces.remove(&id);
                     self.destroyed(id, &mut out);
                 }
-                (_, Some(Kind::Subsurface), 1..=3) => {}
+                (_, Some(Kind::Subsurface), 1) => {
+                    if let Some(e) = self.subsurfaces.get_mut(&id) {
+                        e.position = Some((arg(0) as i32, arg(1) as i32));
+                    }
+                }
+                (_, Some(Kind::Subsurface), 2..=3) => {}
                 // set_sync / set_desync
                 (_, Some(Kind::Subsurface), 4) => {
                     if let Some(e) = self.subsurfaces.get_mut(&id) {
@@ -960,6 +1008,14 @@ impl Books {
                         .push((id, arg(0), arg(1), arg(2) as i32, arg(3) as i32));
                 }
                 (_, Some(Kind::Toplevel), 13) => self.minimizes.push(id),
+                (_, Some(Kind::Toplevel), 5) => self.moves.push(id),
+                (_, Some(Kind::Toplevel), 6) => self.resizes.push((id, arg(2))),
+                (_, Some(Kind::Toplevel), 7) => {
+                    self.max_sizes.push((id, arg(0) as i32, arg(1) as i32));
+                }
+                (_, Some(Kind::Toplevel), 8) => {
+                    self.min_sizes.push((id, arg(0) as i32, arg(1) as i32));
+                }
                 (_, Some(Kind::Toplevel), op @ 9..=12) => {
                     let t = self.toplevels.get_mut(&id).expect("a toplevel");
                     if !t.committed {
@@ -6889,26 +6945,28 @@ mod tests {
             }
             // the pointer: no resize edge where the margin used to be
             // (content-local points, as the pointer maps them)
-            bed.state.pointer_on = Some(w);
+            use crate::xvfb::decor::{Edge, Hit};
             if tiled_left {
-                bed.state.pointer_s = Some((-4.0, -23.0));
                 assert_eq!(
-                    bed.state.edge_at(),
-                    None,
+                    bed.state.frame_hit(w, (-4.0, 40.0)),
+                    Hit::Outside,
                     "no resize edge inside the old west margin"
                 );
-                bed.state.pointer_s = Some((220.0, -23.0));
                 assert_eq!(
-                    bed.state.edge_at(),
-                    Some(crate::xvfb::decor::Edge::East),
+                    bed.state.frame_hit(w, (222.0, 40.0)),
+                    Hit::Edge(Edge::East),
                     "the east margin stays"
                 );
             } else {
-                bed.state.pointer_s = Some((218.0, -23.0));
                 assert_eq!(
-                    bed.state.edge_at(),
-                    None,
+                    bed.state.frame_hit(w, (218.0, 40.0)),
+                    Hit::Content,
                     "no resize edge inside the old east margin"
+                );
+                assert_eq!(
+                    bed.state.frame_hit(w, (222.0, 40.0)),
+                    Hit::Outside,
+                    "nothing beyond the tiled east edge"
                 );
             }
             // the header buffer draws the tiled top corner square
@@ -6974,17 +7032,24 @@ mod tests {
         let commit = buffer_commit(&bed, surface);
         assert_eq!(
             commit.geometry,
-            Some((f.left.max(0), 0, i32::from(vw), i32::from(vh))),
-            "V5: the xdg window geometry is the visible frame (header + content)"
+            Some((f.left.max(0), f.top.max(0), i32::from(vw), i32::from(vh))),
+            "V5: the xdg window geometry is the visible frame (header + content), \
+             below the top margin (V5m)"
         );
+        assert!(f.top > 0, "V5m: a margin above the header too");
         assert_eq!(
             (vw, vh),
             (content.0, content.1 + f.header as u16),
             "the side margins are outside the width; only the header adds height"
         );
-        assert!(
-            i32::from(sw) > i32::from(vw) && i32::from(sh) > i32::from(vh),
-            "the invisible margins are outside the geometry"
+        assert_eq!(
+            (i32::from(sw), i32::from(sh)),
+            (
+                f.left + i32::from(vw) + f.right,
+                f.top + i32::from(vh) + f.bottom
+            ),
+            "the invisible margins are outside the geometry, on all four sides: \
+             the geometry lies inside the surface with the top margin above it"
         );
         // V5m: input is the buffer box intersected with the input region; the
         // region must keep the resize margins the geometry no longer covers.
@@ -6997,6 +7062,8 @@ mod tests {
         for p in [
             (0, 0),
             (i32::from(sw) - 1, 0),
+            (i32::from(sw) / 2, 0),
+            (i32::from(sw) / 2, f.top - 1),
             (0, i32::from(sh) / 2),
             (i32::from(sw) - 1, i32::from(sh) / 2),
             (i32::from(sw) / 2, i32::from(sh) - 1),
@@ -7006,11 +7073,557 @@ mod tests {
                 "{p:?} is in a resize margin outside the geometry but takes input: {input:?}"
             );
         }
-        // and clicks on the content still map from the same content origin
+        // and clicks on the content map from the content origin, below the
+        // top margin and the header
         assert_eq!(
             f.content_origin(),
-            (f.left.max(0), f.header.max(0)),
-            "the content origin is unchanged"
+            (f.left.max(0), f.top.max(0) + f.header.max(0)),
+            "the content origin"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// A subsurface's last `set_position`, if any.
+    type Position = Option<(i32, i32)>;
+
+    /// The header subsurface's last position, and the shadow's.
+    fn chrome_positions(bed: &Bed, w: Window) -> (Position, Position) {
+        let c = bed.state.windows[&w].chrome.as_ref().expect("chrome");
+        let (header, shadow) = (
+            c.surface.id().protocol_id(),
+            c.shadow_surface.id().protocol_id(),
+        );
+        let books = bed.mutter.books();
+        let at = |surface: u32| {
+            books
+                .subsurfaces
+                .values()
+                .find(|e| e.surface == surface)
+                .and_then(|e| e.position)
+        };
+        (at(header), at(shadow))
+    }
+
+    /// V5m: R's frame takes the pointer 12 px outside its visible frame on
+    /// all four sides (README-margins.md), so the bridge's surface has the
+    /// top margin as well: the window geometry (the visible frame) starts
+    /// below it, at the margins, at 1x and at 2x (logical, under the
+    /// viewport); the header subsurface sits at the visible frame's origin,
+    /// the shadow stays SHADOW_PAD outside the surface box, and the input
+    /// region covers the rows above the header.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_top_margin_lies_above_the_header_at_1x_and_2x() {
+        use crate::xvfb::decor::{RESIZE_MARGIN as M, SHADOW_PAD};
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let w = shown_framed(&mut bed);
+            let s = &bed.state.windows[&w];
+            let f = s.frame;
+            assert_eq!(f.frame_origin(), (M, M), "S = {scale}");
+            let content =
+                super::super::content_logical(i32::from(s.width), i32::from(s.height), scale);
+            let commit = buffer_commit(&bed, s.surface.id().protocol_id());
+            let (gx, gy, gw, gh) = commit.geometry.expect("a geometry");
+            assert_eq!(
+                (gx, gy, gw, gh),
+                (M, M, i32::from(content.0), i32::from(content.1) + f.header),
+                "S = {scale}: the visible frame, below the top margin"
+            );
+            let (dw, dh) = commit
+                .destination
+                .or(commit.buffer)
+                .expect("a surface size");
+            assert_eq!(
+                (dw, dh),
+                (gx + gw + M, gy + gh + M),
+                "S = {scale}: a margin on every side of the geometry"
+            );
+            let input = commit.input.clone().expect("an input region");
+            let inside = |p: (i32, i32)| {
+                input
+                    .iter()
+                    .any(|&(x, y, rw, rh)| p.0 >= x && p.1 >= y && p.0 < x + rw && p.1 < y + rh)
+            };
+            for p in [
+                (0, 0),
+                (dw / 2, 0),
+                (dw / 2, M - 1),
+                (dw - 1, M - 1),
+                (M, M - 1),
+            ] {
+                assert!(
+                    inside(p),
+                    "S = {scale}: {p:?} above the header takes input: {input:?}"
+                );
+            }
+            assert_eq!(
+                chrome_positions(&bed, w),
+                (Some((M, M)), Some((-SHADOW_PAD, -SHADOW_PAD))),
+                "S = {scale}: the header at the frame origin, the shadow around the surface"
+            );
+            // the pointer: the header's surface points are header-local
+            let header = s.chrome.as_ref().unwrap().surface.clone();
+            assert_eq!(
+                bed.state.surface_point(&header, 30.0, 20.0),
+                Some((w, (30.0, 20.0 - f64::from(f.header)))),
+                "S = {scale}: a header point is content-local x, a header above the content"
+            );
+            assert_eq!(
+                bed.state.surface_point(
+                    &s.surface,
+                    f64::from(M) + 30.0,
+                    f64::from(M + f.header) + 20.0
+                ),
+                Some((w, (30.0, 20.0))),
+                "S = {scale}: a content point from the content origin"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// V5m: tiled on top (Super+Left: left, top and bottom), the frame has no
+    /// margin above the header and the header is at the surface's top; tiled
+    /// on the right only, the top margin is back; maximised, there is no
+    /// frame at all and the geometry is the surface.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn tiled_top_and_maximised_windows_have_no_top_margin() {
+        use crate::xvfb::decor::{
+            RESIZE_MARGIN as M, TILE_BOTTOM, TILE_LEFT, TILE_RIGHT, TILE_TOP,
+        };
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        let configure = |bed: &mut Bed, maximized: bool, tiles: u8| {
+            bed.state.configure_states(
+                w,
+                TopStates {
+                    maximized,
+                    fullscreen: false,
+                    tiles,
+                    activated: true,
+                    resizing: false,
+                    suspended: false,
+                },
+                false,
+                &bed.qh,
+            );
+            bed.settle();
+            bed.painted(w);
+            bed.settle();
+        };
+        for (tiles, origin) in [
+            (TILE_LEFT | TILE_TOP | TILE_BOTTOM, (0, 0)),
+            (TILE_RIGHT | TILE_TOP | TILE_BOTTOM, (M, 0)),
+            (TILE_RIGHT, (M, M)),
+        ] {
+            configure(&mut bed, false, tiles);
+            let s = &bed.state.windows[&w];
+            assert_eq!(s.frame.frame_origin(), origin, "tiles {tiles:#x}");
+            let g = buffer_commit(&bed, s.surface.id().protocol_id())
+                .geometry
+                .expect("a geometry");
+            assert_eq!((g.0, g.1), origin, "tiles {tiles:#x}: the geometry origin");
+            assert_eq!(
+                chrome_positions(&bed, w).0,
+                Some(origin),
+                "tiles {tiles:#x}: the header at the frame origin"
+            );
+        }
+        configure(&mut bed, true, 0);
+        let s = &bed.state.windows[&w];
+        assert_eq!(
+            s.frame,
+            crate::xvfb::decor::FrameGeom::NONE,
+            "maximised: no frame"
+        );
+        let g = buffer_commit(&bed, s.surface.id().protocol_id())
+            .geometry
+            .expect("a geometry");
+        assert_eq!((g.0, g.1), (0, 0), "maximised: the geometry is the surface");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// V5m: a framed window's input region is its whole surface box (the
+    /// frame's band and the content), so it must follow the box: after a
+    /// resize and after a tiling change the grown part of the window and the
+    /// tiled content take the pointer (they were click-through: the region
+    /// stayed the size the window was shown at, run_margins.sh's tiled
+    /// table).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_framed_input_region_follows_a_resize_and_a_tiling() {
+        use crate::xvfb::decor::{TILE_BOTTOM, TILE_LEFT, TILE_TOP};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        let covers = |bed: &Bed, w: Window| {
+            let s = &bed.state.windows[&w];
+            let (sw, sh) = s.frame.surface_size((s.width, s.height));
+            let commit = buffer_commit(bed, s.surface.id().protocol_id());
+            assert_eq!(
+                commit.buffer,
+                Some((i32::from(sw), i32::from(sh))),
+                "the new size is committed"
+            );
+            let input = commit.input.expect("an input region");
+            let inside = |p: (i32, i32)| {
+                input
+                    .iter()
+                    .any(|&(x, y, rw, rh)| p.0 >= x && p.1 >= y && p.0 < x + rw && p.1 < y + rh)
+            };
+            for p in [
+                (i32::from(sw) - 1, i32::from(sh) - 1),
+                (i32::from(sw) / 2, i32::from(sh) - 1),
+                (i32::from(sw) - 1, i32::from(sh) / 2),
+                (0, 0),
+            ] {
+                assert!(
+                    inside(p),
+                    "{p:?} of the {sw}x{sh} surface takes input: {input:?}"
+                );
+            }
+        };
+        let c = Configured {
+            window: w,
+            size: (400, 300),
+            states: TopStates::default(),
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].x_size(), (400, 300 - 46));
+        covers(&bed, w);
+        // Super+Left: tiled on the left, top and bottom, 640 x 688
+        bed.state.configure_states(
+            w,
+            TopStates {
+                maximized: false,
+                fullscreen: false,
+                tiles: TILE_LEFT | TILE_TOP | TILE_BOTTOM,
+                activated: true,
+                resizing: false,
+                suspended: false,
+            },
+            false,
+            &bed.qh,
+        );
+        let c = Configured {
+            window: w,
+            size: (640, 688),
+            states: TopStates::default(),
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        covers(&bed, w);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// V5m: a popup of a framed window is anchored a header below the
+    /// geometry's origin (the content's top-left, relative to the visible
+    /// frame), and the compositor's placement, relative to the parent's
+    /// geometry, leaves the X popup where its client put it.  (The X
+    /// placement used the popup's own geometry origin: the X popup went the
+    /// left margin left and, with the top margin, up.)
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_framed_parents_popup_stays_where_its_client_put_it() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let parent = shown_framed(&mut bed);
+        let header = bed.state.windows[&parent].frame.header;
+        // 10, 12 into the parent's content (its X origin: the map put the
+        // visible frame where the client asked, the content a header lower)
+        let (px, py) = (bed.state.windows[&parent].x, bed.state.windows[&parent].y);
+        let (mx, my) = (px + 10, py + 12);
+        let menu = bed.window((mx, my, 100, 60), true, &[]);
+        bed.settle();
+        assert_eq!(bed.parent_of(menu), Some(parent));
+        let spec = bed
+            .mutter
+            .books()
+            .popups
+            .last()
+            .cloned()
+            .expect("the menu's positioner");
+        assert_eq!(
+            (
+                spec.anchor_rect.0 + spec.offset.0,
+                spec.anchor_rect.1 + spec.offset.1
+            ),
+            (10, 12 + header),
+            "the popup's point relative to the parent's geometry: {spec:?}, parent {:?} {:?}",
+            bed.state.windows[&parent].frame,
+            bed.state.windows[&parent].window_geometry
+        );
+        // the compositor puts it there and says so
+        let popup = match &bed.state.windows[&menu].role {
+            Role::Popup { popup, .. } => popup.id().protocol_id(),
+            _ => panic!("not a popup"),
+        };
+        bed.mutter.popup_configure(popup, 10, 12 + header, 100, 60);
+        bed.settle();
+        let s = &bed.state.windows[&menu];
+        assert_eq!(
+            (s.x, s.y),
+            (mx, my),
+            "the X popup stays where its client put it"
+        );
+        let g = bed.client.get_geometry(menu).unwrap().reply().unwrap();
+        assert_eq!((g.x, g.y), (mx, my), "and X has it there");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// M2: a right click on the header (its titlebar action: GNOME's window
+    /// menu) opens the menu at the pointer: xdg_toplevel.show_window_menu is
+    /// surface-local, so the content-local press point gets the content
+    /// origin back (it was sent content-local: the menu opened the left
+    /// margin left of the pointer and at the header's top edge).  R floors
+    /// the pointer to its pixel (README-margins.md: the menu at 560,210 for
+    /// the pointer at 560.5,210.5).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_window_menu_opens_at_the_header_press_at_1x_and_2x() {
+        use crate::xvfb::decor::RESIZE_MARGIN as M;
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            bed.state.right_action = crate::xvfb::decor::TitlebarAction::Menu;
+            let w = shown_framed(&mut bed);
+            let header = f64::from(bed.state.windows[&w].frame.header);
+            let toplevel = toplevel_of(&bed, w);
+            // a title-bar point, off the buttons: header-local (x + 0.5,
+            // 20.5), content-local (x + 0.5, 20.5 - header)
+            let x = (4..200)
+                .find(|&x| {
+                    let p = (f64::from(x) + 0.5, 20.5 - header);
+                    bed.state.header_button_at(w, p).is_none()
+                        && bed.state.frame_hit(w, p) == crate::xvfb::decor::Hit::Title
+                })
+                .expect("a free title-bar point");
+            assert!(
+                bed.state
+                    .header_press(w, 3, 9, (f64::from(x) + 0.5, 20.5 - header))
+            );
+            bed.settle();
+            let menus = bed.mutter.books().show_window_menus.clone();
+            assert_eq!(menus.len(), 1, "S = {scale}: one window menu");
+            let (t, _seat, serial, mx, my) = menus[0];
+            assert_eq!((t, serial), (toplevel, 9));
+            assert_eq!(
+                (mx, my),
+                (M + x, M + 20),
+                "S = {scale}: surface-local, at the pointer's pixel"
+            );
+        }
+    }
+
+    /// A framed window shown with the WM_NORMAL_HINTS `hints` set before it
+    /// maps (as [`shown_framed`] otherwise).
+    fn shown_framed_hinted(bed: &mut Bed, hints: &[u32; 18]) -> Window {
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                20,
+                20,
+                220,
+                140,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                hints,
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.client.sync().unwrap();
+        x11rb::protocol::composite::redirect_window(
+            &bed.state.x,
+            w,
+            x11rb::protocol::composite::Redirect::MANUAL,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        w
+    }
+
+    /// M3: R's frame of a window whose WM_NORMAL_HINTS minimum is its maximum
+    /// is not resizable (mutter-x11-frames' gtk_window_set_resizable): its
+    /// margins take the press and do nothing, under the default cursor
+    /// (README-margins.md, the fixed-size table).  The bridge had no resize
+    /// either (the press was gated) but showed the resize cursors.  Its
+    /// size limits are window-geometry sizes: the content plus the header
+    /// (they included the invisible margins, which the geometry does not).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_fixed_size_window_has_no_resize_zones() {
+        use crate::xvfb::decor::{Hit, RESIZE_MARGIN as M};
+        use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let mut hints = [0u32; 18];
+        hints[0] = 16 | 32; // PMinSize | PMaxSize
+        (hints[5], hints[6], hints[7], hints[8]) = (220, 140, 220, 140);
+        let w = shown_framed_hinted(&mut bed, &hints);
+        let header = bed.state.windows[&w].frame.header;
+        let toplevel = toplevel_of(&bed, w);
+        assert!(
+            !bed.state.windows[&w].decision.resize,
+            "mutter's features: no resize"
+        );
+        for p in [
+            (-3.0, 40.0),
+            (223.0, 40.0),
+            (100.0, 143.0),
+            (100.0, -3.0 - f64::from(header)),
+        ] {
+            assert_eq!(bed.state.frame_hit(w, p), Hit::Border, "{p:?}: no zone");
+            bed.state.pointer_on = Some(w);
+            bed.state.pointer_s = Some(p);
+            assert_eq!(
+                bed.state.frame_cursor(),
+                Some(Shape::Default),
+                "{p:?}: the default cursor"
+            );
+            assert!(bed.state.header_press(w, 1, 5, p), "{p:?}: swallowed");
+        }
+        bed.settle();
+        let books = bed.mutter.books();
+        assert!(books.resizes.is_empty(), "no resize: {:?}", books.resizes);
+        let lim =
+            |v: &[(u32, i32, i32)]| v.iter().rev().find(|e| e.0 == toplevel).map(|e| (e.1, e.2));
+        assert_eq!(
+            lim(&books.min_sizes),
+            Some((220, 140 + header)),
+            "the minimum, the visible frame"
+        );
+        assert_eq!(
+            lim(&books.max_sizes),
+            Some((220, 140 + header)),
+            "the maximum, the visible frame"
+        );
+        drop(books);
+        // a resizable window's margin is a zone with its resize cursor
+        let v = shown_framed(&mut bed);
+        assert!(bed.state.windows[&v].decision.resize);
+        assert_eq!(
+            bed.state.frame_hit(v, (-3.0, 40.0)),
+            Hit::Edge(crate::xvfb::decor::Edge::West)
+        );
+        let _ = M;
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// V5m: the frame's cursor is R's: a resize shape on a zone, the default
+    /// cursor on the header and the frame's dead pixels, the X client's own
+    /// over the content; and on the frame it holds against the X cursor (it
+    /// was replaced by the X cursor when the pointer entered right on a
+    /// zone, as the enter sets the X cursor after the edge cursor).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_frame_cursor_is_rs_and_holds_against_the_x_cursor() {
+        use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::Shape;
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        let header = f64::from(bed.state.windows[&w].frame.header);
+        assert!(
+            bed.state.cursor_shape.is_some(),
+            "the fake offers wp_cursor_shape_v1"
+        );
+        bed.state.pointer_on = Some(w);
+        bed.state.enter_serial = 41;
+        let cases = [
+            ((-3.5, 60.5), Some(Shape::WResize)),
+            ((222.5, 60.5), Some(Shape::EResize)),
+            ((100.5, -header - 3.5), Some(Shape::NResize)),
+            ((-3.5, -header - 3.5), Some(Shape::NwResize)),
+            ((100.5, -header + 20.5), Some(Shape::Default)),
+            ((100.5, -header + 1.5), Some(Shape::Default)),
+            ((220.5, 60.5), Some(Shape::Default)),
+            ((100.5, 60.5), None),
+        ];
+        for (p, want) in cases {
+            bed.state.pointer_s = Some(p);
+            assert_eq!(bed.state.frame_cursor(), want, "{p:?}");
+        }
+        // entering right on the west zone: the edge cursor first, then the
+        // enter's X cursor, which must not replace it (the X cursor is made
+        // a hidden one here, so that applying it always sends a set_cursor)
+        let compositor = bed.state.compositor.clone().expect("a compositor");
+        let surface = bed.state.surfaces.create(&compositor, &bed.qh, 0 as Window);
+        bed.state.cursor = Some(super::super::CursorImage {
+            surface,
+            buffer: None,
+            hot: (0, 0),
+            scale: 1,
+            image: None,
+            serial: 1,
+            blank: true,
+        });
+        bed.state.pointer_s = Some((-3.5, 60.5));
+        bed.state.edge_cursor = None;
+        let before = bed.mutter.books().set_cursors.len();
+        bed.state.update_edge_cursor();
+        bed.state.apply_cursor();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert_eq!(
+            books.cursor_shapes.last().copied(),
+            Some((41, Shape::WResize as u32)),
+            "the resize cursor"
+        );
+        assert_eq!(
+            books.set_cursors.len(),
+            before,
+            "the X cursor did not replace it"
+        );
+        drop(books);
+        // back over the content: the X client's cursor
+        bed.state.pointer_s = Some((100.5, 60.5));
+        bed.state.update_edge_cursor();
+        bed.settle();
+        assert!(
+            bed.mutter.books().set_cursors.len() > before,
+            "over the content the X cursor is back"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
@@ -7094,21 +7707,34 @@ mod tests {
     }
 
     #[test]
-    fn a_press_three_pixels_inside_the_header_moves_it() {
+    fn a_press_four_pixels_inside_the_header_moves_it() {
         // U1's mapping: the header sits at the left margin and its buttons
-        // are laid out on the content width, so a press 3 logical px inside
+        // are laid out on the content width, so a press 4 logical px inside
         // the header's left edge is the title bar (a move), not a button and
-        // not a resize
+        // not a resize; R's header takes no press in its 4 leftmost columns
+        // (README-margins.md: HL+0..3 do nothing, HL+4 moves)
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let w = shown_framed(&mut bed);
+        let toplevel = toplevel_of(&bed, w);
         // the press the pointer would deliver for a press at the surface
         // point (left + 3, header/2): the header's own x, the content's y
-        bed.state.header_press(w, 1, 7, (3.0, -23.0));
+        assert!(bed.state.header_press(w, 1, 6, (3.5, -23.0)), "swallowed");
+        assert!(
+            bed.state.last_title_click.is_none(),
+            "3 px inside: R's dead band, no move"
+        );
+        bed.state.header_press(w, 1, 7, (4.0, -23.0));
         assert!(
             bed.state.last_title_click.is_some(),
             "the press hit the title bar (a move), not a button or an edge"
+        );
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().moves,
+            vec![toplevel],
+            "one move, from the title bar only"
         );
         // and the close button still takes a press where it is drawn: find
         // it on the header's own width and press it there
@@ -7201,13 +7827,13 @@ mod tests {
         // and the pointer maps the tiled edge consistently with the frame
         // the extents describe: no resize band where the frame has no margin
         let (ox, oy) = bed.state.windows[&w].frame.content_origin();
-        bed.state.pointer_on = Some(w);
         // the pointer 2 surface px inside the west edge of the header band
-        bed.state.pointer_s = Some((2.0 - f64::from(ox), 23.0 - f64::from(oy)));
-        assert_eq!(
-            bed.state.edge_at(),
-            None,
-            "no resize band on the tiled edge, as the frame's extents say"
+        let hit = bed
+            .state
+            .frame_hit(w, (2.0 - f64::from(ox), 23.0 - f64::from(oy)));
+        assert!(
+            !matches!(hit, crate::xvfb::decor::Hit::Edge(_)),
+            "no resize band on the tiled edge, as the frame's extents say: {hit:?}"
         );
         // maximising removes the frame: no extents
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");

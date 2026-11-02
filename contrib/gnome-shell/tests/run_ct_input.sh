@@ -180,8 +180,10 @@ read -r xx2 xy2 xh xfm <<<"$(origin ctx11 "$OUT/x11.jsonl")"
 python3 "$HERE/ct_input.py" move $((xx2 + 60)) $((xy2 + 50)) click 1 key b >>"$OUT/input.log" 2>&1
 sleep 1
 check "a key reaches the focused Xwayland window" "$(lastevent "$OUT/x11.jsonl" key)" b
-# a drag from 3 px outside the visible frame starts a resize, because that is inside mutter's 6 px
-# resize margin (the V5m question): the window's left edge must follow the drag to the left by its width
+# a drag from 3 px outside the visible frame starts a resize: a native GTK 4 window resizes from its own
+# CSD border, and on GNOME's own Xwayland the X window's frame is a GTK 4 window (mutter-x11-frames) whose
+# input region reaches 12 px outside the visible frame (README-margins.md): the window's left edge must
+# follow the drag to the left by its width
 margin() { local title=$1 fx fy fw fh dx dy nw nh
   IFS=, read -r fx fy fw fh <<<"$(desk "$title" x y w h)"
   python3 "$HERE/ct_input.py" drag $((fx - 3)) $((fy + fh / 2)) $((fx - 43)) $((fy + fh / 2)) \

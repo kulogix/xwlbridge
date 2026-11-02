@@ -54,6 +54,22 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   `ConnectToEIS` drives the absolute pointer and buttons, and keys go through `NotifyKeyboardKeysym` because mutter's
   EIS device has no keyboard capability; clicks must land at the right window-local position, a title-bar drag must
   move the window and a key must reach the focused native GTK 4 and Xwayland windows (10 checks).
+- `run_margins.sh BRIDGE [xvnc|xvfb] [--full]`: the V5m pointer zones with real input (libei through
+  RemoteDesktop's `ConnectToEIS`, keys through `NotifyKeyboardKeysym`; the driver is `margins.py`). It proves,
+  on GNOME 50.1, that mutter picks pointer input by a surface's box and input region, never by the xdg window
+  geometry: a raw Wayland toplevel whose geometry is inset 6 px in its own surface gets every margin point, a
+  margin carried by a sub-surface placed below it gets them too (the sub-surface's own coordinates), and a margin
+  outside the input region is dead; that a GTK 4 header-bar and a CSS-shadow window resize from 3 px outside
+  their right edge; and that Super+Left tiles a frame to the work area's left half with the surface margin
+  outside it. Then it measures the same X window on GNOME's own Xwayland (R, framed by mutter-x11-frames) and on
+  the bridge (B), each alone over the empty desktop, with a native GTK 4 window beside them: at every point of
+  README-margins.md (zone depth, the corners' extent, the header's bands and rounded corners, the inside; at pixel
+  corners and centres) one press-drag gives whether the X client got the press, whether the window took the
+  pointer there, and the frame's change (none, move, maximise, the resized edges); plus the header's double click,
+  where GNOME's window menu opens, the cursor sprite in each zone (compared pixel by pixel), a fixed-size window
+  and Super+Left/Right. It fails at every point where B does not do what R does (a point where only GTK 4 differs
+  is a note). The default run is the regression subset; `--full` is the whole sweep, run once for the tables in
+  [tests/README-margins.md](../contrib/gnome-shell/tests/README-margins.md).
 - `run_cursor_hidpi.sh BRIDGE [xvnc|xvfb|xwayland]`: X cursors of shown windows at desktop scales 1, 2 and 1.25
   against GNOME's own Xwayland in the same session. The same X window with the same cursor (ARGB images with even
   and odd sizes and hotspots, Adwaita's `xterm` and `hand2` at `XCURSOR_SIZE` 24 x S) is hovered on each display, and

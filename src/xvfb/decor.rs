@@ -7,8 +7,11 @@
 //! - [`FrameGeom`]: the one conversion between the *content* rectangle (the X
 //!   window and its border, which is the space winsync/P1/P2 work in), the
 //!   *window* rectangle (content + header, the `xdg_surface` window geometry,
-//!   i.e. what mutter's frame rect is) and the *surface* box (content + header
-//!   + invisible resize margin);
+//!   i.e. what mutter's frame rect is) and the *surface* box (the window plus
+//!   the invisible resize margin outside it on all four sides), and the hit
+//!   test of the frame's zones ([`FrameGeom::hit`]): those of the same X
+//!   window framed by GNOME's own Xwayland (R, measured:
+//!   contrib/gnome-shell/tests/README-margins.md);
 //! - [`decide`]: the section 5.1 decision table, from what the client declares
 //!   (`_NET_WM_WINDOW_TYPE`, `_MOTIF_WM_HINTS`, `_GTK_FRAME_EXTENTS`,
 //!   override-redirect and WM_HINTS), never from pixels;
@@ -24,16 +27,44 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use super::shape;
 
 /// Adwaita header height in logical pixels (the GNOME 50 metric is measured
-/// in M3; this is the design's value until then).
+/// in M3; this is the design's value until then; R's frame header is 39,
+/// README-margins.md).
 pub const HEADER_HEIGHT: i32 = 46;
-/// Invisible resize margin around the content, logical pixels.
-pub const RESIZE_MARGIN: i32 = 6;
+/// The invisible resize margin outside the visible frame, logical pixels, on
+/// every side the window is not tiled against.  R's zone depth: GNOME's own
+/// Xwayland frames an X window with mutter-x11-frames, a GTK 4 window whose
+/// input region is its visible frame grown by 12 px on all four sides and
+/// which resizes from all of it (README-margins.md, table f).
+pub const RESIZE_MARGIN: i32 = 12;
+/// How far a corner's diagonal resize zone reaches along each edge, counted
+/// from the visible frame's top or left edge (logical pixels): R's corner
+/// extent, 24 px from the top/left edge and 23 from the right/bottom edge
+/// (GTK's test is `x < 24` on one side and `x > width - 24` on the other).
+pub const RESIZE_CORNER: i32 = 24;
+/// R's title bar takes no press in its top [`HEADER_DEAD_TOP`] rows, its
+/// left [`HEADER_DEAD_LEFT`] columns and its bottom [`HEADER_DEAD_BOTTOM`]
+/// rows (GTK's header bar is a window handle only inside them; there is no
+/// such band on its right): a press there neither moves the window nor
+/// reaches the X client, and a double click there does nothing
+/// (README-margins.md).
+pub const HEADER_DEAD_TOP: i32 = 4;
+/// See [`HEADER_DEAD_TOP`].
+pub const HEADER_DEAD_LEFT: i32 = 4;
+/// See [`HEADER_DEAD_TOP`].
+pub const HEADER_DEAD_BOTTOM: i32 = 4;
+/// R's frame's top corners are rounded with this radius, and a press on a
+/// pixel outside the rounding (GTK's integer pixel corner strictly outside
+/// the circle of this radius centred this far in from both edges) is the
+/// corner's diagonal resize (README-margins.md, the corner maps); a tiled,
+/// square corner has none.
+pub const RESIZE_CORNER_RADIUS: i32 = 8;
 
-/// Invisible resize margins around the content, logical pixels, per edge.
-/// An edge the window is tiled against has none (the content reaches the
-/// screen edge there, as a native tiled window's does); `top` is the north
-/// resize strip inside the header band (the header is drawn from the
-/// surface's top edge). All zero when a window is not framed.
+/// A framed window's geometry, logical pixels: the header above the content
+/// (the visible frame is the content plus the header: the xdg window
+/// geometry, mutter's frame rect) and the invisible resize margins outside
+/// the visible frame, per side.  An edge the window is tiled against has no
+/// margin (the visible frame reaches the screen edge there, as a native tiled
+/// window's does).  All zero when a window is not framed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct FrameGeom {
     pub header: i32,
@@ -42,7 +73,8 @@ pub struct FrameGeom {
     pub top: i32,
     pub bottom: i32,
     /// The xdg_toplevel tiled states (`TILED_LEFT/RIGHT/TOP/BOTTOM`, as
-    /// [`TILE_*`] bits): a corner touching a tiled edge is square.
+    /// [`TILE_*`] bits): a corner touching a tiled edge is square, and a
+    /// resize zone that would move a tiled edge is no zone.
     pub tiles: u8,
 }
 
@@ -106,20 +138,19 @@ impl FrameGeom {
         )
     }
 
-    /// The surface box: content plus the side margins and the header (whose
-    /// band holds the top margin).
+    /// The surface box: the visible frame (content + header) plus the
+    /// margins on all four sides.
     pub fn surface_size(self, content: (u16, u16)) -> (u16, u16) {
         let m = (self.left.max(0) + self.right.max(0)) as u32;
-        let h = self.header.max(0) as u32;
-        let b = self.bottom.max(0) as u32;
+        let v = (self.top.max(0) + self.header.max(0) + self.bottom.max(0)) as u32;
         (
             (u32::from(content.0) + m).min(u32::from(u16::MAX)) as u16,
-            (u32::from(content.1) + h + b).min(u32::from(u16::MAX)) as u16,
+            (u32::from(content.1) + v).min(u32::from(u16::MAX)) as u16,
         )
     }
 
     /// The visible frame (xdg window geometry): the content plus the header,
-    /// with the side and bottom invisible resize margins outside it.
+    /// with the invisible resize margins outside it.
     pub fn window_size(self, content: (u16, u16)) -> (u16, u16) {
         let hh = self.header.max(0) as u32;
         (
@@ -129,8 +160,7 @@ impl FrameGeom {
     }
 
     /// The window rectangle around a content rectangle: the content's origin,
-    /// moved up by the header; the side and bottom resize margins lie outside
-    /// it.
+    /// moved up by the header; the resize margins lie outside it.
     pub fn window_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let hh = self.header.max(0);
         (
@@ -153,53 +183,117 @@ impl FrameGeom {
         )
     }
 
-    /// Where the content's outer corner is inside the surface.
-    pub fn content_origin(self) -> (i32, i32) {
-        (self.left.max(0), self.header.max(0))
+    /// Where the visible frame's outer corner (the header's top left, the
+    /// xdg window geometry's origin) is inside the surface: the left and top
+    /// margins.
+    pub fn frame_origin(self) -> (i32, i32) {
+        (self.left.max(0), self.top.max(0))
     }
 
-    /// What a surface point is over. `content` is the content size (the
-    /// header/button layout is needed for buttons: [`Self::hit_area`]).
+    /// Where the content's outer corner is inside the surface: below the
+    /// top margin and the header.
+    pub fn content_origin(self) -> (i32, i32) {
+        (
+            self.left.max(0),
+            self.top.max(0).saturating_add(self.header.max(0)),
+        )
+    }
+
+    /// What a surface point is over (logical surface coordinates; `content`
+    /// is the logical content size; the header's buttons are tested first by
+    /// the caller, `hit_button`).  The zones are R's, as measured
+    /// (README-margins.md): the whole pixel decides (R's frame gets the
+    /// pointer's pixel, so a pixel's corner and its centre are the same
+    /// point); outside the visible frame on all four sides, up to the margin,
+    /// is a resize zone, except the first column right of it and the first
+    /// row below it (GTK's `x > width`), which take the press and do nothing;
+    /// a zone within [`RESIZE_CORNER`] of a corner is diagonal; a zone that
+    /// would move a tiled edge is no zone (GTK's edge constraints).  Inside
+    /// the visible frame there is no resize but in the rounding of the top
+    /// corners ([`RESIZE_CORNER_RADIUS`]): the header is the title bar except
+    /// its dead bands ([`HEADER_DEAD_TOP`]).
     pub fn hit(self, p: (f64, f64), content: (u16, u16)) -> Hit {
-        let (w, h) = self.surface_size(content);
+        let (sw, sh) = self.surface_size(content);
         let (x, y) = (p.0, p.1);
-        let ml = f64::from(self.left.max(0));
-        let mr = f64::from(self.right.max(0));
-        let mt = f64::from(self.top.max(0));
-        let mb = f64::from(self.bottom.max(0));
-        let hh = f64::from(self.header.max(0));
-        if x < 0.0 || y < 0.0 || x >= f64::from(w) || y >= f64::from(h) {
+        if !(x >= 0.0 && y >= 0.0 && x < f64::from(sw) && y < f64::from(sh)) {
             return Hit::Outside;
         }
-        // the header's own top band resizes from the north edge, as on a
-        // native GNOME window
-        if self.header > 0 && y < hh {
-            let west = x < ml;
-            let east = x >= f64::from(w) - mr;
-            let north = y < mt.min(hh);
-            return match (north, west, east) {
-                (true, true, _) => Hit::Edge(Edge::NorthWest),
-                (true, _, true) => Hit::Edge(Edge::NorthEast),
-                (true, _, _) => Hit::Edge(Edge::North),
-                (false, true, _) => Hit::Edge(Edge::West),
-                (false, _, true) => Hit::Edge(Edge::East),
-                _ => Hit::Title,
-            };
-        }
-        if self.left > 0 || self.right > 0 || self.bottom > 0 {
-            let west = x < ml;
-            let east = x >= f64::from(w) - mr;
-            let south = y >= f64::from(h) - mb;
-            match (south, west, east) {
-                (true, true, _) => return Hit::Edge(Edge::SouthWest),
-                (true, _, true) => return Hit::Edge(Edge::SouthEast),
-                (true, _, _) => return Hit::Edge(Edge::South),
-                (false, true, _) => return Hit::Edge(Edge::West),
-                (false, _, true) => return Hit::Edge(Edge::East),
-                _ => {}
+        // the pixel, relative to the visible frame's top-left pixel
+        let fx = x.floor() as i32 - self.left.max(0);
+        let fy = y.floor() as i32 - self.top.max(0);
+        let w = i32::from(content.0);
+        let h = i32::from(content.1).saturating_add(self.header.max(0));
+        let c = RESIZE_CORNER;
+        let edge = if fx < 0 {
+            Some(if fy < c {
+                Edge::NorthWest
+            } else if fy > h - c {
+                Edge::SouthWest
+            } else {
+                Edge::West
+            })
+        } else if fx > w {
+            Some(if fy < c {
+                Edge::NorthEast
+            } else if fy > h - c {
+                Edge::SouthEast
+            } else {
+                Edge::East
+            })
+        } else if fy < 0 {
+            Some(if fx < c {
+                Edge::NorthWest
+            } else if fx > w - c {
+                Edge::NorthEast
+            } else {
+                Edge::North
+            })
+        } else if fy > h {
+            Some(if fx < c {
+                Edge::SouthWest
+            } else if fx > w - c {
+                Edge::SouthEast
+            } else {
+                Edge::South
+            })
+        } else {
+            None
+        };
+        // inside the visible frame: the rounding of the header's top corners
+        // (outside the circle, a corner zone; GTK tests the pixel's corner)
+        let r = RESIZE_CORNER_RADIUS;
+        let rounded = |u: i32, corner: u8| {
+            self.header > 0
+                && self.tiles & corner == 0
+                && (0..=r).contains(&u)
+                && (0..r).contains(&fy)
+                && (r - u) * (r - u) + (r - fy) * (r - fy) > r * r
+        };
+        let edge = edge.or_else(|| {
+            if fx < w && rounded(fx, TILE_TOP | TILE_LEFT) {
+                Some(Edge::NorthWest)
+            } else if fx < w && rounded(w - fx, TILE_TOP | TILE_RIGHT) {
+                Some(Edge::NorthEast)
+            } else {
+                None
             }
+        });
+        match edge {
+            Some(e) if self.tiles & e.sides() == 0 => Hit::Edge(e),
+            Some(_) => Hit::Border,
+            None if fx >= w || fy >= h => Hit::Border,
+            None if fy < self.header.max(0) => {
+                if fy < HEADER_DEAD_TOP
+                    || fx < HEADER_DEAD_LEFT
+                    || fy >= self.header - HEADER_DEAD_BOTTOM
+                {
+                    Hit::Border
+                } else {
+                    Hit::Title
+                }
+            }
+            None => Hit::Content,
         }
-        Hit::Content
     }
 }
 
@@ -210,6 +304,10 @@ pub enum Hit {
     Content,
     Title,
     Edge(Edge),
+    /// The frame's own pixel that is neither a resize zone nor the title
+    /// bar (R: GTK's frame window takes the press and does nothing): the
+    /// press is swallowed, the cursor is the default one.
+    Border,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -222,6 +320,22 @@ pub enum Edge {
     NorthEast,
     SouthWest,
     SouthEast,
+}
+
+impl Edge {
+    /// The sides a resize from this edge moves, as [`TILE_*`] bits.
+    pub fn sides(self) -> u8 {
+        match self {
+            Edge::North => TILE_TOP,
+            Edge::South => TILE_BOTTOM,
+            Edge::East => TILE_RIGHT,
+            Edge::West => TILE_LEFT,
+            Edge::NorthWest => TILE_TOP | TILE_LEFT,
+            Edge::NorthEast => TILE_TOP | TILE_RIGHT,
+            Edge::SouthWest => TILE_BOTTOM | TILE_LEFT,
+            Edge::SouthEast => TILE_BOTTOM | TILE_RIGHT,
+        }
+    }
 }
 
 /// The window types that get a frame (section 5.1). The names are
@@ -1515,17 +1629,20 @@ mod tests {
                 FrameGeom::framed(TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM),
             ] {
                 let (sw, sh) = g.surface_size((w, h));
-                let (_, oy) = g.content_origin();
+                let (ox, oy) = g.content_origin();
+                // the surface box is the visible frame plus a margin on all
+                // four sides
                 assert_eq!(
                     (
                         i32::from(sw) - g.left.max(0) - g.right.max(0),
-                        i32::from(sh) - g.header.max(0) - g.bottom.max(0)
+                        i32::from(sh) - g.top.max(0) - g.header.max(0) - g.bottom.max(0)
                     ),
                     (i32::from(w), i32::from(h)),
                     "{g:?} {w}x{h}"
                 );
-                // the visible frame excludes the side and bottom margins
-                // (and, for a framed window, has the header on top)
+                // the visible frame excludes the margins (and, for a framed
+                // window, has the header on top); it starts at the frame
+                // origin, the content a header below it
                 let (vw, vh) = g.window_size((w, h));
                 assert_eq!(i32::from(vw), i32::from(w), "{g:?} {w}x{h}");
                 assert_eq!(
@@ -1533,8 +1650,12 @@ mod tests {
                     i32::from(h) + g.header.max(0),
                     "{g:?} {w}x{h}"
                 );
+                assert_eq!(g.frame_origin(), (g.left.max(0), g.top.max(0)));
+                assert_eq!((ox, oy - g.header.max(0)), g.frame_origin());
+                // the content <-> visible frame conversion does not see the
+                // margins
                 let (wx, wy, ww, wh) = g.window_rect(0, 0, i32::from(w), i32::from(h));
-                assert_eq!((wx, wy), (0, -oy));
+                assert_eq!((wx, wy), (0, -g.header.max(0)));
                 assert_eq!((ww, wh), (i32::from(vw), i32::from(vh)));
                 let (cx, cy, cw, ch) = g.window_content_rect(wx, wy, ww, wh);
                 assert_eq!((cx, cy), (0, 0));
@@ -1557,12 +1678,46 @@ mod tests {
         // left touch the left edge, bottom left and bottom right the floor
         assert_eq!(g.corner_radii(m), (0.0, m, 0.0, 0.0));
         // and the hit test: no resize edge on the tiled side, content flush
-        assert_eq!(g.hit((0.0, 60.0), (100, 100)), Hit::Content, "tiled west");
+        let top = f64::from(RESIZE_MARGIN + HEADER_HEIGHT);
         assert_eq!(
-            g.hit((50.0, f64::from(HEADER_HEIGHT) + 99.5), (100, 100)),
+            g.hit((0.0, top + 60.0), (100, 100)),
+            Hit::Content,
+            "tiled west"
+        );
+        assert_eq!(
+            g.hit((50.0, top + 99.5), (100, 100)),
             Hit::Content,
             "tiled south"
         );
+        // the zones left: north (untiled) and east; a corner that would move
+        // a tiled edge (GTK's edge constraints) is none: R's frame takes the
+        // press and does nothing
+        assert_eq!(g.hit((50.5, 5.5), (100, 100)), Hit::Edge(Edge::North));
+        assert_eq!(
+            g.hit((105.5, top + 40.5), (100, 100)),
+            Hit::Edge(Edge::East)
+        );
+        assert_eq!(
+            g.hit((5.5, 5.5), (100, 100)),
+            Hit::Border,
+            "NW would move the tiled left edge"
+        );
+        assert_eq!(
+            g.hit((105.5, top + 95.5), (100, 100)),
+            Hit::Border,
+            "SE would move the tiled bottom"
+        );
+        assert_eq!(g.hit((105.5, 5.5), (100, 100)), Hit::Edge(Edge::NorthEast));
+        // tiled on top: no margin above the header, no north zone
+        let t = FrameGeom::framed(TILE_TOP);
+        assert_eq!((t.top, t.frame_origin()), (0, (RESIZE_MARGIN, 0)));
+        assert_eq!(t.content_origin(), (RESIZE_MARGIN, HEADER_HEIGHT));
+        assert_eq!(
+            t.hit((60.5, 0.5), (100, 100)),
+            Hit::Border,
+            "the header's dead top row"
+        );
+        assert_eq!(t.hit((60.5, 10.5), (100, 100)), Hit::Title);
         // the untiled frame keeps its rounded corners and margins
         let u = FrameGeom::ADWAITA;
         assert_eq!(u.corner_radii(m), (m, m, m, m));
@@ -1570,9 +1725,10 @@ mod tests {
 
     #[test]
     fn the_shadow_starts_at_the_visible_edge_not_the_surface_box() {
-        // the surface box carries invisible resize margins; the shadow must
-        // wrap the *visible* rectangle, so on the left/right/bottom there is
-        // no transparent gap between the content edge and the shadow's ring
+        // the surface box carries invisible resize margins on all four sides;
+        // the shadow must wrap the *visible* rectangle (the header's top edge
+        // included), so there is no transparent gap between the frame's edge
+        // and the shadow's ring, and no shadow inside it
         let content = (120u16, 80u16);
         let g = FrameGeom::ADWAITA;
         let (sw, sh) = g.surface_size(content);
@@ -1581,21 +1737,20 @@ mod tests {
         let mut px = vec![0u8; stride * usize::from(bh)];
         paint_shadow(&mut px, bw, bh, stride, true, g, 15.0);
         let pad = SHADOW_PAD as usize;
-        let ox = usize::try_from(g.content_origin().0).unwrap_or(0);
-        let oy = usize::try_from(g.content_origin().1).unwrap_or(0);
-        let cw = usize::from(content.0);
-        let ch = usize::from(content.1);
-        // the visible rect in shadow-buffer pixels: surface box + SHADOW_PAD
-        let vx = pad + ox;
-        let vy = pad + oy;
-        let vw = vx + cw;
-        let vh = vy + ch;
-        // just inside the edge is covered by the parent: transparent (the
+        let (fx, fy) = g.frame_origin();
+        let (ww, wh) = g.window_size(content);
+        // the visible rect in shadow-buffer pixels: the frame origin + SHADOW_PAD
+        let vx = pad + usize::try_from(fx).unwrap();
+        let vy = pad + usize::try_from(fy).unwrap();
+        let (cw, ch) = (usize::from(ww), usize::from(wh));
+        let (vr, vb) = (vx + cw, vy + ch);
+        // just inside each edge is covered by the parent: transparent (the
         // straight part of each edge, not the rounded corners)
         for (x, y) in [
             (vx, vy + ch / 2),
-            (vw - 1, vy + ch / 2),
-            (vx + cw / 2, vh - 1),
+            (vr - 1, vy + ch / 2),
+            (vx + cw / 2, vb - 1),
+            (vx + cw / 2, vy),
         ] {
             assert_eq!(
                 shadow_alpha(&px, stride, x, y),
@@ -1603,8 +1758,13 @@ mod tests {
                 "({x},{y}) inside the window"
             );
         }
-        // just outside the left, right and bottom edge: the ring
-        for (x, y) in [(vx - 1, vy + ch / 2), (vw, vy + ch / 2), (vx + cw / 2, vh)] {
+        // just outside the left, right, bottom and top edge: the ring
+        for (x, y) in [
+            (vx - 1, vy + ch / 2),
+            (vr, vy + ch / 2),
+            (vx + cw / 2, vb),
+            (vx + cw / 2, vy - 1),
+        ] {
             let a = shadow_alpha(&px, stride, x, y);
             assert!(a > 0, "no shadow at ({x},{y}): the ring has a gap");
         }
@@ -1615,36 +1775,179 @@ mod tests {
         let g = FrameGeom::NONE;
         assert_eq!(g.surface_size((100, 50)), (100, 50));
         assert_eq!(g.content_origin(), (0, 0));
+        assert_eq!(g.frame_origin(), (0, 0));
         assert_eq!(g.hit((99.9, 49.9), (100, 50)), Hit::Content);
+        assert_eq!(g.hit((0.0, 0.0), (100, 50)), Hit::Content);
         assert_eq!(g.hit((100.0, 10.0), (100, 50)), Hit::Outside);
     }
 
+    /// R's zones as measured (contrib/gnome-shell/tests/README-margins.md,
+    /// table f: GNOME 50.1's own Xwayland frames the X window with
+    /// mutter-x11-frames, a GTK 4 window), at every point of the table, at a
+    /// pixel's corner (an exact integer) and at its centre (+0.5): the frame
+    /// is 320 wide and a 46 px header plus 220 tall here (R's header is 39;
+    /// the points are relative to the frame's edges, the header's points to
+    /// the header's top and left edge).
     #[test]
-    fn hit_edges_title_content() {
+    fn hit_is_rs_measured_zones() {
+        use Edge::*;
         let g = FrameGeom::ADWAITA;
-        let content = (100u16, 50u16);
-        assert_eq!(g.hit((50.0, 10.0), content), Hit::Title);
-        assert_eq!(g.hit((1.0, 20.0), content), Hit::Edge(Edge::West));
-        assert_eq!(g.hit((112.0 - 1.0, 20.0), content), Hit::Edge(Edge::East));
-        assert_eq!(g.hit((50.0, 2.0), content), Hit::Edge(Edge::North));
-        assert_eq!(g.hit((1.0, 2.0), content), Hit::Edge(Edge::NorthWest));
-        assert_eq!(g.hit((111.0, 2.0), content), Hit::Edge(Edge::NorthEast));
-        assert_eq!(
-            g.hit((50.0, f64::from(g.header) + 25.0), content),
-            Hit::Content
-        );
-        assert_eq!(
-            g.hit((50.0, f64::from(g.header) + 50.0), content),
-            Hit::Edge(Edge::South)
-        );
-        assert_eq!(
-            g.hit((1.0, f64::from(g.header) + 50.0), content),
-            Hit::Edge(Edge::SouthWest)
-        );
-        assert_eq!(
-            g.hit((111.0, f64::from(g.header) + 50.0), content),
-            Hit::Edge(Edge::SouthEast)
-        );
+        let content = (320u16, 220u16);
+        let (w, h) = (320, 220 + HEADER_HEIGHT);
+        let m = RESIZE_MARGIN;
+        assert_eq!(m, 12, "R's zone depth on every side");
+        let (mx, my) = (w / 2, h / 2);
+        for frac in [0.0, 0.5] {
+            // a frame-relative pixel (0,0 = the frame's top-left pixel)
+            let hit =
+                |x: i32, y: i32| g.hit((f64::from(m + x) + frac, f64::from(m + y) + frac), content);
+            let at = |x: i32, y: i32| format!("{x},{y} +{frac}");
+            // left and top: the zone is the 12 pixels outside the frame
+            for d in 1..=12 {
+                assert_eq!(hit(-d, my), Hit::Edge(West), "L+{d} {}", at(-d, my));
+                assert_eq!(hit(mx, -d), Hit::Edge(North), "T+{d} {}", at(mx, -d));
+            }
+            // right and bottom: the first pixel outside takes the press and
+            // does nothing (GTK's x > width), the zone is the 11 beyond
+            assert_eq!(hit(w, my), Hit::Border, "R+1");
+            assert_eq!(hit(mx, h), Hit::Border, "B+1");
+            assert_eq!(hit(w, h), Hit::Border, "SE.D+1");
+            for d in 2..=12 {
+                assert_eq!(hit(w - 1 + d, my), Hit::Edge(East), "R+{d}");
+                assert_eq!(hit(mx, h - 1 + d), Hit::Edge(South), "B+{d}");
+            }
+            // beyond: the pointer falls through (outside the surface)
+            assert_eq!(hit(-13, my), Hit::Outside, "L+13");
+            assert_eq!(hit(mx, -13), Hit::Outside, "T+13");
+            assert_eq!(hit(w + 12, my), Hit::Outside, "R+13");
+            assert_eq!(hit(mx, h + 12), Hit::Outside, "B+13");
+            // the content's own pixels, to its edges, are the client's
+            for (x, y) in [
+                (0, my),
+                (1, my),
+                (3, my),
+                (6, my),
+                (w - 1, my),
+                (w - 4, my),
+                (mx, h - 1),
+            ] {
+                assert_eq!(hit(x, y), Hit::Content, "content {}", at(x, y));
+            }
+            // inside the visible frame no resize: the header's top 4 rows and
+            // left 4 columns take the press and do nothing, the rest is the
+            // title bar (a move; the double click is its action)
+            let hh = HEADER_HEIGHT;
+            for d in 0..4 {
+                assert_eq!(hit(mx, d), Hit::Border, "T-{d}: the header's dead top band");
+                assert_eq!(hit(d, 20), Hit::Border, "HL+{d}: its dead left band");
+                assert_eq!(hit(mx, hh - 1 - d), Hit::Border, "its dead bottom band");
+                assert_eq!(hit(d, hh - 1), Hit::Border);
+            }
+            for d in [4, 5, 6, 8] {
+                assert_eq!(hit(mx, d), Hit::Title, "T-{d}");
+            }
+            for y in [4, 8, 20, hh - 5] {
+                for k in 4..=6 {
+                    assert_eq!(hit(k, y), Hit::Title, "HL+{k} row {y}");
+                }
+            }
+            for y in [5, 8, 20, hh - 5] {
+                for k in 0..=6 {
+                    assert_eq!(hit(w - 1 - k, y), Hit::Title, "HR+{k} row {y}");
+                }
+            }
+            // the rounding of the header's top corners (R's corner maps:
+            // radius 8, GTK's integer pixel corner outside the circle): the
+            // corner's diagonal resize, before the dead bands
+            let nw: [&[i32]; 9] = [
+                &[0, 1, 2, 3, 4, 5, 6, 7],
+                &[0, 1, 2, 3, 4],
+                &[0, 1, 2],
+                &[0, 1],
+                &[0, 1],
+                &[0],
+                &[0],
+                &[0],
+                &[],
+            ];
+            for (y, cols) in nw.iter().enumerate() {
+                let y = y as i32;
+                for x in 0..10 {
+                    assert_eq!(
+                        hit(x, y) == Hit::Edge(NorthWest),
+                        cols.contains(&x),
+                        "the top left rounding at {}",
+                        at(x, y)
+                    );
+                    // the right corner is the left one mirrored about the
+                    // frame's right edge, so one pixel further in on the
+                    // screen (R: GTK tests the pixel's left edge, w - u)
+                    let u = x + 1;
+                    assert_eq!(
+                        hit(w - u, y) == Hit::Edge(NorthEast),
+                        cols.contains(&u),
+                        "the top right rounding at {}",
+                        at(w - u, y)
+                    );
+                }
+            }
+            // R's right corner as measured: row 0 the columns w-7..w-1, row
+            // 1 w-4.., row 2 w-2.., rows 3 and 4 w-1, row 5 none
+            for (y, from) in [(0, 7), (1, 4), (2, 2), (3, 1), (4, 1)] {
+                for u in 1..=from {
+                    assert_eq!(
+                        hit(w - u, y),
+                        Hit::Edge(NorthEast),
+                        "NE at {}",
+                        at(w - u, y)
+                    );
+                }
+                assert_ne!(hit(w - from - 1, y), Hit::Edge(NorthEast));
+            }
+            assert_ne!(hit(w - 1, 5), Hit::Edge(NorthEast), "row 5 is inside");
+            // the corners: diagonal 24 px along the top and left edge from
+            // the frame's top/left edge, 23 along the right and bottom edge
+            // (GTK: x < 24, x > width - 24), on the zone 3 px outside
+            for k in 0..=32 {
+                let near = if k < 24 { None } else { Some(()) };
+                let far = if k < 23 { None } else { Some(()) };
+                let pick = |side: Option<()>, corner: Edge, edge: Edge| {
+                    if side.is_some() {
+                        Hit::Edge(edge)
+                    } else {
+                        Hit::Edge(corner)
+                    }
+                };
+                assert_eq!(hit(k, -3), pick(near, NorthWest, North), "NW.T+3@{k}");
+                assert_eq!(hit(-3, k), pick(near, NorthWest, West), "NW.L+3@{k}");
+                assert_eq!(
+                    hit(w - 1 - k, -3),
+                    pick(far, NorthEast, North),
+                    "NE.T+3@{k}"
+                );
+                assert_eq!(hit(w + 2, k), pick(near, NorthEast, East), "NE.R+3@{k}");
+                assert_eq!(hit(k, h + 2), pick(near, SouthWest, South), "SW.B+3@{k}");
+                assert_eq!(hit(-3, h - 1 - k), pick(far, SouthWest, West), "SW.L+3@{k}");
+                assert_eq!(
+                    hit(w - 1 - k, h + 2),
+                    pick(far, SouthEast, South),
+                    "SE.B+3@{k}"
+                );
+                assert_eq!(
+                    hit(w + 2, h - 1 - k),
+                    pick(far, SouthEast, East),
+                    "SE.R+3@{k}"
+                );
+            }
+            for d in [1, 3, 6, 10] {
+                assert_eq!(hit(-d, -d), Hit::Edge(NorthWest), "NW.D+{d}");
+            }
+            for d in [3, 6, 10] {
+                assert_eq!(hit(w - 1 + d, h - 1 + d), Hit::Edge(SouthEast), "SE.D+{d}");
+                assert_eq!(hit(w - 1 + d, -d), Hit::Edge(NorthEast), "NE.D+{d}");
+                assert_eq!(hit(-d, h - 1 + d), Hit::Edge(SouthWest), "SW.D+{d}");
+            }
+        }
     }
 
     #[test]
