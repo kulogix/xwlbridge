@@ -1434,7 +1434,8 @@ impl Reach {
             | Event::WorkspacesChanged(_)
             | Event::Workspaces(_)
             | Event::Restacked(..)
-            | Event::Stacking(..) => Parts {
+            | Event::Stacking(..)
+            | Event::CloseDialogResponse { .. } => Parts {
                 state: true,
                 geometry: true,
             },
@@ -1953,6 +1954,12 @@ pub enum Request {
         xid: Xid,
         on: bool,
     },
+    /// Show (`false`) or hide (`true`) the shell's "not responding" dialog
+    /// for the window (the extension's `not-responding` feature).
+    SetAlive {
+        xid: Xid,
+        alive: bool,
+    },
     GetState,
     GetMonitors,
     GetWorkArea,
@@ -1987,6 +1994,7 @@ impl Request {
             Request::SetWorkspaceNames { .. } => "SetWorkspaceNames",
             Request::ShowDesktop { .. } => "ShowDesktop",
             Request::Minimize { .. } => "Minimize",
+            Request::SetAlive { .. } => "SetAlive",
             Request::GetState => "GetState",
             Request::GetMonitors => "GetMonitors",
             Request::GetWorkArea => "GetWorkArea",
@@ -2015,7 +2023,8 @@ impl Request {
             | Request::SetDemandsAttention { xid, .. }
             | Request::Stick { xid, .. }
             | Request::SetWorkspace { xid, .. }
-            | Request::Minimize { xid, .. } => Some(xid),
+            | Request::Minimize { xid, .. }
+            | Request::SetAlive { xid, .. } => Some(xid),
             Request::GetState
             | Request::GetMonitors
             | Request::GetWorkArea
@@ -2126,6 +2135,12 @@ pub enum Event {
     WorkspacesChanged(u32),
     /// The desktop's workspaces (`GetWorkspaces`' reply).
     Workspaces(Workspaces),
+    /// The shell's "not responding" dialog answered: WAIT = 0,
+    /// FORCE_CLOSE = 1 (mutter's `Meta.CloseDialogResponse`).
+    CloseDialogResponse {
+        xid: Xid,
+        response: u32,
+    },
 }
 
 /// An order stamp: the extension's D-Bus message serial. Its replies and
@@ -2190,7 +2205,8 @@ pub mod bus {
 ///   `Stick(s tag, b)`, `SetWorkspace(s tag, i index)`,
 ///   `ActivateWorkspace(i index, u timestamp)`,
 ///   `SetNumWorkspaces(i count)`, `SetWorkspaceNames(as names)`,
-///   `Minimize(s tag, b)`;
+///   `Minimize(s tag, b)`, `SetAlive(s tag, b alive)` (the shell's
+///   "not responding" dialog: `false` shows it, `true` hides it);
 /// - `GetState() -> a(sa{sv})`: the caller's windows bottom to top, each
 ///   with `rect` (iiii), `monitor` i, `workspace` i, `flags` u (`st` bits),
 ///   `serial` u (of its last `Changed`), `shown` b, `stack` u;
@@ -2206,7 +2222,8 @@ pub mod bus {
 ///   windows at their real position), `MonitorsChanged()`,
 ///   `WorkspacesChanged()` (call `GetWorkspaces`), `AppsChanged()` (the
 ///   shell rescanned its application directories, coalesced to at most one
-///   per 500 ms), `WindowGone(s tag)`;
+///   per 500 ms), `WindowGone(s tag)`, `CloseDialogResponse(s tag,
+///   u response)` (WAIT = 0, FORCE_CLOSE = 1; unicast to the owner);
 /// - errors: `org.xwlbridge.Windows1.Error.NoSuchWindow` for a tag that is
 ///   not a window of the caller's process.
 #[cfg(feature = "gnome")]
@@ -2266,6 +2283,15 @@ pub mod bus {
             flags,
             serial,
             wire,
+        })
+    }
+
+    /// `CloseDialogResponse` (WAIT=0, FORCE_CLOSE=1) as an event, if it is
+    /// about a window of `display`.
+    pub(super) fn close_dialog_event(display: u32, b: (String, u32)) -> Option<Event> {
+        Some(Event::CloseDialogResponse {
+            xid: tag_window(&b.0, display)?,
+            response: b.1,
         })
     }
 
@@ -2762,6 +2788,7 @@ pub mod bus {
                 | Request::SetDemandsAttention { xid, on }
                 | Request::Stick { xid, on }
                 | Request::Minimize { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
+                Request::SetAlive { xid, alive } => proxy.call(method, &(t(xid), alive)).map(none),
                 Request::SetWorkspace { xid, index } => {
                     proxy.call(method, &(t(xid), index)).map(none)
                 }
@@ -2897,7 +2924,58 @@ pub mod bus {
                 &body.deserialize::<String>().ok()?,
                 display,
             )?)),
+            "CloseDialogResponse" => {
+                close_dialog_event(display, body.deserialize::<(String, u32)>().ok()?)
+            }
             _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod signal_tests {
+        use super::*;
+
+        fn shared(owner: &str) -> Shared {
+            let (events, _) = channel();
+            Shared {
+                events,
+                wake: Wake::new().unwrap(),
+                available: AtomicBool::new(true),
+                owner: Mutex::new(Some(owner.to_owned())),
+            }
+        }
+
+        fn response(sender: &str, display: u32) -> zbus::Message {
+            zbus::Message::signal(PATH, IFACE, "CloseDialogResponse")
+                .unwrap()
+                .sender(sender)
+                .unwrap()
+                .build(&(tag(display, 0x40_0001), 1u32))
+                .unwrap()
+        }
+
+        #[test]
+        fn a_close_dialog_response_is_taken_only_from_the_extensions_owner() {
+            // P2: anyone may emit on the bridge's path; a FORCE_CLOSE from
+            // anyone but the shell's extension must never reach the kill
+            let s = shared(":1.7");
+            assert_eq!(
+                signal_event(&s, 20, &response(":1.7", 20)),
+                Some(Event::CloseDialogResponse {
+                    xid: 0x40_0001,
+                    response: 1
+                })
+            );
+            assert_eq!(
+                signal_event(&s, 20, &response(":1.8", 20)),
+                None,
+                "another sender's response is dropped"
+            );
+            assert_eq!(
+                signal_event(&s, 20, &response(":1.7", 21)),
+                None,
+                "a response about another display's window is not ours"
+            );
         }
     }
 }

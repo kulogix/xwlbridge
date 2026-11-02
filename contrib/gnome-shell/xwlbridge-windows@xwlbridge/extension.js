@@ -40,6 +40,7 @@ import Mtk from 'gi://Mtk';
 import Shell from 'gi://Shell';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {CloseDialog} from 'resource:///org/gnome/shell/ui/closeDialog.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
 const BUS_NAME = 'org.xwlbridge.Windows';
@@ -130,6 +131,8 @@ const FEATURES = [
     // _NET_SHOWING_DESKTOP). Showing or unshowing it is not offered: mutter
     // 50.1 exports no way to (meta_workspace_manager_show_desktop is private)
     'showing-desktop',
+    // the shell's own "not responding" dialog and its Force Quit (P2)
+    'not-responding',
 ];
 
 const IFACE_XML = `
@@ -226,6 +229,10 @@ const IFACE_XML = `
       <arg type="s" name="tag" direction="in"/>
       <arg type="b" name="minimize" direction="in"/>
     </method>
+    <method name="SetAlive">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="b" name="alive" direction="in"/>
+    </method>
     <method name="GetState">
       <arg type="a(sa{sv})" name="windows" direction="out"/>
     </method>
@@ -274,6 +281,10 @@ const IFACE_XML = `
     </signal>
     <signal name="WindowGone">
       <arg type="s" name="tag"/>
+    </signal>
+    <signal name="CloseDialogResponse">
+      <arg type="s" name="tag"/>
+      <arg type="u" name="response"/>
     </signal>
   </interface>
 </node>`;
@@ -369,6 +380,7 @@ export default class XwlbridgeWindows extends Extension {
         this._lastStack = new Map();    // pid -> tags bottom-to-top, joined with '\n'
         this._lastTrueStack = new Map(); // pid -> tags in the desktop's true order (Stacking)
         this._grabWindow = null;
+        this._grabActive = false;
         this._prevFocus = null;
         this._prevFocusId = 0;
         this._restoreId = 0;
@@ -508,6 +520,7 @@ export default class XwlbridgeWindows extends Extension {
         this._wsShowing.clear();
         this._activeWs = null;
         this._grabWindow = null;
+        this._grabActive = false;
         this._setPrevFocus(null);
         // The session mode that is turning us off (GNOME pushes
         // 'unlock-dialog' before it disables extensions): emitted before the
@@ -571,7 +584,8 @@ export default class XwlbridgeWindows extends Extension {
             // E9b: hidden from the window list by the bridge (hide_from_window_list), whether show desktop hides
             // the window on GNOME's own Xwayland (SetShowDesktopHides; undefined: never told), and whether this
             // extension keeps it hidden with the desktop now (inhibit_mapped)
-            skipListed: false, desktopHides: undefined, desktopInhibited: false};
+            skipListed: false, desktopHides: undefined, desktopInhibited: false,
+            dialog: null, dialogResponseId: 0};
         const kept = win[KEPT_SHOW_DESKTOP];
         if (kept?.tag === tag) {
             tracked.skipListed = kept.skipListed === true;
@@ -676,6 +690,7 @@ export default class XwlbridgeWindows extends Extension {
         this._dirty.delete(win);
         if (this._grabWindow === win)
             this._grabWindow = null;
+        this._dropDialog(win, tracked);
         if (notify) {
             this._emitTo(tracked.pid, 'WindowGone', new GLib.Variant('(s)', [tracked.tag]));
             this._queueRestack();
@@ -705,6 +720,7 @@ export default class XwlbridgeWindows extends Extension {
 
     _grabChanged(win) {
         const old = this._grabWindow;
+        this._grabActive = win !== null;
         this._grabWindow = win && this._windows.get(win)?.tracked ? win : null;
         if (old)
             this._markDirty(old);
@@ -725,6 +741,9 @@ export default class XwlbridgeWindows extends Extension {
         const win = global.display.focus_window;
         if (!win)
             return;
+        const tracked = this._windows.get(win)?.tracked;
+        if (tracked?.dialog)
+            tracked.dialog.focus();
         if (this._isNoFocus(win)) {
             this._queueRestoreNoFocus();
             return;
@@ -2136,6 +2155,7 @@ export default class XwlbridgeWindows extends Extension {
                 win.unminimize();
             return null;
         });
+        add('SetAlive', this._setAlive);
         add('GetState', this._getState);
         add('GetMonitors', this._getMonitors);
         add('GetWorkArea', this._getWorkArea);
@@ -2175,6 +2195,57 @@ export default class XwlbridgeWindows extends Extension {
         const now = win.get_frame_rect();
         const applied = now.width === r.width && now.height === r.height ? rectArray(now) : rectArray(r);
         return new GLib.Variant('((iiii))', [applied]);
+    }
+
+    // The bridge's "not responding" state (P2): `false` shows the shell's own
+    // CloseDialog for the window, `true` hides it. The dialog's response goes
+    // back to the owning process only.
+    _setAlive(pid, [tag, alive]) {
+        const win = this._find(tag, pid);
+        const tracked = this._windows.get(win)?.tracked;
+        if (!tracked)
+            throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+        if (alive) {
+            if (tracked.dialog)
+                tracked.dialog.hide();
+            return null;
+        }
+        if (!tracked.dialog) {
+            const dialog = new CloseDialog(win);
+            tracked.dialogResponseId = dialog.connect('response', (_d, response) => {
+                const t = this._windows.get(win)?.tracked;
+                if (t)
+                    this._emitTo(t.pid, 'CloseDialogResponse',
+                        new GLib.Variant('(su)', [t.tag, response]));
+            });
+            tracked.dialog = dialog;
+        }
+        tracked.dialog.show();
+        if (global.display.focus_window === win && !this._grabActive)
+            tracked.dialog.focus();
+        return null;
+    }
+
+    // The dialog goes with its window (untrack, unmanaged, disable).
+    _dropDialog(win, tracked) {
+        if (!tracked.dialog)
+            return;
+        try {
+            tracked.dialog.hide();
+        } catch (e) {
+            // (the actor may already be gone)
+        }
+        if (tracked.dialogResponseId)
+            tracked.dialog.disconnect(tracked.dialogResponseId);
+        tracked.dialogResponseId = 0;
+        if (typeof tracked.dialog.destroy === 'function') {
+            try {
+                tracked.dialog.destroy();
+            } catch (e) {
+                // (as above)
+            }
+        }
+        tracked.dialog = null;
     }
 
     // Inside the work area of the monitor the rectangle asked for is (mostly) on, which may be another monitor

@@ -16,6 +16,16 @@ impl State {
     /// `WM_CHANGE_STATE` (iconify), `_NET_WM_MOVERESIZE` and
     /// `_GTK_SHOW_WINDOW_MENU`, for a shown toplevel.
     pub(super) fn client_message(&mut self, e: ClientMessageEvent) {
+        // P2: the pong, on the root, type WM_PROTOCOLS, data[0] =
+        // _NET_WM_PING; mutter matches it on data[1] alone. This comes
+        // before the per-window lookup (its window is the root).
+        if e.window == self.root && e.type_ == self.atoms.wm_protocols {
+            let d = e.data.as_data32();
+            if d[0] == self.atoms.net_wm_ping {
+                self.ping_pong(d[1]);
+            }
+            return;
+        }
         if e.type_ == self.atoms.net_request_frame_extents {
             let d = e.data.as_data32();
             let target = if d[0] != 0 { d[0] } else { e.window };
@@ -27,7 +37,11 @@ impl State {
         // meta_window_delete
         if e.type_ == self.atoms.net_close_window {
             if self.is_toplevel(e.window) {
-                self.close_window(e.window);
+                // EWMH: data[0] is the action's time; 0 for a ClientMessage
+                // means the current event's time, which is 0 (mutter then
+                // sends a delete with time 0 and no ping: measured on R)
+                let t = e.data.as_data32()[0];
+                self.close_window(e.window, Some(t));
             }
             return;
         }
@@ -481,6 +495,9 @@ impl State {
         if e.type_ == self.atoms.net_active_window {
             let d = e.data.as_data32();
             self.net_active_window(e.window, d[0], d[1], "asks to be activated");
+            // P2: mutter's activation pings the window with the request's
+            // time (`meta_window_activate_full`)
+            self.ping_activate(e.window, d[1]);
             return true;
         }
         false

@@ -147,6 +147,7 @@ mod keyboard;
 pub(super) mod keymap;
 // a shown surface across a live change of S,
 mod livescale;
+mod ping;
 mod pointer;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
@@ -1865,6 +1866,8 @@ struct Atoms {
     wm_protocols: u32,
     wm_delete_window: u32,
     wm_take_focus: u32,
+    /// `_NET_WM_PING`: the window takes mutter's check-alive ping (P2).
+    net_wm_ping: u32,
     net_wm_name: u32,
     /// ICCCM `WM_CLIENT_MACHINE`: mutter appends " (on HOST)" for a client of
     /// another machine and publishes `_NET_WM_VISIBLE_NAME`.
@@ -2672,6 +2675,8 @@ struct Shown {
     /// The bounded wait for the client to draw after a size/state configure
     /// (and, for a new window, for its first damage since the map).
     commit_hold: CommitHold,
+    /// P2: mutter's check-alive state for this toplevel (`ping`).
+    ping: ping::Ping,
 }
 
 impl Shown {
@@ -3213,6 +3218,9 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         // (X's own stacking), the restack waits for the desktop's authority
         (a.net_client_list, Bridge),
         (a.net_client_list_stacking, Bridge),
+        // P2: the window is pinged and the shell's own "not responding"
+        // dialog and Force Quit are carried out by the extension
+        (a.net_wm_ping, Extension("not-responding")),
         (a.net_close_window, Bridge),
         (a.net_restack_window, Bridge),
         (a.net_wm_state_above, Extension("above")),
@@ -3598,8 +3606,10 @@ struct State {
     /// Windows whose frame callback fired.
     frame_done: Vec<Window>,
     throttle: bool,
-    /// Toplevels the compositor asked to close.
-    close: Vec<Window>,
+    /// Toplevels to close, with the X time for WM_DELETE_WINDOW: None when
+    /// the compositor asked (`xdg_toplevel.close` names none), 0 for the
+    /// header's close button (mutter's frames client sends no time).
+    close: Vec<(Window, Option<u32>)>,
     /// The compositor's xdg_toplevel configures, in the order they came.
     configures: Vec<Configured>,
     /// The next `xdg_popup.reposition` token (xdg-shell v3).
@@ -3798,6 +3808,29 @@ struct State {
     /// watcher sent, and the watcher.
     grab_rules: Option<grabpolicy::Rules>,
     grab_rules_rx: Option<std::sync::mpsc::Receiver<grabpolicy::Rules>>,
+    /// `org.gnome.mutter check-alive-timeout` as last read (P2): 0 = pings
+    /// off, default 5000. The watcher sends the live value.
+    check_alive_ms: u32,
+    check_alive_rx: Option<std::sync::mpsc::Receiver<u32>>,
+    /// The clock the check-alive state reads (real time, or a fake in tests).
+    ping_clock: fn() -> Instant,
+    /// How a Force Quit kills a client: libc's SIGKILL, or an injectable one
+    /// in tests. True: the kill succeeded.
+    killer: Box<dyn Fn(u32) -> bool + Send>,
+    /// The engine X server's process id, read when a Force Quit kills (it
+    /// must never kill the engine, which may have been restarted since):
+    /// `xvfb::engine_pid`, or an injected one in tests.
+    engine_pid: fn() -> u32,
+    /// The X connection's cookie, for a scratch connection that reads a
+    /// fresh server time (the close time of P2).
+    auth_cookie: [u8; 16],
+    /// How many of those scratch connections were opened (P2's cost: the
+    /// last fallback of a close only).
+    time_connections: u32,
+    /// This thread subscribed to the agent's RECORD facts (`wmfacts`): only
+    /// then does it take them from the process-wide queue (a testbed, which
+    /// never subscribes, must not take another subscriber's).
+    facts_subscribed: bool,
     qh: QueueHandle<State>,
     /// The connection's wl_display (`wl_display.sync` fences, `livescale`).
     wl_display: wl_display::WlDisplay,
@@ -3827,6 +3860,7 @@ fn new_state(
     desktop_files: bool,
     xwayland: bool,
     report_group: Box<dyn Fn(u32) + Send>,
+    auth_cookie: [u8; 16],
 ) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
     let wl_display = wl.display();
@@ -3883,6 +3917,7 @@ fn new_state(
     let atoms = Atoms {
         wm_protocols: atom(b"WM_PROTOCOLS")?,
         wm_delete_window: atom(b"WM_DELETE_WINDOW")?,
+        net_wm_ping: atom(b"_NET_WM_PING")?,
         wm_take_focus: atom(b"WM_TAKE_FOCUS")?,
         net_wm_name: atom(b"_NET_WM_NAME")?,
         wm_client_machine: atom(b"WM_CLIENT_MACHINE")?,
@@ -4212,6 +4247,14 @@ fn new_state(
         settings_rx: None,
         grab_rules: None,
         grab_rules_rx: None,
+        check_alive_ms: ping::DEFAULT_MS,
+        check_alive_rx: None,
+        ping_clock: Instant::now,
+        killer: Box::new(|pid| unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0),
+        engine_pid: super::engine_pid,
+        auth_cookie,
+        time_connections: 0,
+        facts_subscribed: false,
         qh,
         wl_display,
         showings: 0,
@@ -4259,6 +4302,7 @@ fn run(
         desktop_files,
         xwayland,
         report_group,
+        auth.cookie,
     )?;
     let root = state.root;
     // the core keyboard's route, on a connection of its own whose ClientPointer stays the core pointer
@@ -4425,6 +4469,12 @@ fn run(
         grabpolicy::watch(tx);
         state.grab_rules_rx = Some(rx);
     }
+    // mutter's check-alive timeout, live (P2)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        ping::watch(tx);
+        state.check_alive_rx = Some(rx);
+    }
 
     if screen_mode {
         state.show_screen(&qh, display)?;
@@ -4452,6 +4502,7 @@ fn run(
     // what clients ask of the window manager, from the agent's RECORD
     // thread: its eventfd wakes us (see wmfacts)
     let facts_fd = super::wmfacts::subscribe();
+    state.facts_subscribed = true;
     let mut facts_due = true;
     loop {
         // (with their full sequence numbers: the window sync tells our own
@@ -4565,6 +4616,7 @@ fn run(
             .chain(state.desktop_resend_timeout_ms())
             .chain(state.early_entry_timeout_ms())
             .chain(state.pending_lock_timeout_ms())
+            .chain(state.ping_timeout_ms())
             .min()
             .unwrap_or(1000);
         if let Some(deadline) = state.dnd.deadline() {
@@ -5088,7 +5140,9 @@ impl State {
             match b {
                 decor::Button::Close if decision.close => {
                     crate::log!("-showwindows: {w:#x} header: close button");
-                    self.close.push(w);
+                    // as mutter's frames client: WM_DELETE_WINDOW with time
+                    // 0 (`frames/meta-frame.c`), so no close ping
+                    self.close.push((w, Some(0)));
                 }
                 decor::Button::Maximize if decision.maximize => {
                     crate::log!(
@@ -6131,6 +6185,7 @@ impl State {
                 }
                 h
             },
+            ping: ping::Ping::default(),
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -6949,6 +7004,7 @@ impl State {
                     }
                     h
                 },
+                ping: ping::Ping::default(),
             },
         );
         self.refresh_input_region(w, qh);
@@ -7176,6 +7232,7 @@ impl State {
                     }
                     h
                 },
+                ping: ping::Ping::default(),
             },
         );
         if let Some(sync) = self.sync.as_mut() {
@@ -7792,6 +7849,8 @@ impl State {
         self.dnd_escape_release = false;
         self.poll_settings();
         self.poll_grab_rules();
+        self.poll_check_alive();
+        self.ping_tick();
         self.refresh_keyboard_grabs();
         for w in std::mem::take(&mut self.frame_done) {
             if let Some(s) = self.windows.get_mut(&w) {
@@ -7829,8 +7888,8 @@ impl State {
             }
             self.paint(w);
         }
-        for w in std::mem::take(&mut self.close) {
-            self.close_window(w);
+        for (w, time) in std::mem::take(&mut self.close) {
+            self.close_window(w, time);
         }
         // Each configure is worked whole and in the order it came: its size
         // with its own states, then those states. One batch can hold a
@@ -8797,7 +8856,7 @@ impl State {
         }
     }
 
-    fn close_window(&mut self, w: Window) {
+    fn close_window(&mut self, w: Window, time: Option<u32>) {
         if w == self.root {
             crate::log!(
                 "-showscreen: the desktop closed the screen window; it stays up while the bridge runs"
@@ -8805,14 +8864,20 @@ impl State {
             return;
         }
         if self.protocols(w).contains(&self.atoms.wm_delete_window) {
-            crate::log!("-showwindows: closing {w:#x} (WM_DELETE_WINDOW)");
+            // P2: the action's X time as mutter's (0 when a pager's
+            // _NET_CLOSE_WINDOW names none or from the header's button, as
+            // mutter's frames client: then no ping); a close the compositor
+            // asked for takes the input's X time (`close_time`), never 0
+            let t = time.unwrap_or_else(|| self.close_time());
+            crate::log!("-showwindows: closing {w:#x} (WM_DELETE_WINDOW, time {t})");
             let ev = ClientMessageEvent::new(
                 32,
                 w,
                 self.atoms.wm_protocols,
-                [self.atoms.wm_delete_window, x11rb::CURRENT_TIME, 0, 0, 0],
+                [self.atoms.wm_delete_window, t, 0, 0, 0],
             );
             let _ = self.x.send_event(false, w, EventMask::NO_EVENT, ev);
+            self.ping_on_close(w, t);
         } else {
             crate::log!(
                 "-showwindows: closing {w:#x} (no WM_DELETE_WINDOW: disconnecting its client)"
@@ -11794,6 +11859,7 @@ impl State {
                 }
                 crate::vlog!("-showwindows: the desktop's window of {xid:#x} is gone")
             }
+            E::CloseDialogResponse { xid, response } => self.ping_response(xid, response),
             E::WorkspaceSwitched => {
                 if let Some(sync) = self.sync.as_mut() {
                     sync.current_desktop = true;
@@ -12106,6 +12172,11 @@ impl State {
     /// `desktop_snapshot`); `_NET_SUPPORTED` and `_NET_ACTIVE_WINDOW` follow
     /// both ways.
     fn state_turn(&mut self, on: bool) {
+        if on {
+            self.ping_available();
+        } else {
+            self.ping_unavailable();
+        }
         if on && let Some(sync) = self.sync.as_mut() {
             // every window's keep-above as it is now, before the first
             // telling (which tells them all): a client may have asked while
@@ -13345,6 +13416,7 @@ impl State {
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: CommitHold::default(),
+                ping: ping::Ping::default(),
             },
         );
         self.resolve_pending_keyboard_grabs();
@@ -13799,7 +13871,7 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            xdg_toplevel::Event::Close => state.close.push(*w),
+            xdg_toplevel::Event::Close => state.close.push((*w, None)),
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 // xdg-shell v4: the largest window geometry the compositor
                 // recommends (its monitor's work area). It comes before the
@@ -15492,6 +15564,9 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
                 let Some((w, (x, y))) = state.surface_point(&surface, x, y) else {
                     return;
                 };
+                // P2: a touch begin on a window pings it, as a press does
+                // (`meta_window_handle_ungrabbed_event`)
+                state.ping_press(w, time);
                 // only the first point of a touch sequence emulates
                 if let Some(w) =
                     touch_emulation_starts(&mut state.touch_emulating, state.touch_down, id, w)
@@ -16132,6 +16207,30 @@ mod tests {
         u.sort_unstable();
         u.dedup();
         assert_eq!(u.len(), v.len());
+    }
+
+    #[test]
+    fn net_supported_has_the_net_wm_ping_row_only_with_not_responding() {
+        let a = super::Atoms {
+            net_supported: 1,
+            net_wm_ping: 60,
+            ..Default::default()
+        };
+        let at = |features: &[String]| {
+            super::supported(
+                &a,
+                super::Carries {
+                    decorations: false,
+                    reach: winsync::Reach::new(true, false),
+                    features,
+                    work_area: false,
+                    activation: false,
+                },
+            )
+        };
+        let with = vec!["not-responding".to_owned()];
+        assert!(at(&with).contains(&60));
+        assert!(!at(&[]).contains(&60));
     }
 
     #[test]

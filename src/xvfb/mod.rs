@@ -445,6 +445,15 @@ fn xauth_entry(cookie: &[u8]) -> Vec<u8> {
 
 /// Connects to the engine's display with the cookie.
 fn connect(display: u32, auth: &Auth) -> Result<(RustConnection, usize), AnyError> {
+    connect_with_cookie(display, auth.cookie)
+}
+
+/// Connects to the engine's display with `cookie` (a second, scratch
+/// connection for a fresh X server time: P2's close timestamps).
+pub(crate) fn connect_with_cookie(
+    display: u32,
+    cookie: [u8; 16],
+) -> Result<(RustConnection, usize), AnyError> {
     // the abstract socket first, then the file (as libxcb does)
     let addr =
         x11rb_protocol::parse_display::ConnectAddress::Socket(format!("/tmp/.X11-unix/X{display}"));
@@ -453,7 +462,7 @@ fn connect(display: u32, auth: &Auth) -> Result<(RustConnection, usize), AnyErro
         stream,
         0,
         MIT_MAGIC_COOKIE.to_vec(),
-        auth.cookie.to_vec(),
+        cookie.to_vec(),
     )?;
     Ok((conn, 0))
 }
@@ -567,6 +576,14 @@ static XKBCOMP_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// window, and taken back as soon as it stops: the X server then gives its
 /// slot, and so its resource base, to the next client that connects.
 static AGENT_BASE: AtomicU32 = AtomicU32::new(0);
+/// The engine X server's process id, while one runs (Force Quit must never
+/// kill it: P2's `not-responding`).
+static ENGINE_PID: AtomicU32 = AtomicU32::new(0);
+
+/// The engine X server's process id, 0 when none is known.
+pub(crate) fn engine_pid() -> u32 {
+    ENGINE_PID.load(Ordering::Relaxed)
+}
 
 /// Tests that publish an agent base take turns (it is process-wide).
 #[cfg(test)]
@@ -957,6 +974,7 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
     let child = cmd
         .spawn()
         .map_err(|e| io::Error::new(e.kind(), format!("can't start {}: {e}", program.display())))?;
+    ENGINE_PID.store(child.id(), Ordering::Relaxed);
     drop(wr);
     drop(wl_sock);
     // from here on, a failure stops it again (and removes the directory)
@@ -5279,6 +5297,7 @@ mod tests {
                 }
                 Err(e) => panic!("{program} is installed but can't be started: {e}"),
             };
+            super::ENGINE_PID.store(child.id(), std::sync::atomic::Ordering::Relaxed);
             drop(wl_sock);
             let mut x = TestXvfb {
                 child,

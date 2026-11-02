@@ -262,6 +262,13 @@ impl State {
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_))) =>
             {
                 self.sync_no_focus(e.window);
+                if e.atom == self.atoms.wm_protocols
+                    && let Some(s) = self.windows.get_mut(&e.window)
+                {
+                    // P2: mutter re-reads whether the window takes the ping
+                    // when its WM_PROTOCOLS changes
+                    s.ping.supported = None;
+                }
                 // with window state synced, or xdg_activation_v1 bound: the
                 // urgency hint (attention)
                 if e.atom == u32::from(AtomEnum::WM_HINTS)

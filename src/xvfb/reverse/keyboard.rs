@@ -173,8 +173,11 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state: WEnum::Value(ks),
                 ..
             } if state.keyboard_on.is_some() => {
-                state.kbd_state.clear_held();
                 let pressed = ks == wl_keyboard::KeyState::Pressed;
+                state.kbd_state.clear_held();
+                if pressed && state.keyboard_on.is_some_and(|w| state.ping_dialog(w)) {
+                    return;
+                }
                 if pressed {
                     state.input_time = time;
                     state.input_on(state.keyboard_on);

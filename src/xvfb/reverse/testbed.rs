@@ -1795,6 +1795,12 @@ impl Bed {
         Self::with_wm_base_version(mutter, waiting, activation, manager_first, 6)
     }
 
+    /// [`Bed::new`] for a test that needs `wp_cursor_shape_manager_v1` (P2: the
+    /// cursor over a window that is not alive); every bed's fake announces it.
+    pub(super) fn with_cursor_shape() -> Option<Bed> {
+        Self::with_wm_base_version(false, [], true, false, 6)
+    }
+
     /// [`Bed::new`] with the fake compositor's xdg_wm_base at `wm_base_version`
     /// (2: no `suspended`, no popup reposition).
     fn with_wm_base_version(
@@ -1832,6 +1838,7 @@ impl Bed {
             false,
             false,
             Box::new(|_| {}),
+            [0; 16],
         )
         .expect("the reverse thread's state");
         // its own tokens: the tests run in parallel and none may hand a token
@@ -2116,6 +2123,7 @@ pub(super) mod tests {
 
     fn use_fake_clock(bed: &mut Bed) {
         bed.state.commit_clock = fake_clock;
+        bed.state.ping_clock = fake_clock;
         bed.state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(fake_clock));
     }
 
@@ -2315,6 +2323,7 @@ pub(super) mod tests {
                 ev,
             )
             .unwrap();
+        bed.client.flush().unwrap();
     }
 
     #[cfg(feature = "gnome")]
@@ -14138,5 +14147,1276 @@ pub(super) mod tests {
         };
         assert_eq!(unknown("0x100"), 1);
         assert_eq!(unknown("0x20b"), 1);
+    }
+
+    // ---- P2: mutter's check-alive ping and the shell's "not responding" dialog ----
+
+    #[cfg(feature = "gnome")]
+    fn set_protocols(bed: &Bed, w: Window, ping: bool) {
+        let mut p = vec![bed.atom(b"WM_DELETE_WINDOW")];
+        if ping {
+            p.push(bed.atom(b"_NET_WM_PING"));
+        }
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"WM_PROTOCOLS"),
+                AtomEnum::ATOM,
+                &p,
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+    }
+
+    /// The next ClientMessage `bed.client`'s windows got (the pings and
+    /// deletes the bridge sends), within `ms`.
+    #[cfg(feature = "gnome")]
+    fn next_client_message(bed: &Bed, ms: i32) -> Option<ClientMessageEvent> {
+        next_client_message_on(&bed.client, bed, ms)
+    }
+
+    #[cfg(feature = "gnome")]
+    fn next_client_message_on(
+        c: &RustConnection,
+        bed: &Bed,
+        ms: i32,
+    ) -> Option<ClientMessageEvent> {
+        bed.state.x.flush().unwrap();
+        wait_for_event(c, ms, |ev| {
+            matches!(ev, x11rb::protocol::Event::ClientMessage(_))
+        })
+        .map(|ev| match ev {
+            x11rb::protocol::Event::ClientMessage(e) => e,
+            _ => unreachable!(),
+        })
+    }
+
+    /// The extension with `not-responding`, the fake clock, and `ms` as
+    /// `check-alive-timeout`.
+    #[cfg(feature = "gnome")]
+    fn ping_bed(bed: &mut Bed, ms: u32) {
+        set_sync_scale(bed, 1);
+        sync_features(bed, &["move-resize", "not-responding"]);
+        use_fake_clock(bed);
+        bed.state.check_alive_ms = ms;
+    }
+
+    /// A shown toplevel whose WM_PROTOCOLS lists `_NET_WM_PING`.
+    #[cfg(feature = "gnome")]
+    fn pinged_window(bed: &mut Bed) -> Window {
+        let w = bed.window((10, 10, 100, 80), false, &[]);
+        bed.settle();
+        set_protocols(bed, w, true);
+        bed.settle();
+        w
+    }
+
+    /// The client's pong, as GTK sends it: on the root, WM_PROTOCOLS,
+    /// `[_NET_WM_PING, serial, ...]`.
+    #[cfg(feature = "gnome")]
+    fn pong(bed: &mut Bed, serial: u32) {
+        let ping = bed.atom(b"_NET_WM_PING");
+        send_client_message(bed, bed.root, b"WM_PROTOCOLS", [ping, serial, 0, 0, 0]);
+        bed.settle();
+    }
+
+    #[cfg(feature = "gnome")]
+    fn fixed(v: f64) -> [u8; 4] {
+        ((v * 256.0).round() as i32).to_ne_bytes()
+    }
+
+    #[cfg(feature = "gnome")]
+    fn wl_pointer_id(bed: &Bed) -> u32 {
+        bed.state
+            .pointer
+            .as_ref()
+            .expect("the bridge has a wl_pointer")
+            .id()
+            .protocol_id()
+    }
+
+    /// mutter's `wl_pointer.enter` on `w`'s content surface at `(sx, sy)`.
+    #[cfg(feature = "gnome")]
+    fn wl_enter(bed: &mut Bed, w: Window, serial: u32, (sx, sy): (f64, f64)) {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&surface.to_ne_bytes());
+        a.extend_from_slice(&fixed(sx));
+        a.extend_from_slice(&fixed(sy));
+        bed.mutter.send_event(wl_pointer_id(bed), 0, &a);
+        bed.settle();
+    }
+
+    #[cfg(feature = "gnome")]
+    fn wl_leave(bed: &mut Bed, w: Window, serial: u32) {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&surface.to_ne_bytes());
+        bed.mutter.send_event(wl_pointer_id(bed), 1, &a);
+        bed.settle();
+    }
+
+    /// `wl_pointer.motion`s in one write (a write per event would fill the
+    /// socket's buffer with their overhead before the bridge reads any), then
+    /// worked.
+    #[cfg(feature = "gnome")]
+    fn wl_motions(bed: &mut Bed, motions: impl IntoIterator<Item = (u32, (f64, f64))>) {
+        let p = wl_pointer_id(bed);
+        let mut out = Vec::new();
+        for (time, (sx, sy)) in motions {
+            let mut a = time.to_ne_bytes().to_vec();
+            a.extend_from_slice(&fixed(sx));
+            a.extend_from_slice(&fixed(sy));
+            out.extend(message(p, 2, &a));
+        }
+        bed.mutter.send(&out);
+        bed.settle();
+    }
+
+    #[cfg(feature = "gnome")]
+    fn wl_motion(bed: &mut Bed, time: u32, at: (f64, f64)) {
+        wl_motions(bed, [(time, at)]);
+    }
+
+    /// `wl_pointer.button` BTN_LEFT.
+    #[cfg(feature = "gnome")]
+    fn wl_button(bed: &mut Bed, serial: u32, time: u32, pressed: bool) {
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&time.to_ne_bytes());
+        a.extend_from_slice(&0x110u32.to_ne_bytes());
+        a.extend_from_slice(&u32::from(pressed).to_ne_bytes());
+        bed.mutter.send_event(wl_pointer_id(bed), 3, &a);
+        bed.settle();
+    }
+
+    /// One wheel notch down (`wl_pointer.axis_source` wheel,
+    /// `axis_discrete`, `axis`, `frame`).
+    #[cfg(feature = "gnome")]
+    fn wl_wheel(bed: &mut Bed, time: u32) {
+        let p = wl_pointer_id(bed);
+        bed.mutter.send_event(p, 6, &0u32.to_ne_bytes());
+        let mut d = 0u32.to_ne_bytes().to_vec();
+        d.extend_from_slice(&1i32.to_ne_bytes());
+        bed.mutter.send_event(p, 8, &d);
+        let mut a = time.to_ne_bytes().to_vec();
+        a.extend_from_slice(&0u32.to_ne_bytes());
+        a.extend_from_slice(&fixed(10.0));
+        bed.mutter.send_event(p, 4, &a);
+        bed.mutter.send_event(p, 5, &[]);
+        bed.settle();
+    }
+
+    /// `wl_touch.down` (point 0) on `w`'s content surface, then its `up`.
+    #[cfg(feature = "gnome")]
+    fn wl_touch_tap(bed: &mut Bed, w: Window, serial: u32, time: u32, (x, y): (f64, f64)) {
+        let touch = bed
+            .state
+            .touch
+            .as_ref()
+            .expect("the bridge has a wl_touch")
+            .id()
+            .protocol_id();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&time.to_ne_bytes());
+        a.extend_from_slice(&surface.to_ne_bytes());
+        a.extend_from_slice(&0i32.to_ne_bytes());
+        a.extend_from_slice(&fixed(x));
+        a.extend_from_slice(&fixed(y));
+        bed.mutter.send_event(touch, 0, &a);
+        let mut u = (serial + 1).to_ne_bytes().to_vec();
+        u.extend_from_slice(&(time + 30).to_ne_bytes());
+        u.extend_from_slice(&0i32.to_ne_bytes());
+        bed.mutter.send_event(touch, 1, &u);
+        bed.settle();
+    }
+
+    /// `wl_keyboard.key` (evdev `key`).
+    #[cfg(feature = "gnome")]
+    fn wl_key(bed: &mut Bed, serial: u32, time: u32, key: u32, pressed: bool) {
+        let keyboard = bed
+            .state
+            .keyboard
+            .as_ref()
+            .expect("the bridge has a keyboard")
+            .id()
+            .protocol_id();
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&time.to_ne_bytes());
+        a.extend_from_slice(&key.to_ne_bytes());
+        a.extend_from_slice(&u32::from(pressed).to_ne_bytes());
+        bed.mutter.send_event(keyboard, 3, &a);
+        bed.settle();
+    }
+
+    /// A second X connection watching `w` for the input the bridge injects
+    /// (the window's own client selects nothing, so ButtonPress is free).
+    #[cfg(feature = "gnome")]
+    fn input_watch(bed: &Bed, w: Window) -> RustConnection {
+        let c = bed._xvfb.connect();
+        c.change_window_attributes(
+            w,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(
+                EventMask::POINTER_MOTION | EventMask::BUTTON_PRESS | EventMask::KEY_PRESS,
+            ),
+        )
+        .unwrap();
+        c.sync().unwrap();
+        c
+    }
+
+    /// The input `watch` got (motion, press, key), until none comes for `ms`.
+    #[cfg(feature = "gnome")]
+    fn input_seen(bed: &Bed, watch: &RustConnection, ms: i32) -> Vec<&'static str> {
+        use x11rb::protocol::Event as X;
+        bed.state.x.flush().unwrap();
+        let mut seen = Vec::new();
+        while let Some(ev) = wait_for_event(watch, ms, |ev| {
+            matches!(ev, X::MotionNotify(_) | X::ButtonPress(_) | X::KeyPress(_))
+        }) {
+            seen.push(match ev {
+                X::MotionNotify(_) => "motion",
+                X::ButtonPress(_) => "press",
+                _ => "key",
+            });
+        }
+        seen
+    }
+
+    /// A window of a new X client whose resource base is far above the bases
+    /// other tests publish process-wide (the reverse, agent and tray
+    /// connections' bases are statics, and every test's server numbers its
+    /// clients from the same slots): fillers hold the lower slots.
+    #[cfg(feature = "gnome")]
+    fn far_window(
+        bed: &Bed,
+        rect: (i16, i16, u16, u16),
+    ) -> (Vec<RustConnection>, RustConnection, Window) {
+        let fillers: Vec<RustConnection> = (0..8).map(|_| bed._xvfb.connect()).collect();
+        let (c, w) = other_window(bed, rect);
+        assert!(
+            c.setup().resource_id_base >= 0x100_0000,
+            "{:#x}",
+            c.setup().resource_id_base
+        );
+        (fillers, c, w)
+    }
+
+    /// Whether the X server closed `c` (XKillClient).
+    #[cfg(feature = "gnome")]
+    fn disconnected(c: &RustConnection) -> bool {
+        match c.get_input_focus() {
+            Err(_) => true,
+            Ok(cookie) => cookie.reply().is_err(),
+        }
+    }
+
+    /// The SetAlive requests the bridge told the extension, in order.
+    #[cfg(feature = "gnome")]
+    fn set_alive_sent(bed: &Bed) -> Vec<(Window, bool)> {
+        use crate::xvfb::winsync::Request;
+        bed.state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter_map(|r| match r {
+                Request::SetAlive { xid, alive } => Some((*xid, *alive)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The pointer on `w` (enter, then a motion that pings it) and the
+    /// timeout: not alive, the dialog shown.
+    #[cfg(feature = "gnome")]
+    fn hung_with_dialog(bed: &mut Bed, w: Window, timeout: u64) {
+        wl_enter(bed, w, 900, (20.0, 20.0));
+        wl_motion(bed, 1000, (21.0, 20.0));
+        assert_eq!(bed.state.windows[&w].ping.pending, Some(1000));
+        advance(timeout);
+        bed.state.ping_tick();
+        let p = &bed.state.windows[&w].ping;
+        assert!(!p.alive && p.dialog, "the timeout shows the dialog");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn motion_through_wl_pointer_pings_only_a_window_that_lists_net_wm_ping_with_mutters_bytes() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let plain = bed.window((10, 10, 100, 80), false, &[]);
+        bed.settle();
+        set_protocols(&bed, plain, false);
+        let pinged = bed.window((200, 10, 100, 80), false, &[]);
+        bed.settle();
+        set_protocols(&bed, pinged, true);
+        bed.settle();
+        wl_enter(&mut bed, plain, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 111, (21.0, 20.0));
+        assert!(
+            next_client_message(&bed, 100).is_none(),
+            "no _NET_WM_PING: not pinged"
+        );
+        assert!(bed.state.windows[&plain].ping.pending.is_none());
+        wl_leave(&mut bed, plain, 901);
+
+        wl_enter(&mut bed, pinged, 902, (20.0, 20.0));
+        wl_motion(&mut bed, 222, (21.0, 20.0));
+        let ev = next_client_message(&bed, 1000).expect("the ping reaches the window");
+        let a = &bed.state.atoms;
+        assert_eq!(ev.window, pinged, "a ClientMessage to the window itself");
+        assert_eq!(ev.type_, a.wm_protocols);
+        assert_eq!(ev.format, 32);
+        assert_eq!(
+            ev.data.as_data32(),
+            [a.net_wm_ping, 222, 0, 0, 0],
+            "mutter's bytes, the serial the motion's time"
+        );
+        // one pending ping at most: a second motion sends nothing, and counts
+        wl_motion(&mut bed, 223, (22.0, 20.0));
+        assert!(next_client_message(&bed, 100).is_none());
+        let p = &bed.state.windows[&pinged].ping;
+        assert_eq!((p.pending, p.motions), (Some(222), 2));
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pong_is_matched_by_serial_and_a_late_one_is_ignored() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 500, (21.0, 20.0));
+        assert_eq!(bed.state.windows[&w].ping.pending, Some(500));
+        pong(&mut bed, 499);
+        assert_eq!(
+            bed.state.windows[&w].ping.pending,
+            Some(500),
+            "another serial does not answer it"
+        );
+        pong(&mut bed, 500);
+        assert!(bed.state.windows[&w].ping.pending.is_none());
+        assert!(bed.state.windows[&w].ping.alive);
+        // a late pong after the timeout changes nothing
+        wl_motion(&mut bed, 501, (22.0, 20.0));
+        advance(1500);
+        bed.state.ping_tick();
+        assert!(!bed.state.windows[&w].ping.alive);
+        assert!(bed.state.windows[&w].ping.dialog);
+        pong(&mut bed, 501);
+        assert!(!bed.state.windows[&w].ping.alive, "a late pong is ignored");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_timeout_shows_the_dialog_which_pings_from_its_show_and_a_wait_reshows_it_after_the_timeout()
+     {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 600, (21.0, 20.0));
+        let _ = next_client_message(&bed, 1000).expect("the motion's ping");
+        advance(1499);
+        bed.state.ping_tick();
+        assert!(!bed.state.windows[&w].ping.dialog);
+        advance(1);
+        bed.state.ping_tick();
+        let p = &bed.state.windows[&w].ping;
+        assert!(!p.alive && p.dialog);
+        assert_eq!(set_alive_sent(&bed), [(w, false)]);
+        // the dialog pings 5000 ms after it appeared (no X round trip: the
+        // serial is the server's clock)
+        advance(4999);
+        bed.state.ping_tick();
+        assert!(next_client_message(&bed, 100).is_none());
+        advance(1);
+        bed.state.ping_tick();
+        let again = next_client_message(&bed, 1000).expect("the dialog's ping");
+        assert_eq!(again.data.as_data32()[0], bed.atom(b"_NET_WM_PING"));
+        assert_ne!(again.data.as_data32()[1], 0);
+        assert_eq!(bed.state.time_connections, 0);
+        // WAIT: hidden now, shown again after check-alive-timeout
+        bed.state.ping_response(w, 0);
+        assert!(!bed.state.windows[&w].ping.dialog);
+        // (the dialog's ping is still pending: it times out at its own
+        // deadline, 1500 ms after it was sent, which is the re-show here)
+        advance(1499);
+        bed.state.ping_tick();
+        assert!(!bed.state.windows[&w].ping.dialog);
+        advance(1);
+        bed.state.ping_tick();
+        assert!(bed.state.windows[&w].ping.dialog);
+        assert_eq!(set_alive_sent(&bed), [(w, false), (w, false)]);
+        // the re-shown dialog's ping, answered: alive, hidden
+        advance(5000);
+        bed.state.ping_tick();
+        let _ = next_client_message(&bed, 1000).expect("the re-shown dialog's ping");
+        let serial = bed.state.windows[&w].ping.pending.expect("pending");
+        pong(&mut bed, serial);
+        let p = &bed.state.windows[&w].ping;
+        assert!(p.alive && !p.dialog && p.reshow.is_none());
+        assert_eq!(set_alive_sent(&bed).last(), Some(&(w, true)));
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_wait_with_no_ping_pending_reshows_after_the_timeout_and_keeps_an_armed_reshow() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        hung_with_dialog(&mut bed, w, 1500);
+        advance(300);
+        bed.state.ping_response(w, 0);
+        assert_eq!(bed.state.windows[&w].ping.pending, None);
+        advance(1499);
+        bed.state.ping_tick();
+        assert!(!bed.state.windows[&w].ping.dialog, "not before the timeout");
+        advance(1);
+        bed.state.ping_tick();
+        assert!(bed.state.windows[&w].ping.dialog, "shown again");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn after_wait_motion_over_the_not_alive_window_pings_it_and_its_pong_enters_it_again() {
+        // review item 1: mutter pings a window under the pointer whatever its
+        // pointer focus, so a recovered app is alive again at the next motion
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        let watch = input_watch(&bed, w);
+        hung_with_dialog(&mut bed, w, 1500);
+        let _ = next_client_message(&bed, 1000).expect("the first motion's ping");
+        // the shell's dialog covers the window (a leave); WAIT hides it and
+        // mutter enters the bridge's surface again
+        wl_leave(&mut bed, w, 903);
+        bed.state.ping_response(w, 0);
+        wl_enter(&mut bed, w, 904, (22.0, 20.0));
+        assert!(
+            bed.state.pointer_on.is_none(),
+            "not alive: no pointer focus"
+        );
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 1700, (23.0, 20.0));
+        let ping = next_client_message(&bed, 1000).expect("motion pings the not-alive window");
+        assert_eq!(
+            ping.data.as_data32(),
+            [bed.state.atoms.net_wm_ping, 1700, 0, 0, 0]
+        );
+        assert_eq!(
+            input_seen(&bed, &watch, 150),
+            Vec::<&str>::new(),
+            "nothing reached it"
+        );
+        pong(&mut bed, 1700);
+        let p = &bed.state.windows[&w].ping;
+        assert!(
+            p.alive && p.reshow.is_none(),
+            "alive, the re-show cancelled"
+        );
+        assert_eq!(bed.state.pointer_on, Some(w), "entered again at the pong");
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 1800, (40.0, 30.0));
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["motion"],
+            "the next motion is forwarded"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_press_without_motion_pings_with_its_time_and_is_not_counted_with_the_motions() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 1000, (21.0, 20.0));
+        let _ = next_client_message(&bed, 1000).expect("the motion's ping");
+        pong(&mut bed, 1000);
+        wl_button(&mut bed, 905, 1500, true);
+        let ping = next_client_message(&bed, 1000).expect("the press pings");
+        assert_eq!(ping.data.as_data32()[1], 1500, "with the press's time");
+        assert_eq!(bed.state.windows[&w].ping.motions, 0, "not a motion");
+        wl_button(&mut bed, 906, 1530, false);
+        assert!(
+            next_client_message(&bed, 100).is_none(),
+            "a release does not ping"
+        );
+        // and the press reached the X window (the ping did not take it)
+        assert!(bed.state.buttons_down.is_empty());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_touch_begin_pings_with_its_time_as_a_press_does() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_touch_tap(&mut bed, w, 960, 2500, (20.0, 20.0));
+        let ping = next_client_message(&bed, 1000).expect("the touch begin pings");
+        assert_eq!(
+            ping.data.as_data32(),
+            [bed.state.atoms.net_wm_ping, 2500, 0, 0, 0]
+        );
+        assert_eq!(bed.state.windows[&w].ping.motions, 0, "not a motion");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn net_active_window_pings_with_its_time_a_fresh_one_for_0_and_none_for_one_before_the_last_input()
+     {
+        // R measured: T pings with T, 0 with a roundtrip time
+        // (meta_window_activate_full), T older than last_user_time not at all
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        bed.activate(w, 1, 4000);
+        bed.settle();
+        let ping = next_client_message(&bed, 1000).expect("the activation's ping");
+        assert_eq!(ping.data.as_data32()[1], 4000);
+        pong(&mut bed, 4000);
+        bed.activate(w, 1, 0);
+        bed.settle();
+        let fresh = next_client_message(&bed, 1000).expect("0: a fresh time");
+        let serial = fresh.data.as_data32()[1];
+        assert_ne!(serial, 0);
+        assert_eq!(
+            bed.state.time_connections, 0,
+            "the server's clock, no X round trip"
+        );
+        pong(&mut bed, serial);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: 0,
+            c_ms: 5000,
+            x_ms: 5000,
+        });
+        bed.activate(w, 1, 4999);
+        bed.settle();
+        assert!(
+            next_client_message(&bed, 100).is_none(),
+            "older than the last input: refused before the ping"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_that_lists_net_wm_ping_is_never_pinged() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        // (the extension carries an override-redirect toplevel with these)
+        sync_features(
+            &mut bed,
+            &["move-resize", "initial-position", "not-responding"],
+        );
+        let w = bed.window((10, 10, 100, 80), true, &[]);
+        bed.settle();
+        set_protocols(&bed, w, true);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].or_toplevel,
+            "shown as an override-redirect toplevel"
+        );
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 1000, (21.0, 20.0));
+        wl_button(&mut bed, 905, 1100, true);
+        wl_button(&mut bed, 906, 1130, false);
+        bed.activate(w, 1, 1200);
+        bed.settle();
+        assert!(next_client_message(&bed, 150).is_none(), "never pinged");
+        assert!(bed.state.windows[&w].ping.pending.is_none());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_401st_motion_counting_the_pinging_one_drops_the_pointer_and_the_dialog_waits_for_the_timeout()
+     {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 5000);
+        let w = pinged_window(&mut bed);
+        let watch = input_watch(&bed, w);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motions(
+            &mut bed,
+            (0..400u32).map(|i| (1000 + i, (10.0 + f64::from(i % 50), 20.0))),
+        );
+        let p = &bed.state.windows[&w].ping;
+        assert_eq!((p.pending, p.motions), (Some(1000), 400));
+        assert!(p.alive, "1 + 399 motions: alive");
+        assert!(input_seen(&bed, &watch, 150).contains(&"motion"));
+        wl_motion(&mut bed, 1400, (70.0, 30.0));
+        let p = &bed.state.windows[&w].ping;
+        assert!(!p.alive && !p.dialog, "1 + 400: not alive, no dialog yet");
+        assert!(bed.state.pointer_on.is_none(), "the pointer focus left it");
+        assert_eq!(
+            input_seen(&bed, &watch, 150),
+            Vec::<&str>::new(),
+            "the 401st did not reach it"
+        );
+        assert!(
+            set_alive_sent(&bed).is_empty(),
+            "no dialog before the timeout"
+        );
+        advance(5000);
+        bed.state.ping_tick();
+        assert_eq!(
+            set_alive_sent(&bed),
+            [(w, false)],
+            "the dialog at the timeout"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_the_feature_a_not_alive_window_gets_its_input_back_and_the_dialog_returns_with_the_extension()
+     {
+        use crate::xvfb::winsync::Event as E;
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        let watch = input_watch(&bed, w);
+        focus_keyboard(&mut bed, w, 700);
+        bed.state.focus_x(w);
+        hung_with_dialog(&mut bed, w, 1500);
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 2600, (30.0, 25.0));
+        wl_key(&mut bed, 950, 2610, 30, true);
+        wl_key(&mut bed, 951, 2640, 30, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 150),
+            Vec::<&str>::new(),
+            "dropped while the dialog shows"
+        );
+        // the user turns the extension off: nothing pings or drops now
+        bed.state.sync_event(E::Unavailable);
+        assert_eq!(
+            bed.state.pointer_on,
+            Some(w),
+            "entered again without the feature"
+        );
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 2700, (40.0, 25.0));
+        wl_key(&mut bed, 952, 2710, 30, true);
+        wl_key(&mut bed, 953, 2740, 30, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["motion", "key"],
+            "forwarded again"
+        );
+        assert!(
+            !bed.state.windows[&w].ping.alive,
+            "the state is kept for its return"
+        );
+        // it comes back (after a lock): the dialog again, the input dropped
+        bed.state.sync_event(E::Available {
+            version: 1,
+            features: vec!["move-resize".into(), "not-responding".into()],
+        });
+        assert_eq!(
+            set_alive_sent(&bed).last(),
+            Some(&(w, false)),
+            "shown again"
+        );
+        assert!(bed.state.pointer_on.is_none(), "dropped again");
+        wl_motion(&mut bed, 2800, (41.0, 25.0));
+        assert_eq!(input_seen(&bed, &watch, 150), Vec::<&str>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_cursor_is_the_default_while_not_alive_and_the_x_cursor_again_after_the_pong() {
+        use super::super::CursorImage;
+        let Some(mut bed) = Bed::with_cursor_shape() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        assert!(
+            bed.state.cursor_shape.is_some(),
+            "the fake announces cursor-shape"
+        );
+        // the client's own cursor on its window (a 1-bit pixmap cursor)
+        let c = &bed.client;
+        let pix = c.generate_id().unwrap();
+        c.create_pixmap(1, pix, bed.root, 8, 8).unwrap();
+        let gc = c.generate_id().unwrap();
+        c.create_gc(
+            gc,
+            pix,
+            &x11rb::protocol::xproto::CreateGCAux::new().foreground(1),
+        )
+        .unwrap();
+        c.poly_fill_rectangle(
+            pix,
+            gc,
+            &[x11rb::protocol::xproto::Rectangle {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 8,
+            }],
+        )
+        .unwrap();
+        let cursor = c.generate_id().unwrap();
+        c.create_cursor(cursor, pix, pix, 0, 0, 0, 0xffff, 0xffff, 0xffff, 2, 3)
+            .unwrap();
+        c.change_window_attributes(
+            w,
+            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().cursor(cursor),
+        )
+        .unwrap();
+        c.sync().unwrap();
+        let compositor = bed.state.compositor.clone().expect("a compositor");
+        let surface = bed.state.surfaces.create(&compositor, &bed.qh, 0);
+        let cursor_surface = surface.id().protocol_id();
+        bed.state.cursor = Some(CursorImage {
+            surface,
+            buffer: None,
+            hot: (0, 0),
+            scale: 1,
+            image: None,
+            serial: 0,
+            blank: false,
+        });
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().set_cursors.last(),
+            Some(&(900, cursor_surface)),
+            "the X cursor over the alive window"
+        );
+        wl_motion(&mut bed, 1000, (21.0, 20.0));
+        advance(1500);
+        bed.state.ping_tick();
+        bed.settle();
+        assert_eq!(
+            bed.mutter.books().cursor_shapes.last(),
+            Some(&(900, 1)),
+            "not alive: the Default shape"
+        );
+        let sets = bed.mutter.books().set_cursors.len();
+        let shapes = bed.mutter.books().cursor_shapes.len();
+        // motion while dropped sets nothing more (the shape is set once)
+        wl_motion(&mut bed, 1600, (22.0, 20.0));
+        assert_eq!(bed.mutter.books().cursor_shapes.len(), shapes);
+        assert_eq!(bed.mutter.books().set_cursors.len(), sets);
+        // the dialog's ping is answered: the X cursor again, as the enter
+        // Xwayland gets sets it
+        advance(5000);
+        bed.state.ping_tick();
+        let serial = bed.state.windows[&w]
+            .ping
+            .pending
+            .expect("the dialog's ping");
+        pong(&mut bed, serial);
+        assert_eq!(
+            bed.mutter.books().set_cursors.last(),
+            Some(&(900, cursor_surface)),
+            "alive again: wl_pointer.set_cursor with the X cursor"
+        );
+        assert!(bed.mutter.books().set_cursors.len() > sets);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_enter_while_not_alive_is_completed_at_the_pong_raising_the_window_in_x_and_forwarding_motion()
+     {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        // another client's window over it on the X screen
+        let (_other, above) = other_window(&bed, (10, 10, 100, 80));
+        bed.settle();
+        let watch = input_watch(&bed, w);
+        let order = |bed: &Bed| -> Vec<Window> {
+            bed.client
+                .query_tree(bed.root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .children
+                .into_iter()
+                .filter(|c| *c == w || *c == above)
+                .collect()
+        };
+        hung_with_dialog(&mut bed, w, 1500);
+        wl_leave(&mut bed, w, 903);
+        // (the bridge's own request: a client's would be redirected to it)
+        bed.state
+            .x
+            .configure_window(
+                above,
+                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+            )
+            .unwrap();
+        bed.settle();
+        assert_eq!(order(&bed), [w, above]);
+        bed.state.ping_response(w, 0);
+        wl_enter(&mut bed, w, 904, (22.0, 20.0));
+        assert_eq!(order(&bed), [w, above], "no raise while it is not alive");
+        assert!(bed.state.pointer_on.is_none());
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 1700, (23.0, 20.0));
+        pong(&mut bed, 1700);
+        assert_eq!(order(&bed), [above, w], "the pong's enter raises it in X");
+        let _ = input_seen(&bed, &watch, 100);
+        wl_motion(&mut bed, 1800, (30.0, 20.0));
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["motion"],
+            "and the motion reaches it"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_dialogs_pings_open_no_x_connection_and_a_motion_without_a_time_does_nothing() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 0, (21.0, 20.0));
+        assert!(next_client_message(&bed, 100).is_none(), "time 0: no ping");
+        wl_motion(&mut bed, 1000, (22.0, 20.0));
+        let _ = next_client_message(&bed, 1000).expect("the motion's ping");
+        wl_motion(&mut bed, 0, (23.0, 20.0));
+        assert_eq!(bed.state.windows[&w].ping.motions, 1, "time 0: not counted");
+        advance(1500);
+        bed.state.ping_tick();
+        for _ in 0..3 {
+            advance(5000);
+            bed.state.ping_tick();
+            let _ = next_client_message(&bed, 1000).expect("the dialog's ping");
+        }
+        assert_eq!(
+            bed.state.time_connections, 0,
+            "three dialog pings, no X connection"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_force_close_for_no_dialog_of_the_bridges_kills_nothing() {
+        use std::sync::{Arc, Mutex};
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let (victim, w) = other_window(&bed, (10, 10, 100, 80));
+        bed.settle();
+        set_protocols(&bed, w, true);
+        bed.settle();
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let record = killed.clone();
+        bed.state.killer = Box::new(move |pid| {
+            record.lock().unwrap().push(pid);
+            true
+        });
+        // a stale response: no dialog (a pong came first, the extension
+        // restarted, or a new client took the XID)
+        let (_, lines) = crate::logcap::capture(|| bed.state.ping_response(w, 1));
+        bed.settle();
+        assert!(killed.lock().unwrap().is_empty(), "no kill");
+        assert!(
+            victim.get_input_focus().unwrap().reply().is_ok(),
+            "and no XKillClient"
+        );
+        assert!(
+            lines.iter().any(|(_, l)| l.contains("ignored")),
+            "{lines:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn force_quit_kills_the_pid_first_and_falls_back_to_xkillclient_of_exactly_the_victim() {
+        use std::sync::{Arc, Mutex};
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let (_fillers, victim, w) = far_window(&bed, (10, 10, 100, 80));
+        let (second, _w2) = other_window(&bed, (200, 10, 100, 80));
+        bed.settle();
+        set_protocols(&bed, w, true);
+        bed.settle();
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let ok = Arc::new(Mutex::new(true));
+        let (record, answer) = (killed.clone(), ok.clone());
+        bed.state.killer = Box::new(move |pid| {
+            record.lock().unwrap().push(pid);
+            *answer.lock().unwrap()
+        });
+        // the kill succeeds: no XKillClient
+        bed.state.force_quit_with(w, Some(777));
+        bed.settle();
+        assert_eq!(*killed.lock().unwrap(), [777]);
+        assert!(
+            victim.get_input_focus().unwrap().reply().is_ok(),
+            "still connected"
+        );
+        // the kill fails: XKillClient of the victim's connection alone
+        *ok.lock().unwrap() = false;
+        bed.state.force_quit_with(w, Some(778));
+        bed.settle();
+        assert_eq!(*killed.lock().unwrap(), [777, 778]);
+        assert!(disconnected(&victim), "the victim's connection is gone");
+        assert!(
+            second.get_input_focus().unwrap().reply().is_ok(),
+            "another client lives"
+        );
+        assert!(bed.client.get_input_focus().unwrap().reply().is_ok());
+        assert!(
+            bed.state.x.get_input_focus().unwrap().reply().is_ok(),
+            "and the bridge"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn force_quit_through_the_dialog_with_no_pid_disconnects_the_victim() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let (_fillers, victim, w) = far_window(&bed, (10, 10, 100, 80));
+        bed.settle();
+        set_protocols(&bed, w, true);
+        bed.settle();
+        bed.state.killer = Box::new(|_| panic!("no pid: no kill"));
+        hung_with_dialog(&mut bed, w, 1500);
+        // (XRes gives this process's pid for the victim's connection here:
+        // the guard refuses it, and the fallback is the same as no pid)
+        bed.state.ping_response(w, 1);
+        bed.settle();
+        assert!(!bed.state.windows.get(&w).is_some_and(|s| s.ping.dialog));
+        assert!(disconnected(&victim), "XKillClient of the victim");
+        assert!(bed.client.get_input_focus().unwrap().reply().is_ok());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn force_quit_never_kills_pid_1_the_bridge_or_the_engine_nor_disconnects_the_bridges_or_the_agents()
+     {
+        use std::sync::{Arc, Mutex};
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let (victim, w) = other_window(&bed, (10, 10, 100, 80));
+        bed.settle();
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let record = killed.clone();
+        bed.state.killer = Box::new(move |pid| {
+            record.lock().unwrap().push(pid);
+            true
+        });
+        bed.state.engine_pid = || 4242;
+        for pid in [0, 1, std::process::id(), 4242, 0x8000_0000] {
+            bed.state.force_quit_with(w, Some(pid));
+        }
+        assert!(
+            killed.lock().unwrap().is_empty(),
+            "the guard refused them all"
+        );
+        drop(victim);
+        // the bridge's own connection's window: neither killed nor
+        // disconnected
+        let own = bed.state.x.generate_id().unwrap();
+        bed.state
+            .x
+            .create_window(
+                0,
+                own,
+                bed.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.state.force_quit_with(own, None);
+        assert!(
+            bed.state.x.get_input_focus().unwrap().reply().is_ok(),
+            "the bridge lives"
+        );
+        // the agent's connection: the same
+        let _turn = crate::xvfb::AGENT_BASE_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let agent = bed._xvfb.connect();
+        let aw = agent.generate_id().unwrap();
+        agent
+            .create_window(
+                0,
+                aw,
+                bed.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        agent.sync().unwrap();
+        let mut published = crate::xvfb::AgentBase::publish(agent.setup().resource_id_base);
+        bed.state.force_quit_with(aw, None);
+        bed.settle();
+        assert!(
+            agent.get_input_focus().unwrap().reply().is_ok(),
+            "the agent lives"
+        );
+        published.retire();
+        assert!(killed.lock().unwrap().is_empty());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_not_alive_window_gets_no_motion_button_or_wheel_through_the_real_handlers() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 5000);
+        let w = pinged_window(&mut bed);
+        let watch = input_watch(&bed, w);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motions(
+            &mut bed,
+            (0..401u32).map(|i| (1000 + i, (10.0 + f64::from(i % 50), 20.0))),
+        );
+        assert!(!bed.state.windows[&w].ping.alive);
+        let _ = input_seen(&bed, &watch, 150);
+        wl_motion(&mut bed, 1500, (60.0, 40.0));
+        wl_button(&mut bed, 907, 1510, true);
+        wl_button(&mut bed, 908, 1540, false);
+        wl_wheel(&mut bed, 1550);
+        assert_eq!(
+            input_seen(&bed, &watch, 200),
+            Vec::<&str>::new(),
+            "nothing reached it"
+        );
+        assert!(bed.state.buttons_down.is_empty());
+        let serial = bed.state.windows[&w].ping.pending.expect("pending");
+        pong(&mut bed, serial);
+        let _ = input_seen(&bed, &watch, 100);
+        wl_button(&mut bed, 909, 1600, true);
+        wl_button(&mut bed, 910, 1630, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["press"],
+            "alive: the press reaches it"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn keys_are_dropped_only_while_the_dialog_is_shown() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 5000);
+        let w = pinged_window(&mut bed);
+        let watch = input_watch(&bed, w);
+        focus_keyboard(&mut bed, w, 700);
+        bed.state.focus_x(w);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motions(
+            &mut bed,
+            (0..401u32).map(|i| (1000 + i, (10.0 + f64::from(i % 50), 20.0))),
+        );
+        assert!(!bed.state.windows[&w].ping.alive && !bed.state.windows[&w].ping.dialog);
+        let _ = input_seen(&bed, &watch, 100);
+        wl_key(&mut bed, 950, 1500, 30, true);
+        wl_key(&mut bed, 951, 1530, 30, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["key"],
+            "not alive, no dialog: keys reach it"
+        );
+        advance(5000);
+        bed.state.ping_tick();
+        assert!(bed.state.windows[&w].ping.dialog);
+        wl_key(&mut bed, 952, 6500, 30, true);
+        wl_key(&mut bed, 953, 6530, 30, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 200),
+            Vec::<&str>::new(),
+            "the dialog takes them"
+        );
+        bed.state.ping_response(w, 0);
+        wl_key(&mut bed, 954, 6600, 30, true);
+        wl_key(&mut bed, 955, 6630, 30, false);
+        assert_eq!(
+            input_seen(&bed, &watch, 300),
+            ["key"],
+            "after WAIT: keys again"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn net_close_window_0_gives_a_delete_with_time_0_and_no_ping_and_t_both_with_t() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        send_client_message(&bed, w, b"_NET_CLOSE_WINDOW", [0, 2, 0, 0, 0]);
+        bed.settle();
+        let ev = next_client_message(&bed, 1000).expect("the delete");
+        assert_eq!(ev.type_, bed.state.atoms.wm_protocols);
+        assert_eq!(
+            ev.data.as_data32(),
+            [bed.state.atoms.wm_delete_window, 0, 0, 0, 0],
+            "0 stays 0 (R)"
+        );
+        assert!(next_client_message(&bed, 100).is_none(), "time 0: no ping");
+        send_client_message(&bed, w, b"_NET_CLOSE_WINDOW", [5555, 2, 0, 0, 0]);
+        bed.settle();
+        let del = next_client_message(&bed, 1000).expect("the delete");
+        assert_eq!(
+            del.data.as_data32(),
+            [bed.state.atoms.wm_delete_window, 5555, 0, 0, 0]
+        );
+        let ping = next_client_message(&bed, 1000).expect("the ping with that time");
+        assert_eq!(
+            ping.data.as_data32(),
+            [bed.state.atoms.net_wm_ping, 5555, 0, 0, 0]
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn xdg_toplevel_close_sends_the_inputs_x_time_in_the_delete_and_the_ping() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_button(&mut bed, 905, 5000, true);
+        wl_button(&mut bed, 906, 5030, false);
+        let press = next_client_message(&bed, 1000).expect("the press's ping");
+        pong(&mut bed, press.data.as_data32()[1]);
+        let want = bed.state.close_time();
+        assert_ne!(want, 0);
+        let toplevel = match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        // the shell's close (the overview's button, Alt+F4, a dock)
+        bed.mutter.send_event(toplevel, 1, &[]);
+        bed.settle();
+        let del = next_client_message(&bed, 1000).expect("the delete");
+        assert_eq!(
+            del.data.as_data32(),
+            [bed.state.atoms.wm_delete_window, want, 0, 0, 0],
+            "the input's X time, never 0"
+        );
+        let ping = next_client_message(&bed, 1000).expect("the ping with that time");
+        assert_eq!(
+            ping.data.as_data32(),
+            [bed.state.atoms.net_wm_ping, want, 0, 0, 0]
+        );
+        assert_eq!(bed.state.time_connections, 0);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_close_with_no_input_at_all_takes_a_fresh_server_time() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let _w = pinged_window(&mut bed);
+        bed.state.input_time = 0;
+        bed.state.last_input = None;
+        let t = bed.state.close_time();
+        assert_ne!(t, 0);
+        assert_eq!(bed.state.time_connections, 1, "the last fallback only");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_headers_close_button_sends_the_frames_clients_delete_with_time_0_and_no_ping() {
+        // R measured: mutter's frames client sends WM_DELETE_WINDOW itself
+        // with time 0 (frames/meta-frame.c), so no close ping
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        ping_bed(&mut bed, 1500);
+        let w = shown_framed(&mut bed);
+        set_protocols(&bed, w, true);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        let c = s.chrome.as_ref().unwrap();
+        let m = bed.state.decor_metrics();
+        let layout = c.state.layout.clone();
+        let content_w = f64::from(s.width);
+        let close_x = (0..usize::from(s.width))
+            .map(|x| x as f64)
+            .find(|&x| {
+                crate::xvfb::decor::hit_button(&m, content_w, &layout, (x, 23.0))
+                    == Some(crate::xvfb::decor::Button::Close)
+            })
+            .expect("the close button is on the header");
+        assert!(bed.state.header_press(w, 1, 8, (close_x, -23.0)));
+        bed.settle();
+        let del = next_client_message(&bed, 1000).expect("the delete");
+        assert_eq!(
+            del.data.as_data32(),
+            [bed.state.atoms.wm_delete_window, 0, 0, 0, 0]
+        );
+        assert!(next_client_message(&bed, 100).is_none(), "no close ping");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_wm_protocols_change_is_read_again_for_the_next_ping() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = bed.window((10, 10, 100, 80), false, &[]);
+        bed.settle();
+        set_protocols(&bed, w, false);
+        bed.settle();
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 1000, (21.0, 20.0));
+        assert!(next_client_message(&bed, 100).is_none());
+        assert_eq!(bed.state.windows[&w].ping.supported, Some(false));
+        set_protocols(&bed, w, true);
+        bed.settle();
+        wl_motion(&mut bed, 1100, (22.0, 20.0));
+        let ping = next_client_message(&bed, 1000).expect("pinged now");
+        assert_eq!(ping.data.as_data32()[1], 1100);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn check_alive_timeout_0_sends_no_pings_and_a_live_change_is_for_the_next_ping() {
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 0);
+        let w = pinged_window(&mut bed);
+        wl_enter(&mut bed, w, 900, (20.0, 20.0));
+        wl_motion(&mut bed, 800, (21.0, 20.0));
+        assert!(bed.state.windows[&w].ping.pending.is_none());
+        assert!(next_client_message(&bed, 100).is_none());
+        let (tx, rx) = std::sync::mpsc::channel();
+        bed.state.check_alive_rx = Some(rx);
+        tx.send(1500).unwrap();
+        bed.settle();
+        assert_eq!(bed.state.check_alive_ms, 1500, "read live");
+        wl_motion(&mut bed, 801, (22.0, 20.0));
+        assert_eq!(bed.state.windows[&w].ping.pending, Some(801));
+        assert!(next_client_message(&bed, 1000).is_some());
+        // turned off while the ping is pending: as in mutter, that ping keeps
+        // its timeout, and no new one goes out
+        tx.send(0).unwrap();
+        bed.settle();
+        advance(1500);
+        bed.state.ping_tick();
+        assert!(
+            bed.state.windows[&w].ping.dialog,
+            "the pending ping timed out"
+        );
+        advance(5000);
+        bed.state.ping_tick();
+        assert!(
+            next_client_message(&bed, 100).is_none(),
+            "the dialog's ping is off too"
+        );
     }
 }

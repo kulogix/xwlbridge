@@ -15,6 +15,9 @@ use crate::xvfb::wmfacts::{self, Notice, What};
 impl State {
     /// Takes every notice waiting (see [`wmfacts::drain`]).
     pub(super) fn wm_facts(&mut self) {
+        if !self.facts_subscribed {
+            return;
+        }
         for n in wmfacts::drain() {
             match n {
                 Notice::Started => {

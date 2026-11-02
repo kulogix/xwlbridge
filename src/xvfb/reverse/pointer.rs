@@ -66,87 +66,27 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if w == 0 {
                     return; // the cursor surface
                 }
-                // a pointer focus means no drag grab of the bridge's runs
-                let cmds = state.dnd.pointer_entered();
-                state.dnd_apply(cmds);
-                state.pointer_s = Some((sx, sy));
-                state.pointer_on = Some(w);
-                state.pointer_entered = true;
-                crate::vlog!(
-                    "-showwindows: pointer entered {w:#x} {:?} at {sx},{sy} (surface {surface_x},{surface_y})",
-                    surface.data::<Target>().copied()
-                );
-                state.pointer_target = surface
+                let target = surface
                     .data::<Target>()
                     .copied()
                     .or_else(|| surface.data::<Window>().map(|w| Target::Content(*w)));
-                state.enter_serial = serial;
-                scroll_forgets(
-                    &mut state.axis_rest,
-                    &mut state.axis_source,
-                    &mut state.axis_discrete_seen,
+                crate::vlog!(
+                    "-showwindows: pointer entered {w:#x} {target:?} at {sx},{sy} (surface {surface_x},{surface_y})"
                 );
-                if w != state.root {
-                    // the reverse pointer must hit this window, not one
-                    // stacked above it on the X screen; the popups shown stay
-                    // above it. With the window sync too: X's stacking
-                    // follows the desktop's only as fast as D-Bus brings it,
-                    // and the desktop's order also holds windows that are
-                    // not showing (minimised, on another workspace), which
-                    // stay mapped in X. The raise is ours, not the client's
-                    // (`stack_echo`), and the desktop's next order puts X
-                    // back in line.
-                    if let Ok(c) = state.x.configure_window(
-                        w,
-                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                    ) && state.synced_toplevel(w)
-                        && let Some(sync) = state.sync.as_mut()
-                    {
-                        sync.stack_echo.insert(w, c.sequence_number());
-                    }
-                    for p in state.popups.clone() {
-                        if p != w {
-                            let _ = state.x.configure_window(
-                                p,
-                                &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                            );
-                        }
-                    }
+                if state.ping_drops_input(w) {
+                    // P2: mutter gives a window that is not alive no pointer
+                    // focus: where the pointer is waits for it to answer
+                    state.pointer_on = None;
+                    state.pointer_entered = false;
+                    state.pointer_s = Some((sx, sy));
+                    state.pointer_target = target;
+                    state.enter_serial = serial;
+                    state.hang_cursor(serial);
+                    return;
                 }
-                state.motion(w, sx, sy, None);
-                state.update_hover();
-                state.update_edge_cursor();
-                state.update_confine();
-                state.apply_cursor();
+                state.pointer_enter_effects(w, sx, sy, serial, target);
             }
-            wl_pointer::Event::Leave { .. } => {
-                // leaving the window its button went down on is the X
-                // source's drag leaving it: P takes over, and the buttons
-                // stay down for the Wayland drag that starts next
-                if !state.buttons_down.is_empty() && state.held_on.is_some() {
-                    state.dnd_origin_left();
-                }
-                if !state.dnd.leave_keeps_buttons() {
-                    let (release, cmds) = state.dnd.pointer_left();
-                    state.dnd_apply(cmds);
-                    if release {
-                        state.release_buttons();
-                    }
-                }
-                // a header press owns its release even if a compositor grab
-                // (move/resize) moves the pointer off our surfaces first
-                state.clear_header_pressed();
-                state.pointer_on = None;
-                state.pointer_entered = false;
-                state.pointer_target = None;
-                state.edge_cursor = None;
-                state.update_confine();
-                scroll_forgets(
-                    &mut state.axis_rest,
-                    &mut state.axis_source,
-                    &mut state.axis_discrete_seen,
-                );
-            }
+            wl_pointer::Event::Leave { .. } => state.pointer_leave_effects(),
             wl_pointer::Event::Motion {
                 time,
                 surface_x,
@@ -178,6 +118,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     Target::Shadow(_) => return,
                 };
                 state.pointer_s = Some((sx, sy));
+                // P2: mutter pings the window under the pointer whatever its
+                // pointer focus (`core/events.c`); one that is not alive has
+                // none (`pointer_on` is None), so nothing below reaches it
+                state.ping_motion(w, time);
                 // the X source's drag leaves the window its button went down
                 // on: mutter keeps the pointer's focus on that surface while
                 // the button is held (default_get_focus_surface,
@@ -207,8 +151,16 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 time,
                 button,
                 state: WEnum::Value(bs),
-            } if state.pointer_on.is_some() => {
+            } => {
                 let pressed = bs == wl_pointer::ButtonState::Pressed;
+                // P2: a press on a window's content or frame pings it, alive
+                // or not (`meta_window_handle_ungrabbed_event`)
+                if pressed && let Some(w) = state.pointer_window() {
+                    state.ping_press(w, time);
+                }
+                if state.pointer_on.is_none() {
+                    return;
+                }
                 if pressed {
                     state.press_serial = serial;
                     if let Some(w) = state.pointer_on
@@ -296,5 +248,104 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             _ => {}
         }
+    }
+}
+
+impl State {
+    /// The window of the shown surface under the desktop's pointer, also
+    /// while its input is dropped (P2: not alive).
+    fn pointer_window(&self) -> Option<Window> {
+        match self.pointer_target? {
+            Target::Content(w) | Target::Header(w) => Some(w),
+            Target::Shadow(_) => None,
+        }
+    }
+
+    /// `wl_pointer.enter` on shown window `w` at content-local `sx, sy`, or
+    /// the same when `w` is alive again under the pointer (P2: mutter's
+    /// re-picked focus enters it at the current position).
+    pub(super) fn pointer_enter_effects(
+        &mut self,
+        w: Window,
+        sx: f64,
+        sy: f64,
+        serial: u32,
+        target: Option<Target>,
+    ) {
+        // a pointer focus means no drag grab of the bridge's runs
+        let cmds = self.dnd.pointer_entered();
+        self.dnd_apply(cmds);
+        self.pointer_s = Some((sx, sy));
+        self.pointer_on = Some(w);
+        self.pointer_entered = true;
+        self.pointer_target = target;
+        self.enter_serial = serial;
+        scroll_forgets(
+            &mut self.axis_rest,
+            &mut self.axis_source,
+            &mut self.axis_discrete_seen,
+        );
+        if w != self.root {
+            // the reverse pointer must hit this window, not one stacked
+            // above it on the X screen; the popups shown stay above it. With
+            // the window sync too: X's stacking follows the desktop's only as
+            // fast as D-Bus brings it, and the desktop's order also holds
+            // windows that are not showing (minimised, on another workspace),
+            // which stay mapped in X. The raise is ours, not the client's
+            // (`stack_echo`), and the desktop's next order puts X back in
+            // line.
+            if let Ok(c) = self
+                .x
+                .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+                && self.synced_toplevel(w)
+                && let Some(sync) = self.sync.as_mut()
+            {
+                sync.stack_echo.insert(w, c.sequence_number());
+            }
+            for p in self.popups.clone() {
+                if p != w {
+                    let _ = self.x.configure_window(
+                        p,
+                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
+                    );
+                }
+            }
+        }
+        self.motion(w, sx, sy, None);
+        self.update_hover();
+        self.update_edge_cursor();
+        self.update_confine();
+        self.apply_cursor();
+    }
+
+    /// `wl_pointer.leave`, or the same when the window under the pointer
+    /// stops being alive (P2: mutter takes the pointer focus off it).
+    pub(super) fn pointer_leave_effects(&mut self) {
+        // leaving the window its button went down on is the X source's drag
+        // leaving it: P takes over, and the buttons stay down for the
+        // Wayland drag that starts next
+        if !self.buttons_down.is_empty() && self.held_on.is_some() {
+            self.dnd_origin_left();
+        }
+        if !self.dnd.leave_keeps_buttons() {
+            let (release, cmds) = self.dnd.pointer_left();
+            self.dnd_apply(cmds);
+            if release {
+                self.release_buttons();
+            }
+        }
+        // a header press owns its release even if a compositor grab
+        // (move/resize) moves the pointer off our surfaces first
+        self.clear_header_pressed();
+        self.pointer_on = None;
+        self.pointer_entered = false;
+        self.pointer_target = None;
+        self.edge_cursor = None;
+        self.update_confine();
+        scroll_forgets(
+            &mut self.axis_rest,
+            &mut self.axis_source,
+            &mut self.axis_discrete_seen,
+        );
     }
 }
