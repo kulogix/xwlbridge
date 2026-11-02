@@ -115,7 +115,7 @@ use super::tray::tokens as tray_tokens;
 use super::winsync::{self, Due, Rect, Request};
 use super::wmstate;
 use super::{AnyError, Auth};
-use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, MOTION_NOTIFY};
+use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
 use crate::util::wire;
 
 // Parts of this module that most changes touch, in files of their own:
@@ -3570,6 +3570,28 @@ struct State {
     keys_held: coreroute::Held,
     /// The core keyboard as the route for another client's grab of it (`coreroute`).
     core_route: coreroute::CoreRoute,
+    /// The number of Wayland dispatches worked so far (`-verbose`): the
+    /// measurement's event order is per dispatch.
+    dispatch_count: u64,
+    /// A `-verbose` line of the current dispatch named its number
+    /// ([`State::dispatch_tag`]): only then is the dispatch's end logged, so
+    /// the main loop's turns that dispatch nothing (its timers) log nothing.
+    dispatch_tagged: std::cell::Cell<bool>,
+    /// The X keys the bridge pressed to mirror GNOME's drag action, with the
+    /// modifier each stands for (release uses the keycode actually pressed).
+    injected_keys: Vec<(super::dnd::Modifier, u8)>,
+    /// The reverse keyboard's cached XKB modifier map (keycode, real
+    /// modifiers), refreshed when the keymap changes: a key or button event
+    /// must not cost a synchronous XKB round trip.
+    modmap: Vec<(u8, u8)>,
+    /// A `wl_keyboard.leave` of the bridge's own drag, deferred until the
+    /// drag-ending enter (or the end of the dispatch).
+    dnd_deferred_leave: Option<Window>,
+    /// A keyboard enter on a shown window carrying KEY_ESC in this dispatch.
+    dnd_escape: bool,
+    /// The release of that Escape came in the same dispatch after the enter:
+    /// the bridge's KeyEscape must press and release at once.
+    dnd_escape_release: bool,
     buttons_down: Vec<u8>,
     /// Released buffers to repaint into: (window, buffer index).
     released: Vec<(Window, usize)>,
@@ -4006,7 +4028,7 @@ fn new_state(
 
     // XKB on our connection, for the desktop's keymap on the reverse keyboards
     let keymaps = keymap::Keymaps::new(&x, xauthority);
-    Ok(State {
+    let mut state = State {
         x,
         root,
         screen: (sw, sh),
@@ -4090,6 +4112,13 @@ fn new_state(
         cursor: None,
         keys_held: coreroute::Held::default(),
         core_route: coreroute::CoreRoute::default(),
+        dispatch_count: 0,
+        dispatch_tagged: std::cell::Cell::new(false),
+        injected_keys: Vec::new(),
+        modmap: Vec::new(),
+        dnd_deferred_leave: None,
+        dnd_escape: false,
+        dnd_escape_release: false,
         buttons_down: Vec::new(),
         released: Vec::new(),
         frame_done: Vec::new(),
@@ -4186,7 +4215,9 @@ fn new_state(
         qh,
         wl_display,
         showings: 0,
-    })
+    };
+    state.refresh_modmap();
+    Ok(state)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7706,6 +7737,7 @@ impl State {
                 };
                 let owner = (e.owner != x11rb::NONE).then_some(e.owner);
                 let held = self.dnd_held();
+                self.dnd_sync_modifiers();
                 let cmds = self.dnd.selection_owner(owner, held);
                 self.dnd_apply(cmds);
             }
@@ -7715,6 +7747,9 @@ impl State {
                 }
             }
             Event::XfixesCursorNotify(_) => self.update_cursor(),
+            // a core keymap change (SetModifierMapping and the like): the DnD
+            // mirror's cached modifier map follows it
+            Event::MappingNotify(_) => self.refresh_modmap(),
             Event::Error(e) => {
                 #[cfg(test)]
                 self.x_errors.push(format!("{e:?}"));
@@ -7724,8 +7759,37 @@ impl State {
         }
     }
 
+    /// The current dispatch's number, for a `-verbose` line about one of its
+    /// events: the dispatch's end is then logged too.
+    fn dispatch_tag(&self) -> u64 {
+        self.dispatch_tagged.set(true);
+        self.dispatch_count
+    }
+
     /// Work the Wayland handlers queued.
     fn after_dispatch(&mut self, qh: &QueueHandle<State>) {
+        self.dispatch_count += 1;
+        if self.dispatch_tagged.replace(false) {
+            crate::vlog!("-showwindows: dispatch {} end", self.dispatch_count);
+        }
+        // the X commands of a cancel wait for the dispatch's end, where a
+        // cancelling Escape (the keyboard enter at the drag's end) can go
+        // before the X buttons are released
+        let escape = std::mem::take(&mut self.dnd_escape);
+        if self.dnd_deferred_leave.is_some() && !self.dnd.holds_buttons() {
+            self.apply_deferred_leave();
+        }
+        let cmds = self.dnd.dispatch_done(monotonic_millis(), escape);
+        self.dnd_apply(cmds);
+        if !self.dnd.holds_buttons() {
+            let cmds = self.dnd.release_injected();
+            self.dnd_apply(cmds);
+        }
+        if self.dnd_deferred_leave.is_some() && !self.dnd.holds_buttons() {
+            self.apply_deferred_leave();
+        }
+        // only a KeyEscape sent by the dispatch just finished may use it
+        self.dnd_escape_release = false;
         self.poll_settings();
         self.poll_grab_rules();
         self.refresh_keyboard_grabs();
@@ -10133,6 +10197,17 @@ impl State {
         }
     }
 
+    /// The content-local logical point `p` lies outside `w`'s X window: the
+    /// X pointer that follows it has left the window (an X source's drag
+    /// then talks XDND to whatever is under it in X).
+    fn outside_window(&self, w: Window, p: (f64, f64)) -> bool {
+        let Some(s) = self.windows.get(&w) else {
+            return false;
+        };
+        let (cw, ch) = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
+        p.0 < 0.0 || p.1 < 0.0 || p.0 >= f64::from(cw) || p.1 >= f64::from(ch)
+    }
+
     /// Whether a press at the pointer's content-local logical position lies
     /// in the window's input region. A framed window's own band (header and
     /// resize margins) always takes the press; a hole in the client's input
@@ -10204,6 +10279,7 @@ impl State {
                 self.end_move();
             }
         }
+        self.dnd_sync_modifiers();
         if was_held == self.buttons_down.is_empty() {
             // the window the press went on, also when the release comes
             // over another one
@@ -10326,6 +10402,7 @@ impl State {
                 .unwrap_or(coreroute::Device::Reverse)
         };
         self.type_key(kc, pressed, to);
+        self.dnd_sync_modifiers();
     }
 
     /// The keyboard went to another window (the person clicked it): close the
@@ -10360,10 +10437,133 @@ impl State {
 
     /// Releases every desktop key held, each on the keyboard its press went to.
     fn release_keys(&mut self) {
+        self.injected_keys.clear();
         for (kc, to) in self.keys_held.take() {
             self.type_key(kc, false, to);
         }
         // (as `key`: the releases leave at once)
+        let _ = self.x.flush();
+    }
+
+    /// Refreshes the reverse keyboard's cached modifier map. Everything that
+    /// needs it then reads the cache, no round trip. The cache follows the
+    /// bridge's own keymap loads (startup, `desktop_keymap`, which puts the
+    /// desktop's keymap on the reverse keyboard and every keyboard attached
+    /// to it, so a slave switch changes nothing) and core MappingNotify; the
+    /// bridge selects no XKB events.
+    fn refresh_modmap(&mut self) {
+        self.modmap = kbdstate::modifier_map(&self.x, self.devs.keyboard).unwrap_or_default();
+    }
+
+    /// The drag-ending enter's keys: the keys X holds that the compositor no
+    /// longer reports (let go during the drag) go up.
+    fn release_keys_not_in(&mut self, keys: &[u32]) {
+        let held: Vec<u8> = keys
+            .iter()
+            .filter_map(|k| k.checked_add(8).and_then(|k| u8::try_from(k).ok()))
+            .collect();
+        // each on the keyboard its press went to (`coreroute`)
+        for (kc, to) in self.keys_held.take_if(|kc, _| !held.contains(&kc)) {
+            self.type_key(kc, false, to);
+        }
+    }
+
+    /// The deferred `wl_keyboard.leave` of the bridge's own drag, applied as
+    /// the old leave arm did (the drag ended without an enter).
+    fn apply_deferred_leave(&mut self) {
+        if self.dnd_deferred_leave.take().is_none() {
+            return;
+        }
+        // the machine's injected modifiers go first, so each is released
+        // exactly once: `release_injected` removes them from keys_held, then
+        // `release_keys` releases only what is left
+        let cmds = self.dnd.release_injected();
+        self.dnd_apply(cmds);
+        self.release_keys();
+        self.kbd_state.clear_held();
+        // (mutter tells the next client its own modifiers)
+        self.core_route.desktop_depressed(0);
+        let had = self.keyboard_on;
+        if let Some(w) = had
+            && self.windows.get(&w).is_some_and(|s| s.present.is_some())
+        {
+            let _ = self.x.delete_property(w, self.atoms.emulated_mode);
+        }
+        self.focus_left = had.map(|w| (w, Instant::now()));
+        self.keyboard_away = true;
+        on_keyboard_leave(&mut self.keyboard_left, &mut self.keyboard_on);
+        self.dismiss_menus();
+    }
+
+    /// Tells the DnD machine the modifiers the reverse keyboard holds (X
+    /// modifier mask bits, the bridge's injected ones and the keys typed on
+    /// the core keyboard for another client's grab left out) and button 2,
+    /// so an X target over X sees GNOME's action as on its own Xwayland. The
+    /// modifier map is cached, so this costs no X round trip: it runs at every
+    /// key and button event and at the XdndSelection notify that arms a drag,
+    /// whatever the machine's phase (the keys and the button held before the
+    /// arm are the ones mutter's drag starts from, :816).
+    fn dnd_sync_modifiers(&mut self) {
+        let keys: Vec<u32> = self
+            .keys_held
+            .keys_on(coreroute::Device::Reverse)
+            .filter(|kc| !self.injected_keys.iter().any(|(_, k)| k == kc))
+            .map(|kc| u32::from(kc.saturating_sub(8)))
+            .collect();
+        let mask = kbdstate::latch_mask(&keys, &self.modmap);
+        let button2 = self.buttons_down.contains(&2);
+        let cmds = self.dnd.held(mask, button2);
+        self.dnd_apply(cmds);
+    }
+
+    /// The real X modifier bit a mirrored modifier stands for.
+    fn modifier_mask(which: super::dnd::Modifier) -> (u8, u8) {
+        use super::dnd::Modifier;
+        match which {
+            Modifier::Shift => (1, 42),
+            Modifier::Control => (4, 29),
+            Modifier::Alt => (8, 56),
+        }
+    }
+
+    /// XTest-presses or releases a modifier the DnD machine mirrors, on the
+    /// first key of the reverse keyboard's cached modifier map (or the evdev
+    /// fallback). A release takes every key the reverse keyboard holds that
+    /// carries the real modifier with it, physical or injected, each on its
+    /// own keycode.
+    fn dnd_modifier(&mut self, which: super::dnd::Modifier, down: bool) {
+        let (mask, fallback) = Self::modifier_mask(which);
+        let fallback = fallback + 8;
+        if down {
+            let kc = kbdstate::modifier_keycode_in(&self.modmap, mask).unwrap_or(fallback);
+            if !self.keys_held.contains(kc) {
+                self.keys_held.press(kc, coreroute::Device::Reverse);
+            }
+            if !self.injected_keys.iter().any(|(_, k)| *k == kc) {
+                self.injected_keys.push((which, kc));
+            }
+            let _ = xtest::fake_input(&self.x, KEY_PRESS, kc, 0, self.root, 0, 0, 0);
+        } else {
+            // every key the reverse keyboard holds for this modifier goes
+            // up, physical or injected, once each
+            let modmap = &self.modmap;
+            let real = |kc: u8| {
+                kc.checked_sub(8).is_some_and(|evdev| {
+                    kbdstate::latch_mask(&[u32::from(evdev)], modmap) & mask != 0
+                })
+            };
+            let gone = self
+                .keys_held
+                .take_if(|kc, to| to == coreroute::Device::Reverse && real(kc));
+            for &(kc, _) in &gone {
+                let _ = xtest::fake_input(&self.x, KEY_RELEASE, kc, 0, self.root, 0, 0, 0);
+            }
+            self.injected_keys.retain(|(w, _)| *w != which);
+            if !gone.is_empty() {
+                let _ = self.x.flush();
+            }
+            return;
+        }
         let _ = self.x.flush();
     }
 
@@ -12364,11 +12564,19 @@ impl State {
     /// With window state synced, the root's `_NET_ACTIVE_WINDOW` is the
     /// shown toplevel with the desktop's keyboard (None while it is
     /// elsewhere), as EWMH asks of a window manager that announces it.
+    /// (`-verbose` names the caller: the drag-and-drop measurement compares
+    /// the writes with GNOME's own Xwayland's.)
+    #[track_caller]
     fn set_active(&self, w: Option<Window>) {
         if !self.wm_announced || !(self.state_synced() || self.activation_bound()) {
             return;
         }
         let w = w.filter(|w| self.is_toplevel(*w)).unwrap_or(x11rb::NONE);
+        crate::vlog!(
+            "-showwindows: dispatch {} _NET_ACTIVE_WINDOW {w:#x} (from {})",
+            self.dispatch_tag(),
+            std::panic::Location::caller()
+        );
         let _ = self.x.change_property32(
             PropMode::REPLACE,
             self.root,
@@ -14686,6 +14894,26 @@ impl State {
                         let _ = self.x.flush();
                     }
                 }
+                Cmd::Modifier { which, down } => self.dnd_modifier(which, down),
+                Cmd::KeyEscape => {
+                    // X keycode 9 (evdev 1 + 8): the X source sees the key
+                    // mutter's drag grab swallowed, so it cancels itself
+                    let kc = 9u8;
+                    let release = std::mem::take(&mut self.dnd_escape_release);
+                    if !self.keys_held.contains(kc) {
+                        let _ = xtest::fake_input(&self.x, KEY_PRESS, kc, 0, self.root, 0, 0, 0);
+                        if !release {
+                            self.keys_held.press(kc, coreroute::Device::Reverse);
+                        }
+                    }
+                    if release {
+                        // its release came in the same dispatch, after the
+                        // enter: press and release at once, or Escape would
+                        // stay down and autorepeat
+                        let _ = xtest::fake_input(&self.x, KEY_RELEASE, kc, 0, self.root, 0, 0, 0);
+                    }
+                    let _ = self.x.flush();
+                }
                 Cmd::ReleaseButtons => self.release_buttons(),
             }
         }
@@ -15039,6 +15267,9 @@ impl State {
     fn dnd_tick(&mut self) {
         let cmds = self.dnd.tick(monotonic_millis());
         self.dnd_apply(cmds);
+        if self.dnd_deferred_leave.is_some() && !self.dnd.holds_buttons() {
+            self.apply_deferred_leave();
+        }
         self.xsel_deadline(Instant::now());
     }
 
@@ -15077,11 +15308,27 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
                 id,
             } => {
                 let offer = id.map(|o| super::dnd::OfferId(o.id().protocol_id()));
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_device enter (serial {serial}) offer {offer:?}",
+                    state.dispatch_tag()
+                );
                 state.dnd_enter(serial, &surface, x, y, offer);
             }
-            wl_data_device::Event::Leave => state.dnd_leave(),
+            wl_data_device::Event::Leave => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_device leave",
+                    state.dispatch_tag()
+                );
+                state.dnd_leave()
+            }
             wl_data_device::Event::Motion { time, x, y } => state.dnd_motion(x, y, time),
-            wl_data_device::Event::Drop => state.dnd_drop(),
+            wl_data_device::Event::Drop => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_device drop",
+                    state.dispatch_tag()
+                );
+                state.dnd_drop()
+            }
             wl_data_device::Event::Selection { id } => {
                 // the Xwayland clipboard relay owns the clipboard: selection
                 // offers are destroyed at once (CLP-5 may fall back to them)
@@ -15114,6 +15361,12 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for State {
                 state.dnd.offer_source_actions(id, source_actions.into())
             }
             wl_data_offer::Event::Action { dnd_action } => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_offer {:?} action {:?}",
+                    state.dispatch_tag(),
+                    id,
+                    dnd_action
+                );
                 let cmds = state
                     .dnd
                     .offer_action(id, dnd_action.into(), monotonic_millis());
@@ -15143,6 +15396,10 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         };
         match event {
             wl_data_source::Event::Target { mime_type } => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_source target {mime_type:?}",
+                    state.dispatch_tag()
+                );
                 let cmds = state.dnd.source_target(id, mime_type.as_deref());
                 state.dnd_apply(cmds);
             }
@@ -15156,18 +15413,35 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
                 state.dnd_apply(cmds);
             }
             wl_data_source::Event::Cancelled => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_source cancelled",
+                    state.dispatch_tag()
+                );
                 let cmds = state.dnd.source_cancelled(id, monotonic_millis());
                 state.dnd_apply(cmds);
             }
             wl_data_source::Event::DndDropPerformed => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_source dnd_drop_performed",
+                    state.dispatch_tag()
+                );
                 let cmds = state.dnd.source_drop_performed(id, monotonic_millis());
                 state.dnd_apply(cmds);
             }
             wl_data_source::Event::DndFinished => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_source dnd_finished",
+                    state.dispatch_tag()
+                );
                 let cmds = state.dnd.source_finished(id, monotonic_millis());
                 state.dnd_apply(cmds);
             }
             wl_data_source::Event::Action { dnd_action } => {
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_data_source action {:?}",
+                    state.dispatch_tag(),
+                    dnd_action
+                );
                 let cmds = state.dnd.source_action(id, dnd_action.into());
                 state.dnd_apply(cmds);
             }

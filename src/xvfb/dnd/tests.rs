@@ -622,11 +622,11 @@ fn a_cancel_ends_the_x_drag_through_xdnd() {
         dnd.source_action(SRC, COPY);
         assert_eq!(
             dnd.source_cancelled(SRC, 10),
-            vec![
-                Cmd::DestroySource { source: SRC },
-                status(false, XAction::None),
-                Cmd::ReleaseButtons
-            ]
+            vec![Cmd::DestroySource { source: SRC }]
+        );
+        assert_eq!(
+            dnd.dispatch_done(10, false),
+            vec![status(false, XAction::None), Cmd::ReleaseButtons]
         );
         let cmds = if drops {
             dnd.p_drop(XS, 11)
@@ -789,9 +789,11 @@ fn a_cancel_over_a_shown_window_moves_the_x_source_to_the_proxy_first() {
             vec![
                 Cmd::DestroySource { source: SRC },
                 Cmd::DestroyOffer { offer: own },
-                Cmd::MapProxy,
-                Cmd::NudgePointer
             ]
+        );
+        assert_eq!(
+            dnd.dispatch_done(100, false),
+            vec![Cmd::MapProxy, Cmd::NudgePointer]
         );
         assert!(dnd.holds_buttons());
         let cmds = if answered {
@@ -1090,7 +1092,12 @@ fn the_origin_window_going_away_starts_nothing_and_cancels_a_drag() {
             Cmd::DestroySource { source: SRC },
             status(false, XAction::None),
             Cmd::ReleaseButtons
-        ]
+        ],
+        "the X commands go at once, on the X event, not at the next dispatch"
+    );
+    assert!(
+        dnd.dispatch_done(2, false).is_empty(),
+        "nothing left to defer"
     );
     assert!(!dnd.holds_buttons());
     assert_eq!(dnd.p_leave(XS, 3), vec![Cmd::UnmapProxy]);
@@ -1687,6 +1694,699 @@ fn the_x_source_taking_its_selection_again_during_its_drag_changes_nothing() {
     assert!(dnd.holds_buttons() && dnd.parks_pointer());
 }
 
+/// The bridge's own offer over a shown X window; the X target answers the
+/// X source itself, so GNOME's action is mirrored into X.
+#[test]
+fn the_bridge_mirrors_gnomes_drag_action_into_x() {
+    let own = OfferId(0xff00_0003);
+    let setup = |record| {
+        let mut dnd = Dnd::new(D, record);
+        started(&mut dnd);
+        offered(&mut dnd, own, &[URIS], ALL);
+        enter(&mut dnd, own, Some(W2), 5);
+        dnd
+    };
+    // no RECORD: the base is a copy; GNOME's copy agrees
+    let mut dnd = setup(false);
+    assert!(dnd.offer_action(own, COPY, 6).is_empty());
+    // GNOME's user action is move (Shift pressed mid-drag): the X target
+    // must see the Shift, so it answers move as on R
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 7),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: true
+        }]
+    );
+    assert_eq!(dnd.injected(), 1);
+    // the same action again does not press it twice
+    assert!(dnd.offer_action(own, MOVE, 8).is_empty());
+    // Shift let go: GNOME falls back to its base (copy), the injected key goes
+    assert_eq!(
+        dnd.offer_action(own, COPY, 9),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.injected(), 0);
+    // Ctrl mid-drag chooses the base anyway: nothing to mirror
+    assert!(dnd.offer_action(own, COPY, 10).is_empty());
+    // Alt mid-drag: GNOME asks, the X target sees Alt
+    assert_eq!(
+        dnd.offer_action(own, ASK, 11),
+        vec![Cmd::Modifier {
+            which: Modifier::Alt,
+            down: true
+        }]
+    );
+    // a physical Ctrl: U(S) is copy, GNOME's copy agrees
+    assert_eq!(dnd.held(4, false), Vec::new());
+    assert!(dnd.offer_action(own, COPY, 12).is_empty());
+    // a physical Shift wins over the injected Alt: U(S) is move
+    assert_eq!(dnd.held(1, false), Vec::new());
+    assert!(dnd.offer_action(own, MOVE, 13).is_empty());
+    // button 2 held is ask
+    assert_eq!(dnd.held(0, true), Vec::new());
+    assert!(dnd.offer_action(own, ASK, 14).is_empty());
+    assert_eq!(
+        dnd.release_injected(),
+        vec![Cmd::Modifier {
+            which: Modifier::Alt,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// The minimal key sequence: move presses Shift, copy releases it and
+/// presses Control, ask releases both and presses Alt, none releases all.
+#[test]
+fn the_mirror_changes_the_modifiers_minimally() {
+    let own = OfferId(0xff00_0003);
+    let modifier = |which, down| Cmd::Modifier { which, down };
+    // the production base is a copy: GNOME's copy means no user action
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 1),
+        vec![modifier(Modifier::Shift, true)]
+    );
+    assert_eq!(
+        dnd.offer_action(own, COPY, 2),
+        vec![modifier(Modifier::Shift, false)],
+        "copy is the base: the user action is none"
+    );
+    // with RECORD the target prefers move: copy is no longer the base, so
+    // GNOME's copy becomes a user action the X target must see
+    let mut dnd = Dnd::new(D, true);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    dnd.observed_status(W2, XS, true, XAction::Move);
+    assert_eq!(
+        dnd.offer_action(own, COPY, 1),
+        vec![modifier(Modifier::Control, true)]
+    );
+    // move is the base again: none, Control goes
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 2),
+        vec![modifier(Modifier::Control, false)]
+    );
+    // ask: Alt goes down
+    assert_eq!(
+        dnd.offer_action(own, ASK, 3),
+        vec![modifier(Modifier::Alt, true)]
+    );
+    // copy: Shift is not down, Control goes down (Alt stays: Control wins)
+    assert_eq!(
+        dnd.offer_action(own, COPY, 4),
+        vec![modifier(Modifier::Control, true)]
+    );
+    // move (the base): pressing Shift (one change) explains it as well as
+    // releasing Control and Alt (two): the fewest changes win (fb2)
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 5),
+        vec![modifier(Modifier::Shift, true)]
+    );
+    assert_eq!(dnd.injected(), 1 | 4 | 8);
+    // move again: consistent, nothing
+    assert!(dnd.offer_action(own, MOVE, 6).is_empty());
+    assert_eq!(dnd.release_injected().len(), 3);
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// With RECORD the mirrored target status is the base while the user action
+/// is none, and it freezes once a modifier is mirrored.
+#[test]
+fn with_record_the_mirrored_base_freezes_while_the_user_action_runs() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, true);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    // the target prefers move: that becomes the base
+    dnd.observed_status(W2, XS, true, XAction::Move);
+    assert!(dnd.offer_action(own, MOVE, 6).is_empty());
+    // GNOME asks (Alt mid-drag): U' = ask, Alt goes down
+    assert_eq!(
+        dnd.offer_action(own, ASK, 7),
+        vec![Cmd::Modifier {
+            which: Modifier::Alt,
+            down: true
+        }]
+    );
+    // the target now prefers copy, but the base is frozen (U(S) is ask)
+    dnd.observed_status(W2, XS, true, XAction::Copy);
+    // GNOME's action is move (= the old base): U' = none, Alt goes up
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 8),
+        vec![Cmd::Modifier {
+            which: Modifier::Alt,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// B4: a physical modifier the user lets go is released in X too: the mirror
+/// only sent releases for its own injected keys before.
+#[test]
+fn the_mirror_releases_physical_modifiers() {
+    let own = OfferId(0xff00_0003);
+    let modifier = |which, down| Cmd::Modifier { which, down };
+    let setup = || {
+        let mut dnd = Dnd::new(D, false);
+        started(&mut dnd);
+        offered(&mut dnd, own, &[URIS], ALL);
+        enter(&mut dnd, own, Some(W2), 5);
+        dnd
+    };
+    // physical Shift, GNOME's copy (= the base): the Shift goes up
+    let mut dnd = setup();
+    dnd.held(1, false);
+    assert_eq!(
+        dnd.offer_action(own, COPY, 1),
+        vec![modifier(Modifier::Shift, false)]
+    );
+    assert_eq!(dnd.injected(), 0);
+    // physical Alt, GNOME's copy: Control explains it with the user's Alt
+    // still held (Control wins over Alt), as releasing Alt does; a key the
+    // user may still hold is not released then (fb2's tie rule)
+    let mut dnd = setup();
+    dnd.held(8, false);
+    assert_eq!(
+        dnd.offer_action(own, COPY, 1),
+        vec![modifier(Modifier::Control, true)]
+    );
+    assert_eq!(dnd.injected(), 4);
+    // physical Control, GNOME's move: Shift is injected, Control stays
+    let mut dnd = setup();
+    dnd.held(4, false);
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 1),
+        vec![modifier(Modifier::Shift, true)]
+    );
+    assert_eq!(dnd.injected(), 1);
+}
+
+/// The mirror's oracle, written from mutter 50.1 and not from the machine:
+/// data_source_update_user_dnd_action (meta-wayland-data-device.c:426) over
+/// the X modifier bits (Shift 1, Control 4, Mod1 8) and button 2.
+fn oracle_user(mods: u8, button2: bool) -> u32 {
+    if mods & 1 != 0 {
+        MOVE
+    } else if mods & 4 != 0 {
+        COPY
+    } else if mods & 8 != 0 || button2 {
+        ASK
+    } else {
+        NONE
+    }
+}
+
+/// data_offer_choose_action (meta-wayland-data-offer.c:270-297) before the
+/// drop, `available` the source's actions & the offer's: none available,
+/// none; the user action if available; the offer's preferred if available;
+/// else the lowest available bit.
+fn oracle_choose(user: u32, available: u32, preferred: u32) -> u32 {
+    if available == NONE {
+        return NONE;
+    }
+    if user & available != 0 {
+        return user;
+    }
+    if preferred & available != 0 {
+        return preferred;
+    }
+    1 << available.trailing_zeros()
+}
+
+/// The eight subsets of the mirrored bits.
+fn modifier_subsets() -> Vec<u8> {
+    (0..8u8)
+        .map(|s| (s & 1) | ((s & 2) << 1) | ((s & 4) << 1))
+        .collect()
+}
+
+/// Applies the machine's modifier commands to the physical bits `p` and
+/// the injected bits `i` as the State does: a release takes every key of the
+/// modifier, a press is an injected key. A press of a bit already down, a
+/// release of one that is up, a release after a press, or another command
+/// is an error.
+fn apply_modifiers(cmds: &[Cmd], p: &mut u8, i: &mut u8) -> Result<(), String> {
+    let mut pressed = false;
+    for c in cmds {
+        let Cmd::Modifier { which, down } = c else {
+            return Err(format!("not a modifier change: {c:?}"));
+        };
+        let bit = match which {
+            Modifier::Shift => 1,
+            Modifier::Control => 4,
+            Modifier::Alt => 8,
+        };
+        if *down {
+            if (*p | *i) & bit != 0 {
+                return Err(format!("{which:?} pressed while down"));
+            }
+            *i |= bit;
+            pressed = true;
+        } else {
+            if (*p | *i) & bit == 0 {
+                return Err(format!("{which:?} released while up"));
+            }
+            if pressed {
+                return Err(format!("{which:?} released after a press"));
+            }
+            *p &= !bit;
+            *i &= !bit;
+        }
+    }
+    Ok(())
+}
+
+const SETUP_OFFER: OfferId = OfferId(0xff00_0010);
+const CELL_OFFER: OfferId = OfferId(0xff00_0011);
+
+/// The (physical, injected, button 2) states the machine reaches through its
+/// own API from a drag over a shown window whose offer has every action and
+/// copy preferred: `held` sets the physical keys and button 2, the own
+/// offer's `action` makes the injected ones. Breadth first, each state with
+/// the first machine that reached it.
+fn mirror_states(record: bool) -> Vec<(u8, u8, bool, Dnd)> {
+    let mut dnd = Dnd::new(D, record);
+    started(&mut dnd);
+    offered(&mut dnd, SETUP_OFFER, &[URIS], ALL);
+    enter(&mut dnd, SETUP_OFFER, Some(W2), 5);
+    if record {
+        dnd.observed_status(W2, XS, true, XAction::Copy);
+    }
+    let subsets = modifier_subsets();
+    let mut seen = vec![(0u8, 0u8, false, dnd)];
+    let mut next = 0;
+    while next < seen.len() {
+        let (p, i, b2, dnd) = seen[next].clone();
+        next += 1;
+        let mut moves = Vec::new();
+        for &np in subsets.iter().filter(|&&np| np & i == 0) {
+            for nb2 in [false, true] {
+                let mut m = dnd.clone();
+                assert!(m.held(np, nb2).is_empty());
+                moves.push((np, i, nb2, m));
+            }
+        }
+        for a in [COPY, MOVE, ASK] {
+            let mut m = dnd.clone();
+            let cmds = m.offer_action(SETUP_OFFER, a, 6);
+            let (mut np, mut ni) = (p, i);
+            apply_modifiers(&cmds, &mut np, &mut ni).unwrap();
+            assert_eq!(m.injected(), ni, "{cmds:?}");
+            moves.push((np, ni, b2, m));
+        }
+        for (np, ni, nb2, m) in moves {
+            if !seen.iter().any(|s| (s.0, s.1, s.2) == (np, ni, nb2)) {
+                seen.push((np, ni, nb2, m));
+            }
+        }
+    }
+    seen
+}
+
+/// fb2's property over every state of the mirror, against the oracle above:
+/// every disjoint (physical P, injected I) pair, button 2 up and down, the
+/// offer's available actions V and preferred, every action GNOME can choose,
+/// both RECORD modes. (1) a consistent action changes nothing; (2) otherwise
+/// the new modifiers explain GNOME's action; (3) in the fewest changed bits,
+/// counted by brute force here; (3b) releasing the fewest physical keys over
+/// every state that explains it (a key the user may still hold goes up only
+/// when the action cannot be explained with it held); (4) no physical key is
+/// pressed; (5) the same action again changes nothing.
+#[test]
+fn the_mirror_follows_gnomes_choice_minimally_in_every_state() {
+    let subsets = modifier_subsets();
+    let mut checked = 0;
+    let mut unreachable = 0;
+    for record in [false, true] {
+        let states = mirror_states(record);
+        let mut pairs: Vec<(u8, u8)> = states.iter().map(|s| (s.0, s.1)).collect();
+        pairs.sort_unstable();
+        pairs.dedup();
+        assert_eq!(pairs.len(), 27, "record {record}: every disjoint pair");
+        for &(p, i) in &pairs {
+            let reached = &states.iter().find(|s| (s.0, s.1) == (p, i)).unwrap().3;
+            for v in [COPY, MOVE, COPY | MOVE, COPY | ASK, COPY | MOVE | ASK] {
+                for pref in [COPY, NONE] {
+                    // a fresh own offer with V and pref: without RECORD the
+                    // enter sets copy if it can; with RECORD a status sets
+                    // its action if V has it (with no modifier, else the
+                    // frozen copy)
+                    let mut dnd = reached.clone();
+                    dnd.leave();
+                    offered(&mut dnd, CELL_OFFER, &[URIS], v);
+                    let mut made = enter(&mut dnd, CELL_OFFER, Some(W2), 7);
+                    if record {
+                        assert!(dnd.held(0, false).is_empty());
+                        let st = if pref == COPY {
+                            Some(XAction::Copy)
+                        } else if v & MOVE == 0 {
+                            Some(XAction::Move)
+                        } else if v & ASK == 0 {
+                            Some(XAction::Ask)
+                        } else {
+                            None
+                        };
+                        if let Some(st) = st {
+                            made.extend(dnd.observed_status(W2, XS, true, st));
+                        }
+                    }
+                    let made = made.iter().rev().find_map(|c| match c {
+                        Cmd::SetActions {
+                            offer,
+                            actions,
+                            preferred,
+                        } if *offer == CELL_OFFER => Some((*actions, *preferred)),
+                        _ => None,
+                    });
+                    let copy_if = if v & COPY != 0 { COPY } else { NONE };
+                    let reachable = if record && i == 0 {
+                        (pref == COPY && v & COPY != 0)
+                            || (pref == NONE && (v & MOVE == 0 || v & ASK == 0))
+                    } else {
+                        pref == copy_if
+                    };
+                    assert_eq!(
+                        made == Some((v, pref)),
+                        reachable,
+                        "record {record} P {p:#x} I {i:#x} V {v:#x} pref {pref:#x}: {made:?}"
+                    );
+                    if !reachable {
+                        unreachable += 1;
+                        continue;
+                    }
+                    for b2 in [false, true] {
+                        for a in [NONE, COPY, MOVE, ASK] {
+                            if a != NONE && a & v == 0 {
+                                continue;
+                            }
+                            let mut m = dnd.clone();
+                            assert!(m.held(p, b2).is_empty());
+                            let cmds = m.offer_action(CELL_OFFER, a, 8);
+                            let cell = format!(
+                                "record {record} P {p:#x} I {i:#x} b2 {b2} V {v:#x} \
+                                 pref {pref:#x} A {a:#x}: {cmds:?}"
+                            );
+                            let s = p | i;
+                            let (mut np, mut ni) = (p, i);
+                            apply_modifiers(&cmds, &mut np, &mut ni)
+                                .unwrap_or_else(|e| panic!("{e}: {cell}"));
+                            let fits = |c: u8| oracle_choose(oracle_user(c, b2), v, pref) == a;
+                            if a == NONE || fits(s) {
+                                assert!(cmds.is_empty(), "(1) {cell}");
+                            } else {
+                                let s2 = np | ni;
+                                assert!(fits(s2), "(2) {cell}");
+                                let min_changes = subsets
+                                    .iter()
+                                    .filter(|&&c| fits(c))
+                                    .map(|&c| (c ^ s).count_ones())
+                                    .min()
+                                    .unwrap();
+                                assert_eq!((s2 ^ s).count_ones(), min_changes, "(3) {cell}");
+                                let min_physical = subsets
+                                    .iter()
+                                    .filter(|&&c| fits(c))
+                                    .map(|&c| (p & !c).count_ones())
+                                    .min()
+                                    .unwrap();
+                                assert_eq!((p & !np).count_ones(), min_physical, "(3b) {cell}");
+                            }
+                            assert_eq!(ni & p, 0, "(4) {cell}");
+                            assert_eq!(m.injected(), ni, "the machine's books: {cell}");
+                            assert!(m.offer_action(CELL_OFFER, a, 9).is_empty(), "(5) {cell}");
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    eprintln!(
+        "mirror property: {checked} cells checked, {unreachable} (V, pref) settings unreachable"
+    );
+    assert!(checked > 1500, "{checked}");
+}
+
+/// RECORD: the X target's status that answers a mirrored modifier (the X
+/// source asks for a move because X holds the injected Shift) does not become
+/// the offer's preferred, or mutter would keep choosing move after the user
+/// let Shift go (choose_action falls back to the preferred), and the Shift
+/// would never go up. The base and the preferred stay frozen while a
+/// modifier is held.
+#[test]
+fn with_record_a_status_answering_a_mirrored_modifier_keeps_the_preferred() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, true);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    let copy = Cmd::SetActions {
+        offer: own,
+        actions: ALL,
+        preferred: COPY,
+    };
+    assert!(
+        dnd.observed_status(W2, XS, true, XAction::Copy)
+            .contains(&copy)
+    );
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 6),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: true
+        }]
+    );
+    // the X target answers the X source's move (it sees the Shift)
+    let cmds = dnd.observed_status(W2, XS, true, XAction::Move);
+    assert!(
+        !cmds.iter().any(|c| matches!(
+            c,
+            Cmd::SetActions {
+                preferred: MOVE,
+                ..
+            }
+        )),
+        "{cmds:?}"
+    );
+    // the user lets Shift go: mutter falls back to the preferred, copy
+    assert_eq!(
+        dnd.offer_action(own, COPY, 7),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    // with no modifier the target's own answer is the preferred again; it
+    // injects nothing for the action mutter chose before (mutter chooses
+    // again: move)
+    assert!(dnd.observed_status(W2, XS, true, XAction::Copy).is_empty());
+    assert_eq!(
+        dnd.observed_status(W2, XS, true, XAction::Move),
+        vec![Cmd::SetActions {
+            offer: own,
+            actions: ALL,
+            preferred: MOVE,
+        }]
+    );
+    assert!(dnd.offer_action(own, MOVE, 8).is_empty());
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// fb2 (ii): Control held before the press, Shift pressed mid-drag (the
+/// bridge injects it) and let go: GNOME's copy comes from Control, so only
+/// the Shift goes up; the user's Control stays down in X, as on GNOME's
+/// Xwayland.
+#[test]
+fn a_tapped_shift_over_a_held_control_releases_only_the_shift() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    assert!(dnd.held(4, false).is_empty());
+    assert!(dnd.offer_action(own, COPY, 6).is_empty(), "Control's copy");
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 7),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: true
+        }]
+    );
+    assert_eq!(
+        dnd.offer_action(own, COPY, 8),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// fb2 (i): Shift held and an offer that cannot move: GNOME's copy is
+/// choose_action's fallback, not the user letting Shift go, so the Shift
+/// stays down in X.
+#[test]
+fn a_held_shift_the_offer_cannot_move_stays_down() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], COPY);
+    assert!(
+        enter(&mut dnd, own, Some(W2), 5).contains(&Cmd::SetActions {
+            offer: own,
+            actions: COPY,
+            preferred: COPY
+        })
+    );
+    assert!(dnd.held(1, false).is_empty());
+    assert!(dnd.offer_action(own, COPY, 6).is_empty());
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// fb2 (ii): Shift and Control held before the press, Shift let go: only
+/// the Shift goes up (Control explains GNOME's copy).
+#[test]
+fn shift_let_go_over_a_held_control_releases_only_the_shift() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    assert!(dnd.held(1 | 4, false).is_empty());
+    assert!(dnd.offer_action(own, MOVE, 6).is_empty(), "Shift wins");
+    assert_eq!(
+        dnd.offer_action(own, COPY, 7),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// Every end path releases each injected modifier exactly once.
+#[test]
+fn injected_modifiers_are_released_exactly_once() {
+    let own = OfferId(0xff00_0003);
+    let setup = || {
+        let mut dnd = Dnd::new(D, false);
+        started(&mut dnd);
+        offered(&mut dnd, own, &[URIS], ALL);
+        enter(&mut dnd, own, Some(W2), 5);
+        assert_eq!(
+            dnd.offer_action(own, MOVE, 1),
+            vec![Cmd::Modifier {
+                which: Modifier::Shift,
+                down: true
+            }]
+        );
+        dnd
+    };
+    // the drag-ending enter without the key: released once
+    let mut dnd = setup();
+    assert_eq!(
+        dnd.keyboard_enter(&[], &[(Modifier::Shift, 42)]),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    assert_eq!(
+        dnd.keyboard_enter(&[], &[(Modifier::Shift, 42)]),
+        Vec::new()
+    );
+    assert_eq!(dnd.release_injected(), Vec::new());
+    // the enter still holds the key: it becomes an ordinary held key
+    let mut dnd = setup();
+    assert_eq!(
+        dnd.keyboard_enter(&[42], &[(Modifier::Shift, 42)]),
+        Vec::new()
+    );
+    assert_eq!(dnd.injected(), 0);
+    assert_eq!(dnd.release_injected(), Vec::new());
+    // no enter at all
+    let mut dnd = setup();
+    assert_eq!(
+        dnd.release_injected(),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: false
+        }]
+    );
+    assert_eq!(dnd.release_injected(), Vec::new());
+}
+
+/// N4: the drag-ending enter is compared with the keycode actually pressed,
+/// not a fixed evdev code (a keymap change mid-drag).
+#[test]
+fn the_enter_knows_the_injected_modifiers_real_keycode() {
+    let own = OfferId(0xff00_0003);
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W2), 5);
+    assert_eq!(
+        dnd.offer_action(own, MOVE, 1),
+        vec![Cmd::Modifier {
+            which: Modifier::Shift,
+            down: true
+        }]
+    );
+    // the Shift was pressed on evdev 9 (a swapped keymap): the enter holding
+    // *that* key keeps it down, a fixed 42 would release it
+    assert_eq!(
+        dnd.keyboard_enter(&[9], &[(Modifier::Shift, 9)]),
+        Vec::new()
+    );
+    assert_eq!(dnd.injected(), 0);
+}
+
+/// Escape: the X source gets the key before anything releases its buttons;
+/// without Escape the cancel is exactly the old one.
+#[test]
+fn escape_cancels_the_x_source_before_the_release() {
+    for over_own in [false, true] {
+        let mut dnd = Dnd::new(D, false);
+        started(&mut dnd);
+        if over_own {
+            let own = OfferId(0xff00_0003);
+            offered(&mut dnd, own, &[URIS], ALL);
+            enter(&mut dnd, own, Some(W2), 5);
+        }
+        dnd.source_cancelled(SRC, 10);
+        let cmds = dnd.dispatch_done(10, true);
+        assert_eq!(cmds.first(), Some(&Cmd::KeyEscape), "{cmds:?}");
+        if over_own {
+            assert!(
+                !cmds.contains(&Cmd::ReleaseButtons),
+                "the buttons wait for the X source's position"
+            );
+        } else {
+            assert!(cmds.contains(&Cmd::ReleaseButtons));
+        }
+    }
+    // never after the release
+    let mut dnd = Dnd::new(D, false);
+    started(&mut dnd);
+    dnd.source_cancelled(SRC, 10);
+    assert_eq!(
+        dnd.dispatch_done(10, false).last(),
+        Some(&Cmd::ReleaseButtons)
+    );
+    assert!(!dnd.dispatch_done(10, true).contains(&Cmd::KeyEscape));
+}
+
 // the exhaustive exploration
 
 /// A budget from its fields, in [`Budget`]'s order: pointer moves, motions,
@@ -1866,6 +2566,31 @@ fn walk(w: &mut World, steps: &[model::Step]) {
         w.apply(s).unwrap();
     }
     drain(w);
+}
+
+/// The Escape step's cancel and the drag-ending keyboard enter (KEY_ESC)
+/// are one dispatch: the bridge presses Escape in X before it releases.
+#[test]
+fn an_escape_cancel_and_the_key_escape_enter_are_one_dispatch() {
+    use model::{Step, Surf};
+    let mut w = World::new(
+        Scenario::Outbound,
+        false,
+        budget([1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    );
+    walk(
+        &mut w,
+        &[
+            Step::XOwner,
+            Step::PointerTo(Surf::Foreign),
+            Step::PEnter,
+            Step::Escape,
+        ],
+    );
+    assert!(w.escape_pressed(), "{w:?}");
+    assert!(!w.dnd.holds_buttons());
+    assert!(w.dnd.injected() == 0);
+    w.settle().and_then(|()| w.check_rest()).unwrap();
 }
 
 /// The combined world's budget holds both orders the exploration is for;

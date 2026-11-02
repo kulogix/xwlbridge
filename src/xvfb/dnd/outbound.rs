@@ -87,7 +87,56 @@
 use super::codec::{VERSION, XAction};
 use super::offer::{Offers, final_action};
 use super::tables::{source_mimes, to_wl, to_x, x_target};
-use super::{ALL, COPY, Cmd, Enter, MOVE, Millis, NONE, OfferId, SourceId, XWindow};
+use super::{ALL, ASK, COPY, Cmd, Enter, MOVE, Millis, Modifier, NONE, OfferId, SourceId, XWindow};
+
+/// The X real modifier bits (`XkbAllModifiersMask`) the bridge mirrors.
+const MOD_SHIFT: u8 = 1;
+const MOD_CONTROL: u8 = 4;
+const MOD_ALT: u8 = 8;
+/// The mirrored modifiers in GNOME's rule's order.
+const MIRRORED: [(Modifier, u8); 3] = [
+    (Modifier::Shift, MOD_SHIFT),
+    (Modifier::Control, MOD_CONTROL),
+    (Modifier::Alt, MOD_ALT),
+];
+const MIRRORED_MASK: u8 = MOD_SHIFT | MOD_CONTROL | MOD_ALT;
+
+/// A candidate's rank in [`Outbound::reconcile`], lower first: the bits it
+/// changes, the physical keys it releases, three less the injected keys it
+/// releases, and which of Shift, Control and Alt it changes.
+type Rank = (u32, u32, u32, [bool; 3]);
+
+/// GNOME's user action for the X modifier bits `mods` and button 2
+/// (data_source_update_user_dnd_action, meta-wayland-data-device.c:426):
+/// Shift moves; else Control copies; else Alt (Mod1) or button 2 asks; else
+/// none.
+fn user_action_of(mods: u8, button2: bool) -> u32 {
+    if mods & MOD_SHIFT != 0 {
+        MOVE
+    } else if mods & MOD_CONTROL != 0 {
+        COPY
+    } else if mods & MOD_ALT != 0 || button2 {
+        ASK
+    } else {
+        NONE
+    }
+}
+
+/// data_offer_choose_action (meta-wayland-data-offer.c:270-297) before the
+/// drop: `available` is the source's actions & the offer's. None available:
+/// none; else the user action if available; else the offer's preferred if
+/// available; else the lowest available bit.
+fn choose_action(user: u32, available: u32, preferred: u32) -> u32 {
+    if available == NONE {
+        NONE
+    } else if user & available != 0 {
+        user
+    } else if preferred & available != 0 {
+        preferred
+    } else {
+        available & available.wrapping_neg()
+    }
+}
 
 /// How long the X source has to answer P with an `XdndEnter` before its
 /// types are fetched.
@@ -147,6 +196,12 @@ struct Own {
     gone: bool,
     /// That window's last `XdndStatus` action, seen through RECORD.
     status: XAction,
+    /// The action the bridge sets as the offer's preferred: COPY without
+    /// RECORD, the mirrored X target's status with it (frozen while the user
+    /// action is not none).
+    base: u32,
+    /// The compositor's last chosen action for the offer.
+    action: u32,
     dropped: bool,
     /// Dropped, with RECORD: given up at this time.
     deadline: Millis,
@@ -195,6 +250,10 @@ struct Drag {
     /// With the Wayland side's outcome and no drop on P yet: a drop on P is
     /// answered until this time, and nothing is owed after it.
     owed_until: Option<Millis>,
+    /// `source_cancelled` came: its X commands wait for the dispatch's end.
+    cancel_ready: bool,
+    /// The cancel came while the pointer was on a shown window.
+    cancel_over_own: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -229,6 +288,12 @@ pub struct Outbound {
     mapped: bool,
     next_source: u32,
     next_fetch: u32,
+    /// The modifiers the reverse keyboard holds in X (X modifier mask bits),
+    /// and whether button 2 is held.
+    held: u8,
+    button2: bool,
+    /// The modifiers the bridge pressed in X to mirror GNOME's action.
+    injected: u8,
 }
 
 impl Outbound {
@@ -239,6 +304,9 @@ impl Outbound {
             mapped: false,
             next_source: 1,
             next_fetch: 1,
+            held: 0,
+            button2: false,
+            injected: 0,
         }
     }
 
@@ -501,6 +569,8 @@ impl Outbound {
             x_answered: false,
             wait: None,
             owed_until: None,
+            cancel_ready: false,
+            cancel_over_own: false,
         }));
     }
 
@@ -749,12 +819,13 @@ impl Outbound {
         self.conclude(now, out);
     }
 
-    /// `wl_data_source.cancelled`.
+    /// `wl_data_source.cancelled`: the Wayland requests at once, its X
+    /// commands at the end of the dispatch ([`Outbound::dispatch_done`]).
     pub fn source_cancelled(
         &mut self,
         offers: &mut Offers,
         source: SourceId,
-        now: Millis,
+        _now: Millis,
         out: &mut Vec<Cmd>,
     ) {
         let Some(d) = self.live(source) else {
@@ -766,6 +837,40 @@ impl Outbound {
         if let Some(own) = d.own.take() {
             offers.destroy(own.offer, out);
         }
+        d.cancel_ready = true;
+        d.cancel_over_own = over_own;
+    }
+
+    /// The end of a dispatch: a cancel's X commands, Escape first when
+    /// `escape` came in the same dispatch and the buttons are still held.
+    ///
+    /// mutter's Escape (drag_grab_key, meta-wayland-data-device.c:665-694)
+    /// unsets the DnD selection (the source's `cancelled`), then ends the
+    /// grab, whose keyboard enter carries pressed_keys, Escape among them;
+    /// both are sent in one go, so they normally arrive in one dispatch. When
+    /// they do not (the enter comes in a later dispatch), this dispatch has
+    /// `escape` false: the cancel ends the X drag through XDND exactly as
+    /// before (the refusing status, the release), the State then applies
+    /// the deferred keyboard leave, and the later KEY_ESC enter is a plain
+    /// enter: Escape is never pressed after the release.
+    pub fn dispatch_done(&mut self, now: Millis, escape: bool, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        if !d.cancel_ready {
+            return;
+        }
+        let over_own = d.cancel_over_own;
+        let released = d.released;
+        d.cancel_ready = false;
+        if escape && !released && self.holds_buttons() {
+            // the X source gets the key it would have seen directly on
+            // GNOME's Xwayland, before anything releases its buttons
+            out.push(Cmd::KeyEscape);
+        }
+        let Some(d) = self.drag() else {
+            return;
+        };
         if over_own {
             // the X pointer is on a shown window that may take the drop:
             // over to P first, which refuses the source's next position
@@ -780,6 +885,190 @@ impl Outbound {
             out.push(Cmd::NudgePointer);
         }
         self.conclude(now, out);
+    }
+
+    /// GNOME's drag user action over the modifiers X holds (the user's
+    /// physical ones and the bridge's injected ones) and button 2.
+    fn user_action(&self) -> u32 {
+        user_action_of(self.held | self.injected, self.button2)
+    }
+
+    /// Presses (an injected key) or releases one mirrored modifier.
+    ///
+    /// A key the user still holds is released only when GNOME's action
+    /// cannot be explained with it held ([`Outbound::reconcile`]: the fewest
+    /// physical releases, which over every state is also among the fewest
+    /// changes). So a modifier whose action the offer lacks is not followed
+    /// mid-drag (choose_action falls back to the preferred; the bridge's own
+    /// source offers copy, move and ask, so over a shown X window none is),
+    /// and the user's key stays down in X, as on GNOME's Xwayland, which sees
+    /// every key of the drag. The drag-ending enter reconciles what the user
+    /// let go meanwhile (`State::release_keys_not_in`).
+    fn press(&mut self, which: Modifier, bit: u8, down: bool, out: &mut Vec<Cmd>) {
+        if down {
+            // the physical key already depresses it: nothing to add
+            if self.injected & bit != 0 || self.held & bit != 0 {
+                return;
+            }
+            self.injected |= bit;
+        } else {
+            let injected = self.injected & bit != 0;
+            let physical = self.held & bit != 0;
+            if !injected && !physical {
+                return;
+            }
+            // every X key carrying this modifier goes up, physical or
+            // injected: mutter swallows the keys of a client drag, so the X
+            // target only sees what the bridge sends. The State releases the
+            // matching keycodes (its own injected one included)
+            self.injected &= !bit;
+            self.held &= !bit;
+        }
+        out.push(Cmd::Modifier { which, down });
+    }
+
+    /// The modifiers X holds changed (`mask`: X modifier mask bits, the
+    /// bridge's injected keys left out; button 2 separately).
+    pub fn held(&mut self, mask: u8, button2: bool, _out: &mut Vec<Cmd>) {
+        // the user's X modifiers changed: they matter to the next action
+        // GNOME reports, but do not by themselves change its action (mutter
+        // swallows the keys of a client drag)
+        self.held = mask;
+        self.button2 = button2;
+    }
+
+    /// The compositor's choice for the bridge's own offer.
+    pub fn own_action(&mut self, offers: &Offers, offer: OfferId, action: u32, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(own) = d.own.as_mut().filter(|o| o.offer == offer && !o.dropped) else {
+            return;
+        };
+        if own.window.is_none() {
+            // another client's surface: GNOME's action is the target's
+            return;
+        }
+        own.action = action & ALL;
+        self.reconcile(offers, out);
+    }
+
+    /// Makes the modifiers X holds explain the compositor's action `A` on the
+    /// bridge's own offer over a shown X window. On GNOME's Xwayland X sees
+    /// every key of the drag (drag_xgrab_key, meta-xwayland-dnd.c:954) and
+    /// mutter's action comes from the same modifiers, so the X target answers
+    /// what the X source asks from them; mutter swallows a client drag's keys
+    /// (drag_grab_key, meta-wayland-data-device.c:665), so here the bridge
+    /// shows X what explains `A`.
+    ///
+    /// S = P | I: the user's physical modifiers (P, `held`) and the bridge's
+    /// injected ones (I); V = the source's actions & the offer's (the last
+    /// `set_actions`); pref = the offer's preferred (the last `set_actions`:
+    /// COPY or none without RECORD, the frozen status action with it).
+    /// U(S) is data_source_update_user_dnd_action's rule (:426) and choose()
+    /// is data_offer_choose_action (meta-wayland-data-offer.c:270-297).
+    /// Nothing changes while `A` is none or choose(U(S)) == A. Otherwise S
+    /// becomes the S' among the subsets of {Shift, Control, Alt} with
+    /// choose(U(S')) == A that differs from S in the fewest bits; ties: the
+    /// fewest physical bits released, then the most injected bits released,
+    /// then the earliest bit left unchanged in the order Shift, Control, Alt
+    /// (a tie that remains only arises when the offer has no move). A bit S'
+    /// adds is an injected press, never a physical key; the releases go
+    /// first. No S' (none can happen with A in V): nothing.
+    fn reconcile(&mut self, offers: &Offers, out: &mut Vec<Cmd>) {
+        let Some(d) = self.drag() else {
+            return;
+        };
+        let Some(own) = d.own.filter(|o| o.window.is_some() && !o.dropped) else {
+            return;
+        };
+        let a = own.action;
+        let Some(o) = offers.get(own.offer) else {
+            return;
+        };
+        let (set, preferred) = o.actions_set();
+        let available = o.source_actions & set;
+        let physical = self.held & MIRRORED_MASK;
+        let injected = self.injected;
+        let s = physical | injected;
+        let button2 = self.button2;
+        let choose = |mods: u8| choose_action(user_action_of(mods, button2), available, preferred);
+        if a == NONE || choose(s) == a {
+            return;
+        }
+        let mut best: Option<(Rank, u8)> = None;
+        for subset in 0..8u8 {
+            let s2 = MIRRORED
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| subset & (1 << i) != 0)
+                .fold(0, |m, (_, (_, bit))| m | bit);
+            if choose(s2) != a {
+                continue;
+            }
+            let changed = s ^ s2;
+            let key = (
+                changed.count_ones(),
+                (physical & !s2).count_ones(),
+                // more injected releases first
+                3 - (injected & !s2).count_ones(),
+                MIRRORED.map(|(_, bit)| changed & bit != 0),
+            );
+            if best.is_none_or(|(k, _)| key < k) {
+                best = Some((key, s2));
+            }
+        }
+        let Some((_, s2)) = best else {
+            return;
+        };
+        for (which, bit) in MIRRORED {
+            if s & bit != 0 && s2 & bit == 0 {
+                self.press(which, bit, false, out);
+            }
+        }
+        for (which, bit) in MIRRORED {
+            if s & bit == 0 && s2 & bit != 0 {
+                self.press(which, bit, true, out);
+            }
+        }
+    }
+
+    /// The drag-ending keyboard enter: the bridge's injected modifiers still
+    /// in `keys` (evdev codes) become ordinary held keys, the rest go up.
+    /// `injected` carries the evdev code of the X key each injected modifier
+    /// was actually pressed on, so a keymap change in between cannot make the
+    /// wrong key look held.
+    pub fn keyboard_enter(
+        &mut self,
+        keys: &[u32],
+        injected: &[(Modifier, u32)],
+        out: &mut Vec<Cmd>,
+    ) {
+        for (which, bit) in MIRRORED {
+            if self.injected & bit == 0 {
+                continue;
+            }
+            let present = injected
+                .iter()
+                .find(|(w, _)| *w == which)
+                .is_some_and(|(_, evdev)| keys.contains(evdev));
+            if !present {
+                out.push(Cmd::Modifier { which, down: false });
+            }
+        }
+        // the ones still held are ordinary keys now, not the bridge's
+        self.injected = 0;
+    }
+
+    /// A drag ended without a keyboard enter: every injected modifier goes
+    /// up, exactly once.
+    pub fn release_injected(&mut self, out: &mut Vec<Cmd>) {
+        for (which, bit) in MIRRORED {
+            if self.injected & bit != 0 {
+                self.injected &= !bit;
+                out.push(Cmd::Modifier { which, down: false });
+            }
+        }
     }
 
     /// `wl_data_device.enter` `e` with the bridge's own offer; `aware`: the
@@ -809,6 +1098,8 @@ impl Outbound {
             on: e.window,
             gone: e.destroyed,
             status: XAction::None,
+            base: COPY,
+            action: NONE,
             dropped: false,
             deadline: 0,
         });
@@ -912,6 +1203,7 @@ impl Outbound {
         out: &mut Vec<Cmd>,
     ) {
         let record = self.record;
+        let u = self.user_action();
         let Some(d) = self.drag() else {
             return;
         };
@@ -927,11 +1219,30 @@ impl Outbound {
         if accept && wl != NONE {
             offers.accept_any(offer, out);
             let source = offers.get(offer).map_or(NONE, |o| o.source_actions) & ALL;
-            let preferred = if source & wl != 0 { wl } else { NONE };
+            // the mirrored target's action is the base (the offer's
+            // preferred) only while the user action is none: then it is the
+            // target's own choice. Once a modifier is held or mirrored, the
+            // target answers that modifier, and the base freezes, or mutter
+            // would keep choosing the modifier's action after the user let it
+            // go (choose_action falls back to the preferred)
+            if u == NONE {
+                own.base = if source & wl != 0 { wl } else { NONE };
+            }
+            let preferred = if source & own.base != 0 {
+                own.base
+            } else {
+                NONE
+            };
             offers.set_actions(offer, source, preferred, out);
         } else {
             offers.accept(offer, None, out);
         }
+        // no reconcile here: a changed preferred makes mutter choose again
+        // at once (data_offer_set_actions :196 -> update_action), and its
+        // new `action` is what the modifiers must explain. Checked against
+        // the action it chose before, the new preferred would inject a
+        // modifier for a moment. With the preferred unchanged nothing
+        // changed for the mirror.
     }
 
     /// RECORD: `XdndFinished` from shown window `from` to window `to`, in
@@ -1200,6 +1511,12 @@ impl Outbound {
                 if d.origin == window && Self::open(d) {
                     let source = d.source;
                     self.source_cancelled(offers, source, now, out);
+                    // This runs on X events, outside a Wayland dispatch: the
+                    // X commands (refusing status, release) must go now, or
+                    // the buttons would stay down until the next dispatch
+                    // (the poll can sleep up to a second). Only the Wayland
+                    // `cancelled` event waits for the dispatch's end.
+                    self.dispatch_done(now, false, out);
                     return;
                 }
                 let Some(own) = d.own.as_mut().filter(|o| o.on == Some(window)) else {
@@ -1228,5 +1545,11 @@ impl Outbound {
     #[cfg(test)]
     pub fn armed(&self) -> bool {
         matches!(self.phase, Phase::Armed { .. })
+    }
+
+    /// The modifiers the bridge pressed in X and has not released.
+    #[cfg(test)]
+    pub fn injected(&self) -> u8 {
+        self.injected
     }
 }

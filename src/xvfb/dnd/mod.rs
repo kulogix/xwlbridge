@@ -136,6 +136,15 @@ impl XTarget {
     }
 }
 
+/// A modifier key the bridge presses in X to mirror GNOME's drag action
+/// ([`Cmd::Modifier`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Modifier {
+    Shift,
+    Control,
+    Alt,
+}
+
 /// What the machines ask for, in order.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Cmd {
@@ -243,6 +252,12 @@ pub enum Cmd {
     /// XTest motion by one pixel and back, so the X source picks the window
     /// under the pointer again.
     NudgePointer,
+    /// XTest press or release of `which`, so an X target sees the modifiers
+    /// GNOME's drag action comes from (`meta_x11_source_set_user_action`).
+    Modifier { which: Modifier, down: bool },
+    /// XTest press of Escape, so the X source cancels its own drag as on
+    /// GNOME's Xwayland (`Cmd::ReleaseButtons` still follows).
+    KeyEscape,
     /// XTest release of the held buttons.
     ReleaseButtons,
 }
@@ -307,12 +322,19 @@ impl Dnd {
     }
 
     /// `wl_data_offer.action`: a changed choice of the compositor's (the
-    /// user's modifiers) is sent to the X target at once.
+    /// user's modifiers) is sent to the X target at once. The bridge's own
+    /// offer over a shown X window is mirrored into X instead (the target
+    /// answers the X source itself).
     pub fn offer_action(&mut self, offer: OfferId, action: u32, now: Millis) -> Vec<Cmd> {
         let mut out = Vec::new();
         self.offers.action(offer, action);
-        self.inbound
-            .action_changed(&self.offers, offer, now, &mut out);
+        if self.outbound.routes_own() {
+            self.outbound
+                .own_action(&self.offers, offer, action, &mut out);
+        } else {
+            self.inbound
+                .action_changed(&self.offers, offer, now, &mut out);
+        }
         out
     }
 
@@ -676,9 +698,51 @@ impl Dnd {
         self.outbound.deadline()
     }
 
+    /// See [`outbound::Outbound::injected`].
+    #[cfg(test)]
+    pub fn injected(&self) -> u8 {
+        self.outbound.injected()
+    }
+
     /// See [`outbound::Outbound::holds_buttons`].
     pub fn holds_buttons(&self) -> bool {
         self.outbound.holds_buttons()
+    }
+
+    /// The modifiers the reverse keyboard holds in X (X modifier mask bits)
+    /// and whether button 2 is held: the user action GNOME's drag would have
+    /// ([`outbound::Outbound::held`]).
+    pub fn held(&mut self, mask: u8, button2: bool) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.held(mask, button2, &mut out);
+        out
+    }
+
+    /// The drag-ending `wl_keyboard.enter`, with its evdev keycodes:
+    /// `injected` carries the evdev code of the X key each injected modifier
+    /// was pressed on. The ones still held become ordinary keys, the rest go
+    /// up ([`outbound::Outbound::keyboard_enter`]).
+    pub fn keyboard_enter(&mut self, keys: &[u32], injected: &[(Modifier, u32)]) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.keyboard_enter(keys, injected, &mut out);
+        out
+    }
+
+    /// A drag ended without a `wl_keyboard.enter`: every injected modifier
+    /// goes up, exactly once ([`outbound::Outbound::release_injected`]).
+    pub fn release_injected(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.release_injected(&mut out);
+        out
+    }
+
+    /// The end of a dispatch: the X commands of a cancel deferred by
+    /// [`Dnd::source_cancelled`], with Escape first when `escape` (a keyboard
+    /// enter on a shown window carrying KEY_ESC came in the same dispatch).
+    pub fn dispatch_done(&mut self, now: Millis, escape: bool) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        self.outbound.dispatch_done(now, escape, &mut out);
+        out
     }
 
     /// See [`outbound::Outbound::leave_keeps_buttons`].

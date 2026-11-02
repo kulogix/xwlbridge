@@ -118,6 +118,39 @@ impl Held {
     pub fn take(&mut self) -> Vec<(u8, Device)> {
         std::mem::take(&mut self.0)
     }
+
+    /// Whether `kc` is held, on either keyboard.
+    pub fn contains(&self, kc: u8) -> bool {
+        self.0.iter().any(|(k, _)| *k == kc)
+    }
+
+    /// The keys held on keyboard `on`, in press order.
+    pub fn keys_on(&self, on: Device) -> impl Iterator<Item = u8> + '_ {
+        self.0
+            .iter()
+            .filter(move |(_, d)| *d == on)
+            .map(|(k, _)| *k)
+    }
+
+    /// The held keys `pick` chooses, each with its keyboard, to release (the others stay held).
+    pub fn take_if(&mut self, mut pick: impl FnMut(u8, Device) -> bool) -> Vec<(u8, Device)> {
+        let mut out = Vec::new();
+        self.0.retain(|&(k, d)| {
+            if pick(k, d) {
+                out.push((k, d));
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// Whether no key is held.
+    #[cfg(test)]
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 /// One key the reverse thread typed on the core keyboard.

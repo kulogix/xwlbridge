@@ -102,6 +102,9 @@ pub enum Ev {
     /// bridge was told (for the model's checks only).
     Finished(SourceId, u32),
     Cancelled(SourceId),
+    /// A `wl_keyboard.enter` at the end of a drag grab, with the evdev keys
+    /// the seat holds then (Escape is among them for a cancelling drag).
+    KeyboardEnter(Vec<u32>),
     PointerLeave,
     /// `wl_pointer.enter` on one of the bridge's surfaces.
     PointerEnter(Surf),
@@ -405,11 +408,13 @@ impl Comp {
 
     /// `data_device_end_drag_grab`: the source is detached first, so the
     /// focus change touches neither its current offer nor its target.
-    fn end_grab(&mut self) {
+    fn end_grab(&mut self, keys: Vec<u32>) {
         self.set_focus(Surf::Nothing, false, false);
         self.grab = None;
         // detaching the drag's event handler gives the pointer its focus
-        // back (meta_wayland_input_detach_event_handler)
+        // back (meta_wayland_input_detach_event_handler), and the keyboard
+        // enter that follows carries the keys the seat still holds
+        self.out.push_back(Ev::KeyboardEnter(keys));
         if !self.modal {
             self.repick();
         }
@@ -520,7 +525,7 @@ impl Comp {
                 self.cancel(si);
             }
             self.srcs[si].current_offer = None;
-            self.end_grab();
+            self.end_grab(Vec::new());
         } else if of_w(g.focus) {
             // on_drag_focus_destroyed: a leave, and the source keeps its
             // current offer
@@ -596,7 +601,7 @@ impl Comp {
                 self.cancel(si);
             }
         }
-        self.end_grab();
+        self.end_grab(Vec::new());
     }
 
     /// Escape (`drag_grab_key`).
@@ -611,7 +616,9 @@ impl Comp {
             self.cancel(si);
         }
         self.srcs[si].current_offer = None;
-        self.end_grab();
+        // the cancelling Escape is among the keys the drag-ending enter
+        // carries (meta-wayland-seat updates pressed_keys before the handlers)
+        self.end_grab(vec![1]);
     }
 
     /// `wl_data_device.selection` with a new offer (another client copied).
@@ -938,7 +945,7 @@ impl Comp {
                     self.dnd_selection = None;
                 }
                 if self.grab.as_ref().is_some_and(|g| g.src == si) {
-                    self.end_grab();
+                    self.end_grab(Vec::new());
                 }
             }
             other => return Err(format!("not a Wayland request: {other:?}")),
@@ -1138,6 +1145,12 @@ struct XSide {
     p_owed: bool,
     /// `DELETE` was converted in the X source's current drag.
     deleted: bool,
+    /// The bridge pressed Escape in X for a cancel (the drag-ending enter
+    /// carried KEY_ESC).
+    escape: bool,
+    /// The X keys the bridge pressed and has not released (a bit per
+    /// modifier), plus Escape when the bridge pressed it.
+    keys_down: u8,
 }
 
 /// The world: the bridge, the compositor, the X peers, and what is in
@@ -1165,6 +1178,8 @@ pub struct World {
     record: bool,
     next_key: u64,
     x_time: u32,
+    /// The Escape step's keyboard enter belongs to the batch being delivered.
+    escape: bool,
 }
 
 const MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
@@ -1221,6 +1236,7 @@ impl World {
             record,
             next_key: 1,
             x_time: 5000,
+            escape: false,
         }
     }
 
@@ -1402,6 +1418,41 @@ impl World {
                     }
                 }
                 Cmd::RaiseWindow { .. } | Cmd::MovePointer { .. } | Cmd::NudgePointer => {}
+                Cmd::Modifier { which, down } => {
+                    // the model presses and releases exactly like the State:
+                    // every key the bridge injects is released once, and no
+                    // release is sent for a key that is not down
+                    let bit = match which {
+                        super::Modifier::Shift => 1,
+                        super::Modifier::Control => 4,
+                        super::Modifier::Alt => 8,
+                    };
+                    if down {
+                        if self.x.keys_down & bit != 0 {
+                            return Err(format!("modifier {which:?} pressed twice"));
+                        }
+                        self.x.keys_down |= bit;
+                    } else {
+                        if self.x.keys_down & bit == 0 {
+                            return Err(format!("modifier {which:?} released when not down"));
+                        }
+                        self.x.keys_down &= !bit;
+                    }
+                }
+                Cmd::KeyEscape => {
+                    if !self.escape {
+                        return Err("KeyEscape outside a batch whose enter carried it".into());
+                    }
+                    if !self.x.held {
+                        return Err("KeyEscape after the X buttons went up".into());
+                    }
+                    self.x.escape = true;
+                    // the X source cancels itself: it leaves the XDND target
+                    // it was talking to, and no XdndDrop or new position of
+                    // this drag follows (its session with P is over)
+                    self.x.xs_active = false;
+                    self.x.p_session = false;
+                }
                 Cmd::ReleaseButtons => {
                     if !self.x.held {
                         return Err("ReleaseButtons with no button held".into());
@@ -1499,6 +1550,22 @@ impl World {
             Ev::DropPerformed(s, _) => self.dnd.source_drop_performed(s, now),
             Ev::Finished(s, _) => self.dnd.source_finished(s, now),
             Ev::Cancelled(s) => self.dnd.source_cancelled(s, now),
+            Ev::KeyboardEnter(keys) => {
+                // a cancelling Escape is among the keys the enter carries;
+                // it belongs to this batch (World::deliver sets the flag)
+                if keys.contains(&1) {
+                    self.escape = true;
+                }
+                let injected: Vec<(super::Modifier, u32)> = [
+                    (super::Modifier::Shift, 42u32),
+                    (super::Modifier::Control, 29),
+                    (super::Modifier::Alt, 56),
+                ]
+                .into_iter()
+                .filter(|_| self.dnd.injected() != 0)
+                .collect();
+                self.dnd.keyboard_enter(&keys, &injected)
+            }
             Ev::PointerLeave => {
                 self.x.pointer_on = None;
                 let (release, cmds) = self.dnd.pointer_left();
@@ -1754,6 +1821,13 @@ impl World {
         let r = self.step(s);
         self.flush();
         r?;
+        // a drag that ended without a keyboard enter lets its injected
+        // modifiers go, exactly once
+        if self.dnd.injected() != 0 && !self.dnd.holds_buttons() {
+            let cmds = self.dnd.release_injected();
+            self.exec(cmds)?;
+            self.flush();
+        }
         if self.x.mapped && !self.x.held && self.dnd.outbound_deadline().is_none() {
             // P is InputOnly over the whole X screen: every X hit test
             // finds it
@@ -1773,6 +1847,20 @@ impl World {
         Ok(())
     }
 
+    /// The end of a dispatch: a deferred cancel's X commands (with Escape
+    /// first when the batch's keyboard enter carried it), and injected
+    /// modifiers let go when the drag ended without an enter.
+    fn finish_dispatch(&mut self, escape: bool) -> Result<(), String> {
+        let now = self.now;
+        let cmds = self.dnd.dispatch_done(now, escape);
+        self.exec(cmds)?;
+        if !self.dnd.holds_buttons() {
+            let cmds = self.dnd.release_injected();
+            self.exec(cmds)?;
+        }
+        Ok(())
+    }
+
     fn step(&mut self, s: &Step) -> Result<(), String> {
         let now = self.now;
         match s {
@@ -1786,9 +1874,14 @@ impl World {
                 }
             }
             Step::Deliver => {
+                // the escape flag belongs to the batch being delivered
+                self.escape = false;
                 for ev in self.s2c.pop_front().unwrap() {
                     self.deliver(ev)?;
                 }
+                let escape = self.escape;
+                self.finish_dispatch(escape)?;
+                self.escape = false;
             }
             Step::Tick => {
                 self.budget.ticks -= 1;
@@ -1931,6 +2024,7 @@ impl World {
                     self.x.send_keys.clear();
                 }
                 self.x.src_ended = false;
+                self.x.escape = false;
                 self.x.w_drop = false;
                 self.x.w_end = None;
                 self.x.deleted = false;
@@ -1979,6 +2073,9 @@ impl World {
             }
             Step::PDrop => {
                 self.budget.p_msgs -= 1;
+                if self.x.escape {
+                    return Err("XdndDrop on P after KeyEscape".into());
+                }
                 self.x.p_session = false;
                 // owed the Wayland target's end: it came before the end, or
                 // within X_DROP_WAIT after
@@ -2045,6 +2142,10 @@ impl World {
                 self.now = t.max(self.now);
                 let cmds = self.dnd.tick(self.now);
                 self.exec(cmds)?;
+                if self.dnd.injected() != 0 && !self.dnd.holds_buttons() {
+                    let cmds = self.dnd.release_injected();
+                    self.exec(cmds)?;
+                }
                 self.flush();
             } else if self.dnd.holds_buttons() && self.comp.pfocus.is_none() {
                 // the user comes back to a shown window: the pointer enters
@@ -2063,6 +2164,11 @@ impl World {
             }
         }
         Err("no rest after 2000 steps".into())
+    }
+
+    /// The bridge pressed Escape in X for a cancel.
+    pub fn escape_pressed(&self) -> bool {
+        self.x.escape
     }
 
     /// What must hold once everything settled.
@@ -2087,6 +2193,18 @@ impl World {
         }
         if self.x.held {
             return Err("X buttons left down".into());
+        }
+        if self.dnd.injected() != 0 {
+            return Err(format!(
+                "the bridge left modifiers injected in X: {:#x}",
+                self.dnd.injected()
+            ));
+        }
+        if self.x.keys_down != 0 {
+            return Err(format!(
+                "the bridge left X keys down: {:#x}",
+                self.x.keys_down
+            ));
         }
         if self.x.mapped {
             return Err("P left mapped".into());

@@ -85,6 +85,14 @@ pub struct Offer {
     parked: bool,
 }
 
+impl Offer {
+    /// The last `set_actions` made, (dnd_actions, preferred); (none, none)
+    /// before any, as mutter's offer starts (nothing is available then).
+    pub fn actions_set(&self) -> (u32, u32) {
+        self.actions.unwrap_or((NONE, NONE))
+    }
+}
+
 /// The live offers: introduced and not destroyed yet.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Offers {

@@ -16,6 +16,28 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        // the drag-and-drop measurement's event order, per dispatch
+        // (`-verbose`; `dispatch_tag` is the number of dispatches done)
+        match &event {
+            wl_pointer::Event::Enter { serial, .. } => crate::vlog!(
+                "-showwindows: dispatch {} wl_pointer enter (serial {serial})",
+                state.dispatch_tag()
+            ),
+            wl_pointer::Event::Leave { serial, .. } => crate::vlog!(
+                "-showwindows: dispatch {} wl_pointer leave (serial {serial})",
+                state.dispatch_tag()
+            ),
+            wl_pointer::Event::Button {
+                serial,
+                button,
+                state: bs,
+                ..
+            } => crate::vlog!(
+                "-showwindows: dispatch {} wl_pointer button {button:#x} {bs:?} (serial {serial})",
+                state.dispatch_tag()
+            ),
+            _ => {}
+        }
         // during a held self-drag the motion of a frame goes at its end
         // (with its relative motion), before anything else the frame has
         if state
@@ -156,7 +178,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     Target::Shadow(_) => return,
                 };
                 state.pointer_s = Some((sx, sy));
-                if !state.buttons_down.is_empty() && state.held_on.is_some_and(|origin| origin != w)
+                // the X source's drag leaves the window its button went down
+                // on: mutter keeps the pointer's focus on that surface while
+                // the button is held (default_get_focus_surface,
+                // meta-wayland-seat.c:202, meta-wayland-pointer.c:1658), so
+                // the leave is motion outside it, not a wl_pointer.leave
+                if !state.buttons_down.is_empty()
+                    && state
+                        .held_on
+                        .is_some_and(|origin| origin != w || state.outside_window(origin, (sx, sy)))
                 {
                     state.dnd_origin_left();
                 }

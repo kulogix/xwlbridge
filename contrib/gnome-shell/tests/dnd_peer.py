@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""dnd_peer.py: one end of a drag-and-drop scenario for run_dnd_actions.sh.
+
+  dnd_peer.py x-source  --out FILE [--actions all|copy]
+  dnd_peer.py x-target  --out FILE
+  dnd_peer.py wl-target --out FILE --prefer copy|move
+  dnd_peer.py wl-source --out FILE
+
+Each signal that decides a row is one JSON line in FILE (and on stdout), with
+`t`, the CLOCK_MONOTONIC time (`time.monotonic()`, the clock ct_input.py's
+marks use):
+
+- x-source (GTK3, GDK_BACKEND=x11; copy, move and ask, or copy only):
+  drag-begin; drag-end with the selected action and whether drag-data-delete
+  came; drag-failed with its GtkDragResult; drag-data-delete; focus (in or
+  out, from Gdk.EventFocus.in_) from the start.
+- x-target (GTK3, Gtk.DestDefaults.ALL: GTK answers the motion with the
+  suggested action, gets the data and finishes with del = move itself):
+  drag-motion with the suggested action and the X modifier state; drag-leave;
+  drag-drop with the modifier state; received with the text, the selected
+  action and the modifier state.  The modifier state is read twice: `mods`,
+  GTK's Gdk.Keymap.get_modifier_state(), and `qp`, the X server's state now
+  (XIQueryPointer through get_device_position, as a Qt target reads it with
+  xcb_query_pointer).  DND_DIAG=MASTER also lists the keys down on that
+  keyboard master's slaves at each motion.
+- wl-target (GTK4 DropTarget, string; motion prefers the action of
+  --prefer): drag-enter/drag-motion with the drop's actions; drop with the
+  value and the drop's actions (on Wayland the compositor's chosen action);
+  drag-leave.
+- wl-source (GTK4 DragSource, copy, move and ask): drag-begin; drag-end with
+  the drag's selected action and delete_data; drag-cancel with the reason.
+
+Action and modifier names come from the toolkit's own Gdk.DragAction and
+Gdk.ModifierType flags (introspected: GTK3 has DEFAULT 1, COPY 2, MOVE 4,
+LINK 8, PRIVATE 16, ASK 32; GTK4 COPY 1, MOVE 2, LINK 4, ASK 8).  Every API
+name here was checked by introspection in the test container (the
+run_dnd_actions.sh header says how).  SPDX-License-Identifier: MIT
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+
+ARGS = sys.argv[1:]
+ROLE = ARGS[0] if ARGS else ''
+
+
+def opt(name, default=None):
+    if name in ARGS:
+        return ARGS[ARGS.index(name) + 1]
+    return default
+
+
+OUT = opt('--out')
+PREFER = opt('--prefer', 'copy')
+ACTIONS = opt('--actions', 'all')
+LOG = open(OUT, 'a', encoding='utf-8') if OUT else None
+
+
+def log(**kw):
+    kw['t'] = round(time.monotonic(), 3)
+    line = json.dumps(kw, sort_keys=True)
+    print(line, flush=True)
+    if LOG:
+        LOG.write(line + '\n')
+        LOG.flush()
+
+
+def flag_names(flags, value, only=None):
+    """The single-bit members of the GFlags class `flags` set in `value`,
+    lower-case, joined with '|' ('none' for none); `only`: the member names
+    to look at."""
+    v = int(value)
+    members = []
+    for name in dir(flags):
+        if not name.isupper() or (only and name not in only):
+            continue
+        bit = int(getattr(flags, name))
+        if bit and bit & (bit - 1) == 0 and (bit, name) not in members:
+            members.append((bit, name))
+    names = [name.lower() for bit, name in sorted(members) if v & bit]
+    return '|'.join(names) or 'none'
+
+
+MODS = ('SHIFT_MASK', 'CONTROL_MASK', 'MOD1_MASK')
+
+
+def ready_once(peer):
+    """A map handler that logs `ready` once, from the main loop's next idle
+    (the window is mapped and shown by then)."""
+    from gi.repository import GLib
+    done = {'v': False}
+
+    def ready():
+        log(peer=peer, event='ready')
+        return False
+
+    def handler(*_):
+        if not done['v']:
+            done['v'] = True
+            GLib.idle_add(ready)
+        return False
+    return handler
+
+
+def x_source():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    from gi.repository import Gtk, Gdk, GLib
+
+    name = lambda a: flag_names(Gdk.DragAction, a)
+    win = Gtk.Window(title='dnd-x-source')
+    win.set_default_size(240, 180)
+    label = Gtk.Label(label='drag me')
+    label.set_size_request(200, 140)
+    box = Gtk.EventBox()
+    box.add(label)
+    actions = Gdk.DragAction.COPY
+    if ACTIONS == 'all':
+        actions |= Gdk.DragAction.MOVE | Gdk.DragAction.ASK
+    box.drag_source_set(Gdk.ModifierType.BUTTON1_MASK, [], actions)
+    box.drag_source_add_text_targets()
+    win.add(box)
+    deleted = {'v': False}
+
+    def data_get(widget, ctx, selection, info, time_):
+        selection.set_text('x-source text', -1)
+
+    def drag_begin(widget, ctx):
+        deleted['v'] = False
+        log(peer='x-source', event='drag-begin', actions=name(ctx.get_actions()))
+
+    def drag_data_delete(widget, ctx):
+        deleted['v'] = True
+        log(peer='x-source', event='drag-data-delete')
+
+    def drag_end(widget, ctx):
+        log(peer='x-source', event='drag-end', action=name(ctx.get_selected_action()),
+            delete=deleted['v'])
+
+    def drag_failed(widget, ctx, result):
+        log(peer='x-source', event='drag-failed', result=Gtk.DragResult(result).value_nick)
+        return False
+
+    def focus(widget, event):
+        log(peer='x-source', event='focus', in_=bool(event.in_))
+        return False
+
+    def pressed(widget, event):
+        log(peer='x-source', event='press', button=int(event.button))
+        return False
+
+    box.connect('button-press-event', pressed)
+    box.connect('drag-data-get', data_get)
+    box.connect('drag-begin', drag_begin)
+    box.connect('drag-data-delete', drag_data_delete)
+    box.connect('drag-end', drag_end)
+    box.connect('drag-failed', drag_failed)
+    win.connect('focus-in-event', focus)
+    win.connect('focus-out-event', focus)
+    win.connect('destroy', Gtk.main_quit)
+    win.connect('map-event', ready_once('x-source'))
+    win.show_all()
+    Gtk.main()
+
+
+def x_target():
+    import gi
+    gi.require_version('Gtk', '3.0')
+    gi.require_version('Gdk', '3.0')
+    from gi.repository import Gtk, Gdk, GLib
+
+    name = lambda a: flag_names(Gdk.DragAction, a)
+    win = Gtk.Window(title='dnd-x-target')
+    win.set_default_size(240, 180)
+    label = Gtk.Label(label='drop here')
+    label.set_size_request(200, 140)
+    box = Gtk.EventBox()
+    box.add(label)
+    win.add(box)
+    # DestDefaults.ALL: GTK answers each motion with the suggested action,
+    # gets the data at the drop and finishes it (del = a move) itself
+    box.drag_dest_set(Gtk.DestDefaults.ALL, [], Gdk.DragAction.COPY |
+                      Gdk.DragAction.MOVE | Gdk.DragAction.ASK)
+    box.drag_dest_add_text_targets()
+
+    def mods():
+        # GTK's view of the modifier state
+        keymap = Gdk.Keymap.get_for_display(win.get_display())
+        return flag_names(Gdk.ModifierType, keymap.get_modifier_state(), MODS)
+
+    def qp():
+        # the X server's modifier state now (XIQueryPointer on the client's pointer, whose paired
+        # keyboard is the one that types into it), as a Qt target reads it (xcb_query_pointer)
+        pointer = win.get_display().get_default_seat().get_pointer()
+        mask = win.get_window().get_device_position(pointer)[3]
+        return flag_names(Gdk.ModifierType, mask, MODS)
+
+    def keys_down():
+        # DND_DIAG=MASTER: the keys down on every slave of keyboard master MASTER (xinput by id;
+        # xinput cannot address a master), the X server's own key state
+        master = os.environ.get('DND_DIAG')
+        if not master:
+            return None
+        from Xlib import display as xdisplay
+        from Xlib.ext import xinput
+        d = xdisplay.Display()
+        devs = d.xinput_query_device(xinput.AllDevices).devices
+        m = [x.deviceid for x in devs if x.name == master]
+        down = []
+        for x in devs:
+            if m and x.attachment == m[0] and x.use == xinput.SlaveKeyboard:
+                out = subprocess.run(['xinput', 'query-state', str(x.deviceid)], capture_output=True,
+                                     text=True, timeout=5).stdout
+                down += [f'{x.name}:{l.strip()}' for l in out.splitlines() if l.strip().endswith('=down')]
+        d.close()
+        return down if m else 'no-master'
+
+    def motion(widget, ctx, x, y, time_):
+        log(peer='x-target', event='drag-motion', suggested=name(ctx.get_suggested_action()),
+            mods=mods(), qp=qp(), keys=keys_down())
+        return False
+
+    def leave(widget, ctx, time_):
+        log(peer='x-target', event='drag-leave')
+
+    def drop(widget, ctx, x, y, time_):
+        log(peer='x-target', event='drag-drop', suggested=name(ctx.get_suggested_action()),
+            mods=mods(), qp=qp())
+        return False
+
+    def data_received(widget, ctx, x, y, data, info, time_):
+        text = data.get_text() if data else None
+        log(peer='x-target', event='received', text=text,
+            action=name(ctx.get_selected_action()), mods=mods(), qp=qp())
+
+    box.connect('drag-motion', motion)
+    box.connect('drag-leave', leave)
+    box.connect('drag-drop', drop)
+    box.connect('drag-data-received', data_received)
+    win.connect('destroy', Gtk.main_quit)
+    win.connect('map-event', ready_once('x-target'))
+    win.show_all()
+    Gtk.main()
+
+
+def wl_target():
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Gdk', '4.0')
+    from gi.repository import Gtk, Gdk, GObject, GLib
+
+    name = lambda a: flag_names(Gdk.DragAction, a)
+    prefer = {'copy': Gdk.DragAction.COPY, 'move': Gdk.DragAction.MOVE}[PREFER]
+    app = Gtk.Application(application_id='test.dnd.target')
+
+    def activate(app):
+        win = Gtk.ApplicationWindow(application=app, title='dnd-wl-target')
+        win.set_default_size(240, 180)
+        area = Gtk.DrawingArea()
+        area.set_content_width(240)
+        area.set_content_height(180)
+        target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY |
+                                    Gdk.DragAction.MOVE | Gdk.DragAction.ASK)
+
+        def drop_actions():
+            d = target.get_current_drop()
+            return name(d.get_actions()) if d else 'none'
+
+        def enter(t, x, y):
+            log(peer='wl-target', event='drag-enter', prefer=PREFER, actions=drop_actions())
+            return prefer
+
+        def motion(t, x, y):
+            log(peer='wl-target', event='drag-motion', prefer=PREFER, actions=drop_actions())
+            return prefer
+
+        def dropped(t, value, x, y):
+            log(peer='wl-target', event='drop', text=value, prefer=PREFER, actions=drop_actions())
+            return True
+
+        def leave(t):
+            log(peer='wl-target', event='drag-leave')
+
+        target.connect('enter', enter)
+        target.connect('motion', motion)
+        target.connect('drop', dropped)
+        target.connect('leave', leave)
+        area.add_controller(target)
+        win.set_child(area)
+        win.connect('close-request', lambda w: app.quit())
+        win.connect('map', ready_once('wl-target'))
+        win.present()
+
+    app.connect('activate', activate)
+    app.run([])
+
+
+def wl_source():
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Gdk', '4.0')
+    from gi.repository import Gtk, Gdk, GLib
+
+    name = lambda a: flag_names(Gdk.DragAction, a)
+    app = Gtk.Application(application_id='test.dnd.source')
+
+    def activate(app):
+        win = Gtk.ApplicationWindow(application=app, title='dnd-wl-source')
+        win.set_default_size(240, 180)
+        area = Gtk.DrawingArea()
+        area.set_content_width(240)
+        area.set_content_height(180)
+        src = Gtk.DragSource.new()
+        src.set_actions(Gdk.DragAction.COPY | Gdk.DragAction.MOVE | Gdk.DragAction.ASK)
+
+        def prepare(source, x, y):
+            return Gdk.ContentProvider.new_for_value('wl-source text')
+
+        def drag_begin(source, drag):
+            log(peer='wl-source', event='drag-begin', actions=name(drag.get_actions()))
+
+        def drag_end(source, drag, delete_data):
+            log(peer='wl-source', event='drag-end', action=name(drag.get_selected_action()),
+                delete=bool(delete_data))
+
+        def drag_cancel(source, drag, reason):
+            log(peer='wl-source', event='drag-cancel', reason=Gdk.DragCancelReason(reason).value_nick)
+            return False
+
+        src.connect('prepare', prepare)
+        src.connect('drag-begin', drag_begin)
+        src.connect('drag-end', drag_end)
+        src.connect('drag-cancel', drag_cancel)
+        area.add_controller(src)
+        win.set_child(area)
+        win.connect('close-request', lambda w: app.quit())
+        win.connect('map', ready_once('wl-source'))
+        win.present()
+
+    app.connect('activate', activate)
+    app.run([])
+
+
+ROLES = {'x-source': x_source, 'x-target': x_target,
+         'wl-target': wl_target, 'wl-source': wl_source}
+if ROLE not in ROLES:
+    sys.exit(f'dnd_peer.py: unknown role {ROLE!r}')
+ROLES[ROLE]()

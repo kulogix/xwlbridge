@@ -12,12 +12,14 @@ translation.
   ct_input.py drag X1 Y1 X2 Y2 [BUTTON]
   ct_input.py key KEYSYM               press and release a keysym name ('a', 'Return', ...) or a number
   ct_input.py keydown KEYSYM           press only (NotifyKeyboardKeysym, state true): held until keyup; for a
-                                       chord: `keydown Super_L key d keyup Super_L`
+                                       chord: `keydown Super_L key d keyup Super_L`, or a modifier held
+                                       during a drag
   ct_input.py keyup KEYSYM             release only (state false); both pause 30 ms after the event, as key does
   ct_input.py press X Y [BUTTON]       separate press/release, for resize-margin tests
   ct_input.py release [BUTTON]
   ct_input.py sleep MS
   ct_input.py waitfile PATH            until PATH exists (25 s at most), keys held meanwhile stay held
+  ct_input.py mark NAME                print "mark NAME T" (T: CLOCK_MONOTONIC, time.monotonic()) on stdout
   ct_input.py serve                    one session for a whole test: each stdin line is a chain of
                                        the commands above, answered by "ok" (or "error ...") on
                                        stdout once it has been sent; "quit" or EOF ends it
@@ -25,8 +27,11 @@ translation.
 Coordinates are desktop pixels and may be fractional (libei's absolute motion takes doubles): an
 exact integer is a pixel's top-left corner, X.5 its centre.  Commands may be chained in one
 invocation (one session, one pointer): `ct_input.py move 10 20 click 1 key a`.  Without
-arguments, one command per line is read from stdin.  Run it inside the scratch session whose
-gnome-shell should receive the input (as run_ct_input.sh does).
+arguments, one command per line is read from stdin.  `ct_input.py --serve` keeps one session (and
+its virtual devices) for its whole life and runs each stdin line as it comes, with no answer (a
+desktop's input devices do not come and go with each gesture; run_dnd_actions.sh reads its marks).
+Run it inside the scratch session whose gnome-shell should receive the input (as run_ct_input.sh
+does).
 SPDX-License-Identifier: MIT
 """
 import ctypes
@@ -182,6 +187,9 @@ class Input:
 
     def pump(self):
         # handle what libei has without waiting (a serving session stays responsive)
+        ready, _, _ = select.select([self.ei_fd], [], [], 0)
+        if not ready:
+            return
         LI.ei_dispatch(self.ei)
         while True:
             ev = LI.ei_get_event(self.ei)
@@ -284,7 +292,7 @@ def commands(argv):
             out.append(('click', button()))
         elif verb == 'drag':
             out.append(('drag', coord(), coord(), coord(), coord(), button()))
-        elif verb in ('key', 'keydown', 'keyup'):
+        elif verb in ('key', 'keydown', 'keyup', 'mark'):
             out.append((verb, words[i]))
             i += 1
         elif verb == 'press':
@@ -339,6 +347,8 @@ def run(inp, cmds):
         elif cmd[0] in ('keydown', 'keyup'):
             inp.key(cmd[1], cmd[0] == 'keydown')
             time.sleep(0.03)
+        elif cmd[0] == 'mark':
+            print(f'mark {cmd[1]} {time.monotonic():.3f}', flush=True)
         elif cmd[0] == 'press':
             inp.move(cmd[1], cmd[2])
             time.sleep(0.03)
@@ -351,6 +361,9 @@ def run(inp, cmds):
             end = time.time() + 25
             while not os.path.exists(cmd[1]) and time.time() < end:
                 time.sleep(0.02)
+        # the session's own events (device pauses, resumes) are read between commands, so a long
+        # session keeps its devices emulating
+        inp.pump()
 
 
 def serve(inp):
@@ -381,6 +394,16 @@ def serve(inp):
 
 
 def main():
+    if sys.argv[1:] == ['--serve']:
+        # one line at a time as it comes, with no answer (run_dnd_actions.sh's marks are its sync)
+        inp = Input()
+        inp.wait()
+        print('ready', flush=True)
+        for line in sys.stdin:
+            if line.strip():
+                run(inp, commands(line.split()))
+        inp.close()
+        return
     if sys.argv[1:] == ['serve']:
         inp = Input()
         inp.wait()

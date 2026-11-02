@@ -285,12 +285,23 @@ pub(super) fn latch_mask(keys: &[u32], modmap: &[(u8, u8)]) -> u8 {
     })
 }
 
-/// The modifier map of keyboard `device` over `x` (XKB on), and the latches for `keys` ([`latch_mask`]).
-pub(super) fn held_modifiers(
-    x: &RustConnection,
-    device: u16,
-    keys: &[u32],
-) -> Result<u8, AnyError> {
+#[cfg(test)]
+thread_local! {
+    static MODMAP_QUERIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The XKB modifier-map replies this thread waited for (tests: a key or
+/// button event must not add one).
+#[cfg(test)]
+pub(super) fn modmap_queries() -> usize {
+    MODMAP_QUERIES.with(|c| c.get())
+}
+
+/// The modifier map of keyboard `device` over `x` (XKB on): (keycode, real
+/// modifiers) pairs; one XKB round trip.
+fn modmap(x: &RustConnection, device: u16) -> Result<Vec<(u8, u8)>, AnyError> {
+    #[cfg(test)]
+    MODMAP_QUERIES.with(|c| c.set(c.get() + 1));
     let map = x
         .xkb_get_map(
             device,
@@ -314,13 +325,38 @@ pub(super) fn held_modifiers(
         )?
         .reply()?
         .map;
-    let modmap: Vec<(u8, u8)> = map
+    Ok(map
         .modmap_rtrn
         .unwrap_or_default()
         .iter()
         .map(|m| (m.keycode, u16::from(m.mods) as u8))
-        .collect();
+        .collect())
+}
+
+/// The modifier map of keyboard `device` over `x` (XKB on): (keycode, real
+/// modifiers) pairs.
+pub(super) fn modifier_map(x: &RustConnection, device: u16) -> Result<Vec<(u8, u8)>, AnyError> {
+    modmap(x, device)
+}
+
+/// The modifier map of keyboard `device` over `x` (XKB on), and the latches for `keys` ([`latch_mask`]).
+#[cfg(test)]
+pub(super) fn held_modifiers(
+    x: &RustConnection,
+    device: u16,
+    keys: &[u32],
+) -> Result<u8, AnyError> {
+    let modmap = modmap(x, device)?;
     Ok(latch_mask(keys, &modmap))
+}
+
+/// The first keycode in the cached modifier map `modmap` that depresses one
+/// of `mask`'s real modifier bits (used to mirror GNOME's drag action).
+pub(super) fn modifier_keycode_in(modmap: &[(u8, u8)], mask: u8) -> Option<u8> {
+    modmap
+        .iter()
+        .find(|(_, m)| m & mask != 0)
+        .map(|(kc, _)| *kc)
 }
 
 #[cfg(test)]

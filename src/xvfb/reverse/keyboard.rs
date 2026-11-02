@@ -27,13 +27,47 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {
                     return;
                 };
-                crate::vlog!("-showwindows: keyboard entered {w:#x} (serial {serial})");
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_keyboard enter {w:#x} (serial {serial}) keys {:?}",
+                    state.dispatch_tag(),
+                    keycodes(&keys)
+                );
                 state.keyboard_enter_serial = serial;
                 state.keyboard_away = false;
+                // the enter that ends one of the bridge's own drags (the
+                // leave at its start was deferred): keys let go during the
+                // drag go up, the injected modifiers reconcile
+                let left = state.dnd_deferred_leave;
+                let ending = left.is_some();
+                let same = ending && left == Some(w);
+                if let Some(l) = left
+                    && l != w
+                {
+                    // another window's: the deferred leave is applied first
+                    state.apply_deferred_leave();
+                }
+                state.dnd_deferred_leave = None;
+                if ending {
+                    let held = keycodes(&keys);
+                    let injected: Vec<(crate::xvfb::dnd::Modifier, u32)> = state
+                        .injected_keys
+                        .iter()
+                        .map(|(which, kc)| (*which, u32::from(kc.saturating_sub(8))))
+                        .collect();
+                    let cmds = state.dnd.keyboard_enter(&held, &injected);
+                    state.dnd_apply(cmds);
+                    state.injected_keys.clear();
+                    state.release_keys_not_in(&held);
+                    if state.windows.contains_key(&w) && held.contains(&1) {
+                        // a cancelling Escape is among the keys mutter's
+                        // drag grab hands over at the drag's end
+                        state.dnd_escape = true;
+                    }
+                }
                 on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
                 // keys and modifiers already held: latch the modifiers for the next key or button, as Xwayland
                 // marks the held keys down when the keyboard comes (XTest would deliver a KeyPress instead)
-                let held = held_latches(&state.x, state.devs.keyboard, &keys);
+                let held = held_latches(&state.modmap, &keys);
                 // mutter's modifiers follow: set and report all of them again (latches, layout)
                 state.kbd_state.reset();
                 state.kbd_state.set_held(held);
@@ -49,8 +83,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                         "-showwindows: keyboard entered {w:#x} (never focusable): X focus stays"
                     );
                 } else {
-                    state.set_active(Some(w));
-                    state.sync_focused(w);
+                    // the deferred leave ending on the same window: the
+                    // desktop's active window and the window's state did
+                    // not change, so do not rewrite them (GNOME's own
+                    // Xwayland sends no PropertyNotify then)
+                    if !same {
+                        state.set_active(Some(w));
+                        state.sync_focused(w);
+                    }
                     if w == state.root {
                         if let Some(f) = state.canvas.as_ref().and_then(|c| c.focus) {
                             state.focus_x(f);
@@ -93,6 +133,23 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             // seat keyboard and that keyboard's master
             wl_keyboard::Event::RepeatInfo { rate, delay } => state.desktop_repeat(rate, delay),
             wl_keyboard::Event::Leave { .. } => {
+                // mutter's drag grab gives the keyboard no focus while an X
+                // app's drag leaves its window: the keys stay down in X and
+                // the focus stays until the drag-ending enter reconciles
+                if state.dnd.holds_buttons() {
+                    if state.dnd_deferred_leave.is_none() {
+                        state.dnd_deferred_leave = state.keyboard_on;
+                    }
+                    crate::vlog!(
+                        "-showwindows: dispatch {} wl_keyboard leave during the bridge's own drag: deferred",
+                        state.dispatch_tag()
+                    );
+                    return;
+                }
+                crate::vlog!(
+                    "-showwindows: dispatch {} wl_keyboard leave (not a drag)",
+                    state.dispatch_tag()
+                );
                 state.release_keys();
                 state.kbd_state.clear_held();
                 // (mutter tells the next client its own modifiers)
@@ -121,6 +178,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 if pressed {
                     state.input_time = time;
                     state.input_on(state.keyboard_on);
+                } else if key == 1 && state.dnd_escape {
+                    // the cancelling Escape's release came after the enter in
+                    // this dispatch: KeyEscape must not leave it down
+                    state.dnd_escape_release = true;
                 }
                 state.key(key, pressed);
             }
@@ -129,20 +190,19 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
     }
 }
 
-/// The real modifiers of the keys held at `enter`, or none if the X server's modifier map cannot be read (logged:
-/// the next key is plain, as before).
-fn held_latches(x: &x11rb::rust_connection::RustConnection, device: u16, keys: &[u8]) -> u8 {
+/// The evdev keycodes of a `wl_keyboard.enter`'s keys.
+fn keycodes(keys: &[u8]) -> Vec<u32> {
+    keys.chunks_exact(4)
+        .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
+/// The real modifiers the keys held at `enter` depress, from the reverse
+/// keyboard's cached modifier map (no X round trip).
+fn held_latches(modmap: &[(u8, u8)], keys: &[u8]) -> u8 {
     let keys: Vec<u32> = keys
         .chunks_exact(4)
         .map(|b| u32::from_ne_bytes(b.try_into().unwrap()))
         .collect();
-    match super::kbdstate::held_modifiers(x, device, &keys) {
-        Ok(m) => m,
-        Err(e) => {
-            crate::vlog!(
-                "-showwindows: can't read the reverse keyboard's modifier map for held keys: {e}"
-            );
-            0
-        }
-    }
+    super::kbdstate::latch_mask(&keys, modmap)
 }

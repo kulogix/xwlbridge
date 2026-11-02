@@ -11989,6 +11989,25 @@ pub(super) mod tests {
         assert!(!root_windows(&bed, b"_NET_CLIENT_LIST_STACKING").contains(&d));
     }
 
+    /// [`arm_x_source`] with button 1 pressed in X by `State::button`.
+    fn arm_x_source_pressed(bed: &mut Bed, w: Window, serial: u32) {
+        let selection = bed.atom(b"XdndSelection");
+        bed.client
+            .set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        bed.client.flush().unwrap();
+        bed.settle();
+        bed.state.windows.get_mut(&w).unwrap().press_serial = serial;
+        bed.state.press_serial = serial;
+        bed.state.button(0x110, true);
+        bed.state.held_on = Some(w);
+        bed.client
+            .set_selection_owner(w, selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        bed.client.flush().unwrap();
+        bed.settle();
+    }
+
     /// Takes XdndSelection on `w` with button `serial` held on it (the
     /// pointer path's state), as the start of an X app's drag.
     fn arm_x_source(bed: &mut Bed, w: Window, serial: u32) {
@@ -12069,9 +12088,20 @@ pub(super) mod tests {
     /// its `XdndEnter` started the Wayland source. Returns the window and
     /// source.
     fn started_x_drag(bed: &mut Bed) -> (Window, u32) {
+        started_x_drag_with(bed, false)
+    }
+
+    /// [`started_x_drag`]; `pressed`: the button is pressed in X too, through
+    /// the bridge's own path (`State::button`, XTest on the reverse pointer),
+    /// so a test can read the X button state.
+    fn started_x_drag_with(bed: &mut Bed, pressed: bool) -> (Window, u32) {
         let w = aware_window(bed, (20, 20, 300, 200), 5);
         bed.settle();
-        arm_x_source(bed, w, 77);
+        if pressed {
+            arm_x_source_pressed(bed, w, 77);
+        } else {
+            arm_x_source(bed, w, 77);
+        }
         assert!(bed.state.dnd.armed());
         bed.state.dnd_origin_left();
         bed.settle();
@@ -12155,6 +12185,719 @@ pub(super) mod tests {
             vec![(source, crate::xvfb::dnd::ALL)]
         );
         assert!(books.errors.is_empty(), "{:?}", books.errors);
+    }
+
+    /// Delivers one `wl_keyboard` event to the bridge and works the
+    /// dispatch's end, as the loop does.
+    fn deliver_keyboard(bed: &mut Bed, ev: wayland_client::protocol::wl_keyboard::Event) {
+        let keyboard = bed
+            .state
+            .keyboard
+            .clone()
+            .expect("the bridge has a keyboard");
+        wayland_client::Dispatch::<wayland_client::protocol::wl_keyboard::WlKeyboard, ()>::event(
+            &mut bed.state,
+            &keyboard,
+            ev,
+            &(),
+            &bed.wl,
+            &bed.qh,
+        );
+        bed.state.after_dispatch(&bed.qh);
+        bed.state.dnd_tick();
+    }
+
+    /// Delivers one `wl_keyboard` event without ending the dispatch, so a
+    /// test can put several in one batch.
+    fn feed_keyboard(bed: &mut Bed, ev: wayland_client::protocol::wl_keyboard::Event) {
+        let keyboard = bed
+            .state
+            .keyboard
+            .clone()
+            .expect("the bridge has a keyboard");
+        wayland_client::Dispatch::<wayland_client::protocol::wl_keyboard::WlKeyboard, ()>::event(
+            &mut bed.state,
+            &keyboard,
+            ev,
+            &(),
+            &bed.wl,
+            &bed.qh,
+        );
+    }
+
+    fn keyboard_leave(bed: &mut Bed, w: Window, serial: u32) {
+        let surface = bed.state.windows[&w].surface.clone();
+        deliver_keyboard(
+            bed,
+            wayland_client::protocol::wl_keyboard::Event::Leave { serial, surface },
+        );
+    }
+
+    fn keyboard_enter(bed: &mut Bed, serial: u32, w: Window, keys: &[u32]) {
+        let surface = bed.state.windows[&w].surface.clone();
+        let keys = keys.iter().flat_map(|k| k.to_ne_bytes()).collect();
+        deliver_keyboard(
+            bed,
+            wayland_client::protocol::wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys,
+            },
+        );
+    }
+
+    /// X key `kc` is down: core QueryKeymap on the bridge's own connection,
+    /// whose ClientPointer is the reverse master, reads the reverse keyboard.
+    fn x_key_down(bed: &Bed, kc: u8) -> bool {
+        let keys = bed.state.x.query_keymap().unwrap().reply().unwrap().keys;
+        keys[usize::from(kc / 8)] & (1 << (kc % 8)) != 0
+    }
+
+    /// The reverse pointer's button mask (core QueryPointer on the bridge's
+    /// connection; Button1Mask is 0x100).
+    fn x_buttons(bed: &Bed) -> u16 {
+        u16::from(
+            bed.state
+                .x
+                .query_pointer(bed.root)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .mask,
+        )
+    }
+
+    /// Selects core and XI2 (every master) FocusOut on `w` for the client,
+    /// and drops what the client received so far.
+    fn select_focus_out(bed: &Bed, w: Window) {
+        use x11rb::protocol::xinput;
+        bed.client
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::FOCUS_CHANGE),
+            )
+            .unwrap();
+        bed.client
+            .xinput_xi_select_events(
+                w,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![xinput::XIEventMask::FOCUS_OUT],
+                }],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        while let Ok(Some(_)) = bed.client.poll_for_event() {}
+    }
+
+    /// The FocusOut events (core or XI2) `w` got since the last call.
+    fn focus_outs(bed: &Bed, w: Window) -> usize {
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut n = 0;
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            match ev {
+                x11rb::protocol::Event::FocusOut(e) if e.event == w => n += 1,
+                x11rb::protocol::Event::XinputFocusOut(e) if e.event == w => n += 1,
+                _ => {}
+            }
+        }
+        n
+    }
+
+    /// mutter's drag of the bridge's source `source` enters the shown
+    /// window `w2` (one that speaks XDND) with the bridge's own offer: the
+    /// first target event, then the offer, its type and every action.
+    fn own_offer_over(bed: &mut Bed, source: u32, w2: Window) -> u32 {
+        bed.mutter.source_target(source, None);
+        let device = data_device(bed);
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, "text/uri-list");
+        bed.mutter.offer_source_actions(offer, 7);
+        let surface = bed.state.windows[&w2].surface.id().protocol_id();
+        bed.mutter
+            .enter(device, 90, surface, 10.0, 10.0, Some(offer));
+        bed.settle();
+        assert!(
+            bed.mutter.books().offer_actions.contains(&(offer, 7, 1)),
+            "the own offer over an XDND window takes a copy: {:?}",
+            bed.mutter.books().errors
+        );
+        offer
+    }
+
+    /// Selects XI2 raw key presses and releases on the root for the client
+    /// (every master), and drops what it received so far.
+    fn select_raw_keys(bed: &Bed) {
+        use x11rb::protocol::xinput;
+        bed.client
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        bed.client
+            .xinput_xi_select_events(
+                bed.root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_PRESS | xinput::XIEventMask::RAW_KEY_RELEASE,
+                    ],
+                }],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        while let Ok(Some(_)) = bed.client.poll_for_event() {}
+    }
+
+    /// The raw key events since the last call, in the X server's order.
+    fn raw_keys(bed: &Bed) -> Vec<String> {
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut order = Vec::new();
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            match ev {
+                x11rb::protocol::Event::XinputRawKeyPress(e) => {
+                    order.push(format!("press {}", e.detail))
+                }
+                x11rb::protocol::Event::XinputRawKeyRelease(e) => {
+                    order.push(format!("release {}", e.detail))
+                }
+                _ => {}
+            }
+        }
+        order
+    }
+
+    /// The drag's end in one dispatch, as mutter sends it: `cancelled`, then
+    /// the drag-ending keyboard enter on `w` with `keys`, then the
+    /// dispatch's end.
+    fn cancel_with_enter(bed: &mut Bed, source: u32, w: Window, keys: &[u32]) {
+        bed.mutter.source_cancelled(source);
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_keyboard(
+            bed,
+            wayland_client::protocol::wl_keyboard::Event::Enter {
+                serial: 702,
+                surface,
+                keys: keys.iter().flat_map(|k| k.to_ne_bytes()).collect(),
+            },
+        );
+        bed.state.after_dispatch(&bed.qh);
+        bed.state.x.flush().unwrap();
+    }
+
+    /// K: the keyboard leave at the start of the bridge's own drag is
+    /// deferred. Between it and the drag-ending enter, the desktop keyboard
+    /// stays on the origin, the X focus stays (no FocusOut), and the key held
+    /// for the drag stays down in X.
+    #[test]
+    fn a_drag_starting_keyboard_leave_keeps_the_keys_and_the_x_focus() {
+        let mut bed = bed!(true, []);
+        let (w, _source) = started_x_drag(&mut bed);
+        focus_keyboard(&mut bed, w, 700);
+        bed.state.focus_x(w);
+        // Shift_L held for the drag: X key 50, through XTest
+        bed.state.key(42, true);
+        select_focus_out(&bed, w);
+        let x_focus = bed.state.x_focus;
+        assert_eq!(x_focus, Some(w));
+        assert!(x_key_down(&bed, 50));
+        keyboard_leave(&mut bed, w, 701);
+        bed.settle();
+        // between the leave and the enter
+        assert!(bed.state.dnd.holds_buttons());
+        assert_eq!(bed.state.keyboard_on, Some(w), "no keyboard_left");
+        assert_eq!(bed.state.x_focus, x_focus, "the X focus stays");
+        assert_eq!(focus_outs(&bed, w), 0, "no FocusOut mid-drag");
+        assert!(x_key_down(&bed, 50), "the key held for the drag stays down");
+        keyboard_enter(&mut bed, 702, w, &[42]);
+        assert!(x_key_down(&bed, 50), "still held at the enter");
+        assert_eq!(focus_outs(&bed, w), 0);
+    }
+
+    /// K: the drag ends (`cancelled`) and the drag-ending enter, in that
+    /// dispatch, no longer holds the key: it goes up in X.
+    #[test]
+    fn a_drag_ending_keyboard_enter_releases_the_keys_let_go() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        focus_keyboard(&mut bed, w, 700);
+        bed.state.key(42, true);
+        keyboard_leave(&mut bed, w, 701);
+        assert!(x_key_down(&bed, 50), "deferred: still down");
+        cancel_with_enter(&mut bed, source, w, &[]);
+        assert!(!bed.state.dnd.holds_buttons(), "the drag ended there");
+        assert!(!x_key_down(&bed, 50), "the key let go is up in X");
+        assert!(!bed.state.keys_held.contains(50));
+        assert_eq!(bed.state.keyboard_on, Some(w));
+    }
+
+    /// K detail: the drag's deferred leave and its enter on the same window
+    /// write no `_NET_ACTIVE_WINDOW` (GNOME's Xwayland keeps the key focus
+    /// on the origin, drag_xgrab_get_focus_surface :854).
+    #[test]
+    fn a_drag_ending_enter_on_the_origin_writes_no_active_window() {
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (w, source) = started_x_drag(&mut bed);
+        focus_keyboard(&mut bed, w, 700);
+        let active = bed.atom(b"_NET_ACTIVE_WINDOW");
+        // set_active writes in this bed (the count below means something)
+        bed.state.set_active(Some(w));
+        bed.state.x.sync().unwrap();
+        assert_eq!(root_windows(&bed, b"_NET_ACTIVE_WINDOW"), vec![w]);
+        bed.client
+            .change_window_attributes(
+                bed.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        while let Ok(Some(_)) = bed.client.poll_for_event() {}
+        keyboard_leave(&mut bed, w, 701);
+        cancel_with_enter(&mut bed, source, w, &[]);
+        bed.settle();
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut writes = 0;
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            if let x11rb::protocol::Event::PropertyNotify(e) = ev
+                && e.window == bed.root
+                && e.atom == active
+            {
+                writes += 1;
+            }
+        }
+        assert!(!bed.state.dnd.holds_buttons());
+        assert_eq!(bed.state.keyboard_on, Some(w));
+        assert_eq!(writes, 0, "_NET_ACTIVE_WINDOW rewritten");
+    }
+
+    /// E: `cancelled` and the KEY_ESC enter in one dispatch: the X source
+    /// gets the Escape press before the release of its button (XI2 raw
+    /// events on the root, in the order the X server made them), as on
+    /// GNOME's Xwayland where it sees the key first; the user's release of
+    /// Escape follows.
+    #[test]
+    fn an_escape_cancel_presses_escape_in_x_before_the_release() {
+        use x11rb::protocol::xinput;
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag_with(&mut bed, true);
+        assert_ne!(x_buttons(&bed) & 0x100, 0, "button 1 is down in X");
+        focus_keyboard(&mut bed, w, 700);
+        keyboard_leave(&mut bed, w, 701);
+        bed.client
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        bed.client
+            .xinput_xi_select_events(
+                bed.root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_PRESS
+                            | xinput::XIEventMask::RAW_KEY_RELEASE
+                            | xinput::XIEventMask::RAW_BUTTON_RELEASE,
+                    ],
+                }],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        while let Ok(Some(_)) = bed.client.poll_for_event() {}
+        cancel_with_enter(&mut bed, source, w, &[1]);
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut order = Vec::new();
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            match ev {
+                x11rb::protocol::Event::XinputRawKeyPress(e) => {
+                    order.push(format!("press {}", e.detail))
+                }
+                x11rb::protocol::Event::XinputRawKeyRelease(e) => {
+                    order.push(format!("release {}", e.detail))
+                }
+                x11rb::protocol::Event::XinputRawButtonRelease(e) => {
+                    order.push(format!("button-release {}", e.detail))
+                }
+                _ => {}
+            }
+        }
+        let escape = order.iter().position(|e| e == "press 9");
+        let release = order.iter().position(|e| e == "button-release 1");
+        assert!(
+            escape.is_some() && release.is_some() && escape < release,
+            "{order:?}"
+        );
+        assert_eq!(x_buttons(&bed) & 0x100, 0, "button 1 is up");
+        assert!(x_key_down(&bed, 9), "the X source got the press");
+        assert!(!order.contains(&"release 9".to_owned()), "{order:?}");
+        // the user's own release of Escape reaches X
+        feed_keyboard(
+            &mut bed,
+            wayland_client::protocol::wl_keyboard::Event::Key {
+                serial: 703,
+                time: 2,
+                key: 1,
+                state: wayland_client::WEnum::Value(
+                    wayland_client::protocol::wl_keyboard::KeyState::Released,
+                ),
+            },
+        );
+        bed.state.after_dispatch(&bed.qh);
+        assert!(!x_key_down(&bed, 9), "Escape is up again");
+    }
+
+    /// E decision: the KEY_ESC enter comes a dispatch after `cancelled`.
+    /// The first dispatch ends the X drag through XDND as before (the
+    /// refusing status, the release, at its end), and the later enter is a
+    /// plain one: no Escape is pressed in X.
+    #[test]
+    fn an_escape_enter_a_dispatch_after_the_cancel_presses_no_escape() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag_with(&mut bed, true);
+        focus_keyboard(&mut bed, w, 700);
+        keyboard_leave(&mut bed, w, 701);
+        client_messages(&bed);
+        bed.mutter.source_cancelled(source);
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        bed.state.after_dispatch(&bed.qh);
+        bed.state.x.flush().unwrap();
+        assert!(!bed.state.dnd.holds_buttons());
+        assert!(bed.state.buttons_down.is_empty());
+        assert_eq!(
+            x_buttons(&bed) & 0x100,
+            0,
+            "released at the first dispatch's end"
+        );
+        let messages = client_messages(&bed);
+        let statuses = message_of(&messages, &bed, b"XdndStatus");
+        let last = statuses.last().expect("the refusal");
+        assert_eq!(last.data.as_data32()[1] & 1, 0);
+        assert!(bed.state.dnd_deferred_leave.is_none(), "the leave applied");
+        keyboard_enter(&mut bed, 702, w, &[1]);
+        assert!(!x_key_down(&bed, 9), "no Escape pressed in X");
+        assert!(!bed.state.keys_held.contains(9));
+    }
+
+    /// B7: a Shift held before the press is the user's own: the sync at the
+    /// arm tells the machine (mutter's drag starts from the modifiers held
+    /// then, :816), so GNOME's move over a shown X window is explained
+    /// already and nothing is injected.
+    #[test]
+    fn a_shift_held_before_the_drag_is_not_injected_again() {
+        let mut bed = bed!(true, []);
+        let w2 = aware_window(&bed, (360, 20, 300, 200), 5);
+        bed.settle();
+        // Shift_L (X 50) while the machine is idle
+        bed.state.key(42, true);
+        let (_w, source) = started_x_drag(&mut bed);
+        let offer = own_offer_over(&mut bed, source, w2);
+        bed.mutter.offer_action(offer, 2);
+        bed.settle();
+        assert!(
+            bed.state.injected_keys.is_empty(),
+            "{:?}",
+            bed.state.injected_keys
+        );
+        assert_eq!(bed.state.dnd.injected(), 0);
+        assert!(x_key_down(&bed, 50), "the user's Shift stays down in X");
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// B7: a middle-button drag is GNOME's ask (BUTTON2_MASK, :426): the
+    /// sync at the arm tells the machine, so no Alt is injected for it.
+    #[test]
+    fn a_middle_button_drag_injects_no_alt() {
+        let mut bed = bed!(true, []);
+        let w2 = aware_window(&bed, (360, 20, 300, 200), 5);
+        bed.settle();
+        // BTN_MIDDLE: X button 2 while the machine is idle
+        bed.state.button(0x112, true);
+        assert_ne!(x_buttons(&bed) & 0x200, 0, "button 2 is down in X");
+        let (_w, source) = started_x_drag(&mut bed);
+        let offer = own_offer_over(&mut bed, source, w2);
+        bed.mutter.offer_action(offer, 4);
+        bed.settle();
+        assert!(
+            bed.state.injected_keys.is_empty(),
+            "{:?}",
+            bed.state.injected_keys
+        );
+        assert_eq!(bed.state.dnd.injected(), 0);
+        assert!(!x_key_down(&bed, 64), "no Alt in X");
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// N4: the injected Alt goes on the modifier map's first Mod1 key, here
+    /// not 64 (the map puts Mod1 on keycode 133 only, as altwin:swap_alt_win
+    /// puts it on the Super key), and the drag-ending enter is compared with
+    /// that key: the user holding it (evdev 125) keeps it down.
+    #[test]
+    fn an_injected_alt_on_another_key_stays_down_when_the_enter_holds_it() {
+        let mut bed = bed!(true, []);
+        let map = bed.state.x.get_modifier_mapping().unwrap().reply().unwrap();
+        let per = usize::from(map.keycodes_per_modifier());
+        let mut codes = map.keycodes.clone();
+        for c in codes.iter_mut() {
+            if *c == 133 {
+                *c = 0;
+            }
+        }
+        for (i, c) in codes[3 * per..4 * per].iter_mut().enumerate() {
+            *c = if i == 0 { 133 } else { 0 };
+        }
+        let status = bed
+            .state
+            .x
+            .set_modifier_mapping(&codes)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .status;
+        assert_eq!(status, x11rb::protocol::xproto::MappingStatus::SUCCESS);
+        bed.state.refresh_modmap();
+        assert_eq!(
+            crate::xvfb::reverse::kbdstate::modifier_keycode_in(&bed.state.modmap, 8),
+            Some(133)
+        );
+        let w2 = aware_window(&bed, (360, 20, 300, 200), 5);
+        bed.settle();
+        let (w, source) = started_x_drag(&mut bed);
+        focus_keyboard(&mut bed, w, 700);
+        keyboard_leave(&mut bed, w, 701);
+        let offer = own_offer_over(&mut bed, source, w2);
+        // GNOME asks (the user's Alt, which is the Super key here)
+        bed.mutter.offer_action(offer, 4);
+        bed.settle();
+        assert_eq!(
+            bed.state.injected_keys,
+            vec![(crate::xvfb::dnd::Modifier::Alt, 133)]
+        );
+        assert!(x_key_down(&bed, 133));
+        cancel_with_enter(&mut bed, source, w, &[125]);
+        assert!(bed.state.injected_keys.is_empty());
+        assert!(x_key_down(&bed, 133), "nothing released: the user holds it");
+        assert!(bed.state.keys_held.contains(133));
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// K: a drag that ends without a keyboard enter applies the deferred
+    /// leave as before.
+    #[test]
+    fn a_drag_ending_without_an_enter_applies_the_deferred_leave() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        bed.state.focus_x(w);
+        focus_keyboard(&mut bed, w, 700);
+        bed.state
+            .keys_held
+            .press(50, super::super::coreroute::Device::Reverse);
+        keyboard_leave(&mut bed, w, 701);
+        assert!(bed.state.dnd.holds_buttons());
+        // the compositor cancels the bridge's source, and no keyboard enter
+        // comes in that dispatch
+        let id = bed
+            .state
+            .dnd_sources
+            .iter()
+            .find(|(_, o)| o.id().protocol_id() == source)
+            .map(|(&id, _)| id)
+            .expect("the drag's source");
+        let cmds = bed.state.dnd.source_cancelled(id, 0);
+        bed.state.dnd_apply(cmds);
+        bed.state.after_dispatch(&bed.qh);
+        bed.state.dnd_tick();
+        assert!(!bed.state.dnd.holds_buttons());
+        assert_eq!(bed.state.keyboard_on, None);
+        assert!(bed.state.keyboard_away);
+        assert!(bed.state.keys_held.is_empty());
+    }
+
+    /// B5: key and button events with no drag cost no XKB round trip (the
+    /// modifier map is cached).
+    #[test]
+    fn a_hundred_keys_with_no_drag_ask_the_x_server_no_modifier_map() {
+        let mut bed = bed!(true, []);
+        let before = crate::xvfb::reverse::kbdstate::modmap_queries();
+        for i in 0..100u32 {
+            bed.state.key(30 + (i % 10), true);
+            bed.state.key(30 + (i % 10), false);
+        }
+        bed.state.button(0x110, true);
+        bed.state.button(0x110, false);
+        let after = crate::xvfb::reverse::kbdstate::modmap_queries();
+        assert_eq!(after, before, "each event asked the X server for the map");
+    }
+
+    /// N1: the drag-ending enter carries Escape and its release comes in the
+    /// same dispatch: the bridge's KeyEscape must press and release at once,
+    /// or Escape stays down and autorepeats.
+    #[test]
+    fn an_escape_released_in_the_same_dispatch_does_not_stay_down() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        focus_keyboard(&mut bed, w, 700);
+        // start_drag's keyboard leave (deferred): the enter below ends the drag
+        keyboard_leave(&mut bed, w, 699);
+        select_raw_keys(&bed);
+        let id = bed
+            .state
+            .dnd_sources
+            .iter()
+            .find(|(_, o)| o.id().protocol_id() == source)
+            .map(|(&id, _)| id)
+            .expect("the drag's source");
+        let cmds = bed.state.dnd.source_cancelled(id, 0);
+        bed.state.dnd_apply(cmds);
+        // the enter with Escape, then its release, in one dispatch
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_keyboard(
+            &mut bed,
+            wayland_client::protocol::wl_keyboard::Event::Enter {
+                serial: 701,
+                surface: surface.clone(),
+                keys: 1u32.to_ne_bytes().to_vec(),
+            },
+        );
+        feed_keyboard(
+            &mut bed,
+            wayland_client::protocol::wl_keyboard::Event::Key {
+                serial: 702,
+                time: 1,
+                key: 1,
+                state: wayland_client::WEnum::Value(
+                    wayland_client::protocol::wl_keyboard::KeyState::Released,
+                ),
+            },
+        );
+        bed.state.after_dispatch(&bed.qh);
+        bed.state.x.flush().unwrap();
+        // the raw key events the X server made: Escape pressed for the X
+        // source, then released
+        let order = raw_keys(&bed);
+        let press = order.iter().position(|e| e == "press 9");
+        let release = order.iter().rposition(|e| e == "release 9");
+        assert!(
+            press.is_some() && release.is_some() && press < release,
+            "{order:?}"
+        );
+        assert!(
+            !bed.state.keys_held.contains(9),
+            "Escape was left recorded when it was already released"
+        );
+        assert!(!bed.state.dnd_escape_release);
+        // and it is up in X, not only in the bridge's bookkeeping
+        let map = bed.state.x.query_keymap().unwrap().reply().unwrap().keys;
+        assert_eq!(map[1] & 0x02, 0, "X key 9 (Escape) is still down");
+    }
+
+    /// B3: the origin window going away outside a Wayland dispatch releases
+    /// the X buttons at once (the poll can sleep a second before the next
+    /// after_dispatch).
+    #[test]
+    fn an_origin_going_away_releases_the_buttons_without_a_dispatch() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag_with(&mut bed, true);
+        bed.state.keys_held.take();
+        assert!(bed.state.dnd.holds_buttons());
+        assert_ne!(x_buttons(&bed) & 0x100, 0, "button 1 is down in X");
+        bed.client.unmap_window(w).unwrap();
+        bed.client.flush().unwrap();
+        // wait for the X server to read it, still without a Wayland dispatch
+        bed.state.x.sync().unwrap();
+        // one X pass only: no Wayland dispatch, no after_dispatch
+        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+            bed.state.x_event(ev, seq, &bed.qh);
+        }
+        bed.state.x.flush().unwrap();
+        assert!(
+            !bed.state.dnd.holds_buttons(),
+            "the drag was cancelled on the X event"
+        );
+        assert!(bed.state.buttons_down.is_empty(), "the X buttons went up");
+        assert_eq!(
+            x_buttons(&bed) & 0x100,
+            0,
+            "button 1 is up in X (QueryPointer on the reverse pointer)"
+        );
+        assert!(
+            !proxy_mapped(&bed) || bed.state.dnd.outbound_deadline().is_some(),
+            "P is unmapped or has a deadline to be"
+        );
+        // the source was destroyed on the same pass
+        let _ = source;
+    }
+
+    /// Delivers one `wl_pointer` event to the bridge (no dispatch end).
+    fn feed_pointer(bed: &mut Bed, ev: wayland_client::protocol::wl_pointer::Event) {
+        let pointer = bed.state.pointer.clone().expect("the bridge has a pointer");
+        wayland_client::Dispatch::<wayland_client::protocol::wl_pointer::WlPointer, ()>::event(
+            &mut bed.state,
+            &pointer,
+            ev,
+            &(),
+            &bed.wl,
+            &bed.qh,
+        );
+    }
+
+    /// DND-2 under mutter's implicit grab: while the button is held the
+    /// pointer's focus stays on the surface it went down on
+    /// (default_get_focus_surface, meta-wayland-seat.c:202), so an X drag
+    /// leaving its window is motion outside that surface, never a
+    /// `wl_pointer.leave`: that motion maps P (the probe starts).
+    #[test]
+    fn an_armed_x_drag_probes_when_the_motion_leaves_its_window() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_pointer(
+            &mut bed,
+            wayland_client::protocol::wl_pointer::Event::Enter {
+                serial: 60,
+                surface,
+                surface_x: 100.0,
+                surface_y: 100.0,
+            },
+        );
+        bed.settle();
+        arm_x_source(&mut bed, w, 77);
+        assert!(bed.state.dnd.armed());
+        // inside the window: still armed
+        feed_pointer(
+            &mut bed,
+            wayland_client::protocol::wl_pointer::Event::Motion {
+                time: 1,
+                surface_x: 290.0,
+                surface_y: 100.0,
+            },
+        );
+        bed.settle();
+        assert!(bed.state.dnd.armed());
+        assert!(!proxy_mapped(&bed));
+        // out of it, still on the origin's surface (the implicit grab)
+        feed_pointer(
+            &mut bed,
+            wayland_client::protocol::wl_pointer::Event::Motion {
+                time: 2,
+                surface_x: 420.0,
+                surface_y: 100.0,
+            },
+        );
+        bed.settle();
+        assert!(!bed.state.dnd.armed(), "the probe started");
+        assert!(proxy_mapped(&bed), "P is mapped for the X source");
+        assert!(bed.mutter.books().errors.is_empty());
     }
 
     /// `XdndDrop` to `to` from the X source `source`.

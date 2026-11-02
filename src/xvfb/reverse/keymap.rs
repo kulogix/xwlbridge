@@ -604,6 +604,8 @@ impl State {
                         plan.describe()
                     );
                     self.keymap.loaded = None;
+                    // the keyboards loaded before this one have the new map
+                    self.refresh_modmap();
                     return;
                 }
             }
@@ -618,6 +620,9 @@ impl State {
         self.keymap.loaded = Some((plan, keyboards));
         // a keymap load resets the keyboard's controls: GNOME's repeat rate and delay go on again
         self.reapply_repeat();
+        // the reverse keyboard's modifier map changed: cache it for the DnD
+        // mirror (no XKB round trip per key or button)
+        self.refresh_modmap();
     }
 
     /// The reverse master keyboard and the keyboards attached to it, as the X server lists them now.
