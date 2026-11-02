@@ -166,6 +166,33 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   outside it, in the surface's input region) and where windows
   open, maximise and restore are checked too, and screenshots of the frame are kept (`shot.*.png` in `OUT`) for
   comparisons between builds (49 checks on Xvnc, 44 on the other engines).
+- `ux_pixels/run_ux_pixels.sh BRIDGE OUT`: the pixel harness of `-showwindows` (V0a). Each cell (desktop scale 1 and
+  2, Adwaita light and dark; about 35 s each, 3 minutes for the four) is a headless gnome-shell on a #00ff00
+  wallpaper, with a settings portal and a keyboard as on a GNOME desktop, showing the same measuring X client
+  (`uxpattern.py`: corner squares, two-pixel edge signatures, a 3 x 3 target grid, a frame number) through the bridge
+  (`-engine xvnc`), as the content of a native libadwaita window (`uxnative.py`, the reference for the frame) and on
+  GNOME's own Xwayland (the reference for input). `uxan` (`ux_pixels/analysis`: a Rust crate with no dependencies but
+  a vendored C PNG codec) then checks each cell against those references, 31 numbers with a threshold each: corners
+  (radius, no client colour beyond the arc, crop MAE, antialiasing), the content origin (the client's pixels exactly
+  at the frame's origin + 46 x S, the frame number shown, no see-through rows), the header (height, width = content
+  width, band MAE, the focused state's title ink, nothing over a maximised window, whose top rows must be the client's
+  own), the shadow (no bare wallpaper within 12 logical px of each edge or at the bottom corners, profile MAE per
+  side), clicks (libei through
+  `ConnectToEIS`: each target arrives at the X pixel clicked, and a press that comes with the pointer's entry arrives
+  as on GNOME's Xwayland) and the protocol (no `invalid window geometry` warning, no protocol error, every committed
+  buffer its viewport destination x S, every window geometry within its surface). Results: `OUT/cell-*/checks.txt`,
+  `checks.jsonl` and `verdict.txt`, a line per cell in `OUT/summary.txt`; a check that cannot be measured fails. `uxan
+  selftest DIR` runs the same checks on crafted cells (26 defects, each of which must fail its class, and the clean
+  cells, which must pass all; each of the 31 metrics must fail on some defect), and `UXAN_MUTATE=CLASS` turns a class
+  off to show what it alone catches. Run it in a
+  container with gnome-shell, Xvnc, python3-xlib, python3-dbus, PyGObject with GTK 4 and libadwaita, libei and cargo
+  (or `UXAN=` a built uxan), e.g. `docker run --rm --network none -v "$PWD":/src:ro -v
+  "$PWD/target/release/xwlbridge":/xwlbridge:ro -v /tmp/ux:/out IMAGE bash
+  /src/contrib/gnome-shell/tests/ux_pixels/run_ux_pixels.sh /xwlbridge /out`; it stops when the disk has less than 20
+  GB free or `OUT` holds more than 2 GB (a run writes about 2 MB). A cell stops only what it started: its bridge takes
+  the first free X display from :20 on, and `ux_pixels/uxsession_cleanup_test.sh BRIDGE OUT` (same container, one
+  cell) checks that a decoy X server on :20 and its lock file survive a cell and that no process, lock file or socket
+  of the cell outlives it.
 - `run_grab_policy.sh BRIDGE [xvnc|xvfb|xwayland] [windows|screen]`: which X keyboard grabs may take the desktop's
   shortcuts, the bridge's verdict against mutter's for GNOME's own Xwayland in the same session (the shell runs with
   `MUTTER_DEBUG=wayland`, so mutter logs each grant). The same X probe runs on each display, one after the other: a

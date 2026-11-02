@@ -1,0 +1,15 @@
+# uxan: the analysis of the V0a pixel harness (see src/main.rs). Needs only a C compiler and ar (build.rs).
+# SPDX-License-Identifier: MIT
+[package]
+name = "uxan"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "Analysis of the xwlbridge V0a pixel harness: corners, origin, header, shadow, clicks, protocol"
+
+[[bin]]
+name = "uxan"
+path = "src/main.rs"
+
+[workspace]
