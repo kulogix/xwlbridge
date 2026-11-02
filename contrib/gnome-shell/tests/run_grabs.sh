@@ -69,18 +69,31 @@ run() { # $1 R|B, $2 script, $3 output, $4 stop marker, $5...: extra env
     env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 "$@" python3 "$HERE/$script" "$stop" >"$out" 2>&1 &
   fi
 }
-waitline() { for i in $(seq 150); do grep -q "$2" "$1" && return 0; sleep 0.1; done; return 1; }
+waitline() { # $1 output, $2 regex, $3 seconds (default 15)
+  local secs=${3:-15} i
+  for i in $(seq $((secs * 10))); do grep -q "$2" "$1" && return 0; sleep 0.1; done
+  echo "run_grabs.sh: waited ${secs}s for '$2' in $1" >&2
+  tail -n 5 "$1" 2>/dev/null | sed 's/^/  /' >&2
+  return 1
+}
+retry() { echo "run_grabs.sh: $1: no '$2' within 2 s; retrying the click" >&2; }
 # $1 R|B, $2 output: run client_grabs.py and click its window once its passive grab is armed
 grabs() {
   local d=$1 out=$2 stop=$OUT/stop.grabs.$1
   rm -f "$stop"
   run "$d" client_grabs.py "$out" "$stop" &
   local p=$!
-  waitline "$out" '^passive armed'
+  waitline "$out" '^ready ' 30
+  waitline "$out" '^geometry ' 30
   local x y
   read -r _ x y _ <<<"$(grep '^geometry' "$out" | tail -1)"
   input move "$((x + 180))" "$((y + 120))" sleep 300 move "$((x + 180))" "$((y + 120))" sleep 150 click 1 sleep 800
-  waitline "$out" '^passive events'
+  if ! waitline "$out" '^passive press ' 2; then
+    retry "$d" 'passive press'
+    input move "$((x + 180))" "$((y + 120))" sleep 300 move "$((x + 180))" "$((y + 120))" sleep 150 click 1
+    waitline "$out" '^passive press ' 3
+  fi
+  waitline "$out" '^passive events' 30
   touch "$stop"; wait $p 2>/dev/null
 }
 # $1 R|B, $2 output: unadopted clients, clicking a helper X window and sending a key
@@ -89,20 +102,25 @@ unadopted() {
   rm -f "$stop" "$stop".*
   run "$d" unadopted_grabs.py "$out" "$stop" &
   local p=$!
-  waitline "$out" '^helper '
+  waitline "$out" '^helper ' 30
   local hx hy hw hh
   read -r _ hx hy hw hh <<<"$(grep '^helper ' "$out" | tail -1)"
   local cx=$((hx + hw / 2)) cy=$((hy + hh / 2)) kind
   for kind in no-window override; do
-    waitline "$out" "^$kind armed status="
+    waitline "$out" "^$kind ready" 30
     input move "$cx" "$cy" sleep 300 move "$cx" "$cy" sleep 150 click 1 sleep 500
+    if [ "$d" = R ] && ! waitline "$out" "^$kind press seen" 2; then
+      retry "$d $kind" 'press seen'
+      input move "$cx" "$cy" sleep 300 move "$cx" "$cy" sleep 150 click 1
+      waitline "$out" "^$kind press seen" 3
+    fi
     touch "$stop.$kind"
-    waitline "$out" "^$kind click presses"
+    waitline "$out" "^$kind click presses" 30
   done
-  waitline "$out" '^override key armed'
+  waitline "$out" '^override key armed' 30
   input move "$cx" "$cy" sleep 200 move "$cx" "$cy" sleep 100 click 1 sleep 300 key a sleep 500
   touch "$stop.override.key"
-  waitline "$out" '^override key presses'
+  waitline "$out" '^override key presses' 30
   touch "$stop"; wait $p 2>/dev/null
 }
 # $1 R|B, $2 output: run gtk_menu_probe.py, click the menu button, then outside the menu
@@ -111,16 +129,26 @@ menu() {
   rm -f "$stop"
   run "$d" gtk_menu_probe.py "$out" "$stop" GDK_BACKEND=x11 &
   local p=$!
-  waitline "$out" '^outside'
+  waitline "$out" '^ready ' 30
+  waitline "$out" '^outside ' 30
+  waitline "$out" '^button ' 30
   local bx by ox oy
   read -r _ bx by <<<"$(grep '^button' "$out" | tail -1)"
   read -r _ ox oy <<<"$(grep '^outside' "$out" | tail -1)"
   input move "$bx" "$by" sleep 300 move "$bx" "$by" sleep 150 click 1 sleep 800
-  waitline "$out" '^menu shown'
-  waitline "$out" '^menu-xigrab'
-  sleep 0.5
+  if ! waitline "$out" '^button press' 2; then
+    retry "$d" 'button press'
+    input move "$bx" "$by" sleep 300 move "$bx" "$by" sleep 150 click 1
+    waitline "$out" '^button press' 3
+  fi
+  waitline "$out" '^menu shown' 30
+  waitline "$out" '^menu-xigrab' 30
   input move "$ox" "$oy" sleep 300 move "$ox" "$oy" sleep 150 click 1 sleep 800
-  waitline "$out" '^menu hidden'
+  if ! waitline "$out" '^menu hidden' 2; then
+    retry "$d" 'menu hidden'
+    input move "$ox" "$oy" sleep 300 move "$ox" "$oy" sleep 150 click 1
+    waitline "$out" '^menu hidden' 5
+  fi
   touch "$stop"; wait $p 2>/dev/null
 }
 grabs B "$OUT/grabs.B"; grabs R "$OUT/grabs.R"

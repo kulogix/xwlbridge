@@ -32,6 +32,33 @@ def wait_event(d, kind, window, timeout=5.0):
     return False
 
 
+def focus_id(d):
+    f = d.get_input_focus().focus
+    return f if isinstance(f, int) else f.id
+
+
+def wait_focus(d, w, timeout=30.0):
+    """Wait until w has the keyboard focus, asking for it if the map did not."""
+    end = time.time() + timeout
+    asked = False
+    while time.time() < end:
+        if focus_id(d) == w.id:
+            return True
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.FocusIn and getattr(e, 'window', None) == w:
+                return True
+        if not asked and time.time() > end - timeout + 1.0:
+            try:
+                w.set_input_focus(X.RevertToParent, X.CurrentTime)
+                d.sync()
+            except Exception:
+                pass
+            asked = True
+        time.sleep(0.02)
+    return False
+
+
 def main():
     stop = sys.argv[1]
     d = display.Display()
@@ -41,7 +68,8 @@ def main():
     root = s.root
     title = 'client-grabs'
     w = root.create_window(80, 80, 360, 240, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
-                           background_pixel=s.white_pixel, event_mask=X.StructureNotifyMask)
+                           background_pixel=s.white_pixel,
+                           event_mask=X.StructureNotifyMask | X.FocusChangeMask)
     w.set_wm_name(title)
     w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, title.encode())
     w.change_property(d.intern_atom('WM_CLASS'), d.intern_atom('STRING'), 8, b'client-grabs\0ClientGrabs\0')
@@ -51,7 +79,9 @@ def main():
         print('not mapped', flush=True)
         return 1
     print(f'window {hex(w.id)}', flush=True)
-    time.sleep(1.5)
+    if not wait_focus(d, w):
+        print('not focused', flush=True)
+        return 1
     t = root.translate_coords(w, 0, 0)
     g = w.get_geometry()
     print(f'geometry {t.x} {t.y} {g.width} {g.height}', flush=True)
@@ -105,6 +135,7 @@ def main():
                   X.GrabModeAsync, X.GrabModeAsync, X.NONE, X.NONE)
     d.sync()
     print('passive armed', flush=True)
+    print('ready focus=1 passive=armed', flush=True)
     end = time.time() + 15
     got = []
     while time.time() < end and len(got) < 2:
@@ -112,10 +143,9 @@ def main():
             e = d.next_event()
             if e.type in (X.ButtonPress, X.ButtonRelease):
                 got.append((e.type, e.window.id, e.detail))
+                kind = 'press' if e.type == X.ButtonPress else 'release'
+                print(f'passive {kind} window {hex(e.window.id)} button {e.detail}', flush=True)
         time.sleep(0.01)
-    for kind, win, detail in got:
-        print(f'passive {"press" if kind == X.ButtonPress else "release"} window {hex(win)} button {detail}',
-              flush=True)
     print(f'passive events {len(got)}', flush=True)
     w.ungrab_button(1, X.AnyModifier)
     d.sync()

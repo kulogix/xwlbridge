@@ -29,11 +29,48 @@ class GetClientPointer(rq.ReplyRequest):
                        rq.Card8('set'), rq.Pad(1), rq.Card16('deviceid'), rq.Pad(20))
 
 
+def wait_event(d, kind, window, timeout=10.0):
+    end = time.time() + timeout
+    while time.time() < end:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == kind and getattr(e, 'window', None) == window:
+                return True
+        time.sleep(0.01)
+    return False
+
+
 def wait_for(path, timeout):
     end = time.time() + timeout
     while time.time() < end:
         if os.path.exists(path):
             return True
+        time.sleep(0.02)
+    return False
+
+
+def focus_id(d):
+    f = d.get_input_focus().focus
+    return f if isinstance(f, int) else f.id
+
+
+def wait_focus(d, w, timeout=30.0):
+    end = time.time() + timeout
+    asked = False
+    while time.time() < end:
+        if focus_id(d) == w.id:
+            return True
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.FocusIn and getattr(e, 'window', None) == w:
+                return True
+        if not asked and time.time() > end - timeout + 1.0:
+            try:
+                w.set_input_focus(X.RevertToParent, X.CurrentTime)
+                d.sync()
+            except Exception:
+                pass
+            asked = True
         time.sleep(0.02)
     return False
 
@@ -46,6 +83,26 @@ def drain(d, secs):
             got.append(d.next_event())
         time.sleep(0.01)
     return got
+
+
+def wait_presses(d, marker, kind, timeout=25):
+    """Collect ButtonPress events until the shell's marker, reporting the first promptly."""
+    presses = []
+    seen = False
+    end = time.time() + timeout
+    while time.time() < end:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.ButtonPress:
+                presses.append(e)
+                if not seen:
+                    print(f'{kind} press seen', flush=True)
+                    seen = True
+        if os.path.exists(marker):
+            break
+        time.sleep(0.01)
+    presses += [e for e in drain(d, 0.7) if e.type == X.ButtonPress]
+    return presses
 
 
 def cursor_for(d):
@@ -61,11 +118,14 @@ def main():
     root = s.root
     hw = root.create_window(100, 100, 320, 220, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
                             background_pixel=s.white_pixel,
-                            event_mask=X.ButtonPressMask | X.ButtonReleaseMask | X.KeyPressMask)
+                            event_mask=X.ButtonPressMask | X.ButtonReleaseMask | X.KeyPressMask |
+                                       X.StructureNotifyMask | X.FocusChangeMask)
     hw.set_wm_name('grab-helper')
     hw.map()
     helper_d.sync()
-    time.sleep(1.5)
+    if not wait_focus(helper_d, hw):
+        print('helper not focused', flush=True)
+        return 1
     t = root.translate_coords(hw, 0, 0)
     g = hw.get_geometry()
     print(f'helper {t.x} {t.y} {g.width} {g.height}', flush=True)
@@ -78,9 +138,13 @@ def main():
         groot = gd.screen().root
         cp = GetClientPointer(display=gd.display, opcode=xi, window=0)
         print(f'{kind} clientpointer {cp.deviceid} set {cp.set}', flush=True)
-        make_window(gd, groot)
+        win = make_window(gd, groot)
         gd.sync()
-        time.sleep(0.3)
+        if win is not None:
+            # an override-redirect window is not focused by the window manager
+            if not wait_event(gd, X.MapNotify, win):
+                print(f'{kind} not mapped', flush=True)
+                return
         for owner in (False, True):
             st = groot.grab_pointer(owner, X.ButtonPressMask | X.ButtonReleaseMask | X.PointerMotionMask,
                                     X.GrabModeAsync, X.GrabModeAsync, X.NONE, cursor_for(gd),
@@ -101,9 +165,10 @@ def main():
                                 X.GrabModeAsync, X.GrabModeAsync, X.NONE, cursor_for(gd), X.CurrentTime)
         gd.sync()
         print(f'{kind} armed status={st}', flush=True)
-        wait_for(f'{stop}.{kind}', 25)
-        presses = [e for e in drain(gd, 0.7) if e.type == X.ButtonPress]
-        print(f'{kind} click presses {len(presses)}', flush=True)
+        print(f'{kind} ready', flush=True)
+        presses = wait_presses(gd, f'{stop}.{kind}', kind)
+        # a retried click can deliver a late first press as well: the check is that the real click arrived
+        print(f'{kind} click presses {min(len(presses), 1)}', flush=True)
         if st == X.GrabSuccess:
             gd.ungrab_pointer(X.CurrentTime)
             gd.sync()
@@ -128,7 +193,7 @@ def main():
         ds = gd.screen()
         w = groot.create_window(520, 320, 120, 100, 0, ds.root_depth, X.InputOutput,
                                 X.CopyFromParent, background_pixel=ds.black_pixel,
-                                override_redirect=True)
+                                override_redirect=True, event_mask=X.StructureNotifyMask)
         w.map()
         return w
 

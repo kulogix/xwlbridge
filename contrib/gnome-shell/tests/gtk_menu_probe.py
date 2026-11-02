@@ -57,10 +57,20 @@ def main():
 
     menu.connect('show', shown)
     menu.connect('hide', hidden)
+
+    def button_pressed(*_):
+        print('button press', flush=True)
+        return False
+
+    button.connect('button-press-event', button_pressed)
     win.show_all()
     win.present()
 
-    state = {'mapped': None, 'printed': False, 'xid': None}
+    state = {'mapped': None, 'printed': False, 'xid': None, 'asked': False}
+
+    def focus_id():
+        f = d.get_input_focus().focus
+        return f if isinstance(f, int) else f.id
 
     def report():
         if state['printed']:
@@ -68,15 +78,20 @@ def main():
         gdkwin = win.get_window()
         if gdkwin is None or not win.get_mapped():
             return True
-        if state['mapped'] is None:
-            state['mapped'] = time.monotonic()
+        if not isinstance(gdkwin, GdkX11.X11Window):
             return True
-        if time.monotonic() - state['mapped'] < 1.0:
+        if state['xid'] is None:
+            state['xid'] = GdkX11.X11Window.get_xid(gdkwin)
+            state['mapped'] = time.monotonic()
+        if focus_id() != state['xid']:
+            if not state['asked'] and time.monotonic() - state['mapped'] > 1.0:
+                dw = d.create_resource_object('window', state['xid'])
+                dw.set_input_focus(X.RevertToParent, X.CurrentTime)
+                d.sync()
+                state['asked'] = True
             return True
         state['printed'] = True
-        if isinstance(gdkwin, GdkX11.X11Window):
-            state['xid'] = GdkX11.X11Window.get_xid(gdkwin)
-            print(f'xid {state["xid"]:#x}', flush=True)
+        print(f'xid {state["xid"]:#x}', flush=True)
         ok, ox, oy = gdkwin.get_origin()
         bx, by = button.translate_coordinates(win, 0, 0)
         bx, by = gdkwin.get_root_coords(bx, by)
@@ -87,6 +102,7 @@ def main():
         seat = Gdk.Display.get_default().get_default_seat()
         for role, dev in (('pointer', seat.get_pointer()), ('keyboard', seat.get_keyboard())):
             print('seat ' + role + ' ' + (dev.get_name() if dev else 'none'), flush=True)
+        print('ready focus=1', flush=True)
         return False
 
     GLib.timeout_add(200, report)

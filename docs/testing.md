@@ -170,7 +170,9 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   outside click. Both displays' outputs are printed. The known differences are asserted as such: on the bridge an
   X client's `XIGrabDevice` of device 2 and the unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where
   Xwayland grants them (0), and the override-redirect client's keyboard grab gets no real key (the focused helper
-  window does); toolkit grabs from a client with a shown window match Xwayland (28 checks).
+  window does); toolkit grabs from a client with a shown window match Xwayland. The probes report `ready` once
+  their window is mapped and focused and their grab replies are read, the script waits for those lines (bounded)
+  instead of fixed delays, and a click whose press does not arrive within 2 s is retried once (28 checks).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
