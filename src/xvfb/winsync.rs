@@ -167,10 +167,32 @@ pub mod st {
     /// workspace and located on the active one (mutter's `iconic` is its
     /// negation).
     pub const VISIBLE: u32 = 1 << 7;
+    /// The window is maximised horizontally
+    /// (`Meta.Window.maximized_horizontally`; E10, `maximize-axes`). Not set
+    /// by GNOME's left/right half tile, which maximises vertically only
+    /// (window.c `meta_window_tile_internal`).
+    pub const MAX_HORZ: u32 = 1 << 8;
+    /// The window is maximised vertically, also when GNOME tiles it to the
+    /// left or right half (`Meta.Window.maximized_vertically`; E10).
+    pub const MAX_VERT: u32 = 1 << 9;
     /// The window is on all workspaces by request (`on_all_workspaces_requested`;
     /// mutter's `_NET_WM_STATE_STICKY`), not because a secondary monitor is
     /// always on all workspaces while workspaces are only on the primary.
     pub const STICKY: u32 = 1 << 10;
+}
+
+/// `Meta.MaximizeFlags.HORIZONTAL`.
+pub const MAXIMIZE_HORIZONTAL: u32 = 1;
+/// `Meta.MaximizeFlags.VERTICAL`.
+pub const MAXIMIZE_VERTICAL: u32 = 2;
+/// `Meta.MaximizeFlags.BOTH`.
+pub const MAXIMIZE_BOTH: u32 = MAXIMIZE_HORIZONTAL | MAXIMIZE_VERTICAL;
+
+/// `_NET_WM_STATE_MAXIMIZED_{HORZ,VERT}`'s axes as `SetMaximized` and
+/// `SetInitialState`'s `maximize_axes` take them: `Meta.MaximizeFlags`
+/// (HORIZONTAL 1, VERTICAL 2, BOTH 3).
+pub fn maximize_axes(horz: bool, vert: bool) -> u32 {
+    (if horz { MAXIMIZE_HORIZONTAL } else { 0 }) | (if vert { MAXIMIZE_VERTICAL } else { 0 })
 }
 
 /// What a state report's showing bits say about the window: whether it is
@@ -1423,6 +1445,7 @@ impl Reach {
             Event::Available { .. }
             | Event::Unavailable
             | Event::Failed { .. }
+            | Event::Maximized { .. }
             | Event::MonitorsChanged(_)
             | Event::AppsChanged(_)
             | Event::MonitorsFailed
@@ -1846,6 +1869,17 @@ pub enum Request {
         /// at manage): an index, or -1 for all workspaces (sticky), when the
         /// extension has `workspace-requests` or `sticky`.
         workspace: Option<i32>,
+        /// Maximise axes before the window's first frame (E10), when the
+        /// extension has `maximize-axes`: `Meta.MaximizeFlags`, as the
+        /// client's pre-map `_NET_WM_STATE` asked.
+        maximize_axes: Option<u32>,
+    },
+    /// Maximise or restore one axis (or both) after map (E10), when the
+    /// extension has `maximize-axes`: `axes` is `Meta.MaximizeFlags`.
+    SetMaximized {
+        xid: Xid,
+        axes: u32,
+        on: bool,
     },
     /// The window's `_NET_WM_WINDOW_OPACITY` as mutter's 8-bit value
     /// (`wmstate::opacity_u8`), 255 opaque, when the extension has
@@ -1974,6 +2008,7 @@ impl Request {
             Request::SetInitialPosition { .. } => "SetInitialPosition",
             Request::SetInitialPositionUnconstrained { .. } => "SetInitialPositionUnconstrained",
             Request::SetInitialState { .. } => "SetInitialState",
+            Request::SetMaximized { .. } => "SetMaximized",
             Request::SetOpacity { .. } => "SetOpacity",
             Request::SetNoFocus { .. } => "SetNoFocus",
             Request::SetShortcutsInhibitGrant { .. } => "SetShortcutsInhibitGrant",
@@ -2008,6 +2043,7 @@ impl Request {
             | Request::SetInitialPosition { xid, .. }
             | Request::SetInitialPositionUnconstrained { xid, .. }
             | Request::SetInitialState { xid, .. }
+            | Request::SetMaximized { xid, .. }
             | Request::SetOpacity { xid, .. }
             | Request::SetNoFocus { xid, .. }
             | Request::SetShortcutsInhibitGrant { xid, .. }
@@ -2083,8 +2119,17 @@ pub enum Event {
         /// The reply's order stamp (`Stamp`).
         wire: u32,
     },
+    /// The reply to a SetMaximized: the extension carried it out (or kept
+    /// it as the window's waiting initial state) before it answered, and
+    /// mutter sent the window's configures for it then
+    /// (meta_window_wayland_configure), so they are ahead of anything the
+    /// bridge sends the compositor after this (E10's first-frame fence).
+    Maximized {
+        xid: Xid,
+    },
     /// A request about `xid` failed. Every MoveResize ends in exactly
-    /// one `Applied` or `Failed`. `answered`: the extension answered with
+    /// one `Applied` or `Failed`, every SetMaximized in one `Maximized` or
+    /// `Failed`. `answered`: the extension answered with
     /// an error (the request did nothing); otherwise it timed out or the
     /// connection went, and the desktop may still carry it out.
     Failed {
@@ -2197,7 +2242,9 @@ pub mod bus {
 ///   mutter keeps it out of the work area's constraint),
 ///   `SetInitialState(s tag, a{sv} state)` (keys `above`, `attention`,
 ///   `type`, `skip_taskbar`, `user_time`, `no_input`, `restore_rect`,
-///   `minimized`, `workspace` i: -1 for all workspaces),
+///   `minimized`, `workspace` i: -1 for all workspaces, `maximize_axes`),
+///   `SetMaximized(s tag, u axes, b on)` (`axes` is `Meta.MaximizeFlags`:
+///   1 horizontal, 2 vertical, 3 both),
 ///   `SetNoFocus(s tag, b on)`, `SetShowDesktopHides(s tag, b hides)`,
 ///   `Activate(s tag, u timestamp)`, `Focus(s tag, u timestamp)`,
 ///   `Raise(s tag)`, `RaiseIf(s tag, u timestamp)`, `Lower(s tag)`,
@@ -2464,7 +2511,7 @@ pub mod bus {
             })
         }
 
-        /// Queues a request (dropped, or for a MoveResize answered with
+        /// Queues a request (dropped, or for a MoveResize or a SetMaximized answered with
         /// `Failed`, while the extension is unavailable).
         pub fn send(&self, r: Request) {
             let _ = self.cmds.send(Cmd::Req(r));
@@ -2687,7 +2734,7 @@ pub mod bus {
         fn request(&mut self, r: Request) {
             let method = r.method();
             let Some(proxy) = self.proxy.as_ref() else {
-                if let Request::MoveResize { xid, .. } = r {
+                if let Request::MoveResize { xid, .. } | Request::SetMaximized { xid, .. } = r {
                     self.shared.emit(Event::Failed {
                         xid,
                         method,
@@ -2731,6 +2778,7 @@ pub mod bus {
                     restore_rect,
                     minimized,
                     workspace,
+                    maximize_axes,
                 } => {
                     let mut state = HashMap::new();
                     state.insert("above", zbus::zvariant::Value::from(above));
@@ -2761,6 +2809,9 @@ pub mod bus {
                     if let Some(workspace) = workspace {
                         state.insert("workspace", zbus::zvariant::Value::from(workspace));
                     }
+                    if let Some(axes) = maximize_axes {
+                        state.insert("maximize_axes", zbus::zvariant::Value::from(axes));
+                    }
                     proxy.call(method, &(t(xid), state)).map(none)
                 }
                 Request::Activate { xid, timestamp } | Request::Focus { xid, timestamp } => {
@@ -2789,6 +2840,9 @@ pub mod bus {
                 | Request::Stick { xid, on }
                 | Request::Minimize { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
                 Request::SetAlive { xid, alive } => proxy.call(method, &(t(xid), alive)).map(none),
+                Request::SetMaximized { xid, axes, on } => proxy
+                    .call(method, &(t(xid), axes, on))
+                    .map(|()| Some(Event::Maximized { xid })),
                 Request::SetWorkspace { xid, index } => {
                     proxy.call(method, &(t(xid), index)).map(none)
                 }
@@ -4934,6 +4988,7 @@ mod tests {
                 error: "NoSuchWindow".into(),
                 answered: true,
             },
+            Event::Maximized { xid: XID },
             Event::Changed {
                 xid: XID,
                 rect: R0,
@@ -4988,6 +5043,20 @@ mod tests {
                 hidden: false
             }
         );
+    }
+
+    #[test]
+    fn maximize_axes_are_meta_maximize_flags() {
+        // E10: Meta.MaximizeFlags HORIZONTAL 1, VERTICAL 2, BOTH 3
+        assert_eq!(maximize_axes(false, false), 0);
+        assert_eq!(maximize_axes(true, false), 1);
+        assert_eq!(maximize_axes(false, true), 2);
+        assert_eq!(maximize_axes(true, true), 3);
+        // and the state bits are their own, apart from MAXIMIZED and STICKY
+        assert_eq!(st::MAX_HORZ, 256);
+        assert_eq!(st::MAX_VERT, 512);
+        assert_eq!(st::MAX_HORZ | st::MAX_VERT, 768);
+        assert_eq!(st::MAXIMIZED, 4);
     }
 
     #[test]
@@ -5274,6 +5343,7 @@ const IFACE = `<node><interface name="org.xwlbridge.Windows1">
  <method name="SetInitialPositionUnconstrained"><arg type="s" direction="in"/><arg type="i" direction="in"/>
   <arg type="i" direction="in"/></method>
  <method name="SetInitialState"><arg type="s" direction="in"/><arg type="a{sv}" direction="in"/></method>
+ <method name="SetMaximized"><arg type="s" direction="in"/><arg type="u" direction="in"/><arg type="b" direction="in"/></method>
  <method name="SetNoFocus"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="SetShowDesktopHides"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="Activate"><arg type="s" direction="in"/><arg type="u" direction="in"/></method>
@@ -5364,7 +5434,14 @@ const windows = {
         }
         if (state.minimized !== undefined)
             text += `,minimized=${b(state.minimized)}`;
+        if (state.maximize_axes !== undefined)
+            text += `,maximize_axes=${u(state.maximize_axes)}`;
         calls.push(`SetInitialState ${tag} ${text}`);
+        if (mine(tag, inv))
+            inv.return_value(null);
+    },
+    SetMaximizedAsync([tag, axes, on], inv) {
+        calls.push(`SetMaximized ${tag} ${axes} ${on}`);
         if (mine(tag, inv))
             inv.return_value(null);
     },
@@ -5803,6 +5880,7 @@ new GLib.MainLoop(null, false).run();
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             },
             // E2: only what is set is on the wire, as keys of the same a{sv}
             Request::SetInitialState {
@@ -5816,6 +5894,7 @@ new GLib.MainLoop(null, false).run();
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             },
             // E3: the map-focus keys, absent when not asked
             Request::SetInitialState {
@@ -5829,6 +5908,7 @@ new GLib.MainLoop(null, false).run();
                 no_input: Some(false),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             },
             // V26: the restore rectangle and the pre-map minimise, gated by
             // their features and absent when not asked
@@ -5843,6 +5923,7 @@ new GLib.MainLoop(null, false).run();
                 no_input: None,
                 restore_rect: Some(Rect::new(200, 150, 400, 300)),
                 minimized: Some(true),
+                maximize_axes: None,
             },
             Request::SetNoFocus {
                 xid: mine,
@@ -6024,6 +6105,95 @@ new GLib.MainLoop(null, false).run();
             "{e:?}"
         );
         assert!(c.available());
+    }
+
+    #[test]
+    fn maximize_axes_go_on_the_wire_each_axis_and_before_map() {
+        // E10: SetMaximized(tag, axes, on) carries Meta.MaximizeFlags, and
+        // SetInitialState's maximize_axes is a uint key; both are additive
+        // (the interface name stays org.xwlbridge.Windows1)
+        let Some(bus) = private_bus() else {
+            eprintln!("no dbus-daemon or gjs: skipped");
+            return;
+        };
+        let c = Client::spawn_at(DISPLAY, Some(bus.address.clone())).unwrap();
+        let mut seen = Vec::new();
+        let mine = 0x400001;
+        // no extension: a SetMaximized still gets its answer (each ends in
+        // one Maximized or Failed: the bridge counts them for E10's
+        // first-frame fence)
+        assert!(settle(&c, Duration::from_millis(300)).is_empty());
+        c.send(Request::SetMaximized {
+            xid: mine,
+            axes: 2,
+            on: true,
+        });
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Failed { .. }));
+        assert!(
+            matches!(
+                e,
+                Some(Event::Failed {
+                    xid: 0x400001,
+                    method: "SetMaximized",
+                    answered: true,
+                    ..
+                })
+            ),
+            "{e:?}"
+        );
+        let ext = serve(&bus, 1, "move-resize,state,maximize-axes");
+        let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Available { .. }));
+        assert!(
+            matches!(
+                e,
+                Some(Event::Available { ref features, .. })
+                    if features.iter().any(|f| f == "maximize-axes")
+            ),
+            "{e:?}"
+        );
+        for (axes, on) in [(1, true), (2, false), (3, true)] {
+            c.send(Request::SetMaximized {
+                xid: mine,
+                axes,
+                on,
+            });
+        }
+        c.send(Request::SetInitialState {
+            xid: mine,
+            above: false,
+            attention: false,
+            type_: 0,
+            skip_taskbar: None,
+            user_time: None,
+            no_input: None,
+            restore_rect: None,
+            minimized: None,
+            maximize_axes: Some(2),
+            workspace: None,
+        });
+        let answers = settle(&c, Duration::from_millis(300));
+        assert_eq!(
+            answers
+                .iter()
+                .filter(|e| **e == Event::Maximized { xid: mine })
+                .count(),
+            3,
+            "each SetMaximized is answered: {answers:?}"
+        );
+        let test = connect(&bus);
+        let calls: Vec<String> = test_call(&test, "Calls").body().deserialize().unwrap();
+        let t = tag(DISPLAY, mine);
+        assert_eq!(
+            calls,
+            vec![
+                format!("SetMaximized {t} 1 true"),
+                format!("SetMaximized {t} 2 false"),
+                format!("SetMaximized {t} 3 true"),
+                format!("SetInitialState {t} false,false,maximize_axes=2"),
+            ],
+            "the axes and the initial key on the wire"
+        );
+        drop(ext);
     }
 }
 

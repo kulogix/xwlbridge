@@ -1079,6 +1079,19 @@ impl State {
         {
             return Ok(());
         }
+        // E10: a pre-map one-axis maximise's first frame waits for the
+        // compositor's configure that carries its axis (`configure_states`),
+        // so the client's own size is never painted first; a request's also
+        // ends at the extension's answer plus one roundtrip (`AxesMark`). The
+        // wait is bounded: `axes_due` ends it at FIRST_AXES_HOLD (the window
+        // is then shown as it is, and says so once)
+        if self
+            .windows
+            .get(&w)
+            .is_some_and(|s| s.frames == 0 && s.first_axes.is_some())
+        {
+            return Ok(());
+        }
         // X is being resized for a configure: the commit that answers it
         // waits for X's answer, which comes within this main-loop turn
         // (configack.rs); one now would answer it with the old size
@@ -1905,6 +1918,9 @@ impl State {
             }
         }
         if s.frames == 1 {
+            // E10: axes asked before map are given up from here on if no
+            // report of the desktop carries them (`wmstate::AskedAxes`)
+            s.axes.shown((self.commit_clock)());
             let (lw, lh) = (
                 (i32::from(b.width) + scale / 2) / scale,
                 (i32::from(b.height) + scale / 2) / scale,

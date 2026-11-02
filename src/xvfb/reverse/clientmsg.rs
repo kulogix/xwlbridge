@@ -7,7 +7,9 @@ use x11rb::protocol::xproto::{
     ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, StackMode,
 };
 
-use super::{FullscreenMark, Role, State, Window, menu_surface_point, monotonic_ms, wmstate};
+use super::{
+    FullscreenMark, Role, State, Window, decor, menu_surface_point, monotonic_ms, winsync, wmstate,
+};
 use crate::xvfb::winsync::Request;
 
 impl State {
@@ -105,19 +107,39 @@ impl State {
                 asks.maximize = None;
             }
             let mut mark = None;
+            // E10: a fullscreen request that waits for the window's
+            // SetMaximized calls (`Shown::fullscreen_after`)
+            let mut fullscreen_after = None;
+            // E10: the axes asked of the desktop, which its reports must
+            // carry before they say otherwise (`wmstate::AskedAxes`)
+            let mut asked_axes = None;
             if let Some(on) = asks.fullscreen {
-                // the compositor's configures sent before it reads this
-                // request still say the state before it: a sync right before
-                // it marks where it is read (`Shown::fullscreen_due`)
-                mark = t.backend().upgrade().map(|b| {
-                    WlConnection::from_backend(b)
-                        .display()
-                        .sync(&self.qh, FullscreenMark(e.window))
-                });
-                if on {
-                    t.set_fullscreen(None);
+                if s.axes.unanswered() || s.fullscreen_after.is_some() {
+                    // E10: a maximise asked before it went to the extension
+                    // (D-Bus), which reaches the shell apart from xdg-shell's
+                    // requests: this one goes once the extension answered,
+                    // so mutter reads it after the maximise, as the client
+                    // asked them (a fullscreen window is not maximised)
+                    fullscreen_after = Some(on);
+                    crate::vlog!(
+                        "-showwindows: {:#x}'s fullscreen request waits for the desktop's answer to its maximise",
+                        e.window
+                    );
                 } else {
-                    t.unset_fullscreen();
+                    // the compositor's configures sent before it reads this
+                    // request still say the state before it: a sync right
+                    // before it marks where it is read
+                    // (`Shown::fullscreen_due`)
+                    mark = t.backend().upgrade().map(|b| {
+                        WlConnection::from_backend(b)
+                            .display()
+                            .sync(&self.qh, FullscreenMark(e.window))
+                    });
+                    if on {
+                        t.set_fullscreen(None);
+                    } else {
+                        t.unset_fullscreen();
+                    }
                 }
                 // A window manager adds _NET_WM_STATE_FULLSCREEN when it
                 // accepts the request, not only once the compositor has
@@ -128,31 +150,122 @@ impl State {
                 wm.fullscreen = on;
                 crate::log!("-showwindows: {:#x} asks for fullscreen {}", e.window, on);
             }
+            // E10: the axes now asked, for a request before the first frame
+            let mut first_axes = None;
+            // tiled to a side by the desktop (GNOME's left/right half tile:
+            // vertical, with the side's edge; the last configure's tiled
+            // edges, `update_edge_constraints`)
+            let side_tiled = {
+                let edges = |e: u8| s.tiles & e == e;
+                !s.maximized
+                    && edges(decor::TILE_TOP | decor::TILE_BOTTOM)
+                    && s.tiles & (decor::TILE_LEFT | decor::TILE_RIGHT) != 0
+            };
             if let Some(m) = asks.maximize {
-                // xdg-shell maximises both axes (one-axis maximise is not
-                // carried out: the window is maximised or restored whole)
-                if m.on {
-                    t.set_maximized();
+                // E10: with the extension's `maximize-axes` each named axis
+                // is carried out on its own, as mutter does (xdg-shell would
+                // maximise both); without it, or while the extension is away,
+                // one axis still collapses to a full maximise, as before. Both
+                // axes go by xdg-shell until the desktop knows the window
+                // (`maximize_by_extension`)
+                let axes = winsync::maximize_axes(m.horz, m.vert);
+                if self.maximize_by_extension(e.window, axes) {
+                    let first_frame = self.windows.get(&e.window).is_some_and(|s| s.frames == 0);
+                    // (before its first frame a window with no position
+                    // hints is not placed on the free axis: no Wayland window
+                    // is placed before its first buffer, constraints.c:581,
+                    // nor one maximised on an axis; on GNOME's own Xwayland
+                    // mutter placed the X window at manage, before the
+                    // request: docs/limitations.md)
+                    if let Some(sync) = self.sync.as_mut() {
+                        sync.tell(Request::SetMaximized {
+                            xid: e.window,
+                            axes,
+                            on: m.on,
+                        });
+                    }
+                    // the property follows the request at once, as mutter
+                    // sets its own state; the desktop's report confirms it.
+                    // mutter's maximise of a window tiled to a side drops the
+                    // tile and its vertical axis first (window.c:2912-2920
+                    // `set_maximize_flags`): ADD HORZ leaves HORZ alone, in
+                    // one write
+                    let mut vert_asked = m.vert.then_some(m.on);
+                    if m.on && side_tiled && ((m.horz && !wm.max_horz) || (m.vert && !wm.max_vert))
+                    {
+                        wm.max_vert = false;
+                        vert_asked = Some(m.vert);
+                    }
+                    if m.horz {
+                        wm.max_horz = m.on;
+                    }
+                    if m.vert {
+                        wm.max_vert = m.on;
+                    }
+                    if first_frame {
+                        first_axes = Some(winsync::maximize_axes(wm.max_horz, wm.max_vert));
+                    }
+                    asked_axes = Some((m.horz.then_some(m.on), vert_asked));
+                    crate::log!(
+                        "-showwindows: {:#x} asks to be maximised {}{}",
+                        e.window,
+                        m.on,
+                        match axes {
+                            1 => " (horizontally only)",
+                            2 => " (vertically only)",
+                            _ => "",
+                        }
+                    );
                 } else {
-                    t.unset_maximized();
+                    if m.on {
+                        t.set_maximized();
+                    } else {
+                        t.unset_maximized();
+                    }
+                    let axes = match (m.horz, m.vert) {
+                        (true, true) => "",
+                        (true, false) => " (horizontally only: the desktop does both axes)",
+                        _ => " (vertically only: the desktop does both axes)",
+                    };
+                    crate::log!(
+                        "-showwindows: {:#x} asks to be maximised {}{axes}",
+                        e.window,
+                        m.on
+                    );
                 }
-                let axes = match (m.horz, m.vert) {
-                    (true, true) => "",
-                    (true, false) => " (horizontally only: the desktop does both axes)",
-                    _ => " (vertically only: the desktop does both axes)",
-                };
-                crate::log!(
-                    "-showwindows: {:#x} asks to be maximised {}{axes}",
-                    e.window,
-                    m.on
-                );
             }
+            let now = (self.commit_clock)();
             if let Some(s) = self.windows.get_mut(&e.window) {
+                // (the axes before this request)
+                let had = s.first_axes.is_some() || s.wm.max_horz || s.wm.max_vert;
                 s.wm = wm;
                 // a request of its own: the state it names is no longer
                 // what was asked at map (`wmstate::Answers::superseded`)
                 s.answers.superseded(&asks);
                 s.fullscreen_due.extend(mark);
+                if fullscreen_after.is_some() {
+                    s.fullscreen_after = fullscreen_after;
+                }
+                if let Some((horz, vert)) = asked_axes {
+                    s.axes.ask(horz, vert, Some(now));
+                    // (the SetMaximized told above: its answer is counted,
+                    // `axes_answered`)
+                    s.axes.told();
+                }
+                // E10: a request through the extension before the first
+                // frame: the frame waits (bounded) for the configure that
+                // carries the axes now asked, as a pre-map one-axis maximise
+                // does, so neither the state before the request nor a
+                // maximise it undoes is painted (verifier V2), or until the
+                // extension answered it and one roundtrip more (`AxesMark`):
+                // mutter's configures for it are in by then. With no axis
+                // left of axes it had only that roundtrip ends it: the
+                // extension may have carried out the pre-map axis already,
+                // and its configures race the request
+                if let Some(target) = first_axes {
+                    s.first_axes = (!wm.fullscreen && (target != 0 || had))
+                        .then(|| (target, s.first_axes.map_or(now, |(_, at)| at)));
+                }
             }
             if asks.fullscreen == Some(true) {
                 // a fullscreen window loses move, resize and maximise; its

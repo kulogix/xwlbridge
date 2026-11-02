@@ -346,6 +346,13 @@ fn present_surface_point(
 /// pointer back to absolute motion: mutter activates a lock only for the
 /// focused window under the pointer.
 const PENDING_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+/// How long, at most, the first frame of a window maximised through the
+/// extension before it (E10: a pre-map one-axis maximise, or a request before
+/// the first frame: `Shown::first_axes`) waits for the compositor's configure
+/// with the axes' size, or for the extension's answers to the requests and one
+/// Wayland roundtrip after them (`AxesMark`): a compositor or an extension
+/// that never answers shows the window as it is (logged once).
+const FIRST_AXES_HOLD: Duration = Duration::from_millis(500);
 
 /// The mouse-look emulation's state: no lock (absolute motion), the lock
 /// asked for but not yet active (pending), or the compositor's `locked`.
@@ -946,6 +953,26 @@ struct DragMark {
 #[derive(Clone, Copy, Debug)]
 struct FullscreenMark(Window);
 
+/// A `wl_display.sync` sent for shown window `window` once the extension
+/// has answered every `SetMaximized` of it (E10: roundtrip number `fence`,
+/// `wmstate::AskedAxes::fence`). The extension carries a call out before it
+/// answers it (`set_maximize_flags`/`set_unmaximize_flags` on the window, or
+/// the waiting initial state, which it applies as the window's tag is set),
+/// mutter sends the configures for it right then (meta-window-wayland.c:209
+/// `meta_window_wayland_configure`), and the window's tag went out in the
+/// map's Wayland batch, ahead of this. So every configure the calls made comes
+/// before its `done`, which is worked after them (`after_dispatch` works the
+/// configures: `State::axes_fences_done`), and the extension knows the
+/// window by then: a first frame held for the axes asked before it
+/// (`Shown::first_axes`) goes, in whatever state the desktop gave it (axes
+/// taken back, or a maximise the desktop did not carry out), and axes whose
+/// call overtook the tag (NoSuchWindow) are told again.
+#[derive(Clone, Copy, Debug)]
+struct AxesMark {
+    window: Window,
+    fence: u32,
+}
+
 /// A held self-drag of a synced toplevel (`begin_move`): the window, its
 /// number (for its frame callbacks), whether wl_pointer drives it (else a
 /// touch point or a tablet tool does) and where the desktop's pointer is.
@@ -1270,6 +1297,31 @@ fn toplevel_states(states: &[u8]) -> TopStates {
         }
     }
     out
+}
+
+/// Whether a toplevel configure's states `st` carry the maximise axes
+/// `axes` (`Meta.MaximizeFlags`, 1 or 2 or 3; 0 never), and no more, as mutter 50.1
+/// sends them: MAXIMIZED only for both axes (meta-wayland-xdg-shell.c:721,
+/// `meta_window_is_maximized`), one axis as its tiled edges without
+/// MAXIMIZED (window.c:3183-3237 `update_edge_constraints`): vertical
+/// TILED_TOP and TILED_BOTTOM, horizontal TILED_LEFT and TILED_RIGHT. So a
+/// maximised configure (an at-map `set_maximized`) does not carry a window
+/// asked to keep one axis only. (Tiles do not name the axes the other way
+/// round: a half tile next to a tile partner has all four edges and is
+/// maximised vertically only.)
+fn carries_axes(axes: u32, st: TopStates) -> bool {
+    let edges = |e: u8| st.tiles & e == e;
+    match axes {
+        winsync::MAXIMIZE_HORIZONTAL => {
+            !st.maximized && edges(decor::TILE_LEFT | decor::TILE_RIGHT)
+        }
+        winsync::MAXIMIZE_VERTICAL => !st.maximized && edges(decor::TILE_TOP | decor::TILE_BOTTOM),
+        winsync::MAXIMIZE_BOTH => st.maximized,
+        // no axis: no configure says the request taking them back was
+        // carried out (an untiled one can predate it); the extension's
+        // answer and one roundtrip after it do (`AxesMark`)
+        _ => false,
+    }
 }
 
 /// Adds `value` pixels of smooth scrolling to `rest` and takes whole
@@ -2591,6 +2643,14 @@ struct Shown {
     /// comes meanwhile was sent before the compositor had the request, so it
     /// does not undo it (`wmstate::configured`).
     fullscreen_due: Vec<wl_callback::WlCallback>,
+    /// A fullscreen request (on or off) asked while a `SetMaximized` of the
+    /// window was unanswered (E10): it goes to the compositor once the
+    /// extension answered every one (`axes_answered`), so mutter reads it
+    /// after it carried them out, in the order the client asked, as its own
+    /// `_NET_WM_STATE` handler does (a fullscreen window cannot be maximised:
+    /// window.c:6001-6006 `recalc_features`). The property has it at once;
+    /// configures meanwhile do not undo it (`Configured::before`).
+    fullscreen_after: Option<bool>,
     /// The first frame waits for the X window to have the size the
     /// compositor's first configure gave it (a window that opens maximised
     /// or fullscreen), so the desktop never shows the client's own size
@@ -2598,6 +2658,22 @@ struct Shown {
     /// geometry back (its ConfigureNotify is then in the event queue),
     /// cleared once the X events are worked (`first_frames_sized`).
     first_size: bool,
+    /// A maximise through the extension before the first frame (E10: a
+    /// pre-map one-axis maximise, or a request before then): the axes asked
+    /// (`Meta.MaximizeFlags`) and since when. The first frame waits, up to
+    /// [`FIRST_AXES_HOLD`], for the compositor's configure that carries
+    /// exactly those axes (`carries_axes`: one axis as its tiled edges), so
+    /// the desktop never paints the client's own size, or a state the
+    /// request undoes, first; an untiled configure (the extension's
+    /// `set_maximize_flags` not applied yet) leaves it waiting. A request's
+    /// wait also ends once the extension answered every `SetMaximized` and
+    /// one roundtrip came back after that (`AxesMark`): every configure for
+    /// them is in then, so axes no configure carried are not the desktop's
+    /// (a request that takes the axes back has none to carry).
+    first_axes: Option<(u32, Instant)>,
+    /// The maximise axes asked of the desktop (E10, `maximize-axes`) that no
+    /// report of the desktop has carried yet (`wmstate::AskedAxes`).
+    axes: wmstate::AskedAxes,
     /// The client's own X size (border included) of a window that opened
     /// maximised or fullscreen, until a configure in none of the states the
     /// compositor sizes itself (maximised, fullscreen, tiled) was worked:
@@ -3612,6 +3688,9 @@ struct State {
     close: Vec<(Window, Option<u32>)>,
     /// The compositor's xdg_toplevel configures, in the order they came.
     configures: Vec<Configured>,
+    /// E10's roundtrips (`AxesMark`) that came back, worked after the
+    /// configures that came before them (`axes_fences_done`).
+    axes_fenced: Vec<AxesMark>,
     /// The next `xdg_popup.reposition` token (xdg-shell v3).
     next_reposition_token: u32,
     /// Popups the compositor dismissed.
@@ -4160,6 +4239,7 @@ fn new_state(
         throttle: std::env::var_os("XWLBRIDGE_SHOW_NOTHROTTLE").is_none_or(|v| v.is_empty()),
         close: Vec::new(),
         configures: Vec::new(),
+        axes_fenced: Vec::new(),
         next_reposition_token: 1,
         popup_done: Vec::new(),
         lock_events: Vec::new(),
@@ -4523,6 +4603,7 @@ fn run(
         state.update_settings();
         state.desktop_resends_due();
         state.early_entries_due();
+        state.axes_due();
         // (and armed: an event the ping thread reads for this queue from
         // here on wakes the poll below)
         wake.dispatch_pending(&mut queue, &mut state)?;
@@ -4617,6 +4698,7 @@ fn run(
             .chain(state.early_entry_timeout_ms())
             .chain(state.pending_lock_timeout_ms())
             .chain(state.ping_timeout_ms())
+            .chain(state.axes_timeout_ms())
             .min()
             .unwrap_or(1000);
         if let Some(deadline) = state.dnd.deadline() {
@@ -5710,7 +5792,7 @@ impl State {
         // with the window extension's `hidden` feature a pre-map HIDDEN is
         // Iconic (and in the property) from the map on, as mutter manages it
         let hidden_feature = self.sync.as_ref().is_some_and(|s| s.has("hidden"));
-        let (managed_wm, managed_state) = wmstate::managed(pre_map, hidden_feature);
+        let (mut managed_wm, managed_state) = wmstate::managed(pre_map, hidden_feature);
         // the type mutter would see for this X window (its declared
         // `_NET_WM_WINDOW_TYPE` recalculated from modality and a transient
         // parent) and the skips it forces
@@ -5747,6 +5829,22 @@ impl State {
                 .sync
                 .as_ref()
                 .is_some_and(|s| s.has("initial-minimized"));
+        // E10: with `maximize-axes` the extension carries out a pre-map
+        // maximise on one axis (xdg-shell has none) before the first commit,
+        // and the property keeps that axis, as mutter sets it at manage
+        // (window-props.c:851-853). Both axes stay xdg_toplevel.set_maximized
+        // before the initial commit: the protocol orders it before the first
+        // configure, where a D-Bus call can come after it
+        let has_maximize_axes =
+            synced_initial_state && self.sync.as_ref().is_some_and(|s| s.has("maximize-axes"));
+        let pre_map_axes = winsync::maximize_axes(pre_map.max_horz, pre_map.max_vert);
+        let maximize_axes = has_maximize_axes
+            .then_some(pre_map_axes)
+            .filter(|a| *a == winsync::MAXIMIZE_HORIZONTAL || *a == winsync::MAXIMIZE_VERTICAL);
+        if maximize_axes.is_some() {
+            managed_wm.max_horz = pre_map.max_horz;
+            managed_wm.max_vert = pre_map.max_vert;
+        }
         let initial_minimized = has_initial_minimized && (starts_iconic || asks.minimize);
         let iconic = iconic || asks.minimize;
         self.adopt_client(w);
@@ -5874,10 +5972,14 @@ impl State {
         };
         // with the window sync, a position the client asked for (USPosition,
         // PPosition) is where the desktop opens it: asked before the first
-        // commit, applied at the window's first show (no jump)
+        // commit, applied at the window's first show (no jump). E10: a
+        // window maximised on one axis before map opens at its own position
+        // too, hints or not: mutter places no window maximised on any axis
+        // (constraints.c:572), so the free axis keeps the X window's
+        // coordinate at manage
+        let hinted = winsync::initial_position(&self.normal_hints(w), asked.0, asked.1);
         if self.synced()
-            && let Some((ix, iy)) =
-                winsync::initial_position(&self.normal_hints(w), asked.0, asked.1)
+            && let Some((ix, iy)) = hinted.or(maximize_axes.map(|_| asked))
             && let Some(sync) = self.sync.as_mut()
         {
             let space = sync.geo.space();
@@ -5887,9 +5989,15 @@ impl State {
                 x: desk.x,
                 y: desk.y,
             });
-            crate::log!(
-                "-showwindows: {w:#x} asks to open at {ix},{iy}: the desktop places it there"
-            );
+            if hinted.is_some() {
+                crate::log!(
+                    "-showwindows: {w:#x} asks to open at {ix},{iy}: the desktop places it there"
+                );
+            } else {
+                crate::log!(
+                    "-showwindows: {w:#x} opens maximised on one axis: at its own {ix},{iy} on the other, as mutter places no such window"
+                );
+            }
         } else if grouped {
             // P1: GNOME centres a window on its parent without regard for
             // the screen's edge (place.c); the X window went where the
@@ -5942,8 +6050,10 @@ impl State {
                     i32::from(frame_size.0),
                     i32::from(frame_size.1),
                 ));
-                let restore_rect =
-                    (has_initial_restore && asks.maximize && !asks.fullscreen).then_some(desk);
+                let restore_rect = (has_initial_restore
+                    && (asks.maximize || maximize_axes.is_some())
+                    && !asks.fullscreen)
+                    .then_some(desk);
                 sync.tell(Request::SetInitialState {
                     xid: w,
                     workspace: initial_workspace,
@@ -5960,6 +6070,7 @@ impl State {
                     restore_rect,
                     minimized: (has_initial_minimized && (starts_iconic || asks.minimize))
                         .then_some(true),
+                    maximize_axes,
                 });
                 // sync_flags at map finds the window told already: no second
                 // SetAbove/SetDemandsAttention for it
@@ -5981,6 +6092,7 @@ impl State {
                     no_input: None,
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 });
             }
         }
@@ -6033,11 +6145,13 @@ impl State {
             x,
             y,
             depth,
-            match (asks.maximize, asks.fullscreen) {
-                (true, true) => ", opens maximised and fullscreen",
-                (true, false) => ", opens maximised",
-                (false, true) => ", opens fullscreen",
-                (false, false) => "",
+            match (asks.maximize, maximize_axes.is_some(), asks.fullscreen) {
+                (true, _, true) => ", opens maximised and fullscreen",
+                (true, _, false) => ", opens maximised",
+                (false, true, true) => ", opens maximised on one axis and fullscreen",
+                (false, true, false) => ", opens maximised on one axis",
+                (false, false, true) => ", opens fullscreen",
+                (false, false, false) => "",
             },
             match (starts_iconic, asks.minimize) {
                 (true, _) => ", starts iconic",
@@ -6153,7 +6267,23 @@ impl State {
             allowed: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
             fullscreen_due: Vec::new(),
+            fullscreen_after: None,
             first_size: false,
+            // a fullscreen first frame is the monitor's whatever the axis
+            first_axes: maximize_axes
+                .filter(|_| !asks.fullscreen)
+                .map(|a| (a, commit_now)),
+            axes: {
+                let mut axes = wmstate::AskedAxes::default();
+                if maximize_axes.is_some() {
+                    axes.ask(
+                        pre_map.max_horz.then_some(true),
+                        pre_map.max_vert.then_some(true),
+                        None,
+                    );
+                }
+                axes
+            },
             own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
             bounds: None,
             bounds_used: false,
@@ -6964,7 +7094,10 @@ impl State {
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
+                fullscreen_after: None,
                 first_size: false,
+                first_axes: None,
+                axes: wmstate::AskedAxes::default(),
                 own_size: None,
                 bounds: None,
                 bounds_used: false,
@@ -7119,6 +7252,7 @@ impl State {
                     no_input: has_focus.then_some(true),
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 });
             }
             if has_stick && !sticky_at_map {
@@ -7200,7 +7334,10 @@ impl State {
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
+                fullscreen_after: None,
                 first_size: false,
+                first_axes: None,
+                axes: wmstate::AskedAxes::default(),
                 own_size: None,
                 bounds: None,
                 bounds_used: false,
@@ -7919,6 +8056,8 @@ impl State {
             }
             self.configure_states(c.window, c.states, c.before, qh);
         }
+        // (after the configures that came before them)
+        self.axes_fences_done();
         // X was resized for a configure: its ack goes with the commit of X's
         // answer (configack.rs). One reply puts every ConfigureNotify of
         // those resizes in the queue; each one frees its window, whose
@@ -8063,6 +8202,48 @@ impl State {
             s.state_sizes.work(st, (width, height), scale)
         } else {
             (width, height)
+        };
+        // E10: the configure that carries a pre-map one-axis maximise's axis
+        // (`carries_axes`: its tiled edges) sizes that axis; the other is
+        // left to the client (0). The tiled dimension is the configure's, cut
+        // to `configure_bounds` as S9b cuts a first size: mutter 50.1's first
+        // tiled configure of a pre-map VERT window has the monitor's height
+        // (0x720 on a 1280x720 monitor whose work area is 1280x688), and its
+        // next one, after the first commit, the work area's; the bounds
+        // where the configure leaves it 0 (HORZ: 1280x0). The other dimension
+        // is the client's own size as window geometry (a framed window's
+        // header included, which `configure_content` takes off again, so the
+        // X content keeps its height). An untiled configure (the extension's
+        // `set_maximize_flags` not applied yet) is worked as it came, and the
+        // first frame keeps waiting (`first_axes`).
+        let (width, height) = match s.first_axes {
+            Some((axes, _)) if c.asks && carries_axes(axes, st) => {
+                let bounds = s
+                    .bounds
+                    .map(|(bw, bh)| winsync::Space::new(scale).configure_size(bw, bh));
+                // (a window that opened maximised has the work area's X
+                // size now: the client's own is the one it mapped with)
+                let keep = frame_x(s.frame, scale).window_size(s.own_size.unwrap_or(s.x_size()));
+                let tiled = |asked: i32, bound: Option<i32>| match bound.filter(|b| *b > 0) {
+                    Some(b) if asked > 0 => asked.min(b),
+                    Some(b) => b,
+                    None => asked,
+                };
+                let free = |asked: i32, own: u16| if asked > 0 { asked } else { i32::from(own) };
+                (
+                    if axes & winsync::MAXIMIZE_HORIZONTAL != 0 {
+                        tiled(width, bounds.map(|b| b.0))
+                    } else {
+                        free(width, keep.0)
+                    },
+                    if axes & winsync::MAXIMIZE_VERTICAL != 0 {
+                        tiled(height, bounds.map(|b| b.1))
+                    } else {
+                        free(height, keep.1)
+                    },
+                )
+            }
+            _ => (width, height),
         };
         // what X was last told: a configure earlier in this batch may have
         // resized it already, and `width`/`height` lag until its
@@ -8264,6 +8445,21 @@ impl State {
         if let Some(s) = self.windows.get_mut(&w) {
             s.wm.focused = activated;
         }
+        // E10: the configure that carries a pre-map one-axis maximise's axis
+        // ends its first frame's wait, whether or not X was resized for it
+        // (a client already at the axis's size needs none)
+        let axes_configured = self.windows.get_mut(&w).is_some_and(|s| {
+            let carried = s.first_axes.is_some_and(|(axes, _)| carries_axes(axes, st));
+            if carried {
+                s.first_axes = None;
+                crate::vlog!(
+                    "-showwindows: {w:#x}'s maximise before its first frame: the compositor's configure carries it ({}x{} X)",
+                    s.x_size().0,
+                    s.x_size().1
+                );
+            }
+            carried
+        });
         // The deliberate unset before a presentation re-enters fullscreen
         // produces a `fullscreen false` configure; it is not the client
         // leaving its mode (the emulated-mode property is still there).
@@ -8343,7 +8539,14 @@ impl State {
         // the new one. S8 replaces the bounded wait for a client with a sync
         // counter with the counter's alarm.
         let resized = self.windows.get(&w).is_some_and(|s| s.resized.is_some());
-        if changed || old_frame != want_frame || resized {
+        // E10: a pre-map one-axis window already at the axis's size, whose
+        // client has drawn since its map: the configure that carries the
+        // axis resizes nothing, so its first frame has nothing to wait for
+        // (no damage comes, the client was not resized)
+        let drawn = axes_configured
+            && !resized
+            && self.windows.get(&w).is_some_and(|s| s.commit_hold.drawn());
+        if (changed || old_frame != want_frame || resized) && !drawn {
             let now = (self.commit_clock)();
             if let Some(s) = self.windows.get_mut(&w) {
                 let first = s.frames == 0;
@@ -8364,8 +8567,9 @@ impl State {
         // the window manager's state follows the compositor's; each request
         // asked at map is answered by its own configure, and a configure sent
         // before the compositor read a fullscreen request does not undo it
+        let owned = self.axes_owned(w);
         let refused = self.windows.get_mut(&w).map_or_else(Default::default, |s| {
-            wmstate::configured(
+            let refused = wmstate::configured(
                 &mut s.wm,
                 &mut s.answers,
                 wmstate::Configure {
@@ -8374,7 +8578,31 @@ impl State {
                     fullscreen,
                     before_request,
                 },
-            )
+            );
+            // E10: with the extension's `maximize-axes` the axes are the
+            // bridge's requests' and the desktop's reports' (mutter's own
+            // state), as mutter writes the property once per change
+            // (window.c:2874), never a configure's. mutter's configure says
+            // MAXIMIZED only for both axes (meta-wayland-xdg-shell.c:721)
+            // and one axis as tiled edges, which do not name axes (a half
+            // tile next to a partner has all four); and a configure can be
+            // older than a report already taken (the main loop takes the
+            // desktop's reports before the compositor's events, and a
+            // maximise and a restore asked back to back are answered by a
+            // maximised configure after the report that says restored), so
+            // it can neither set nor clear an axis (verifier V1). An axis
+            // asked and not reported yet stays as asked. A maximise asked at
+            // map that its own configure refused leaves the property, as
+            // before (`wmstate::Answers`)
+            if owned {
+                let axes = if refused.maximize {
+                    [s.wm.max_horz, s.wm.max_vert]
+                } else {
+                    [wm_before.max_horz, wm_before.max_vert]
+                };
+                [s.wm.max_horz, s.wm.max_vert] = s.axes.keep_asked(axes);
+            }
+            refused
         });
         if refused.maximize || refused.fullscreen {
             crate::log!(
@@ -11661,6 +11889,7 @@ impl State {
                     self.sync_layout();
                 }
             }
+            E::Maximized { xid } => self.axes_answered(xid, true),
             E::Failed {
                 xid,
                 method,
@@ -11683,6 +11912,39 @@ impl State {
                 }
                 if kick {
                     self.sync_kick(xid);
+                }
+                // E10: a SetMaximized that overtook the window's tag got
+                // NoSuchWindow: its axes stay asked and it is told again
+                // once: after one Wayland roundtrip (`axes_answered`: mutter
+                // has the tag by its `done`), or at the desktop's first report
+                // of the window if that comes first (at once if it came
+                // already: signals and replies reach us on different
+                // threads), verifier F2. Any other answered failure did
+                // nothing: the axes asked are the desktop's last report's
+                // again
+                if method == "SetMaximized" {
+                    let seen = self.sync.as_ref().is_some_and(|s| s.stamps.seen(xid));
+                    let again = error.contains("NoSuchWindow")
+                        && self.windows.get_mut(&xid).is_some_and(|s| {
+                            let again = s.axes.pending() && !s.axes.was_retold();
+                            if again {
+                                s.axes.wait();
+                            }
+                            again
+                        });
+                    if again {
+                        if seen {
+                            self.retell_axes(xid);
+                        }
+                    } else if answered
+                        && let Some(s) = self.windows.get_mut(&xid)
+                        && let Some([h, v]) = s.axes.failed()
+                        && (s.wm.max_horz, s.wm.max_vert) != (h, v)
+                    {
+                        (s.wm.max_horz, s.wm.max_vert) = (h, v);
+                        self.publish_state(xid);
+                    }
+                    self.axes_answered(xid, answered);
                 }
                 // A call that overtook the window's tag got NoSuchWindow:
                 // what it was told to the desktop is not in force, so forget
@@ -11911,13 +12173,16 @@ impl State {
         if !self.is_toplevel(xid) {
             return;
         }
-        let Some(sync) = self.sync.as_mut() else {
-            return;
+        let first = {
+            let Some(sync) = self.sync.as_mut() else {
+                return;
+            };
+            let first = !sync.stamps.seen(xid);
+            if !sync.stamps.take(xid, wire) {
+                return; // stale, or a repeat
+            }
+            first
         };
-        let first = !sync.stamps.seen(xid);
-        if !sync.stamps.take(xid, wire) {
-            return; // stale, or a repeat
-        }
         let on = flags & winsync::st::ABOVE != 0;
         let sticky = flags & winsync::st::STICKY != 0;
         let sticky_changed = self
@@ -11934,6 +12199,12 @@ impl State {
             }
             return;
         }
+        if self.desktop_max_axes(xid, flags) {
+            self.publish_state(xid);
+        }
+        let Some(sync) = self.sync.as_mut() else {
+            return;
+        };
         let above = sync.layers.desktop(xid, on);
         if above {
             if let Some(s) = self.windows.get_mut(&xid) {
@@ -11957,6 +12228,235 @@ impl State {
             self.publish_state(xid);
         }
         self.desktop_showing(xid, flags);
+    }
+
+    /// The desktop's maximise axes of shown toplevel `xid` (the window
+    /// extension's `maximize-axes` feature): `_NET_WM_STATE_MAXIMIZED_HORZ`
+    /// and `_VERT` follow the HORZ and VERT bits separately, as mutter writes
+    /// them — also for its left/right half tiling, which reports VERT. An
+    /// axis the bridge asked for and no report carried yet stays as asked: a
+    /// report the extension flushed before it handled the request does not
+    /// undo it (`wmstate::AskedAxes`). Returns whether the window manager's
+    /// state changed.
+    fn desktop_max_axes(&mut self, xid: Window, flags: u32) -> bool {
+        if !self.sync.as_ref().is_some_and(|s| s.has("maximize-axes")) {
+            return false;
+        }
+        let now = (self.commit_clock)();
+        let reported = [
+            flags & winsync::st::MAX_HORZ != 0,
+            flags & winsync::st::MAX_VERT != 0,
+        ];
+        let Some(s) = self.windows.get_mut(&xid) else {
+            return false;
+        };
+        let [h, v] = s.axes.report(reported, now);
+        let changed = (s.wm.max_horz, s.wm.max_vert) != (h, v);
+        (s.wm.max_horz, s.wm.max_vert) = (h, v);
+        changed
+    }
+
+    /// E10: the maximise axes of shown toplevel `w` are the bridge's
+    /// requests' and the desktop's reports' (`desktop_max_axes`), not its
+    /// configures': the extension has `maximize-axes`, window state syncs,
+    /// and the desktop reported the window already or a request of the
+    /// bridge's waits for its report (a window the extension never reports
+    /// keeps today's configure-driven axes).
+    fn axes_owned(&self, w: Window) -> bool {
+        self.state_synced_toplevel(w)
+            && self.sync.as_ref().is_some_and(|s| {
+                s.has("maximize-axes")
+                    && (s.stamps.seen(w) || self.windows.get(&w).is_some_and(|s| s.axes.pending()))
+            })
+    }
+
+    /// E10: whether a client's `_NET_WM_STATE` maximise of shown toplevel `w`
+    /// on `axes` (`Meta.MaximizeFlags`) goes to the extension
+    /// (`SetMaximized`) rather than to xdg-shell. Only while window state
+    /// syncs (the extension is there; while it is away, at every lock
+    /// screen or when it is disabled, xdg-shell does it as without the
+    /// feature: verifier F1) and with its `maximize-axes`. One axis always
+    /// (xdg-shell has none). Both axes once the desktop has reported the
+    /// window, or while a request of the bridge's waits on the extension
+    /// (they keep their order there); before, by xdg-shell, in the Wayland
+    /// batch of the map: a D-Bus call told in the map's turn reaches the shell
+    /// apart from that batch, after mutter's configures for it, so the first
+    /// frame could be the state before the request (verifier V2), or before
+    /// the desktop knows the window.
+    fn maximize_by_extension(&self, w: Window, axes: u32) -> bool {
+        self.state_synced_toplevel(w)
+            && self.sync.as_ref().is_some_and(|sync| {
+                sync.has("maximize-axes")
+                    && (axes != winsync::MAXIMIZE_BOTH
+                        || sync.stamps.seen(w)
+                        || self.windows.get(&w).is_some_and(|s| s.axes.pending()))
+            })
+    }
+
+    /// E10: the maximise axes of `w` that a `SetMaximized` asked and that did
+    /// not reach the desktop (NoSuchWindow: the call overtook the window's
+    /// tag, winstate audit C2) are told again, once: at the desktop's first
+    /// report of the window, or at once when it came already. The property
+    /// kept them meanwhile (`wmstate::AskedAxes::wait`).
+    fn retell_axes(&mut self, w: Window) {
+        let now = (self.commit_clock)();
+        let (Some(s), Some(sync)) = (self.windows.get_mut(&w), self.sync.as_mut()) else {
+            return;
+        };
+        let asked = s.axes.retold(now);
+        for on in [false, true] {
+            let axes = winsync::maximize_axes(asked[0] == Some(on), asked[1] == Some(on));
+            if axes != 0 {
+                // (its answer is counted: `axes_answered`)
+                s.axes.told();
+                sync.tell(Request::SetMaximized { xid: w, axes, on });
+            }
+        }
+        crate::vlog!(
+            "-showwindows: {w:#x}'s maximise did not reach the desktop before it knew the window: told again"
+        );
+    }
+
+    /// E10: the extension's answer to a `SetMaximized` of `w` came
+    /// (`carried`: it answered, so what it did is done; a call that timed
+    /// out may still be carried out and fences nothing). Once none is
+    /// unanswered, a window whose first frame waits for its axes
+    /// (`Shown::first_axes`), or whose axes overtook its tag and wait to be
+    /// told again, gets one Wayland roundtrip (`AxesMark`): every configure
+    /// for the calls comes before its `done`, and mutter has the tag by then.
+    fn axes_answered(&mut self, w: Window, carried: bool) {
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if !s.axes.answered() {
+            return;
+        }
+        // a fullscreen request asked after them goes now: mutter reads it
+        // after the extension carried them out (`Shown::fullscreen_after`)
+        if let Some(on) = s.fullscreen_after.take() {
+            self.send_fullscreen(w, on);
+        }
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if !carried || !((s.frames == 0 && s.first_axes.is_some()) || s.axes.held()) {
+            return;
+        }
+        let Role::Toplevel(t) = &s.role else {
+            return;
+        };
+        let Some(b) = t.backend().upgrade() else {
+            return;
+        };
+        let fence = s.axes.fence();
+        WlConnection::from_backend(b)
+            .display()
+            .sync(&self.qh, AxesMark { window: w, fence });
+    }
+
+    /// E10: the fullscreen request (`on`) of shown toplevel `w` that waited
+    /// for its `SetMaximized` answers (`Shown::fullscreen_after`):
+    /// `xdg_toplevel.set_fullscreen` or `unset_fullscreen`, with the sync
+    /// right before it that marks where the compositor reads it
+    /// (`Shown::fullscreen_due`), as `client_message` sends one.
+    fn send_fullscreen(&mut self, w: Window, on: bool) {
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let Role::Toplevel(t) = &s.role else {
+            return;
+        };
+        // the compositor's configures sent before it reads this request
+        // still say the state before it
+        let mark = t.backend().upgrade().map(|b| {
+            WlConnection::from_backend(b)
+                .display()
+                .sync(&self.qh, FullscreenMark(w))
+        });
+        if on {
+            t.set_fullscreen(None);
+        } else {
+            t.unset_fullscreen();
+        }
+        s.fullscreen_due.extend(mark);
+        crate::vlog!("-showwindows: {w:#x}'s maximise was answered: its fullscreen {on} goes now");
+    }
+
+    /// E10: the roundtrips sent once a window's `SetMaximized` calls were
+    /// answered (`AxesMark`) that came back, after the configures that came
+    /// before them were worked: every configure of those calls is in, and
+    /// mutter has the window's tag (the extension tracks a window as its tag
+    /// is set, extension.js `notify::tag`). Axes that overtook the tag are
+    /// told again, before any frame (verifier F2, review item 3); otherwise
+    /// a first frame still held for the calls goes, as the desktop has it
+    /// (unless another call went out since).
+    fn axes_fences_done(&mut self) {
+        for mark in std::mem::take(&mut self.axes_fenced) {
+            let w = mark.window;
+            let Some(s) = self.windows.get_mut(&w) else {
+                continue;
+            };
+            if s.axes.held() {
+                self.retell_axes(w);
+            } else if s.frames == 0 && s.first_axes.is_some() && s.axes.fenced(mark.fence) {
+                s.first_axes = None;
+                s.dirty = true;
+                crate::vlog!(
+                    "-showwindows: {w:#x}'s maximise before its first frame: the desktop answered it and its configures are in: its first frame goes"
+                );
+            }
+        }
+    }
+
+    /// E10's bounds, once per main-loop turn. A pre-map one-axis maximise
+    /// whose first frame waited [`FIRST_AXES_HOLD`] for a configure that
+    /// carries its axis is shown as it is (the window's own size), and says
+    /// so once; maximise axes the bridge asked for that no report of the
+    /// desktop carried within `wmstate::AXES_ASKED_FOR` are the desktop's
+    /// last report's (a refusal lands).
+    fn axes_due(&mut self) {
+        let now = (self.commit_clock)();
+        let mut changed = Vec::new();
+        for (w, s) in &mut self.windows {
+            if let Some((_, at)) = s.first_axes
+                && now.saturating_duration_since(at) >= FIRST_AXES_HOLD
+            {
+                s.first_axes = None;
+                s.dirty = true;
+                crate::log!(
+                    "-showwindows: {w:#x}'s maximise before its first frame was not configured within {} ms: showing it as it is",
+                    FIRST_AXES_HOLD.as_millis()
+                );
+            }
+            if let Some([h, v]) = s.axes.expire(now) {
+                crate::vlog!(
+                    "-showwindows: {w:#x}: the desktop did not carry out the maximise asked {} ms ago: its axes are the desktop's",
+                    wmstate::AXES_ASKED_FOR.as_millis()
+                );
+                if (s.wm.max_horz, s.wm.max_vert) != (h, v) {
+                    (s.wm.max_horz, s.wm.max_vert) = (h, v);
+                    changed.push(*w);
+                }
+            }
+        }
+        for w in changed {
+            self.publish_state(w);
+        }
+    }
+
+    /// How long until an E10 bound passes (`axes_due`), for the main loop's
+    /// poll timeout.
+    fn axes_timeout_ms(&self) -> Option<i32> {
+        let now = (self.commit_clock)();
+        let hold = self
+            .windows
+            .values()
+            .filter_map(|s| s.first_axes)
+            .map(|(_, at)| at + FIRST_AXES_HOLD);
+        let asked = self.windows.values().filter_map(|s| s.axes.deadline());
+        let due = hold.chain(asked).min()?;
+        let us = due.saturating_duration_since(now).as_micros();
+        Some(us.div_ceil(1000).min(1000) as i32)
     }
 
     /// The desktop's showing state of shown toplevel `xid` (the window
@@ -12017,6 +12517,14 @@ impl State {
     /// whenever it was told (a repeat changes nothing there).
     fn desktop_first_report(&mut self, xid: Window, on: bool, flags: u32) {
         self.desktop_showing(xid, flags);
+        // E10: a maximise that overtook the tag is told again first, so this
+        // report (which predates it) does not undo it
+        if self.windows.get(&xid).is_some_and(|s| s.axes.held()) {
+            self.retell_axes(xid);
+        }
+        if self.desktop_max_axes(xid, flags) {
+            self.publish_state(xid);
+        }
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
@@ -13383,7 +13891,10 @@ impl State {
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
                 fullscreen_due: Vec::new(),
+                fullscreen_after: None,
                 first_size: false,
+                first_axes: None,
+                axes: wmstate::AskedAxes::default(),
                 own_size: None,
                 bounds: None,
                 bounds_used: false,
@@ -13950,11 +14461,12 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                     s.ack.request();
                 }
                 // sent before the compositor read a fullscreen request of
-                // the client's (`Shown::fullscreen_due`)
+                // the client's (`Shown::fullscreen_due`), or before it was
+                // even sent (`Shown::fullscreen_after`)
                 let before = state
                     .windows
                     .get(w)
-                    .is_some_and(|s| !s.fullscreen_due.is_empty());
+                    .is_some_and(|s| !s.fullscreen_due.is_empty() || s.fullscreen_after.is_some());
                 state.configures.push(Configured {
                     window: *w,
                     size,
@@ -14155,6 +14667,23 @@ impl Dispatch<wl_callback::WlCallback, FullscreenMark> for State {
             && let Some(s) = state.windows.get_mut(&mark.0)
         {
             s.fullscreen_due.retain(|c| c != callback);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, AxesMark> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        mark: &AxesMark,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        // E10: worked once the configures that came before it are
+        // (`after_dispatch` works them: `State::axes_fences_done`)
+        if let wl_callback::Event::Done { .. } = event {
+            state.axes_fenced.push(*mark);
         }
     }
 }

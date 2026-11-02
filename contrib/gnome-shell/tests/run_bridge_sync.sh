@@ -92,6 +92,7 @@ const row = w => { const r = w.get_frame_rect();
         opacity: opacity(w), app: appId(w), icon: appIcon(w),
         above: w.is_above(), attention: w.demands_attention, focus: w.has_focus(),
         appears: w.appears_focused, minimized: w.minimized, max: w.is_maximized(), full: w.is_fullscreen(),
+        mh: w.maximized_horizontally, mv: w.maximized_vertically,
         skip: w.skip_taskbar === true,
         sticky: typeof w.is_on_all_workspaces === 'function' ? w.is_on_all_workspaces() : false,
         type: typeof w.get_window_type === 'function' ? w.get_window_type() : -1}); };
@@ -155,6 +156,13 @@ export default class Probe extends Extension {
                             w.move_resize_frame(true, wa.x, wa.y, Math.floor(wa.width / 2), wa.height);
                         }
                     }
+                    if (w && verb === 'halftile') {
+                        // E10: GNOME's left/right half tiling sets the vertical maximise flag and moves
+                        // the frame to the half work area (the 50.1 JS has no tile call, only that state)
+                        const wa = w.get_work_area_current_monitor();
+                        w.set_maximize_flags(Meta.MaximizeFlags.VERTICAL);
+                        w.move_resize_frame(true, wa.x, wa.y, Math.floor(wa.width / 2), wa.height);
+                    }
                     if (w && verb === 'above') w.make_above();
                     if (w && verb === 'unabove') w.unmake_above();
                     if (w && verb === 'minimize') w.minimize();
@@ -179,7 +187,8 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 # both at startup, the probe first: two quick EnableExtension calls race on this key, and disabling an
 # extension disables the ones enabled after it too
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
-rm -f /tmp/.X11-unix/X* 2>/dev/null
+# (a stale lock as well: one left the shell's Xwayland on :20, the bridge's display)
+rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
 ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
 # shellcheck disable=SC2086 # MONITORS is a word list
 gnome-shell --headless --wayland $MONITORS >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
@@ -293,6 +302,11 @@ unmaxnow() {
     "$(desk unmaxnow max) $(X geom $U | cut -d, -f3)" "False 220x140"
   check "$1... and the property says so" \
     "$(has_state $U _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $U _NET_WM_STATE_MAXIMIZED_HORZ)" 00
+  # E10 verifier V2: the restore goes in the Wayland batch of the map, so the desktop's first frame is already the
+  # restored one, as on GNOME's own Xwayland (mutter takes the MapRequest and the request in one X batch), never the
+  # maximised one
+  check "$1... and its first frame on the desktop is the restored one, not maximised" \
+    "$(first unmaxnow max) $(first unmaxnow w)x$(first unmaxnow h)" "False $(desk unmaxnow w)x$(desk unmaxnow h)"
 }
 # pre-map FULLSCREEN and MAXIMIZED_* (gtk_window_maximize() and gtk_window_fullscreen() before show, Qt's
 # Maximized|FullScreen): it opens fullscreen and maximised, as mutter keeps both; the desktop answers each request
@@ -439,6 +453,37 @@ elif [ "$MODE" = state ]; then
     "$(supported -e _NET_WM_STATE_SKIP_TASKBAR)" 1
   check "_NET_SUPPORTED: _NET_WM_STATE_BELOW (the window extension carries it out)" \
     "$(supported -e _NET_WM_STATE_BELOW)" 1
+  # E10: a pre-map one-axis maximise's first frame on the desktop is already the settled one-axis rectangle,
+  # never the client's own size (the first commit waits for the compositor's tiled configure). The first
+  # sample on the 'shown' signal is the frame mutter first shows. The client has no position hints (premap, at
+  # 80,80): mutter places no window maximised on an axis, so on GNOME's own Xwayland (R, the same client) the
+  # free axis keeps the X window's own coordinate; the desktop frame's position must be R's.
+  axis_first() { # $1 label, then the pre-map _NET_WM_STATE atoms
+    local label=$1 title
+    shift
+    title=ax$label
+    X premap "$title" "$@" >"$OUT/$title.id" 2>&1 & PIDS="$PIDS $!"
+    env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/bridge_sync_x.py" premap "${title}R" "$@" \
+      >"$OUT/${title}R.id" 2>&1 & PIDS="$PIDS $!"
+    sleep 2
+    check "pre-map $label: first shown frame is its settled size" \
+      "$(first "$title" w)x$(first "$title" h)" "$(desk "$title" w)x$(desk "$title" h)"
+    check "pre-map $label (no position hints): the desktop frame is where R has it" \
+      "$(desk "$title" x y)" "$(desk "${title}R" x y)"
+    # the axis it does not maximise keeps the client's own X size, also under a frame (the header comes on top)
+    local b r
+    b=$(head -1 "$OUT/$title.id"); r=$(head -1 "$OUT/${title}R.id")
+    local xb xr
+    xb=$(X geom "$b" | cut -d, -f3); xr=$(env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" \
+      python3 "$HERE/bridge_sync_x.py" geom "$r" | cut -d, -f3)
+    case $label in
+      VERT) check "pre-map VERT: the X width is the client's, as on R" "${xb%x*}" "${xr%x*}" ;;
+      HORZ) check "pre-map HORZ: the X height is the client's, as on R" "${xb#*x}" "${xr#*x}" ;;
+    esac
+  }
+  axis_first VERT _NET_WM_STATE_MAXIMIZED_VERT
+  axis_first HORZ _NET_WM_STATE_MAXIMIZED_HORZ
+  axis_first BOTH _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ
   # S9b: configure_bounds (xdg-shell v4) cuts an over-tall window's first size to the work area at manage, as
   # GNOME's own Xwayland does. The same undecorated client is mapped on both displays; the first size X is told
   # (not a later maximise configure) must be the same.
@@ -699,10 +744,18 @@ elif [ "$MODE" = state ]; then
   # maximise and restore asked back to back at run time: the desktop answers both in one batch, and the restore
   # gives back the size the window had (each configure is worked in its own state, against what X was told last)
   X premap backtoback >"$OUT/b2b.id" 2>&1 & PIDS="$PIDS $!"
-  sleep 2; BB=$(head -1 "$OUT/b2b.id")
-  X requests $BB 1:${UNMAX2#0:} $UNMAX2; sleep 2
+  RXc() { env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/bridge_sync_x.py" "$@"; }
+  RXc premap backtobackR >"$OUT/b2bR.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; BB=$(head -1 "$OUT/b2b.id"); BR=$(head -1 "$OUT/b2bR.id")
+  X requests $BB 1:${UNMAX2#0:} $UNMAX2; RXc requests $BR 1:${UNMAX2#0:} $UNMAX2; sleep 2
   check "maximise and restore asked back to back: not maximised, its own size" \
     "$(desk backtoback max) $(X geom $BB | cut -d, -f3)" "False 220x140"
+  # E10 verifier V1: and the property says so, as on GNOME's own Xwayland (mutter writes it at each request): a
+  # configure older than the desktop's report (the maximised one, after the report that says restored) must not
+  # write the axes back
+  maxatoms() { tr ' ' '\n' | grep -c MAXIMIZED; }
+  check "... and no MAXIMIZED atom in its _NET_WM_STATE, as on R (B R)" \
+    "$(X netstate $BB | maxatoms) $(RXc netstate $BR | maxatoms)" "0 0"
   # a refused activation: mutter decides at every refusal whether the window demands attention, and sets it only
   # for a covered window (meta_window_set_demands_attention: "in full view, there's no point setting the flag")
   X place att1 40 560 200 100 >"$OUT/att1.id" 2>&1 & PIDS="$PIDS $!"
@@ -1020,6 +1073,53 @@ print(icon.to_string() if icon else "")
     check "a drag from 3 px outside the bridge window's visible frame starts a resize (V5m)" "$(margin xlogo)" "-40,40"
     check "... as a drag from 3 px outside a native GTK 4 window does at the same distance" "$(margin ctgtk)" "-40,40"
   fi
+  # E10 (maximize-axes): a pre-map one-axis maximise, runtime ADD/REMOVE/TOGGLE per axis, and GNOME's half
+  # tile, each compared with GNOME's own Xwayland (R) on the same headless desktop
+  R_() { DISPLAY=$RX XAUTHORITY=$RXAUTH python3 "$HERE/bridge_sync_x.py" "$@"; }
+  maxstate() { X netstate "$1" | tr ' ' '\n' | grep MAXIMIZED | tr '\n' ' ' | sed 's/ $//'; }
+  waitid() { local i id; for i in $(seq 100); do id=$(head -1 "$1" 2>/dev/null); [ -n "${id:-}" ] && { echo "$id"; return; }; sleep 0.1; done; }
+  e10pair() { # $1 label, $2 B title, $3 R title, $4 B id, $5 R id
+    check "E10 $1: _NET_WM_STATE on B and R" "$(maxstate "$4")" "$(DISPLAY=$RX XAUTHORITY=$RXAUTH maxstate "$5")"
+    check "E10 $1: X geometry on B and R" "$(X geom "$4" | tr x ,)" "$(R_ geom "$5" | tr x ,)"
+    check "E10 $1: desktop frame and axes on B and R" "$(desk "$2" x y w h mh mv)" "$(desk "$3" x y w h mh mv)"
+  }
+  X place e10vB 80 80 220 140 _NET_WM_STATE_MAXIMIZED_VERT nodeco >"$OUT/e10vB.id" 2>&1 & PIDS="$PIDS $!"
+  R_ place e10vR 80 80 220 140 _NET_WM_STATE_MAXIMIZED_VERT nodeco >"$OUT/e10vR.id" 2>&1 & PIDS="$PIDS $!"
+  X place e10hB 80 80 220 140 _NET_WM_STATE_MAXIMIZED_HORZ nodeco >"$OUT/e10hB.id" 2>&1 & PIDS="$PIDS $!"
+  R_ place e10hR 80 80 220 140 _NET_WM_STATE_MAXIMIZED_HORZ nodeco >"$OUT/e10hR.id" 2>&1 & PIDS="$PIDS $!"
+  X place e10bB 80 80 220 140 _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ nodeco >"$OUT/e10bB.id" 2>&1 & PIDS="$PIDS $!"
+  R_ place e10bR 80 80 220 140 _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ nodeco >"$OUT/e10bR.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 3
+  e10pair "pre-map VERT" e10vB e10vR "$(waitid "$OUT/e10vB.id")" "$(waitid "$OUT/e10vR.id")"
+  e10pair "pre-map HORZ" e10hB e10hR "$(waitid "$OUT/e10hB.id")" "$(waitid "$OUT/e10hR.id")"
+  e10pair "pre-map BOTH" e10bB e10bR "$(waitid "$OUT/e10bB.id")" "$(waitid "$OUT/e10bR.id")"
+  X place e10nB 80 80 220 140 nodeco >"$OUT/e10nB.id" 2>&1 & PIDS="$PIDS $!"
+  R_ place e10nR 80 80 220 140 nodeco >"$OUT/e10nR.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2
+  NB=$(waitid "$OUT/e10nB.id"); NR=$(waitid "$OUT/e10nR.id")
+  e10step() { # $1 label, $2 action, $3 atoms...
+    local label=$1 action=$2; shift 2
+    X state "$NB" "$action" "$@"; R_ state "$NR" "$action" "$@"; sleep 1
+    e10pair "runtime $label" e10nB e10nR "$NB" "$NR"
+  }
+  e10step "ADD VERT" 1 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "REMOVE VERT" 0 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "ADD HORZ" 1 _NET_WM_STATE_MAXIMIZED_HORZ
+  e10step "REMOVE HORZ" 0 _NET_WM_STATE_MAXIMIZED_HORZ
+  e10step "TOGGLE VERT (normal)" 2 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "TOGGLE HORZ (VERT on)" 2 _NET_WM_STATE_MAXIMIZED_HORZ
+  e10step "REMOVE VERT (both on)" 0 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "ADD VERT (HORZ on)" 1 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "TOGGLE VERT (both on)" 2 _NET_WM_STATE_MAXIMIZED_VERT
+  e10step "REMOVE HORZ (VERT on)" 0 _NET_WM_STATE_MAXIMIZED_HORZ
+  e10step "ADD both" 1 _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ
+  e10step "REMOVE HORZ (both on)" 0 _NET_WM_STATE_MAXIMIZED_HORZ
+  cmd halftile e10nB; sleep 0.4; cmd halftile e10nR; sleep 1
+  e10pair "half tile left" e10nB e10nR "$NB" "$NR"
+  check "E10 half tile left: MAXIMIZED_VERT on both" "$(maxstate "$NB") $(DISPLAY=$RX XAUTHORITY=$RXAUTH maxstate "$NR")" \
+    "_NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_VERT"
+  cmd unmax e10nB; sleep 0.4; cmd unmax e10nR; sleep 1
+  e10pair "untile" e10nB e10nR "$NB" "$NR"
   # V36: the bridge's clean exit removes the early entries no window was shown for (a killed bridge's go at its
   # next start). The last check of this mode: it stops the bridge.
   SE=$HOME/.local/share/applications/xwlbridge-Latentstop.desktop

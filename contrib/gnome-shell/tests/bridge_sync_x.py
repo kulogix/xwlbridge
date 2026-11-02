@@ -182,9 +182,14 @@ if cmd == 'latent':  # latent CLASS SECONDS [hints]: a root window with WM_CLASS
         sys.exit(0)
     while True:
         d.next_event()
-if cmd in ('premap', 'place'):
+if cmd in ('premap', 'place', 'firstmap'):
     # premap TITLE ATOM...: a window that writes _NET_WM_STATE before its map; prints its id, waits
     # place TITLE X Y W H [ATOM...]: the same at a user position and size (USPosition, USSize)
+    # firstmap TITLE X Y W H [ATOM...]: place, and the client watches its window (as `watch` does)
+    # Among the atoms, `watch` makes the client print `first WxH` (its X size at its MapNotify) and a
+    # `state ATOM... @MS` line for each _NET_WM_STATE PropertyNotify (the property timeline, MS since the map),
+    # `nohints` drops place's USPosition/USSize (an X window at its own position, unhinted: premap's case) and
+    # `nodeco` asks for no decorations (_MOTIF_WM_HINTS).
     # Among the atoms, border:N gives the window an X border of N, type:NAME writes NAME as its
     # _NET_WM_WINDOW_TYPE before the map, and then:ACTION:ATOM[:ATOM2] is a _NET_WM_STATE request sent right after
     # the map, in the same flush (before the window manager can have answered the map: Wine restoring a placement
@@ -198,18 +203,25 @@ if cmd in ('premap', 'place'):
     usertime = next((int(a[len('usertime:'):]) for a in atoms if a.startswith('usertime:')), None)
     noinput = 'input:false' in atoms
     iconic = 'iconic' in atoms
+    nodeco = 'nodeco' in atoms
+    watch = cmd == 'firstmap' or 'watch' in atoms
+    nohints = 'nohints' in atoms
     bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
-    atoms = [a for a in atoms if a not in ('iconic',) and
+    atoms = [a for a in atoms if a not in ('iconic', 'nodeco', 'watch', 'nohints') and
              not a.startswith(('then:', 'border:', 'type:', 'usertime:', 'input:'))]
     s = d.screen()
     w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
-                           background_pixel=s.white_pixel)
+                           background_pixel=s.white_pixel,
+                           event_mask=(X.StructureNotifyMask | X.PropertyChangeMask) if watch else 0)
     w.set_wm_name(title)
     w.set_wm_class(title, title)
-    if cmd == 'place':
+    if cmd in ('place', 'firstmap') and not nohints:
         w.set_wm_normal_hints(flags=Xutil.USPosition | Xutil.USSize, x=geo[0], y=geo[1], width=geo[2],
                               height=geo[3])
     w.change_property(d.intern_atom('_NET_WM_STATE'), Xatom.ATOM, 32, [d.intern_atom(a) for a in atoms])
+    if nodeco:
+        m = d.intern_atom('_MOTIF_WM_HINTS')
+        w.change_property(m, m, 32, [2, 0, 0, 0, 0])
     if types:
         w.change_property(d.intern_atom('_NET_WM_WINDOW_TYPE'), Xatom.ATOM, 32,
                           [d.intern_atom(t) for t in types])
@@ -221,13 +233,31 @@ if cmd in ('premap', 'place'):
     elif noinput:
         # InputHint, input False (ICCCM's No Input model)
         w.change_property(Xatom.WM_HINTS, Xatom.WM_HINTS, 32, [1, 0, 0, 0, 0, 0, 0, 0, 0])
+    t0 = time.monotonic()
     w.map()
     if then:
         requests(w, then)
     d.sync()
     print('%#x' % w.id, flush=True)
+    if cmd == 'firstmap':
+        # when it mapped (CLOCK_MONOTONIC us, as GLib.get_monotonic_time()): run_max_axes.sh times the first frame
+        print('map %d' % (t0 * 1e6), flush=True)
+    if not watch:
+        while True:
+            d.next_event()
+    net_wm_state = d.intern_atom('_NET_WM_STATE')
+    first = False
     while True:
-        d.next_event()
+        e = d.next_event()
+        if e.type == X.MapNotify and not first and e.window == w:
+            g = w.get_geometry()
+            print('first %dx%d' % (g.width, g.height), flush=True)
+            first = True
+        elif e.type == X.PropertyNotify and e.atom == net_wm_state:
+            # the value now (a later change has its own event and line)
+            p = w.get_full_property(net_wm_state, Xatom.ATOM)
+            names = ' '.join(d.get_atom_name(a) for a in p.value) if p else ''
+            print('state %s @%d' % (names, (time.monotonic() - t0) * 1000), flush=True)
 if cmd == 'twowin':  # twowin TITLEA TITLEB TRIGGER: two shown windows of one client; prints their ids, and once
     # TRIGGER exists sets the X focus to the second from this same client (XSetInputFocus), then waits
     title_a, title_b, trigger = sys.argv[2:5]

@@ -47,6 +47,12 @@ impl CommitHold {
         self.damage = self.damage.wrapping_add(1);
     }
 
+    /// Whether the client has drawn the window since it was shown (a
+    /// `DamageNotify`, the map's exposure included).
+    pub(super) fn drawn(&self) -> bool {
+        self.damage != 0
+    }
+
     /// A size or state configure of a shown window: its content commits wait
     /// for `size` and a damage after this. `first`: the window's first frame
     /// (it waits for the map's first damage, up to [`FIRST_HOLD`]).

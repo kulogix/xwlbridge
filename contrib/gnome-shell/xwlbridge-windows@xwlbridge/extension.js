@@ -68,6 +68,8 @@ const STATE_ABOVE = 16;
 const STATE_FOCUSED = 32;
 const STATE_HIDDEN = 64;        // not showing on its workspace: minimised, on another workspace, or showing the desktop
 const STATE_VISIBLE = 128;      // showing on its own workspace and located on the active one (mutter's `iconic` is its negation)
+const STATE_MAX_HORZ = 256;     // maximised horizontally (E10; not GNOME's half tile), separate from MAXIMIZED=4
+const STATE_MAX_VERT = 512;     // maximised vertically, also GNOME's left/right half tile (E10)
 const STATE_STICKY = 1024;      // on all workspaces by request (`on_all_workspaces_requested`)
 
 const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
@@ -133,6 +135,8 @@ const FEATURES = [
     'showing-desktop',
     // the shell's own "not responding" dialog and its Force Quit (P2)
     'not-responding',
+    // per-axis maximise (E10): SetMaximized, and the MAX_HORZ/MAX_VERT bits
+    'maximize-axes',
 ];
 
 const IFACE_XML = `
@@ -166,6 +170,11 @@ const IFACE_XML = `
     <method name="SetInitialState">
       <arg type="s" name="tag" direction="in"/>
       <arg type="a{sv}" name="state" direction="in"/>
+    </method>
+    <method name="SetMaximized">
+      <arg type="s" name="tag" direction="in"/>
+      <arg type="u" name="axes" direction="in"/>
+      <arg type="b" name="on" direction="in"/>
     </method>
     <method name="SetNoFocus">
       <arg type="s" name="tag" direction="in"/>
@@ -579,8 +588,8 @@ export default class XwlbridgeWindows extends Extension {
             return;
         const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0,
             grant: false,
-            initialMinimized: false, restoreWarned: false, restoreRect: null, restorePending: false,
-            wasMaximized: false, restoreAfterPlacement: false, restoreTries: 0,
+            initialMinimized: false, initialMaximizeAxes: 0, initialPlace: null, restoreWarned: false, restoreRect: null,
+            restorePending: false, wasMaximized: false, restoreAfterPlacement: false, restoreTries: 0,
             // E9b: hidden from the window list by the bridge (hide_from_window_list), whether show desktop hides
             // the window on GNOME's own Xwayland (SetShowDesktopHides; undefined: never told), and whether this
             // extension keeps it hidden with the desktop now (inhibit_mapped)
@@ -650,6 +659,23 @@ export default class XwlbridgeWindows extends Extension {
                 if (tracked.initialMinimized && !win.minimized)
                     win.minimize();
                 this._applyPending(win, tracked);
+                // E10: a one-axis maximise keeps the client's own coordinate
+                // on the axis it does not size. It was put there at track
+                // time (`_applyInitialState`); should that not have held,
+                // put it back before the first frame (as GNOME's own
+                // Xwayland keeps it).
+                if (tracked.initialMaximizeAxes && !win.is_fullscreen()) {
+                    const axes = tracked.initialMaximizeAxes;
+                    const a = win.get_work_area_current_monitor();
+                    const r = win.get_frame_rect();
+                    const p = tracked.initialPlace;
+                    const x = (axes & Meta.MaximizeFlags.HORIZONTAL) ? a.x : (p ? p.x : r.x);
+                    const y = (axes & Meta.MaximizeFlags.VERTICAL) ? a.y : (p ? p.y : r.y);
+                    if (x !== r.x || y !== r.y)
+                        win.move_resize_frame(true, x, y, r.width, r.height);
+                    tracked.initialMaximizeAxes = 0;
+                    tracked.initialPlace = null;
+                }
                 this._applyMapFocus(win, tracked);
             }
             this._markDirty(win);
@@ -795,6 +821,10 @@ export default class XwlbridgeWindows extends Extension {
             flags |= STATE_MINIMIZED;
         if (isMaximized(win))
             flags |= STATE_MAXIMIZED;
+        if (win.maximized_horizontally)
+            flags |= STATE_MAX_HORZ;
+        if (win.maximized_vertically)
+            flags |= STATE_MAX_VERT;
         if (win.is_fullscreen())
             flags |= STATE_FULLSCREEN;
         if (win.is_above())
@@ -853,6 +883,8 @@ export default class XwlbridgeWindows extends Extension {
             this._applyInitialState(win, p.state, tracked);
             delete p.state;
         }
+        if (p.x !== undefined && tracked && !tracked.shown)
+            tracked.initialPlace = {x: p.x, y: p.y};
         if (p.x === undefined)
             this._pending.delete(key);
     }
@@ -891,7 +923,8 @@ export default class XwlbridgeWindows extends Extension {
             this._applyInitialState(win, p.state, tracked);
         if (p.x === undefined)
             return;
-        if (win.is_fullscreen() || isMaximized(win))
+        // E10: a window maximised on one axis at track time was put at its position then
+        if (win.is_fullscreen() || isMaximized(win) || tracked.initialMaximizeAxes)
             return;
         const r = win.get_frame_rect();
         if (r.x !== p.x || r.y !== p.y)
@@ -956,6 +989,9 @@ export default class XwlbridgeWindows extends Extension {
             const workspace = variantInt(state.workspace);
             if (workspace !== null)
                 parsed.workspace = workspace;
+            const maximizeAxes = variantUint(state.maximize_axes);
+            if (maximizeAxes !== null && maximizeAxes > 0 && maximizeAxes <= Meta.MaximizeFlags.BOTH)
+                parsed.maximize_axes = maximizeAxes;
         }
         // unknown keys (later tasks add more) and wrong-typed values are
         // ignored: no error, and nothing to apply for them
@@ -963,15 +999,17 @@ export default class XwlbridgeWindows extends Extension {
             parsed.type === undefined && parsed.skip_taskbar === undefined &&
             parsed.user_time === undefined && parsed.no_input === undefined &&
             parsed.restore_rect === undefined && parsed.minimized === undefined &&
-            parsed.workspace === undefined)
+            parsed.workspace === undefined && parsed.maximize_axes === undefined)
             return null;
         for (const [win, entry] of this._windows) {
             const t = entry.tracked;
             if (t && t.tag === tag && t.pid === pid) {
                 // tracked already, shown or not: apply now (before its first show if it has not shown yet)
-                this._applyInitialState(win, parsed, t);
                 const key = `${pid}\n${tag}`;
                 const p = this._pending.get(key);
+                if (p && p.x !== undefined && !t.shown)
+                    t.initialPlace = {x: p.x, y: p.y};
+                this._applyInitialState(win, parsed, t);
                 if (p) {
                     delete p.state;
                     if (p.x === undefined && p.grant === undefined)
@@ -981,6 +1019,69 @@ export default class XwlbridgeWindows extends Extension {
             }
         }
         this._storePending(pid, tag, {state: parsed});
+        return null;
+    }
+
+    // E10: a client's _NET_WM_STATE maximise, each axis on its own.
+    _setMaximized(pid, [tag, axes, on]) {
+        checkTag(tag);
+        if (!Number.isInteger(axes) || axes <= 0 || (axes & ~Meta.MaximizeFlags.BOTH) !== 0)
+            throw new DBusError(ERR_INVALID_ARGS, `maximise axes out of range: ${axes}`);
+        if (typeof on !== 'boolean')
+            throw new DBusError(ERR_INVALID_ARGS, `maximise needs a boolean: ${String(on)}`);
+        let win = null, tracked = null;
+        for (const [w, entry] of this._windows) {
+            const t = entry.tracked;
+            if (t && t.tag === tag && t.pid === pid) {
+                win = w;
+                tracked = t;
+                break;
+            }
+        }
+        const key = `${pid}\n${tag}`;
+        if (!win) {
+            // The request came before the window's tag (a client that asks right after its map, Wine's
+            // SetWindowPlacement): when the window's initial axes still wait for it, the request changes
+            // them, in the order the bridge sent both, so the window is never maximised on an axis the
+            // client took back before its first frame. Otherwise the window is unknown (the bridge tells
+            // it again one Wayland roundtrip later, when mutter has the tag, or at the window's first report).
+            const p = this._pending.get(key);
+            if (p && p.state && p.state.maximize_axes !== undefined) {
+                const now = on ? p.state.maximize_axes | axes : p.state.maximize_axes & ~axes;
+                if (now) {
+                    p.state.maximize_axes = now;
+                } else {
+                    // nothing to restore from either (the rectangle went with the initial maximise)
+                    delete p.state.maximize_axes;
+                    delete p.state.restore_rect;
+                }
+                return null;
+            }
+            throw new DBusError(ERR_NO_WINDOW, `no window ${tag} of the calling process`);
+        }
+        // as mutter's _NET_WM_STATE handler (window-x11.c:3341-3352): the window is raised first when
+        // raise-on-click is set (GNOME's default), and a maximise of a window without the maximise function
+        // unmaximises those axes instead
+        if (Meta.prefs_get_raise_on_click())
+            win.raise();
+        if (on && win.can_maximize()) {
+            // before its first show, at its waiting position first, as for the initial axes
+            // (`_applyInitialState`): mutter places no window maximised on an axis, so the free axis keeps
+            // the X window's coordinate, and a move after the first show would race mutter's configures
+            if (!tracked.shown) {
+                const p = this._pending.get(key);
+                if (p && p.x !== undefined)
+                    win.move_frame(p.unconstrained === true, p.x, p.y);
+            }
+            win.set_maximize_flags(axes);
+        } else {
+            win.set_unmaximize_flags(axes);
+        }
+        // (its first show then leaves it where it is: `_applyPending`)
+        if (!tracked.shown) {
+            tracked.initialMaximizeAxes = (win.maximized_horizontally ? Meta.MaximizeFlags.HORIZONTAL : 0) |
+                (win.maximized_vertically ? Meta.MaximizeFlags.VERTICAL : 0);
+        }
         return null;
     }
 
@@ -1581,6 +1682,32 @@ export default class XwlbridgeWindows extends Extension {
                 }
             }
         }
+        if (state.maximize_axes !== undefined) {
+            // E10: the axes are applied at track time, before the window's
+            // first commit, as mutter applies an X window's pre-map maximise
+            // at manage. The bridge then waits for the compositor's tiled
+            // configure and its first frame is the settled one-axis
+            // rectangle (never the client's own size). The window is first
+            // put where the client has it (the restore rectangle, else the
+            // waiting initial position): mutter places no window maximised
+            // on any axis (constraints.c window_needs_placement), so on its
+            // own Xwayland the free axis keeps the X window's coordinate. A
+            // move after the first show would race the configures mutter
+            // made before it, whose acks put the window back at 0,0.
+            if (tracked && !tracked.shown) {
+                const rr = state.restore_rect;
+                const p = this._pending.get(`${tracked.pid}\n${tracked.tag}`);
+                if (rr)
+                    win.move_resize_frame(false, rr.x, rr.y, rr.width, rr.height);
+                else if (p && p.x !== undefined)
+                    win.move_frame(p.unconstrained === true, p.x, p.y);
+            }
+            win.set_maximize_flags(state.maximize_axes);
+            if (tracked && !tracked.shown) {
+                tracked.wasMaximized = true;
+                tracked.initialMaximizeAxes = state.maximize_axes;
+            }
+        }
         if (state.minimized === true) {
             // V26: at track time the window is not mapped yet, so this is before its first frame; if
             // mutter refuses it for an unmapped window, the 'shown' handler asks again before the paint.
@@ -1760,6 +1887,9 @@ export default class XwlbridgeWindows extends Extension {
             out.push('shortcuts-inhibit');
         if (this._hasInhibit && this._hasVisibility)
             out.push('show-desktop-hides');
+        if (typeof proto.set_maximize_flags !== 'function' ||
+            typeof proto.set_unmaximize_flags !== 'function')
+            return out.filter(f => f !== 'maximize-axes');
         return out;
     }
 
@@ -2056,6 +2186,7 @@ export default class XwlbridgeWindows extends Extension {
         add('SetInitialPosition', this._setInitialPosition);
         add('SetInitialPositionUnconstrained', this._setInitialPositionUnconstrained);
         add('SetInitialState', this._setInitialState);
+        add('SetMaximized', this._setMaximized);
         add('SetNoFocus', this._setNoFocus);
         add('SetShortcutsInhibitGrant', this._setShortcutsInhibitGrant);
         add('SetOpacity', this._setOpacity);

@@ -254,6 +254,11 @@ pub(super) struct Books {
     /// Every `xdg_toplevel.set_minimized` (V26: an iconic map told to
     /// minimise before its first frame must not get a second one).
     pub minimizes: Vec<u32>,
+    /// Every `xdg_toplevel` maximise or fullscreen request (E10): the
+    /// toplevel, its opcode (9 set_maximized, 10 unset_maximized, 11
+    /// set_fullscreen, 12 unset_fullscreen) and how many commits came before
+    /// it (`commits.len()` then).
+    pub state_requests: Vec<(u32, u16, usize)>,
     /// Every `xdg_toplevel.set_title` in protocol order: (toplevel, title).
     pub titles: Vec<(u32, String)>,
     /// Every `xdg_toplevel.set_app_id` in protocol order: (toplevel, app id).
@@ -1017,6 +1022,7 @@ impl Books {
                     self.min_sizes.push((id, arg(0) as i32, arg(1) as i32));
                 }
                 (_, Some(Kind::Toplevel), op @ 9..=12) => {
+                    self.state_requests.push((id, op, self.commits.len()));
                     let t = self.toplevels.get_mut(&id).expect("a toplevel");
                     if !t.committed {
                         t.pending.push(op);
@@ -1883,6 +1889,7 @@ impl Bed {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
+        self.state.axes_due();
         self.queue.dispatch_pending(&mut self.state).unwrap();
         self.state.after_dispatch(&self.qh);
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -3191,6 +3198,7 @@ pub(super) mod tests {
                     no_input: None,
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
                 Request::SetBelow { xid: w, on: true },
             ],
@@ -3460,6 +3468,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }],
             "one SetInitialState at map, and no SetAbove"
         );
@@ -3495,6 +3504,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: Some(Rect::new(200, 150, 400, 300)),
                 minimized: None,
+                maximize_axes: None,
             }],
             "the window's own rectangle goes with the initial state"
         );
@@ -3528,9 +3538,1680 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }],
             "no restore_rect without the feature"
         );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_one_axis_maximised_map_asks_that_axis_before_the_first_frame() {
+        use crate::xvfb::winsync::Request;
+
+        // E10: with `maximize-axes` a pre-map maximise on one axis goes to
+        // SetInitialState as Meta.MaximizeFlags, after its own position (an
+        // unhinted window too: mutter places no window maximised on an
+        // axis), and the property mirrors exactly that axis, as mutter
+        // writes it
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        for (asked, axes) in [(vert, 2), (horz, 1)] {
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            let w = bed.window((20, 20, 200, 150), false, &[asked]);
+            bed.settle();
+            assert_eq!(
+                bed.state.sync.as_ref().unwrap().sent,
+                [
+                    Request::SetInitialPosition {
+                        xid: w,
+                        x: 20,
+                        y: 20
+                    },
+                    Request::SetInitialState {
+                        xid: w,
+                        above: false,
+                        attention: false,
+                        type_: 0,
+                        skip_taskbar: None,
+                        user_time: None,
+                        no_input: None,
+                        restore_rect: None,
+                        minimized: None,
+                        maximize_axes: Some(axes),
+                        workspace: None,
+                    }
+                ],
+                "asked {asked:?}: its position, then the axis before the first frame"
+            );
+            assert_eq!(
+                window_state_atoms(&bed, w),
+                vec![asked],
+                "asked {asked:?}: the property follows the axis"
+            );
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_both_axes_maximise_stays_xdg_set_maximized_with_the_feature() {
+        use crate::xvfb::winsync::Request;
+
+        // E10, review 4 item 5: both axes are xdg_toplevel.set_maximized
+        // before the initial commit, ordered by the protocol before the first
+        // configure; the extension's key is only for one axis. An unhinted
+        // window is placed by the desktop, as before (no initial position)
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 200, 150), false, &[vert, horz]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: None,
+                maximize_axes: None,
+                workspace: None,
+            }],
+            "no maximize_axes key for both axes"
+        );
+        assert!(
+            bed.state.windows[&w].maximized,
+            "the compositor's first configure answers set_maximized"
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert]);
+        assert_eq!(bed.state.windows[&w].first_axes, None, "no E10 hold");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_axis_survives_the_desktops_first_report_before_its_flags() {
+        use crate::xvfb::winsync::st;
+
+        // E10: an axis asked before map waits for a report that carries it
+        // (`wmstate::AskedAxes`): the desktop's first report without it
+        // (flushed before the extension applied the axis) does not clear it
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        for (asked, flags) in [(vert, st::MAX_VERT), (horz, st::MAX_HORZ)] {
+            let w = bed.window((20, 20, 200, 150), false, &[asked]);
+            bed.settle();
+            assert_eq!(window_state_atoms(&bed, w), vec![asked], "at map");
+            // its first show (the extension reports nothing before it)
+            bed.painted(w);
+            // the desktop's first report, before its flags: the axis must stay
+            report(&mut bed, w, 0, 1);
+            bed.state.x.sync().unwrap();
+            assert_eq!(
+                window_state_atoms(&bed, w),
+                vec![asked],
+                "the first report does not clear the requested axis"
+            );
+            // the desktop confirms the axis: still there, no second write
+            report(&mut bed, w, flags, 2);
+            bed.state.x.sync().unwrap();
+            assert_eq!(window_state_atoms(&bed, w), vec![asked], "confirmed");
+            assert_eq!(writes(&bed, w), vec![vec![asked]], "one write");
+        }
+    }
+
+    /// The toplevel's and its xdg_surface's object numbers, for the fake's
+    /// configures.
+    #[cfg(feature = "gnome")]
+    fn toplevel_ids(bed: &Bed, w: Window) -> (u32, u32) {
+        let s = &bed.state.windows[&w];
+        let Role::Toplevel(t) = &s.role else {
+            panic!("not a toplevel");
+        };
+        (t.id().protocol_id(), s.xdg_surface.id().protocol_id())
+    }
+
+    /// The buffer sizes committed on `w`'s surface, in order.
+    #[cfg(feature = "gnome")]
+    fn buffer_commits(bed: &Bed, w: Window) -> Vec<(i32, i32)> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface)
+            .filter_map(|c| c.buffer)
+            .collect()
+    }
+
+    /// Every `_NET_WM_STATE` the bridge wrote on `w`, in order.
+    #[cfg(feature = "gnome")]
+    fn writes(bed: &Bed, w: Window) -> Vec<Vec<u32>> {
+        bed.state.windows[&w].property.written.clone()
+    }
+
+    /// The desktop's report of `w` (`Changed`'s state bits `flags`, order
+    /// stamp `wire`) as the window extension sends one: never before the
+    /// window's first show, which needs its first buffer (its `_flush` skips a
+    /// tracked window that has not shown, extension.js), except a window
+    /// minimised before it (it never shows, and is reported: V26). E10's tests
+    /// drive no report production cannot send.
+    #[cfg(feature = "gnome")]
+    fn report(bed: &mut Bed, w: Window, flags: u32, wire: u32) {
+        use crate::xvfb::winsync::st;
+
+        let shown = bed.state.windows.get(&w).is_some_and(|s| s.frames > 0);
+        assert!(
+            shown || flags & st::MINIMIZED != 0,
+            "the extension reports no window before its first show: {w:#x}"
+        );
+        bed.state.desktop_state(w, flags, wire);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_one_axis_first_commit_waits_for_the_configure_that_carries_its_axis() {
+        // E10, review 4 item 3: mutter 50.1 (WAYLAND_DEBUG, 1280x720, work
+        // area 1280x688) answers the initial commit of a pre-map VERT window
+        // with configure_bounds 1280x688 and `0x0 []` when the extension's
+        // set_maximize_flags comes after it, then `0x720 [TILED_TOP
+        // TILED_BOTTOM]`; HORZ `1280x0 [TILED_RIGHT TILED_LEFT]`. Only the
+        // tiled configure sizes the axis (the untiled one keeps the client's
+        // size and the hold), its own dimension cut to the bounds (720 is
+        // the monitor's height, 688 the work area's), the other the client's
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        assert_eq!(bed.mutter.books().bounds, Some((1280, 688)));
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        for (asked, tiled, states, settled) in [
+            (vert, (0, 720), [7, 8], (220, 688)),
+            (horz, (1280, 0), [6, 5], (1280, 140)),
+        ] {
+            let w = bed.window((20, 20, 220, 140), false, &[asked]);
+            redirect(&bed, w);
+            bed.settle();
+            assert_eq!(bed.state.windows[&w].frames, 0);
+            // the initial 0x0 configure (with the bounds) came and changed
+            // nothing: the client draws at its own size, no frame goes
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(
+                x_size(&bed, w),
+                (220, 140),
+                "an untiled configure sizes nothing"
+            );
+            assert_eq!(
+                buffer_commits(&bed, w),
+                Vec::<(i32, i32)>::new(),
+                "the client's own size is not painted before the tiled configure"
+            );
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, tiled.0, tiled.1, &states);
+            bed.settle();
+            assert_eq!(
+                x_size(&bed, w),
+                (settled.0 as u16, settled.1 as u16),
+                "X has the tiled size"
+            );
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(
+                buffer_commits(&bed, w),
+                vec![settled],
+                "the first frame is the tiled rectangle"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_one_axis_never_configured_is_shown_at_its_own_size_at_the_bound() {
+        // E10, review 4 item 3: a compositor that never sends the tiled
+        // configure (the extension lists maximize-axes but ignores the key)
+        // gets the window at its own size at FIRST_AXES_HOLD (500 ms), from
+        // the main loop's bound: the client need not draw again. Logged once.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let ((), lines) = crate::logcap::capture(|| {
+            let w = bed.window((20, 20, 220, 140), false, &[vert]);
+            redirect(&bed, w);
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(buffer_commits(&bed, w), Vec::<(i32, i32)>::new());
+            advance(499);
+            bed.settle();
+            assert_eq!(
+                buffer_commits(&bed, w),
+                Vec::<(i32, i32)>::new(),
+                "still within the bound"
+            );
+            advance(1);
+            bed.settle();
+            assert_eq!(
+                buffer_commits(&bed, w),
+                vec![(220, 140)],
+                "at the bound: its own size, without a new damage"
+            );
+            advance(1000);
+            bed.settle();
+        });
+        let said = lines
+            .iter()
+            .filter(|(_, l)| l.contains("was not configured within 500 ms"))
+            .count();
+        assert_eq!(said, 1, "logged once: {lines:?}");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_one_axis_window_already_at_its_size_is_not_held() {
+        // E10, verifier M2: a client already as tall as the work area gets a
+        // tiled configure that resizes nothing; its first frame goes at once
+        // (it drew since its map and is not resized), as on GNOME's own
+        // Xwayland, and nothing says it was not configured
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let ((), lines) = crate::logcap::capture(|| {
+            let w = bed.window((20, 20, 220, 688), false, &[vert]);
+            redirect(&bed, w);
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(buffer_commits(&bed, w), Vec::<(i32, i32)>::new());
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 0, 720, &[7, 8]);
+            bed.settle();
+            assert_eq!(x_size(&bed, w), (220, 688), "no resize");
+            assert_eq!(
+                buffer_commits(&bed, w),
+                vec![(220, 688)],
+                "the first frame goes with the configure, no bound waited"
+            );
+        });
+        assert!(
+            !lines.iter().any(|(_, l)| l.contains("was not configured")),
+            "{lines:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_decorated_pre_map_one_axis_window_keeps_its_own_size_on_the_free_axis() {
+        // E10, verifier M1: the tiled configure is window geometry (header
+        // and content); the axis it does not size is the client's own size
+        // as geometry, so the X content keeps its height (HORZ: 140, not
+        // 140 minus the header), and the tiled height holds the header (VERT:
+        // 688 geometry, 642 content)
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        for (asked, tiled, states, content) in [
+            (horz, (1280, 0), [6, 5], (1280, 140)),
+            (vert, (0, 720), [7, 8], (220, 642)),
+        ] {
+            let w = bed.window((20, 80, 220, 140), false, &[asked]);
+            bed.settle();
+            assert!(bed.state.windows[&w].frame.is_framed(), "framed");
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, tiled.0, tiled.1, &states);
+            bed.settle();
+            assert_eq!(x_size(&bed, w), content, "asked {asked}");
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_tiled_configure_never_clears_an_asked_axis() {
+        use crate::xvfb::winsync::st;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, review 4 item 1 (i): mutter's configure for a one-axis
+        // maximise has no MAXIMIZED, only the tiled edges; the axis is the
+        // request's and then the report's, written once, as mutter writes it
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        // up: its first frame is out (these are requests at run time)
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        let from = writes(&bed, w).len();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (220, 688));
+        report(&mut bed, w, st::MAX_VERT, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "every write since");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn removing_one_of_two_axes_writes_the_other_once() {
+        use crate::xvfb::winsync::st;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, review 4 item 1 (ii): both on, REMOVE HORZ, the configure
+        // that unmaximises it (tiles 12, no MAXIMIZED), the report: [VERT]
+        // only
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        // up: its first frame is out (these are requests at run time)
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        bed.ask_state(w, ADD, vert, horz);
+        bed.settle();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 5, 6, 7, 8]);
+        bed.settle();
+        report(&mut bed, w, st::MAXIMIZED | st::MAX_HORZ | st::MAX_VERT, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert]);
+        let from = writes(&bed, w).len();
+        bed.ask_state(w, 0, horz, 0);
+        bed.settle();
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.settle();
+        report(&mut bed, w, st::MAX_VERT, 3);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "every write since");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_report_flushed_before_the_request_does_not_undo_it() {
+        use crate::xvfb::winsync::st;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, review 4 item 1 (iii), with the verifier's C3: the extension
+        // reads the window's state when it flushes its report, so a report
+        // flushed before it handled SetMaximized has a NEWER stamp than every
+        // one taken and the old axes. It must not undo the request; the one
+        // that carries the axis confirms it. A report that never carries an
+        // asked axis lands at the bound (a refusal).
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        // up: its first frame is out (these are requests at run time)
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        let from = writes(&bed, w).len();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        report(&mut bed, w, 0, 2);
+        bed.state.x.sync().unwrap();
+        report(&mut bed, w, st::MAX_VERT, 3);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "never []");
+        // ADD HORZ, which the desktop never carries out
+        bed.ask_state(w, ADD, horz, 0);
+        bed.settle();
+        report(&mut bed, w, st::MAX_VERT, 4);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "asked");
+        advance(499);
+        bed.settle();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "in bound");
+        advance(1);
+        bed.settle();
+        assert_eq!(
+            window_state_atoms(&bed, w),
+            vec![vert],
+            "at the bound: the last report's axes"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximise_request_the_extension_refuses_leaves_the_property() {
+        use crate::xvfb::winsync::{Event, Request};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10: a SetMaximized the extension answered with an error did
+        // nothing: the asked axis gives way to the desktop's last report at
+        // once (no Changed comes for a state that did not change)
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        // up: its first frame is out (these are requests at run time)
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: true
+            }]
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "at once");
+        bed.state.sync_event(Event::Failed {
+            xid: w,
+            method: "SetMaximized",
+            error: "org.freedesktop.DBus.Error.Failed: refused".into(),
+            answered: true,
+        });
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "undone");
+        // NoSuchWindow on a window the desktop reported already: told again
+        // once (its reply can come after the report: other thread); a
+        // second one undoes it, without a loop
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        let no_window = || Event::Failed {
+            xid: w,
+            method: "SetMaximized",
+            error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
+            answered: true,
+        };
+        bed.state.sync_event(no_window());
+        bed.state.x.sync().unwrap();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: true
+            }],
+            "told again"
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        bed.state.sync_event(no_window());
+        bed.state.x.sync().unwrap();
+        assert_eq!(bed.state.sync.as_ref().unwrap().sent.len(), 1, "once");
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "undone");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_horizontal_maximise_of_a_side_tiled_window_drops_the_tile_in_one_write() {
+        use crate::xvfb::winsync::{Request, st};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier (not blocking): GNOME's left half tile is the
+        // vertical axis with the left edge (tiles left, top, bottom); mutter's
+        // set_maximize_flags on a tiled window drops the tile and its
+        // vertical axis first (window.c:2912-2920), so ADD HORZ writes [HORZ]
+        // once, never [HORZ VERT]. A window maximised vertically only (no
+        // side edge) keeps its vertical axis
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        for (tiled, states, after) in [
+            (true, &[5, 7, 8][..], vec![horz]),
+            (false, &[7, 8][..], vec![horz, vert]),
+        ] {
+            let w = bed.window((80, 80, 220, 140), false, &[]);
+            bed.settle();
+            bed.painted(w);
+            report(&mut bed, w, 0, 1);
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 640, 688, states);
+            bed.settle();
+            report(&mut bed, w, st::MAX_VERT, 2);
+            bed.state.x.sync().unwrap();
+            assert_eq!(window_state_atoms(&bed, w), vec![vert], "tiled {tiled}");
+            let from = writes(&bed, w).len();
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            bed.ask_state(w, ADD, horz, 0);
+            bed.settle();
+            assert_eq!(
+                bed.state.sync.as_ref().unwrap().sent,
+                [Request::SetMaximized {
+                    xid: w,
+                    axes: 1,
+                    on: true
+                }]
+            );
+            // a report the extension flushed before it handled the request
+            report(&mut bed, w, st::MAX_VERT, 3);
+            bed.state.x.sync().unwrap();
+            let reported = if tiled {
+                st::MAX_HORZ
+            } else {
+                st::MAX_HORZ | st::MAX_VERT
+            };
+            report(&mut bed, w, reported, 4);
+            bed.state.x.sync().unwrap();
+            assert_eq!(
+                writes(&bed, w)[from..].to_vec(),
+                vec![after],
+                "tiled {tiled}: one write"
+            );
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximise_and_a_restore_back_to_back_leave_no_axis_after_the_restore() {
+        use crate::xvfb::winsync::st;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier V1: ADD both and REMOVE both in one flush. The
+        // property follows each request at once; then the desktop's reports
+        // (one flushed between the two requests, with both axes, then the
+        // restored one) are taken before mutter's configures for them (the
+        // main loop takes reports first), a maximised one (tiles 15) and
+        // the restored one. No configure may write an axis back: every write
+        // after the REMOVE's has no MAXIMIZED atom
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        let from = writes(&bed, w).len();
+        bed.ask_state(w, ADD, horz, vert);
+        bed.ask_state(w, 0, horz, vert);
+        bed.settle();
+        report(&mut bed, w, st::MAXIMIZED | st::MAX_HORZ | st::MAX_VERT, 2);
+        report(&mut bed, w, 0, 3);
+        bed.state.x.sync().unwrap();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 5, 6, 7, 8]);
+        bed.settle();
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[]);
+        bed.settle();
+        assert_eq!(
+            writes(&bed, w)[from..],
+            [vec![horz, vert], vec![]],
+            "every write since the ADD"
+        );
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_restore_asked_in_the_maps_turn_goes_with_the_map_so_the_first_frame_is_normal() {
+        use crate::xvfb::winsync::Request;
+
+        // E10, verifier V2 (Wine: SW_SHOWMAXIMIZED, then SetWindowPlacement):
+        // a window maximised before map whose client restores it in the
+        // flush of the map. Both requests go in the Wayland batch of the map
+        // (xdg-shell), so mutter answers both before the first buffer: no
+        // buffer at the maximised size, unset_maximized before any buffer,
+        // and no D-Bus SetMaximized (which reaches the shell apart from that
+        // batch, after its maximised configure)
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 220, 140), false, &[vert, horz]);
+        redirect(&bed, w);
+        bed.ask_state(w, 0, horz, vert);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            vec![(220, 140)],
+            "the first frame is the client's own size"
+        );
+        let (toplevel, _) = toplevel_ids(&bed, w);
+        let books = bed.mutter.books();
+        let first_buffer = books
+            .commits
+            .iter()
+            .position(|c| {
+                c.buffer.is_some() && c.surface == bed.state.windows[&w].surface.id().protocol_id()
+            })
+            .expect("a buffer commit");
+        assert!(
+            books
+                .state_requests
+                .iter()
+                .any(|&(t, op, before)| t == toplevel && op == 10 && before <= first_buffer),
+            "unset_maximized before the first buffer: {:?}",
+            books.state_requests
+        );
+        drop(books);
+        assert!(
+            !bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(r, Request::SetMaximized { .. })),
+            "no SetMaximized: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximise_asked_in_the_maps_turn_goes_with_the_map_so_the_first_frame_is_maximised() {
+        use crate::xvfb::winsync::Request;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier V2, the mirror case (Java: setVisible(true), then
+        // setExtendedState(MAXIMIZED_BOTH); Wine): ADD both in the flush of
+        // the map goes in the Wayland batch of the map, so the first buffer
+        // is already the maximised size, never the client's own
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.ask_state(w, ADD, horz, vert);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            vec![(1280, 688)],
+            "the first frame is the maximised size"
+        );
+        assert!(
+            !bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(r, Request::SetMaximized { .. })),
+            "no SetMaximized: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert]);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn while_the_extension_is_away_a_maximise_goes_to_xdg_shell() {
+        use crate::xvfb::winsync::Request;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier F1: at the lock screen (the extension's metadata
+        // has no session-modes) or with the extension disabled, window state
+        // does not sync and a SetMaximized would be dropped: a maximise goes
+        // to xdg-shell as without the feature, both axes for one too
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        bed.state.sync_available(false);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        let (toplevel, _) = toplevel_ids(&bed, w);
+        let before = bed.mutter.books().state_requests.len();
+        bed.ask_state(w, ADD, horz, vert);
+        bed.settle();
+        bed.ask_state(w, 0, horz, vert);
+        bed.settle();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        let ops: Vec<u16> = bed.mutter.books().state_requests[before..]
+            .iter()
+            .filter(|r| r.0 == toplevel)
+            .map(|r| r.1)
+            .collect();
+        assert_eq!(ops, [9, 10, 9], "set, unset, set (one axis: both)");
+        assert!(
+            !bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(r, Request::SetMaximized { .. })),
+            "no SetMaximized: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximise_that_overtook_the_tag_is_told_again_after_a_roundtrip_or_at_the_first_report() {
+        use crate::xvfb::winsync::{Event, Request, st};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier F2: a SetMaximized told before the desktop knew the
+        // window got NoSuchWindow. Its axis stays in the property (no bound
+        // while it waits) and it is told again once: after one Wayland
+        // roundtrip (mutter has the window's tag by its done, review item 3),
+        // or at the desktop's first report if that comes first, which
+        // predates it and so does not undo it; the report that carries it
+        // confirms it (one write in all)
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let no_window = |xid| Event::Failed {
+            xid,
+            method: "SetMaximized",
+            error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
+            answered: true,
+        };
+        let sent = |bed: &Bed| bed.state.sync.as_ref().unwrap().sent.clone();
+        let vert_on = |xid| Request::SetMaximized {
+            xid,
+            axes: 2,
+            on: true,
+        };
+        // no report before the roundtrip: told again at its done
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_event(no_window(w));
+        assert_eq!(sent(&bed), [], "not before mutter has the tag");
+        bed.settle();
+        assert_eq!(sent(&bed), [vert_on(w)], "told again after one roundtrip");
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        // the first report comes first: told again there, and not again at
+        // the roundtrip
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let from = writes(&bed, w).len();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_event(no_window(w));
+        advance(2000);
+        bed.state.axes_due();
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept, unbounded");
+        assert_eq!(sent(&bed), [], "not yet");
+        report(&mut bed, w, 0, 1);
+        bed.state.x.sync().unwrap();
+        assert_eq!(sent(&bed), [vert_on(w)], "told again at the first report");
+        assert_eq!(
+            window_state_atoms(&bed, w),
+            vec![vert],
+            "the report predates it"
+        );
+        bed.settle();
+        assert_eq!(sent(&bed), [vert_on(w)], "once");
+        report(&mut bed, w, st::MAX_VERT, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "one write");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_fullscreen_asked_right_after_a_maximise_through_the_extension_waits_for_its_answer() {
+        use crate::xvfb::winsync::{Event, Request};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10 (run_bridge_sync.sh state: a normal window asks for a maximise
+        // and fullscreen back to back): the maximise of a window the desktop
+        // reported goes to the extension (D-Bus), the fullscreen to
+        // xdg-shell, and the shell reads the two apart. A fullscreen window
+        // cannot be maximised (mutter's recalc_features; the extension
+        // unmaximises it instead): measured, the fullscreen overtook the
+        // maximise and the window ended fullscreen and not maximised, where
+        // GNOME's own Xwayland has both, in the client's order. The
+        // fullscreen request goes once the extension answered the maximise;
+        // the property has FULLSCREEN from the request on, and the
+        // maximise's configure meanwhile does not take it out
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        let fullscreens = |bed: &Bed| {
+            bed.mutter
+                .books()
+                .state_requests
+                .iter()
+                .filter(|r| r.0 == toplevel && r.1 == 11)
+                .count()
+        };
+        bed.ask_state(w, ADD, horz, vert);
+        bed.ask_state(w, ADD, full, 0);
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .contains(&Request::SetMaximized {
+                    xid: w,
+                    axes: 3,
+                    on: true
+                }),
+            "the maximise goes to the extension"
+        );
+        assert_eq!(fullscreens(&bed), 0, "not before the maximise's answer");
+        assert!(
+            window_state_atoms(&bed, w).contains(&full),
+            "the property has it at once"
+        );
+        // the extension maximises it (mutter's configure), then answers
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 5, 6, 7, 8]);
+        bed.settle();
+        assert!(
+            window_state_atoms(&bed, w).contains(&full),
+            "the maximise's configure does not take it out"
+        );
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        assert_eq!(fullscreens(&bed), 1, "after the answer");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximise_that_overtook_the_tag_before_the_first_frame_is_told_again_before_any_buffer() {
+        use crate::xvfb::winsync::{Event, Request};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, review item 3: a one-axis request in the flush of the map
+        // whose SetMaximized reached the shell before the window's tag
+        // (NoSuchWindow) cannot wait for the desktop's first report: the
+        // extension reports a window only once it has shown. It is told
+        // again one roundtrip after the answer (the map's batch, the tag
+        // included, is ahead of that roundtrip, and the extension tracks the
+        // window as its tag is set), before any buffer, so the first buffer
+        // is the state asked for: not the client's own size (ADD), nor the
+        // maximised size the request undoes (pre-map both, REMOVE HORZ). The
+        // fake clock stays short of the bound
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let no_window = |xid| Event::Failed {
+            xid,
+            method: "SetMaximized",
+            error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
+            answered: true,
+        };
+        let sent = |bed: &Bed| bed.state.sync.as_ref().unwrap().sent.clone();
+        // ADD VERT in the map's flush
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_event(no_window(w));
+        assert_eq!(sent(&bed), [], "not before mutter has the tag");
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            sent(&bed),
+            [Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: true
+            }],
+            "told again after one roundtrip"
+        );
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "before any buffer"
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        // the extension carries it out: mutter's tiled configure, its answer
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            vec![(220, 688)],
+            "the first buffer is the axis asked for"
+        );
+        // pre-map both (xdg-shell, in the map's batch), REMOVE HORZ in the
+        // map's flush
+        let w = bed.window((40, 40, 220, 140), false, &[vert, horz]);
+        redirect(&bed, w);
+        bed.ask_state(w, 0, horz, 0);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (1280, 688), "the at-map maximise came");
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state.sync_event(no_window(w));
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            sent(&bed),
+            [Request::SetMaximized {
+                xid: w,
+                axes: 1,
+                on: false
+            }],
+            "told again after one roundtrip"
+        );
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "not the maximised frame the request undoes"
+        );
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 0, 688, &[7, 8]);
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(buffer_commits(&bed, w), vec![(220, 688)]);
+        assert_eq!(window_state_atoms(&bed, w), vec![vert]);
+        // ADD VERT told again, then REMOVE VERT before the first frame: the
+        // retold call is answered first, and the frame waits for the
+        // REMOVE's answer too (every call told is counted)
+        let w = bed.window((60, 60, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.state.sync_event(no_window(w));
+        bed.settle();
+        bed.ask_state(w, 0, vert, 0);
+        bed.damaged(w);
+        bed.settle();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "the REMOVE is not answered yet"
+        );
+        bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let commits = buffer_commits(&bed, w);
+        assert!(
+            !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
+            "its own size: {commits:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_one_axis_restore_in_the_maps_turn_of_a_maximised_window_waits_for_the_other_axis_alone() {
+        use crate::xvfb::winsync::Request;
+
+        // E10, verifier V2: a window maximised before map (xdg-shell, both
+        // axes) whose client restores one axis in the flush of the map: the
+        // first frame waits for the configure that carries exactly the axis
+        // left (VERT: tiled top and bottom, no MAXIMIZED), not the at-map
+        // maximised one, which the request undoes. That configure leaves the
+        // width to the client (mutter saved no rectangle for a window
+        // maximised before its first commit): the client's own width, not
+        // the work area's it has from the at-map maximise (GNOME's own
+        // Xwayland: 220x688, measured)
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        // (the bound never passes here: `axes_due` is tested on its own)
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 220, 140), false, &[vert, horz]);
+        redirect(&bed, w);
+        bed.ask_state(w, 0, horz, 0);
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .contains(&Request::SetMaximized {
+                    xid: w,
+                    axes: 1,
+                    on: false
+                }),
+            "one axis: the extension"
+        );
+        assert_eq!(x_size(&bed, w), (1280, 688), "the at-map maximise came");
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "not the maximised frame the request undoes"
+        );
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 0, 688, &[7, 8]);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (220, 688), "its own width");
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(buffer_commits(&bed, w), vec![(220, 688)]);
+        assert_eq!(window_state_atoms(&bed, w), vec![vert]);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_one_axis_maximise_asked_in_the_maps_turn_holds_the_first_frame_for_its_configure() {
+        use crate::xvfb::winsync::{Event, Request};
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, verifier V2: a one-axis ADD in the flush of the map (it can
+        // only go to the extension) waits, as a pre-map one-axis maximise
+        // does, for the configure that carries its axis, so the client's own
+        // size is never painted first. The window has no position hints, so
+        // mutter places it (on GNOME's own Xwayland too: it places the X
+        // window at manage, before the request; measured, centred on the
+        // free axis): no position is told
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        // (the bound never passes here: `axes_due` is tested on its own)
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        let sent: Vec<Request> = bed
+            .state
+            .sync
+            .as_ref()
+            .unwrap()
+            .sent
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r,
+                    Request::SetInitialPosition { .. } | Request::SetMaximized { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            sent,
+            [Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: true
+            }],
+            "the axis, and no position"
+        );
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "not at its own size before the axis is configured"
+        );
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(buffer_commits(&bed, w), vec![(220, 688)]);
+        // and a REMOVE of it before the first frame (both in the map's
+        // flush): no configure says no axis, and the extension reports no
+        // window before its first show. The frame waits for the extension's
+        // answers to both calls (it carries a call out before it answers it,
+        // mutter's configures for it then) and one roundtrip after the last,
+        // then goes at its own size; the fake clock stays short of the bound
+        let w2 = bed.window((40, 40, 220, 140), false, &[]);
+        redirect(&bed, w2);
+        bed.ask_state(w2, ADD, vert, 0);
+        bed.ask_state(w2, 0, vert, 0);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w2]
+                .first_axes
+                .is_some_and(|(a, _)| a == 0)
+        );
+        bed.damaged(w2);
+        bed.settle();
+        assert_eq!(buffer_commits(&bed, w2), Vec::<(i32, i32)>::new());
+        let (toplevel, xdg) = toplevel_ids(&bed, w2);
+        // the ADD carried out and answered: its tiled configure, its answer
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
+        bed.state.sync_event(Event::Maximized { xid: w2 });
+        bed.settle();
+        bed.damaged(w2);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w2),
+            Vec::<(i32, i32)>::new(),
+            "the REMOVE is not answered yet"
+        );
+        // the REMOVE: mutter's untiled configure, then its answer
+        bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
+        bed.state.sync_event(Event::Maximized { xid: w2 });
+        bed.settle();
+        bed.damaged(w2);
+        bed.settle();
+        let commits = buffer_commits(&bed, w2);
+        assert!(
+            !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
+            "its own size: {commits:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_axis_taken_back_in_the_maps_turn_waits_for_the_extensions_answer_and_a_roundtrip()
+    {
+        use crate::xvfb::winsync::{Event, Request};
+
+        // E10, verifier V2 and review item 1 (measured: the request's D-Bus
+        // call can reach the shell after the extension applied the pre-map
+        // axis at track time): pre-map VERT, REMOVE VERT in the flush of the
+        // map. mutter's tiled configure for the pre-map axis can come first,
+        // no configure says the axis is gone, and the extension reports no
+        // window before its first show. The extension carries the request out
+        // before it answers it, and mutter sends the configures for it then
+        // (meta_window_wayland_configure): the first frame waits for that
+        // answer and one roundtrip after it (`AxesMark`), then goes at the
+        // client's own size, never the tiled one, long before the bound (the
+        // fake clock stays short of it)
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((20, 20, 220, 140), false, &[vert]);
+        redirect(&bed, w);
+        bed.ask_state(w, 0, vert, 0);
+        bed.settle();
+        assert!(
+            bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .contains(&Request::SetMaximized {
+                    xid: w,
+                    axes: 2,
+                    on: false
+                })
+        );
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "at once");
+        bed.damaged(w);
+        bed.settle();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        // the pre-map axis, applied at track time
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 0, 720, &[7, 8]);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "not the tiled size"
+        );
+        // the request carried out: mutter's untiled configure
+        bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "nothing before the extension's answer"
+        );
+        // its answer: one roundtrip more, not at the answer itself
+        bed.state.sync_event(Event::Maximized { xid: w });
+        assert!(
+            bed.state.windows[&w].first_axes.is_some(),
+            "held until the roundtrip"
+        );
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let commits = buffer_commits(&bed, w);
+        assert!(
+            !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
+            "only its own size: {commits:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_one_axis_maximise_the_desktop_answered_without_carrying_it_out_shows_the_first_frame() {
+        use crate::xvfb::winsync::Event;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10, review item 1: one roundtrip after the extension's answer
+        // every configure for the request is in, so a first frame held for
+        // axes no configure carried (mutter unmaximises a window it cannot
+        // maximise instead, the extension's _setMaximized) goes as the
+        // desktop has it, the client's own size, and does not wait for the
+        // bound (the fake clock stays short of it)
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((20, 20, 220, 140), false, &[]);
+        redirect(&bed, w);
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "held for the axis"
+        );
+        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let commits = buffer_commits(&bed, w);
+        assert!(
+            !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
+            "as the desktop has it: {commits:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_half_tile_from_full_maximise_goes_straight_to_the_vertical_axis() {
+        use crate::xvfb::winsync::st;
+
+        // E10, review 4 item 1 (iv): GNOME tiles a maximised window to the
+        // left half (keybindings.c:2126, meta_window_tile): one
+        // set_net_wm_state, [H V] to [V]. Its configure has the edges
+        // left+top+bottom (13) and no MAXIMIZED: the property waits for the
+        // report instead of clearing both axes
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((80, 80, 220, 140), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        report(&mut bed, w, 0, 1);
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        // the desktop maximises it (a double click on its header)
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 5, 6, 7, 8]);
+        bed.settle();
+        report(&mut bed, w, st::MAXIMIZED | st::MAX_HORZ | st::MAX_VERT, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert]);
+        let from = writes(&bed, w).len();
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 640, 688, &[5, 7, 8]);
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (640, 688));
+        report(&mut bed, w, st::MAX_VERT, 3);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "[H V] -> [V]");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_maximize_axes_configures_still_say_the_axes() {
+        use crate::xvfb::winsync::st;
+
+        // E10, review 4 item 1 (v): an extension without the feature, and a
+        // window the extension has never reported, keep today's behaviour:
+        // the configure's MAXIMIZED is both axes, on and off
+        for features in [&["state"][..], &["state", "maximize-axes"][..]] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, features);
+            bed.state.announce_wm().unwrap();
+            let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+            let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+            let w = bed.window((80, 80, 220, 140), false, &[]);
+            bed.settle();
+            if features.len() == 1 {
+                bed.painted(w);
+                report(&mut bed, w, 0, 1);
+            }
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 5, 6, 7, 8]);
+            bed.settle();
+            assert_eq!(
+                window_state_atoms(&bed, w),
+                vec![horz, vert],
+                "{features:?}"
+            );
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 640, 688, &[5, 7, 8]);
+            bed.settle();
+            assert_eq!(
+                window_state_atoms(&bed, w),
+                Vec::<u32>::new(),
+                "{features:?}: the configure clears both"
+            );
+            if features.len() == 1 {
+                // and the extension's axis bits are not its feature's
+                report(&mut bed, w, st::MAX_VERT, 2);
+                bed.state.x.sync().unwrap();
+                assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+            }
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_maximize_axes_a_one_axis_map_keeps_todays_behaviour() {
+        use crate::xvfb::winsync::Request;
+
+        // E10: an extension without the feature gets no maximize_axes key
+        // and the one-axis request is still not carried out (as before)
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((20, 20, 200, 150), false, &[vert]);
+        bed.settle();
+        assert_eq!(
+            bed.state.sync.as_ref().unwrap().sent,
+            [Request::SetInitialState {
+                xid: w,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: None,
+                maximize_axes: None,
+                workspace: None,
+            }],
+            "no maximize_axes key without the feature"
+        );
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn runtime_maximize_requests_keep_each_axis_apart() {
+        use crate::xvfb::winsync::Request;
+        use crate::xvfb::wmstate::{ADD, TOGGLE};
+
+        // E10, as mutter measured: ADD/REMOVE/TOGGLE name the axis they
+        // carry out and leave the other alone; TOGGLE tests the horizontal
+        // axis but removes only the named one
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        // up: its first frame is out (these are requests at run time)
+        bed.painted(w);
+        let step = |bed: &mut Bed, action, atom, sent: Request, atoms: Vec<u32>| {
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            bed.ask_state(w, action, atom, 0);
+            bed.settle();
+            assert_eq!(bed.state.sync.as_ref().unwrap().sent, [sent]);
+            assert_eq!(window_state_atoms(bed, w), atoms);
+        };
+        step(
+            &mut bed,
+            ADD,
+            vert,
+            Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: true,
+            },
+            vec![vert],
+        );
+        step(
+            &mut bed,
+            ADD,
+            horz,
+            Request::SetMaximized {
+                xid: w,
+                axes: 1,
+                on: true,
+            },
+            vec![horz, vert],
+        );
+        // both axes on: TOGGLE VERT tests HORZ (on) and so removes VERT only
+        step(
+            &mut bed,
+            TOGGLE,
+            vert,
+            Request::SetMaximized {
+                xid: w,
+                axes: 2,
+                on: false,
+            },
+            vec![horz],
+        );
+        step(
+            &mut bed,
+            0,
+            horz,
+            Request::SetMaximized {
+                xid: w,
+                axes: 1,
+                on: false,
+            },
+            Vec::new(),
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn desktop_maximize_bits_follow_each_atom_both_ways() {
+        use crate::xvfb::winsync::st;
+
+        // E10: each Changed bit maps to its own atom, so the property mirrors
+        // the desktop exactly (a half tile reports only VERT), and a desktop
+        // without the feature changes nothing
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        report(&mut bed, w, st::MAX_VERT, 1);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "VERT only");
+        report(&mut bed, w, st::MAX_HORZ, 2);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz], "HORZ only");
+        report(&mut bed, w, st::MAX_HORZ | st::MAX_VERT, 3);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "both axes");
+        report(&mut bed, w, 0, 4);
+        bed.state.x.sync().unwrap();
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "neither");
+
+        let mut old = bed!(false, []);
+        set_sync_scale(&mut old, 1);
+        sync_features(&mut old, &["state"]);
+        old.state.announce_wm().unwrap();
+        let vert = old.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = old.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = old.window((20, 20, 200, 150), false, &[]);
+        old.settle();
+        old.painted(w);
+        report(&mut old, w, st::MAX_VERT | st::MAX_HORZ, 1);
+        old.state.x.sync().unwrap();
+        assert_eq!(
+            window_state_atoms(&old, w),
+            Vec::<u32>::new(),
+            "old extension: no axis bits"
+        );
+        let _ = (vert, horz);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn without_maximize_axes_a_runtime_one_axis_request_still_maximises_both() {
+        use crate::xvfb::winsync::Request;
+        use crate::xvfb::wmstate::ADD;
+
+        // E10: an extension without the feature gets no SetMaximized and the
+        // window maximises whole, as before
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.ask_state(w, ADD, vert, 0);
+        bed.settle();
+        assert!(
+            !bed.state
+                .sync
+                .as_ref()
+                .unwrap()
+                .sent
+                .iter()
+                .any(|r| matches!(r, Request::SetMaximized { .. })),
+            "no SetMaximized without the feature: {:?}",
+            bed.state.sync.as_ref().unwrap().sent
+        );
+        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert]);
     }
 
     #[cfg(feature = "gnome")]
@@ -3563,6 +5244,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: Some(true),
+                maximize_axes: None,
             }],
             "the initial state asks for the pre-map minimise"
         );
@@ -3615,6 +5297,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }],
             "no minimized key without the feature"
         );
@@ -3966,6 +5649,7 @@ pub(super) mod tests {
                     no_input: None,
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
             ],
             "UTILITY as type 1, before the first show"
@@ -3998,6 +5682,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }],
             "NORMAL is 0: no key"
         );
@@ -4035,6 +5720,7 @@ pub(super) mod tests {
                     no_input: None,
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
             ],
             "an old extension: no type key, but the type's skip is told"
@@ -4066,6 +5752,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }]
         );
     }
@@ -4296,6 +5983,7 @@ pub(super) mod tests {
                     no_input: Some(true),
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
                 Request::SetShowDesktopHides {
                     xid: w,
@@ -4340,6 +6028,7 @@ pub(super) mod tests {
                     no_input: None,
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
             ],
             "no WINDOW_TYPE feature, but the type still forces the skip"
@@ -4415,6 +6104,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }],
             "WM_HINTS urgency is attention at map, and no SetDemandsAttention"
         );
@@ -4485,6 +6175,7 @@ pub(super) mod tests {
                 no_input: Some(false),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "user_time 0 goes to the extension"
         );
@@ -4522,6 +6213,7 @@ pub(super) mod tests {
                 no_input: Some(false),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "the property is translated with the last input's clocks"
         );
@@ -4573,6 +6265,7 @@ pub(super) mod tests {
                 no_input: Some(false),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "the time on _NET_WM_USER_TIME_WINDOW is the window's"
         );
@@ -4613,6 +6306,7 @@ pub(super) mod tests {
                 no_input: Some(true),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "WM_HINTS input false without WM_TAKE_FOCUS is no_input"
         );
@@ -4663,6 +6357,7 @@ pub(super) mod tests {
                 no_input: Some(false),
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "WM_TAKE_FOCUS: the window takes input"
         );
@@ -4851,6 +6546,7 @@ pub(super) mod tests {
                 no_input: None,
                 restore_rect: None,
                 minimized: None,
+                maximize_axes: None,
             }),
             "an old extension gets neither map-focus key"
         );
@@ -5335,6 +7031,7 @@ pub(super) mod tests {
                     no_input: Some(true),
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
                 Request::Stick { xid: w, on: true },
             ],
@@ -5387,6 +7084,7 @@ pub(super) mod tests {
                     no_input: Some(true),
                     restore_rect: None,
                     minimized: None,
+                    maximize_axes: None,
                 },
                 Request::Stick { xid: w, on: true },
             ],

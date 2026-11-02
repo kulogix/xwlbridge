@@ -57,6 +57,8 @@
 //!   opens normal-sized rather than larger than asked (one-axis maximise is
 //!   the window extension's, winstate audit W9c).
 
+use std::time::{Duration, Instant};
+
 /// The `_NET_WM_WINDOW_TYPE`s mutter knows (`MetaWindowType`, meta/window.h).
 /// The bridge reads the first one it knows from the property, as EWMH asks
 /// ("the Window Manager should use the first type it understands"), then
@@ -862,6 +864,11 @@ impl WinState {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Property {
     last: Option<Vec<u32>>,
+    /// Every value written, in order (the tests read the property's whole
+    /// timeline: a value written and replaced within one turn is a write
+    /// the client saw).
+    #[cfg(test)]
+    pub written: Vec<Vec<u32>>,
 }
 
 impl Property {
@@ -875,6 +882,8 @@ impl Property {
             return None;
         }
         self.last = Some(v.clone());
+        #[cfg(test)]
+        self.written.push(v.clone());
         Some(v)
     }
 
@@ -883,8 +892,13 @@ impl Property {
     /// only when the actions differ from its cached default (every action),
     /// so a plain window has no such property on GNOME's own Xwayland
     /// (measured, S4).
+    // (the update fills `written`, which test builds have)
+    #[allow(clippy::needless_update)]
     pub fn assumed(v: Vec<u32>) -> Property {
-        Property { last: Some(v) }
+        Property {
+            last: Some(v),
+            ..Property::default()
+        }
     }
 
     /// Whether nothing was written (or assumed) yet.
@@ -893,9 +907,338 @@ impl Property {
     }
 }
 
+/// How long a maximise axis the bridge asked the desktop for stays the
+/// window manager's against the desktop's reports that do not carry it
+/// ([`AskedAxes`]).
+pub const AXES_ASKED_FOR: Duration = Duration::from_millis(500);
+
+/// E10 (the window extension's `maximize-axes`): the maximise axes the
+/// bridge asked the desktop for, `SetMaximized` after map or
+/// `SetInitialState`'s `maximize_axes` before it, that no report of the
+/// desktop has carried yet. mutter's `_NET_WM_STATE` handler sets the axes
+/// in its own state when it handles the request (`maximize_internal` and
+/// `set_net_wm_state`, window.c:2830-2882), so the property follows the
+/// request at once; from then on the desktop's reports (the `Changed` bits
+/// MAX_HORZ and MAX_VERT, mutter's own state) say the axes. A report the
+/// extension flushed before it handled the request (in flight when the
+/// client asked: it reads the window's state at its idle flush) still has
+/// the old axes, and must not undo the request: an asked axis stays as
+/// asked until a report carries it. Bounded: an axis no report carried
+/// within [`AXES_ASKED_FOR`] of the request (of the first frame for one
+/// asked before map, whose first report comes with its first show) is the
+/// last report's again, so a refusal still lands. A request that did not
+/// reach the desktop (`SetMaximized` overtook the window's tag and was
+/// answered NoSuchWindow, winstate audit C2) is held, with no bound, until
+/// it is told again ([`AskedAxes::wait`], [`AskedAxes::retold`]). It also
+/// counts the `SetMaximized` calls whose answer has not come
+/// ([`AskedAxes::told`], [`AskedAxes::answered`]) and numbers the Wayland
+/// roundtrips sent after one ([`AskedAxes::fence`]): the extension carries a
+/// call out before it answers it, and mutter sends the configures for it then
+/// (meta-window-wayland.c:209), so a roundtrip sent once no call is left is
+/// behind every configure the calls made ([`AskedAxes::fenced`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AskedAxes {
+    /// The asked value of each axis not carried yet: horizontal, vertical.
+    asked: [Option<bool>; 2],
+    /// Where the bound runs from; `None` while a request before map waits
+    /// for the window's first frame.
+    since: Option<Instant>,
+    /// The axes of the desktop's last report (horizontal, vertical).
+    reported: Option<[bool; 2]>,
+    /// A request did not reach the desktop: the asked axes wait, unbounded,
+    /// to be told again.
+    held: bool,
+    /// They were told again once (a second NoSuchWindow is not retold).
+    retold: bool,
+    /// `SetMaximized` calls told whose answer (success or failure) has not
+    /// come yet.
+    calls: u32,
+    /// The number of the last roundtrip sent once no call was left.
+    fence: u32,
+}
+
+impl AskedAxes {
+    /// The bridge asked for these axes (`None`: that axis is not named) at
+    /// `since` (`None`: before map, the bound starts at the first frame).
+    pub fn ask(&mut self, horz: Option<bool>, vert: Option<bool>, since: Option<Instant>) {
+        // (a request held for retelling stays held: this one goes after it)
+        if !self.pending() {
+            self.held = false;
+        }
+        for (slot, v) in self.asked.iter_mut().zip([horz, vert]) {
+            if v.is_some() {
+                *slot = v;
+            }
+        }
+        self.since = since;
+    }
+
+    /// Whether an asked axis waits for a report that carries it.
+    pub fn pending(&self) -> bool {
+        self.asked.iter().any(Option::is_some)
+    }
+
+    /// The request did not reach the desktop (NoSuchWindow): the asked
+    /// axes stay as asked, with no bound, until [`AskedAxes::retold`].
+    pub fn wait(&mut self) {
+        self.held = true;
+    }
+
+    /// Whether asked axes wait to be told again ([`AskedAxes::wait`]).
+    pub fn held(&self) -> bool {
+        self.held && self.pending()
+    }
+
+    /// Whether they were told again already.
+    pub fn was_retold(&self) -> bool {
+        self.retold
+    }
+
+    /// They are told again at `now`: the asked value of each axis
+    /// (horizontal, vertical; `None`: not asked), and the bound runs from
+    /// here.
+    pub fn retold(&mut self, now: Instant) -> [Option<bool>; 2] {
+        self.held = false;
+        self.retold = true;
+        self.since = Some(now);
+        self.asked
+    }
+
+    /// The window's first frame went out: the bound of a request before map
+    /// starts.
+    pub fn shown(&mut self, now: Instant) {
+        if self.pending() && self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+
+    /// When the asked axes are given up (for the main loop's poll timeout).
+    pub fn deadline(&self) -> Option<Instant> {
+        if self.pending() && !self.held {
+            Some(self.since? + AXES_ASKED_FOR)
+        } else {
+            None
+        }
+    }
+
+    fn over(&self, now: Instant) -> bool {
+        !self.held
+            && self
+                .since
+                .is_some_and(|t| now.saturating_duration_since(t) >= AXES_ASKED_FOR)
+    }
+
+    /// The desktop's report of the axes (`reported`: horizontal, vertical)
+    /// at `now`: the axes the window manager has from it. An asked axis the
+    /// report carries is done; one it does not carry stays as asked, until
+    /// the bound passes.
+    pub fn report(&mut self, reported: [bool; 2], now: Instant) -> [bool; 2] {
+        self.reported = Some(reported);
+        if self.over(now) {
+            self.asked = [None, None];
+        }
+        let mut out = reported;
+        for (asked, (out, r)) in self.asked.iter_mut().zip(out.iter_mut().zip(reported)) {
+            match *asked {
+                Some(a) if a == r => *asked = None,
+                Some(a) => *out = a,
+                None => {}
+            }
+        }
+        if !self.pending() {
+            self.held = false;
+        }
+        out
+    }
+
+    /// The bound passed at `now` with an asked axis still not carried: it is
+    /// given up, and the axes are the desktop's last report's (`None`:
+    /// nothing changes, no report came yet or the bound has not passed).
+    pub fn expire(&mut self, now: Instant) -> Option<[bool; 2]> {
+        if !self.pending() || !self.over(now) {
+            return None;
+        }
+        self.asked = [None, None];
+        self.reported
+    }
+
+    /// The request failed (the extension answered with an error): the
+    /// asked axes are given up, and the axes are the last report's.
+    pub fn failed(&mut self) -> Option<[bool; 2]> {
+        let was = self.pending();
+        self.asked = [None, None];
+        self.held = false;
+        was.then_some(self.reported).flatten()
+    }
+
+    /// A `SetMaximized` call for the window went to the extension.
+    pub fn told(&mut self) {
+        self.calls += 1;
+    }
+
+    /// The answer to one came (or it failed): whether none is left now.
+    pub fn answered(&mut self) -> bool {
+        self.calls = self.calls.saturating_sub(1);
+        self.calls == 0
+    }
+
+    /// Whether a `SetMaximized` call is still unanswered.
+    pub fn unanswered(&self) -> bool {
+        self.calls > 0
+    }
+
+    /// A Wayland roundtrip is sent after the answers: its number.
+    pub fn fence(&mut self) -> u32 {
+        self.fence = self.fence.wrapping_add(1);
+        self.fence
+    }
+
+    /// Whether roundtrip `n` is the last one sent and no call was told
+    /// since: every configure of every call came before its `done` (a later
+    /// call's configures can come after an earlier roundtrip's `done`, also
+    /// when its answer was read first).
+    pub fn fenced(&self, n: u32) -> bool {
+        n == self.fence && self.calls == 0
+    }
+
+    /// `axes` (horizontal, vertical) with the asked axes as asked: what a
+    /// configure leaves them at while a request waits for its report.
+    pub fn keep_asked(&self, axes: [bool; 2]) -> [bool; 2] {
+        let mut out = axes;
+        for (o, a) in out.iter_mut().zip(self.asked) {
+            if let Some(a) = a {
+                *o = a;
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn asked_axes_wait_for_a_report_that_carries_them() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut a = AskedAxes::default();
+        // ADD VERT on a normal window
+        a.ask(None, Some(true), Some(at(0)));
+        assert!(a.pending());
+        assert_eq!(a.deadline(), Some(at(500)));
+        // a report the extension flushed before it handled the request
+        assert_eq!(
+            a.report([false, false], at(2)),
+            [false, true],
+            "stale: kept"
+        );
+        assert!(a.pending());
+        // the report that carries it: done
+        assert_eq!(a.report([false, true], at(4)), [false, true]);
+        assert!(!a.pending());
+        // later reports are the desktop's (the user unmaximised it)
+        assert_eq!(a.report([false, false], at(9)), [false, false]);
+        // REMOVE HORZ of two: only the named axis is held
+        a.ask(Some(false), None, Some(at(10)));
+        assert_eq!(a.report([true, true], at(11)), [false, true]);
+        assert_eq!(a.report([false, true], at(12)), [false, true]);
+        assert!(!a.pending());
+    }
+
+    #[test]
+    fn an_asked_axis_no_report_carries_is_given_up_at_the_bound() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut a = AskedAxes::default();
+        assert_eq!(a.report([false, false], at(0)), [false, false]);
+        a.ask(Some(true), None, Some(at(10)));
+        assert_eq!(a.expire(at(509)), None, "before the bound");
+        // a refusal: no report carries it; at the bound the last report's axes
+        assert_eq!(a.expire(at(510)), Some([false, false]));
+        assert!(!a.pending());
+        assert_eq!(a.expire(at(600)), None, "once");
+        // a report after the bound is taken as it is
+        a.ask(Some(true), None, Some(at(700)));
+        assert_eq!(a.report([false, false], at(1200)), [false, false]);
+        assert!(!a.pending());
+    }
+
+    #[test]
+    fn axes_asked_before_map_wait_for_the_first_frame_before_their_bound() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut a = AskedAxes::default();
+        a.ask(None, Some(true), None);
+        assert_eq!(a.deadline(), None, "no bound before the first frame");
+        assert_eq!(a.expire(at(5000)), None);
+        // a configure meanwhile keeps the asked axis
+        assert_eq!(a.keep_asked([false, false]), [false, true]);
+        a.shown(at(5000));
+        assert_eq!(a.deadline(), Some(at(5500)));
+        assert_eq!(a.report([false, true], at(5010)), [false, true]);
+        assert!(!a.pending());
+        assert_eq!(a.keep_asked([false, false]), [false, false], "nothing held");
+        // a failed request gives the asked axes up for the last report's
+        a.ask(Some(true), None, Some(at(6000)));
+        assert_eq!(a.failed(), Some([false, true]));
+        assert!(!a.pending());
+        assert_eq!(a.failed(), None, "nothing was asked");
+    }
+
+    #[test]
+    fn asked_axes_that_did_not_reach_the_desktop_wait_unbounded_to_be_told_again() {
+        // E10, verifier F2: a SetMaximized answered NoSuchWindow (it overtook
+        // the window's tag) keeps its axes, with no bound, until it is told
+        // again; the bound then runs from the retelling
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut a = AskedAxes::default();
+        a.ask(None, Some(true), Some(at(0)));
+        a.wait();
+        assert!(a.held());
+        assert_eq!(a.deadline(), None, "no bound while held");
+        assert_eq!(a.expire(at(5000)), None, "not given up");
+        // a report taken before it is told again does not undo it
+        assert_eq!(a.report([false, false], at(5000)), [false, true]);
+        assert!(a.held());
+        assert!(!a.was_retold());
+        assert_eq!(a.retold(at(6000)), [None, Some(true)]);
+        assert!(!a.held());
+        assert!(a.was_retold());
+        assert_eq!(a.deadline(), Some(at(6500)));
+        assert_eq!(a.report([false, true], at(6010)), [false, true]);
+        assert!(!a.pending());
+        // a later request is bounded again
+        a.ask(Some(true), None, Some(at(7000)));
+        assert_eq!(a.deadline(), Some(at(7500)));
+    }
+
+    #[test]
+    fn a_fence_holds_only_once_every_call_is_answered_and_only_the_last_one() {
+        // E10: the first frame of a window asked to maximise before it waits
+        // for the extension's answers and one roundtrip after them; an
+        // earlier roundtrip, or one sent while a call is out, is not the
+        // fence (a call told after it has its configures after its done)
+        let mut a = AskedAxes::default();
+        a.told();
+        a.told();
+        assert!(!a.answered(), "one call left");
+        assert!(a.answered(), "none left");
+        let first = a.fence();
+        assert!(a.fenced(first));
+        // another call goes out and is answered before the first roundtrip's
+        // done is read: only the new roundtrip is the fence
+        a.told();
+        assert!(!a.fenced(first), "a call is out");
+        assert!(a.answered());
+        let second = a.fence();
+        assert!(!a.fenced(first), "not the last roundtrip");
+        assert!(a.fenced(second));
+        // an answer with no call out (a reply after a reset) does not wrap
+        assert!(a.answered());
+        assert!(a.fenced(second));
+    }
 
     /// Distinct atoms, numbered as mutter writes them (1 = MODAL .. 12 =
     /// FOCUSED); 13 and 14 stand for STAYS_ON_TOP and SHADED.
