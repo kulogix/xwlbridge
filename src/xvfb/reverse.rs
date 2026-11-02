@@ -86,9 +86,10 @@ use x11rb::protocol::render::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
-    AtomEnum, CONFIGURE_NOTIFY_EVENT, ClientMessageEvent, ConfigureNotifyEvent, ConfigureWindowAux,
-    ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode, SELECTION_NOTIFY_EVENT,
-    SelectionNotifyEvent, SelectionRequestEvent, StackMode, Window, WindowClass,
+    AtomEnum, ButtonPressEvent, CONFIGURE_NOTIFY_EVENT, ClientMessageEvent, ConfigureNotifyEvent,
+    ConfigureWindowAux, ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode,
+    QueryPointerReply, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
+    StackMode, Window, WindowClass,
 };
 use x11rb::protocol::{Event, composite, damage, shape as xshape, shm, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -233,6 +234,14 @@ pub(super) fn bridge_window(w: Window, resource_mask: u32, own_base: u32) -> boo
 pub struct Devices {
     pub pointer: u16,
     pub keyboard: u16,
+    /// How many buttons the reverse pointer's XTest slave reports: stock
+    /// Xvfb, Xvnc and Xwayland have 10 (as GNOME 50.1's own Xwayland does),
+    /// and XTest refuses a button above that count. XTest checks the slave
+    /// attached to the reverse master, so that is the count read here (the
+    /// master's own class, then 10, is the fallback). The built-in engine's
+    /// core mapping reports 20; the reverse path never runs there, since
+    /// `find_master` needs XInput.
+    pub buttons: u8,
 }
 
 impl Devices {
@@ -946,6 +955,69 @@ fn monotonic_millis() -> u64 {
     (ts.tv_sec as u64) * 1000 + (ts.tv_nsec as u64) / 1_000_000
 }
 
+/// The clock the engine stamps its events with, as the X server decides it
+/// once at its first GetTimeInMillis (os/utils.c). Xwayland (`-engine
+/// xwayland`, and GNOME's own Xwayland) forces CLOCK_MONOTONIC in its
+/// OsVendorInit (hw/xwayland/xwayland.c, ForceClockId). Xvfb and Xvnc take
+/// CLOCK_MONOTONIC_COARSE when clock_getres on it succeeds with
+/// `tv_nsec / 1000 <= 1000` (integer division: up to 1 000 999 ns; tv_sec is
+/// not looked at) and clock_gettime on it succeeds, else CLOCK_MONOTONIC.
+/// `coarse` is COARSE's resolution, `None` when either call failed. (The
+/// server's last resort, gettimeofday, is [`server_time_ms`]'s when the
+/// clock cannot be read.)
+fn event_clock(xwayland: bool, coarse: Option<libc::timespec>) -> libc::clockid_t {
+    match coarse {
+        Some(res) if !xwayland && res.tv_nsec / 1000 <= 1000 => libc::CLOCK_MONOTONIC_COARSE,
+        _ => libc::CLOCK_MONOTONIC,
+    }
+}
+
+/// CLOCK_MONOTONIC_COARSE's resolution, read once (the server reads it once
+/// too), or `None` when clock_getres or clock_gettime on it fails.
+fn coarse_resolution() -> Option<libc::timespec> {
+    static RES: std::sync::OnceLock<Option<libc::timespec>> = std::sync::OnceLock::new();
+    *RES.get_or_init(|| {
+        let mut res = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let mut now = res;
+        // SAFETY: clock_getres and clock_gettime write the timespec they are
+        // given.
+        let ok = unsafe {
+            libc::clock_getres(libc::CLOCK_MONOTONIC_COARSE, &mut res) == 0
+                && libc::clock_gettime(libc::CLOCK_MONOTONIC_COARSE, &mut now) == 0
+        };
+        ok.then_some(res)
+    })
+}
+
+/// The X server's event time in milliseconds on `clock` ([`event_clock`]),
+/// wrapping as its CARD32 does: `tv_sec * 1000 + tv_nsec / 1000000`, or
+/// gettimeofday's when the clock cannot be read, as GetTimeInMillis falls
+/// back. The engine is a local child on the same clock, so a synthetic
+/// event's stamp is never earlier than a real event the server stamped
+/// before it, nor later than the server time a client's follow-up request
+/// (SetInputFocus, SetSelectionOwner) is checked against.
+fn server_time_ms(clock: libc::clockid_t) -> u32 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: clock_gettime writes the timespec it is given.
+    if unsafe { libc::clock_gettime(clock, &mut ts) } == 0 {
+        return ((ts.tv_sec as u64 * 1000 + ts.tv_nsec as u64 / 1_000_000) & u64::from(u32::MAX))
+            as u32;
+    }
+    let mut tv = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 0,
+    };
+    // SAFETY: gettimeofday writes the timeval it is given; no timezone.
+    unsafe { libc::gettimeofday(&mut tv, std::ptr::null_mut()) };
+    ((tv.tv_sec as u64 * 1000 + tv.tv_usec as u64 / 1000) & u64::from(u32::MAX)) as u32
+}
+
 /// Keep the pointer mapping stable while the compositor owns a client drag.
 fn mirror_position(moving: Option<Window>, w: Window, buttons: &[u8]) -> bool {
     moving != Some(w) || buttons.is_empty()
@@ -1330,26 +1402,128 @@ fn relative_mode_ends(locked: bool, blank: bool, grab: bool, confining: bool) ->
 /// A Linux BTN_* code (Wayland's wl_pointer.button) as an X button, numbered
 /// as Xwayland numbers them: left, middle and right are 1, 2, 3; 4-7 are the
 /// wheel; every other button goes in order from BTN_SIDE = 8 (BTN_EXTRA 9,
-/// BTN_FORWARD 10, BTN_BACK 11, BTN_TASK 12 ...). The reverse master's XTest
-/// device has 10 buttons (the X server's core pointer), so 11 and up can't
-/// be injected: those are dropped (logged once by `State::button`).
+/// BTN_FORWARD 10, BTN_BACK 11, BTN_TASK 12, other BTN_MOUSE codes 13 ...).
+/// The formula is Xwayland's, `8 + code - BTN_SIDE`, up to 255 (0x20a is X
+/// button 255, the highest the X server accepts); a code below BTN_LEFT or
+/// past that has no X button. mutter 50.1 drops every non-tablet code above
+/// BTN_TASK before any Wayland client sees it ("Unhandled evdev_button
+/// event"), so only 8-12 arrive under GNOME 50.1. Whether
+/// the reverse pointer has the button is [`Devices::buttons`];
+/// `State::button` sends the ones above that count as core button events
+/// (XTest cannot press them on stock Xvfb/Xvnc) and logs codes with no X
+/// button once.
 fn x_button(code: u32) -> Option<u8> {
     Some(match code {
         0x110 => 1,                                            // BTN_LEFT
         0x112 => 2,                                            // BTN_MIDDLE
         0x111 => 3,                                            // BTN_RIGHT
-        0x113..=0x11f => u8::try_from(8 + code - 0x113).ok()?, // BTN_SIDE ... BTN_MOUSE + 15
+        0x113..=0x20a => u8::try_from(8 + code - 0x113).ok()?, // BTN_SIDE ... 255
         _ => return None,
     })
 }
 
-/// The X server's core (and XTest) pointer has 10 buttons.
-const XTEST_BUTTONS: u8 = 10;
+/// The X button a BTN_* code injects, if the reverse pointer has that many.
+fn injectable_button(code: u32, buttons: u8) -> Option<u8> {
+    x_button(code).filter(|&b| b <= buttons)
+}
 
-/// The X button a BTN_* code injects: `x_button`'s, if the XTest device has
-/// one there (it has 10; buttons 11 and up are dropped).
-fn injectable_button(code: u32) -> Option<u8> {
-    x_button(code).filter(|&b| b <= XTEST_BUTTONS)
+/// A synthetic core button event's destination, as X propagates a real one.
+#[derive(Clone, Debug)]
+struct ButtonTarget {
+    window: Window,
+    /// The child of `window` on the way down to the pointer, `NONE` when the
+    /// pointer is in `window` itself.
+    child: Window,
+    x: i16,
+    y: i16,
+    root_x: i16,
+    root_y: i16,
+    state: u16,
+}
+
+/// One window under the pointer and the server's answer for it.
+struct PointerPathEntry {
+    window: Window,
+    reply: QueryPointerReply,
+}
+
+/// The windows under the pointer from the root down to the deepest one, with
+/// the server's answer for each.
+fn pointer_path(conn: &RustConnection, root: Window) -> Option<Vec<PointerPathEntry>> {
+    let mut path = Vec::new();
+    let mut w = root;
+    loop {
+        let reply = conn.query_pointer(w).ok()?.reply().ok()?;
+        let child = reply.child;
+        path.push(PointerPathEntry { window: w, reply });
+        if child == x11rb::NONE {
+            break;
+        }
+        w = child;
+    }
+    Some(path)
+}
+
+/// A button event delivered to the pinned window `w`, with the child on the
+/// way down and `w`-relative coordinates, from one QueryPointer; `None` when
+/// `w` is gone or no longer viewable, since X ends an implicit grab when its
+/// window is unmapped (UnrealizeTree's DeleteWindowFromAnyEvents) and the
+/// release then propagates normally. Its GetWindowAttributes goes out with
+/// the QueryPointer: one round trip.
+fn pointer_window_target(conn: &RustConnection, w: Window) -> Option<ButtonTarget> {
+    let attrs = conn.get_window_attributes(w).ok()?;
+    let pointer = conn.query_pointer(w).ok()?;
+    let viewable = attrs.reply().ok()?.map_state == MapState::VIEWABLE;
+    let q = pointer.reply().ok()?;
+    viewable.then_some(ButtonTarget {
+        window: w,
+        child: q.child,
+        x: q.win_x,
+        y: q.win_y,
+        root_x: q.root_x,
+        root_y: q.root_y,
+        state: q.mask.into(),
+    })
+}
+
+/// Where a core button event the engine's XTest pointer cannot press goes:
+/// the first window from the deepest one under the pointer up whose event
+/// mask selects `mask`. This is the propagation an X server does for a real
+/// press; `do_not_propagate_mask` on a window stops it there, as in X. The
+/// path's QueryPointer answers give the target's child and coordinates, and
+/// all its GetWindowAttributes requests go out before any answer is read.
+fn button_event_target(
+    conn: &RustConnection,
+    root: Window,
+    mask: EventMask,
+) -> Option<ButtonTarget> {
+    let path = pointer_path(conn, root)?;
+    let mut attrs = Vec::with_capacity(path.len());
+    for e in &path {
+        attrs.push(conn.get_window_attributes(e.window).ok()?);
+    }
+    let mut replies = Vec::with_capacity(path.len());
+    for cookie in attrs {
+        replies.push(cookie.reply().ok()?);
+    }
+    for i in (0..path.len()).rev() {
+        if replies[i].all_event_masks.bits() & mask.bits() != 0 {
+            let e = &path[i];
+            return Some(ButtonTarget {
+                window: e.window,
+                child: e.reply.child,
+                x: e.reply.win_x,
+                y: e.reply.win_y,
+                root_x: e.reply.root_x,
+                root_y: e.reply.root_y,
+                state: e.reply.mask.into(),
+            });
+        }
+        if replies[i].do_not_propagate_mask.bits() & mask.bits() != 0 {
+            return None;
+        }
+    }
+    None
 }
 
 /// A tablet tool button (BTN_STYLUS, BTN_STYLUS2, BTN_STYLUS3) as the BTN_*
@@ -1376,12 +1550,30 @@ fn find_master(conn: &RustConnection) -> Result<Option<Devices>, AnyError> {
             .find(|i| i.type_ == ty && i.name == want.as_bytes())
             .map(|i| i.deviceid)
     };
+    let buttons_of = |id: u16| {
+        infos.iter().find(|i| i.deviceid == id).and_then(|i| {
+            i.classes.iter().find_map(|c| match &c.data {
+                xinput::DeviceClassData::Button(b) => u8::try_from(b.labels.len()).ok(),
+                _ => None,
+            })
+        })
+    };
     Ok(
         match (
             find("pointer", xinput::DeviceType::MASTER_POINTER),
             find("keyboard", xinput::DeviceType::MASTER_KEYBOARD),
         ) {
-            (Some(pointer), Some(keyboard)) => Some(Devices { pointer, keyboard }),
+            (Some(pointer), Some(keyboard)) => Some(Devices {
+                pointer,
+                keyboard,
+                // XTest checks the slave attached to the reverse master, so
+                // its count is the one a press above 10 is refused by; the
+                // master's class, then 10, is the fallback.
+                buttons: find("XTEST pointer", xinput::DeviceType::SLAVE_POINTER)
+                    .and_then(buttons_of)
+                    .or_else(|| buttons_of(pointer))
+                    .unwrap_or(10),
+            }),
             _ => None,
         },
     )
@@ -1577,6 +1769,8 @@ pub use early::withdraw_early_entries;
 /// connections) for the life of the process; later calls (agent restarts)
 /// do nothing. `report_group` is told the layout the desktop has active
 /// whenever the thread hears it change (`Server::desktop_group`).
+/// `xwayland`: the engine is Xwayland, which stamps its events with
+/// CLOCK_MONOTONIC ([`event_clock`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_once(
     display: u32,
@@ -1587,6 +1781,7 @@ pub fn spawn_once(
     windowbuttons: Option<String>,
     hidpi: bool,
     desktop_files: bool,
+    xwayland: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) {
     if SPAWNED.swap(true, Ordering::SeqCst) {
@@ -1604,6 +1799,7 @@ pub fn spawn_once(
                 windowbuttons,
                 hidpi,
                 desktop_files,
+                xwayland,
                 report_group,
             ) {
                 crate::warning!("-showwindows: stopped: {e}");
@@ -3446,8 +3642,14 @@ struct State {
     tool_buttons: Vec<u32>,
     tool_motion: Option<(f64, f64)>,
     tool_presses: Vec<(u32, bool)>,
-    /// Buttons the XTest device has none for, already logged once.
-    dropped_button_logged: bool,
+    /// Buttons the reverse pointer has none for, already logged (one line per code).
+    dropped_buttons: HashSet<u32>,
+    /// The window a synthetic button's (11+) press went to: its release goes
+    /// there too, as X's implicit grab keeps it (one per button).
+    synthetic_press: HashMap<u8, Window>,
+    /// The clock the engine stamps its events with ([`event_clock`]): a
+    /// synthetic button's time is read from it.
+    event_clock: libc::clockid_t,
     /// The window sync with the desktop (per-window mode only).
     sync: Option<Sync>,
     /// The bridge's XSETTINGS manager and Xft.dpi (M3); None when another
@@ -3536,6 +3738,7 @@ fn new_state(
     windowbuttons: Option<String>,
     hidpi: bool,
     desktop_files: bool,
+    xwayland: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
@@ -3885,7 +4088,9 @@ fn new_state(
         tool_buttons: Vec::new(),
         tool_motion: None,
         tool_presses: Vec::new(),
-        dropped_button_logged: false,
+        dropped_buttons: HashSet::new(),
+        synthetic_press: HashMap::new(),
+        event_clock: event_clock(xwayland, coarse_resolution()),
         sync: None,
         settings: None,
         wm_announced: false,
@@ -3929,6 +4134,7 @@ fn run(
     windowbuttons: Option<String>,
     hidpi: bool,
     desktop_files: bool,
+    xwayland: bool,
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<(), AnyError> {
     let (x, screen) = super::connect(display, auth)?;
@@ -3955,6 +4161,7 @@ fn run(
         windowbuttons,
         hidpi,
         desktop_files,
+        xwayland,
         report_group,
     )?;
     let root = state.root;
@@ -9747,15 +9954,19 @@ impl State {
 
     fn button(&mut self, button: u32, pressed: bool) {
         self.kbd_state.clear_held();
-        let Some(b) = injectable_button(button) else {
-            if !self.dropped_button_logged {
-                self.dropped_button_logged = true;
-                crate::log!(
-                    "-showwindows: button code {button:#x} has no X button the reverse pointer can press (XTest has 10)"
-                );
+        let Some(b) = x_button(button) else {
+            if self.dropped_buttons.insert(button) {
+                crate::log!("-showwindows: button code {button:#x} has no X button number");
             }
             return;
         };
+        // A button above the pointer's XIButtonClass cannot go through XTest
+        // (stock Xvfb and Xvnc have 10 and answer BadValue), so it goes to the
+        // client under the pointer as a core button event, where Xwayland's
+        // own pointer delivers BTN_BACK and the rest as real events. The
+        // count is the XTest
+        // slave's: a button past it is never sent to XTest, which would only
+        // answer an X error.
         let ty = if pressed {
             BUTTON_PRESS
         } else {
@@ -9810,7 +10021,59 @@ impl State {
             if pressed { "down" } else { "up" },
             self.pointer_on
         );
-        let _ = xtest::fake_input(&self.x, ty, b, 0, self.root, 0, 0, 0);
+        let event_mask = if pressed {
+            EventMask::BUTTON_PRESS
+        } else {
+            EventMask::BUTTON_RELEASE
+        };
+        // A button the pointer reports goes out fire-and-forget: the request
+        // is queued and X applies it in order. A button past the count never
+        // reaches XTest (it would only produce an X error) and takes the core
+        // event fallback.
+        let by_xtest = injectable_button(button, self.devs.buttons).is_some();
+        if by_xtest {
+            let _ = xtest::fake_input(&self.x, ty, b, 0, self.root, 0, 0, 0);
+        } else {
+            // X's implicit grab: the release of a synthetic button goes back
+            // to the window that got its press, even when the pointer moved
+            // to another X window since (the client's own grabs are not
+            // followed: SendEvent cannot take one). Its press follows normal
+            // propagation; a release with no pin (nothing selected the press,
+            // or a do_not_propagate_mask stopped it) or whose press window is
+            // gone or no longer viewable propagates too, as X does without
+            // an implicit grab or once its window is unmapped.
+            let target = if pressed {
+                button_event_target(&self.x, self.root, event_mask)
+            } else {
+                let pinned = self.synthetic_press.remove(&b);
+                pinned
+                    .and_then(|w| pointer_window_target(&self.x, w))
+                    .or_else(|| button_event_target(&self.x, self.root, event_mask))
+            };
+            if let Some(t) = target {
+                if pressed {
+                    self.synthetic_press.insert(b, t.window);
+                }
+                let ev = ButtonPressEvent {
+                    response_type: ty,
+                    detail: b,
+                    sequence: 0,
+                    time: server_time_ms(self.event_clock),
+                    root: self.root,
+                    event: t.window,
+                    child: t.child,
+                    root_x: t.root_x,
+                    root_y: t.root_y,
+                    event_x: t.x,
+                    event_y: t.y,
+                    state: t.state.into(),
+                    same_screen: true,
+                };
+                // no propagation: the target is the window X would deliver
+                // to, its child the one the pointer is in
+                let _ = self.x.send_event(false, t.window, event_mask, ev);
+            }
+        }
         // the click leaves at once: its focus change (and the raise with it)
         // must not wait for the loop's repaints
         let _ = self.x.flush();
@@ -9898,8 +10161,13 @@ impl State {
 
     fn release_buttons(&mut self) {
         let was_held = !self.buttons_down.is_empty();
+        self.synthetic_press.clear();
         for b in std::mem::take(&mut self.buttons_down) {
-            let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
+            // XTest refuses a button above the pointer's count (it would only
+            // produce an X error); a held 11+ was never pressed there.
+            if b <= self.devs.buttons {
+                let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
+            }
         }
         self.end_move();
         self.drop_drag_pointer();
@@ -15799,20 +16067,47 @@ mod tests {
         assert_eq!(x_button(0x110), Some(1));
         assert_eq!(x_button(0x111), Some(3));
         assert_eq!(x_button(0x112), Some(2));
-        // BTN_SIDE .. BTN_MOUSE + 15 in order from 8, as Xwayland numbers
-        // them (BTN_SIDE 8, BTN_EXTRA 9, BTN_FORWARD 10, BTN_BACK 11 ...)
-        for (code, b) in (0x113..=0x11f).zip(8..) {
-            assert_eq!(x_button(code), Some(b), "code {code:#x}");
+        // BTN_SIDE.. in order from 8, as Xwayland's formula numbers them
+        // (BTN_SIDE 8, BTN_EXTRA 9, BTN_FORWARD 10, BTN_BACK 11 ...)
+        for (code, b) in (0x113..=0x20a).zip(8u16..=255) {
+            assert_eq!(x_button(code), Some(b as u8), "code {code:#x}");
         }
-        assert_eq!(x_button(0x11f), Some(20));
-        assert_eq!(x_button(0x120), None); // BTN_TOOL_PEN and up: no button
-        // the reverse master's XTest device has 10 buttons: 11 and up are
-        // not injectable (dropped, logged once, by State::button)
-        assert_eq!(injectable_button(0x114), Some(9));
-        assert_eq!(injectable_button(0x115), Some(10));
-        assert_eq!(injectable_button(0x116), None);
-        assert_eq!(injectable_button(0x11f), None);
-        assert_eq!(injectable_button(0x120), None);
+        assert_eq!(x_button(0x118), Some(13)); // BTN_MOUSE + 8
+        assert_eq!(x_button(0x11f), Some(20)); // BTN_MOUSE + 15
+        assert_eq!(x_button(0x120), Some(21)); // BTN_JOYSTICK
+        assert_eq!(x_button(0x20a), Some(255));
+        assert_eq!(x_button(0x20b), None); // past 255
+        assert_eq!(x_button(0x100), None); // below BTN_LEFT: no button
+    }
+
+    #[test]
+    fn the_event_clock_is_the_servers_choice() {
+        let res = |s: i64, ns: i64| {
+            Some(libc::timespec {
+                tv_sec: s as libc::time_t,
+                tv_nsec: ns as libc::c_long,
+            })
+        };
+        const COARSE: libc::clockid_t = libc::CLOCK_MONOTONIC_COARSE;
+        const MONOTONIC: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        // Xvfb and Xvnc: os/utils.c's `tv_nsec / 1000 <= 1000`
+        assert_eq!(event_clock(false, res(0, 1_000_000)), COARSE); // HZ=1000
+        assert_eq!(event_clock(false, res(0, 1_000_999)), COARSE);
+        assert_eq!(event_clock(false, res(0, 1_001_000)), MONOTONIC);
+        assert_eq!(event_clock(false, res(0, 4_000_000)), MONOTONIC); // HZ=250
+        assert_eq!(event_clock(false, None), MONOTONIC);
+        // Xwayland forces CLOCK_MONOTONIC whatever the jiffy
+        assert_eq!(event_clock(true, res(0, 1_000_000)), MONOTONIC);
+        assert_eq!(event_clock(true, None), MONOTONIC);
+    }
+
+    #[test]
+    fn buttons_above_the_reverse_pointer_count_are_dropped() {
+        assert_eq!(injectable_button(0x115, 10), Some(10)); // BTN_FORWARD
+        assert_eq!(injectable_button(0x116, 10), None); // BTN_BACK: 11
+        assert_eq!(injectable_button(0x116, 12), Some(11));
+        assert_eq!(injectable_button(0x11f, 20), Some(20)); // BTN_MOUSE + 15
+        assert_eq!(injectable_button(0x11f, 19), None);
     }
 
     #[test]
@@ -15924,6 +16219,7 @@ mod tests {
         let d = Devices {
             pointer: 8,
             keyboard: 9,
+            buttons: 10,
         };
         assert!(d.owns(8) && d.owns(9));
         assert!(!d.owns(2) && !d.owns(3) && !d.owns(10));

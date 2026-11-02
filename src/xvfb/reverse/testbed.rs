@@ -1774,6 +1774,7 @@ impl Bed {
             None,
             false,
             false,
+            false,
             Box::new(|_| {}),
         )
         .expect("the reverse thread's state");
@@ -11855,5 +11856,682 @@ mod tests {
         }
         drop(serve);
         drop(keeper);
+    }
+
+    #[test]
+    fn wl_pointer_side_buttons_reach_the_x_client() {
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let pointer = bed
+            .state
+            .pointer
+            .as_ref()
+            .expect("the bridge has a pointer")
+            .id()
+            .protocol_id();
+        let mut enter = 900u32.to_ne_bytes().to_vec();
+        enter.extend_from_slice(&surface.to_ne_bytes());
+        enter.extend_from_slice(&(100i32 << 8).to_ne_bytes());
+        enter.extend_from_slice(&(75i32 << 8).to_ne_bytes());
+        bed.mutter.send_event(pointer, 0, &enter);
+        bed.settle();
+        assert_eq!(bed.state.pointer_on, Some(w));
+
+        // 8-10 are XTest's on the stock pointer; 11 and 12 take the core
+        // event fallback (the pointer reports 10, as Xwayland's own does;
+        // there 11 and 12 are real events).
+        for (code, detail) in [
+            (0x113u32, 8u8),
+            (0x114, 9),
+            (0x115, 10),
+            (0x116, 11),
+            (0x117, 12),
+        ] {
+            let mut press = 1000u32.to_ne_bytes().to_vec();
+            press.extend_from_slice(&0u32.to_ne_bytes());
+            press.extend_from_slice(&code.to_ne_bytes());
+            press.extend_from_slice(&1u32.to_ne_bytes()); // wl_pointer.button_state.pressed
+            bed.mutter.send_event(pointer, 3, &press);
+            bed.settle();
+            let ev = wait_for_event(
+                &bed.client,
+                1000,
+                |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == detail),
+            )
+            .unwrap_or_else(|| panic!("button {code:#x} was not delivered as X button {detail}"));
+            assert!(
+                matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.event == w && e.detail == detail),
+                "{ev:?}"
+            );
+            let mut release = 1001u32.to_ne_bytes().to_vec();
+            release.extend_from_slice(&0u32.to_ne_bytes());
+            release.extend_from_slice(&code.to_ne_bytes());
+            release.extend_from_slice(&0u32.to_ne_bytes());
+            bed.mutter.send_event(pointer, 3, &release);
+            bed.settle();
+        }
+    }
+
+    #[test]
+    fn a_button_above_the_pointer_count_reaches_the_x_client() {
+        // Xvfb's XTest pointer has 10 buttons and refuses button 11; the
+        // bridge delivers BTN_BACK to the client under the pointer as a core
+        // event, so a >10 button reaches a core client, as Xwayland's own
+        // pointer delivers it there (as a real event).
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let pointer = bed
+            .state
+            .pointer
+            .as_ref()
+            .expect("the bridge has a pointer")
+            .id()
+            .protocol_id();
+        let mut enter = 900u32.to_ne_bytes().to_vec();
+        enter.extend_from_slice(&surface.to_ne_bytes());
+        enter.extend_from_slice(&(100i32 << 8).to_ne_bytes());
+        enter.extend_from_slice(&(75i32 << 8).to_ne_bytes());
+        bed.mutter.send_event(pointer, 0, &enter);
+        bed.settle();
+        assert_eq!(bed.state.pointer_on, Some(w));
+        assert_eq!(bed.state.devs.buttons, 10);
+
+        let mut press = 1000u32.to_ne_bytes().to_vec();
+        press.extend_from_slice(&0u32.to_ne_bytes());
+        press.extend_from_slice(&0x116u32.to_ne_bytes()); // BTN_BACK
+        press.extend_from_slice(&1u32.to_ne_bytes()); // pressed
+        bed.mutter.send_event(pointer, 3, &press);
+        bed.settle();
+        let ev = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered as X button 11");
+        assert!(
+            matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.event == w && e.detail == 11),
+            "{ev:?}"
+        );
+
+        let mut release = 1001u32.to_ne_bytes().to_vec();
+        release.extend_from_slice(&0u32.to_ne_bytes());
+        release.extend_from_slice(&0x116u32.to_ne_bytes());
+        release.extend_from_slice(&0u32.to_ne_bytes());
+        bed.mutter.send_event(pointer, 3, &release);
+        bed.settle();
+        assert!(bed.state.buttons_down.is_empty());
+    }
+
+    #[test]
+    fn a_synthetic_button_propagates_like_xwayland() {
+        // R delivers a >10 button to a core client through X's propagation:
+        // the mask-less child under the pointer does not get it, the parent
+        // that selected ButtonPress does, with child=<the child> and
+        // parent-relative coordinates. The bridge's synthetic fallback must
+        // do the same for a core client; it goes through SendEvent
+        // (send_event=1, where R's is a real event).
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                80,
+                60,
+                100,
+                80,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let pointer = bed
+            .state
+            .pointer
+            .as_ref()
+            .expect("the bridge has a pointer")
+            .id()
+            .protocol_id();
+        let mut enter = 900u32.to_ne_bytes().to_vec();
+        enter.extend_from_slice(&surface.to_ne_bytes());
+        enter.extend_from_slice(&(100i32 << 8).to_ne_bytes());
+        enter.extend_from_slice(&(75i32 << 8).to_ne_bytes());
+        bed.mutter.send_event(pointer, 0, &enter);
+        bed.settle();
+        assert_eq!(bed.state.pointer_on, Some(w));
+
+        let mut press = 1000u32.to_ne_bytes().to_vec();
+        press.extend_from_slice(&0u32.to_ne_bytes());
+        press.extend_from_slice(&0x116u32.to_ne_bytes()); // BTN_BACK
+        press.extend_from_slice(&1u32.to_ne_bytes()); // pressed
+        bed.mutter.send_event(pointer, 3, &press);
+        bed.settle();
+        let ev = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered as X button 11");
+        assert!(
+            matches!(ev, x11rb::protocol::Event::ButtonPress(e)
+                if e.event == w
+                    && e.child == child
+                    && e.detail == 11
+                    && e.event_x == 100
+                    && e.event_y == 75
+                    && e.root_x == 110
+                    && e.root_y == 85
+                    && e.response_type & 0x80 != 0),
+            "{ev:?}"
+        );
+
+        let mut release = 1001u32.to_ne_bytes().to_vec();
+        release.extend_from_slice(&0u32.to_ne_bytes());
+        release.extend_from_slice(&0x116u32.to_ne_bytes());
+        release.extend_from_slice(&0u32.to_ne_bytes());
+        bed.mutter.send_event(pointer, 3, &release);
+        bed.settle();
+    }
+    #[test]
+    fn a_synthetic_button_pins_its_release_to_the_press_window() {
+        // X's implicit grab: button 11's press goes to the child that selects
+        // ButtonPress; after the pointer moves to another child that selects
+        // it too, the release still goes back to the first one, translated
+        // there, as Xwayland's own pointer does for a core client. Without
+        // the pinning it would follow normal propagation to the second child.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        let child = |x: i16, y: i16| {
+            let c = bed.client.generate_id().unwrap();
+            bed.client
+                .create_window(
+                    0,
+                    c,
+                    w,
+                    x,
+                    y,
+                    60,
+                    40,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+            bed.client
+                .change_window_attributes(
+                    c,
+                    &ChangeWindowAttributesAux::new()
+                        .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+                )
+                .unwrap();
+            bed.client.map_window(c).unwrap();
+            c
+        };
+        let a = child(10, 10);
+        let _b = child(80, 60);
+        bed.settle();
+
+        // root (40, 35): inside a at (20, 20) .. (80, 60)
+        bed.state.motion(w, 30.0, 25.0, None);
+        bed.settle();
+        bed.state.button(0x116, true);
+        let press = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered");
+        assert!(
+            matches!(press, x11rb::protocol::Event::ButtonPress(e)
+                if e.event == a && e.child == x11rb::NONE
+                    && e.event_x == 20 && e.event_y == 15),
+            "{press:?}"
+        );
+
+        // root (110, 85): inside b at (90, 70) .. (150, 110)
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.settle();
+        bed.state.button(0x116, false);
+        let release = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonRelease(e) if e.detail == 11),
+        )
+        .expect("the release was not delivered");
+        assert!(
+            matches!(release, x11rb::protocol::Event::ButtonRelease(e)
+                if e.event == a && e.child == x11rb::NONE
+                    && e.event_x == 90 && e.event_y == 65),
+            "{release:?}"
+        );
+        assert!(bed.state.synthetic_press.is_empty());
+    }
+
+    #[test]
+    fn a_do_not_propagate_mask_stops_a_synthetic_button() {
+        // X stops a press at a window whose do_not_propagate_mask selects it,
+        // even when an ancestor selects ButtonPress: no window gets it. The
+        // synthetic fallback must stop there too.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                10,
+                10,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_window_attributes(
+                child,
+                &ChangeWindowAttributesAux::new().do_not_propogate_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        // root (40, 35): inside the child at (20, 15)
+        bed.state.motion(w, 30.0, 25.0, None);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11, synthetic
+        bed.settle();
+        assert!(
+            wait_for_event(&bed.client, 300, |ev| matches!(
+                ev,
+                x11rb::protocol::Event::ButtonPress(_)
+            ))
+            .is_none(),
+            "do_not_propagate should have stopped the press"
+        );
+        assert!(bed.state.synthetic_press.is_empty());
+    }
+
+    #[test]
+    fn a_synthetic_button_matches_the_servers_own_delivery() {
+        // BTN_FORWARD (X 10) goes through XTest; BTN_BACK (X 11) takes the
+        // synthetic fallback. At the same point over a mask-less child whose
+        // parent selects ButtonPress both must reach the parent with the same
+        // child and coordinates; only detail and the send_event bit differ.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                10,
+                10,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        // root (40, 35): inside the child at (20, 15)
+        bed.state.motion(w, 30.0, 25.0, None);
+        bed.settle();
+        bed.state.button(0x115, true); // BTN_FORWARD -> 10, real XTest
+        let real = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 10),
+        )
+        .expect("BTN_FORWARD was not delivered");
+        bed.state.button(0x115, false);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11, synthetic
+        let synthetic = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered");
+        let common = |ev: &x11rb::protocol::Event| match ev {
+            x11rb::protocol::Event::ButtonPress(e) => (
+                e.event, e.child, e.event_x, e.event_y, e.root_x, e.root_y, e.state,
+            ),
+            _ => panic!("not a ButtonPress"),
+        };
+        let send_event = |ev: &x11rb::protocol::Event| match ev {
+            x11rb::protocol::Event::ButtonPress(e) => e.response_type & 0x80,
+            _ => panic!("not a ButtonPress"),
+        };
+        assert_eq!(
+            common(&real),
+            common(&synthetic),
+            "real {real:?} synthetic {synthetic:?}"
+        );
+        assert_ne!(
+            send_event(&real),
+            send_event(&synthetic),
+            "send_event differs"
+        );
+    }
+
+    #[test]
+    fn releasing_a_held_synthetic_button_sends_no_bad_value() {
+        // A held 11+ was never pressed through XTest; a release request for it
+        // would only produce BadValue. release_buttons must skip it and still
+        // clear the synthetic pin.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11, synthetic
+        bed.settle();
+        assert!(bed.state.synthetic_press.contains_key(&11));
+        bed.state.release_buttons();
+        bed.settle();
+        assert!(bed.state.synthetic_press.is_empty());
+        assert!(bed.state.x_errors.is_empty(), "{:?}", bed.state.x_errors);
+    }
+
+    #[test]
+    fn a_synthetic_release_without_a_pin_propagates() {
+        // Nothing selected the press (only ButtonRelease on the parent), so
+        // there is no pin; the release must still follow X's propagation and
+        // reach the parent, as a real release without an implicit grab does.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+        let child = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                child,
+                w,
+                10,
+                10,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client.map_window(child).unwrap();
+        bed.settle();
+        // root (40, 35): inside the child at (20, 15)
+        bed.state.motion(w, 30.0, 25.0, None);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11; nothing selects press
+        bed.settle();
+        assert!(bed.state.synthetic_press.is_empty());
+        bed.state.button(0x116, false);
+        let release = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonRelease(e) if e.detail == 11),
+        )
+        .expect("the release without a pin was not delivered");
+        assert!(
+            matches!(release, x11rb::protocol::Event::ButtonRelease(e)
+                if e.event == w && e.child == child
+                    && e.event_x == 30 && e.event_y == 25),
+            "{release:?}"
+        );
+    }
+
+    #[test]
+    fn a_synthetic_button_uses_the_servers_clock() {
+        // XTest's own event carries the server's time; the synthetic fallback
+        // must carry a time from the same clock, never 0 (CURRENT_TIME).
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS),
+            )
+            .unwrap();
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.settle();
+        bed.state.button(0x115, true); // BTN_FORWARD -> 10, real XTest
+        let real = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 10),
+        )
+        .expect("BTN_FORWARD was not delivered");
+        let t10 = match real {
+            x11rb::protocol::Event::ButtonPress(e) => e.time,
+            _ => unreachable!(),
+        };
+        bed.state.button(0x115, false);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11, synthetic
+        let synthetic = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered");
+        let t11 = match synthetic {
+            x11rb::protocol::Event::ButtonPress(e) => e.time,
+            _ => unreachable!(),
+        };
+        assert_ne!(t10, 0, "the server's own event time is 0");
+        assert!(
+            t10 <= t11 && t11 <= t10.wrapping_add(1000),
+            "real {t10} synthetic {t11}"
+        );
+    }
+
+    #[test]
+    fn a_synthetic_stamp_lies_between_two_server_times() {
+        // The engine's own times, two PropertyNotify stamps, bracket the
+        // stamp the bridge reads for a synthetic button on its clock. With
+        // the wrong clock (COARSE where the server reads CLOCK_MONOTONIC, or
+        // the other way round) the stamp is off by up to a jiffy: certain to
+        // show here only on a kernel with HZ < 1000 (on an HZ=1000 host,
+        // CLOCK_MONOTONIC on Xvfb failed this in 19 of 20 runs);
+        // the_event_clock_is_the_servers_choice is the check that always
+        // fails.
+        let bed = bed!(true, []);
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                0,
+                0,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap();
+        let stamp = |value: &[u8]| -> u32 {
+            bed.client
+                .change_property8(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NAME,
+                    AtomEnum::STRING,
+                    value,
+                )
+                .unwrap();
+            bed.client.flush().unwrap();
+            match wait_for_event(
+                &bed.client,
+                1000,
+                |ev| matches!(ev, x11rb::protocol::Event::PropertyNotify(e) if e.window == w),
+            ) {
+                Some(x11rb::protocol::Event::PropertyNotify(e)) => e.time,
+                ev => panic!("no PropertyNotify: {ev:?}"),
+            }
+        };
+        let t_a = stamp(b"a");
+        let s = crate::xvfb::reverse::server_time_ms(bed.state.event_clock);
+        let t_b = stamp(b"b");
+        assert!(
+            s.wrapping_sub(t_a) <= 1000 && t_b.wrapping_sub(s) <= 1000,
+            "server {t_a} .. {t_b}, bridge {s}"
+        );
+    }
+
+    #[test]
+    fn a_pinned_release_on_an_unmapped_window_propagates() {
+        // X ends the implicit grab when its window is unmapped, and the
+        // release then propagates from the pointer's window: here to the
+        // toplevel that selects ButtonRelease, not to the gone child.
+        let mut bed = bed!(true, []);
+        let w = bed.window((10, 10, 200, 150), false, &[]);
+        bed.settle();
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+        let a = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                a,
+                w,
+                10,
+                10,
+                60,
+                40,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+        bed.client.map_window(a).unwrap();
+        bed.settle();
+        // root (40, 35): inside a at (20, 20) .. (80, 60)
+        bed.state.motion(w, 30.0, 25.0, None);
+        bed.settle();
+        bed.state.button(0x116, true); // BTN_BACK -> 11, synthetic
+        let press = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonPress(e) if e.detail == 11),
+        )
+        .expect("BTN_BACK was not delivered");
+        assert!(
+            matches!(press, x11rb::protocol::Event::ButtonPress(e) if e.event == a),
+            "{press:?}"
+        );
+        bed.client.unmap_window(a).unwrap();
+        bed.client.get_input_focus().unwrap().reply().unwrap();
+        bed.state.button(0x116, false);
+        let release = wait_for_event(
+            &bed.client,
+            1000,
+            |ev| matches!(ev, x11rb::protocol::Event::ButtonRelease(e) if e.detail == 11),
+        )
+        .expect("the release was not delivered");
+        assert!(
+            matches!(release, x11rb::protocol::Event::ButtonRelease(e)
+                if e.event == w && e.child == x11rb::NONE
+                    && e.event_x == 30 && e.event_y == 25),
+            "{release:?}"
+        );
+        assert!(bed.state.synthetic_press.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_button_code_is_logged_once() {
+        // A code with no X button number (below BTN_LEFT, or past 255) is
+        // no mouse button: one line per code, however often it arrives.
+        let mut bed = bed!(true, []);
+        let ((), lines) = crate::logcap::capture(|| {
+            bed.state.button(0x100, true);
+            bed.state.button(0x100, true);
+            bed.state.button(0x20b, true);
+        });
+        let unknown = |code: &str| {
+            lines
+                .iter()
+                .filter(|(_, l)| l.contains("has no X button") && l.contains(code))
+                .count()
+        };
+        assert_eq!(unknown("0x100"), 1);
+        assert_eq!(unknown("0x20b"), 1);
     }
 }

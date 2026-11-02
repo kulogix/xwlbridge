@@ -52,7 +52,7 @@
 //! them, in order, and the hook asks for them. A client that only types
 //! (`xdotool key`) is thereby served like one that watches the screen.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::BorrowedFd;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, RwLock};
@@ -130,6 +130,8 @@ pub struct Input {
     layout: Mutex<Option<Layout>>,
     /// Who holds what, and who owns the pointer: see the module docs.
     state: Mutex<InputState>,
+    /// X buttons that were not mapped to a BTN_* code and logged already.
+    unsupported_buttons: Mutex<HashSet<u8>>,
     policy: InputPolicy,
     /// Input waiting for devices an on-demand backend is creating.
     on_demand: Mutex<OnDemand>,
@@ -392,13 +394,32 @@ impl Default for InputState {
     }
 }
 
-/// X buttons that are real buttons (4-7 are wheel notches), and their evdev codes.
-const BUTTON_CODES: [(u8, u32); 5] = [
+/// The evdev code of an X button numbered as Xwayland numbers them: buttons
+/// 8 and up count on from BTN_SIDE (BTN_EXTRA 9, BTN_FORWARD 10, BTN_BACK 11,
+/// BTN_TASK 12, other BTN_MOUSE codes 13 ...).
+const fn x_button_code(button: u8) -> u32 {
+    BTN_LEFT + button as u32 - 5
+}
+
+/// X buttons that are real buttons (4-7 are wheel notches), and their evdev
+/// codes: all the buttons Xwayland's pointer maps, up to BTN_MOUSE + 15 (20).
+const BUTTON_CODES: [(u8, u32); 16] = [
     (1, BTN_LEFT),
     (2, BTN_MIDDLE),
     (3, BTN_RIGHT),
     (8, BTN_SIDE),
     (9, BTN_EXTRA),
+    (10, x_button_code(10)),
+    (11, x_button_code(11)),
+    (12, x_button_code(12)),
+    (13, x_button_code(13)),
+    (14, x_button_code(14)),
+    (15, x_button_code(15)),
+    (16, x_button_code(16)),
+    (17, x_button_code(17)),
+    (18, x_button_code(18)),
+    (19, x_button_code(19)),
+    (20, x_button_code(20)),
 ];
 
 /// Locks that survive a panic elsewhere: the state behind them is plain
@@ -451,6 +472,7 @@ impl Input {
             xkb: Mutex::new(None),
             layout: Mutex::new(None),
             state: Mutex::new(InputState::default()),
+            unsupported_buttons: Mutex::new(HashSet::new()),
             policy,
             on_demand: Mutex::new(OnDemand::default()),
             last_demand_ms: AtomicU64::new(0),
@@ -1514,7 +1536,9 @@ impl Input {
             return;
         }
         let Some(i) = BUTTON_CODES.iter().position(|&(x, _)| x == button) else {
-            crate::warning!("ignoring unsupported X button {button}");
+            if lock(&self.unsupported_buttons).insert(button) {
+                crate::warning!("ignoring unsupported X button {button}");
+            }
             return;
         };
         let code = BUTTON_CODES[i].1;
@@ -2166,6 +2190,39 @@ mod tests {
         i.fake_input(A, KEY_RELEASE, 64, 0, 0);
         i.fake_input(A, KEY_PRESS, 133, 0, 0); // Super
         assert!(i.shortcut_held_or_queued());
+    }
+
+    #[test]
+    fn high_x_buttons_map_to_evdev_as_xwayland_does() {
+        assert_eq!(
+            BUTTON_CODES,
+            [
+                (1, 0x110),
+                (2, 0x112),
+                (3, 0x111),
+                (8, 0x113),
+                (9, 0x114),
+                (10, 0x115),
+                (11, 0x116),
+                (12, 0x117),
+                (13, 0x118),
+                (14, 0x119),
+                (15, 0x11a),
+                (16, 0x11b),
+                (17, 0x11c),
+                (18, 0x11d),
+                (19, 0x11e),
+                (20, 0x11f),
+            ]
+        );
+        assert_eq!(BUTTON_CODES.iter().find(|&&(x, _)| x == 21), None);
+        assert_eq!(BUTTON_CODES.iter().find(|&&(x, _)| x == 4), None); // a wheel notch
+        let (i, log) = input(InputPolicy::default());
+        for (x, code) in BUTTON_CODES.iter().copied().filter(|&(x, _)| x >= 8) {
+            i.fake_input(A, BUTTON_PRESS, x, 0, 0);
+            i.fake_input(A, BUTTON_RELEASE, x, 0, 0);
+            assert_eq!(log.take(), [format!("b{code}+"), format!("b{code}-")]);
+        }
     }
 
     #[test]

@@ -654,14 +654,18 @@ impl Connection {
                 })?;
             }
             Request::GetPointerMapping(_) => {
-                // Report 7 buttons (identity mapping). vncagent only synthesizes
-                // XTest button events for button numbers up to the pointer button
-                // count it reads here, so buttons 4-7 (the scroll wheel and
-                // horizontal wheel) must be present or scrolling never fires.
+                // 1-20, a deliberate difference from GNOME's own Xwayland
+                // (whose mapping is 1-10): the injecting client on this engine
+                // (RealVNC's vncagent) synthesizes XTest buttons only up to
+                // the count it reads here, so a 1-10 mapping would stop
+                // BTN_BACK (X button 11) and above before they reached this
+                // server at all. The server itself does not filter XTest
+                // buttons by the mapping. It has no XInput extension, so XI2
+                // clients query no device here and see the core mapping only.
                 self.reply(&xproto::GetPointerMappingReply {
                     sequence: 0,
                     length: 0,
-                    map: vec![1, 2, 3, 4, 5, 6, 7],
+                    map: (1..=20).collect(),
                 })?;
             }
             Request::QueryKeymap(_) => {
@@ -3106,6 +3110,116 @@ mod tests {
         assert_ne!(super::fixme_key(130, 3), super::fixme_key(130, 4));
         assert_ne!(super::fixme_key(130, 3), super::fixme_key(131, 3));
         assert_ne!(super::fixme_key(127, 0), super::fixme_key(128, 0));
+    }
+
+    #[test]
+    fn the_pointer_mapping_reports_the_twenty_buttons_the_injector_reads() {
+        // 1-20, not GNOME's Xwayland's 1-10: the injecting client on this
+        // engine reads the count here and synthesizes XTest buttons only up
+        // to it (see the request handler).
+        let server = Server::for_test(&[]);
+        let (mut c, mut peer) = connection(&server);
+        let request = xproto::GetPointerMappingRequest {};
+        c.dispatch(raw(&request.serialize().0)).unwrap();
+        let mut bytes = [0u8; 32];
+        peer.read_exact(&mut bytes).unwrap();
+        let extra = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize * 4;
+        let mut bytes = bytes.to_vec();
+        bytes.resize(32 + extra, 0);
+        peer.read_exact(&mut bytes[32..]).unwrap();
+        let (reply, rest) = xproto::GetPointerMappingReply::try_parse(&bytes).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(reply.map, (1..=20).collect::<Vec<u8>>());
+    }
+
+    #[derive(Clone, Default)]
+    struct SeenButtons(Arc<Mutex<Vec<String>>>);
+
+    struct RecordingPointer(SeenButtons);
+
+    impl crate::bridge::input::VirtualPointer for RecordingPointer {
+        fn motion_absolute(&self, _: u32, _: u32, _: u32, _: u32, _: u32) {}
+        fn motion(&self, _: u32, _: f64, _: f64) {}
+        fn button(
+            &self,
+            _: u32,
+            button: u32,
+            state: wayland_client::protocol::wl_pointer::ButtonState,
+        ) {
+            let sign = if state == wayland_client::protocol::wl_pointer::ButtonState::Pressed {
+                "+"
+            } else {
+                "-"
+            };
+            self.0.0.lock().unwrap().push(format!("b{button}{sign}"));
+        }
+        fn axis(&self, _: u32, _: wayland_client::protocol::wl_pointer::Axis, _: f64) {}
+        fn axis_source(&self, _: wayland_client::protocol::wl_pointer::AxisSource) {}
+        fn axis_discrete(
+            &self,
+            _: u32,
+            _: wayland_client::protocol::wl_pointer::Axis,
+            _: f64,
+            _: i32,
+        ) {
+        }
+        fn frame(&self) {}
+    }
+
+    struct RecordingKeyboard;
+
+    impl crate::bridge::input::VirtualKeyboard for RecordingKeyboard {
+        fn keymap(&self, _: u32, _: std::os::fd::BorrowedFd<'_>, _: u32) {}
+        fn key(&self, _: u32, _: u32, _: u32) {}
+        fn modifiers(&self, _: u32, _: u32, _: u32, _: u32) {}
+    }
+
+    #[test]
+    fn an_xtest_button_11_reaches_the_desktop_on_the_built_in_engine() {
+        // GNOME's own Xwayland delivers BTN_BACK as X button 11. On the
+        // built-in engine the client that injects (vncagent) synthesizes
+        // XTest buttons only up to the count GetPointerMapping reports, so
+        // the mapping must include 11 and the button must arrive as BTN_BACK.
+        let server = Server::for_test(&[]);
+        let seen = SeenButtons::default();
+        server.input.set_devices(
+            Box::new(|| {}),
+            Box::new(RecordingPointer(seen.clone())),
+            Box::new(RecordingKeyboard),
+        );
+        let (mut c, mut peer) = connection(&server);
+        // what the injecting client reads first: it synthesizes no button
+        // above this map's length
+        let mapping = xproto::GetPointerMappingRequest {};
+        c.dispatch(raw(&mapping.serialize().0)).unwrap();
+        let mut bytes = [0u8; 32];
+        peer.read_exact(&mut bytes).unwrap();
+        let extra = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize * 4;
+        let mut bytes = bytes.to_vec();
+        bytes.resize(32 + extra, 0);
+        peer.read_exact(&mut bytes[32..]).unwrap();
+        let (reply, _) = xproto::GetPointerMappingReply::try_parse(&bytes).unwrap();
+        assert!(
+            reply.map.contains(&11),
+            "the injector reads {} buttons, so it never sends X button 11",
+            reply.map.len()
+        );
+        for ty in [
+            crate::bridge::input::BUTTON_PRESS,
+            crate::bridge::input::BUTTON_RELEASE,
+        ] {
+            let request = xtest::FakeInputRequest {
+                type_: ty,
+                detail: 11,
+                time: 0,
+                root: ROOT_WINDOW,
+                root_x: 0,
+                root_y: 0,
+                deviceid: 0,
+            };
+            c.dispatch(raw(&request.serialize(131).0)).unwrap();
+        }
+        assert_eq!(*seen.0.lock().unwrap(), ["b278+", "b278-"]);
     }
 
     #[test]

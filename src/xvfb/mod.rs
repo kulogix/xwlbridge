@@ -1615,6 +1615,8 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
                     server.config.windowbuttons.clone(),
                     server.config.hidpi() && !server.config.showscreen,
                     server.config.desktopfiles,
+                    // the engine's event clock: Xwayland forces CLOCK_MONOTONIC
+                    server.config.engine == EngineType::Xwayland,
                     Box::new(move |g| groups.desktop_group.report(g)),
                 );
             }

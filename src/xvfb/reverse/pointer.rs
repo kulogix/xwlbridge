@@ -4,7 +4,7 @@ use wayland_client::protocol::wl_pointer;
 use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle, WEnum};
 use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode, Window};
 
-use super::{State, Target, injectable_button, scroll_forgets};
+use super::{State, Target, scroll_forgets, x_button};
 use crate::xvfb::decor;
 
 impl Dispatch<wl_pointer::WlPointer, ()> for State {
@@ -190,7 +190,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     let p = state.pointer_s.unwrap_or((0.0, 0.0));
                     // wl_pointer gives Linux BTN_* codes; the header's
                     // actions are X buttons (1/2/3), as `button()` maps them
-                    let xb = injectable_button(button).map_or(button, u32::from);
+                    let xb = x_button(button).map_or(button, u32::from);
                     let consumed = state.pointer_on.is_some_and(|w| {
                         state.header_press(w, xb, serial, p) || state.csd_press(w, xb, serial, p)
                     });
