@@ -1827,6 +1827,8 @@ impl Bed {
         self.state.first_frames_sized();
         self.state.dnd_tick();
         self.state.xsel_pump();
+        // (the loop's deadlines that tests rely on)
+        self.state.early_entries_due();
         // (as the loop: what its reads pulled in is worked before the flush,
         // which is where the poll would wait)
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -8625,6 +8627,603 @@ mod tests {
             "an installed app's window is not resent"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// V36 tests: desktop files on, in a fresh data home (`.0`) whose
+    /// applications directory (`.1`) is the index's only one. The early
+    /// decision waits an hour, so only [`expire_early`] makes it due: what a
+    /// test sees never depends on how fast the host runs it.
+    fn early_home(bed: &mut Bed, tag: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        bed.state.desktop_files = true;
+        bed.state.desktop_files_dir = Some(apps.clone());
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+        bed.state.early_delay = Duration::from_secs(3600);
+        (root, apps)
+    }
+
+    /// Every armed early decision is due (as when its 250 ms passed), and the
+    /// bridge's loop runs them.
+    fn expire_early(bed: &mut Bed) {
+        for at in bed.state.early_windows.values_mut().flatten() {
+            *at = Instant::now() - Duration::from_millis(1);
+        }
+        bed.settle();
+    }
+
+    /// An unmapped top-level of the client: `WM_CLASS` (`instance\0Class\0`)
+    /// unless empty, and `WM_NORMAL_HINTS` (PSize) when `hints`.
+    fn unmapped(bed: &Bed, class: &[u8], hints: bool) -> Window {
+        let w = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                w,
+                bed.root,
+                30,
+                30,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        if !class.is_empty() {
+            bed.client
+                .change_property8(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_CLASS,
+                    AtomEnum::STRING,
+                    class,
+                )
+                .unwrap();
+        }
+        if hints {
+            normal_hints(bed, w);
+        }
+        w
+    }
+
+    /// `WM_NORMAL_HINTS` with PSize 200x150, as a toolkit sets it before the map.
+    fn normal_hints(bed: &Bed, w: Window) {
+        let mut words = [0u32; 18];
+        words[0] = 1 << 3;
+        (words[3], words[4]) = (200, 150);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &words,
+            )
+            .unwrap();
+    }
+
+    /// A 64x64 `_NET_WM_ICON` of one colour.
+    fn early_icon(bed: &Bed, w: Window, argb: u32) {
+        let atom = bed.atom(b"_NET_WM_ICON");
+        let mut words = vec![64, 64];
+        words.extend(std::iter::repeat_n(argb, 64 * 64));
+        bed.client
+            .change_property32(PropMode::REPLACE, w, atom, AtomEnum::CARDINAL, &words)
+            .unwrap();
+    }
+
+    /// A WINDOW property of `w`.
+    fn window_prop(bed: &Bed, w: Window, name: &[u8], value: Window) {
+        let atom = bed.atom(name);
+        bed.client
+            .change_property32(PropMode::REPLACE, w, atom, AtomEnum::WINDOW, &[value])
+            .unwrap();
+    }
+
+    /// This process's early-entry list in the data home `root`, if there is one.
+    fn early_list(root: &std::path::Path) -> Option<String> {
+        use crate::xvfb::identity;
+        let owner = identity::EarlyOwner::current().unwrap();
+        std::fs::read_to_string(identity::early_list_path(
+            &root.join(identity::EARLY_LIST_DIR),
+            owner,
+        ))
+        .ok()
+    }
+
+    /// The entry's `Icon=` file.
+    fn entry_icon(entry: &str) -> PathBuf {
+        entry
+            .lines()
+            .find_map(|l| l.strip_prefix("Icon=").map(PathBuf::from))
+            .expect("Icon= in the generated entry")
+    }
+
+    /// The app ids sent for `w`'s toplevel.
+    fn sent_app_ids(bed: &Bed, w: Window) -> Vec<String> {
+        let toplevel = match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        bed.mutter
+            .books()
+            .app_ids
+            .iter()
+            .filter(|(t, _)| *t == toplevel)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    fn unmapped_now(bed: &Bed, w: Window) -> bool {
+        bed.client
+            .get_window_attributes(w)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .map_state
+            == x11rb::protocol::xproto::MapState::UNMAPPED
+    }
+
+    #[test]
+    fn an_unmatched_windows_generated_entry_is_written_before_its_map() {
+        // V36: a prepared top-level (WM_CLASS and WM_NORMAL_HINTS, unmapped)
+        // gets its generated entry at its early deadline, not at the map; the
+        // map's refresh sees the same contents and writes nothing twice. The
+        // early entry is still cleaned as before when it goes stale.
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early");
+        let w = unmapped(&bed, b"early\0Early\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        assert!(unmapped_now(&bed, w), "the window is not mapped yet");
+        assert!(!bed.state.windows.contains_key(&w));
+        let path = apps.join("xwlbridge-Early.desktop");
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("StartupWMClass=Early"), "{entry}");
+        assert!(crate::xvfb::identity::is_generated(&entry));
+        assert_eq!(bed.state.desktop_resends.len(), 3);
+        assert!(bed.mutter.books().app_ids.is_empty());
+
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(sent_app_ids(&bed, w), ["Early"]);
+        // the early write scheduled its resends; the map's refresh found the
+        // same contents (WriteOutcome::Unchanged) and scheduled none
+        assert_eq!(bed.state.desktop_resends.len(), 3);
+        assert_eq!(bed.state.generated_writes, 1);
+
+        // the early entry is removed like any other when stale
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60))
+            .unwrap();
+        drop(file);
+        assert_eq!(crate::xvfb::identity::clean_generated(&apps).unwrap(), 1);
+        assert!(!path.exists());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_waits_for_properties_set_after_the_create() {
+        // V36 T1: WM_CLASS and WM_NORMAL_HINTS come in a later flush than the
+        // CreateNotify, after the decision armed there found nothing to write:
+        // their PropertyNotify arms it again, and the entry is written while
+        // the window is still unmapped
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t1");
+        let w = unmapped(&bed, b"", false);
+        bed.settle();
+        assert!(bed.state.early_windows.contains_key(&w));
+        expire_early(&mut bed);
+        assert_eq!(bed.state.early_windows.get(&w), Some(&None));
+        let path = apps.join("xwlbridge-Later.desktop");
+        assert!(!path.exists());
+
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"later\0Later\0",
+            )
+            .unwrap();
+        normal_hints(&bed, w);
+        bed.settle();
+        assert!(!path.exists(), "nothing before the deadline");
+        expire_early(&mut bed);
+        assert!(unmapped_now(&bed, w));
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("StartupWMClass=Later"), "{entry}");
+        assert_eq!(bed.state.generated_writes, 1);
+        let list = early_list(&root).expect("the entry is listed");
+        assert!(list.contains(path.to_str().unwrap()), "{list}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_is_one_write_for_a_burst_of_properties() {
+        // V36 T2: WM_CLASS and hints, then _NET_WM_ICON 100 ms later in a
+        // separate flush, unmapped: one write, which has the icon
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t2");
+        let w = unmapped(&bed, b"burst\0Burst\0", true);
+        bed.settle();
+        std::thread::sleep(Duration::from_millis(100));
+        early_icon(&bed, w, 0xff33_6699);
+        bed.settle();
+        expire_early(&mut bed);
+        assert!(unmapped_now(&bed, w));
+        let entry = std::fs::read_to_string(apps.join("xwlbridge-Burst.desktop")).unwrap();
+        assert!(entry_icon(&entry).is_file(), "{entry}");
+        assert_eq!(bed.state.generated_writes, 1, "one write for the burst");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_is_refreshed_before_the_map_for_its_own_client() {
+        // V36: an icon set after the early write, before the map: the entry
+        // matches now, but it is this client's own provisional one, so it is
+        // refreshed at the icon's deadline (not at the map, where a rewrite
+        // would be a visible swap); the map then writes nothing
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-refresh");
+        let w = unmapped(&bed, b"refresh\0Refresh\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let path = apps.join("xwlbridge-Refresh.desktop");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("Icon="));
+        early_icon(&bed, w, 0xff70_8090);
+        bed.settle();
+        expire_early(&mut bed);
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry_icon(&entry).is_file(), "{entry}");
+        assert_eq!(bed.state.generated_writes, 2);
+        let list = early_list(&root).unwrap();
+        let hash = crate::xvfb::identity::entry_hash(&entry);
+        assert!(
+            list.contains(&format!("{hash:016x} ")),
+            "the list has the new contents: {list}"
+        );
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(bed.state.generated_writes, 2, "nothing at the map");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_window_mapped_before_its_deadline_is_written_once_at_its_map() {
+        // V36 T3: mapped 100 ms after WM_CLASS: no early write, one write at
+        // the map, and no provisional entry
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t3");
+        let w = unmapped(&bed, b"prompt\0Prompt\0", true);
+        bed.settle();
+        std::thread::sleep(Duration::from_millis(100));
+        let path = apps.join("xwlbridge-Prompt.desktop");
+        assert!(!path.exists(), "no early write before its deadline");
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            !bed.state.early_windows.contains_key(&w),
+            "the map cancels it"
+        );
+        expire_early(&mut bed);
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("StartupWMClass=Prompt"), "{entry}");
+        assert_eq!(bed.state.generated_writes, 1);
+        assert!(bed.state.provisional.lock().unwrap().entries.is_empty());
+        assert_eq!(early_list(&root), None);
+        assert_eq!(sent_app_ids(&bed, w), ["Prompt"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn no_early_entry_for_leaders_helpers_and_unprepared_windows() {
+        // V36 T4: leaders (named by another window of the client, or leading
+        // themselves without a window type), InputOnly and override-redirect
+        // windows, an empty class half, no hints and no type, and an embed
+        // client get no entry before a map; a typed top-level (the control)
+        // gets one
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t4");
+        let leader = unmapped(&bed, b"leadera\0Leadera\0", true);
+        let follower = unmapped(&bed, b"", false);
+        window_prop(&bed, follower, b"WM_CLIENT_LEADER", leader);
+        let group = unmapped(&bed, b"groupb\0Groupb\0", true);
+        let member = unmapped(&bed, b"", false);
+        let mut hints = [0u32; 9];
+        hints[0] = 1 << 6;
+        hints[8] = group;
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                member,
+                AtomEnum::WM_HINTS,
+                AtomEnum::WM_HINTS,
+                &hints,
+            )
+            .unwrap();
+        let selfled = unmapped(&bed, b"selfc\0Selfc\0", true);
+        window_prop(&bed, selfled, b"WM_CLIENT_LEADER", selfled);
+        let input_only = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                input_only,
+                bed.root,
+                0,
+                0,
+                10,
+                10,
+                0,
+                WindowClass::INPUT_ONLY,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                input_only,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"inputd\0Inputd\0",
+            )
+            .unwrap();
+        normal_hints(&bed, input_only);
+        let or = unmapped(&bed, b"ore\0Ore\0", true);
+        bed.client
+            .change_window_attributes(or, &ChangeWindowAttributesAux::new().override_redirect(1))
+            .unwrap();
+        unmapped(&bed, b"emptyf\0\0", true);
+        unmapped(&bed, b"bareg\0Bareg\0", false);
+        let embed = unmapped(&bed, b"embedh\0Embedh\0", true);
+        let xembed = bed.atom(b"_XEMBED_INFO");
+        bed.client
+            .change_property32(PropMode::REPLACE, embed, xembed, xembed, &[0, 1])
+            .unwrap();
+        let typed = unmapped(&bed, b"typedi\0Typedi\0", false);
+        let window_type = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        let normal = bed.atom(b"_NET_WM_WINDOW_TYPE_NORMAL");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                typed,
+                window_type,
+                AtomEnum::ATOM,
+                &[normal],
+            )
+            .unwrap();
+        bed.settle();
+        expire_early(&mut bed);
+        let written = |name: &str| apps.join(format!("xwlbridge-{name}.desktop")).exists();
+        assert!(
+            written("Typedi"),
+            "the control: a typed top-level is written"
+        );
+        for (name, what) in [
+            ("Leadera", "a window another names as WM_CLIENT_LEADER"),
+            ("Groupb", "a window another names as WM_HINTS window_group"),
+            ("Selfc", "its own WM_CLIENT_LEADER without a window type"),
+            ("Inputd", "an InputOnly window"),
+            ("Ore", "an override-redirect window"),
+            ("emptyf", "an empty class half"),
+            ("Bareg", "no WM_NORMAL_HINTS and no _NET_WM_WINDOW_TYPE"),
+            ("Embedh", "an embed client (_XEMBED_INFO)"),
+        ] {
+            assert!(!written(name), "{what}: no early entry");
+        }
+        assert_eq!(bed.state.generated_writes, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_goes_with_its_never_mapped_window() {
+        // V36 T5: an eligible window that never maps: the entry is written at
+        // the deadline and goes (with its PNG and its list line) when the
+        // window is destroyed, or reparented away from the root
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t5");
+        let w = unmapped(&bed, b"latent\0Latent\0", true);
+        early_icon(&bed, w, 0xff10_2030);
+        let moved = unmapped(&bed, b"moved\0Moved\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let path = apps.join("xwlbridge-Latent.desktop");
+        let moved_path = apps.join("xwlbridge-Moved.desktop");
+        let png = entry_icon(&std::fs::read_to_string(&path).unwrap());
+        assert!(png.is_file());
+        assert!(moved_path.exists());
+        let list = early_list(&root).unwrap();
+        assert!(list.contains(path.to_str().unwrap()), "{list}");
+
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        assert!(!path.exists(), "the entry goes with its window");
+        assert!(!png.exists(), "and its PNG");
+        let list = early_list(&root).unwrap();
+        assert!(!list.contains(path.to_str().unwrap()), "{list}");
+
+        let parent = unmapped(&bed, b"", false);
+        bed.client.reparent_window(moved, parent, 0, 0).unwrap();
+        bed.settle();
+        assert!(!moved_path.exists(), "a window reparented away keeps none");
+        assert_eq!(early_list(&root), None, "the list goes when empty");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_used_by_a_shown_window_stays() {
+        // V36 T6: written early, then the window maps with that app id (it is
+        // confirmed) and is destroyed: the entry stays, written once
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t6");
+        let w = unmapped(&bed, b"used\0Used\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let path = apps.join("xwlbridge-Used.desktop");
+        assert!(path.exists());
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(sent_app_ids(&bed, w), ["Used"]);
+        assert!(bed.state.provisional.lock().unwrap().entries.is_empty());
+        assert_eq!(early_list(&root), None);
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        assert!(path.exists(), "a used entry lives like any generated one");
+        assert_eq!(bed.state.generated_writes, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_matched_generated_entry_of_an_earlier_run_is_left_alone() {
+        // V36 T7: an earlier run's generated entry (same StartupWMClass,
+        // another Exec: the app started by another path, or the bridge
+        // moved) that the index matches is not rewritten, before the map or
+        // at it: the shell's app would go stale and swap the shown window
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t7");
+        let path = apps.join("xwlbridge-Older.desktop");
+        let earlier = crate::xvfb::identity::generated_entry(
+            "Older",
+            "Older",
+            "/old/bin/xwlbridge",
+            Some("/usr/bin/older"),
+            None,
+        );
+        std::fs::write(&path, &earlier).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60))
+            .unwrap();
+        drop(file);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        let w = unmapped(&bed, b"older\0Older\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(sent_app_ids(&bed, w), ["Older"]);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), earlier);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        assert_eq!(bed.state.generated_writes, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_wm_class_change_before_the_map_moves_the_early_entry() {
+        // V36 T9: WM_CLASS changed after the early write, before the map: the
+        // old entry goes at once, the new one is written once at its own
+        // deadline
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-t9");
+        let w = unmapped(&bed, b"first\0First\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let first = apps.join("xwlbridge-First.desktop");
+        let second = apps.join("xwlbridge-Second.desktop");
+        assert!(first.exists());
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"second\0Second\0",
+            )
+            .unwrap();
+        bed.settle();
+        assert!(!first.exists(), "the old identity's entry goes");
+        assert!(!second.exists(), "the new one waits for its deadline");
+        expire_early(&mut bed);
+        assert!(second.exists());
+        assert_eq!(bed.state.generated_writes, 2);
+        let list = early_list(&root).unwrap();
+        assert!(list.contains(second.to_str().unwrap()), "{list}");
+        assert!(!list.contains(first.to_str().unwrap()), "{list}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_early_entry_is_kept_for_another_prepared_window_of_its_client() {
+        // V36: two prepared windows of one client with the same app id (a
+        // window re-made before its show): one write; the writer's destroy
+        // hands the entry to the other, whose destroy removes it
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-heir");
+        let a = unmapped(&bed, b"twice\0Twice\0", true);
+        let b = unmapped(&bed, b"twice\0Twice\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let path = apps.join("xwlbridge-Twice.desktop");
+        assert!(path.exists());
+        assert_eq!(bed.state.generated_writes, 1);
+        let writer = bed.state.provisional.lock().unwrap().entries[0].writer;
+        let heir = if writer == a { b } else { a };
+        bed.client.destroy_window(writer).unwrap();
+        bed.settle();
+        assert!(path.exists(), "kept for the other prepared window");
+        assert_eq!(
+            bed.state.provisional.lock().unwrap().entries[0].writer,
+            heir
+        );
+        bed.client.destroy_window(heir).unwrap();
+        bed.settle();
+        assert!(!path.exists(), "no window of it is left");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_clean_exit_removes_the_early_entries_nobody_used() {
+        // V36: the bridge's clean exit removes its unconfirmed early entries
+        // (with their PNGs and the list), keeps a confirmed one, and writes no
+        // early entry after it
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "early-exit");
+        let w = unmapped(&bed, b"exiting\0Exiting\0", true);
+        early_icon(&bed, w, 0xff40_5060);
+        let shown = unmapped(&bed, b"shown\0Shown\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        let path = apps.join("xwlbridge-Exiting.desktop");
+        let shown_path = apps.join("xwlbridge-Shown.desktop");
+        let png = entry_icon(&std::fs::read_to_string(&path).unwrap());
+        bed.client.map_window(shown).unwrap();
+        bed.settle();
+        assert!(early_list(&root).is_some());
+        let removed = bed.state.provisional.lock().unwrap().withdraw();
+        assert_eq!(removed, 1);
+        assert!(
+            !path.exists() && !png.exists(),
+            "the unused entry and its PNG go"
+        );
+        assert!(shown_path.exists(), "the used one stays");
+        assert_eq!(early_list(&root), None);
+        unmapped(&bed, b"late\0Late\0", true);
+        bed.settle();
+        expire_early(&mut bed);
+        assert!(!apps.join("xwlbridge-Late.desktop").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

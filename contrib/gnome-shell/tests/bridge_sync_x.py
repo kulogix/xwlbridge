@@ -125,22 +125,61 @@ def requests(w, steps):
         root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
     d.sync()
 
-if cmd == 'iconwin':  # iconwin TITLE X Y W H SIZE R G B: a window with a 64 px-style _NET_WM_ICON image of
-    # one colour before its map (an app that sets its icon as it starts); prints its id and stays mapped
+def normal_hints(w, ww, hh):
+    # WM_NORMAL_HINTS with PSize, as toolkits set it before the map (ICCCM 4.1.2.3)
+    w.change_property(Xatom.WM_NORMAL_HINTS, Xatom.WM_SIZE_HINTS, 32, [1 << 3, 0, 0, ww, hh] + [0] * 13)
+
+def icon_words(size, r, g, b):
+    px = (0xff << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+    return [size, size] + [px] * (size * size)
+
+if cmd == 'iconwin':  # iconwin TITLE X Y W H SIZE R G B [hints] [release=FILE] [seen=FILE]: a window with a
+    # 64 px-style _NET_WM_ICON image of one colour before its map (an app that sets its icon as it starts); hints
+    # adds WM_NORMAL_HINTS (PSize) as toolkits do; release=FILE holds the map until FILE exists (at most 60 s), like
+    # an app that prepares its window long before it shows it; seen=FILE prints "seen yes" (or "seen no") after the
+    # id: whether FILE existed when the window mapped. Prints its id and stays mapped
     title = sys.argv[2]
     x, y, ww, hh, size = (int(v, 0) for v in sys.argv[3:8])
     r, g, b = (int(v, 0) for v in sys.argv[8:11])
-    px = (0xff << 24) | ((r & 0xff) << 16) | ((g & 0xff) << 8) | (b & 0xff)
+    opts = dict(a.split('=', 1) if '=' in a else (a, '') for a in sys.argv[11:])
     s = d.screen()
     w = root.create_window(x, y, ww, hh, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
                            background_pixel=s.white_pixel)
     w.set_wm_name(title)
     w.set_wm_class(title, title)
-    w.change_property(d.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL, 32,
-                      [size, size] + [px] * (size * size))
+    if 'hints' in opts:
+        normal_hints(w, ww, hh)
+    w.change_property(d.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL, 32, icon_words(size, r, g, b))
+    if 'release' in opts:
+        d.sync()
+        end = time.time() + 60
+        while not os.path.exists(opts['release']) and time.time() < end:
+            time.sleep(0.02)
+    seen = os.path.exists(opts['seen']) if 'seen' in opts else None
     w.map()
     d.sync()
     print('%#x' % w.id, flush=True)
+    if seen is not None:
+        print('seen %s' % ('yes' if seen else 'no'), flush=True)
+    while True:
+        d.next_event()
+if cmd == 'latent':  # latent CLASS SECONDS [hints]: a root window with WM_CLASS (class CLASS) and a _NET_WM_ICON
+    # that is never mapped (and WM_NORMAL_HINTS with hints: prepared, as a top-level an app has not shown yet);
+    # prints its id, and exits after SECONDS (0: when killed), which destroys the window
+    cls, secs = sys.argv[2], float(sys.argv[3])
+    s = d.screen()
+    w = root.create_window(40, 40, 200, 100, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                           background_pixel=s.white_pixel)
+    w.set_wm_name(cls)
+    w.set_wm_class(cls.lower(), cls)
+    if 'hints' in sys.argv[4:]:
+        normal_hints(w, 200, 100)
+    w.change_property(d.intern_atom('_NET_WM_ICON'), Xatom.CARDINAL, 32, icon_words(64, 0x55, 0x66, 0x77))
+    d.sync()
+    print('%#x' % w.id, flush=True)
+    if secs > 0:
+        time.sleep(secs)
+        sys.exit(0)
     while True:
         d.next_event()
 if cmd in ('premap', 'place'):

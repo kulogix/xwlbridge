@@ -20,6 +20,11 @@ impl State {
     /// `x_event`'s PropertyNotify arms, in their order; any other
     /// property is ignored, as it was there.
     pub(super) fn property_notify(&mut self, ev: Event, qh: &QueueHandle<State>) {
+        // V36: an unshown top-level's early-entry decision waits for its
+        // identity and management properties to settle (`early`)
+        if let Event::PropertyNotify(e) = &ev {
+            self.early_property(e.window, e.atom);
+        }
         match ev {
             // E8: a client wrote the root's _NET_DESKTOP_NAMES (as xprop or a
             // pager does): rename the workspaces in GNOME's preference. The
@@ -108,6 +113,8 @@ impl State {
                     if !matched {
                         self.ensure_generated_desktop(e.window, &app_id, &class);
                     }
+                    // a shown window has the app id: an early entry is in use
+                    self.confirm_provisional(&app_id);
                 }
             }
             // A GApplication identity changed: GNOME Shell attributes the

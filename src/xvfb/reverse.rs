@@ -128,6 +128,8 @@ pub(super) mod coreroute;
 mod commithold;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
+// a generated .desktop entry written before its window maps (V36),
+mod early;
 // what clients ask of the window manager (RECORD's facts),
 mod facts;
 // an X client's confining pointer grab on the desktop's pointer,
@@ -1569,6 +1571,8 @@ fn watch_damage(x: &RustConnection, w: Window) -> Result<u32, AnyError> {
     Ok(dmg)
 }
 
+pub use early::withdraw_early_entries;
+
 /// Runs the reverse direction on its own thread (own X and Wayland
 /// connections) for the life of the process; later calls (agent restarts)
 /// do nothing. `report_group` is told the layout the desktop has active
@@ -1736,6 +1740,9 @@ struct Atoms {
     net_startup_id: u32,
     /// `WM_CLIENT_LEADER`: where GTK 3 also writes `_NET_STARTUP_ID`.
     wm_client_leader: u32,
+    /// `_XEMBED_INFO`: an embed client (a tray icon before it is docked) is
+    /// no top-level of its own (V36's early entries).
+    xembed_info: u32,
     /// `_NET_WM_WINDOW_OPACITY`: mutter reads it at manage and on every
     /// change (override-redirect windows too) and applies mutter's 8-bit
     /// value to the window's surface.
@@ -3112,6 +3119,14 @@ struct ActivationTarget {
 /// read again (Electron and Chromium rewrite it for badge counts).
 const GENERATED_ICON_RECHECK: Duration = Duration::from_secs(60);
 
+/// What [`State::ensure_generated_desktop`] did: the outcome, the entry's
+/// path and the contents it has (or would have had) now.
+struct GeneratedWrite {
+    outcome: identity::WriteOutcome,
+    path: PathBuf,
+    contents: String,
+}
+
 /// A generated entry's icon, as the bridge last wrote it.
 struct DesktopIcon {
     /// [`identity::NetWmIcon::hash`] of the pixels, or None when the window
@@ -3227,6 +3242,17 @@ struct State {
     /// App ids to send again at a deadline: GNOME Shell rescans its app
     /// directories asynchronously.
     desktop_resends: Vec<(Window, String, Instant)>,
+    /// V36: unmapped top-levels seen since their CreateNotify, with the
+    /// deadline of their early-entry decision when one is armed (`early`).
+    early_windows: HashMap<Window, Option<Instant>>,
+    /// How long after the last change the early write is decided
+    /// ([`early::EARLY_ENTRY_DELAY`]; a test may hold it off).
+    early_delay: Duration,
+    /// The generated entries written early that no shown window has used yet
+    /// (shared with the exit path, which removes them).
+    provisional: std::sync::Arc<std::sync::Mutex<early::ProvisionalSet>>,
+    /// How many times a generated entry was created or rewritten (tests).
+    generated_writes: usize,
     /// The icon of each generated entry (by the entry's file name stem), as
     /// last read from `_NET_WM_ICON`, and when it was last checked: an icon
     /// is reread at most once a minute.
@@ -3649,6 +3675,7 @@ fn new_state(
         net_wm_user_time: atom(b"_NET_WM_USER_TIME")?,
         net_startup_id: atom(b"_NET_STARTUP_ID")?,
         wm_client_leader: atom(b"WM_CLIENT_LEADER")?,
+        xembed_info: atom(b"_XEMBED_INFO")?,
         net_wm_window_opacity: atom(b"_NET_WM_WINDOW_OPACITY")?,
         net_showing_desktop: atom(b"_NET_SHOWING_DESKTOP")?,
     };
@@ -3766,6 +3793,10 @@ fn new_state(
         desktop_files_dir: None,
         desktop_files_not_ours: HashSet::new(),
         desktop_resends: Vec::new(),
+        early_windows: HashMap::new(),
+        early_delay: early::EARLY_ENTRY_DELAY,
+        provisional: Default::default(),
+        generated_writes: 0,
         desktop_icons: HashMap::new(),
         adopted_damage: HashMap::new(),
         paint_stats: PaintStats::default(),
@@ -3935,6 +3966,18 @@ fn run(
              (dmenu, rofi) gets no desktop keys"
         ),
     }
+    // V36: the early entries a bridge that was killed (or crashed) left are
+    // removed before any window is handled (one small list per bridge; a
+    // running bridge's is left alone), and a clean exit removes this one's
+    if let Some(home) = state.generated_data_home() {
+        let n = identity::sweep_early_lists(&home.join(identity::EARLY_LIST_DIR));
+        if n > 0 {
+            crate::log!(
+                "-showwindows: removed {n} early desktop entry(s) a bridge that stopped without exiting left"
+            );
+        }
+    }
+    early::register(&state.provisional);
     // one background sweep of entries earlier runs wrote: the first window
     // must not wait on the filesystem
     if desktop_files
@@ -4125,6 +4168,7 @@ fn run(
         }
         state.update_settings();
         state.desktop_resends_due();
+        state.early_entries_due();
         // (and armed: an event the ping thread reads for this queue from
         // here on wakes the poll below)
         wake.dispatch_pending(&mut queue, &mut state)?;
@@ -4216,6 +4260,7 @@ fn run(
             .into_iter()
             .chain(state.commit_timeout_ms())
             .chain(state.desktop_resend_timeout_ms())
+            .chain(state.early_entry_timeout_ms())
             .chain(state.pending_lock_timeout_ms())
             .min()
             .unwrap_or(1000);
@@ -5386,9 +5431,16 @@ impl State {
         // no WM_CLASS at all: no app id, as before (GNOME then goes by the pid)
         if !app_id.is_empty() {
             send_app_id(&toplevel, &app_id);
-            if !matched {
+            // An app no entry matches gets its generated entry now. A matched
+            // generated entry is left alone (an earlier run's, or one apps of
+            // one class share: a rewrite would make the shell's app stale and
+            // swap its shown windows), except this client's own early entry,
+            // refreshed for what changed since (rewritten only if it differs).
+            if !matched || self.own_provisional(&app_id, self.client_of(w)) {
                 self.ensure_generated_desktop(w, &app_id, &class);
             }
+            // a shown window has the app id: an early entry is in use now
+            self.confirm_provisional(&app_id);
         }
         let mut parent = None;
         if let Some(p) = self.transient_for(w)
@@ -6915,9 +6967,21 @@ impl State {
                         e.window
                     ),
                 }
+                if !e.override_redirect && self.desktop_files && !self.screen_mode() {
+                    // V36: its identity and management properties may be set
+                    // after the create and before the map: hear them, and
+                    // decide its early entry once they have settled (`early`)
+                    let _ = self.x.change_window_attributes(
+                        e.window,
+                        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
+                            .event_mask(EventMask::PROPERTY_CHANGE),
+                    );
+                    self.early_arm(e.window);
+                }
             }
             Event::MapNotify(e) if e.event == self.root => {
                 self.dismissed.retain(|d| *d != e.window);
+                self.early_mapped(e.window);
                 self.consider(e.window, qh)
             }
             Event::UnmapNotify(e) if e.event == self.root => {
@@ -6945,12 +7009,14 @@ impl State {
                 }
                 self.hide(e.window, qh);
                 self.confine_window_gone(e.window);
+                self.early_gone(e.window);
             }
             Event::ReparentNotify(e) if e.parent != self.root => {
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
                     super::destroy_damage(&self.x, a.object);
                 }
-                self.hide(e.window, qh)
+                self.hide(e.window, qh);
+                self.early_gone(e.window);
             }
             // the X screen itself was resized (xrandr, a VNC client's size):
             // the pointer reaches the new size, and the sync checks the
@@ -8438,24 +8504,26 @@ impl State {
     /// rebuilt and the app id is sent again after 1 s and 3 s, when the shell
     /// has rescanned its application directories. Without the window
     /// extension's `apps-changed` feature it is sent once more after 8 s
-    /// (the measured ~5 s reload plus margin).
-    fn ensure_generated_desktop(&mut self, w: Window, app_id: &str, class: &str) {
+    /// (the measured ~5 s reload plus margin). Returns what was done to the
+    /// file (none when nothing was tried).
+    fn ensure_generated_desktop(
+        &mut self,
+        w: Window,
+        app_id: &str,
+        class: &str,
+    ) -> Option<GeneratedWrite> {
         if !self.desktop_files || self.screen_mode() || w == self.root || app_id.is_empty() {
-            return;
+            return None;
         }
         if app_id == SCREEN_APP_ID {
-            return;
+            return None;
         }
-        let Some(name) = identity::generated_file_name(app_id) else {
-            return;
-        };
+        let name = identity::generated_file_name(app_id)?;
         let Some(dir) = self.generated_applications_dir() else {
             crate::vlog!("-showwindows: no data directory for a desktop entry of {app_id:?}");
-            return;
+            return None;
         };
-        let Some(path) = identity::generated_path(&dir, app_id) else {
-            return;
-        };
+        let path = identity::generated_path(&dir, app_id)?;
         let exec_bin = std::env::current_exe()
             .ok()
             .map(|p| p.to_string_lossy().into_owned())
@@ -8470,8 +8538,10 @@ impl State {
             argv0.as_deref(),
             icon.as_deref(),
         );
-        match identity::write_generated(&path, &contents) {
+        let outcome = identity::write_generated(&path, &contents);
+        match &outcome {
             Ok(identity::WriteOutcome::Created | identity::WriteOutcome::Rewritten) => {
+                self.generated_writes += 1;
                 crate::log!(
                     "-showwindows: wrote {} so {app_id:?} is its own app on the desktop",
                     path.display()
@@ -8503,6 +8573,11 @@ impl State {
                 path.display()
             ),
         }
+        Some(GeneratedWrite {
+            outcome: outcome.ok()?,
+            path,
+            contents,
+        })
     }
 
     /// Sends the app id again after the shell rescanned its application
@@ -8536,6 +8611,10 @@ impl State {
             }
             resend.push((*w, s.app_id.clone()));
         }
+        crate::vlog!(
+            "-showwindows: AppsChanged: the shell reloaded its applications; app ids sent again for {} window(s)",
+            resend.len()
+        );
         for (w, app_id) in resend {
             if let Some(s) = self.windows.get(&w)
                 && s.app_id == app_id
@@ -8599,7 +8678,15 @@ impl State {
                 .as_ref()
                 .is_none_or(identity::DesktopIndex::is_stale)
             {
-                self.desktop_index = Some(identity::DesktopIndex::from_env());
+                self.desktop_index = Some(match &self.desktop_files_dir {
+                    // a test's applications directory is the only one
+                    Some(dir) => identity::DesktopIndex::new(
+                        vec![dir.clone()],
+                        vec!["GNOME".to_owned()],
+                        Vec::new(),
+                    ),
+                    None => identity::DesktopIndex::from_env(),
+                });
             }
             self.desktop_index_checked = Some(now);
         }

@@ -713,6 +713,171 @@ pub fn clean_generated(applications: &Path) -> io::Result<usize> {
     Ok(removed)
 }
 
+/// Where, below the data home, each bridge lists the generated entries it
+/// wrote before a window of their app was shown (V36's early, provisional
+/// entries). It is outside `applications/` on purpose: a change in an
+/// applications directory reaches GNOME's app monitor and queues a reload of
+/// the shell's app cache.
+pub const EARLY_LIST_DIR: &str = "xwlbridge";
+
+/// An early-entry list's file name is this and its owner's pid: one list per
+/// bridge, so two bridges on one desktop never rewrite each other's.
+const EARLY_LIST_PREFIX: &str = "early-entries.";
+
+/// The bridge process that owns an early-entry list: its pid and its start
+/// time (`/proc/<pid>/stat` field 22), so a reused pid is not taken for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EarlyOwner {
+    pub pid: u32,
+    pub start: u64,
+}
+
+impl EarlyOwner {
+    /// This process.
+    pub fn current() -> Option<EarlyOwner> {
+        let pid = std::process::id();
+        Some(EarlyOwner {
+            pid,
+            start: process_start(pid)?,
+        })
+    }
+
+    /// Whether the owner still runs (the same pid with the same start time).
+    pub fn running(&self) -> bool {
+        process_start(self.pid) == Some(self.start)
+    }
+}
+
+/// A process's start time in clock ticks after boot (`/proc/<pid>/stat`
+/// field 22; the command name, field 2, may hold spaces and parentheses, so
+/// the fields are counted after its last `)`).
+pub fn process_start(pid: u32) -> Option<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// The early-entry list of `owner` in `dir` (`<data home>/xwlbridge`).
+pub fn early_list_path(dir: &Path, owner: EarlyOwner) -> PathBuf {
+    dir.join(format!("{EARLY_LIST_PREFIX}{}", owner.pid))
+}
+
+/// A 64-bit FNV-1a hash of an entry's contents. The list records it, so an
+/// entry is removed only while it is still exactly what this bridge wrote.
+pub fn entry_hash(contents: &str) -> u64 {
+    contents.bytes().fold(0xcbf2_9ce4_8422_2325, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
+/// Writes `owner`'s list: an `owner PID START` line, then one `HASH PATH`
+/// line per entry (the hash in hex), replaced atomically. With no entries the
+/// list is removed.
+pub fn write_early_list(
+    path: &Path,
+    owner: EarlyOwner,
+    entries: &[(u64, &Path)],
+) -> io::Result<()> {
+    if entries.is_empty() {
+        return match fs::remove_file(path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        };
+    }
+    let mut text = format!("owner {} {}\n", owner.pid, owner.start);
+    for (hash, entry) in entries {
+        let entry = entry.to_string_lossy();
+        if entry.contains('\n') {
+            continue;
+        }
+        text.push_str(&format!("{hash:016x} {entry}\n"));
+    }
+    write_atomic(path, text.as_bytes())
+}
+
+/// A list's owner and entries (lines that do not parse are passed over).
+fn read_early_list(path: &Path) -> Option<(EarlyOwner, Vec<(u64, PathBuf)>)> {
+    let text = fs::read_to_string(path).ok()?;
+    let mut lines = text.lines();
+    let mut head = lines.next()?.split(' ');
+    if head.next()? != "owner" {
+        return None;
+    }
+    let owner = EarlyOwner {
+        pid: head.next()?.parse().ok()?,
+        start: head.next()?.parse().ok()?,
+    };
+    let entries = lines
+        .filter_map(|line| {
+            let (hash, entry) = line.split_once(' ')?;
+            Some((u64::from_str_radix(hash, 16).ok()?, PathBuf::from(entry)))
+        })
+        .collect();
+    Some((owner, entries))
+}
+
+/// Removes the generated entry at `path`, and its icon PNG, when it is an
+/// `xwlbridge-*.desktop` file that still carries the generated marker and
+/// whose contents still hash to `hash` (an entry rewritten since, by this
+/// bridge or another one, is in use and stays). Whether it was removed.
+pub fn remove_early_entry(path: &Path, hash: u64) -> bool {
+    let named = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("xwlbridge-") && n.ends_with(".desktop"));
+    if !named || !path.is_absolute() {
+        return false;
+    }
+    let Ok(contents) = fs::read(path) else {
+        return false;
+    };
+    let contents = String::from_utf8_lossy(&contents);
+    if !is_generated(&contents) || entry_hash(&contents) != hash {
+        return false;
+    }
+    if fs::remove_file(path).is_err() {
+        return false;
+    }
+    if let Some(icon) = generated_icon(&contents) {
+        remove_icon(&icon);
+    }
+    true
+}
+
+/// At a bridge's start, before it handles any window: removes the early-entry
+/// lists in `dir` whose owner no longer runs (killed, or crashed), and the
+/// entries they name ([`remove_early_entry`]). A running bridge's list is
+/// left alone. Returns how many entries were removed.
+pub fn sweep_early_lists(dir: &Path) -> usize {
+    let Ok(lists) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0;
+    for list in lists.flatten() {
+        let named = list
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(EARLY_LIST_PREFIX));
+        if !named || !list.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let path = list.path();
+        match read_early_list(&path) {
+            Some((owner, _)) if owner.running() => continue,
+            Some((_, entries)) => {
+                for (hash, entry) in entries {
+                    if remove_early_entry(&entry, hash) {
+                        removed += 1;
+                    }
+                }
+            }
+            None => {}
+        }
+        let _ = fs::remove_file(&path);
+    }
+    removed
+}
+
 /// The program [`generated_entry`] wrote into the entry's `Exec`, if it is one
 /// of its forms.
 fn generated_exec(contents: &str) -> GeneratedExec {
@@ -1749,5 +1914,72 @@ mod tests {
         assert!(!png.exists(), "the generated entry's PNG goes too");
         assert!(foreign.exists(), "another bridge PNG is not touched");
         assert!(other.exists(), "another app's PNG is not touched");
+    }
+
+    #[test]
+    fn the_start_sweep_removes_a_stopped_bridges_early_entries_only() {
+        // V36 T8: a list naming entries, whose owner no longer runs: the start
+        // removes the entries still as written (and their PNGs) and the list;
+        // an entry rewritten since, a generated entry on no list, and a
+        // running bridge's list and entries stay. A list of this pid with
+        // another start time is a stopped bridge's (a reused pid).
+        let tmp = TempDir::new();
+        let apps = tmp.applications("applications");
+        let lists = tmp.path.join(EARLY_LIST_DIR);
+        let png = tmp
+            .path
+            .join("icons/hicolor/64x64/apps/xwlbridge-Dead-0011223344556677.png");
+        fs::create_dir_all(png.parent().unwrap()).unwrap();
+        fs::write(&png, b"png").unwrap();
+        let entry = |name: &str, icon: Option<&Path>| {
+            let path = apps.join(format!("xwlbridge-{name}.desktop"));
+            let contents = generated_entry(name, name, "/opt/xwlbridge", Some("/bin/sh"), icon);
+            fs::write(&path, &contents).unwrap();
+            (path, contents)
+        };
+        let (dead, dead_c) = entry("Dead", Some(&png));
+        let (changed, _) = entry("Changed", None);
+        let (live, live_c) = entry("Live", None);
+        let (other, _) = entry("Other", None);
+        let me = EarlyOwner::current().unwrap();
+        let stopped = EarlyOwner {
+            pid: 0x7fff_fff0,
+            start: 1,
+        };
+        assert!(!stopped.running());
+        assert!(me.running());
+        let stopped_list = early_list_path(&lists, stopped);
+        write_early_list(
+            &stopped_list,
+            stopped,
+            &[
+                (entry_hash(&dead_c), dead.as_path()),
+                (entry_hash("what was written then"), changed.as_path()),
+            ],
+        )
+        .unwrap();
+        let live_list = early_list_path(&lists, me);
+        write_early_list(&live_list, me, &[(entry_hash(&live_c), live.as_path())]).unwrap();
+
+        assert_eq!(sweep_early_lists(&lists), 1);
+        assert!(!dead.exists(), "a stopped bridge's early entry goes");
+        assert!(!png.exists(), "with its PNG");
+        assert!(!stopped_list.exists(), "and its list");
+        assert!(changed.exists(), "an entry rewritten since stays");
+        assert!(other.exists(), "an entry on no list stays");
+        assert!(live.exists(), "a running bridge's entry stays");
+        assert!(live_list.exists(), "and its list");
+
+        let reused = EarlyOwner {
+            pid: me.pid,
+            start: me.start + 1,
+        };
+        write_early_list(&live_list, reused, &[(entry_hash(&live_c), live.as_path())]).unwrap();
+        assert_eq!(sweep_early_lists(&lists), 1);
+        assert!(!live.exists());
+        assert!(!live_list.exists());
+        // an empty list is no file
+        write_early_list(&live_list, me, &[]).unwrap();
+        assert!(!live_list.exists());
     }
 }

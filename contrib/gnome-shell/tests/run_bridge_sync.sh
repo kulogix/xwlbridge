@@ -20,7 +20,10 @@
 # a hidden window whose X content keeps changing (xdg-shell v6 `suspended`: the damage is held, no frames go out, and
 # the first frame after the restore is current) and a shown menu popup moved by its client (xdg-shell v3
 # xdg_popup.reposition: moved in place, no new popup),
-# and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
+# generated entries (A8b/A10: an unmatched app's own app and icon; V36: a prepared window's entry written before its
+# map, so it is in its app from its first frame once the shell loaded the entry, one write per app start, an
+# early entry of a never-mapped window removed with its client and at the bridge's clean exit, which is this mode's
+# last check), and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
 # :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
 # again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
 # covered), and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
@@ -94,6 +97,18 @@ const row = w => { const r = w.get_frame_rect();
         type: typeof w.get_window_type === 'function' ? w.get_window_type() : -1}); };
 export default class Probe extends Extension {
     enable() {
+        // apps.log: each GAppInfoMonitor 'changed' and Shell.AppSystem 'installed-changed' (V36: the shell loads a
+        // new .desktop file only when its app cache's 5 s debounce, restarted by each change, runs out), with the
+        // wall clock in microseconds
+        this._apps = [];
+        const appsLine = what => {
+            this._apps.push(GLib.get_real_time() + ' ' + what);
+            GLib.file_set_contents('$OUT/apps.log', this._apps.join('\n') + '\n');
+        };
+        this._monitor = Gio.AppInfoMonitor.get();
+        this._monitorId = this._monitor.connect('changed', () => appsLine('changed'));
+        this._installedId = Shell.AppSystem.get_default().connect('installed-changed',
+            () => appsLine('installed-changed'));
         // first.jsonl: each window as the desktop first shows it (its 'shown': the first frame on the desktop)
         this._first = [];
         this._created = global.display.connect('window-created', (_d, w) => {
@@ -121,6 +136,12 @@ export default class Probe extends Extension {
                         });
                         return GLib.SOURCE_CONTINUE;
                     }
+                    if (verb === 'lookup') {
+                        // lookup ID: whether Shell.AppSystem knows the desktop id ID now (its cache loaded it)
+                        GLib.file_set_contents('$OUT/lookup.' + title,
+                            Shell.AppSystem.get_default().lookup_app(title) ? 'yes' : 'no');
+                        return GLib.SOURCE_CONTINUE;
+                    }
                     const w = wins.find(w => w.get_title() === title);
                     if (w && verb === 'move') w.move_frame(true, +a, +b);
                     if (w && verb === 'raise') w.activate(global.get_current_time());
@@ -143,7 +164,11 @@ export default class Probe extends Extension {
             return GLib.SOURCE_CONTINUE;
         });
     }
-    disable() { GLib.source_remove(this._id); global.display.disconnect(this._created); }
+    disable() {
+        GLib.source_remove(this._id); global.display.disconnect(this._created);
+        this._monitor.disconnect(this._monitorId);
+        Shell.AppSystem.get_default().disconnect(this._installedId);
+    }
 }
 J
 # gnome-shell needs a system bus; an empty private one will do
@@ -186,7 +211,7 @@ if [ "$MODE" = nofit ] || [ "$MODE" = state ]; then
 fi
 # shellcheck disable=SC2086 # BRIDGE_ARGS is a word list
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows "${DECOR[@]}" -nowrap $BRIDGE_ARGS \
-  >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
+  >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
 # nofit: the second monitor is plugged in; Xvfb's screen cannot grow to the new layout
 [ "$MODE" = nofit ] && { env -u WAYLAND_DISPLAY python3 "$HERE/monitors.py" 2 >>"$OUT/run_monitors.log" 2>&1; sleep 2; }
@@ -198,6 +223,15 @@ order() { X order "$OUT/desk.jsonl" xlogo xeyes; }
 # a command for the probe, whole (renamed into place: written in place, the probe could read the file between its
 # creation and the write, take it as empty and remove it, and the command was lost)
 cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 1; }
+# lookup ID: yes when the shell's Shell.AppSystem knows the desktop id ID now, no when not, none when the probe never
+# answered (5 s)
+lookup() { rm -f "$OUT/lookup.$1"; echo "lookup $1" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"
+  for i in $(seq 50); do [ -s "$OUT/lookup.$1" ] && break; sleep 0.1; done; cat "$OUT/lookup.$1" 2>/dev/null || echo none; }
+# appsince T0: the probe's GAppInfoMonitor 'changed' / 'installed-changed' events after T0 (date +%s%N), as +MS
+appsince() { awk -v t0="$1" '{ ms = ($1 * 1000 - t0) / 1000000; if (ms >= 0) printf "%s+%d ", ($2 == "changed" ? "changed" : "installed"), ms }' \
+  "$OUT/apps.log" 2>/dev/null; }
+# wrote ID: how many times the bridge wrote (created or rewrote) the generated entry xwlbridge-ID.desktop
+wrote() { grep -cF "/xwlbridge-$1.desktop so " "$OUT/bridge.log"; }
 PASS=0 FAIL=0 SKIPPED=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 skipcheck() { SKIPPED=$((SKIPPED+1)); echo "skipped: $1"; }
@@ -788,6 +822,68 @@ print(icon.to_string() if icon else "")
 ' "$IE")
   check "... and GLib reports that icon for the generated entry" "$ICONINFO" "$ICON"
   check "... and the shell's app for the window reports the same icon" "$APPICON" "$ICON"
+  echo "A8b (M3): load $(cut -d' ' -f1-3 /proc/loadavg); the shell's app monitor since the probe started: $(appsince $T0)"
+  # V36: a fresh app that prepares its top-level (WM_CLASS, WM_NORMAL_HINTS and its icon) well before it shows it is
+  # in its generated app from its first frame: the bridge writes the entry 250 ms after the window's properties
+  # settle, before the map. The probe holds its map until the harness creates its release file, which it does once
+  # the shell knows the entry (lookup_app after an AppsChanged; the 5 s debounce in gnome-shell's app cache, however
+  # long the host's load makes it, is not the bridge's), so the check does not depend on the host's load.
+  TE=$HOME/.local/share/applications/xwlbridge-timingprobe.desktop
+  X iconwin timingprobe 620 460 200 100 64 0x22 0x44 0x66 hints release="$OUT/timingprobe.go" seen="$TE" \
+    >"$OUT/timingprobe.id" 2>&1 & PIDS="$PIDS $!"
+  for i in $(seq 200); do [ -f "$TE" ] && break; sleep 0.05; done
+  TAPPEAR=$(date +%s%N); A0=$(grep -c "AppsChanged: the shell reloaded" "$OUT/bridge.log")
+  KNOWN=no TAC=0
+  if [ -f "$TE" ]; then
+    for i in $(seq 600); do
+      A=$(grep -c "AppsChanged: the shell reloaded" "$OUT/bridge.log")
+      if [ "$A" -gt "$A0" ]; then
+        A0=$A; TAC=$(date +%s%N); LK=$(lookup xwlbridge-timingprobe.desktop)
+        [ "$LK" = yes ] && { KNOWN=yes; break; }
+        # (no answer from the probe: the first AppsChanged 5 s or more after the entry appeared)
+        [ "$LK" = none ] && [ $(( (TAC - TAPPEAR) / 1000000 )) -ge 5000 ] && { KNOWN=fallback; break; }
+      fi
+      sleep 0.1
+    done
+  fi
+  echo "V36: the early entry was in the shell after $(( (TAC - TAPPEAR) / 1000000 )) ms (the AppsChanged with lookup_app non-null: $KNOWN; app monitor: $(appsince $TAPPEAR))"
+  check "the shell loaded the early entry of a prepared, unshown window (lookup_app after an AppsChanged, 60 s cap)" \
+    "$([ -f "$TE" ] && [ "$KNOWN" != no ] && echo yes)" yes
+  touch "$OUT/timingprobe.go"
+  for i in $(seq 300); do grep -q '"title":"timingprobe"' "$OUT/first.jsonl" 2>/dev/null && break; sleep 0.1; done
+  TFIRST=$(first timingprobe app)
+  echo "V36: first-frame app of a fresh app that prepared its window before showing it: ${TFIRST:-none}"
+  check "a fresh app's prepared window has its generated app at its first frame (${TFIRST:-none})" \
+    "$TFIRST" xwlbridge-timingprobe.desktop
+  check "... its entry was there before the window mapped (the probe looked at its map)" \
+    "$(grep -o 'seen .*' "$OUT/timingprobe.id")" "seen yes"
+  # one write per app start (the bridge's log of each create or rewrite): the early one for timingprobe, the map's
+  # for the others; the GTK 3 probe's leader (instance only, InputOnly, never mapped) writes nothing, so its window
+  # keeps the app id of its class, as on the parent
+  check "generated entries written once each: timingprobe, iconprobe, the GTK 3 probe" \
+    "$(wrote timingprobe) $(wrote iconprobe) $(wrote Gtk3_state_probe.py)" "1 1 1"
+  check "... and none for the GTK 3 leader's instance-only identity" \
+    "$(wrote gtk3_state_probe.py) $([ -e "$HOME/.local/share/applications/xwlbridge-gtk3_state_probe.py.desktop" ] && echo exists || echo absent)" \
+    "0 absent"
+  check "the GTK 3 probe's window is in the app of its WM_CLASS class" "$(desk gtkprobe app)" \
+    xwlbridge-Gtk3_state_probe.py.desktop
+  # a prepared top-level that never maps gets an (invisible) early entry, removed with its PNG when its client exits;
+  # a window without WM_NORMAL_HINTS and _NET_WM_WINDOW_TYPE (a helper window) gets none
+  LE=$HOME/.local/share/applications/xwlbridge-Latentprobe.desktop
+  X latent Latentprobe 6 hints >"$OUT/latent.id" 2>&1 & LP=$!
+  for i in $(seq 100); do [ -s "$OUT/latent.id" ] && break; sleep 0.05; done
+  for i in $(seq 40); do [ -f "$LE" ] && break; sleep 0.05; done
+  LPNG=$(sed -n 's/^Icon=//p' "$LE" 2>/dev/null | head -1)
+  check "a prepared top-level that never maps gets its early entry within 2 s, with an icon" \
+    "$([ -f "$LE" ] && [ -f "$LPNG" ] && echo yes)" yes
+  wait $LP
+  for i in $(seq 40); do [ ! -e "$LE" ] && break; sleep 0.05; done
+  check "... gone within 2 s after its client exits, with its PNG" \
+    "$([ ! -e "$LE" ] && [ -n "$LPNG" ] && [ ! -e "$LPNG" ] && echo yes)" yes
+  X latent Latentbare 3 >"$OUT/latentbare.id" 2>&1; sleep 0.5
+  check "a never-mapped window without hints or a window type gets no entry" \
+    "$(wrote Latentbare) $([ -e "$HOME/.local/share/applications/xwlbridge-Latentbare.desktop" ] && echo exists || echo absent)" \
+    "0 absent"
   # E11: _NET_WM_WINDOW_OPACITY shows on the desktop as on GNOME's own Xwayland (mutter's 8-bit value)
   X setopacity $L $((0x7fffffff)); sleep 1
   check "xlogo's _NET_WM_WINDOW_OPACITY 0x7fffffff: the desktop shows it at 127" "$(desk xlogo opacity)" 127
@@ -908,6 +1004,17 @@ print(icon.to_string() if icon else "")
     check "a drag from 3 px outside the bridge window's visible frame starts a resize (V5m)" "$(margin xlogo)" "-40,40"
     check "... as a drag from 3 px outside a native GTK 4 window does at the same distance" "$(margin ctgtk)" "-40,40"
   fi
+  # V36: the bridge's clean exit removes the early entries no window was shown for (a killed bridge's go at its
+  # next start). The last check of this mode: it stops the bridge.
+  SE=$HOME/.local/share/applications/xwlbridge-Latentstop.desktop
+  X latent Latentstop 0 hints >"$OUT/latentstop.id" 2>&1 & PIDS="$PIDS $!"
+  for i in $(seq 100); do [ -f "$SE" ] && break; sleep 0.05; done
+  SPNG=$(sed -n 's/^Icon=//p' "$SE" 2>/dev/null | head -1)
+  SLIST=$(ls "$HOME/.local/share/xwlbridge/"early-entries.* 2>/dev/null | head -1)
+  kill -TERM $BPID; for i in $(seq 150); do kill -0 $BPID 2>/dev/null || break; sleep 0.1; done
+  check "the bridge's clean exit removes an early entry no window was shown for, its PNG and its list" \
+    "$([ -n "$SLIST" ] && [ -n "$SPNG" ] && [ ! -e "$SE" ] && [ ! -e "$SPNG" ] && [ ! -e "$SLIST" ] && echo yes)" yes
+  check "... and keeps the entries that shown windows used" "$([ -f "$TE" ] && [ -f "$IE" ] && echo yes)" yes
 elif [ "$MODE" = nofit ]; then
   # the X screen (Xvfb, 1280x720) does not hold the two monitors: no geometry sync (positions keep the 0.1.2
   # behaviour), but window state needs no coordinates and still follows the desktop both ways

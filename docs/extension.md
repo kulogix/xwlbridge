@@ -371,6 +371,87 @@ a key reaches the focused one, and a drag from 3 px outside either frame starts 
 `src/xvfb/selfdrag.rs` checks the bridge's own held-drag rule against a simulation of the compositor.
 
 
+### Generated application entries
+
+An X app that no installed `.desktop` entry matches gets a hidden entry the bridge writes
+([no-split.md](no-split.md)). Until GNOME Shell has loaded it, the app's window is a window-backed app (the
+generic icon, its own Alt+Tab group), as on GNOME's own Xwayland, where an X app with no entry stays one for good;
+once the entry is loaded the window moves to its generated app (its own icon): a regroup GNOME's own Xwayland does
+not have.
+
+Measured in the headless GNOME Shell 50.1 with a probe extension, the entry written at the window's map (5 runs
+each, idle and with a `cargo build` in parallel; before the early write described below):
+
+| stage | idle, p50 / p95 | `cargo build` in parallel, p50 / p95 |
+|---|---|---|
+| (a) the bridge writes the file -> (b) `Gio.AppInfoMonitor` `changed` | same main-loop turn (6 ms) | same |
+| (b) -> (c) `Shell.AppSystem` `installed-changed`, `lookup_app(id)` non-null | 5.12 s / 5.54 s | 5.10 s / 5.32 s |
+| (c) -> (d) `Shell.WindowTracker` gives the window its app | 4.4 ms / 5.5 ms | 4.4 ms / 18.0 ms |
+| the window's map -> (d) | 5.13 s / 5.54 s | 5.11 s / 5.35 s |
+| the app at the window's first frame | window-backed, 5 of 5 | window-backed, 5 of 5 |
+
+The 5 s is gnome-shell's own: `ShellAppCache` (`src/shell-app-cache.c`, gnome-shell 50.1) debounces
+`GAppInfoMonitor` `changed` with `DEFAULT_TIMEOUT_SECONDS` 5: `shell_app_cache_queue_update` removes the queued
+source and adds a new `g_timeout_add_seconds_once (5, ...)` on every change (whole-second ticks, hence p50 5.1 s
+and p95 5.5 s), then `g_app_info_get_all ()` runs in a GTask thread and `installed_changed`
+(`src/shell-app-system.c`) rebuilds the `StartupWMClass` table and emits `installed-changed`. Every lookup
+(`shell_app_system_lookup_app` -> `shell_app_cache_get_info`) reads that cache, so no public API makes the shell
+know a file earlier: `Shell.AppSystem` has no reload method, and calling `get_installed()` or making a
+`Gio.DesktopAppInfo` from the file in an extension changed nothing (measured).
+
+What a later write costs (5 runs each, two top-level entries written into `~/.local/share/applications` 2 s
+apart, host load 75-95): `GAppInfoMonitor` reported one `changed`, for the first file only, and the shell's
+`installed-changed` came 5.52-5.68 s after the first write (p50 5.59 s) with both entries loaded, as for a single
+write (5.51-5.66 s, p50 5.59 s). A second file written 4.5 s after the first was loaded by the same reload as well
+(3 of 3). Only a file written after the reload (7 s after the first) fired a `changed` of its own, and was loaded
+4.87-5.41 s after its own write (3 of 3). So a write while a reload is pending neither restarts the shell's wait nor
+costs a reload of its own: it is picked up by the reload already queued. (GLib's source is not on disk here; this
+is the measured behaviour, consistent with GLib's desktop-file directory dropping its monitor at its first change
+until the rescan.)
+
+Under host load the state suite's check that a window mapped after the shell started is in its generated app within
+10 s took 22-24 s several times at load averages 55-90, with and without the early write (that check's window maps
+at once, so the early write cannot change it). In four later state runs, at load averages 76-89, with the suite's
+probe logging every `GAppInfoMonitor` `changed` and `installed-changed`, it took 7.5-8.1 s: the window's entry fired
+one `changed` and `installed-changed` followed 4.85-5.42 s later, and each of the 76 `installed-changed` of those
+runs (19 per run) came 4.77-5.74 s after the last `changed` before it. The 22-24 s tail did not come back in those
+four attempts, so whether it was a restarted wait or a starved timer or worker is still open; the state suite now
+prints the shell's `changed`/`installed-changed` times next to that check's result, so a slow run shows which.
+
+The bridge also writes the entry before the window maps, when it can tell the window is a top-level being prepared
+for its show: 0.25 s after the last change of an unmapped, InputOutput, not override-redirect root child's
+`WM_CLASS` (with a non-empty class), `WM_NORMAL_HINTS`, `_NET_WM_WINDOW_TYPE`, `WM_CLIENT_LEADER`, `WM_HINTS` or
+`_NET_WM_ICON`, when it has `WM_NORMAL_HINTS` or `_NET_WM_WINDOW_TYPE` (ICCCM 4.1.2.3: prepared for management), is
+no leader (no other window of its client names it as `WM_CLIENT_LEADER` or `window_group` by the deadline, and it is
+not its own leader without a window type, as every Xt, Xaw and Motif top-level is; GDK's own leader is InputOnly or
+override-redirect), is no embed client (`_XEMBED_INFO`), and no entry matches it yet. A map before the deadline
+cancels it and the map writes as before. Such an entry is provisional until a window with its app id is shown: it is
+removed when its window is destroyed or reparented away (unless another prepared window of the client has the same
+app id), when its window's `WM_CLASS` names another app, and when the bridge exits; each bridge lists its
+provisional entries in `~/.local/share/xwlbridge/early-entries.<pid>` (outside `applications/`, where a change would
+reach the shell's app monitor), and a bridge's start removes those of a bridge that no longer runs. A matched
+generated entry (an earlier run's, or one several apps share) is no longer rewritten at a map. The early write
+changes the first frame only when it lands at least about 6 s (the debounce on whole-second ticks plus the worker)
+before the map: every toolkit window measured maps 0.2-14 ms after its `WM_CLASS` (GTK 3, GTK 4, Xt, Xaw,
+python-xlib), so a normal app start keeps the map path and its regroup ~5 s after the map; an app that prepares its
+window seconds before it shows it (Electron's `show: false`, a frame packed long before `setVisible`, a slow start)
+is in its own app from its first frame. That does not reach Xt, Xaw or Motif apps (their top-level is its own leader
+with no window type, so they keep the map path), and whether it reaches Qt apps is not measured yet.
+
+With the early write, measured with a release build in the same headless shell (5 runs each; the host was at load
+averages 64-86 throughout, so no idle run was possible and no `cargo build` was added):
+
+| window | first frame -> `Shell.WindowTracker` gives it its generated app | app at the first frame |
+|---|---|---|
+| a prepared top-level mapped at once (a normal app start: the map path) | 4.95-5.85 s, p50 5.77 s, p95 5.85 s | its own app in 0 of 5 |
+| the same window mapped 7 s after its properties (the early write) | 0 | its own app in 5 of 5 (its entry was on disk at its map, 5 of 5) |
+
+One write per window in all 10 runs. Before its entry is loaded a window is not always window-backed: every shown
+window is a Wayland window of the bridge's process, so gnome-shell's tracker (`get_app_for_window`,
+`src/shell-window-tracker.c`) finds no app by `WM_CLASS` and falls back to `get_app_from_window_pid`, which gives it
+the app of another window the bridge shows, if there is one (4 of the 5 normal runs started in the previous run's
+app); on GNOME's own Xwayland the X client's own pid finds no app and the window is window-backed.
+
 ### Initial bounds and `clamp-work-area`
 
 mutter's `xdg_toplevel.configure_bounds` (xdg-shell v4) is the largest window

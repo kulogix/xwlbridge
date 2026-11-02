@@ -723,6 +723,9 @@ const XVNC_SOCKET: &str = "rfb.sock";
 /// Stops the X server [`start`] started, if it still runs, and waits for it.
 pub fn stop() {
     STOPPING.store(true, Ordering::SeqCst);
+    // V36: the generated entries written for windows that were never shown
+    // go with the bridge (a killed bridge's at its next start)
+    reverse::withdraw_early_entries();
     let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
     drop(engine);
 }

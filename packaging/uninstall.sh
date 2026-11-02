@@ -124,6 +124,14 @@ for f in "$DESKTOP_ROOT"/xwlbridge-*.desktop "$DESKTOP_OLD"/*.desktop; do
 done
 [ -d "$DESKTOP_OLD" ] && [ ! -L "$DESKTOP_OLD" ] && rmdir -- "$DESKTOP_OLD" 2>/dev/null
 say "removed $DESKTOP_N generated desktop entry(s)"
+# the lists of entries a bridge wrote before any window of their app was shown (one per bridge, outside
+# applications/; the entries themselves went above), left by a bridge that was killed
+EARLY_DIR=${XDG_DATA_HOME:-$HOME/.local/share}/xwlbridge
+if [ -d "$EARLY_DIR" ] && [ ! -L "$EARLY_DIR" ]; then
+  for f in "$EARLY_DIR"/early-entries.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && rm -f -- "$f"
+  done
+fi
 
 # 3. files from the manifest (settings unless --keep-config)
 mapfile -t FILES < <(sed -n 's/^file //p' "$MANIFEST")
