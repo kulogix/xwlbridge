@@ -101,6 +101,8 @@ impl State {
     pub(super) fn desktop_repeat(&mut self, rate: i32, delay: i32) {
         let repeat = Repeat::new(rate, delay);
         self.repeat = Some(repeat);
+        // and onto the core keyboard while it is the route for another client's grab of it (`coreroute`)
+        self.core_route.desktop_repeat(repeat);
         crate::vlog!(
             "-showwindows: the desktop's key repeat is {} (delay {} ms, interval {} ms)",
             if repeat.enabled { "on" } else { "off" },

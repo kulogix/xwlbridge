@@ -278,6 +278,10 @@ pub(super) fn read_wm_class(x: &RustConnection, w: Window) -> WmClass {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct KeyboardGrab {
     pub client: u32,
+    /// The master keyboard it holds: GrabKeyboard's is the one paired with the
+    /// client's ClientPointer (the core keyboard unless the client was given
+    /// the reverse master), XIGrabDevice's the one it names.
+    pub device: u16,
     /// The grab window the request named.
     pub window: Window,
     /// The X request time (RECORD's FromClientTime).
@@ -357,6 +361,11 @@ impl KeyboardGrabs {
     fn is_empty(&self) -> bool {
         self.grabs.is_empty()
     }
+
+    /// Whether some client holds master keyboard `device` grabbed.
+    pub fn holds(&self, device: u16) -> bool {
+        self.grabs.values().any(|g| g.device == device)
+    }
 }
 
 impl State {
@@ -364,10 +373,23 @@ impl State {
     /// grab that succeeded starts (or replaces) the client's, an ungrab or
     /// the client's end stops it (`grabpolicy`, `wmfacts`).
     pub(super) fn keyboard_grab_fact(&mut self, f: &Fact) {
+        // whatever its status: the core keyboard's route asks the X server
+        // itself (`coreroute`)
+        if matches!(
+            f.what,
+            What::GrabKeyboard { .. }
+                | What::XiGrabDevice { .. }
+                | What::UngrabKeyboard { .. }
+                | What::XiUngrabDevice { .. }
+                | What::ClientGone
+        ) {
+            self.core_route.changed();
+        }
         match &f.what {
             What::GrabKeyboard { window, status, .. } => {
                 if *status == 0 {
-                    self.keyboard_grab_started(f.client, *window, f.time);
+                    let device = self.core_grab_keyboard(f.client, *window);
+                    self.keyboard_grab_started(f.client, device, *window, f.time);
                 }
             }
             What::XiGrabDevice {
@@ -377,7 +399,7 @@ impl State {
                 ..
             } => {
                 if *status == 0 && self.master_keyboard(*deviceid) {
-                    self.keyboard_grab_started(f.client, *window, f.time);
+                    self.keyboard_grab_started(f.client, *deviceid, *window, f.time);
                 }
             }
             What::UngrabKeyboard { .. } => {
@@ -422,9 +444,34 @@ impl State {
             .is_some_and(|m| m.contains(&deviceid))
     }
 
-    fn keyboard_grab_started(&mut self, client: u32, window: Window, time: u32) {
+    /// The master keyboard `client`'s core GrabKeyboard on `window` took: the
+    /// one paired with its ClientPointer (`PickKeyboard`). The X server says
+    /// which that is for any resource of the client (XIGetClientPointer): the
+    /// grab window if it is the client's, else a window of the client's this
+    /// thread knows. A client with none of those created no top-level that is
+    /// not override-redirect, so it has the core pointer (`adopt_at_create`).
+    fn core_grab_keyboard(&self, client: u32, window: Window) -> u16 {
+        let owned = |w: &Window| self.client_of(*w) == client;
+        let known = std::iter::once(window)
+            .filter(owned)
+            .chain(self.windows.keys().copied().filter(owned))
+            .chain(self.adopted_damage.keys().copied().filter(owned));
+        for w in known {
+            if let Ok(Ok(r)) = self.x.xinput_xi_get_client_pointer(w).map(|c| c.reply()) {
+                return if r.set && r.deviceid == self.devs.pointer {
+                    self.devs.keyboard
+                } else {
+                    super::coreroute::CORE_KEYBOARD
+                };
+            }
+        }
+        super::coreroute::CORE_KEYBOARD
+    }
+
+    fn keyboard_grab_started(&mut self, client: u32, device: u16, window: Window, time: u32) {
         let old = self.keyboard_grabs.start(KeyboardGrab {
             client,
+            device,
             window,
             time,
             target: None,
@@ -437,12 +484,18 @@ impl State {
                 "a new keyboard grab of the client replaced it",
             );
         }
-        // X has one active keyboard grab: a successful grab ends any other
-        // client's we still held (its ungrab fact may be lost)
+        // X has one active grab of a keyboard: a successful grab ends any other
+        // client's of the same master keyboard we still held (its ungrab fact
+        // may be lost); the core keyboard and the reverse one each have theirs
         let others: Vec<u32> = self
             .keyboard_grabs
             .clients()
             .filter(|c| *c != client)
+            .filter(|c| {
+                self.keyboard_grabs
+                    .get(*c)
+                    .is_some_and(|g| g.device == device)
+            })
             .collect();
         for c in others {
             if let Some(g) = self.keyboard_grabs.end(c) {
@@ -474,6 +527,7 @@ impl State {
     /// the toplevel its inhibitor is on): X ends a grab when its window
     /// becomes unviewable.
     pub(super) fn keyboard_grab_window_gone(&mut self, w: Window) {
+        self.core_route.changed();
         for g in self.keyboard_grabs.window_gone(w) {
             self.destroy_grab_inhibitor(g.target, g.time, "its window went away");
         }
@@ -482,6 +536,7 @@ impl State {
     /// RECORD stopped (or started afresh): what it saw before is unknown, so
     /// no grab of that time is inhibited any more.
     pub(super) fn keyboard_grabs_clear(&mut self, reason: &str) {
+        self.core_route.changed();
         for g in self.keyboard_grabs.clear() {
             self.destroy_grab_inhibitor(g.target, g.time, reason);
         }
@@ -1117,6 +1172,7 @@ mod tests {
         let mut g = KeyboardGrabs::default();
         let first = KeyboardGrab {
             client: 1,
+            device: 3,
             window: 0x10,
             time: 7,
             target: None,
@@ -1145,6 +1201,7 @@ mod tests {
         g.start(first.clone());
         g.start(KeyboardGrab {
             client: 2,
+            device: 3,
             window: 0x30,
             time: 8,
             target: None,

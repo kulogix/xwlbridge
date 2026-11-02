@@ -114,7 +114,7 @@ use super::tray::tokens as tray_tokens;
 use super::winsync::{self, Due, Rect, Request};
 use super::wmstate;
 use super::{AnyError, Auth};
-use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
+use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, MOTION_NOTIFY};
 use crate::util::wire;
 
 // Parts of this module that most changes touch, in files of their own:
@@ -122,6 +122,8 @@ use crate::util::wire;
 mod clientmsg;
 // when a shown toplevel acks the compositor's configure,
 mod configack;
+// the desktop's keys for an X client's grab of the core keyboard (dmenu, rofi),
+pub(super) mod coreroute;
 // when a shown window's content may commit after a configure,
 mod commithold;
 // X cursor images as the desktop's cursor at S,
@@ -3262,7 +3264,10 @@ struct State {
     last_pos: Option<(i16, i16)>,
     lock: Option<Lock>,
     cursor: Option<CursorImage>,
-    keys_down: Vec<u8>,
+    /// The desktop's keys held down, each with the keyboard its press went to (`coreroute`).
+    keys_held: coreroute::Held,
+    /// The core keyboard as the route for another client's grab of it (`coreroute`).
+    core_route: coreroute::CoreRoute,
     buttons_down: Vec<u8>,
     /// Released buffers to repaint into: (window, buffer index).
     released: Vec<(Window, usize)>,
@@ -3766,7 +3771,8 @@ fn new_state(
         last_pos: None,
         lock: None,
         cursor: None,
-        keys_down: Vec::new(),
+        keys_held: coreroute::Held::default(),
+        core_route: coreroute::CoreRoute::default(),
         buttons_down: Vec::new(),
         released: Vec::new(),
         frame_done: Vec::new(),
@@ -3903,6 +3909,14 @@ fn run(
         report_group,
     )?;
     let root = state.root;
+    // the core keyboard's route, on a connection of its own whose ClientPointer stays the core pointer
+    match super::connect(display, auth) {
+        Ok((route, _)) => state.attach_core_route(route),
+        Err(e) => crate::warning!(
+            "-showwindows: can't open the core keyboard's route ({e}): an X client's grab of the core keyboard \
+             (dmenu, rofi) gets no desktop keys"
+        ),
+    }
     // one background sweep of entries earlier runs wrote: the first window
     // must not wait on the filesystem
     if desktop_files
@@ -4084,6 +4098,8 @@ fn run(
         if std::mem::take(&mut facts_due) {
             state.wm_facts();
         }
+        // a grab of the core keyboard started or ended (its focus events, RECORD's facts)
+        state.core_route_turn();
         // the desktop's reports first: a pointer motion read in the same
         // wake-up is relative to where the desktop has the window now
         if state.sync.is_some() {
@@ -4154,6 +4170,12 @@ fn run(
             },
             libc::pollfd {
                 fd: tray_token_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            // (its events are read at the top of the loop)
+            libc::pollfd {
+                fd: state.core_route.fd().unwrap_or(-1),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -9711,21 +9733,23 @@ impl State {
         let _ = self.x.flush();
     }
 
+    /// A desktop key (evdev `key`): a press goes to the reverse keyboard, or to the core keyboard while another
+    /// client holds that one grabbed (`coreroute`); a release goes where its press went.
     fn key(&mut self, key: u32, pressed: bool) {
         self.kbd_state.clear_held();
         let Ok(kc) = u8::try_from(key + 8) else {
             return;
         };
-        if pressed {
-            self.keys_down.push(kc);
+        let to = if pressed {
+            let to = self.press_route();
+            self.keys_held.press(kc, to);
+            to
         } else {
-            self.keys_down.retain(|&k| k != kc);
-        }
-        let ty = if pressed { KEY_PRESS } else { KEY_RELEASE };
-        let _ = xtest::fake_input(&self.x, ty, kc, 0, self.root, 0, 0, 0);
-        // the key leaves at once, not with the loop's flush after the
-        // repaints
-        let _ = self.x.flush();
+            self.keys_held
+                .release(kc)
+                .unwrap_or(coreroute::Device::Reverse)
+        };
+        self.type_key(kc, pressed, to);
     }
 
     /// The keyboard went to another window (the person clicked it): close the
@@ -9751,15 +9775,17 @@ impl State {
             "-showwindows: the keyboard left for another window: closing {menus} open menu(s) with Escape"
         );
         for _ in 0..menus.min(4) {
-            // KEY_ESC
-            self.key(1, true);
-            self.key(1, false);
+            // KEY_ESC, on the reverse keyboard: the menus are shown windows' (a grab of the core keyboard by a
+            // client without one does not get it)
+            self.type_key(1 + 8, true, coreroute::Device::Reverse);
+            self.type_key(1 + 8, false, coreroute::Device::Reverse);
         }
     }
 
+    /// Releases every desktop key held, each on the keyboard its press went to.
     fn release_keys(&mut self) {
-        for kc in std::mem::take(&mut self.keys_down) {
-            let _ = xtest::fake_input(&self.x, KEY_RELEASE, kc, 0, self.root, 0, 0, 0);
+        for (kc, to) in self.keys_held.take() {
+            self.type_key(kc, false, to);
         }
         // (as `key`: the releases leave at once)
         let _ = self.x.flush();

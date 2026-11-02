@@ -71,7 +71,7 @@ pub(super) struct LatchLock {
 
 /// The real modifiers of a libxkbcommon mask, as Xwayland takes them (`XkbAllModifiersMask`): the bits above are
 /// virtual modifiers, which X does not have.
-fn real(mask: u32) -> u8 {
+pub(super) fn real(mask: u32) -> u8 {
     (mask & 0xff) as u8
 }
 
@@ -125,6 +125,13 @@ impl KbdState {
             self.held = 0;
             self.latched = None;
         }
+    }
+
+    /// The latches go onto the reverse keyboards again with the next `next`, whether they changed or not: the
+    /// X server may still hold ones this thread no longer means (the latches for the keys held at enter, when the
+    /// first key after enter went to the core keyboard instead, `coreroute`).
+    pub fn forget_latches(&mut self) {
+        self.latched = None;
     }
 
     /// Whether the desktop's layout `group` (mutter's index) is news to the backend; remembers it.
@@ -220,6 +227,8 @@ impl State {
     /// `wl_keyboard.modifiers`: the desktop's layout group and lock state go onto the reverse keyboards, as
     /// Xwayland puts them onto its seat keyboard and that keyboard's master.
     pub(super) fn desktop_modifiers(&mut self, m: Modifiers) {
+        // and onto the core keyboard while it is the route for another client's grab of it (`coreroute`)
+        self.core_route.desktop_modifiers(m);
         // the core keyboard's layout follows (engine-side tools, clients adopted late), whatever the reverse
         // keyboards can do
         if self.kbd_state.report(m.group) {

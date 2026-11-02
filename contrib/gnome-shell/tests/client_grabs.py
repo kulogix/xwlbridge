@@ -3,7 +3,9 @@
   GrabPointer (owner_events false and true), GrabKeyboard,
   XIGrabDevice on the core master pointer, the client's own pointer, the core master keyboard and the client's own
   keyboard, and a passive GrabButton that then waits for a real click (ct_input.py),
-printing every status and the window the click reaches.
+printing every status and the window the click reaches; then a GrabKeyboard that waits for a real key ("key armed",
+the shell touches "<stop>.key"): "adopted key presses P releases R" (on B the client has the reverse master, so
+this grab is of the reverse keyboard).
 SPDX-License-Identifier: MIT
 """
 import os
@@ -149,6 +151,24 @@ def main():
     print(f'passive events {len(got)}', flush=True)
     w.ungrab_button(1, X.AnyModifier)
     d.sync()
+    while d.pending_events():
+        d.next_event()
+    st = w.grab_keyboard(False, X.GrabModeAsync, X.GrabModeAsync, X.CurrentTime)
+    d.sync()
+    print(f'key armed status={st}', flush=True)
+    end = time.time() + 25
+    while time.time() < end and not os.path.exists(stop + '.key'):
+        time.sleep(0.02)
+    keys = []
+    end = time.time() + 0.7
+    while time.time() < end:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type in (X.KeyPress, X.KeyRelease):
+                keys.append(e.type)
+        time.sleep(0.01)
+    print(f'adopted key presses {keys.count(X.KeyPress)} releases {keys.count(X.KeyRelease)}', flush=True)
+    ungrab_keyboard()
     while not os.path.exists(stop):
         while d.pending_events():
             d.next_event()

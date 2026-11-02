@@ -577,23 +577,47 @@ pub fn is_agent_client(xid_base: u32) -> bool {
     xid_base != 0 && AGENT_BASE.load(Ordering::SeqCst) == xid_base
 }
 
-/// The agent's resource base, published (see [`AGENT_BASE`]) until
+/// The running agent's window the core keyboard is focused on (`kfocus`,
+/// -showwindows; 0: none). The -showwindows thread, which outlives agents,
+/// follows that window's focus events and probes the core keyboard's grab on
+/// it (`reverse::coreroute`). Published as the agent makes it, taken back
+/// with [`AGENT_BASE`].
+static AGENT_FOCUS: AtomicU32 = AtomicU32::new(0);
+
+/// The running agent's focus window for the core keyboard, if one runs.
+pub fn agent_focus_window() -> Option<Window> {
+    let w = AGENT_FOCUS.load(Ordering::SeqCst);
+    (w != 0).then_some(w)
+}
+
+/// The agent's resource base and its core keyboard's focus window,
+/// published (see [`AGENT_BASE`], [`AGENT_FOCUS`]) until
 /// [`retire`](Self::retire) or until this is dropped (an error part way
 /// through `Agent::new`, a panic).
-struct AgentBase(u32);
+struct AgentBase(u32, Window);
 
 impl AgentBase {
     fn publish(xid_base: u32) -> AgentBase {
         AGENT_BASE.store(xid_base, Ordering::SeqCst);
-        AgentBase(xid_base)
+        AgentBase(xid_base, 0)
+    }
+
+    /// The agent's focus window for the core keyboard, made.
+    fn publish_focus(&mut self, kfocus: Window) {
+        AGENT_FOCUS.store(kfocus, Ordering::SeqCst);
+        self.1 = kfocus;
     }
 
     /// The agent stopped: its connection is gone, or goes with it. Only its
-    /// own base is taken back, once.
+    /// own base and window are taken back, once.
     fn retire(&mut self) {
         if self.0 != 0 {
             let _ = AGENT_BASE.compare_exchange(self.0, 0, Ordering::SeqCst, Ordering::SeqCst);
             self.0 = 0;
+        }
+        if self.1 != 0 {
+            let _ = AGENT_FOCUS.compare_exchange(self.1, 0, Ordering::SeqCst, Ordering::SeqCst);
+            self.1 = 0;
         }
     }
 }
@@ -1220,6 +1244,9 @@ struct Target {
     focus_ours: bool,
     /// Clients whose input stayed here, and why (logged once each).
     dropped: std::collections::HashSet<(u32, String, String)>,
+    /// The last of the reverse thread's switches to the core keyboard whose
+    /// routed keys were logged (`routed_key`).
+    routed_logged: u64,
     unattributed: u64,
     stats: AttribStats,
 }
@@ -1307,6 +1334,26 @@ impl Target {
         }
     }
 
+    /// A raw key event (`press` or release) of `kc` from an XTest keyboard:
+    /// whether the -showwindows thread typed it on the core keyboard, for an
+    /// X client's grab of that keyboard (`reverse::coreroute`). Such a key is
+    /// the desktop's own: forwarding it would echo, and the echo comes back
+    /// through the bridge's own surface. The ledger's entry is used up;
+    /// logged once per grab.
+    fn routed_key(&mut self, routed: &reverse::coreroute::Routed, press: bool, kc: u8) -> bool {
+        let Some(grab) = routed.take(kc, press) else {
+            return false;
+        };
+        if grab != self.routed_logged {
+            self.routed_logged = grab;
+            crate::log!(
+                "xvfb: the desktop's keys for an X client's grab of the core keyboard stay on this \
+                 display (switch {grab}): they are the desktop's own"
+            );
+        }
+        true
+    }
+
     /// A focus event on the agent's own keyboard window (-showwindows,
     /// -reverseinput). Grab and Ungrab are keyboard grabs (see
     /// `keyboard_grabbed`), and Pointer details are about the window under
@@ -1317,6 +1364,22 @@ impl Target {
         {
             self.focus_ours = focus_in;
         }
+    }
+}
+
+/// What [`Agent::forward`] does with an injected event before its client's
+/// class is looked at: `Some(false)` for a desktop key the -showwindows thread
+/// typed on the core keyboard for an X client's grab of it (`routed`; it stays
+/// here whatever RECORD says, or does not say, about it); `Some(true)` for an
+/// event RECORD paired with no request (forwarded, as an engine-side tool's);
+/// `None`: the client's class decides.
+fn first_verdict(routed: bool, fake: Option<&attrib::Fake>) -> Option<bool> {
+    if routed {
+        Some(false)
+    } else if fake.is_none() {
+        Some(true)
+    } else {
+        None
     }
 }
 
@@ -1862,7 +1925,7 @@ impl Agent {
         let own_mask = conn.setup().resource_id_mask;
         // before the first window of ours (the reverse thread may be running:
         // this agent replaces one that stopped)
-        let published = AgentBase::publish(own_base);
+        let mut published = AgentBase::publish(own_base);
         crate::vlog!("xvfb: the agent is X client {own_base:#x}");
 
         // MIT-SHM: one segment the size of the screen
@@ -1987,6 +2050,7 @@ impl Agent {
                     );
                     reverse = Some(devs);
                     kfocus = Some(focus);
+                    published.publish_focus(focus);
                 }
                 Err(e) => {
                     if server.config.showwindows {
@@ -2666,8 +2730,18 @@ impl Agent {
                 }
             }
             // releases always go through: the input layer drops a release of
-            // a key the desktop never saw pressed
-            Event::XinputRawKeyRelease(e) => self.key(false, e.detail as u8),
+            // a key the desktop never saw pressed; but not the release of a
+            // desktop key typed into a client's grab of the core keyboard
+            Event::XinputRawKeyRelease(e) => {
+                if self.target.xtest_devices.contains(&e.sourceid)
+                    && self
+                        .target
+                        .routed_key(&reverse::coreroute::ROUTED, false, e.detail as u8)
+                {
+                    return;
+                }
+                self.key(false, e.detail as u8)
+            }
             // a client remapped keys (a keysym onto a spare keycode, usually,
             // right before pressing it), or we uploaded a keymap
             Event::MappingNotify(e) if e.request == x11rb::protocol::xproto::Mapping::KEYBOARD => {
@@ -2853,17 +2927,30 @@ impl Agent {
         if !self.target.xtest_devices.contains(&source) {
             return true; // not injected through XTest: nothing to pair it with
         }
+        let routed = sig.type_ == KEY_PRESS
+            && self
+                .target
+                .routed_key(&reverse::coreroute::ROUTED, true, sig.detail);
         let t0 = Instant::now();
+        // (also for a routed key: RECORD's record of it is used up here)
         let (fake, marked) = self.attribute(&sig);
         self.target.stats.waited(t0.elapsed(), marked);
-        let Some(fake) = fake else {
-            self.target.unattributed += 1;
-            if self.target.unattributed == 1 || self.target.unattributed.is_multiple_of(1000) {
-                crate::vlog!(
-                    "xvfb: {} injected event(s) not paired with a client's request; forwarded",
-                    self.target.unattributed
-                );
+        match first_verdict(routed, fake.as_ref()) {
+            Some(false) => return false,
+            Some(true) => {
+                self.target.unattributed += 1;
+                if self.target.unattributed == 1 || self.target.unattributed.is_multiple_of(1000) {
+                    crate::vlog!(
+                        "xvfb: {} injected event(s) not paired with a client's request; forwarded",
+                        self.target.unattributed
+                    );
+                }
+                return true;
             }
+            None => {}
+        }
+        // (first_verdict forwarded an unpaired one)
+        let Some(fake) = fake else {
             return true;
         };
         use attrib::Class;
@@ -5554,6 +5641,32 @@ mod tests {
         // and while grabbed
         t.own_focus_event(true, M::WHILE_GRABBED, D::NONLINEAR);
         assert!(t.focus_ours);
+    }
+
+    /// A desktop key the -showwindows thread typed on the core keyboard for an
+    /// X client's grab of it (`reverse::coreroute`) is never forwarded, also
+    /// when RECORD pairs it with nothing (an unpaired injected key is
+    /// forwarded otherwise); the ledger's entry is used up by its event.
+    #[test]
+    fn a_desktop_key_routed_to_the_core_keyboard_stays_here_without_records() {
+        use super::reverse::coreroute::Routed;
+        use super::{Target, first_verdict};
+        let routed = Routed::new();
+        let mut t = Target::default();
+        // RECORD is unavailable: an injected key no one typed for a grab is forwarded, as before
+        assert!(!t.routed_key(&routed, true, 38));
+        assert_eq!(first_verdict(false, None), Some(true));
+        // the reverse thread notes its key before it types it
+        routed.note(38, true, 1);
+        routed.note(38, false, 1);
+        let press = t.routed_key(&routed, true, 38);
+        assert!(press);
+        assert_eq!(first_verdict(press, None), Some(false), "it stays here");
+        assert!(t.routed_key(&routed, false, 38), "and so does its release");
+        assert_eq!(t.routed_logged, 1);
+        // once: the same key typed again by a display client is forwarded
+        assert!(!t.routed_key(&routed, true, 38));
+        assert_eq!(first_verdict(false, None), Some(true));
     }
 
     #[test]

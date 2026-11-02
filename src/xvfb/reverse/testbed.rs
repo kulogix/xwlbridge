@@ -1809,6 +1809,11 @@ impl Bed {
         Some(bed)
     }
 
+    /// Another connection to the bed's X server (another X client, or the reverse thread's second one).
+    pub(super) fn connect(&self) -> RustConnection {
+        self._xvfb.connect()
+    }
+
     /// One pass of the reverse thread's loop (`run`): the X events, the compositor's, and what they leave to do.
     pub(super) fn turn(&mut self) {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {

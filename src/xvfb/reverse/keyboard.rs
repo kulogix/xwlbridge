@@ -40,9 +40,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 state.focus_left = None;
                 // mutter never gives an override-redirect window (or, with the extension's
                 // `no-focus`, an on-screen keyboard) the focus on its own Xwayland: the X focus
-                // stays where it was. Real keys arrive on the reverse keyboard, so an X keyboard
-                // grab here (rofi, dmenu) gets none of them; display clients' XTest keys on
-                // device 3 do reach the grab.
+                // stays where it was. Such a client's keyboard grab (rofi, dmenu) is of the core
+                // keyboard, as it has no shown window's ClientPointer: while it holds it, the
+                // desktop's keys go to the core keyboard (`coreroute`), so the grab gets them as on
+                // GNOME's Xwayland; display clients' XTest keys on device 3 reach it as well.
                 if state.no_focus_window(w) {
                     crate::vlog!(
                         "-showwindows: keyboard entered {w:#x} (never focusable): X focus stays"
@@ -71,21 +72,31 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             // the locked and latched modifiers, onto the reverse keyboards as Xwayland puts them onto its seat
             // keyboard (the depressed modifiers come with the keys themselves)
             wl_keyboard::Event::Modifiers {
+                mods_depressed,
                 mods_latched,
                 mods_locked,
                 group,
                 ..
-            } => state.desktop_modifiers(super::kbdstate::Modifiers {
-                latched: mods_latched,
-                locked: mods_locked,
-                group,
-            }),
+            } => {
+                // the depressed ones only for the core keyboard's route (`coreroute`): a key held since before a
+                // client grabbed the core keyboard shifts the keys typed into that grab
+                state
+                    .core_route
+                    .desktop_depressed(super::kbdstate::real(mods_depressed));
+                state.desktop_modifiers(super::kbdstate::Modifiers {
+                    latched: mods_latched,
+                    locked: mods_locked,
+                    group,
+                })
+            }
             // GNOME's key repeat rate and delay: onto the reverse keyboards, as Xwayland puts them onto its
             // seat keyboard and that keyboard's master
             wl_keyboard::Event::RepeatInfo { rate, delay } => state.desktop_repeat(rate, delay),
             wl_keyboard::Event::Leave { .. } => {
                 state.release_keys();
                 state.kbd_state.clear_held();
+                // (mutter tells the next client its own modifiers)
+                state.core_route.desktop_depressed(0);
                 let had = state.keyboard_on;
                 // leave case (Alt+Tab, another desktop window taking the
                 // keyboard): the emulated mode is restored through the agent

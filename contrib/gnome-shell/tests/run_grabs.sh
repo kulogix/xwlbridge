@@ -3,16 +3,20 @@
 # B is the bridge given as $1 with -showwindows on the engine given as $2 (xvnc by default); R is the shell's own
 # Xwayland. For each display client_grabs.py asks for GrabPointer (owner_events false and true), GrabKeyboard,
 # XIGrabDevice on the core master pointer and keyboard and on the client's own ClientPointer and its paired master
-# keyboard, then a passive GrabButton that waits for a real click from ct_input.py. unadopted_grabs.py does the same
-# for a client that maps no window (xprop/xwininfo/xkill-style "click to select") and one that maps only an
-# override-redirect window (slop/rofi), whose ClientPointer stays the core pointer; its GrabKeyboard gets a real key.
-# gtk_menu_probe.py opens a GTK 3 menu with a real click, checks that it takes the GTK toplevel's ClientPointer and
-# closes on an outside click. Both displays' outputs are printed; the statuses they have in common must be the same.
-# The known differences are asserted as such: B holds the virtual core pointer (device 2), so an X client's
-# XIGrabDevice of device 2 and an unadopted client's GrabPointer get AlreadyGrabbed (1) on B where R grants them
-# (0), and the override-redirect client's keyboard grab gets no real key on B (it holds the core keyboard, and the
-# desktop's keys arrive on the reverse keyboard); toolkit grabs from a client with a shown window go to its
-# ClientPointer (the reverse master on B) and match R.
+# keyboard, then a passive GrabButton that waits for a real click from ct_input.py, then a GrabKeyboard of its own
+# (on B: of the reverse keyboard) that must get a real key. unadopted_grabs.py does the same for a client that maps
+# no window (xprop/xwininfo/xkill-style "click to select") and one that maps only an override-redirect window
+# (slop/rofi), whose ClientPointer stays the core pointer, so that their keyboard grabs are of the core keyboard:
+# the override-redirect client's GrabKeyboard, a dmenu-style client with no window at all (and a real key after its
+# grab ends, which must reach the helper again), a rofi -steal-focus-style client that moves the core keyboard's
+# focus and lets go within 200 ms, Shift_L held across a grab's start (the grab must get keysyms A and B), and a key
+# held 1500 ms in a grab (B's KeyPress count, repeats included, within 25% of R's) all get the desktop's real keys
+# as on R, with exact press and release counts (an echo loop would add some). gtk_menu_probe.py opens a GTK 3 menu
+# with a real click, checks that it takes the GTK toplevel's ClientPointer and closes on an outside click. Both
+# displays' outputs are printed; the statuses they have in common must be the same. The known differences are
+# asserted as such: B holds the virtual core pointer (device 2), so an X client's XIGrabDevice of device 2 and an
+# unadopted client's GrabPointer get AlreadyGrabbed (1) on B where R grants them (0); toolkit grabs from a client
+# with a shown window go to its ClientPointer (the reverse master on B) and match R. 42 checks.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grabs.sh /xwlbridge [xvnc|xvfb]
@@ -77,10 +81,11 @@ waitline() { # $1 output, $2 regex, $3 seconds (default 15)
   return 1
 }
 retry() { echo "run_grabs.sh: $1: no '$2' within 2 s; retrying the click" >&2; }
-# $1 R|B, $2 output: run client_grabs.py and click its window once its passive grab is armed
+# $1 R|B, $2 output: run client_grabs.py, click its window once its passive grab is armed, then send a key to its
+# keyboard grab
 grabs() {
   local d=$1 out=$2 stop=$OUT/stop.grabs.$1
-  rm -f "$stop"
+  rm -f "$stop" "$stop".*
   run "$d" client_grabs.py "$out" "$stop" &
   local p=$!
   waitline "$out" '^ready ' 30
@@ -94,6 +99,11 @@ grabs() {
     waitline "$out" '^passive press ' 3
   fi
   waitline "$out" '^passive events' 30
+  waitline "$out" '^key armed' 30
+  input move "$((x + 180))" "$((y + 120))" sleep 200 move "$((x + 180))" "$((y + 120))" sleep 100 click 1 sleep 300 \
+    key a sleep 500
+  touch "$stop.key"
+  waitline "$out" '^adopted key presses' 30
   touch "$stop"; wait $p 2>/dev/null
 }
 # $1 R|B, $2 output: unadopted clients, clicking a helper X window and sending a key
@@ -121,6 +131,35 @@ unadopted() {
   input move "$cx" "$cy" sleep 200 move "$cx" "$cy" sleep 100 click 1 sleep 300 key a sleep 500
   touch "$stop.override.key"
   waitline "$out" '^override key presses' 30
+  # dmenu: the helper has the keyboard, then the grab and a key; after the ungrab another key
+  waitline "$out" '^dmenu armed' 30
+  input move "$cx" "$cy" sleep 200 move "$cx" "$cy" sleep 100 click 1 sleep 300
+  touch "$stop.dmenu"
+  waitline "$out" '^dmenu key armed' 30
+  input key a sleep 500
+  touch "$stop.dmenu.key"
+  waitline "$out" '^dmenu ungrabbed' 30
+  input key b sleep 500
+  touch "$stop.dmenu.after"
+  waitline "$out" '^dmenu after presses' 30
+  # rofi -steal-focus: a grab that moves the core keyboard's focus and ends within 200 ms; then a key
+  waitline "$out" '^steal armed' 30
+  input move "$cx" "$cy" sleep 200 move "$cx" "$cy" sleep 100 click 1 sleep 300
+  touch "$stop.steal"
+  waitline "$out" '^steal key armed' 30
+  input key c sleep 500
+  touch "$stop.steal.key"
+  waitline "$out" '^steal after presses' 30
+  # Shift_L down while the helper has the keyboard, the grab (the client arms it once the helper saw Shift), a, b
+  waitline "$out" '^shift ready' 30
+  input keydown Shift_L sleep 200 waitfile "$stop.shift.armed" sleep 200 key a sleep 150 key b sleep 300 \
+    keyup Shift_L sleep 300
+  touch "$stop.shift.done"
+  waitline "$out" '^shift keysyms' 30
+  # a key held 1500 ms in a grab
+  input waitfile "$stop.held.armed" sleep 200 keydown a sleep 1500 keyup a sleep 300
+  touch "$stop.held.done"
+  waitline "$out" '^held presses' 30
   touch "$stop"; wait $p 2>/dev/null
 }
 # $1 R|B, $2 output: run gtk_menu_probe.py, click the menu button, then outside the menu
@@ -202,11 +241,32 @@ check "the override-redirect client's GrabKeyboard succeeds on B (it lands on th
   "$(grep -c '^override GrabKeyboard status=0$' "$OUT/unadopted.B")" 1
 check "the override-redirect client's GrabKeyboard succeeds on R" \
   "$(grep -c '^override GrabKeyboard status=0$' "$OUT/unadopted.R")" 1
-check "the override-redirect client's keyboard grab gets the real key on R" \
-  "$(grep -c '^override key presses 1 helper 0$' "$OUT/unadopted.R")" 1
-# on B the real keys arrive on the reverse keyboard, so the core-keyboard grab gets none and the helper gets it
-check "the override-redirect client's core-keyboard grab gets no real key on B (the reverse keyboard has it)" \
-  "$(grep -c '^override key presses 0 helper 1$' "$OUT/unadopted.B")" 1
+# the core keyboard's grabs get the desktop's real keys on B as on R: exact counts (an echo loop would add events)
+for side in B R; do
+  f=$OUT/unadopted.$side
+  check "the override-redirect client's ClientPointer, read after its window is mapped, is the core pointer on $side" \
+    "$(grep -c '^override clientpointer 2 ' "$f")" 1
+  check "the override-redirect client's keyboard grab gets the real key's press and release on $side, the helper none" \
+    "$(grep -c '^override key presses 1 releases 1 helper 0$' "$f")" 1
+  check "a dmenu-style client (no window) grabbing the keyboard gets the real key on $side, the helper none" \
+    "$(grep -c '^dmenu key presses 1 releases 1 helper 0$' "$f")" 1
+  check "after that grab ends the next real key reaches the helper on $side, the old grabber none" \
+    "$(grep -c '^dmenu after presses 0 helper 1$' "$f")" 1
+  check "after a rofi -steal-focus-style grab ends the next real key reaches the helper on $side" \
+    "$(grep -c '^steal after presses 0 helper 1$' "$f")" 1
+  check "Shift held across a grab's start shifts both keys typed into it on $side (keysyms A B)" \
+    "$(grep -c '^shift keysyms A B$' "$f")" 1
+  check "a client with a shown window gets the real key in its own keyboard grab on $side" \
+    "$(grep -c '^adopted key presses 1 releases 1$' "$OUT/grabs.$side")" 1
+done
+# a key held in the grab repeats as on R (GNOME's delay and rate)
+hb=$(sed -n 's/^held presses \([0-9]*\)$/\1/p' "$OUT/unadopted.B" | tail -1)
+hr=$(sed -n 's/^held presses \([0-9]*\)$/\1/p' "$OUT/unadopted.R" | tail -1)
+echo "a key held 1500 ms in a grab: ${hb:-none} KeyPress events on B, ${hr:-none} on R"
+check "a key held 1500 ms in R's grab repeats (at least 2 KeyPress events)" \
+  "$([ "${hr:-0}" -ge 2 ] && echo yes || echo "no (${hr:-none})")" yes
+check "a key held 1500 ms in B's grab repeats as in R's (within 25%, at least 2 KeyPress events)" \
+  "$(awk -v b="${hb:-0}" -v r="${hr:-0}" 'BEGIN { print (b >= 2 && r > 0 && b >= 0.75 * r && b <= 1.25 * r) ? "yes" : "no (B " b ", R " r ")" }')" yes
 check "B's GTK 3 menu opened" "$(grep -c '^menu shown$' "$OUT/menu.B")" 1
 check "B's GTK 3 menu closed on the outside click" "$(grep -c '^menu hidden$' "$OUT/menu.B")" 1
 check "R's GTK 3 menu opened" "$(grep -c '^menu shown$' "$OUT/menu.R")" 1
@@ -215,7 +275,7 @@ check "the GTK 3 menu holds the GTK toplevel's ClientPointer on B" \
   "$(grep -c '^menu-xigrab device=.* status=1$' "$OUT/menu.B")" 1
 check "the GTK 3 menu holds the GTK toplevel's ClientPointer on R" \
   "$(grep -c '^menu-xigrab device=.* status=1$' "$OUT/menu.R")" 1
-check "the bridge grabs the core pointer itself (not its slaves)" \
+check "the bridge's log reports its grab of the core pointer" \
   "$(grep -c "the core pointer is grabbed and" "$OUT/bridge.log")" 1
 echo "run_grabs.sh ($ENGINE): $PASS passed, $FAIL failed"
 [ $FAIL -eq 0 ] || { echo "--- bridge log (tail)"; tail -40 "$OUT/bridge.log" | cut -c1-300; }

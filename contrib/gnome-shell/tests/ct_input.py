@@ -11,9 +11,12 @@ translation.
   ct_input.py click [BUTTON]           button 1 (left) by default
   ct_input.py drag X1 Y1 X2 Y2 [BUTTON]
   ct_input.py key KEYSYM               a keysym name ('a', 'Return', ...) or a number
+  ct_input.py keydown KEYSYM           press only (NotifyKeyboardKeysym, state true): held until keyup
+  ct_input.py keyup KEYSYM             release only (state false)
   ct_input.py press X Y [BUTTON]       separate press/release, for resize-margin tests
   ct_input.py release [BUTTON]
   ct_input.py sleep MS
+  ct_input.py waitfile PATH            until PATH exists (25 s at most), keys held meanwhile stay held
 
 Commands may be chained in one invocation (one session, one pointer): `ct_input.py move 10 20
 click 1 key a`.  Without arguments, one command per line is read from stdin.  Run it inside the
@@ -22,6 +25,7 @@ SPDX-License-Identifier: MIT
 """
 import ctypes
 import ctypes.util
+import os
 import select
 import sys
 import time
@@ -256,8 +260,8 @@ def commands(argv):
             out.append(('click', button()))
         elif verb == 'drag':
             out.append(('drag', number(), number(), number(), number(), button()))
-        elif verb == 'key':
-            out.append(('key', words[i]))
+        elif verb in ('key', 'keydown', 'keyup'):
+            out.append((verb, words[i]))
             i += 1
         elif verb == 'press':
             out.append(('press', number(), number(), button()))
@@ -265,6 +269,9 @@ def commands(argv):
             out.append(('release', button()))
         elif verb == 'sleep':
             out.append(('sleep', number()))
+        elif verb == 'waitfile':
+            out.append(('waitfile', words[i]))
+            i += 1
         else:
             sys.exit(f'ct_input.py: unknown command {verb!r}')
     return out
@@ -308,6 +315,10 @@ def main():
             inp.key(cmd[1], True)
             time.sleep(0.03)
             inp.key(cmd[1], False)
+        elif cmd[0] == 'keydown':
+            inp.key(cmd[1], True)
+        elif cmd[0] == 'keyup':
+            inp.key(cmd[1], False)
         elif cmd[0] == 'press':
             inp.move(cmd[1], cmd[2])
             time.sleep(0.03)
@@ -316,6 +327,10 @@ def main():
             inp.button(cmd[1], False)
         elif cmd[0] == 'sleep':
             time.sleep(cmd[1] / 1000)
+        elif cmd[0] == 'waitfile':
+            end = time.time() + 25
+            while not os.path.exists(cmd[1]) and time.time() < end:
+                time.sleep(0.02)
     time.sleep(0.1)
     inp.close()
 
