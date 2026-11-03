@@ -216,20 +216,23 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   session. A mapped, focused client asks for `GrabPointer` (both `owner_events`), `GrabKeyboard`, `XIGrabDevice` on
   the core master pointer and keyboard and on its own `XIGetClientPointer` device and its paired master keyboard,
   then arms a passive `GrabButton` and gets a real click from `ct_input.py`, then grabs the keyboard and must get a
-  real key; a client that maps no window and one that maps only an override-redirect window ask for `GrabPointer`
-  and `XIGrabDevice` of their ClientPointer and wait for a real click on a helper X window. Then keyboard grabs of
-  clients whose ClientPointer is the core pointer get real keys (`ct_input.py`'s `key`, `keydown`/`keyup` and
-  `waitfile`) with exact press and release counts on both displays: the override-redirect client's; a dmenu-style
-  client's with no window at all, and a key after its grab ends must reach the helper again; a rofi
-  `-steal-focus`-style client that moves the core keyboard's focus and lets go within 200 ms, after which a key
-  must reach the helper; Shift_L held across a grab's start (keysyms A and B); and a key held 1500 ms in a grab,
-  whose KeyPress count with the repeats must be within 25% of Xwayland's. A GTK 3 menu is opened with a real click,
-  must hold the GTK toplevel's ClientPointer and close on an outside click. Both displays' outputs are printed. The
-  known differences are asserted as such: on the bridge an X client's `XIGrabDevice` of device 2 and the unadopted
-  clients' `GrabPointer` get `AlreadyGrabbed` (1) where Xwayland grants them (0); toolkit grabs from a client with a
-  shown window match Xwayland. The probes report `ready` once their window is mapped and focused and their grab
-  replies are read, the script waits for those lines (bounded) instead of fixed delays, and a click whose press does
-  not arrive within 2 s is retried once (42 checks).
+  real key; a client that maps no window and one that maps only an override-redirect window ask for `GrabPointer` and
+  `XIGrabDevice` of their ClientPointer and wait for a real click on a helper X window. Then keyboard grabs of clients
+  whose ClientPointer is the core pointer get real keys (`ct_input.py`'s `key`, `keydown`/`keyup` and `waitfile`) with
+  exact press and release counts on both displays: the override-redirect client's; a dmenu-style client's with no
+  window at all, and a key after its grab ends must reach the helper again; a rofi `-steal-focus`-style client that
+  moves the core keyboard's focus and lets go within 200 ms, after which a key must reach the helper; Shift_L held
+  across a grab's start (keysyms A and B); and a key held 1500 ms in a grab, whose KeyPress count with the repeats
+  must be within 25% of Xwayland's. A GTK 3 menu is opened with a real click, must hold the GTK toplevel's
+  ClientPointer and close on an outside click. `core_crossing.py` maps P over the screen centre (where the bridge's
+  core pointer sits) and Q and O clear of it, the real pointer goes O -> P -> O -> Q -> O, and each window's core
+  EnterNotify/LeaveNotify must be Xwayland's (detail, mode, child, window coordinates), the X server's own
+  (`send_event` clear), and the client's whole ordered sequence of them Xwayland's. Both displays' outputs are
+  printed. The known differences are asserted as such: on the bridge an X client's `XIGrabDevice` of device 2 and the
+  unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where Xwayland grants them (0); toolkit grabs from a
+  client with a shown window match Xwayland. The probes report `ready` once their window is mapped and focused and
+  their grab replies are read, the script waits for those lines (bounded) instead of fixed delays, and a click whose
+  press does not arrive within 2 s is retried once (54 checks).
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

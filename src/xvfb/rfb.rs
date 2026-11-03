@@ -164,6 +164,182 @@ fn send_layout(s: &mut UnixStream, l: &Layout) -> io::Result<()> {
     s.write_all(&m)
 }
 
+/// A viewer of Xvnc's cursor, for tests: it asks for the Cursor
+/// pseudo-encoding only (and for a 1x1 framebuffer region), and moves the
+/// pointer as a viewer does (Xvnc's input device is a slave of the core
+/// pointer).
+#[cfg(test)]
+pub mod viewer {
+    use super::*;
+    use std::time::Instant;
+
+    const CURSOR: i32 = -239;
+
+    /// One cursor shape as a viewer gets it: size, hotspot, and each pixel's
+    /// colour (0x00rrggbb) where the mask shows it, else None.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Shape {
+        pub width: u16,
+        pub height: u16,
+        pub hot: (u16, u16),
+        pub pixels: Vec<Option<u32>>,
+    }
+
+    pub struct CursorViewer {
+        s: UnixStream,
+        /// Every shape Xvnc sent, in order.
+        pub shapes: Vec<Shape>,
+    }
+
+    impl CursorViewer {
+        pub fn connect(path: &Path) -> io::Result<CursorViewer> {
+            let mut s = UnixStream::connect(path)?;
+            s.set_read_timeout(Some(Duration::from_secs(5)))?;
+            s.set_write_timeout(Some(Duration::from_secs(5)))?;
+            handshake(&mut s)?;
+            // SetPixelFormat: 32 bpp, depth 24, little endian, true colour,
+            // 8 bits each at shifts 16, 8, 0
+            let mut m = vec![0u8, 0, 0, 0, 32, 24, 0, 1];
+            for _ in 0..3 {
+                m.extend_from_slice(&255u16.to_be_bytes());
+            }
+            m.extend_from_slice(&[16, 8, 0, 0, 0, 0]);
+            // SetEncodings: Cursor
+            m.extend_from_slice(&[2, 0]);
+            m.extend_from_slice(&1u16.to_be_bytes());
+            m.extend_from_slice(&CURSOR.to_be_bytes());
+            s.write_all(&m)?;
+            let mut v = CursorViewer {
+                s,
+                shapes: Vec::new(),
+            };
+            v.request(false)?;
+            Ok(v)
+        }
+
+        fn request(&mut self, incremental: bool) -> io::Result<()> {
+            let mut m = vec![3u8, u8::from(incremental)];
+            for v in [0u16, 0, 1, 1] {
+                m.extend_from_slice(&v.to_be_bytes());
+            }
+            self.s.write_all(&m)
+        }
+
+        /// A PointerEvent: the pointer to (x, y), no button.
+        pub fn point(&mut self, x: u16, y: u16) -> io::Result<()> {
+            let mut m = vec![5u8, 0];
+            m.extend_from_slice(&x.to_be_bytes());
+            m.extend_from_slice(&y.to_be_bytes());
+            self.s.write_all(&m)
+        }
+
+        /// Reads what Xvnc sends for `ms`, asking for the next update after
+        /// each one.
+        pub fn pump(&mut self, ms: u64) -> io::Result<()> {
+            let deadline = Instant::now() + Duration::from_millis(ms);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Ok(());
+                }
+                self.s
+                    .set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
+                let mut t = [0u8; 1];
+                match self.s.read(&mut t) {
+                    Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+                self.s.set_read_timeout(Some(Duration::from_secs(5)))?;
+                match t[0] {
+                    0 => {
+                        self.update()?;
+                        self.request(true)?;
+                    }
+                    1 => {
+                        let mut h = [0u8; 5];
+                        self.s.read_exact(&mut h)?;
+                        self.skip(usize::from(u16::from_be_bytes([h[3], h[4]])) * 6)?;
+                    }
+                    2 => {}
+                    3 => {
+                        let mut h = [0u8; 7];
+                        self.s.read_exact(&mut h)?;
+                        self.skip(u32::from_be_bytes([h[3], h[4], h[5], h[6]]) as usize)?;
+                    }
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("RFB message type {other}"),
+                        ));
+                    }
+                }
+            }
+        }
+
+        fn skip(&mut self, n: usize) -> io::Result<()> {
+            let mut b = vec![0u8; n];
+            self.s.read_exact(&mut b)
+        }
+
+        fn update(&mut self) -> io::Result<()> {
+            let mut h = [0u8; 3];
+            self.s.read_exact(&mut h)?;
+            for _ in 0..u16::from_be_bytes([h[1], h[2]]) {
+                let mut r = [0u8; 12];
+                self.s.read_exact(&mut r)?;
+                let u = |i: usize| u16::from_be_bytes([r[i], r[i + 1]]);
+                let (x, y, w, hh) = (u(0), u(2), u(4), u(6));
+                let (wu, hu) = (usize::from(w), usize::from(hh));
+                match i32::from_be_bytes([r[8], r[9], r[10], r[11]]) {
+                    0 => self.skip(wu * hu * 4)?,
+                    CURSOR => {
+                        let mut px = vec![0u8; wu * hu * 4];
+                        self.s.read_exact(&mut px)?;
+                        let stride = wu.div_ceil(8);
+                        let mut mask = vec![0u8; stride * hu];
+                        self.s.read_exact(&mut mask)?;
+                        let pixels = (0..wu * hu)
+                            .map(|i| {
+                                let (row, col) = (i / wu.max(1), i % wu.max(1));
+                                let on = mask[row * stride + col / 8] & (0x80 >> (col % 8)) != 0;
+                                let p = u32::from_le_bytes([
+                                    px[i * 4],
+                                    px[i * 4 + 1],
+                                    px[i * 4 + 2],
+                                    px[i * 4 + 3],
+                                ]);
+                                on.then_some(p & 0xff_ffff)
+                            })
+                            .collect();
+                        self.shapes.push(Shape {
+                            width: w,
+                            height: hh,
+                            hot: (x, y),
+                            pixels,
+                        });
+                    }
+                    other => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("RFB encoding {other}"),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

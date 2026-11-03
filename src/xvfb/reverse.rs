@@ -3915,6 +3915,9 @@ struct State {
     wl_display: wl_display::WlDisplay,
     /// The last showing number given to a shown surface (`next_scales`).
     showings: u32,
+    /// The desktop pointer's core crossings the X server withholds from the
+    /// window under the core pointer's sprite, sent here (`crossing`).
+    crossing: super::crossing::Fixer,
 }
 
 /// The reverse thread's state on its X connection `x` (screen `screen` of the
@@ -3968,13 +3971,19 @@ fn new_state(
     x.xinput_xi_set_client_pointer(x11rb::NONE, devs.pointer)?
         .check()?;
     // The reverse master's raw presses, read here so each injected press can
-    // be paired with the X server's time (activation timestamps are X time).
+    // be paired with the X server's time (activation timestamps are X time),
+    // and its crossings of the root (the root is where the core pointer's
+    // sprite is right after the agent's grab: `crossing`).
     x.xinput_xi_select_events(
         root,
         &[
             xinput::EventMask {
                 deviceid: devs.pointer,
-                mask: vec![xinput::XIEventMask::RAW_BUTTON_PRESS],
+                mask: vec![
+                    xinput::XIEventMask::RAW_BUTTON_PRESS
+                        | xinput::XIEventMask::ENTER
+                        | xinput::XIEventMask::LEAVE,
+                ],
             },
             xinput::EventMask {
                 deviceid: devs.keyboard,
@@ -4338,6 +4347,8 @@ fn new_state(
         qh,
         wl_display,
         showings: 0,
+        // (on in `run`: the agent's sprite is the process's)
+        crossing: super::crossing::Fixer::off(root),
     };
     state.refresh_modmap();
     Ok(state)
@@ -4405,6 +4416,22 @@ fn run(
         }
     }
     early::register(&state.provisional);
+    // the core crossings' oracle: a connection that selects nothing else
+    let oracle = match super::connect(display, auth) {
+        Ok((c, _)) => Some(c),
+        Err(e) => {
+            crate::vlog!("-showwindows: no second X connection for the core crossings ({e})");
+            None
+        }
+    };
+    state.crossing = super::crossing::Fixer::new(
+        &super::crossing::CORE_SPRITE,
+        state.devs.pointer,
+        state.devs.keyboard,
+        root,
+        oracle,
+    );
+    state.crossing.start(&state.x);
     // one background sweep of entries earlier runs wrote: the first window
     // must not wait on the filesystem
     if desktop_files
@@ -4585,11 +4612,14 @@ fn run(
     state.facts_subscribed = true;
     let mut facts_due = true;
     loop {
+        // the core pointer's sprite as the agent last saw it
+        state.crossing.refresh(&state.x);
         // (with their full sequence numbers: the window sync tells our own
         // configures' notifications from the clients' by them)
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        state.crossing.flush(&state.x);
         if std::mem::take(&mut facts_due) {
             state.wm_facts();
         }
@@ -4613,6 +4643,7 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        state.crossing.flush(&state.x);
         // the X sizes the first configures asked for are known now
         state.first_frames_sized();
         state.dnd_tick();
@@ -4627,6 +4658,7 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        state.crossing.flush(&state.x);
         state.x.flush()?;
         match wl.flush() {
             Ok(()) => {}
@@ -7557,6 +7589,10 @@ impl State {
     }
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
+        // the reverse master's XI_Enter/XI_Leave (`crossing`)
+        if self.crossing.event(&self.x, &ev, seq) {
+            return;
+        }
         self.xsel_event(&ev);
         match ev {
             // A press the bridge injected for the desktop's input: pair the
@@ -9695,7 +9731,7 @@ impl State {
             return;
         }
         self.last_pos = Some((x, y));
-        let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+        self.fake_motion(0, x, y);
         // the motion leaves at once: the loop's own flush is after
         // after_dispatch's repaints (headers, shadows), which would trail
         // the desktop's pointer by a repaint
@@ -9718,7 +9754,7 @@ impl State {
             return;
         }
         self.last_pos = Some((x, y));
-        let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+        self.fake_motion(0, x, y);
         // (as `motion`: the frame's motion leaves at once)
         let _ = self.x.flush();
     }
@@ -10457,16 +10493,7 @@ impl State {
             (ix, iy, l.window, l.grab, l.pos)
         };
         // XTest relative motion: detail 1
-        let _ = xtest::fake_input(
-            &self.x,
-            MOTION_NOTIFY,
-            1,
-            0,
-            self.root,
-            ix as i16,
-            iy as i16,
-            0,
-        );
+        self.fake_motion(1, ix as i16, iy as i16);
         let Some((x, y)) = self.query_pointer() else {
             return;
         };
@@ -10528,6 +10555,93 @@ impl State {
         false
     }
 
+    /// An XTest motion of the reverse pointer (`detail` 0: to x, y; 1: by
+    /// them). Before it, the core pointer's sprite as the agent last saw it,
+    /// so the crossing finds its windows selected; after it, the crossing
+    /// fixer told its request number, and a request after it, so that what
+    /// the X server does after the motion has a later one (`crossing`).
+    fn fake_motion(&mut self, detail: u8, x: i16, y: i16) {
+        // (not between a raise and its motion: they normally leave in one
+        // flush, which a refresh's round trips would split; `motion`'s
+        // `wm_facts` round trip before this can still split them, rare: F10)
+        if !self.crossing.raising() {
+            self.crossing.refresh(&self.x);
+        }
+        self.crossing.moving();
+        if let Ok(c) = xtest::fake_input(&self.x, MOTION_NOTIFY, detail, 0, self.root, x, y, 0) {
+            self.crossing.moved_by(c.sequence_number());
+            if let Ok(n) = self.x.no_operation() {
+                n.ignore_error();
+            }
+        }
+    }
+
+    /// The desktop pointer enters shown window `w` (`wl_pointer.enter`): `w`
+    /// goes on top of the X stacking, and the popups shown stay above it, so
+    /// that the reverse pointer hits it and not a window stacked above it on
+    /// the X screen. With the window sync too: X's stacking follows the
+    /// desktop's only as fast as D-Bus brings it, and the desktop's order also
+    /// holds windows that are not showing (minimised, on another workspace),
+    /// which stay mapped in X. The raise is ours, not the client's
+    /// (`stack_echo`), and the desktop's next order puts X back in line. The
+    /// crossing fixer hears of it before the motion that follows: the raise
+    /// may move the core pointer's sprite into `w` (`Fixer::raised`).
+    pub(super) fn raise_for_pointer(&mut self, w: Window) {
+        // device 2's path as the agent last reported it, before the raise
+        self.crossing.refresh(&self.x);
+        let Ok(c) = self
+            .x
+            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+        else {
+            return;
+        };
+        let first = c.sequence_number();
+        let mut last = first;
+        if self.synced_toplevel(w)
+            && let Some(sync) = self.sync.as_mut()
+        {
+            sync.stack_echo.insert(w, first);
+        }
+        for p in self.popups.clone() {
+            if p != w
+                && let Ok(c) = self
+                    .x
+                    .configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+            {
+                last = c.sequence_number();
+            }
+        }
+        let rect = self
+            .windows
+            .get(&w)
+            .map(|s| (s.at.0, s.at.1, s.width, s.height));
+        self.crossing.raised(w, first, last, rect);
+    }
+
+    /// The crossing events of the motions sent so far, read (one round trip
+    /// after them) and the core ones the X server withheld sent
+    /// (`crossing::Fixer`): before a click, so that they arrive before it.
+    fn crossing_settle(&mut self) {
+        if !self.crossing.unsettled() {
+            return;
+        }
+        self.crossing.settled();
+        let answer = self
+            .x
+            .get_input_focus()
+            .map_err(AnyError::from)
+            .and_then(|c| c.reply().map(drop).map_err(AnyError::from));
+        if let Err(e) = answer {
+            crate::vlog!("-showwindows: no X answer before the click: {e}");
+            return;
+        }
+        let qh = self.qh.clone();
+        while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
+            self.x_event(ev, seq, &qh);
+        }
+        self.crossing.flush(&self.x);
+    }
+
     fn button(&mut self, button: u32, pressed: bool) {
         self.kbd_state.clear_held();
         let Some(b) = x_button(button) else {
@@ -10559,6 +10673,10 @@ impl State {
             );
             return;
         }
+        // a core crossing the X server withheld goes before the click and
+        // before every request the click brings (the focus, the held
+        // window's sync), as the crossing does on a server with one pointer
+        self.crossing_settle();
         let was_held = !self.buttons_down.is_empty();
         if pressed {
             self.buttons_down.push(b);
@@ -10670,6 +10788,12 @@ impl State {
             _ => (6, 7),
         };
         let b = if steps < 0 { neg } else { pos };
+        // a core crossing the X server withheld goes before the wheel's
+        // presses, as the crossing does on a server with one pointer: GTK 2
+        // drops a scroll on a top-level its EnterNotify did not reach yet
+        if steps != 0 {
+            self.crossing_settle();
+        }
         for _ in 0..steps.unsigned_abs().min(20) {
             let _ = xtest::fake_input(&self.x, BUTTON_PRESS, b, 0, self.root, 0, 0, 0);
             let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
@@ -15478,16 +15602,7 @@ impl State {
                 ),
                 Cmd::RaiseWindow { window } => self.dnd_raise(window),
                 Cmd::MovePointer { root } => {
-                    let _ = xtest::fake_input(
-                        &self.x,
-                        MOTION_NOTIFY,
-                        0,
-                        0,
-                        self.root,
-                        root.0,
-                        root.1,
-                        0,
-                    );
+                    self.fake_motion(0, root.0, root.1);
                     let _ = self.x.flush();
                 }
                 Cmd::NudgePointer => {
@@ -15497,9 +15612,8 @@ impl State {
                         } else {
                             x - 1
                         };
-                        let _ =
-                            xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x2, y, 0);
-                        let _ = xtest::fake_input(&self.x, MOTION_NOTIFY, 0, 0, self.root, x, y, 0);
+                        self.fake_motion(0, x2, y);
+                        self.fake_motion(0, x, y);
                         let _ = self.x.flush();
                     }
                 }

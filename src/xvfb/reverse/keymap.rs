@@ -48,7 +48,7 @@ const MAX_KEYMAP: u32 = 16 << 20;
 /// (`pc+de+us:2+inet(evdev)`: GNOME puts every input source of a group, plus the locale's layout, into one
 /// keymap).
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Components {
+pub(in crate::xvfb) struct Components {
     pub keycodes: String,
     pub types: String,
     pub compat: String,
@@ -586,6 +586,8 @@ impl State {
         let mut ways = Vec::new();
         // (a load may leave the X server's latches anywhere: the next state sets them again)
         self.kbd_state.reset();
+        // (and its groups: the core crossings the bridge sends wrap the group into them)
+        self.crossing.keyboard_changed();
         for &kbd in &keyboards {
             match load(
                 &self.x,
@@ -633,7 +635,11 @@ impl State {
 
 /// XkbGetKbdByName on keyboard `kbd` over `x` (which has done XkbUseExtension): the X server compiles the keymap
 /// `c` names and makes it the device's. Waits for the reply, so keys sent after it are read with the new keymap.
-pub(super) fn load_by_name(x: &RustConnection, kbd: u16, c: &Components) -> Result<(), AnyError> {
+pub(in crate::xvfb) fn load_by_name(
+    x: &RustConnection,
+    kbd: u16,
+    c: &Components,
+) -> Result<(), AnyError> {
     let major = x
         .extension_information(xkb::X11_EXTENSION_NAME)?
         .ok_or("no XKB")?
@@ -651,7 +657,7 @@ pub(super) fn load_by_name(x: &RustConnection, kbd: u16, c: &Components) -> Resu
 }
 
 #[cfg(test)]
-pub(super) mod tests {
+pub(in crate::xvfb) mod tests {
     use super::*;
 
     /// A libxkbcommon keymap's header lines, as mutter 50 writes them (the top-level separators as `_`, a
@@ -1197,7 +1203,7 @@ pub(super) mod tests {
         );
     }
 
-    pub(in crate::xvfb::reverse) fn components(symbols: &str) -> Components {
+    pub(in crate::xvfb) fn components(symbols: &str) -> Components {
         Components {
             keycodes: "evdev+aliases(qwertz)".into(),
             types: "complete".into(),

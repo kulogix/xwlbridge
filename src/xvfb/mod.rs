@@ -87,6 +87,8 @@ mod a11ybus;
 mod activation;
 mod attrib;
 mod clip;
+// the desktop pointer's core crossings under the core pointer's parked sprite
+mod crossing;
 mod cursor;
 // -showwindows decorations (docs/no-split.md, "Window decorations")
 mod decor;
@@ -642,6 +644,33 @@ impl AgentBase {
 impl Drop for AgentBase {
     fn drop(&mut self) {
         self.retire();
+    }
+}
+
+/// The core pointer's sprite window and `PointerWindows` entry, published
+/// (`crossing::CORE_SPRITE`) from our grab of the core pointer until we stop:
+/// we park that entry on the root (`crossing::Park`), and the -showwindows
+/// thread sends what the X server withholds before a park lands.
+struct SpriteHeld(u64);
+
+impl SpriteHeld {
+    /// Right after `grab_core` took device 2: its grab's crossing put the
+    /// X server's `PointerWindows[2]` on the root, the sprite stays where it is.
+    fn grabbed(conn: &RustConnection, root: Window) -> SpriteHeld {
+        let sprite = crossing::sprite_path(conn, root, CORE_POINTER)
+            .ok()
+            .and_then(|p| p.last().copied())
+            .unwrap_or(root);
+        if let Some((x, y)) = crossing::core_position(conn, root) {
+            crossing::CORE_SPRITE.at(x, y);
+        }
+        SpriteHeld(crossing::CORE_SPRITE.grabbed(root, sprite))
+    }
+}
+
+impl Drop for SpriteHeld {
+    fn drop(&mut self) {
+        crossing::CORE_SPRITE.stopped(self.0);
     }
 }
 
@@ -1927,6 +1956,12 @@ struct Agent {
     /// focused on, so it types into no X window (the input shield's job for
     /// the keyboard).
     kfocus: Option<Window>,
+    /// With them: the core pointer's sprite window, published while we hold
+    /// the core pointer (`crossing::CORE_SPRITE`).
+    sprite_held: Option<SpriteHeld>,
+    /// With them: parks the core pointer's `PointerWindows` entry on the
+    /// root again whenever its sprite changes window (`crossing::Park`).
+    park: Option<crossing::Park>,
     /// The keyboards whose bells ring the desktop's bell.
     bells: BellKeyboards,
 }
@@ -2043,6 +2078,8 @@ impl Agent {
         )?;
         let mut reverse = None;
         let mut kfocus = None;
+        let mut sprite_held = None;
+        let mut park = None;
         // -showwindows shows this display's windows on the desktop, which
         // needs the reverse master; -reverseinput sets up only the master
         // (for a desktop-side proxy, tools/x11-a11y-proxy)
@@ -2075,6 +2112,13 @@ impl Agent {
                     reverse = Some(devs);
                     kfocus = Some(focus);
                     published.publish_focus(focus);
+                    sprite_held = Some(SpriteHeld::grabbed(&conn, root));
+                    park = Some(crossing::Park::new(
+                        &conn,
+                        root,
+                        focus,
+                        Self::core_grab_mask(),
+                    ));
                 }
                 Err(e) => {
                     if server.config.showwindows {
@@ -2342,6 +2386,8 @@ impl Agent {
             reverse,
             reverse_ignored: 0,
             kfocus,
+            sprite_held,
+            park,
             bells,
         })
     }
@@ -2511,25 +2557,7 @@ impl Agent {
     }
 
     fn grab_core(conn: &RustConnection, root: Window, kfocus: Window) -> Result<(), AnyError> {
-        // An XInput2 grab, with the raw pointer events in its mask: Xorg gives
-        // a grabbing client the grabbed device's raw events only through the
-        // grab (a core grab can't carry them, and they'd be lost). XI_Motion
-        // stands in for the shield's MotionNotify.
-        let mask = xinput::XIEventMask::MOTION
-            | xinput::XIEventMask::RAW_BUTTON_PRESS
-            | xinput::XIEventMask::RAW_BUTTON_RELEASE
-            | xinput::XIEventMask::RAW_MOTION;
-        let status = conn
-            .xinput_xi_grab_device(
-                root,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                CORE_POINTER,
-                x11rb::protocol::xproto::GrabMode::ASYNC,
-                x11rb::protocol::xproto::GrabMode::ASYNC,
-                xinput::GrabOwner::NO_OWNER,
-                &[u32::from(mask)],
-            )?
+        let status = Self::grab_core_on(conn, root, x11rb::NONE, Self::core_grab_mask())?
             .reply()?
             .status;
         if status != x11rb::protocol::xproto::GrabStatus::SUCCESS {
@@ -2541,6 +2569,48 @@ impl Agent {
             x11rb::CURRENT_TIME,
         )?;
         Ok(())
+    }
+
+    /// The event mask of our grab of the core pointer.
+    fn core_grab_mask() -> u32 {
+        // An XInput2 grab, with the raw pointer events in its mask: Xorg gives
+        // a grabbing client the grabbed device's raw events only through the
+        // grab (a core grab can't carry them, and they'd be lost). XI_Motion
+        // stands in for the shield's MotionNotify. XI_Enter and XI_Leave tell
+        // the window the sprite is on at every change, restructures included
+        // (`crossing`: the X server withholds the reverse master's core
+        // crossings there until we park it on the root again).
+        u32::from(
+            xinput::XIEventMask::MOTION
+                | xinput::XIEventMask::ENTER
+                | xinput::XIEventMask::LEAVE
+                | xinput::XIEventMask::RAW_BUTTON_PRESS
+                | xinput::XIEventMask::RAW_BUTTON_RELEASE
+                | xinput::XIEventMask::RAW_MOTION,
+        )
+    }
+
+    /// Our grab of the core pointer on `window`, showing `cursor` (NONE: the
+    /// windows' own); its reply to come.
+    fn grab_core_on(
+        conn: &RustConnection,
+        window: Window,
+        cursor: x11rb::protocol::xproto::Cursor,
+        mask: u32,
+    ) -> Result<
+        x11rb::cookie::Cookie<'_, RustConnection, xinput::XIGrabDeviceReply>,
+        x11rb::errors::ConnectionError,
+    > {
+        conn.xinput_xi_grab_device(
+            window,
+            x11rb::CURRENT_TIME,
+            cursor,
+            CORE_POINTER,
+            x11rb::protocol::xproto::GrabMode::ASYNC,
+            x11rb::protocol::xproto::GrabMode::ASYNC,
+            xinput::GrabOwner::NO_OWNER,
+            &[mask],
+        )
     }
 
     /// Keeps the core pointer grabbed and the core keyboard on our window
@@ -2626,6 +2696,10 @@ impl Agent {
                 self.housekeeping()?;
                 last_house = Instant::now();
             }
+            // (before the events: what it reads while it waits is among them)
+            if let Some(p) = self.park.as_mut() {
+                p.run(&self.conn);
+            }
             while let Some(ev) = self.conn.poll_for_event()? {
                 self.handle(ev);
             }
@@ -2665,6 +2739,9 @@ impl Agent {
                 },
             ];
             let mut timeout = HOUSEKEEPING;
+            if let Some(due) = self.park.as_ref().and_then(crossing::Park::next_due) {
+                timeout = timeout.min(due.saturating_duration_since(Instant::now()));
+            }
             if let Some(due) = record::lock(&self.holds).next_due() {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
             }
@@ -2824,6 +2901,14 @@ impl Agent {
                 });
                 self.pos_dirty |= forward;
             }
+            // -showwindows / -reverseinput: the core pointer's crossings,
+            // through our grab: the window its sprite is on now, and our
+            // park's (`crossing::Park`)
+            Event::XinputEnter(_) | Event::XinputLeave(_) if self.sprite_held.is_some() => {
+                if let Some(p) = self.park.as_mut() {
+                    p.event(&crossing::CORE_SPRITE, &ev);
+                }
+            }
             // -showwindows / -reverseinput: the core pointer's motion, through
             // our grab (the shield's MotionNotify, which is down)
             Event::XinputMotion(e) if self.reverse.is_some() && e.deviceid == CORE_POINTER => {
@@ -2833,6 +2918,10 @@ impl Agent {
                 };
                 self.pos = Some(((e.root_x >> 16) as i16, (e.root_y >> 16) as i16));
                 self.pos_dirty |= forward;
+                // (where the bridge's raise of a shown window may move its sprite)
+                if let (Some(_), Some((x, y))) = (&self.sprite_held, self.pos) {
+                    crossing::CORE_SPRITE.at(x, y);
+                }
             }
             Event::MotionNotify(e) => {
                 // where the server put the pointer: settles the raw motion,
@@ -5321,6 +5410,11 @@ mod tests {
             x11rb::rust_connection::RustConnection::connect(Some(&self.display))
                 .expect("connect to the test Xvfb")
                 .0
+        }
+
+        /// Xvnc's private RFB socket (an Xvnc's only).
+        pub(super) fn rfb_socket(&self) -> Option<std::path::PathBuf> {
+            self._dir.as_ref().map(|d| d.0.join(super::XVNC_SOCKET))
         }
     }
 

@@ -2,7 +2,7 @@
 
 use wayland_client::protocol::wl_pointer;
 use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle, WEnum};
-use x11rb::protocol::xproto::{ConfigureWindowAux, ConnectionExt as _, StackMode, Window};
+use x11rb::protocol::xproto::Window;
 
 use super::{State, Target, scroll_forgets, x_button};
 use crate::xvfb::decor;
@@ -287,29 +287,8 @@ impl State {
         );
         if w != self.root {
             // the reverse pointer must hit this window, not one stacked
-            // above it on the X screen; the popups shown stay above it. With
-            // the window sync too: X's stacking follows the desktop's only as
-            // fast as D-Bus brings it, and the desktop's order also holds
-            // windows that are not showing (minimised, on another workspace),
-            // which stay mapped in X. The raise is ours, not the client's
-            // (`stack_echo`), and the desktop's next order puts X back in
-            // line.
-            if let Ok(c) = self
-                .x
-                .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
-                && self.synced_toplevel(w)
-                && let Some(sync) = self.sync.as_mut()
-            {
-                sync.stack_echo.insert(w, c.sequence_number());
-            }
-            for p in self.popups.clone() {
-                if p != w {
-                    let _ = self.x.configure_window(
-                        p,
-                        &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
-                    );
-                }
-            }
+            // above it on the X screen
+            self.raise_for_pointer(w);
         }
         self.motion(w, sx, sy, None);
         self.update_hover();

@@ -41,11 +41,89 @@ enum Shape {
 }
 
 /// RENDER's means to make ARGB cursors.
-struct Argb {
+pub(super) struct Argb {
     /// The a8r8g8b8 picture format.
     format: render::Pictformat,
     /// A GC for depth-32 pixmaps.
     gc: Gcontext,
+}
+
+impl Argb {
+    /// RENDER ≥ 0.5 (ARGB cursors) and its a8r8g8b8 format, or `None`.
+    pub(super) fn new(conn: &RustConnection, root: Window) -> Result<Option<Argb>, AnyError> {
+        let v = render::query_version(conn, 0, 11)?.reply()?;
+        if (v.major_version, v.minor_version) < (0, 5) {
+            return Ok(None);
+        }
+        let formats = render::query_pict_formats(conn)?.reply()?;
+        let Some(format) = formats.formats.iter().find(|f| {
+            let d = &f.direct;
+            f.type_ == PictType::DIRECT
+                && f.depth == 32
+                && (d.alpha_shift, d.alpha_mask) == (24, 0xff)
+                && (d.red_shift, d.red_mask) == (16, 0xff)
+                && (d.green_shift, d.green_mask) == (8, 0xff)
+                && (d.blue_shift, d.blue_mask) == (0, 0xff)
+        }) else {
+            return Ok(None);
+        };
+        let pix = conn.generate_id()?;
+        conn.create_pixmap(32, pix, root, 1, 1)?;
+        let gc = conn.generate_id()?;
+        conn.create_gc(gc, pix, &CreateGCAux::new())?;
+        conn.free_pixmap(pix)?;
+        Ok(Some(Argb {
+            format: format.id,
+            gc,
+        }))
+    }
+
+    /// An ARGB cursor of `image` (0xAARRGGBB, premultiplied as the X server
+    /// keeps them), its requests sent but not checked.
+    pub(super) fn cursor<'c>(
+        &self,
+        conn: &'c RustConnection,
+        root: Window,
+        (width, height): (u16, u16),
+        (xhot, yhot): (u16, u16),
+        image: &[u32],
+    ) -> Result<(Cursor, x11rb::cookie::VoidCookie<'c, RustConnection>), AnyError> {
+        if width == 0 || height == 0 || image.len() < usize::from(width) * usize::from(height) {
+            return Err("bad sprite size".into());
+        }
+        let pix = conn.generate_id()?;
+        conn.create_pixmap(32, pix, root, width, height)?;
+        // in rows, each request within the X server's limit
+        let row = usize::from(width) * 4;
+        let rows =
+            ((conn.maximum_request_bytes().saturating_sub(64)) / row).clamp(1, usize::from(height));
+        let data = argb_bytes(
+            &image[..usize::from(width) * usize::from(height)],
+            conn.setup().image_byte_order == ImageOrder::MSB_FIRST,
+        );
+        for (i, chunk) in data.chunks(rows * row).enumerate() {
+            conn.put_image(
+                ImageFormat::Z_PIXMAP,
+                pix,
+                self.gc,
+                width,
+                (chunk.len() / row) as u16,
+                0,
+                (i * rows) as i16,
+                0,
+                32,
+                chunk,
+            )?;
+        }
+        let pic = conn.generate_id()?;
+        render::create_picture(conn, pic, pix, self.format, &Default::default())?;
+        let cursor = conn.generate_id()?;
+        let (x, y) = clamp_hotspot(width, height, xhot, yhot);
+        let made = render::create_cursor(conn, cursor, pic, x, y)?;
+        render::free_picture(conn, pic)?;
+        conn.free_pixmap(pix)?;
+        Ok((cursor, made))
+    }
 }
 
 pub struct CursorSync {
@@ -53,7 +131,6 @@ pub struct CursorSync {
     /// Where the cursor is defined: the window on top, and the root.
     windows: Vec<Window>,
     argb: Argb,
-    big_endian: bool,
     /// A fully transparent cursor, for a hidden pointer; kept for good.
     invisible: Cursor,
     /// The ARGB cursor in use, if any.
@@ -68,7 +145,7 @@ impl CursorSync {
     /// Fails if the X server can't make ARGB cursors (RENDER < 0.5); the X
     /// server's own cursor then stays (Xvfb and Xvnc have RENDER 0.11).
     pub fn new(conn: &RustConnection, root: Window, top: Window) -> Result<CursorSync, AnyError> {
-        let argb = Self::argb(conn, root)?.ok_or("the X server can't make ARGB cursors")?;
+        let argb = Argb::new(conn, root)?.ok_or("the X server can't make ARGB cursors")?;
         // invisible: a 1x1 core cursor whose mask is clear
         let pix = conn.generate_id()?;
         conn.create_pixmap(1, pix, root, 1, 1)?;
@@ -96,41 +173,11 @@ impl CursorSync {
             root,
             windows,
             argb,
-            big_endian: conn.setup().image_byte_order == ImageOrder::MSB_FIRST,
             invisible,
             current: None,
             serial: None,
             applied: None,
         })
-    }
-
-    /// RENDER ≥ 0.5 (ARGB cursors) and its a8r8g8b8 format, or `None`.
-    fn argb(conn: &RustConnection, root: Window) -> Result<Option<Argb>, AnyError> {
-        let v = render::query_version(conn, 0, 11)?.reply()?;
-        if (v.major_version, v.minor_version) < (0, 5) {
-            return Ok(None);
-        }
-        let formats = render::query_pict_formats(conn)?.reply()?;
-        let Some(format) = formats.formats.iter().find(|f| {
-            let d = &f.direct;
-            f.type_ == PictType::DIRECT
-                && f.depth == 32
-                && (d.alpha_shift, d.alpha_mask) == (24, 0xff)
-                && (d.red_shift, d.red_mask) == (16, 0xff)
-                && (d.green_shift, d.green_mask) == (8, 0xff)
-                && (d.blue_shift, d.blue_mask) == (0, 0xff)
-        }) else {
-            return Ok(None);
-        };
-        let pix = conn.generate_id()?;
-        conn.create_pixmap(32, pix, root, 1, 1)?;
-        let gc = conn.generate_id()?;
-        conn.create_gc(gc, pix, &CreateGCAux::new())?;
-        conn.free_pixmap(pix)?;
-        Ok(Some(Argb {
-            format: format.id,
-            gc,
-        }))
     }
 
     /// Makes the desktop's current sprite the X server's cursor, if it changed
@@ -216,38 +263,9 @@ impl CursorSync {
             return Err("bad sprite size".into());
         }
         debug_assert_premultiplied(&image[..usize::from(width) * usize::from(height)]);
-        let argb = &self.argb;
-        let pix = conn.generate_id()?;
-        conn.create_pixmap(32, pix, self.root, width, height)?;
-        // in rows, each request within the X server's limit
-        let row = usize::from(width) * 4;
-        let rows =
-            ((conn.maximum_request_bytes().saturating_sub(64)) / row).clamp(1, usize::from(height));
-        let data = argb_bytes(
-            &image[..usize::from(width) * usize::from(height)],
-            self.big_endian,
-        );
-        for (i, chunk) in data.chunks(rows * row).enumerate() {
-            conn.put_image(
-                ImageFormat::Z_PIXMAP,
-                pix,
-                argb.gc,
-                width,
-                (chunk.len() / row) as u16,
-                0,
-                (i * rows) as i16,
-                0,
-                32,
-                chunk,
-            )?;
-        }
-        let pic = conn.generate_id()?;
-        render::create_picture(conn, pic, pix, argb.format, &Default::default())?;
-        let cursor = conn.generate_id()?;
-        let (x, y) = clamp_hotspot(width, height, xhot, yhot);
-        let made = render::create_cursor(conn, cursor, pic, x, y)?;
-        render::free_picture(conn, pic)?;
-        conn.free_pixmap(pix)?;
+        let (cursor, made) =
+            self.argb
+                .cursor(conn, self.root, (width, height), (xhot, yhot), image)?;
         // a round trip, but only when the sprite changes
         made.check()?;
         Ok(cursor)

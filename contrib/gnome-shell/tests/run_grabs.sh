@@ -12,11 +12,15 @@
 # focus and lets go within 200 ms, Shift_L held across a grab's start (the grab must get keysyms A and B), and a key
 # held 1500 ms in a grab (B's KeyPress count, repeats included, within 25% of R's) all get the desktop's real keys
 # as on R, with exact press and release counts (an echo loop would add some). gtk_menu_probe.py opens a GTK 3 menu
-# with a real click, checks that it takes the GTK toplevel's ClientPointer and closes on an outside click. Both
-# displays' outputs are printed; the statuses they have in common must be the same. The known differences are
-# asserted as such: B holds the virtual core pointer (device 2), so an X client's XIGrabDevice of device 2 and an
-# unadopted client's GrabPointer get AlreadyGrabbed (1) on B where R grants them (0); toolkit grabs from a client
-# with a shown window go to its ClientPointer (the reverse master on B) and match R. 42 checks.
+# with a real click, checks that it takes the GTK toplevel's ClientPointer and closes on an outside click.
+# core_crossing.py maps P over the screen centre, where B's core pointer sits, and Q and O clear of it; the real
+# pointer goes O -> P -> O -> Q -> O and the client's core EnterNotify/LeaveNotify must be R's, window by window and
+# in order (on B the agent keeps the core pointer's PointerWindows entry on the root, so the X server's
+# multi-pointer rule withholds nothing from P and sends them all itself). Both displays' outputs are printed; the
+# statuses they have in common must be the same. The known differences are asserted as such: B holds the virtual
+# core pointer (device 2), so an X client's XIGrabDevice of device 2 and an unadopted client's GrabPointer get
+# AlreadyGrabbed (1) on B where R grants them (0); toolkit grabs from a client with a shown window go to its
+# ClientPointer (the reverse master on B) and match R. 54 checks.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grabs.sh /xwlbridge [xvnc|xvfb]
@@ -190,10 +194,31 @@ menu() {
   fi
   touch "$stop"; wait $p 2>/dev/null
 }
+# $1 R|B, $2 output: core_crossing.py's windows P (over the core pointer's sprite), Q and O; the real pointer goes
+# O -> P -> O -> Q -> O, with a pause at each, and the script reports the core crossings each window got
+crossing() {
+  local d=$1 out=$2 stop=$OUT/stop.crossing.$1
+  rm -f "$stop" "$stop.start"
+  run "$d" core_crossing.py "$out" "$stop" &
+  local p=$!
+  waitline "$out" '^ready' 30
+  local px py ox oy qx qy x y w h
+  read -r _ _ x y w h <<<"$(grep '^geometry P ' "$out" | tail -1)"; px=$((x + w / 2)); py=$((y + h / 2))
+  read -r _ _ x y w h <<<"$(grep '^geometry Q ' "$out" | tail -1)"; qx=$((x + w / 2)); qy=$((y + h / 2))
+  read -r _ _ x y w h <<<"$(grep '^geometry O ' "$out" | tail -1)"; ox=$((x + w / 2)); oy=$((y + h / 2))
+  input move "$ox" "$oy" sleep 300 move "$ox" "$oy" sleep 500
+  touch "$stop.start"
+  waitline "$out" '^armed' 30
+  input move "$px" "$py" sleep 500 move "$ox" "$oy" sleep 500 move "$qx" "$qy" sleep 500 move "$ox" "$oy" sleep 600
+  touch "$stop"
+  waitline "$out" '^counts O ' 30
+  wait $p 2>/dev/null
+}
 grabs B "$OUT/grabs.B"; grabs R "$OUT/grabs.R"
 unadopted B "$OUT/unadopted.B"; unadopted R "$OUT/unadopted.R"
 menu B "$OUT/menu.B"; menu R "$OUT/menu.R"
-for f in grabs unadopted menu; do
+crossing B "$OUT/crossing.B"; crossing R "$OUT/crossing.R"
+for f in grabs unadopted menu crossing; do
   echo "==== $f on B ($ENGINE)"; cat "$OUT/$f.B"
   echo "==== $f on R (GNOME's Xwayland)"; cat "$OUT/$f.R"
 done
@@ -275,6 +300,38 @@ check "the GTK 3 menu holds the GTK toplevel's ClientPointer on B" \
   "$(grep -c '^menu-xigrab device=.* status=1$' "$OUT/menu.B")" 1
 check "the GTK 3 menu holds the GTK toplevel's ClientPointer on R" \
   "$(grep -c '^menu-xigrab device=.* status=1$' "$OUT/menu.R")" 1
+# the core crossings: P is the window under device 2's sprite on B (the soundness of the comparison), Q is not
+counts() { grep "^counts $2 " "$1" | awk '{print $4, $6}'; }
+check "B's core pointer (device 2) is in P, the window over the screen centre" \
+  "$(grep -c '^core-pointer .* deepest P$' "$OUT/crossing.B")" 1
+check "B's core pointer is not in Q" "$(grep -c '^core-pointer .* deepest Q$' "$OUT/crossing.B")" 0
+check "P gets the desktop pointer's core EnterNotify and LeaveNotify on R" "$(counts "$OUT/crossing.R" P)" "1 1"
+check "Q gets the desktop pointer's core EnterNotify and LeaveNotify on R" "$(counts "$OUT/crossing.R" Q)" "1 1"
+check "Q (clear of the core pointer) gets them on B" "$(counts "$OUT/crossing.B" Q)" "1 1"
+# each crossing of window $2 without its root position (the window manager may shift a window by a few pixels),
+# without send_event ($7, compared on its own below) and without the focus flag ($8: whether the keyboard focus is
+# the window, an ancestor or PointerRoot, which is the focus's state, not the crossing's)
+crossings() { grep "^crossing $2 " "$1" | awk '{print $3, $4, $5, $6, $9, $11}'; }
+check "Q's core crossings on B are R's (detail, mode, child, same-screen, window coordinates)" \
+  "$(crossings "$OUT/crossing.B" Q)" "$(crossings "$OUT/crossing.R" Q)"
+# P: the X server's multi-pointer rule (HasPointer, dix/enterleave.c) withholds the reverse master's core crossings
+# from the window in device 2's PointerWindows entry; the agent parks that entry on the root (src/xvfb/crossing.rs,
+# `Park`), so the X server sends P's itself
+check "P (under the core pointer's sprite) gets the desktop pointer's core EnterNotify and LeaveNotify on B" \
+  "$(counts "$OUT/crossing.B" P)" "1 1"
+check "P's core crossings on B are R's (detail, mode, child, same-screen, window coordinates)" \
+  "$(crossings "$OUT/crossing.B" P)" "$(crossings "$OUT/crossing.R" P)"
+check "P's core crossings on B are the X server's own (send_event clear)" \
+  "$(grep -c '^crossing P .* send_event=0 ' "$OUT/crossing.B")" 2
+check "Q's core crossings on B are the X server's own (send_event clear)" \
+  "$(grep -c '^crossing Q .* send_event=0 ' "$OUT/crossing.B")" 2
+check "O gets on B the core crossings it gets on R (no extra event)" \
+  "$(counts "$OUT/crossing.B" O)" "$(counts "$OUT/crossing.R" O)"
+# the whole ordered sequence the client got (one client owns P, Q and O: an EnterNotify on O before P's LeaveNotify
+# makes a GTK 2 app lose O's hover, and a click without motion after it), window by window as above plus send_event
+ordered() { grep '^crossing ' "$1" | awk '{print $2, $3, $4, $5, $6, $7, $9, $11}' | paste -sd ';'; }
+check "the client's core crossings on B are R's, in R's order (window, kind, detail, mode, child, send_event, same-screen, window coordinates)" \
+  "$(ordered "$OUT/crossing.B")" "$(ordered "$OUT/crossing.R")"
 check "the bridge's log reports its grab of the core pointer" \
   "$(grep -c "the core pointer is grabbed and" "$OUT/bridge.log")" 1
 echo "run_grabs.sh ($ENGINE): $PASS passed, $FAIL failed"
