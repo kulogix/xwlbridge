@@ -11586,11 +11586,19 @@ impl State {
     /// How long the main loop may sleep before a commit hold's bound passes:
     /// a client that never draws still gets its frame (at most 100 ms after
     /// a configure, or 250 ms for a new window's first frame).
+    ///
+    /// A suspended window's hold is skipped: `try_paint` returns before
+    /// [`CommitHold::blocked`] while it is suspended (`suspended`), so the
+    /// hold cannot end and its expired bound would otherwise be a `Some(0)`
+    /// every turn and keep the loop awake. The hold is re-evaluated when the
+    /// window is unsuspended (`try_paint` calls `blocked` then), exactly as
+    /// for a window that is not suspended.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let us = self
             .windows
             .values()
+            .filter(|s| !s.suspended)
             .filter_map(|s| s.commit_hold.remaining(now))
             .min()?
             .as_micros();

@@ -8117,6 +8117,110 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_suspended_windows_commit_hold_does_not_keep_the_loop_awake_and_works_again_after_unsuspend()
+     {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = shown_plain(&mut bed, 200, 150);
+        let (toplevel, xdg) = {
+            let s = &bed.state.windows[&w];
+            let Role::Toplevel(t) = &s.role else {
+                panic!("not a toplevel");
+            };
+            (t.id().protocol_id(), s.xdg_surface.id().protocol_id())
+        };
+        // a configure's bounded wait: its target size differs from X's size,
+        // so it stays in force until its bound passes
+        bed.state
+            .windows
+            .get_mut(&w)
+            .unwrap()
+            .commit_hold
+            .hold((300, 200), fake_clock(), false);
+        assert_eq!(
+            bed.state.commit_timeout_ms(),
+            Some(100),
+            "the hold's bound is the main loop's poll timeout"
+        );
+
+        // the compositor suspends the window: the hold must not keep the loop
+        // awake while the window cannot commit anything. Its bound passes
+        // while it is hidden (try_paint never calls blocked for a suspended
+        // window), which is the spin bug: without the fix the poll timeout is
+        // Some(0) every turn.
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[9]);
+        bed.settle();
+        assert!(bed.state.windows[&w].suspended);
+        advance(100);
+        assert_eq!(
+            bed.state.commit_timeout_ms(),
+            None,
+            "a suspended window's expired hold is not a poll timeout"
+        );
+
+        // unsuspended: the hold is re-evaluated; its bound has passed while
+        // hidden, so the held commit goes out at once
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[]);
+        bed.settle();
+        assert!(!bed.state.windows[&w].suspended);
+        let frames = bed.state.windows[&w].frames;
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            bed.state.windows[&w].frames,
+            frames + 1,
+            "the held commit goes out when the window shows again"
+        );
+        assert_eq!(bed.state.commit_timeout_ms(), None, "the hold is over");
+    }
+
+    #[test]
+    fn a_suspended_window_does_not_spin_the_main_loop_over_a_second() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = shown_plain(&mut bed, 200, 150);
+        let (toplevel, xdg) = {
+            let s = &bed.state.windows[&w];
+            let Role::Toplevel(t) = &s.role else {
+                panic!("not a toplevel");
+            };
+            (t.id().protocol_id(), s.xdg_surface.id().protocol_id())
+        };
+        bed.state
+            .windows
+            .get_mut(&w)
+            .unwrap()
+            .commit_hold
+            .hold((300, 200), fake_clock(), false);
+        bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[9]);
+        bed.settle();
+        assert!(bed.state.windows[&w].suspended);
+        // its bound passes while it is suspended: without the fix the hold
+        // stays set and its remaining time is 0
+        advance(100);
+
+        // the main loop's turns over a simulated second: each turn sleeps for
+        // the computed timeout (0 would spin without advancing the clock)
+        let mut turns = 0u32;
+        let mut virtual_ms = 0u64;
+        while virtual_ms < 1000 && turns < 10_000 {
+            let timeout = bed.state.commit_timeout_ms().unwrap_or(1000);
+            virtual_ms = virtual_ms.saturating_add(u64::try_from(timeout.max(0)).unwrap_or(1000));
+            turns += 1;
+        }
+        assert!(
+            turns < 100,
+            "a suspended window spun the loop {turns} times over a second"
+        );
+    }
+
+    #[test]
     fn a_shown_popup_moved_by_its_client_is_repositioned_not_remade() {
         let mut bed = bed!(true, []);
         let w = bed.window((20, 20, 300, 200), false, &[]);
