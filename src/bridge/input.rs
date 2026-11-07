@@ -1619,6 +1619,76 @@ impl Input {
     }
 }
 
+/// A recording backend for tests outside this module (the -showwindows
+/// echo tests): what reaches the compositor, as the tests below record it.
+#[cfg(all(test, feature = "xvfb"))]
+pub(crate) mod recorder {
+    use super::*;
+    use std::sync::Arc;
+
+    /// What reached the compositor, as "k30+" / "b272-" / "m" / "r" / "s1" lines.
+    #[derive(Clone, Default)]
+    pub(crate) struct Log(Arc<Mutex<Vec<String>>>);
+    impl Log {
+        pub(crate) fn take(&self) -> Vec<String> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+    struct Ptr(Log);
+    struct Kbd(Log);
+    impl VirtualPointer for Ptr {
+        fn motion_absolute(&self, _: u32, _: u32, _: u32, _: u32, _: u32) {
+            self.0.0.lock().unwrap().push("m".into());
+        }
+        fn motion(&self, _: u32, _: f64, _: f64) {
+            self.0.0.lock().unwrap().push("r".into());
+        }
+        fn button(&self, _: u32, button: u32, state: ButtonState) {
+            let s = if state == ButtonState::Pressed {
+                "+"
+            } else {
+                "-"
+            };
+            self.0.0.lock().unwrap().push(format!("b{button}{s}"));
+        }
+        fn axis(&self, _: u32, _: Axis, _: f64) {}
+        fn axis_source(&self, _: AxisSource) {}
+        fn axis_discrete(&self, _: u32, _: Axis, _: f64, d: i32) {
+            self.0.0.lock().unwrap().push(format!("s{d}"));
+        }
+        fn frame(&self) {}
+    }
+    impl VirtualKeyboard for Kbd {
+        fn keymap(&self, _: u32, _: BorrowedFd, _: u32) {}
+        fn key(&self, _: u32, key: u32, state: u32) {
+            let s = if state != 0 { "+" } else { "-" };
+            self.0.0.lock().unwrap().push(format!("k{key}{s}"));
+        }
+        fn modifiers(&self, _: u32, _: u32, _: u32, _: u32) {}
+    }
+
+    /// When X clients last injected input, as `Input::last_input` keeps it
+    /// (a departed client's lingering holds are timed from it).
+    pub(crate) fn last_input_ms(input: &Input) -> u64 {
+        input.last_input_ms.load(Ordering::Relaxed)
+    }
+
+    /// Installs a recording pointer and keyboard (and a keymap) as `input`'s
+    /// devices; the log has what reaches them.
+    pub(crate) fn install(input: &Input) -> Log {
+        let log = Log::default();
+        input.set_devices(
+            Box::new(|| {}),
+            Box::new(Ptr(log.clone())),
+            Box::new(Kbd(log.clone())),
+        );
+        let null = std::fs::File::open("/dev/null").unwrap();
+        use std::os::fd::AsFd;
+        input.set_keymap(1, null.as_fd(), 0);
+        log
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

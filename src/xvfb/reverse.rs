@@ -3697,6 +3697,10 @@ struct State {
     keys_held: coreroute::Held,
     /// The core keyboard as the route for another client's grab of it (`coreroute`).
     core_route: coreroute::CoreRoute,
+    /// -engine xwayland: the wlhost seat and its wl_seat's registry name,
+    /// whose Xwayland devices this thread keeps on the reverse master
+    /// (`seatwiring`).
+    engine_seat: Option<(super::wlhost::Seat, u32)>,
     /// The number of Wayland dispatches worked so far (`-verbose`): the
     /// measurement's event order is per dispatch.
     dispatch_count: u64,
@@ -4301,6 +4305,7 @@ fn new_state(
         cursor: None,
         keys_held: coreroute::Held::default(),
         core_route: coreroute::CoreRoute::default(),
+        engine_seat: None,
         dispatch_count: 0,
         dispatch_tagged: std::cell::Cell::new(false),
         injected_keys: Vec::new(),
@@ -4462,6 +4467,22 @@ fn run(
         auth.cookie,
     )?;
     let root = state.root;
+    // -engine xwayland: the wlhost seat's devices go on the reverse master,
+    // now and after every hierarchy change (seatwiring.rs); until they are,
+    // the seat holds its input
+    if let Some(seat) = super::engine_seat()
+        && let Some(n) = seat.name()
+    {
+        match super::seatwiring::select_hierarchy(&state.x, root) {
+            Ok(()) => {
+                state.engine_seat = Some((seat, n));
+                state.rewire(None);
+            }
+            Err(e) => crate::warning!(
+                "-showwindows: can't follow the input devices ({e}): the Wayland seat's input stays held"
+            ),
+        }
+    }
     // the core keyboard's route, on a connection of its own whose ClientPointer stays the core pointer
     match super::connect(display, auth) {
         Ok((route, _)) => state.attach_core_route(route),
@@ -7669,6 +7690,20 @@ impl State {
         children
     }
 
+    /// Wires the wlhost seat's devices onto the reverse master (at start,
+    /// `flags` None, and on every hierarchy change) and tells the seat
+    /// whether they all are: until then it holds its input.
+    fn rewire(&mut self, flags: Option<xinput::HierarchyMask>) {
+        let Some((seat, n)) = &self.engine_seat else {
+            return;
+        };
+        let missing = match flags {
+            None => super::seatwiring::wire(&self.x, *n, self.devs.pointer),
+            Some(flags) => super::seatwiring::on_hierarchy(&self.x, *n, self.devs.pointer, flags),
+        };
+        seat.set_wired(missing == 0);
+    }
+
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
         // the reverse master's XI_Enter/XI_Leave (`crossing`)
         if self.crossing.event(&self.x, &ev, seq) {
@@ -7685,6 +7720,9 @@ impl State {
             Event::XinputRawButtonPress(e) if self.devs.owns(e.deviceid) => {
                 self.note_x_press(e.time);
             }
+            // a device came, went, was re-enabled or moved: the seat's
+            // devices go (back) on the reverse master
+            Event::XinputHierarchy(e) => self.rewire(Some(e.flags)),
             // A window of the bridge's own (a restarted agent's clipboard
             // window): its connection keeps its devices
             Event::CreateNotify(e) if e.parent == self.root && self.bridge_window(e.window) => {

@@ -131,6 +131,9 @@ mod text;
 // the -showwindows X tray (gnome and xvfb only; see tray::enabled for the setting)
 #[cfg_attr(not(all(feature = "gnome", feature = "xvfb")), allow(dead_code))]
 mod tray;
+// -engine xwayland -showwindows: the wlhost seat's Xwayland devices on the
+// reverse master, and the agent's echo guard for them
+mod seatwiring;
 mod wlhost;
 // -showwindows' window sync with the desktop (reverse.rs)
 mod winsync;
@@ -786,6 +789,39 @@ fn engine_resizer() -> Option<wlhost::Resizer> {
         .and_then(|e| e.host.as_ref().map(wlhost::Host::resizer))
 }
 
+/// Makes -showwindows' seat on -engine xwayland's compositor, before
+/// Xwayland starts on its `w`x`h` toplevel, and returns its wl_seat's
+/// registry name. Pointer only: no touch until the host seat has one, and
+/// keys stay on XTest. Its input is held until the reverse thread has its
+/// devices on the reverse master (seatwiring.rs).
+///
+/// The pointer is entered on the X screen (the compositor's only surface)
+/// at once, at the screen's centre, where the X server starts every pointer
+/// (dix InitializeSprite), so the enter moves nothing. A seat whose pointer
+/// never entered makes Xwayland's XYToWindow give the sprite of the master
+/// its devices are on the root window (sprite_check_lost_focus: the pointer
+/// "left for a Wayland window"), so no click would reach an X window on that
+/// master: the core pointer before the wiring, the reverse master after it
+/// (measured on Xwayland 24.1.10). On GNOME the seat is entered whenever the
+/// pointer is over an X window; here the X screen is all there is.
+fn showwindows_seat(compositor: &wlhost::Host, (w, h): (u16, u16)) -> Option<u32> {
+    let seat = compositor.seat();
+    let n = seat.create_seat(1)?;
+    seat.enter(f64::from(w / 2), f64::from(h / 2));
+    seat.set_wired(false);
+    Some(n)
+}
+
+/// The seat of -engine xwayland's compositor (made under -showwindows; see
+/// [`wlhost::Seat::name`]).
+fn engine_seat() -> Option<wlhost::Seat> {
+    ENGINE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .and_then(|e| e.host.as_ref().map(wlhost::Host::seat))
+}
+
 /// Whether the X server [`start`] started is still running.
 fn engine_running() -> bool {
     ENGINE
@@ -980,6 +1016,16 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
             }
             _ => {
                 let (compositor, sock) = wlhost::Host::start(w, h)?;
+                // -showwindows: the seat exists when Xwayland starts, as on
+                // GNOME, so its devices are there from the start
+                if server.config.showwindows {
+                    match showwindows_seat(&compositor, (w, h)) {
+                        Some(n) => {
+                            crate::vlog!("xwayland: the seat is wl_seat {n} (xwayland-pointer:{n})")
+                        }
+                        None => crate::warning!("xwayland: the compositor made no seat"),
+                    }
+                }
                 cmd.env("WAYLAND_SOCKET", sock.as_raw_fd().to_string())
                     .env_remove("WAYLAND_DISPLAY");
                 host = Some(compositor);
@@ -1279,6 +1325,14 @@ struct Target {
     own_mask: u32,
     /// The XTest devices' ids (raw events from other devices aren't injected).
     xtest_devices: Vec<u16>,
+    /// -engine xwayland -showwindows: the registry name of the wlhost seat's
+    /// wl_seat (the `N` of `xwayland-pointer:N`), and that seat's slave
+    /// devices: their raw events are the desktop's own input, never sent
+    /// back to it (see `seatwiring`).
+    seat_name: Option<u32>,
+    seat_devices: Vec<u16>,
+    /// The seat's raw button releases dropped (for the log and the tests).
+    seat_releases_dropped: u64,
     /// Another client has the pointer / the keyboard grabbed.
     pointer_grabbed: bool,
     keyboard_grabbed: bool,
@@ -2235,6 +2289,14 @@ impl Agent {
         let motions = Arc::new(motion::MotionLog::default());
         let rec_motions = motions.clone();
         let xtest_devices = xtest_devices(&conn)?;
+        let seat_name = (server_engine == EngineType::Xwayland && server.config.showwindows)
+            .then(engine_seat)
+            .flatten()
+            .and_then(|s| s.name());
+        let seat_devices = match seat_name {
+            Some(n) => seatwiring::query_slaves(&conn, n)?,
+            None => Vec::new(),
+        };
         // where the X focus is now; the root's focus events (selected above)
         // keep it up to date from here on
         // (below the root, ours included: only -showwindows / -reverseinput
@@ -2343,6 +2405,8 @@ impl Agent {
                 own_base,
                 own_mask,
                 xtest_devices,
+                seat_name,
+                seat_devices,
                 focus_inferior,
                 focus_ours,
                 ..Target::default()
@@ -2834,6 +2898,9 @@ impl Agent {
             // a key the desktop never saw pressed; but not the release of a
             // desktop key typed into a client's grab of the core keyboard
             Event::XinputRawKeyRelease(e) => {
+                if self.seat_drops(e.sourceid) {
+                    return;
+                }
                 if self.target.xtest_devices.contains(&e.sourceid)
                     && self
                         .target
@@ -2863,6 +2930,22 @@ impl Agent {
                     .fake_input(AGENT_CLIENT, BUTTON_PRESS, e.detail as u8, 0, 0)
             }
             Event::XinputRawButtonRelease(e) => {
+                // the seat's: the desktop's own release (a smooth scroll's
+                // emulated wheel buttons are released too), which would
+                // release a button any agent-forwarded hold has down
+                // (they are all AGENT_CLIENT's) and count as an X client's
+                // input
+                if self.seat_drops(e.sourceid) {
+                    self.target.seat_releases_dropped += 1;
+                    let n = self.target.seat_releases_dropped;
+                    if n < 4 || n.is_multiple_of(500) {
+                        crate::vlog!(
+                            "xvfb: not forwarding the Wayland seat's raw button releases ({n} so far): \
+                             its devices are not on the reverse master"
+                        );
+                    }
+                    return;
+                }
                 self.flush_motion();
                 self.server
                     .input
@@ -2916,6 +2999,10 @@ impl Agent {
                     Some(p) if p.time == e.time => p.forward,
                     _ => true,
                 };
+                // the seat's moves without a raw event too (Xwayland's warp
+                // to where the desktop's pointer entered goes through
+                // miPointerMove with POINTER_NORAW): the desktop's own
+                let forward = forward && !self.seat_drops(e.sourceid);
                 self.pos = Some(((e.root_x >> 16) as i16, (e.root_y >> 16) as i16));
                 self.pos_dirty |= forward;
                 // (where the bridge's raise of a shown window may move its sprite)
@@ -2972,15 +3059,18 @@ impl Agent {
                     crate::bridge::bell::ring();
                 }
             }
-            Event::XinputHierarchy(_) => match xtest_devices(&self.conn) {
-                Ok(d) => {
-                    if d != self.target.xtest_devices {
-                        crate::vlog!("xvfb: XTest devices now {d:?}");
+            Event::XinputHierarchy(_) => {
+                match xtest_devices(&self.conn) {
+                    Ok(d) => {
+                        if d != self.target.xtest_devices {
+                            crate::vlog!("xvfb: XTest devices now {d:?}");
+                        }
+                        self.target.xtest_devices = d;
                     }
-                    self.target.xtest_devices = d;
+                    Err(e) => crate::warning!("xvfb: can't list input devices: {e}"),
                 }
-                Err(e) => crate::warning!("xvfb: can't list input devices: {e}"),
-            },
+                self.refresh_seat_devices();
+            }
             Event::RandrScreenChangeNotify(_) => {
                 if let Err(e) = self.screen_changed() {
                     crate::warning!("xvfb: following a client's resize: {e}");
@@ -3034,9 +3124,39 @@ impl Agent {
         }
     }
 
+    /// Whether an XI2 event (raw, or the core pointer's motion) from
+    /// `sourceid` is the wlhost seat's: the
+    /// desktop's own input, which must never go back to it, on whatever
+    /// master (before the reverse thread wires a device, it is on the core
+    /// pointer). XWLBRIDGE_REVERSE_ECHO lets it through, as it does the
+    /// reverse master's.
+    fn seat_drops(&self, sourceid: u16) -> bool {
+        seatwiring::agent_drops(sourceid, &self.target.seat_devices)
+            && std::env::var_os("XWLBRIDGE_REVERSE_ECHO").is_none_or(|v| v.is_empty())
+    }
+
+    /// Lists the seat's slave devices again (a device came, went or moved).
+    fn refresh_seat_devices(&mut self) {
+        let Some(n) = self.target.seat_name else {
+            return;
+        };
+        match seatwiring::query_slaves(&self.conn, n) {
+            Ok(d) => {
+                if d != self.target.seat_devices {
+                    crate::vlog!("xvfb: the seat's devices now {d:?}");
+                }
+                self.target.seat_devices = d;
+            }
+            Err(e) => crate::warning!("xvfb: can't list the seat's devices: {e}"),
+        }
+    }
+
     /// Whether the injected event `sig` (from device `source`) goes to the
     /// desktop: see [`attrib`].
     fn forward(&mut self, source: u16, sig: attrib::Sig) -> bool {
+        if self.seat_drops(source) {
+            return false;
+        }
         if !self.target.xtest_devices.contains(&source) {
             return true; // not injected through XTest: nothing to pair it with
         }
@@ -5277,6 +5397,10 @@ mod tests {
         });
     }
 
+    /// What makes a test Xwayland's seat on its compositor (see
+    /// [`TestXvfb::start_xwayland_with_seat`]): the wl_seat's registry name.
+    type MakeSeat = dyn Fn(&super::wlhost::Host) -> Option<u32>;
+
     pub(super) struct TestXvfb {
         child: std::process::Child,
         pub(super) display: String,
@@ -5301,17 +5425,34 @@ mod tests {
             Self::spawn(engine, None)
         }
 
+        /// A rootful Xwayland as -engine xwayland -showwindows starts it: its
+        /// seat made by the bridge's own [`super::showwindows_seat`] before
+        /// Xwayland started, with the wl_seat global's registry name. None
+        /// where Xwayland is not installed.
+        pub(super) fn start_xwayland_showwindows() -> Option<(TestXvfb, u32)> {
+            let make = |h: &super::wlhost::Host| super::showwindows_seat(h, (640, 480));
+            let x = Self::spawn(crate::config::EngineType::Xwayland, Some(&make))?;
+            let name = x.seat.expect("the compositor made the seat");
+            Some((x, name))
+        }
+
         /// A rootful Xwayland as [`TestXvfb::start_engine`] starts it, on a
         /// compositor whose seat was made with `caps` before Xwayland
         /// started (as the input router will), with the wl_seat global's
         /// registry name. None where Xwayland is not installed.
         pub(super) fn start_xwayland_with_seat(caps: u32) -> Option<(TestXvfb, u32)> {
-            let x = Self::spawn(crate::config::EngineType::Xwayland, Some(caps))?;
+            let make = move |h: &super::wlhost::Host| h.seat().create_seat(caps);
+            let x = Self::spawn(crate::config::EngineType::Xwayland, Some(&make))?;
             let name = x.seat.expect("the compositor made the seat");
             Some((x, name))
         }
 
-        fn spawn(engine: crate::config::EngineType, seat_caps: Option<u32>) -> Option<TestXvfb> {
+        /// `make_seat`: -engine xwayland only, makes its compositor's seat
+        /// before Xwayland starts (the wl_seat's registry name).
+        fn spawn(
+            engine: crate::config::EngineType,
+            make_seat: Option<&MakeSeat>,
+        ) -> Option<TestXvfb> {
             raise_fd_limit();
             use crate::config::EngineType;
             use std::io::BufRead;
@@ -5342,8 +5483,8 @@ mod tests {
                 }
                 EngineType::Xwayland => {
                     let (h, sock) = super::wlhost::Host::start(640, 480).ok()?;
-                    if let Some(caps) = seat_caps {
-                        seat = Some(h.seat().create_seat(caps)?);
+                    if let Some(make) = make_seat {
+                        seat = Some(make(&h)?);
                     }
                     let mut c = std::process::Command::new("Xwayland");
                     c.args(["-geometry", "640x480", "-shm"])
@@ -5415,6 +5556,12 @@ mod tests {
         /// Xvnc's private RFB socket (an Xvnc's only).
         pub(super) fn rfb_socket(&self) -> Option<std::path::PathBuf> {
             self._dir.as_ref().map(|d| d.0.join(super::XVNC_SOCKET))
+        }
+
+        /// -engine xwayland: its compositor's seat (made only by
+        /// [`TestXvfb::start_xwayland_with_seat`]).
+        pub(super) fn seat(&self) -> Option<super::wlhost::Seat> {
+            self._host.as_ref().map(super::wlhost::Host::seat)
         }
     }
 

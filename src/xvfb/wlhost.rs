@@ -14,8 +14,10 @@
 //! vblank would, so Present-synced X clients keep their frame rate (Xwayland
 //! falls back to a 1 s timer while a frame callback is outstanding).
 //!
-//! It can also offer Xwayland a Wayland seat, on request ([`Seat::create_seat`];
-//! nothing requests it yet, so input still goes through XTest): only then are
+//! It can also offer Xwayland a Wayland seat, on request ([`Seat::create_seat`]:
+//! `-showwindows` makes it, pointer only, before Xwayland starts, and the
+//! reverse thread puts its devices on the reverse master; nothing routes input
+//! through it yet, so input still goes through XTest): only then are
 //! `wl_seat` v8 (pointer and touch, never a keyboard: Xwayland keeps its XKB
 //! keymap and keys stay on XTest), `zwp_pointer_gestures_v1` v3 and
 //! `zwp_relative_pointer_manager_v1` v1 created, and Xwayland makes its
@@ -28,7 +30,7 @@
 //! It also owns the toplevel: the X screen's size is whatever size it last
 //! configured, which is how the engine follows the desktop's size.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::CString;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -109,6 +111,12 @@ enum InputCmd {
     Sync {
         reply: mpsc::Sender<()>,
     },
+    /// The seat's capabilities change (see [`Seat::set_caps`]).
+    SetCaps {
+        caps: u32,
+    },
+    /// Whether the seat's devices are wired (see [`Seat::set_wired`]).
+    Wired(bool),
     Enter {
         x: f64,
         y: f64,
@@ -235,9 +243,67 @@ struct SeatState {
     swipes: Vec<(ObjectId, ObjectId)>,
     pinches: Vec<(ObjectId, ObjectId)>,
     relative_pointers: Vec<(ObjectId, ObjectId)>,
+    /// Every bound wl_seat (a capability change goes to each, as mutter's
+    /// set_capabilities broadcasts it).
+    seats: Vec<ObjectId>,
+    /// The seat's input is held, not sent ([`Seat::set_wired`]): Xwayland's
+    /// devices for it are not (or no longer) on the reverse master, so what
+    /// they would report could reach the agent's grab of the core pointer.
+    held: bool,
+    /// The input commands held, in order (at most [`HOLD_CAP`] while any
+    /// motion can be dropped).
+    queue: VecDeque<InputCmd>,
+    /// Whether this hold has dropped a motion (logged once per hold).
+    overflowed: bool,
 }
 
+/// How many input commands a hold keeps: past that the oldest motion goes.
+const HOLD_CAP: usize = 1024;
+
+/// The memory bound of a hold that has no motion left to drop (only
+/// enters, buttons, scrolls, gestures and touches): then the oldest command
+/// goes, whatever it is. Not reached by a hold of the few milliseconds the
+/// wiring takes.
+const HOLD_HARD: usize = 8 * HOLD_CAP;
+
 impl SeatState {
+    /// Queues `cmd` while the seat is held. Over [`HOLD_CAP`] the oldest
+    /// absolute or relative motion goes, with its frame when it was alone in
+    /// it; never an enter, button, axis, gesture or touch command, whose loss
+    /// would leave Xwayland with a held button, an open gesture or touch, or
+    /// no focus.
+    fn hold(&mut self, cmd: InputCmd) {
+        self.queue.push_back(cmd);
+        if self.queue.len() <= HOLD_CAP {
+            return;
+        }
+        let motion = self
+            .queue
+            .iter()
+            .position(|c| matches!(c, InputCmd::Motion { .. } | InputCmd::Relative { .. }));
+        let what = match motion {
+            Some(i) => {
+                self.queue.remove(i);
+                let frame_starts = i == 0 || matches!(self.queue.get(i - 1), Some(InputCmd::Frame));
+                if frame_starts && matches!(self.queue.get(i), Some(InputCmd::Frame)) {
+                    self.queue.remove(i);
+                }
+                "the oldest motion"
+            }
+            None if self.queue.len() > HOLD_HARD => {
+                self.queue.pop_front();
+                "the oldest command (no motion left)"
+            }
+            None => return,
+        };
+        if !self.overflowed {
+            self.overflowed = true;
+            crate::vlog!(
+                "xwayland: the seat's held input is over {HOLD_CAP} commands: dropping {what} (once logged)"
+            );
+        }
+    }
+
     fn next_serial(&mut self) -> u32 {
         self.serial = self.serial.wrapping_add(1);
         self.serial
@@ -339,6 +405,8 @@ struct Ctl {
     connected: Arc<AtomicBool>,
     wake: OwnedFd,
     stats: Stats,
+    /// The wl_seat global's registry name, once `CreateSeat` made it.
+    seat_name: Mutex<Option<u32>>,
 }
 
 impl Ctl {
@@ -385,6 +453,29 @@ impl Seat {
             .ok()?;
         self.ctl.poke();
         reply_rx.recv_timeout(Duration::from_secs(2)).ok().flatten()
+    }
+
+    /// The registry name of the seat's `wl_seat` global, once
+    /// [`Seat::create_seat`] has made it (a plain read).
+    pub fn name(&self) -> Option<u32> {
+        *self.ctl.seat_name.lock().unwrap()
+    }
+
+    /// Whether Xwayland's devices for this seat are where the bridge wants
+    /// them (on the reverse master). While they are not, the seat's input is
+    /// held in order (the oldest motions go past 1024 commands) and goes out
+    /// once they are; the seat starts unheld. Returns at once.
+    pub fn set_wired(&self, wired: bool) {
+        self.send(InputCmd::Wired(wired));
+    }
+
+    /// Changes the seat's capabilities (pointer 1, touch 4; others are not
+    /// offered), as mutter does when the host seat's devices change: nothing
+    /// if they are the same, else every bound wl_seat gets them, and the
+    /// seat's input is held until [`Seat::set_wired`] says Xwayland's new or
+    /// re-enabled devices are wired again. Returns at once.
+    pub fn set_caps(&self, caps: u32) {
+        self.send(InputCmd::SetCaps { caps });
     }
 
     /// Waits (2 s at most) until the compositor has handled every command
@@ -503,7 +594,6 @@ impl Seat {
 pub struct Host {
     ctl: Arc<Ctl>,
     thread: Option<JoinHandle<()>>,
-    #[cfg_attr(not(test), allow(dead_code))]
     seat_tx: mpsc::Sender<InputCmd>,
 }
 
@@ -563,6 +653,7 @@ impl Host {
             connected: connected.clone(),
             wake: unsafe { OwnedFd::from_raw_fd(raw) },
             stats: Stats::default(),
+            seat_name: Mutex::new(None),
         });
         let mut backend: Backend<State> =
             Backend::new().map_err(|e| io::Error::other(format!("wayland server: {e:?}")))?;
@@ -611,7 +702,6 @@ impl Host {
     }
 
     /// The compositor's seat (none until [`Seat::create_seat`]).
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn seat(&self) -> Seat {
         Seat {
             tx: self.seat_tx.clone(),
@@ -841,7 +931,9 @@ impl State {
     }
 
     fn handle_commands(&mut self, handle: &Handle) {
-        while let Ok(cmd) = self.rx.try_recv() {
+        // what a hold released: sent first, ahead of the commands after it
+        let mut released = VecDeque::new();
+        while let Some(cmd) = released.pop_front().or_else(|| self.rx.try_recv().ok()) {
             let cmd = match cmd {
                 InputCmd::CreateSeat { caps, reply } => {
                     let _ = reply.send(Some(self.create_seat(handle, caps)));
@@ -853,6 +945,14 @@ impl State {
                     let _ = reply.send(());
                     continue;
                 }
+                InputCmd::SetCaps { caps } => {
+                    self.set_caps(handle, caps);
+                    continue;
+                }
+                InputCmd::Wired(wired) => {
+                    released.extend(self.set_wired(wired));
+                    continue;
+                }
                 cmd => cmd,
             };
             let focus_surface = self.focus_surface();
@@ -860,8 +960,15 @@ impl State {
             let Some(seat) = self.seat.as_mut() else {
                 continue;
             };
+            if seat.held {
+                seat.hold(cmd);
+                continue;
+            }
             match cmd {
-                InputCmd::CreateSeat { .. } | InputCmd::Sync { .. } => {}
+                InputCmd::CreateSeat { .. }
+                | InputCmd::Sync { .. }
+                | InputCmd::SetCaps { .. }
+                | InputCmd::Wired(_) => {}
                 InputCmd::Enter { x, y } => {
                     let serial = seat.next_serial();
                     seat.focus = Some(Focus {
@@ -1192,6 +1299,56 @@ impl State {
         }
     }
 
+    /// The seat's devices are on the reverse master (`wired`), or not: until
+    /// they are, the seat's input is held ([`SeatState::hold`]); once they
+    /// are, what was held is returned, to go out in order through the normal
+    /// path.
+    fn set_wired(&mut self, wired: bool) -> VecDeque<InputCmd> {
+        let Some(seat) = self.seat.as_mut() else {
+            return VecDeque::new();
+        };
+        if !wired {
+            seat.held = true;
+            return VecDeque::new();
+        }
+        seat.held = false;
+        seat.overflowed = false;
+        let queue = std::mem::take(&mut seat.queue);
+        if !queue.is_empty() {
+            crate::vlog!(
+                "xwayland: the seat's devices are wired: {} held input command(s) sent",
+                queue.len()
+            );
+        }
+        queue
+    }
+
+    /// mutter's meta_wayland_seat_set_capabilities: nothing when the
+    /// capabilities are the same, else every bound wl_seat gets the new
+    /// ones. Xwayland then adds, removes or re-enables the seat's devices,
+    /// which it puts back on the core pointer, so the seat's input is held
+    /// until they are wired again.
+    fn set_caps(&mut self, handle: &Handle, caps: u32) {
+        let Some(seat) = self.seat.as_mut() else {
+            return;
+        };
+        if caps & !SEAT_CAPS != 0 {
+            crate::vlog!(
+                "xwayland: the seat offers pointer and touch only, not capabilities {:#x}",
+                caps & !SEAT_CAPS
+            );
+        }
+        let caps = caps & SEAT_CAPS;
+        if caps == seat.caps {
+            return;
+        }
+        seat.caps = caps;
+        for id in &seat.seats {
+            let _ = handle.send_event(event(id, "capabilities", vec![Argument::Uint(caps)]));
+        }
+        seat.held = true;
+    }
+
     /// Makes the seat's globals (once) and returns the wl_seat's registry name.
     fn create_seat(&mut self, handle: &Handle, caps: u32) -> u32 {
         if let Some(seat) = &self.seat {
@@ -1218,7 +1375,12 @@ impl State {
             swipes: Vec::new(),
             pinches: Vec::new(),
             relative_pointers: Vec::new(),
+            seats: Vec::new(),
+            held: false,
+            queue: VecDeque::new(),
+            overflowed: false,
         });
+        *self.ctl.seat_name.lock().unwrap() = Some(name);
         name
     }
 }
@@ -1293,8 +1455,9 @@ impl GlobalHandler<State> for Global {
             }
         }
         if object_id.interface().name == WL_SEAT_INTERFACE.name
-            && let Some(seat) = &data.seat
+            && let Some(seat) = &mut data.seat
         {
+            seat.seats.push(object_id.clone());
             // mutter's order (meta-wayland-seat.c bind): name, then capabilities
             let version = handle
                 .object_info(object_id.clone())
@@ -1484,6 +1647,11 @@ impl ObjectData<State> for Obj {
                 }
             }
             "wl_callback" => state.frames.retain(|(_, cb, _)| *cb != object_id),
+            "wl_seat" => {
+                if let Some(seat) = &mut state.seat {
+                    seat.seats.retain(|id| *id != object_id);
+                }
+            }
             "wl_pointer" => {
                 if let Some(seat) = &mut state.seat {
                     seat.pointers.retain(|p| p.id != object_id);
@@ -2700,6 +2868,165 @@ mod tests {
             s.roundtrip();
         }
         assert_eq!(s.t.serials, [1, 2], "the configures' own counter");
+    }
+
+    /// G6 (B): a held seat sends nothing, not even an enter; once wired it
+    /// sends what it held, in order, through the normal path.
+    #[test]
+    fn a_held_seat_sends_its_input_once_wired() {
+        let mut s = Seated::with(8, |seat| seat.set_wired(false));
+        let (surface, _top) = s.toplevel();
+        let _pointer = s.pointer();
+        s.roundtrip();
+        assert!(s.t.pointer_events.is_empty(), "no focus yet");
+        s.seat.enter(10.0, 20.0);
+        s.seat.frame();
+        s.seat.motion(5, 11.0, 21.0);
+        s.seat.button(6, 0x110, true);
+        s.seat.frame();
+        s.roundtrip();
+        assert!(
+            s.t.pointer_events.is_empty(),
+            "held: nothing goes out: {:?}",
+            s.t.pointer_events
+        );
+        assert!(s.t.serial_events.is_empty());
+        s.seat.set_wired(true);
+        s.roundtrip();
+        let (enter, button) = match s.t.serial_events[..] {
+            [("enter", e), ("button", b)] => (e, b),
+            ref other => panic!("{other:?}"),
+        };
+        assert!(button > enter);
+        assert_eq!(s.t.entered_surface.as_ref(), Some(&surface));
+        assert_eq!(
+            s.t.pointer_events,
+            [
+                PointerEvent::Enter(10.0, 20.0),
+                PointerEvent::Frame,
+                PointerEvent::Motion(5, 11.0, 21.0),
+                PointerEvent::Button(button, 6, 0x110, 1),
+                PointerEvent::Frame,
+            ]
+        );
+        // wired: what comes now goes out at once
+        s.t.pointer_events.clear();
+        s.seat.motion(7, 12.0, 22.0);
+        s.seat.frame();
+        s.roundtrip();
+        assert_eq!(
+            s.t.pointer_events,
+            [PointerEvent::Motion(7, 12.0, 22.0), PointerEvent::Frame]
+        );
+    }
+
+    /// G6 (B): past 1024 held commands the oldest motions go, never the
+    /// enter or a frame that is not a dropped motion's own: an enter, a
+    /// frame, 1100 motions (each to a new place: a motion to the last one's
+    /// is not sent) and a frame keep the enter, the frames and the last
+    /// 1021 motions, in order.
+    #[test]
+    fn a_held_seat_drops_only_its_oldest_motions() {
+        let mut s = Seated::with(8, |seat| seat.set_wired(false));
+        s.toplevel();
+        let _pointer = s.pointer();
+        s.roundtrip();
+        s.seat.enter(0.5, 0.5);
+        s.seat.frame();
+        for i in 0..1100u32 {
+            s.seat.motion(i, 1.0 + f64::from(i), 2.0);
+        }
+        s.seat.frame();
+        s.roundtrip();
+        assert!(s.t.pointer_events.is_empty(), "held");
+        s.seat.set_wired(true);
+        s.roundtrip();
+        let mut want = vec![PointerEvent::Enter(0.5, 0.5), PointerEvent::Frame];
+        want.extend((79..1100u32).map(|i| PointerEvent::Motion(i, 1.0 + f64::from(i), 2.0)));
+        want.push(PointerEvent::Frame);
+        assert_eq!(s.t.pointer_events.len(), want.len());
+        assert_eq!(s.t.pointer_events, want);
+        // a motion dropped with the frame it was alone in
+        let mut s = Seated::with(8, |seat| seat.set_wired(false));
+        s.toplevel();
+        let _pointer = s.pointer();
+        s.roundtrip();
+        s.seat.enter(0.5, 0.5);
+        s.seat.frame();
+        for i in 0..520u32 {
+            s.seat.motion(i, 1.0 + f64::from(i), 2.0);
+            s.seat.frame();
+        }
+        s.seat.set_wired(true);
+        s.roundtrip();
+        // 2 + 1040 commands: the 9 oldest motions go, each with its frame
+        let mut want = vec![PointerEvent::Enter(0.5, 0.5), PointerEvent::Frame];
+        for i in 9..520u32 {
+            want.push(PointerEvent::Motion(i, 1.0 + f64::from(i), 2.0));
+            want.push(PointerEvent::Frame);
+        }
+        assert_eq!(s.t.pointer_events, want);
+    }
+
+    /// G6 (C): mutter's set_capabilities: a change goes once to every bound
+    /// wl_seat (not to one released) and holds the seat's input until it is
+    /// wired again; the same capabilities send nothing.
+    #[test]
+    fn a_capability_change_goes_to_every_bound_seat() {
+        let mut s = Seated::new(8);
+        assert_eq!(s.seat.name(), s.t.seat_registry_name, "the wl_seat's name");
+        s.toplevel();
+        let _pointer = s.pointer();
+        s.roundtrip();
+        s.t.seat_events.clear();
+        s.seat.set_caps(1);
+        s.roundtrip();
+        assert_eq!(s.t.seat_events, ["capabilities"]);
+        assert_eq!(s.t.capabilities, 1);
+        s.seat.set_caps(1 | 4);
+        s.roundtrip();
+        assert_eq!(s.t.seat_events, ["capabilities", "capabilities"]);
+        assert_eq!(s.t.capabilities, 5, "1 -> 1|4 sends capabilities 5");
+        s.t.seat_events.clear();
+        // the same, and a keyboard (never offered): nothing
+        s.seat.set_caps(5);
+        s.seat.set_caps(5 | 2);
+        s.roundtrip();
+        assert!(s.t.seat_events.is_empty(), "{:?}", s.t.seat_events);
+        // held since the change: an enter waits for the wiring
+        s.seat.enter(3.0, 4.0);
+        s.seat.frame();
+        s.roundtrip();
+        assert!(
+            s.t.pointer_events.is_empty(),
+            "held after a capability change"
+        );
+        s.seat.set_wired(true);
+        s.roundtrip();
+        assert_eq!(
+            s.t.pointer_events,
+            [PointerEvent::Enter(3.0, 4.0), PointerEvent::Frame]
+        );
+        // a second wl_seat (a second registry binds every global again)
+        s.conn.display().get_registry(&s.qh, ());
+        s.roundtrip();
+        s.roundtrip();
+        assert_eq!(s.t.seat_events, ["name", "capabilities"]);
+        s.t.seat_events.clear();
+        s.seat.set_caps(1);
+        s.roundtrip();
+        assert_eq!(
+            s.t.seat_events,
+            ["capabilities", "capabilities"],
+            "each bound seat"
+        );
+        s.t.seat_events.clear();
+        // the second one released: only the first gets the next change
+        s.t.seat.take().unwrap().release();
+        s.seat.set_caps(5);
+        s.roundtrip();
+        assert_eq!(s.t.seat_events, ["capabilities"]);
+        assert_eq!(s.t.capabilities, 5);
     }
 
     /// (f) A real Xwayland on a compositor whose seat exists when it starts,
