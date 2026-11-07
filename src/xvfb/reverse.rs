@@ -81,7 +81,7 @@ use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
 };
 use wayland_protocols::xdg::toplevel_tag::v1::client::xdg_toplevel_tag_manager_v1;
-use x11rb::connection::Connection;
+use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::render::{self, ConnectionExt as _};
 use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
@@ -127,6 +127,7 @@ mod configack;
 pub(super) mod coreroute;
 // when a shown window's content may commit after a configure,
 mod commithold;
+mod framesync;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
 // a generated .desktop entry written before its window maps (V36),
@@ -2019,6 +2020,14 @@ struct Atoms {
     emulated_mode: u32,
     net_frame_extents: u32,
     net_request_frame_extents: u32,
+    /// `_NET_WM_SYNC_REQUEST`: the frame-sync request to a client with a
+    /// counter, and the counter (`framesync`).
+    net_wm_sync_request: u32,
+    net_wm_sync_request_counter: u32,
+    /// `_NET_WM_FRAME_DRAWN` / `_NET_WM_FRAME_TIMINGS`: an extended counter's
+    /// frame messages, after the paint that showed the frame.
+    net_wm_frame_drawn: u32,
+    net_wm_frame_timings: u32,
     /// ICCCM `WM_STATE` (property and type): the window manager's, Normal
     /// while a toplevel is shown, Withdrawn once its client withdrew it.
     wm_state: u32,
@@ -2402,6 +2411,11 @@ struct Output {
 struct FeedbackMark {
     window: Window,
     at_ns: u64,
+    /// For the commit-to-presentation statistics (XWLBRIDGE_PRESENT_STATS).
+    stats: bool,
+    /// The window's commit number for its `_NET_WM_FRAME_TIMINGS`
+    /// (`framesync`): the frames it carries get them from this feedback.
+    frame: Option<u64>,
 }
 
 /// How the game's frame reaches the monitor. The GPU path lets the compositor
@@ -2753,6 +2767,14 @@ struct Shown {
     commit_hold: CommitHold,
     /// P2: mutter's check-alive state for this toplevel (`ping`).
     ping: ping::Ping,
+    /// `_NET_WM_SYNC_REQUEST_COUNTER` of this window and its frame messages
+    /// (`framesync`).
+    frame_sync: framesync::FrameSync,
+    /// The newest drag configure a sync request paces: while the request is
+    /// unanswered X is not resized again; the configure goes (with its own
+    /// request) at the frame callback of the commit carrying the answered
+    /// frame, or at the 1 s timeout (`framesync_frame_done`, `framesync_tick`).
+    deferred_resize: Option<Configured>,
 }
 
 impl Shown {
@@ -3217,6 +3239,8 @@ enum Needs {
     /// The work-area properties, while they are published (geometry:
     /// `publish_work_area` keeps them only while the geometry sync is on).
     WorkArea,
+    /// The SYNC extension is on the engine display (`framesync`).
+    Sync,
 }
 
 /// What the bridge carries out now, for `_NET_SUPPORTED`.
@@ -3229,6 +3253,8 @@ struct Carries<'a> {
     work_area: bool,
     /// xdg_activation_v1 is bound.
     activation: bool,
+    /// The engine display has the SYNC extension.
+    sync: bool,
 }
 
 impl Carries<'_> {
@@ -3241,6 +3267,7 @@ impl Carries<'_> {
                 self.activation || (self.reach.state && self.features.iter().any(|x| x == f))
             }
             Needs::WorkArea => self.work_area,
+            Needs::Sync => self.sync,
         }
     }
 }
@@ -3252,7 +3279,7 @@ impl Carries<'_> {
 /// announces what nothing carries out (an extension feature that is absent,
 /// for a 0.4 bridge on an older extension, leaves its hints out).
 fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
-    use Needs::{Activation, Bridge, Decorations, Extension, WorkArea};
+    use Needs::{Activation, Bridge, Decorations, Extension, Sync, WorkArea};
     vec![
         (a.net_supported, Bridge),
         (a.net_supporting_wm_check, Bridge),
@@ -3288,6 +3315,12 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_state_hidden, Extension("hidden")),
         (a.net_frame_extents, Decorations),
         (a.net_request_frame_extents, Decorations),
+        // S8: an extended sync counter's frame messages, which mutter lists
+        // (a GTK 3 client then waits for FRAME_DRAWN before its next frame);
+        // _NET_WM_SYNC_REQUEST and _NET_WM_SYNC_REQUEST_COUNTER are not on
+        // its list (atomnames.h, "Oddities"), and so not on the bridge's
+        (a.net_wm_frame_drawn, Sync),
+        (a.net_wm_frame_timings, Sync),
         (a.net_active_window, Activation("activate")),
         // W12: both lists and the pager's close/restack requests are the
         // bridge's own; the lists are truthful even without the extension
@@ -3341,6 +3374,14 @@ fn supported(a: &Atoms, c: Carries<'_>) -> Vec<u32> {
         .filter(|(_, needs)| c.carries(*needs))
         .map(|(atom, _)| atom)
         .collect()
+}
+
+fn lo32(v: u64) -> u32 {
+    framesync::lo(v)
+}
+
+fn hi32(v: u64) -> u32 {
+    framesync::hi(v)
 }
 
 /// `XWLBRIDGE_WINDOWS_EXTENSION=off` (what `xwlbridge-ctl run` exports for
@@ -3611,6 +3652,8 @@ struct State {
     x_errors: Vec<String>,
     /// The clock the commit holds read: real time, or a fake in tests.
     commit_clock: fn() -> Instant,
+    /// The engine display's SYNC extension opcode, when it has one (3.1).
+    sync_ext: Option<u8>,
     /// GNOME's activation tokens from the tray, by X client.
     tray_tokens: std::sync::Arc<tray_tokens::Store>,
     /// Shown popups, oldest first (the last is the topmost).
@@ -4080,6 +4123,10 @@ fn new_state(
         emulated_mode: atom(b"_XWLBRIDGE_EMULATED_MODE")?,
         net_frame_extents: atom(b"_NET_FRAME_EXTENTS")?,
         net_request_frame_extents: atom(b"_NET_REQUEST_FRAME_EXTENTS")?,
+        net_wm_sync_request: atom(b"_NET_WM_SYNC_REQUEST")?,
+        net_wm_sync_request_counter: atom(b"_NET_WM_SYNC_REQUEST_COUNTER")?,
+        net_wm_frame_drawn: atom(b"_NET_WM_FRAME_DRAWN")?,
+        net_wm_frame_timings: atom(b"_NET_WM_FRAME_TIMINGS")?,
         wm_state: atom(b"WM_STATE")?,
         net_wm_desktop: atom(b"_NET_WM_DESKTOP")?,
         net_wm_fullscreen_monitors: atom(b"_NET_WM_FULLSCREEN_MONITORS")?,
@@ -4091,6 +4138,24 @@ fn new_state(
         xembed_info: atom(b"_XEMBED_INFO")?,
         net_wm_window_opacity: atom(b"_NET_WM_WINDOW_OPACITY")?,
         net_showing_desktop: atom(b"_NET_SHOWING_DESKTOP")?,
+    };
+
+    // S8: the SYNC extension carries the frame-sync counters (`framesync`).
+    // An engine without it keeps V10's bounded damage wait exactly.
+    let sync_ext = match x.extension_information(x11rb::protocol::sync::X11_EXTENSION_NAME)? {
+        Some(info) => {
+            let r = x11rb::protocol::sync::initialize(&x, 3, 1)?.reply()?;
+            // mutter's own SYNC priority (meta-x11-display.c): the X server
+            // runs the bridge's requests first when it is ready
+            let _ = x11rb::protocol::sync::set_priority(&x, x11rb::NONE, 10);
+            crate::vlog!(
+                "-showwindows: SYNC {}.{} on the engine display",
+                r.major_version,
+                r.minor_version
+            );
+            Some(info.major_opcode)
+        }
+        None => None,
     };
 
     // The drag-and-drop source window D: InputOnly, override-redirect, never
@@ -4216,6 +4281,7 @@ fn new_state(
         #[cfg(test)]
         x_errors: Vec::new(),
         commit_clock: Instant::now,
+        sync_ext,
         tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
         dismissed: Vec::new(),
@@ -6348,6 +6414,8 @@ impl State {
                 h
             },
             ping: ping::Ping::default(),
+            frame_sync: framesync::FrameSync::default(),
+            deferred_resize: None,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -6359,6 +6427,7 @@ impl State {
             sync.geo.track(w, r);
         }
         self.windows.insert(w, shown);
+        self.framesync_read(w, true);
         self.gtk_sync(w, qh);
         self.hand_startup_id(w);
         self.refresh_input_region(w, qh);
@@ -7170,9 +7239,12 @@ impl State {
                     h
                 },
                 ping: ping::Ping::default(),
+                frame_sync: framesync::FrameSync::default(),
+                deferred_resize: None,
             },
         );
         self.refresh_input_region(w, qh);
+        self.framesync_read(w, true);
         self.popups.push(w);
         self.resolve_pending_keyboard_grabs();
         // it is on top on the X screen too, where the reverse pointer goes
@@ -7402,8 +7474,14 @@ impl State {
                     h
                 },
                 ping: ping::Ping::default(),
+                frame_sync: framesync::FrameSync::default(),
+                deferred_resize: None,
             },
         );
+        // mutter loads _NET_WM_SYNC_REQUEST_COUNTER for override-redirect
+        // windows too (INCLUDE_OR) and sends them FRAME_DRAWN: a GTK 3 one
+        // with an extended counter waits for it before its next frame
+        self.framesync_read(w, true);
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
                 i32::from(x),
@@ -7497,6 +7575,9 @@ impl State {
         let Some(mut s) = self.windows.remove(&w) else {
             return children;
         };
+        if let Some(alarm) = s.frame_sync.alarm() {
+            self.sync_destroy_alarm(alarm);
+        }
         if matches!(s.role, Role::Toplevel(_))
             && self.wm_announced
             && self.sync.as_ref().is_some_and(|x| x.has("workspaces"))
@@ -7942,6 +8023,7 @@ impl State {
                     a.drawn = true;
                 }
             }
+            Event::SyncAlarmNotify(e) => self.framesync_alarm(e),
             ev @ Event::PropertyNotify(_) => self.property_notify(ev, qh),
             // mutter reads this one in any format (`grabs`)
             Event::ClientMessage(e) if e.type_ == self.atoms.xwayland_may_grab_keyboard => {
@@ -8041,10 +8123,15 @@ impl State {
                     }
                 }
             }
+            // the frame messages of the commit this callback belongs to, and
+            // the drag resize waiting for it, before the paint it allows
+            // makes the next commit
+            self.framesync_frame_done(w);
             self.paint(w);
             // the window's frame: its coalesced MoveResize, if one waits
             self.sync_send(w);
         }
+        self.framesync_tick();
         for (w, i) in std::mem::take(&mut self.released) {
             if i < 2 {
                 if let Some(b) = self.windows.get_mut(&w).and_then(|s| s.buffers.as_mut()) {
@@ -8300,6 +8387,20 @@ impl State {
         if !newest {
             return None;
         }
+        // A newest configure that asks for a size replaces the drag resize a
+        // sync request held back, whatever it asks: the same size as X has
+        // (the drag came back while the request was unanswered), another
+        // drag size (held back in its turn below, or sent now when the
+        // answer came already, as mutter's next pointer motion is) or no drag
+        // (a maximise, fullscreen, tile or restore). The stale size never
+        // goes after it.
+        if c.asks && s.deferred_resize.take().is_some() {
+            s.ack.cancel_deferred();
+            s.frame_sync.clear_release();
+            crate::vlog!(
+                "-showwindows: {w:#x} configure {width}x{height} replaces the drag resize the sync request held back"
+            );
+        }
         if !(own.is_some()
             || (c.asks
                 && width > 0
@@ -8383,8 +8484,50 @@ impl State {
         let (iw, ih) = winsync::inner_size(gw, gh, s.border);
         let outer = |v: u32| u16::try_from(v + 2 * u32::from(s.border)).unwrap_or(u16::MAX);
         let outer = (outer(iw), outer(ih));
+        // X already has this size: the check above compares the configure's
+        // geometry with X's size, which for a framed window always differs
+        // (the geometry includes the header), and the S7 snap can land on
+        // X's size. A ConfigureWindow of that size sends no ConfigureNotify
+        // (the server returns before it), so a sync request sent before it
+        // could never be answered: no resize, no request, and nothing held
+        // for it (a held step that lands here sends nothing, `undeferred`).
+        if outer == s.x_size() {
+            crate::vlog!(
+                "-showwindows: {w:#x} configure {gw}x{gh}: X has that size already, no resize"
+            );
+            return None;
+        }
         let at = s.at;
         let first_frame = s.frames == 0 && matches!(s.role, Role::Toplevel(_));
+        // The user's resize drag of a window with a sync counter: the request
+        // goes before the ConfigureWindow (mutter's move_resize, during its
+        // own interactive resize only: no request for a maximise, tile or
+        // restore). While one is unanswered the drag does not resize X again
+        // (mutter's update_resize returns): the newest drag configure waits
+        // for the frame callback of the commit of the answered frame, or the
+        // 1 s timeout (`framesync_frame_done`, `framesync_tick`).
+        if snap {
+            if self
+                .windows
+                .get(&w)
+                .is_some_and(|s| s.frame_sync.has_wait())
+            {
+                if let Some(s) = self.windows.get_mut(&w) {
+                    s.deferred_resize = Some(*c);
+                    s.ack.deferred();
+                }
+                crate::vlog!(
+                    "-showwindows: {w:#x} drag resize {gw}x{gh} waits for the sync request's answered frame"
+                );
+                return None;
+            }
+            let now = (self.commit_clock)();
+            if self.framesync_request(w, now).is_some()
+                && let Some(s) = self.windows.get_mut(&w)
+            {
+                s.commit_hold.request(outer, now);
+            }
+        }
         let seq = self
             .x
             .configure_window(w, &ConfigureWindowAux::new().width(iw).height(ih))
@@ -8572,8 +8715,9 @@ impl State {
         // size the configure asked for and for the client to draw since
         // (bounded, `commithold`). Without this the next commit could carry
         // the old X size in the new frame: a rectangle neither the old nor
-        // the new one. S8 replaces the bounded wait for a client with a sync
-        // counter with the counter's alarm.
+        // the new one. A drag resize whose sync request went keeps the
+        // request's hold instead (`CommitHold::hold`): the counter's answer
+        // ends it.
         let resized = self.windows.get(&w).is_some_and(|s| s.resized.is_some());
         // E10: a pre-map one-axis window already at the axis's size, whose
         // client has drawn since its map: the configure that carries the
@@ -8799,6 +8943,14 @@ impl State {
     fn paint(&mut self, w: Window) {
         if let Err(e) = self.try_paint(w) {
             crate::vlog!("-showwindows: can't paint {w:#x}: {e}");
+        }
+        // a queued sync frame no commit could carry (`framesync`)
+        if self
+            .windows
+            .get(&w)
+            .is_some_and(|s| s.frame_sync.unassigned())
+        {
+            self.framesync_unshown(w);
         }
     }
 
@@ -10068,6 +10220,7 @@ impl State {
                 features,
                 work_area: self.work_area,
                 activation: self.activation.is_some(),
+                sync: self.sync_ext.is_some(),
             },
         )
     }
@@ -11707,9 +11860,465 @@ impl State {
         }
     }
 
+    /// `_NET_WM_SYNC_REQUEST_COUNTER` of `w`: `None` when the property is
+    /// not there (or not a CARDINAL list), as mutter's
+    /// `META_PROP_VALUE_INVALID`.
+    fn sync_counters(&self, w: Window) -> Option<Vec<u32>> {
+        self.x
+            .get_property(
+                false,
+                w,
+                self.atoms.net_wm_sync_request_counter,
+                AtomEnum::CARDINAL,
+                0,
+                64,
+            )
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
+    }
+
+    /// The counter's value (`QueryCounter`), or `None` for a dead counter.
+    fn sync_query_counter(&self, counter: u32) -> Option<u64> {
+        let r = x11rb::protocol::sync::query_counter(&self.x, counter)
+            .ok()?
+            .reply()
+            .ok()?;
+        let v = r.counter_value;
+        Some(u64::from(v.lo) | (u64::from(v.hi as u32) << 32))
+    }
+
+    /// mutter's alarm on `counter` (relative 1, positive comparison, delta 1,
+    /// events on), checked: `None` when the X server refused it.
+    fn sync_create_alarm(&self, counter: u32) -> Option<u32> {
+        use x11rb::protocol::sync::{self, CreateAlarmAux, Int64, TESTTYPE, VALUETYPE};
+        let id = self.x.generate_id().ok()?;
+        let aux = CreateAlarmAux {
+            counter: Some(counter),
+            value_type: Some(VALUETYPE::RELATIVE),
+            value: Some(Int64 { hi: 0, lo: 1 }),
+            test_type: Some(TESTTYPE::POSITIVE_COMPARISON),
+            delta: Some(Int64 { hi: 0, lo: 1 }),
+            events: Some(1),
+        };
+        sync::create_alarm(&self.x, id, &aux).ok()?.check().ok()?;
+        Some(id)
+    }
+
+    fn sync_destroy_alarm(&self, alarm: u32) {
+        let _ = x11rb::protocol::sync::destroy_alarm(&self.x, alarm);
+    }
+
+    /// The counter property of `w` as it is now: at show (`show`, mutter's
+    /// `LOAD_INIT`, for toplevels and override-redirect windows alike) and
+    /// on change. The old alarm goes first (mutter's `set_counter`).
+    ///
+    /// An extended counter gets its alarm at once and then its value from
+    /// `QueryCounter` (mutter queries first: it manages the window before its
+    /// map, the bridge shows it at its MapNotify, when its client may be
+    /// drawing already; a write between a query and a later alarm would be
+    /// lost, and an odd value kept would freeze the window for good). Both
+    /// are checked: a dead counter or a refused alarm leaves the window with
+    /// no counter and no alarm, with one log line. A basic counter gets its
+    /// alarm at the first interactive resize (`framesync_request`), as
+    /// mutter's `grab_op_began`. A property that went away keeps the counter
+    /// (mutter ignores an invalid value); an empty one is no counter.
+    ///
+    /// At show, an extended window that is not frozen queues a frame for its
+    /// current value, which the frame-message timer sends at once (mutter's
+    /// `constructed`: the new actor is on no stage view yet).
+    fn framesync_read(&mut self, w: Window, show: bool) {
+        if self.sync_ext.is_none() || !self.windows.contains_key(&w) {
+            return;
+        }
+        let counters = match self.sync_counters(w) {
+            Some(c) => c,
+            None if show => Vec::new(),
+            None => return,
+        };
+        let now = (self.commit_clock)();
+        let old = self.windows.get_mut(&w).and_then(|s| {
+            let a = s.frame_sync.alarm();
+            s.frame_sync.set_alarm(None);
+            s.frame_sync.set_counters(&counters);
+            a
+        });
+        if let Some(a) = old {
+            self.sync_destroy_alarm(a);
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        let (Some(mode), Some(counter)) = (s.frame_sync.mode(), s.frame_sync.counter()) else {
+            return;
+        };
+        let mut answered = false;
+        if mode == framesync::Mode::Extended {
+            let alarm = self.sync_create_alarm(counter);
+            let value = alarm.and_then(|_| self.sync_query_counter(counter));
+            let Some(s) = self.windows.get_mut(&w) else {
+                return;
+            };
+            match (alarm, value) {
+                (Some(a), Some(v)) => {
+                    s.frame_sync.set_alarm(Some(a));
+                    answered = s.frame_sync.queried(v, now).answered;
+                }
+                (a, _) => {
+                    s.frame_sync.drop_counter();
+                    crate::vlog!(
+                        "-showwindows: {w:#x}'s sync counter {counter:#x} {}: no frame sync",
+                        if a.is_some() {
+                            "cannot be queried"
+                        } else {
+                            "takes no alarm"
+                        }
+                    );
+                    if let Some(a) = a {
+                        self.sync_destroy_alarm(a);
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        crate::vlog!(
+            "-showwindows: {w:#x} has the sync counter {counter:#x} ({}), value {}",
+            if mode == framesync::Mode::Extended {
+                "extended"
+            } else {
+                "basic"
+            },
+            s.frame_sync.serial()
+        );
+        if answered {
+            // the re-read value is the answer the old alarm would have given:
+            // the request's hold ends at once
+            crate::vlog!("-showwindows: {w:#x}'s sync counter answers its request on a re-read");
+            s.commit_hold.answered();
+            s.dirty = true;
+        }
+        if show {
+            if s.frame_sync.queue_at_show() {
+                s.frame_sync.arm_timer(now);
+            }
+            if s.frame_sync.odd_freeze_to_log(now, true) {
+                crate::log!(
+                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: not shown until the client writes an even value"
+                );
+            }
+        }
+        if answered {
+            self.paint(w);
+        }
+    }
+
+    /// Send `_NET_WM_SYNC_REQUEST` for `w`; returns its wait value. mutter's
+    /// `send_request` (meta-sync-counter.c): a ClientMessage of type
+    /// `WM_PROTOCOLS` with data[0] the request atom (GTK 3 and Qt answer it
+    /// only in their WM_PROTOCOLS handler), sent to the client window with
+    /// propagate false and an empty mask; data[1] the X time, 0 as measured
+    /// on GNOME's own Xwayland; then the wait value's low and high words and
+    /// 1 for an extended counter. A basic counter's first request sets the
+    /// counter to 0 and makes its alarm first (mutter's `create_sync_alarm`
+    /// at the first interactive resize; the alarm is kept until the window
+    /// is hidden or its property changes), so the bridge's serial and the X
+    /// counter agree.
+    fn framesync_request(&mut self, w: Window, now: Instant) -> Option<u64> {
+        self.sync_ext?;
+        let s = self.windows.get(&w)?;
+        let (mode, counter) = (s.frame_sync.mode()?, s.frame_sync.counter()?);
+        if mode == framesync::Mode::Basic && s.frame_sync.alarm().is_none() {
+            use x11rb::protocol::sync::{self, Int64};
+            let zeroed = sync::set_counter(&self.x, counter, Int64 { hi: 0, lo: 0 })
+                .ok()
+                .and_then(|c| c.check().ok())
+                .is_some();
+            let alarm = if zeroed {
+                self.sync_create_alarm(counter)
+            } else {
+                None
+            };
+            let s = self.windows.get_mut(&w)?;
+            match alarm {
+                Some(a) => {
+                    s.frame_sync.set_alarm(Some(a));
+                    s.frame_sync.update_serial(0, now);
+                }
+                None => {
+                    s.frame_sync.drop_counter();
+                    crate::vlog!(
+                        "-showwindows: {w:#x}'s sync counter {counter:#x} cannot be set or take an alarm: no frame sync"
+                    );
+                    return None;
+                }
+            }
+        }
+        let extended = mode == framesync::Mode::Extended;
+        let wait = self.windows.get_mut(&w)?.frame_sync.request(now)?;
+        let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+            32,
+            w,
+            self.atoms.wm_protocols,
+            [
+                self.atoms.net_wm_sync_request,
+                0,
+                lo32(wait),
+                hi32(wait),
+                u32::from(extended),
+            ],
+        );
+        if let Err(e) = self.x.send_event(false, w, EventMask::NO_EVENT, ev) {
+            crate::vlog!("-showwindows: can't send {w:#x} a sync request: {e}");
+        }
+        crate::vlog!(
+            "-showwindows: {w:#x} sync request: wait {wait} ({})",
+            if extended { "extended" } else { "basic" }
+        );
+        Some(wait)
+    }
+
+    /// An `AlarmNotify`: the client wrote its counter.
+    fn framesync_alarm(&mut self, ev: x11rb::protocol::sync::AlarmNotifyEvent) {
+        let alarm = ev.alarm;
+        let value = u64::from(ev.counter_value.lo) | (u64::from(ev.counter_value.hi as u32) << 32);
+        let Some(w) = self
+            .windows
+            .iter()
+            .find_map(|(w, s)| (s.frame_sync.alarm() == Some(alarm)).then_some(*w))
+        else {
+            // a destroyed alarm's last (Destroyed) notification
+            return;
+        };
+        let now = (self.commit_clock)();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let a = s.frame_sync.alarm_notify(value, now);
+        if a.answered {
+            crate::vlog!("-showwindows: {w:#x} sync request answered: counter {value}");
+            s.commit_hold.answered();
+            // the counter says the client drew at the new size: the window
+            // commits now, whether its drawing damaged it or not
+            s.dirty = true;
+        }
+        if a.frame.is_some() {
+            self.framesync_queued(w, now);
+        }
+        // an answer, an even value after an odd one: the window thaws now
+        self.paint(w);
+    }
+
+    /// A frame was queued: which commit shows it. mutter queues a redraw of
+    /// the window and sends `FRAME_DRAWN` after the paint; the bridge's
+    /// paint is the commit carrying the frame and the compositor's frame
+    /// callback of it. A frame no frame callback can follow (a suspended
+    /// window, or none asked for: `XWLBRIDGE_SHOW_NOTHROTTLE`) goes by the
+    /// frame-message timer, as an obscured window's on mutter.
+    fn framesync_queued(&mut self, w: Window, now: Instant) {
+        let throttle = self.throttle;
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        if s.frame_sync.timer_armed() {
+            return;
+        }
+        if s.suspended || !throttle {
+            s.frame_sync.arm_timer(now);
+            return;
+        }
+        // its drawing came before the counter write: with nothing to copy
+        // since the commit in flight, that commit showed the frame
+        if !s.dirty && s.frame_sync.carry_inflight(now) {
+            return;
+        }
+        // the next commit carries it (with nothing new to copy it is still
+        // made, as mutter queues a full redraw for a frame without damage)
+        s.dirty = true;
+    }
+
+    /// After a paint of `w`: queued frames no commit carried and none in
+    /// flight will (the bridge holds or freezes the window, or it cannot be
+    /// shown) go by the frame-message timer: at the compositor's next
+    /// refresh for a shown window the bridge itself holds (mutter paints the
+    /// frozen actor and sends `FRAME_DRAWN` after that paint), else at the
+    /// last `FRAME_DRAWN` + 6 refresh intervals, as mutter's timer for an
+    /// obscured window or one on no stage view. Frames before the window's
+    /// first commit wait for it (R sent them after its first paint).
+    fn framesync_unshown(&mut self, w: Window) {
+        let throttle = self.throttle;
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let fs = &mut s.frame_sync;
+        if !fs.unassigned() || fs.timer_armed() {
+            return;
+        }
+        let now = (self.commit_clock)();
+        if fs.inflight().is_some() {
+            // the paint after the callback of the commit in flight carries
+            // them, unless that callback does not come
+            fs.expect_callback(now);
+        } else if throttle && s.frames == 0 && !s.suspended {
+            // the window's first commit carries them (bounded: `commithold`'s
+            // first frame); on R such a frame's FRAME_DRAWN came after the
+            // first paint, with that paint's timings
+        } else if throttle && !s.suspended && fs.is_shown() {
+            fs.arm_timer_next_refresh(now);
+        } else {
+            fs.arm_timer(now);
+        }
+    }
+
+    /// The frame callback of `w`'s commit in flight came (before the paint
+    /// it allows): `_NET_WM_FRAME_DRAWN` for every frame that commit or an
+    /// earlier one carried, with mutter's t of now (`do_send_frame_drawn`),
+    /// their `FRAME_TIMINGS` when the presentation came first or there is no
+    /// wp_presentation, and the drag resize waiting for the commit of the
+    /// answered frame (mutter's after_paint -> `check_update_resize`).
+    fn framesync_frame_done(&mut self, w: Window) {
+        let presentation = self.presentation.is_some();
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        let now = (self.commit_clock)();
+        let t = framesync::frame_time(monotonic_ns().map_or(0, |ns| ns / 1000));
+        let (drawn, release) = s.frame_sync.frame_done(now, t, presentation);
+        for (serial, presented) in drawn {
+            self.framesync_frame_drawn(w, serial, t);
+            match presented {
+                Some(p) => self.framesync_timings(w, serial, t, p),
+                None if !presentation => self.framesync_timings(w, serial, t, None),
+                None => {}
+            }
+        }
+        if release {
+            self.framesync_send_deferred(w);
+        }
+    }
+
+    fn framesync_frame_drawn(&self, w: Window, serial: u64, t: u64) {
+        let d = framesync::frame_drawn(serial, t);
+        let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+            32,
+            w,
+            self.atoms.net_wm_frame_drawn,
+            [d[0], d[1], d[2], d[3], 0],
+        );
+        let _ = self.x.send_event(false, w, EventMask::NO_EVENT, ev);
+    }
+
+    fn framesync_timings(&self, w: Window, serial: u64, t: u64, p: framesync::Presented) {
+        let ev = x11rb::protocol::xproto::ClientMessageEvent::new(
+            32,
+            w,
+            self.atoms.net_wm_frame_timings,
+            framesync::frame_timings(serial, t, p),
+        );
+        let _ = self.x.send_event(false, w, EventMask::NO_EVENT, ev);
+    }
+
+    /// The presentation feedback of `w`'s commit numbered `id` (`None`:
+    /// discarded): `FRAME_TIMINGS` for its frames whose `FRAME_DRAWN` went,
+    /// once per frame (mutter's `complete_frame`).
+    fn framesync_presented(&mut self, w: Window, id: u64, p: framesync::Presented) {
+        let Some(s) = self.windows.get_mut(&w) else {
+            return;
+        };
+        for (serial, t) in s.frame_sync.presented(id, p) {
+            self.framesync_timings(w, serial, t, p);
+        }
+    }
+
+    /// The drag configure a sync request held back goes now: X gets its size
+    /// (with its own request, unless the alarm is disabled), computed from
+    /// the window as it is now, as mutter's `check_update_resize` resizes to
+    /// the newest pointer position.
+    fn framesync_send_deferred(&mut self, w: Window) {
+        let Some(c) = self
+            .windows
+            .get_mut(&w)
+            .and_then(|s| s.deferred_resize.take())
+        else {
+            return;
+        };
+        crate::vlog!(
+            "-showwindows: {w:#x} the drag resize the sync request held back goes: {}x{}",
+            c.size.0,
+            c.size.1
+        );
+        let resized = self.configure_size(&c, true);
+        if let Some(s) = self.windows.get_mut(&w) {
+            match resized {
+                Some(seq) => s.ack.resizing(seq),
+                None => s.ack.undeferred(),
+            }
+        }
+    }
+
+    /// The 1 s bound of sync requests, the frame-message timers and the log
+    /// of an odd freeze. An unanswered request disables the alarm and thaws
+    /// the window (mutter's `sync_request_timeout`); the drag resize it held
+    /// back goes then, without a request. Due frame messages go as mutter's
+    /// `finish_incomplete` sends them: `FRAME_DRAWN`, then `FRAME_TIMINGS`
+    /// with no presentation and no refresh interval.
+    fn framesync_tick(&mut self) {
+        if self.sync_ext.is_none() {
+            return;
+        }
+        let now = (self.commit_clock)();
+        let due: Vec<Window> = self
+            .windows
+            .iter()
+            .filter(|(_, s)| {
+                let f = &s.frame_sync;
+                f.remaining(now).is_some_and(|r| r.is_zero())
+                    || f.frame_deadline().is_some_and(|d| now >= d)
+                    || f.odd_log_due().is_some_and(|d| now >= d)
+            })
+            .map(|(w, _)| *w)
+            .collect();
+        for w in due {
+            let Some(s) = self.windows.get_mut(&w) else {
+                continue;
+            };
+            let timed_out = s.frame_sync.timeout(now);
+            if timed_out {
+                s.frame_sync.clear_release();
+                s.dirty = true;
+            }
+            let frames = s.frame_sync.frames_due(now);
+            if s.frame_sync.odd_freeze_to_log(now, false) {
+                crate::log!(
+                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: not shown until the client writes an even value"
+                );
+            }
+            if timed_out {
+                crate::vlog!(
+                    "-showwindows: {w:#x} sync request timed out after 1 s: the window thaws"
+                );
+                self.framesync_send_deferred(w);
+            }
+            if let Some((serials, release)) = frames {
+                let t = framesync::frame_time(monotonic_ns().map_or(0, |ns| ns / 1000));
+                for serial in serials {
+                    self.framesync_frame_drawn(w, serial, t);
+                    self.framesync_timings(w, serial, t, None);
+                }
+                if release {
+                    self.framesync_send_deferred(w);
+                }
+            }
+        }
+    }
+
     /// How long the main loop may sleep before a commit hold's bound passes:
     /// a client that never draws still gets its frame (at most 100 ms after
-    /// a configure, or 250 ms for a new window's first frame).
+    /// a configure, or 250 ms for a new window's first frame), and before a
+    /// sync request's 1 s bound, a frame-message timer or the log of an odd
+    /// freeze is due (`framesync_tick`).
     ///
     /// A suspended window's hold is skipped: `try_paint` returns before
     /// [`CommitHold::blocked`] while it is suspended (`suspended`), so the
@@ -11717,16 +12326,56 @@ impl State {
     /// every turn and keep the loop awake. The hold is re-evaluated when the
     /// window is unsuspended (`try_paint` calls `blocked` then), exactly as
     /// for a window that is not suspended.
+    ///
+    /// The hold of a window behind a sync counter's freeze is skipped
+    /// ([`State::behind_frozen`]): `try_paint` returns before
+    /// [`CommitHold::blocked`] for it, so the hold cannot end and its expired
+    /// bound would otherwise be a `Some(0)` every turn and keep the loop
+    /// awake (an odd counter has no time limit). The hold is looked at again
+    /// when the window thaws: `framesync_alarm` paints at the even write or
+    /// the answer, a request's timeout (`framesync_tick`) marks the window
+    /// dirty for the paint after it, and a child waiting for that first frame
+    /// is painted with the dirty windows after it. The frame-sync deadlines
+    /// below count for every window, frozen and suspended ones included: the
+    /// request's 1 s bound, the frame-message timer and the odd freeze's log
+    /// are what end a freeze or are due during one.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
-        let us = self
+        let until = |d: Instant| d.saturating_duration_since(now);
+        let holds = self
             .windows
             .values()
-            .filter(|s| !s.suspended)
-            .filter_map(|s| s.commit_hold.remaining(now))
-            .min()?
-            .as_micros();
+            .filter(|s| !s.suspended && !self.behind_frozen(s))
+            .filter_map(|s| s.commit_hold.remaining(now));
+        let frame_sync = self.windows.values().flat_map(|s| {
+            let f = &s.frame_sync;
+            f.remaining(now)
+                .into_iter()
+                .chain(f.frame_deadline().map(until))
+                .chain(f.odd_log_due().map(until))
+        });
+        let us = holds.chain(frame_sync).min()?.as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
+    }
+
+    /// `s` cannot paint until a window its sync counter freezes paints
+    /// (`FrameSync::frozen`): it is frozen itself, or its first frame waits
+    /// for its parent's first frame (`try_paint`, review F4) and that parent
+    /// is behind a frozen window in turn. Bounded by the number of windows,
+    /// so a parent cycle cannot loop.
+    fn behind_frozen<'a>(&'a self, mut s: &'a Shown) -> bool {
+        for _ in 0..=self.windows.len() {
+            if s.frame_sync.frozen() {
+                return true;
+            }
+            // the parent whose first frame its own waits for (try_paint)
+            let waits_for = s.parent.filter(|_| s.frames == 0);
+            match waits_for.and_then(|p| self.windows.get(&p)) {
+                Some(p) if p.frames == 0 => s = p,
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// How long the main loop may sleep before a pending pointer lock's
@@ -14060,6 +14709,8 @@ impl State {
                 ack: configack::ConfigureAck::default(),
                 commit_hold: CommitHold::default(),
                 ping: ping::Ping::default(),
+                frame_sync: framesync::FrameSync::default(),
+                deferred_resize: None,
             },
         );
         self.resolve_pending_keyboard_grabs();
@@ -15012,28 +15663,40 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FeedbackMark> fo
             tv_sec_hi,
             tv_sec_lo,
             tv_nsec,
+            refresh,
             ..
         } = event
         {
             let at = (u64::from(tv_sec_hi) << 32 | u64::from(tv_sec_lo))
                 .saturating_mul(1_000_000_000)
                 .saturating_add(u64::from(tv_nsec));
-            let lat = at.saturating_sub(mark.at_ns);
-            let samples = state.present_latency.entry(mark.window).or_default();
-            samples.push(lat);
-            if samples.len() >= 120 {
-                samples.sort_unstable();
-                let n = samples.len();
-                let p50 = samples[n / 2] / 1000;
-                let p95 = samples[(n * 95 / 100).min(n - 1)] / 1000;
-                crate::log!(
-                    "-showwindows: {:#x} commit-to-presentation over {n} frames: p50 {p50} us, p95 {p95} us, min {} us, max {} us",
-                    mark.window,
-                    samples[0] / 1000,
-                    samples[n - 1] / 1000
-                );
-                samples.clear();
+            if mark.stats {
+                let lat = at.saturating_sub(mark.at_ns);
+                let samples = state.present_latency.entry(mark.window).or_default();
+                samples.push(lat);
+                if samples.len() >= 120 {
+                    samples.sort_unstable();
+                    let n = samples.len();
+                    let p50 = samples[n / 2] / 1000;
+                    let p95 = samples[(n * 95 / 100).min(n - 1)] / 1000;
+                    crate::log!(
+                        "-showwindows: {:#x} commit-to-presentation over {n} frames: p50 {p50} us, p95 {p95} us, min {} us, max {} us",
+                        mark.window,
+                        samples[0] / 1000,
+                        samples[n - 1] / 1000
+                    );
+                    samples.clear();
+                }
             }
+            // (wp_presentation's clock is CLOCK_MONOTONIC on mutter, the X
+            // server's and mutter's own for the frame timings)
+            if let Some(id) = mark.frame {
+                state.framesync_presented(mark.window, id, Some((at / 1000, refresh)));
+            }
+        } else if let wp_presentation_feedback::Event::Discarded = event
+            && let Some(id) = mark.frame
+        {
+            state.framesync_presented(mark.window, id, None);
         }
     }
 }
@@ -16634,6 +17297,7 @@ mod tests {
             features: &features,
             work_area,
             activation: false,
+            sync: false,
         };
         // no extension: what 0.1.2 carries out
         let v = super::supported(&a, at(false, winsync::Reach::default(), false));
@@ -16660,6 +17324,7 @@ mod tests {
                 features: &with_workspaces,
                 work_area: false,
                 activation: false,
+                sync: false,
             },
         );
         assert!(has(&v, &workspace), "{v:?}");
@@ -16676,6 +17341,7 @@ mod tests {
                 features: &with_showing,
                 work_area: false,
                 activation: false,
+                sync: false,
             },
         );
         assert!(has(&v, &workspace) && has(&v, &[56]), "{v:?}");
@@ -16688,6 +17354,7 @@ mod tests {
                 features: &with_workspaces,
                 work_area: false,
                 activation: false,
+                sync: false,
             },
         );
         assert!(none(&v, &state) && none(&v, &workspace), "{v:?}");
@@ -16703,6 +17370,7 @@ mod tests {
                 features: &with,
                 work_area: false,
                 activation: false,
+                sync: false,
             },
         );
         assert!(v.contains(&9), "{v:?}");
@@ -16719,11 +17387,41 @@ mod tests {
                 features: &with,
                 work_area: false,
                 activation: false,
+                sync: false,
             },
         );
         assert!(v.contains(&14), "{v:?}");
         let v = super::supported(&a, at(false, winsync::Reach::new(true, false), false));
         assert!(!v.contains(&14), "{v:?}");
+    }
+
+    #[test]
+    fn the_frame_messages_are_announced_with_the_sync_extension_and_the_request_never() {
+        // mutter lists _NET_WM_FRAME_DRAWN and _NET_WM_FRAME_TIMINGS (R
+        // measured), and its "Oddities" (atomnames.h) keep
+        // _NET_WM_SYNC_REQUEST and _NET_WM_SYNC_REQUEST_COUNTER off the list
+        let a = super::Atoms {
+            net_supported: 1,
+            net_wm_frame_drawn: 30,
+            net_wm_frame_timings: 31,
+            net_wm_sync_request: 32,
+            net_wm_sync_request_counter: 33,
+            ..Default::default()
+        };
+        let no_features: Vec<String> = Vec::new();
+        let at = |sync| super::Carries {
+            decorations: false,
+            reach: winsync::Reach::default(),
+            features: &no_features,
+            work_area: false,
+            activation: false,
+            sync,
+        };
+        let v = super::supported(&a, at(true));
+        assert!(v.contains(&30) && v.contains(&31), "{v:?}");
+        assert!(!v.contains(&32) && !v.contains(&33), "{v:?}");
+        let v = super::supported(&a, at(false));
+        assert!(!v.contains(&30) && !v.contains(&31), "no SYNC: {v:?}");
     }
 
     #[test]
@@ -16743,6 +17441,7 @@ mod tests {
             features: &no_features,
             work_area: false,
             activation,
+            sync: false,
         };
         let v = super::supported(&a, at(true));
         assert!(v.contains(&10) && v.contains(&12), "{v:?}");
@@ -16759,6 +17458,7 @@ mod tests {
                 features: &less,
                 work_area: false,
                 activation: true,
+                sync: false,
             },
         );
         assert!(v.contains(&10) && v.contains(&12), "{v:?}");
@@ -16817,6 +17517,7 @@ mod tests {
                     features,
                     work_area: false,
                     activation: false,
+                    sync: false,
                 },
             )
         };
@@ -16876,6 +17577,7 @@ mod tests {
                     features,
                     work_area: false,
                     activation: false,
+                    sync: false,
                 },
             )
         };
@@ -16911,6 +17613,7 @@ mod tests {
                     features,
                     work_area: false,
                     activation: false,
+                    sync: false,
                 },
             )
         };

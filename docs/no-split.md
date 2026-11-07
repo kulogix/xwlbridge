@@ -249,6 +249,43 @@ its DAMAGE object is made when the window is created, not when it is shown. An
 InputOnly top-level gets no DAMAGE object (DAMAGE Create on one is a BadMatch):
 it never draws and is never shown. A ConfigureNotify alone never paints.
 
+A window with `_NET_WM_SYNC_REQUEST_COUNTER` (GTK 3 and Qt name one) is paced
+by its own frame clock instead, as mutter 50.1 paces it on GNOME's own
+Xwayland (src/xvfb/reverse/framesync.rs; the engine needs the SYNC extension,
+which Xvnc, Xvfb and Xwayland have). One counter is basic, two or more are
+extended (the second paces frames). During GNOME's interactive resize of the
+window, each size it gives the X window goes with `_NET_WM_SYNC_REQUEST`
+first (a WM_PROTOCOLS ClientMessage: wait = the counter's value + 240, X time
+0, 1 for an extended counter); a basic counter is set to 0 at the first one.
+Until the counter reaches the wait value the window is frozen, and its
+commit then comes at once, at the new size, with no damage needed; after 1 s
+without an answer it thaws and gets no request until the client writes its
+counter again. While a request is unanswered the drag does not resize X
+again: the newest size goes, with its own request, at the frame callback of
+the commit that showed the answered frame (or at the 1 s timeout), and any
+newer configure replaces it. A step that asks for the size X already has
+sends no ConfigureWindow (the server sends no ConfigureNotify for it) and so
+no request; a state-change configure that copies a held size is acked only
+after that resize went, in order. A counter re-read while the old alarm was
+replaced answers an outstanding request at once, rather than at the 1 s
+timeout. A maximise, tile, fullscreen or restore sends no request. An
+extended counter's odd value (a frame being drawn) freezes the
+window with no time limit, as on R; the bridge logs that once per freeze (at
+show, or after 1 s). Every even value gets one `_NET_WM_FRAME_DRAWN` at the
+frame callback of the commit carrying it (a value with nothing new to copy
+still gets a commit) and one `_NET_WM_FRAME_TIMINGS` from that commit's
+wp_presentation feedback (no presentation time or a discarded one: 0, 0).
+Frames no frame callback can follow (the value at show, a suspended or
+covered window, `XWLBRIDGE_SHOW_NOTHROTTLE`) get both, with zeroed timings,
+from mutter's timer at the last `FRAME_DRAWN` + 6 refresh intervals (at once
+for the value at show, as R measured); a frame of a shown window the bridge
+itself holds goes at the compositor's next refresh, where mutter paints the
+frozen window. `_NET_SUPPORTED` lists `_NET_WM_FRAME_DRAWN` and
+`_NET_WM_FRAME_TIMINGS` with SYNC (not `_NET_WM_SYNC_REQUEST`, which mutter
+does not list either). Without SYNC, or without a counter, the bounded damage
+wait above is unchanged. `contrib/gnome-shell/tests/run_frame_sync.sh`
+measures all of it on the bridge and on GNOME's own Xwayland.
+
 Measured on GNOME 50.1 (headless bed, window sync on): xterm, GTK 3, GTK 4,
 Qt 5, Qt 6, Java/Swing, Tk, Motif (nedit), SDL 2, Wine and Chromium (800x450,
 so the measured +80,+40 move and +60,+40 resize fit the work area; a 900x600

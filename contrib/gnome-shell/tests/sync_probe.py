@@ -1,0 +1,343 @@
+#!/usr/bin/env python3
+"""sync_probe.py: an X client with _NET_WM_SYNC_REQUEST counters, for run_frame_sync.sh.
+
+  sync_probe.py TITLE MODE LOG DONE [options]
+
+MODE is basic (one counter, as Qt), extended (two counters, the second one paces frames, as
+GTK 3) or none (no counter). The SYNC requests are encoded by hand from the X server's SYNC
+protocol (x11rb-protocol's sync.rs has the same layouts: an INT64 is its signed high word, then
+its low word); the extension's opcode comes from query_extension('SYNC').
+
+The 400x300 window (background None: an undrawn area stays as it was) paints its whole area a
+size-derived colour after each ConfigureNotify, --draw-ms later. A _NET_WM_SYNC_REQUEST is
+answered only as GTK 3 and Qt answer it: a ClientMessage of type WM_PROTOCOLS whose data[0] is
+_NET_WM_SYNC_REQUEST; its wait value is written to the counter by the draw that follows the
+next ConfigureNotify (EWMH: draw at the new size, then update the counter).
+
+Options:
+  --draw-ms MS        delay from a ConfigureNotify to its draw (default 0)
+  --gtk-like          extended: every frame writes an odd value at its start and an even one at
+                      its end (the answer's wait value when one is due), then waits for
+                      _NET_WM_FRAME_DRAWN of that even value (at most 1 s) before the next frame,
+                      as GTK 3's frame clock does once the WM supports _NET_WM_FRAME_DRAWN
+  --counter-start V   the counter's value when it is made (default 0)
+  --resize-inc WxH    set WM_NORMAL_HINTS' PResizeInc to W x H (whole cells, as Emacs's GTK 3
+                      build; a drag step inside a cell asks for no X resize)
+  --odd-at-map        write counter+1 (odd) before the first map
+  --even-after MS     with --odd-at-map: write the next even value MS after the map
+  --never-answer      never write the counter for a request
+  --write-after MS    write the next even value MS after the first request (with --never-answer:
+                      a counter update after the 1 s timeout re-enables requests)
+  --frames N          N gtk-like frames, the first one --frames-at ms after the map (default 600)
+  --reshow-at MS      unmap MS after the map, map again 400 ms later (the counter keeps its value)
+  --maximize-after MS, --restore-after MS   _NET_WM_STATE requests (both maximised axes)
+  --run-ms MS         how long the window stays mapped at most (default 4000)
+
+The script ends a run by creating DONE. LOG is JSON: title, mode, counters, mono_t0_us (this
+process's CLOCK_MONOTONIC origin, in us, as GLib.get_monotonic_time() in gnome-shell) and
+events: [ms, kind, ...] rows with kind map, unmap, configure (w, h), draw (w, h), counter
+(value), request (data, the counter's value then), cm (type name, data) for any other
+ClientMessage, frame_drawn (serial, t), frame_timings (serial, data[2] as int32, data[3],
+data[4]) and allow_commits (window, value) for _XWAYLAND_ALLOW_COMMITS on the window or its
+parent (mutter's freeze of Xwayland commits). Needs python3-xlib. SPDX-License-Identifier: MIT
+"""
+import json
+import os
+import struct
+import sys
+import time
+
+from Xlib import X, display, protocol
+from Xlib.protocol import rq
+
+title, mode, log, done = sys.argv[1:5]
+opts = sys.argv[5:]
+
+
+def opt(name, default=None):
+    return opts[opts.index(name) + 1] if name in opts else default
+
+
+def flag(name):
+    return name in opts
+
+
+draw_ms = float(opt('--draw-ms', 0))
+gtk_like = flag('--gtk-like')
+counter_start = int(opt('--counter-start', 0))
+odd_at_map = flag('--odd-at-map')
+even_after = opt('--even-after')
+never_answer = flag('--never-answer')
+write_after = opt('--write-after')
+frames = int(opt('--frames', 0))
+frames_at = float(opt('--frames-at', 600))
+reshow_at = opt('--reshow-at')
+maximize_after = opt('--maximize-after')
+restore_after = opt('--restore-after')
+run_ms = float(opt('--run-ms', 4000))
+resize_inc = opt('--resize-inc')
+
+
+def int64(v):
+    """An INT64 as SYNC encodes it: the signed high word, then the low word."""
+    v &= (1 << 64) - 1
+    hi, lo = v >> 32, v & 0xffffffff
+    if hi >= 1 << 31:
+        hi -= 1 << 32
+    return hi, lo
+
+
+class SyncInitialize(rq.ReplyRequest):
+    _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(0), rq.RequestLength(),
+                         rq.Card8('major'), rq.Card8('minor'), rq.Pad(2))
+    _reply = rq.Struct(rq.ReplyCode(), rq.Pad(1), rq.Card16('sequence_number'),
+                       rq.ReplyLength(), rq.Card8('major_version'), rq.Card8('minor_version'),
+                       rq.Pad(22))
+
+
+class SyncCreateCounter(rq.Request):
+    _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(2), rq.RequestLength(),
+                         rq.Card32('id'), rq.Int32('value_hi'), rq.Card32('value_lo'))
+
+
+class SyncSetCounter(rq.Request):
+    _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(3), rq.RequestLength(),
+                         rq.Card32('counter'), rq.Int32('value_hi'), rq.Card32('value_lo'))
+
+
+class SyncQueryCounter(rq.ReplyRequest):
+    _request = rq.Struct(rq.Card8('opcode'), rq.Opcode(5), rq.RequestLength(),
+                         rq.Card32('counter'))
+    _reply = rq.Struct(rq.ReplyCode(), rq.Pad(1), rq.Card16('sequence_number'),
+                       rq.ReplyLength(), rq.Int32('value_hi'), rq.Card32('value_lo'),
+                       rq.Pad(16))
+
+
+d = display.Display()
+screen = d.screen()
+root = screen.root
+events = []
+t0 = time.monotonic()
+
+
+def ms():
+    return round((time.monotonic() - t0) * 1000, 2)
+
+
+def note(*row):
+    events.append([ms(), *row])
+
+
+atom = d.intern_atom
+WM_PROTOCOLS = atom('WM_PROTOCOLS')
+SYNC_REQ = atom('_NET_WM_SYNC_REQUEST')
+SYNC_COUNTER = atom('_NET_WM_SYNC_REQUEST_COUNTER')
+FRAME_DRAWN = atom('_NET_WM_FRAME_DRAWN')
+FRAME_TIMINGS = atom('_NET_WM_FRAME_TIMINGS')
+ALLOW = atom('_XWAYLAND_ALLOW_COMMITS')
+STATE = atom('_NET_WM_STATE')
+VERT = atom('_NET_WM_STATE_MAXIMIZED_VERT')
+HORZ = atom('_NET_WM_STATE_MAXIMIZED_HORZ')
+
+w = root.create_window(100, 100, 400, 300, 0, screen.root_depth, X.InputOutput, X.CopyFromParent,
+                       background_pixmap=0,
+                       event_mask=X.StructureNotifyMask | X.ExposureMask | X.PropertyChangeMask)
+w.set_wm_name(title)
+w.change_property(atom('_NET_WM_NAME'), atom('UTF8_STRING'), 8, title.encode())
+w.set_wm_class(title, title)
+if resize_inc:
+    inc_w, inc_h = (int(v) for v in resize_inc.lower().split('x'))
+    hints = [0] * 18
+    hints[0] = 1 << 6  # PResizeInc
+    hints[9], hints[10] = inc_w, inc_h
+    w.change_property(atom('WM_NORMAL_HINTS'), atom('WM_SIZE_HINTS'), 32, hints)
+w.change_property(WM_PROTOCOLS, atom('ATOM'), 32,
+                  [atom('WM_DELETE_WINDOW')] + ([SYNC_REQ] if mode != 'none' else []))
+
+counters = []
+opcode = None
+value = counter_start
+if mode != 'none':
+    ext = d.query_extension('SYNC')
+    if ext is None or not ext.present:
+        sys.exit('sync_probe: the X server has no SYNC extension')
+    opcode = ext.major_opcode
+    SyncInitialize(display=d.display, opcode=opcode, major=3, minor=1)  # (waits for its reply)
+    counters = [d.display.allocate_resource_id() for _ in range(2 if mode == 'extended' else 1)]
+    for c in counters:
+        hi, lo = int64(counter_start)
+        SyncCreateCounter(display=d.display, opcode=opcode, id=c, value_hi=hi, value_lo=lo)
+    w.change_property(SYNC_COUNTER, atom('CARDINAL'), 32, counters)
+
+
+def query():
+    if mode == 'none':
+        return None
+    r = SyncQueryCounter(display=d.display, opcode=opcode, counter=counters[-1])
+    return ((r.value_hi & 0xffffffff) << 32) | r.value_lo
+
+
+def write(v):
+    global value
+    if mode == 'none':
+        return
+    value = v
+    hi, lo = int64(v)
+    SyncSetCounter(display=d.display, opcode=opcode, counter=counters[-1], value_hi=hi, value_lo=lo)
+    d.flush()
+    note('counter', v)
+
+
+gcs = [w.create_gc(foreground=screen.black_pixel), w.create_gc(foreground=screen.white_pixel)]
+size = (400, 300)
+
+
+def paint():
+    w.fill_rectangle(gcs[(size[0] * 7 + size[1] * 13) & 1], 0, 0, size[0], size[1])
+    d.flush()
+    note('draw', *size)
+
+
+if odd_at_map:
+    write(value + 1)
+
+pending_wait = None    # a request's wait value, until the next ConfigureNotify
+configure_wait = None  # the wait value the draw after that ConfigureNotify answers
+draw_at = None
+waiting_drawn = None   # gtk-like: the even value whose FRAME_DRAWN the frame clock waits for
+waiting_since = None
+frames_left = frames
+watched = {w.id}
+first_request_at = None
+write_after_done = False
+even_done = False
+mapped_at = None
+reshow_state = 0
+
+
+def frame():
+    """One frame: gtk-like (odd, draw, even, wait for FRAME_DRAWN), else draw then answer."""
+    global configure_wait, waiting_drawn, waiting_since
+    if gtk_like and mode == 'extended':
+        write(value + 1 if value % 2 == 0 else value + 2)
+        paint()
+        v = value + 1
+        if configure_wait is not None and not never_answer:
+            v = max(v, configure_wait + (configure_wait & 1))
+        configure_wait = None
+        write(v)
+        waiting_drawn = v
+        waiting_since = time.monotonic()
+    else:
+        paint()
+        if configure_wait is not None and not never_answer:
+            write(configure_wait)
+        configure_wait = None
+
+
+def map_window():
+    global mapped_at
+    w.map()
+    d.flush()
+    mapped_at = time.monotonic()
+    note('map')
+
+
+def watch_allow(win):
+    """Log _XWAYLAND_ALLOW_COMMITS of win now (mutter sets it on the frame or the client window)."""
+    try:
+        p = win.get_full_property(ALLOW, X.AnyPropertyType)
+        note('allow_commits', win.id, None if p is None else list(p.value))
+    except Exception:  # the parent went away
+        pass
+
+
+map_window()
+watch_allow(w)
+while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
+    now = time.monotonic()
+    since_map = (now - mapped_at) * 1000
+    if even_after is not None and not even_done and since_map >= float(even_after):
+        even_done = True
+        write(value + 1 if value % 2 else value + 2)
+    if write_after is not None and not write_after_done and first_request_at is not None \
+            and (now - first_request_at) * 1000 >= float(write_after):
+        write_after_done = True
+        write(value + 1 if value % 2 else value + 2)
+    if maximize_after is not None and since_map >= float(maximize_after):
+        maximize_after = None
+        root.send_event(protocol.event.ClientMessage(window=w, client_type=STATE,
+                                                     data=(32, [1, VERT, HORZ, 1, 0])),
+                        event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.flush()
+        note('ask', 'maximize')
+    if restore_after is not None and since_map >= float(restore_after):
+        restore_after = None
+        root.send_event(protocol.event.ClientMessage(window=w, client_type=STATE,
+                                                     data=(32, [0, VERT, HORZ, 1, 0])),
+                        event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+        d.flush()
+        note('ask', 'restore')
+    if reshow_at is not None and reshow_state == 0 and since_map >= float(reshow_at):
+        reshow_state = 1
+        w.unmap()
+        d.flush()
+        note('unmap')
+        reshow_until = now + 0.4
+    if reshow_state == 1 and now >= reshow_until:
+        reshow_state = 2
+        map_window()
+    if waiting_drawn is not None and now - waiting_since >= 1.0:
+        note('frame_drawn_late', waiting_drawn)
+        waiting_drawn = None
+    if draw_at is not None and now >= draw_at and waiting_drawn is None:
+        draw_at = None
+        frame()
+    elif frames_left > 0 and since_map >= frames_at and waiting_drawn is None and draw_at is None:
+        frames_left -= 1
+        frame()
+    while d.pending_events():
+        e = d.next_event()
+        if e.type == X.ClientMessage:
+            fmt, data = e.data
+            data = list(data)
+            if e.client_type == WM_PROTOCOLS and data[0] == SYNC_REQ:
+                note('request', data, query())
+                if first_request_at is None:
+                    first_request_at = time.monotonic()
+                pending_wait = data[2] | (data[3] << 32)
+            elif e.client_type == FRAME_DRAWN:
+                serial = data[0] | (data[1] << 32)
+                note('frame_drawn', serial, data[2] | (data[3] << 32))
+                if waiting_drawn is not None and serial >= waiting_drawn:
+                    waiting_drawn = None
+            elif e.client_type == FRAME_TIMINGS:
+                d2 = struct.unpack('<i', struct.pack('<I', data[2] & 0xffffffff))[0]
+                note('frame_timings', data[0] | (data[1] << 32), d2, data[3], data[4])
+            else:
+                note('cm', d.get_atom_name(e.client_type), data)
+        elif e.type == X.ConfigureNotify and e.window.id == w.id:
+            if (e.width, e.height) != size:
+                size = (e.width, e.height)
+            note('configure', e.width, e.height)
+            if pending_wait is not None:
+                configure_wait, pending_wait = pending_wait, None
+            draw_at = time.monotonic() + draw_ms / 1000
+        elif e.type == X.ReparentNotify and e.window.id == w.id:
+            parent = e.parent
+            if parent.id != root.id and parent.id not in watched:
+                watched.add(parent.id)
+                parent.change_attributes(event_mask=X.PropertyChangeMask)
+                watch_allow(parent)
+        elif e.type == X.PropertyNotify and e.atom == ALLOW:
+            watch_allow(e.window)
+        elif e.type == X.Expose and e.count == 0 and draw_at is None:
+            draw_at = time.monotonic() + draw_ms / 1000
+    time.sleep(0.0005)
+
+with open(log + '.tmp', 'w') as f:
+    json.dump({'title': title, 'mode': mode, 'counters': counters, 'opts': opts,
+               'mono_t0_us': int(t0 * 1e6), 'events': events}, f)
+os.replace(log + '.tmp', log)
+w.destroy()
+d.flush()

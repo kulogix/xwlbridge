@@ -83,6 +83,10 @@ enum Kind {
     /// wp_cursor_shape_manager_v1 and the devices it makes.
     CursorShapeManager,
     CursorShapeDevice,
+    /// wp_presentation (announced only with `Books::presentation`) and its
+    /// feedback objects.
+    Presentation,
+    Feedback,
 }
 
 /// An `xdg_activation_token_v1` as the fake mutter saw it.
@@ -128,6 +132,11 @@ pub(super) struct Commit {
     /// The parent commit that applied this state (a synchronized subsurface's
     /// commit is deferred until then; see [`Books::batch`]).
     pub batch: u64,
+    /// A buffer was attached for this commit (a commit with none keeps the
+    /// surface's buffer, which `buffer` still shows).
+    pub attached: bool,
+    /// The `xdg_surface.ack_configure` serial this commit carries.
+    pub acked: Option<u32>,
 }
 
 /// A `wl_subsurface` as the fake mutter keeps it: its surface, its parent
@@ -226,6 +235,20 @@ pub(super) struct Books {
     /// Send `capabilities` below v5 too: the v4 test proves the bridge's own
     /// version gate ignores an event a compositor should never send.
     pub capabilities_any_version: bool,
+    /// Keep `wl_surface.frame` callbacks until [`FakeMutter::release_frames`]
+    /// (otherwise each is answered at once).
+    pub hold_frames: bool,
+    /// The frame callbacks kept: (callback, surface), in request order.
+    pub held_frames: Vec<(u32, u32)>,
+    /// Announce `wp_presentation` (set before the registry is asked:
+    /// [`Bed::with_presentation`]).
+    pub presentation: bool,
+    /// `wp_presentation.feedback` objects not committed yet: (feedback, surface).
+    pending_feedback: Vec<(u32, u32)>,
+    /// Committed feedback objects waiting for [`FakeMutter::present`]: (feedback, surface).
+    pub feedbacks: Vec<(u32, u32)>,
+    /// Each surface's ack_configure since its last commit.
+    pending_ack: HashMap<u32, u32>,
     /// Every xdg_activation token made, in request order.
     pub activation_tokens: Vec<ActivationToken>,
     /// Every `xdg_activation_v1.activate`: (surface, token).
@@ -371,7 +394,7 @@ pub(super) struct Books {
 }
 
 /// The globals the fake announces: (name, interface, version, kind).
-const GLOBALS: [(u32, &str, u32, Kind); 13] = [
+const GLOBALS: [(u32, &str, u32, Kind); 14] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
@@ -408,6 +431,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 13] = [
         1,
         Kind::CursorShapeManager,
     ),
+    (14, "wp_presentation", 1, Kind::Presentation),
 ];
 
 /// A Wayland message: object, opcode, arguments.
@@ -608,6 +632,7 @@ impl Books {
                     for (name, interface, version, _) in globals {
                         if (*interface == "gtk_shell1" && !mutter)
                             || (*interface == "xdg_activation_v1" && !activation)
+                            || (*interface == "wp_presentation" && !self.presentation)
                         {
                             continue;
                         }
@@ -632,10 +657,21 @@ impl Books {
                         .find(|g| g.0 == name)
                         .map_or(Kind::Other, |g| g.3);
                     self.objects.insert(new, kind);
+                    if kind == Kind::Presentation {
+                        // wp_presentation.clock_id: CLOCK_MONOTONIC, as mutter's
+                        out.extend(message(new, 0, &1u32.to_ne_bytes()));
+                    }
                     if kind == Kind::Seat {
                         // pointer, keyboard and touch, as mutter's seat has
                         out.extend(message(new, 0, &7u32.to_ne_bytes()));
                     }
+                }
+                // wp_presentation.destroy / feedback(surface, new_id)
+                (_, Some(Kind::Presentation), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::Presentation), 1) => {
+                    let (surface, feedback) = (arg(0), arg(1));
+                    self.objects.insert(feedback, Kind::Feedback);
+                    self.pending_feedback.push((feedback, surface));
                 }
                 // xdg_activation_v1.destroy / get_activation_token(new_id)
                 (_, Some(Kind::Activation), 0) => self.destroyed(id, &mut out),
@@ -964,6 +1000,9 @@ impl Books {
                 // xdg_surface.ack_configure(serial)
                 (_, Some(Kind::XdgSurface), 4) => {
                     self.acks.push((id, arg(0), self.batch));
+                    if let Some(&surface) = self.xdg_surface_of.get(&id) {
+                        self.pending_ack.insert(surface, arg(0));
+                    }
                 }
                 (_, Some(Kind::XdgSurface), 2) => {
                     let (new, parent, positioner) = (arg(0), arg(1), arg(2));
@@ -1072,7 +1111,11 @@ impl Books {
                 // compositor does on its next frame (this lets `try_paint`
                 // clear `frame_pending` in a testbed roundtrip)
                 (_, Some(Kind::Surface), 3) => {
-                    out.extend(message(arg(0), 0, &0u32.to_ne_bytes()));
+                    if self.hold_frames {
+                        self.held_frames.push((arg(0), id));
+                    } else {
+                        out.extend(message(arg(0), 0, &0u32.to_ne_bytes()));
+                    }
                 }
                 // wl_surface.set_opaque_region(region)
                 (_, Some(Kind::Surface), 4) => {
@@ -1088,6 +1131,13 @@ impl Books {
                 }
                 // wl_surface.commit: a toplevel's first commit is answered
                 (_, Some(Kind::Surface), 6) => {
+                    let attached = self.pending_attach.contains_key(&id);
+                    let acked = self.pending_ack.remove(&id);
+                    let (fed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_feedback)
+                        .into_iter()
+                        .partition(|(_, sf)| *sf == id);
+                    self.pending_feedback = rest;
+                    self.feedbacks.extend(fed);
                     if let Some(buffer) = self.pending_attach.remove(&id) {
                         self.surface_buffer
                             .insert(id, (buffer != 0).then_some(buffer));
@@ -1137,6 +1187,8 @@ impl Books {
                         opaque,
                         input,
                         batch: self.batch,
+                        attached,
+                        acked,
                     };
                     if self.is_sync_subsurface(id) {
                         // Synchronized: the commit only caches its state; the
@@ -1581,6 +1633,48 @@ impl FakeMutter {
         self.send(&message(object, opcode, args));
     }
 
+    /// The frame callbacks kept (`Books::hold_frames`) are done now, as mutter
+    /// emits them after the paint; returns how many.
+    pub(super) fn release_frames(&self) -> usize {
+        let held = std::mem::take(&mut self.books().held_frames);
+        for (callback, _) in &held {
+            self.send(&message(*callback, 0, &0u32.to_ne_bytes()));
+        }
+        held.len()
+    }
+
+    /// Every committed `wp_presentation_feedback` gets `presented` at
+    /// CLOCK_MONOTONIC `us` with the refresh interval `refresh_ns` (or
+    /// `discarded` when `us` is None); returns how many.
+    pub(super) fn present(&self, us: Option<u64>, refresh_ns: u32) -> usize {
+        let fed = {
+            let mut b = self.books();
+            let fed = std::mem::take(&mut b.feedbacks);
+            for (f, _) in &fed {
+                b.objects.remove(f);
+            }
+            fed
+        };
+        for (f, _) in &fed {
+            match us {
+                Some(us) => {
+                    let sec = us / 1_000_000;
+                    let mut a = ((sec >> 32) as u32).to_ne_bytes().to_vec();
+                    a.extend_from_slice(&(sec as u32).to_ne_bytes());
+                    a.extend_from_slice(&(((us % 1_000_000) * 1000) as u32).to_ne_bytes());
+                    a.extend_from_slice(&refresh_ns.to_ne_bytes());
+                    a.extend_from_slice(&0u32.to_ne_bytes());
+                    a.extend_from_slice(&0u32.to_ne_bytes());
+                    a.extend_from_slice(&0u32.to_ne_bytes());
+                    self.send(&message(*f, 1, &a));
+                }
+                None => self.send(&message(*f, 2, &[])),
+            }
+            self.send(&message(1, 1, &f.to_ne_bytes()));
+        }
+        fed.len()
+    }
+
     /// `xdg_toplevel.configure` for `toplevel`, with the `xdg_surface.configure`
     /// serial that follows it.
     pub(super) fn toplevel_configure(
@@ -1816,12 +1910,37 @@ impl Bed {
         manager_first: bool,
         wm_base_version: u32,
     ) -> Option<Bed> {
+        Self::build(
+            mutter,
+            waiting,
+            activation,
+            manager_first,
+            wm_base_version,
+            false,
+        )
+    }
+
+    /// [`Bed::new`] with the compositor's `wp_presentation` (mutter's), whose
+    /// feedback the test answers with [`FakeMutter::present`].
+    pub(super) fn with_presentation(mutter: bool) -> Option<Bed> {
+        Self::build(mutter, [], true, false, 6, true)
+    }
+
+    fn build(
+        mutter: bool,
+        waiting: impl IntoIterator<Item = u32>,
+        activation: bool,
+        manager_first: bool,
+        wm_base_version: u32,
+        presentation: bool,
+    ) -> Option<Bed> {
         let xvfb = crate::xvfb::tests::TestXvfb::start()?;
         let x = xvfb.connect();
         x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
         let devs = create_master(&x).expect("the reverse master");
         let (fake, sock) =
             FakeMutter::start_with(mutter, waiting, activation, manager_first, wm_base_version);
+        fake.books().presentation = presentation;
         let wl = WlConnection::from_socket(sock).unwrap();
         let mut queue = wl.new_event_queue::<State>();
         let qh = queue.handle();
@@ -6315,6 +6434,1410 @@ pub(super) mod tests {
             }),
             "WM_HINTS input false without WM_TAKE_FOCUS is no_input"
         );
+    }
+
+    // ---- S8: _NET_WM_SYNC_REQUEST and the frame messages (framesync.rs) ----
+
+    use super::super::{framesync, monotonic_ns};
+    use x11rb::protocol::xproto::CreateGCAux;
+
+    fn int64(v: u64) -> x11rb::protocol::sync::Int64 {
+        x11rb::protocol::sync::Int64 {
+            hi: (v >> 32) as i32,
+            lo: v as u32,
+        }
+    }
+
+    /// A SYNC counter of the client, as GTK 3 and Qt make theirs.
+    fn sync_counter(bed: &Bed, value: u64) -> u32 {
+        let c = bed.client.generate_id().unwrap();
+        x11rb::protocol::sync::create_counter(&bed.client, c, int64(value))
+            .unwrap()
+            .check()
+            .unwrap();
+        c
+    }
+
+    /// The client writes its counter (`SetCounter`), as GTK 3 does around a
+    /// frame and to answer a request.
+    fn set_counter(bed: &Bed, c: u32, value: u64) {
+        x11rb::protocol::sync::set_counter(&bed.client, c, int64(value))
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    fn query_counter(bed: &Bed, c: u32) -> u64 {
+        let v = x11rb::protocol::sync::query_counter(&bed.client, c)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .counter_value;
+        u64::from(v.lo) | (u64::from(v.hi as u32) << 32)
+    }
+
+    /// An unmapped window of the client with `_NET_WM_SYNC_REQUEST_COUNTER`
+    /// set (one basic counter, or for `extended` two: the second paces
+    /// frames) at `value`, its StructureNotify selected (the client's own
+    /// ConfigureNotify): (window, the counter the WM paces).
+    fn unmapped_sync_window(bed: &Bed, or: bool, extended: bool, value: u64) -> (Window, u32) {
+        let rect = if or {
+            (400, 30, 200, 100)
+        } else {
+            (20, 20, 220, 140)
+        };
+        let w = if or {
+            unmapped_or_window(bed, rect)
+        } else {
+            unmapped_window(bed, rect)
+        };
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap();
+        let paced = sync_counter(bed, value);
+        let counters = if extended {
+            vec![sync_counter(bed, 0), paced]
+        } else {
+            vec![paced]
+        };
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_SYNC_REQUEST_COUNTER"),
+                AtomEnum::CARDINAL,
+                &counters,
+            )
+            .unwrap();
+        (w, paced)
+    }
+
+    /// [`unmapped_sync_window`], mapped and shown with its first frame done.
+    fn sync_window(bed: &mut Bed, extended: bool, value: u64) -> (Window, u32) {
+        let (w, c) = unmapped_sync_window(bed, false, extended, value);
+        bed.client.map_window(w).unwrap();
+        redirect(bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        client_events(bed, w);
+        (w, c)
+    }
+
+    /// What reached the client about `w`, in order: ClientMessages (type,
+    /// data) and ConfigureNotify sizes.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    enum ClientEv {
+        Msg(u32, [u32; 5]),
+        Configure(u16, u16),
+    }
+
+    fn client_events(bed: &Bed, w: Window) -> Vec<ClientEv> {
+        // the bridge's requests are done, then the client has their events
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            match ev {
+                x11rb::protocol::Event::ClientMessage(e) if e.window == w => {
+                    out.push(ClientEv::Msg(e.type_, e.data.as_data32()))
+                }
+                x11rb::protocol::Event::ConfigureNotify(e) if e.window == w => {
+                    out.push(ClientEv::Configure(e.width, e.height))
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The sync requests among `ev`: their data.
+    fn requests(bed: &Bed, ev: &[ClientEv]) -> Vec<[u32; 5]> {
+        let (protocols, sync) = (bed.atom(b"WM_PROTOCOLS"), bed.atom(b"_NET_WM_SYNC_REQUEST"));
+        ev.iter()
+            .filter_map(|e| match e {
+                ClientEv::Msg(t, d) if *t == protocols && d[0] == sync => Some(*d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `_NET_WM_FRAME_DRAWN` (`timings` false) or `_NET_WM_FRAME_TIMINGS`
+    /// messages among `ev`.
+    fn frame_msgs(bed: &Bed, ev: &[ClientEv], timings: bool) -> Vec<[u32; 5]> {
+        let atom = bed.atom(if timings {
+            b"_NET_WM_FRAME_TIMINGS"
+        } else {
+            b"_NET_WM_FRAME_DRAWN"
+        });
+        ev.iter()
+            .filter_map(|e| match e {
+                ClientEv::Msg(t, d) if *t == atom => Some(*d),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn configures(ev: &[ClientEv]) -> Vec<(u16, u16)> {
+        ev.iter()
+            .filter_map(|e| match e {
+                ClientEv::Configure(w, h) => Some((*w, *h)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The buffer commits of `w`'s surface from the `from`th on.
+    fn content_commits(bed: &Bed, w: Window, from: usize) -> Vec<Commit> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.attached)
+            .skip(from)
+            .cloned()
+            .collect()
+    }
+
+    fn content_count(bed: &Bed, w: Window) -> usize {
+        content_commits(bed, w, 0).len()
+    }
+
+    /// The desktop configures `w` during its interactive resize (the
+    /// `resizing` state, 3), at `size`; returns the configure's serial.
+    fn drag_configure(bed: &mut Bed, w: Window, (width, height): (i32, i32)) -> u32 {
+        configure_states(bed, w, (width, height), &[3])
+    }
+
+    fn configure_states(
+        bed: &mut Bed,
+        w: Window,
+        (width, height): (i32, i32),
+        states: &[u32],
+    ) -> u32 {
+        let toplevel = toplevel_of(bed, w);
+        let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, width, height, states);
+        let serial = bed.mutter.books().serial;
+        bed.settle();
+        serial
+    }
+
+    /// Makes `w` a window of whole `inc` cells (`WM_NORMAL_HINTS` PResizeInc,
+    /// base 0), as Emacs's GTK 3 build.
+    fn set_resize_inc(bed: &Bed, w: Window, (inc_w, inc_h): (u32, u32)) {
+        let mut hints = [0u32; 18];
+        hints[0] = 1 << 6;
+        (hints[9], hints[10]) = (inc_w, inc_h);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+    }
+
+    #[test]
+    fn a_drag_sends_the_sync_request_before_its_configure_and_commits_at_the_answer() {
+        // mutter's move_resize during its own resize drag: the request
+        // (WM_PROTOCOLS, data[0] _NET_WM_SYNC_REQUEST, X time 0 as on R, wait
+        // = serial + 240, extended 1) before the ConfigureWindow; the window
+        // is frozen until the counter reaches the wait value, and its commit
+        // then comes at once (no damage needed: this client answers without
+        // drawing), not at V10's 100 ms bound
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (400, 300));
+        let ev = client_events(&bed, w);
+        let (protocols, sync) = (bed.atom(b"WM_PROTOCOLS"), bed.atom(b"_NET_WM_SYNC_REQUEST"));
+        assert_eq!(
+            ev,
+            vec![
+                ClientEv::Msg(protocols, [sync, 0, 240, 0, 1]),
+                ClientEv::Configure(400, 300)
+            ],
+            "the request, then its ConfigureNotify"
+        );
+        assert_eq!(content_count(&bed, w), before, "frozen until the answer");
+        advance(50);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before, "still frozen");
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "one commit at the answer");
+        assert_eq!(after[0].buffer, Some((400, 300)));
+        assert!(!bed.state.windows[&w].frame_sync.has_wait());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_maximise_and_a_restore_send_no_sync_request() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = sync_window(&mut bed, true, 0);
+        configure_states(&mut bed, w, (1280, 688), &[1]);
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "maximise: {ev:?}");
+        assert_eq!(configures(&ev).last(), Some(&(1280, 688)), "{ev:?}");
+        configure_states(&mut bed, w, (220, 140), &[]);
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "restore: {ev:?}");
+        assert_eq!(configures(&ev).last(), Some(&(220, 140)), "{ev:?}");
+        assert!(!bed.state.windows[&w].frame_sync.has_wait());
+    }
+
+    #[test]
+    fn a_drag_does_not_resize_x_again_until_the_answered_frames_callback() {
+        // mutter's update_resize returns while a request is unanswered; the
+        // next step is after the paint of the answered frame (after_paint ->
+        // check_update_resize) with the newest pointer position
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        let before = content_count(&bed, w);
+        let n = drag_configure(&mut bed, w, (300, 200));
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1);
+        assert_eq!(configures(&ev), vec![(300, 200)]);
+        // two newer drag steps while unanswered: X keeps its size
+        drag_configure(&mut bed, w, (310, 210));
+        let n1 = drag_configure(&mut bed, w, (320, 220));
+        let ev = client_events(&bed, w);
+        assert_eq!(ev, vec![], "no resize and no request while unanswered");
+        // the frame callbacks of commits made before the answer send nothing
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(
+            client_events(&bed, w),
+            vec![],
+            "an earlier commit's callback"
+        );
+        // the answer: the frame at 300x200 commits, acking configure n
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].buffer, Some((300, 200)));
+        assert_eq!(after[0].acked, Some(n), "the configure X has");
+        assert_eq!(
+            client_events(&bed, w),
+            vec![],
+            "not before its frame callback"
+        );
+        // that commit's frame callback: the newest step goes, with its request
+        assert!(bed.mutter.release_frames() > 0);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(requests(&bed, &ev)[0][2], 480, "serial 240 + 240");
+        assert_eq!(configures(&ev), vec![(320, 220)], "the newest step only");
+        set_counter(&bed, c, 480);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].buffer, Some((320, 220)));
+        assert_eq!(after[1].acked, Some(n1), "acks in order");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_held_step_waits_for_the_callback_of_the_answered_frames_own_commit() {
+        // a commit made before the request is still in flight when the answer
+        // comes: its callback lets the answered frame commit, and only that
+        // commit's callback lets the held step go (not the earlier one)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        let before = content_count(&bed, w);
+        fill_rects(&bed, w, gc, &[(0, 0, 10, 10)]);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before + 1, "a commit in flight");
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        assert_eq!(
+            content_count(&bed, w),
+            before + 1,
+            "behind the commit in flight"
+        );
+        // the earlier commit's callback: the answered frame commits now
+        bed.mutter.release_frames();
+        bed.settle();
+        let after = content_commits(&bed, w, before + 1);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].buffer, Some((300, 200)));
+        assert_eq!(
+            client_events(&bed, w),
+            vec![],
+            "not at the earlier callback"
+        );
+        // its own callback
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(configures(&ev), vec![(320, 220)]);
+    }
+
+    #[test]
+    fn a_drag_step_after_the_answer_goes_at_once_and_the_held_one_never() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        client_events(&bed, w);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        // a third step after the answer and before the frame callback: it
+        // goes now, as mutter's next pointer motion does
+        drag_configure(&mut bed, w, (340, 240));
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(configures(&ev), vec![(340, 240)]);
+        let mut seen = Vec::new();
+        for value in [480, 720] {
+            bed.mutter.release_frames();
+            bed.settle();
+            set_counter(&bed, c, value);
+            bed.settle();
+            bed.mutter.release_frames();
+            bed.settle();
+            seen.extend(configures(&client_events(&bed, w)));
+        }
+        assert!(
+            !seen.contains(&(320, 220)),
+            "the held step never goes: {seen:?}"
+        );
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.width, g.height), (340, 240));
+    }
+
+    /// The client names a new extended counter pair for `w` (its
+    /// `_NET_WM_SYNC_REQUEST_COUNTER` changes): the new paced counter, at 0.
+    fn new_counters(bed: &Bed, w: Window) -> u32 {
+        let paced = sync_counter(bed, 0);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_SYNC_REQUEST_COUNTER"),
+                AtomEnum::CARDINAL,
+                &[sync_counter(bed, 0), paced],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        paced
+    }
+
+    #[test]
+    fn a_held_step_still_goes_at_the_answered_frames_callback_after_a_counter_change() {
+        // the counter property changes between the answer and the callback
+        // of the answered frame's commit (the drag's last motion before the
+        // release): the window must not stay one step short. mutter sends the
+        // step at that paint (after_paint's check_update_resize) when the new
+        // counter's value has reached the old wait, and otherwise freezes the
+        // window until it does; the bridge's new counter state has no wait
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        new_counters(&bed, w);
+        bed.settle();
+        assert_eq!(client_events(&bed, w), vec![], "not before the callback");
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "the held step: {ev:?}");
+        assert_eq!(requests(&bed, &ev).len(), 1, "on the new counter: {ev:?}");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_held_step_still_goes_by_the_requests_bound_after_a_counter_change() {
+        // the counter property changes while the request is unanswered: on R
+        // the request's 1 s timeout (kept across set_counter) sends the resize
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        new_counters(&bed, w);
+        bed.settle();
+        advance(999);
+        bed.settle();
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(client_events(&bed, w), vec![], "not before the bound");
+        advance(1);
+        bed.settle();
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "the held step: {ev:?}");
+        assert_eq!(requests(&bed, &ev).len(), 1, "on the new counter: {ev:?}");
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(configures(&client_events(&bed, w)), vec![], "once");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_maximise_while_a_drag_step_waits_drops_that_step() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        configure_states(&mut bed, w, (1280, 688), &[1]);
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        assert_eq!(configures(&ev).last(), Some(&(1280, 688)), "{ev:?}");
+        set_counter(&bed, c, 240);
+        bed.settle();
+        for _ in 0..2 {
+            bed.mutter.release_frames();
+            bed.settle();
+        }
+        let ev = client_events(&bed, w);
+        assert!(
+            configures(&ev).is_empty(),
+            "X never gets the held step: {ev:?}"
+        );
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.width, g.height), (1280, 688));
+    }
+
+    #[test]
+    fn a_drag_back_to_the_size_x_has_drops_the_held_step() {
+        // the verifier's M2: a step that asks for X's own size returns early
+        // in configure_size; it still replaces the held one
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        drag_configure(&mut bed, w, (300, 200));
+        client_events(&bed, w);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        for _ in 0..2 {
+            bed.mutter.release_frames();
+            bed.settle();
+        }
+        let ev = client_events(&bed, w);
+        assert!(configures(&ev).is_empty(), "{ev:?}");
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.width, g.height), (300, 200), "X stays at N");
+    }
+
+    #[test]
+    fn a_snapped_drag_to_xs_size_sends_no_request_and_does_not_freeze() {
+        // D1: 225x145 on a 10x20 grid snaps to X's 220x140. A
+        // ConfigureWindow of X's own size sends no ConfigureNotify, so a
+        // request sent before it could never be answered: none goes, and
+        // nothing waits for the 1 s timeout
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        set_resize_inc(&bed, w, (10, 20));
+        bed.settle();
+        drag_configure(&mut bed, w, (225, 145));
+        let before = content_count(&bed, w);
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        assert!(configures(&ev).is_empty(), "{ev:?}");
+        assert!(
+            !bed.state.windows[&w].frame_sync.has_wait(),
+            "no request: not frozen"
+        );
+        // a damage commits at once (V10's hold, not a 1 s freeze)
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        fill_rects(&bed, w, gc, &[(0, 0, 10, 10)]);
+        bed.settle();
+        assert!(content_count(&bed, w) > before, "a damage commits");
+        // a step across a cell: exactly one request, its ConfigureNotify, and
+        // one commit at the answer
+        drag_configure(&mut bed, w, (235, 165));
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(configures(&ev), vec![(230, 160)], "snapped to whole cells");
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let last = content_commits(&bed, w, 0).last().cloned().unwrap();
+        assert_eq!(last.buffer, Some((230, 160)), "the answered frame");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_snapped_drag_to_xs_size_sends_no_request_for_a_basic_counter() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = sync_window(&mut bed, false, 0);
+        set_resize_inc(&bed, w, (10, 20));
+        drag_configure(&mut bed, w, (225, 145));
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        assert!(configures(&ev).is_empty(), "{ev:?}");
+        assert!(!bed.state.windows[&w].frame_sync.has_wait());
+        assert_eq!(
+            bed.state.windows[&w].frame_sync.alarm(),
+            None,
+            "no request, so no first-use alarm"
+        );
+        drag_configure(&mut bed, w, (235, 165));
+        let ev = client_events(&bed, w);
+        let sync = bed.atom(b"_NET_WM_SYNC_REQUEST");
+        assert_eq!(
+            requests(&bed, &ev),
+            vec![[sync, 0, 240, 0, 0]],
+            "the next step crosses a cell"
+        );
+    }
+
+    #[test]
+    fn a_snap_to_the_size_of_the_outstanding_request_leaves_no_held_step() {
+        // N's request is out; a step back to N (inside its cell) sends
+        // nothing and leaves nothing for N's answered frame's callback
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        set_resize_inc(&bed, w, (10, 20));
+        bed.settle();
+        bed.mutter.books().hold_frames = true;
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        assert_eq!(requests(&bed, &client_events(&bed, w)).len(), 1);
+        drag_configure(&mut bed, w, (305, 205));
+        let ev = client_events(&bed, w);
+        assert!(
+            requests(&bed, &ev).is_empty() && configures(&ev).is_empty(),
+            "{ev:?}"
+        );
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let commits = content_commits(&bed, w, before);
+        assert_eq!(commits.len(), 1, "{commits:?}");
+        assert_eq!(commits[0].buffer, Some((300, 200)), "the answered frame");
+        assert!(
+            bed.mutter.release_frames() > 0,
+            "the answered commit's callback"
+        );
+        bed.settle();
+        for _ in 0..3 {
+            if bed.mutter.release_frames() == 0 {
+                break;
+            }
+            bed.settle();
+        }
+        let ev = client_events(&bed, w);
+        assert!(
+            requests(&bed, &ev).is_empty() && configures(&ev).is_empty(),
+            "nothing was held: {ev:?}"
+        );
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.width, g.height), (300, 200), "X stays at N");
+    }
+
+    #[test]
+    fn a_framed_window_dragged_back_to_xs_size_sends_nothing() {
+        // the framed geometry always passes configure_size's early return
+        // (it includes the header); N, N+1 held, N again must still send
+        // nothing at N+1's callback (no request with a ConfigureWindow that
+        // changes nothing)
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_sync_window(&bed, false, true, 0);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        client_events(&bed, w);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        let n_size = bed.state.windows[&w].x_size();
+        assert_eq!(
+            requests(&bed, &client_events(&bed, w)).len(),
+            1,
+            "N's request"
+        );
+        drag_configure(&mut bed, w, (320, 220));
+        assert!(client_events(&bed, w).is_empty());
+        drag_configure(&mut bed, w, (300, 200));
+        let ev = client_events(&bed, w);
+        assert!(
+            requests(&bed, &ev).is_empty() && configures(&ev).is_empty(),
+            "{ev:?}"
+        );
+        set_counter(&bed, c, 240);
+        bed.settle();
+        for _ in 0..2 {
+            bed.mutter.release_frames();
+            bed.settle();
+        }
+        let ev = client_events(&bed, w);
+        assert!(
+            requests(&bed, &ev).is_empty() && configures(&ev).is_empty(),
+            "the held step never goes: {ev:?}"
+        );
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        assert_eq!((g.width, g.height), n_size, "X stays at N");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_copy_of_a_held_drag_step_is_acked_after_it_never_before() {
+        // D2: a state-change configure (a Copy: no size of its own) of the
+        // held size arrives while N+1 waits. N's answered commit acks only
+        // the configure X has; the Copy's serial is acked after N+1's resize
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        let before = content_count(&bed, w);
+        let n = drag_configure(&mut bed, w, (300, 200));
+        assert_eq!(requests(&bed, &client_events(&bed, w)).len(), 1);
+        let n1 = drag_configure(&mut bed, w, (320, 220));
+        let copy = configure_states(&mut bed, w, (320, 220), &[]);
+        assert_ne!(n1, copy);
+        client_events(&bed, w);
+        // the answer: the frame at 300x200 commits and acks n, not the Copy
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].buffer, Some((300, 200)));
+        assert_eq!(after[0].acked, Some(n), "the configure X has");
+        // the held step goes at that commit's callback; its answer acks the
+        // Copy's serial, which is the newest configure
+        assert!(bed.mutter.release_frames() > 0);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "{ev:?}");
+        set_counter(&bed, c, 480);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 2);
+        assert_eq!(after[1].buffer, Some((320, 220)));
+        assert_eq!(after[1].acked, Some(copy), "the Copy, not the held n1");
+        let acked: Vec<u32> = after.iter().filter_map(|c| c.acked).collect();
+        assert!(acked.windows(2).all(|w| w[0] < w[1]), "{acked:?}");
+    }
+
+    #[test]
+    fn a_counter_re_read_answers_the_outstanding_request_without_the_timeout() {
+        // D4: the client answered while the old alarm was gone for the new
+        // one; the re-read value is that answer, not a 1 s timeout
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        assert_eq!(requests(&bed, &client_events(&bed, w)).len(), 1);
+        set_counter(&bed, c, 240);
+        // the property is re-read before the bridge works the AlarmNotify
+        bed.state.framesync_read(w, false);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "the re-read value is the answer");
+        assert_eq!(after[0].buffer, Some((300, 200)));
+        assert!(!bed.state.windows[&w].frame_sync.has_wait());
+    }
+
+    #[test]
+    fn a_basic_counter_is_zeroed_at_its_first_drag_and_answers_at_once() {
+        // mutter's create_sync_alarm at grab_op_began: a basic counter is set
+        // to 0 (serial 0) with its alarm; a Qt window re-shown with its counter
+        // at a later value then answers wait 240 with no 1 s freeze
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, false, 2400);
+        assert_eq!(
+            bed.state.windows[&w].frame_sync.alarm(),
+            None,
+            "no alarm at show"
+        );
+        for (round, size) in [(0, (300, 200)), (1, (320, 220))] {
+            if round == 1 {
+                // hidden and shown again: the counter keeps its value
+                bed.client.unmap_window(w).unwrap();
+                bed.settle();
+                assert_eq!(query_counter(&bed, c), 240);
+                bed.client.map_window(w).unwrap();
+                bed.settle();
+                bed.painted(w);
+                bed.settle();
+                client_events(&bed, w);
+            }
+            let before = content_count(&bed, w);
+            drag_configure(&mut bed, w, size);
+            let ev = client_events(&bed, w);
+            let sync = bed.atom(b"_NET_WM_SYNC_REQUEST");
+            assert_eq!(
+                requests(&bed, &ev),
+                vec![[sync, 0, 240, 0, 0]],
+                "round {round}"
+            );
+            assert_eq!(query_counter(&bed, c), 0, "the bridge set the counter to 0");
+            set_counter(&bed, c, 240);
+            bed.settle();
+            let after = content_commits(&bed, w, before);
+            assert_eq!(after.len(), 1, "round {round}: the answer commits at once");
+            assert_eq!(after[0].buffer, Some(size));
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dead_counter_gives_no_request_and_the_damage_hold() {
+        // a property naming a counter that does not exist: no counter and no
+        // alarm (mutter's set_counter with a failed QueryCounter/CreateAlarm);
+        // the drag is V10's (the commit at 100 ms with no damage)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let w = unmapped_window(&bed, (20, 20, 220, 140));
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap();
+        let dead = bed.client.generate_id().unwrap();
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_SYNC_REQUEST_COUNTER"),
+                AtomEnum::CARDINAL,
+                &[sync_counter(&bed, 0), dead],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        client_events(&bed, w);
+        assert_eq!(bed.state.windows[&w].frame_sync.mode(), None, "no counter");
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        assert_eq!(configures(&ev), vec![(300, 200)]);
+        advance(99);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before, "V10's hold");
+        advance(1);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before + 1, "V10's 100 ms bound");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unanswered_request_thaws_at_one_second_and_requests_stop_until_the_counter_moves() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        assert_eq!(requests(&bed, &client_events(&bed, w)).len(), 1);
+        advance(999);
+        bed.settle();
+        assert_eq!(
+            content_count(&bed, w),
+            before,
+            "frozen for the whole second"
+        );
+        advance(1);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "the 1 s timeout thaws");
+        assert_eq!(after[0].buffer, Some((300, 200)));
+        // disabled: the next step resizes X with no request
+        drag_configure(&mut bed, w, (320, 220));
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "disabled: {ev:?}");
+        assert_eq!(configures(&ev), vec![(320, 220)]);
+        // a counter update re-enables requests
+        set_counter(&bed, c, 2);
+        bed.settle();
+        drag_configure(&mut bed, w, (340, 240));
+        let ev = client_events(&bed, w);
+        let r = requests(&bed, &ev);
+        assert_eq!(r.len(), 1, "{ev:?}");
+        assert_eq!(r[0][2], 242, "serial 2 + 240");
+    }
+
+    #[test]
+    fn an_odd_counter_at_map_shows_nothing_until_it_turns_even() {
+        // mutter: frozen while odd, with no time limit (the supervisor's
+        // decision for B too); on R the first frame and FRAME_DRAWN for 2 came
+        // about 10 ms after the write of 2 (TIMINGS from a real presentation)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_sync_window(&bed, false, true, 1);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        fill_rects(&bed, w, gc, &[(0, 0, 220, 140)]);
+        bed.settle();
+        bed.mutter.books().hold_frames = true;
+        for _ in 0..4 {
+            advance(100);
+            bed.settle();
+        }
+        assert_eq!(bed.state.windows[&w].frames, 0, "nothing shown while odd");
+        assert_eq!(content_count(&bed, w), 0);
+        let ev = client_events(&bed, w);
+        assert!(
+            frame_msgs(&bed, &ev, false).is_empty(),
+            "no frame queued at map"
+        );
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(
+            content_count(&bed, w),
+            1,
+            "the first frame right after the write"
+        );
+        assert!(frame_msgs(&bed, &client_events(&bed, w), false).is_empty());
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        let drawn = frame_msgs(&bed, &ev, false);
+        assert_eq!(drawn.len(), 1, "{ev:?}");
+        assert_eq!(
+            drawn[0][..2],
+            [2, 0],
+            "FRAME_DRAWN for 2 after its callback"
+        );
+    }
+
+    /// The main loop's turns over a simulated second: each turn sleeps for
+    /// the poll timeout `commit_timeout_ms` gives (1000 ms for none) and is
+    /// then worked; a timeout of 0 spins without the clock moving. Capped at
+    /// 1000 turns (a spin), so a failing run ends.
+    fn loop_turns_over_a_second(bed: &mut Bed) -> u32 {
+        let (mut turns, mut virtual_ms) = (0u32, 0u64);
+        while virtual_ms < 1000 && turns < 1000 {
+            let timeout = bed.state.commit_timeout_ms().unwrap_or(1000);
+            let ms = u64::try_from(timeout.max(0)).unwrap_or(1000);
+            advance(ms);
+            bed.settle();
+            virtual_ms += ms;
+            turns += 1;
+        }
+        turns
+    }
+
+    #[test]
+    fn an_odd_counter_at_map_does_not_spin_the_main_loop_past_the_first_frame_hold() {
+        // review B1: the window is frozen by its odd counter, so
+        // try_paint returns before CommitHold::blocked and its 250 ms
+        // first-frame hold cannot end; once that bound has passed it must not
+        // be a poll timeout of 0 on every turn (a whole core until the even
+        // write: the suite's `odd` case, GTK 3 painting late after map)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_sync_window(&bed, false, true, 1);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.frozen());
+        assert!(
+            bed.state.windows[&w].commit_hold.holding(),
+            "the 250 ms hold"
+        );
+        advance(300);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.frozen(), "still odd");
+        assert_ne!(
+            bed.state.commit_timeout_ms(),
+            Some(0),
+            "a frozen window's expired hold is not a poll timeout"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(
+            turns < 100,
+            "an odd-frozen window spun the loop {turns} times over a second"
+        );
+        assert_eq!(bed.state.windows[&w].frames, 0, "nothing shown while odd");
+        // the even write thaws it: the hold is looked at again and the first
+        // frame goes at once (its bound passed while frozen)
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the first frame at the write");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "the hold is over");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dialog_of_an_odd_counter_window_does_not_spin_the_main_loop() {
+        // B1's other face: a transient child's first frame waits for its
+        // parent's (try_paint returns before CommitHold::blocked, review F4),
+        // and a parent frozen by its odd counter has none for as long as it
+        // stays odd, so the child's expired 250 ms hold cannot end either
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, c) = unmapped_sync_window(&bed, false, true, 1);
+        bed.client.map_window(p).unwrap();
+        redirect(&bed, p);
+        bed.settle();
+        let w = unmapped_window(&bed, (60, 60, 120, 80));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[p],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].parent, Some(p), "the dialog's parent");
+        assert!(!bed.state.windows[&w].frame_sync.frozen(), "no counter");
+        advance(300);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].frames, 0, "behind its parent");
+        assert_ne!(
+            bed.state.commit_timeout_ms(),
+            Some(0),
+            "a hold behind a frozen parent is not a poll timeout"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(
+            turns < 100,
+            "a dialog of an odd-frozen window spun the loop {turns} times over a second"
+        );
+        // the parent's even write: both first frames go
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(content_count(&bed, p), 1, "the parent's first frame");
+        assert_eq!(content_count(&bed, w), 1, "the dialog's, after it");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "the holds are over");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_resize_hold_on_an_odd_counter_window_does_not_spin_the_main_loop() {
+        // B1: a maximise's 100 ms hold (no sync request) on a window whose
+        // extended counter is odd (a frame being drawn): its bound passes
+        // while the window is frozen
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        set_counter(&bed, c, 3);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.frozen());
+        let before = content_count(&bed, w);
+        configure_states(&mut bed, w, (1280, 688), &[1]);
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "a maximise: {ev:?}");
+        assert!(
+            bed.state.windows[&w].commit_hold.holding(),
+            "the 100 ms hold"
+        );
+        advance(150);
+        bed.settle();
+        assert_ne!(
+            bed.state.commit_timeout_ms(),
+            Some(0),
+            "a frozen window's expired hold is not a poll timeout"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(
+            turns < 100,
+            "an odd-frozen window spun the loop {turns} times over a second"
+        );
+        assert_eq!(content_count(&bed, w), before, "nothing shown while odd");
+        // the even write: the maximised frame goes at once
+        set_counter(&bed, c, 4);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "the frame at the write");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "the hold is over");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn each_even_value_gets_one_frame_drawn_after_its_commits_callback_and_one_timings() {
+        let Some(mut bed) = Bed::with_presentation(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.present(None, 0);
+        bed.settle();
+        client_events(&bed, w);
+        bed.mutter.books().hold_frames = true;
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x00ff00))
+            .unwrap();
+        // two frames before one commit's callback: odd, draw, even, twice
+        for v in [1, 2, 3, 4] {
+            if v % 2 == 0 {
+                fill_rects(&bed, w, gc, &[(0, 0, 10, 10)]);
+            }
+            set_counter(&bed, c, v);
+        }
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert!(
+            frame_msgs(&bed, &ev, false).is_empty(),
+            "none before the callback: {ev:?}"
+        );
+        // the next frame's drawing comes before the callback: the paint at the
+        // callback commits again, and that commit carries no frame
+        fill_rects(&bed, w, gc, &[(20, 20, 10, 10)]);
+        bed.settle();
+        let before = monotonic_ns().unwrap() / 1000;
+        bed.mutter.release_frames();
+        bed.settle();
+        let after = monotonic_ns().unwrap() / 1000;
+        let ev = client_events(&bed, w);
+        let drawn = frame_msgs(&bed, &ev, false);
+        let serials: Vec<u32> = drawn.iter().map(|d| d[0]).collect();
+        assert_eq!(serials, vec![2, 4], "one FRAME_DRAWN each, in order");
+        let t = u64::from(drawn[0][2]) | (u64::from(drawn[0][3]) << 32);
+        assert!(
+            (framesync::frame_time(before)..=framesync::frame_time(after)).contains(&t),
+            "t is mutter's time when FRAME_DRAWN goes"
+        );
+        let presented = after + 5000;
+        bed.mutter.present(Some(presented), 16_666_666);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        let timings = frame_msgs(&bed, &ev, true);
+        assert_eq!(timings.len(), 2, "one TIMINGS each: {timings:?}");
+        for (d, serial) in timings.iter().zip([2, 4]) {
+            assert_eq!(d[0], serial);
+            let offset = framesync::frame_time(presented) as i64 - t as i64;
+            assert_eq!(d[2] as i32 as i64, offset, "presentation - t, in us");
+            assert_eq!((d[3], d[4]), (16_667, 2000));
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_even_value_with_nothing_drawn_still_commits_once_and_gets_its_messages() {
+        let Some(mut bed) = Bed::with_presentation(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.present(None, 0);
+        bed.settle();
+        client_events(&bed, w);
+        let before = content_count(&bed, w);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(
+            content_count(&bed, w),
+            before + 1,
+            "mutter queues a full redraw"
+        );
+        bed.mutter
+            .present(Some(monotonic_ns().unwrap() / 1000), 16_666_666);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(frame_msgs(&bed, &ev, false).len(), 1, "{ev:?}");
+        assert_eq!(frame_msgs(&bed, &ev, true).len(), 1, "{ev:?}");
+        assert_eq!(content_count(&bed, w), before + 1, "and nothing more");
+    }
+
+    #[test]
+    fn a_suspended_windows_frame_goes_by_the_timer_with_zeroed_timings() {
+        // mutter's obscured window: FRAME_DRAWN and TIMINGS [lo, hi, 0, 0,
+        // 2000] at the last FRAME_DRAWN + 6 refresh intervals (60 Hz)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        configure_states(&mut bed, w, (0, 0), &[9]);
+        assert!(bed.state.windows[&w].suspended);
+        client_events(&bed, w);
+        // the show-time frame went at show: its time is the last FRAME_DRAWN
+        set_counter(&bed, c, 2);
+        bed.settle();
+        advance(99);
+        bed.settle();
+        assert!(
+            client_events(&bed, w).is_empty(),
+            "not before 6 x 16.667 ms"
+        );
+        advance(2);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        let (drawn, timings) = (frame_msgs(&bed, &ev, false), frame_msgs(&bed, &ev, true));
+        assert_eq!(drawn.len(), 1, "{ev:?}");
+        assert_eq!(drawn[0][..2], [2, 0]);
+        assert_eq!(timings, vec![[2, 0, 0, 0, 2000]]);
+        // shown again: its commit and callback send nothing more for 2
+        configure_states(&mut bed, w, (0, 0), &[]);
+        let ev = client_events(&bed, w);
+        assert!(frame_msgs(&bed, &ev, false).is_empty() && frame_msgs(&bed, &ev, true).is_empty());
+    }
+
+    #[test]
+    fn a_frame_whose_callback_does_not_come_goes_by_the_timer() {
+        // a covered surface gets no frame callback from mutter 50.1
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        set_counter(&bed, c, 2);
+        bed.settle();
+        advance(100);
+        bed.settle();
+        assert!(frame_msgs(&bed, &client_events(&bed, w), false).is_empty());
+        advance(1);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(frame_msgs(&bed, &ev, false).len(), 1, "{ev:?}");
+        assert_eq!(frame_msgs(&bed, &ev, true), vec![[2, 0, 0, 0, 2000]]);
+        bed.mutter.release_frames();
+        bed.settle();
+        assert!(
+            client_events(&bed, w).is_empty(),
+            "the late callback sends nothing"
+        );
+    }
+
+    #[test]
+    fn an_extended_window_gets_its_map_frame_at_once() {
+        // R: FRAME_DRAWN for the value at map and TIMINGS [0,0,0,0,2000]
+        // about 5 ms after the map, from mutter's timer (the new actor is on
+        // no stage view), with no paint
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let (w, _) = unmapped_sync_window(&bed, false, true, 6);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        // it draws at once: its first commit could carry the frame, and must
+        // not (no paint sends it on R)
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        fill_rects(&bed, w, gc, &[(0, 0, 220, 140)]);
+        // (no time passes: the timer fires in the loop's next pass)
+        let mut ev = Vec::new();
+        for _ in 0..3 {
+            bed.settle();
+            ev.extend(client_events(&bed, w));
+        }
+        assert_eq!(content_count(&bed, w), 1, "its first frame is committed");
+        assert_eq!(frame_msgs(&bed, &ev, false).len(), 1, "{ev:?}");
+        assert_eq!(frame_msgs(&bed, &ev, false)[0][..2], [6, 0]);
+        assert_eq!(frame_msgs(&bed, &ev, true), vec![[6, 0, 0, 0, 2000]]);
+    }
+
+    #[test]
+    fn a_frame_before_the_first_commit_rides_that_commit() {
+        // R: a GTK 3 window's even value written before its first paint got
+        // FRAME_DRAWN after that paint, with real timings (not the timer)
+        let Some(mut bed) = Bed::with_presentation(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let (w, c) = unmapped_sync_window(&bed, false, true, 0);
+        // shown, but its first commit cannot be made yet (in the bed: until
+        // the window is redirected; on a desktop: until its first configure
+        // or its first damage, bounded by commithold's first frame)
+        bed.client.map_window(w).unwrap();
+        // its map frame first (the timer fires in the loop's next pass, and
+        // a value queued before that would go with it, as in mutter)
+        let mut map_frame = Vec::new();
+        for _ in 0..3 {
+            bed.settle();
+            map_frame.extend(frame_msgs(&bed, &client_events(&bed, w), false));
+            if !map_frame.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(map_frame.len(), 1, "the map frame");
+        set_counter(&bed, c, 2);
+        bed.settle();
+        advance(150);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "no first commit yet");
+        let ev = client_events(&bed, w);
+        assert!(
+            frame_msgs(&bed, &ev, false).is_empty(),
+            "not by the timer: {ev:?}"
+        );
+        redirect(&bed, w);
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x0000ff))
+            .unwrap();
+        fill_rects(&bed, w, gc, &[(0, 0, 220, 140)]);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the first commit");
+        assert!(frame_msgs(&bed, &client_events(&bed, w), false).is_empty());
+        bed.mutter.release_frames();
+        bed.settle();
+        bed.mutter
+            .present(Some(monotonic_ns().unwrap() / 1000), 16_666_666);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(frame_msgs(&bed, &ev, false).len(), 1, "{ev:?}");
+        let timings = frame_msgs(&bed, &ev, true);
+        assert_eq!(timings.len(), 1, "{ev:?}");
+        assert_eq!((timings[0][0], timings[0][3]), (2, 16_667), "real timings");
+    }
+
+    #[test]
+    fn a_window_without_sync_gets_no_request_with_a_counter() {
+        // an engine without the SYNC extension: V10's hold exactly
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        bed.state.sync_ext = None;
+        let (w, _) = unmapped_sync_window(&bed, false, true, 0);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert!(
+            frame_msgs(&bed, &ev, false).is_empty(),
+            "no map frame: {ev:?}"
+        );
+        assert_eq!(
+            bed.state.windows[&w].frame_sync.mode(),
+            None,
+            "no counter read"
+        );
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        let ev = client_events(&bed, w);
+        assert!(requests(&bed, &ev).is_empty(), "{ev:?}");
+        advance(100);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before + 1, "V10's bound");
+    }
+
+    #[test]
+    fn without_throttle_the_held_step_goes_right_after_the_answered_commit() {
+        // XWLBRIDGE_SHOW_NOTHROTTLE: no frame callbacks are asked for
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        bed.state.throttle = false;
+        let (w, c) = sync_window(&mut bed, true, 0);
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(300, 200)]);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(configures(&ev), vec![(320, 220)]);
+        // and frame messages go by the timer
+        advance(101);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert!(
+            frame_msgs(&bed, &ev, false).iter().any(|d| d[0] == 240),
+            "{ev:?}"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_window_with_a_counter_gets_frame_drawn() {
+        // the verifier's M1: show_or_toplevel reads the counter too (mutter's
+        // INCLUDE_OR row); a GTK 3 tooltip waits for FRAME_DRAWN
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let (w, c) = unmapped_sync_window(&bed, true, true, 0);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        assert!(
+            matches!(
+                bed.state.windows.get(&w).map(|s| &s.role),
+                Some(Role::Toplevel(_))
+            ),
+            "shown as a borderless toplevel"
+        );
+        assert_eq!(
+            bed.state.windows[&w].frame_sync.mode(),
+            Some(framesync::Mode::Extended),
+            "its counter is read"
+        );
+        // (an override-redirect window is shown late in the bed's turn: the
+        // main loop's next pass sends its map frame, with no time passing)
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(
+            frame_msgs(&bed, &ev, false).len(),
+            1,
+            "its map frame: {ev:?}"
+        );
+        bed.painted(w);
+        bed.settle();
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        let drawn = frame_msgs(&bed, &ev, false);
+        assert_eq!(drawn.len(), 1, "{ev:?}");
+        assert_eq!(drawn[0][..2], [2, 0], "after its commit's callback");
+        assert!(content_count(&bed, w) > 0);
     }
 
     #[cfg(feature = "gnome")]

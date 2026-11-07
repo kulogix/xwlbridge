@@ -10,9 +10,13 @@
 //! waits for the client's first damage since the map), after which what there
 //! is is committed: a client that never redraws cannot freeze its window.
 //!
-//! S8 (`_NET_WM_SYNC_REQUEST`) will replace the bounded wait for a client
-//! with a sync counter with the counter's alarm; [`CommitHold::hold`] is the
-//! one place a configure starts that wait.
+//! A window with a sync counter (`_NET_WM_SYNC_REQUEST`, `framesync`) whose
+//! resize sent a request waits for the counter instead, as on GNOME's own
+//! Xwayland: [`CommitHold::request`] holds the commit until the counter
+//! answers and X has the size asked for, with no damage needed, bounded at
+//! 1 s; the configure's own [`CommitHold::hold`] keeps that hold. Every other
+//! configure (and a window without a counter, or without SYNC) keeps the
+//! bounded damage wait.
 
 use std::time::{Duration, Instant};
 
@@ -21,6 +25,9 @@ pub(super) const RESIZE_HOLD: Duration = Duration::from_millis(100);
 
 /// How long a new window's first commit waits for its first damage.
 pub(super) const FIRST_HOLD: Duration = Duration::from_millis(250);
+
+/// How long a sync-counter request holds a resize (mutter's 1 s).
+pub(super) const SYNC_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug)]
 struct Hold {
@@ -31,6 +38,11 @@ struct Hold {
     /// counts as the client having drawn at the new size.
     seen: u64,
     limit: Duration,
+    /// A `_NET_WM_SYNC_REQUEST` paces this resize: it ends at the counter's
+    /// answer and X's target size, with no damage needed (bounded 1 s).
+    requested: bool,
+    /// The counter answered the request.
+    answered: bool,
 }
 
 /// A shown window's bounded commit hold (`ux/commit-hold`).
@@ -57,12 +69,43 @@ impl CommitHold {
     /// for `size` and a damage after this. `first`: the window's first frame
     /// (it waits for the map's first damage, up to [`FIRST_HOLD`]).
     pub(super) fn hold(&mut self, size: (u16, u16), now: Instant, first: bool) {
+        // the resize's sync request holds it already: the counter's answer
+        // ends that hold, with no damage needed
+        if self.hold.is_some_and(|h| h.requested && h.target == size) {
+            return;
+        }
         self.hold = Some(Hold {
             since: now,
             target: size,
             seen: self.damage,
             limit: if first { FIRST_HOLD } else { RESIZE_HOLD },
+            requested: false,
+            answered: false,
         });
+    }
+
+    /// A drag resize paced by a sync counter: X gets the target size and the
+    /// frame is committed once the counter answers (no damage needed), but
+    /// never after [`SYNC_TIMEOUT`].
+    pub(super) fn request(&mut self, size: (u16, u16), now: Instant) {
+        self.hold = Some(Hold {
+            since: now,
+            target: size,
+            seen: self.damage,
+            limit: SYNC_TIMEOUT,
+            requested: true,
+            answered: false,
+        });
+    }
+
+    /// The sync counter answered the request: the next commit at the target
+    /// size may go.
+    pub(super) fn answered(&mut self) {
+        if let Some(h) = self.hold.as_mut()
+            && h.requested
+        {
+            h.answered = true;
+        }
     }
 
     /// X did the size the configure asked for: a hold already waiting for it
@@ -93,6 +136,13 @@ impl CommitHold {
             self.hold = None;
             return false;
         }
+        if h.requested {
+            if h.answered && h.target == size {
+                self.hold = None;
+                return false;
+            }
+            return true;
+        }
         if h.target == size && self.damage != h.seen {
             self.hold = None;
             return false;
@@ -121,8 +171,11 @@ impl CommitHold {
 mod tests {
     use super::*;
 
+    /// A fixed origin: the tests' bounds are exact, whatever the time
+    /// between two calls.
     fn at(ms: u64) -> Instant {
-        Instant::now() + Duration::from_millis(ms)
+        static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *BASE.get_or_init(Instant::now) + Duration::from_millis(ms)
     }
 
     #[test]
@@ -164,6 +217,43 @@ mod tests {
             !h.blocked(at(100), (200, 100)),
             "the bound passes: commit what there is, even the old size"
         );
+    }
+
+    #[test]
+    fn a_sync_request_waits_for_the_answer_and_the_target_within_a_second() {
+        let t0 = at(0);
+        let mut h = CommitHold::default();
+        h.request((300, 200), t0);
+        assert!(h.blocked(at(10), (300, 200)), "not answered yet");
+        h.answered();
+        assert!(
+            h.blocked(at(20), (200, 100)),
+            "answered, but X is not at the target size"
+        );
+        assert!(!h.blocked(at(30), (300, 200)), "the answer and the size");
+        h.request((300, 200), t0);
+        assert!(h.blocked(at(999), (200, 100)), "before the 1 s bound");
+        assert!(!h.blocked(at(1000), (200, 100)), "the 1 s bound thaws");
+    }
+
+    #[test]
+    fn the_configures_own_hold_keeps_its_sync_request_hold() {
+        // configure_size starts the request hold, configure_states then asks
+        // for its hold of the same size: the counter's answer still ends it
+        let t0 = at(0);
+        let mut h = CommitHold::default();
+        h.request((300, 200), t0);
+        h.hold((300, 200), at(1), false);
+        h.answered();
+        assert!(
+            !h.blocked(at(2), (300, 200)),
+            "the answer, no damage needed"
+        );
+        // a hold of another size is the damage wait
+        h.request((300, 200), t0);
+        h.hold((400, 300), at(1), false);
+        h.answered();
+        assert!(h.blocked(at(2), (400, 300)), "no damage at 400x300 yet");
     }
 
     #[test]

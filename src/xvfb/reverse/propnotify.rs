@@ -63,6 +63,15 @@ impl State {
                     sync.tell(Request::SetWorkspaceNames { names });
                 }
             }
+            // S8: `_NET_WM_SYNC_REQUEST_COUNTER` changed: the old alarm goes
+            // and the counter is read again (a deleted property keeps the
+            // counter, as mutter ignores an invalid value).
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.net_wm_sync_request_counter
+                    && self.windows.contains_key(&e.window) =>
+            {
+                self.framesync_read(e.window, false)
+            }
             // GNOME Shell's startup id for a launch (A4): on the shown
             // toplevel or on its client leader (GTK 3 writes it there too).
             Event::PropertyNotify(e) if e.atom == self.atoms.net_startup_id => {

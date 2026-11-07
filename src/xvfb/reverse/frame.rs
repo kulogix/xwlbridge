@@ -82,21 +82,33 @@ fn pwrite_all(fd: &OwnedFd, offset: usize, data: &[u8]) -> std::io::Result<()> {
 }
 
 /// Asks wp_presentation for the commit-to-presentation time of `w`'s next
-/// commit of `surface` (only with XWLBRIDGE_PRESENT_STATS).
+/// commit of `surface`: for the statistics (only with
+/// XWLBRIDGE_PRESENT_STATS, `stats`), and for the `_NET_WM_FRAME_TIMINGS` of
+/// the frames commit number `frame` carries (`framesync`).
 fn request_feedback(
     presentation: Option<&wp_presentation::WpPresentation>,
-    enabled: bool,
+    stats: bool,
     qh: &QueueHandle<State>,
     w: Window,
     surface: &wl_surface::WlSurface,
+    frame: Option<u64>,
 ) {
-    if !enabled {
+    if !stats && frame.is_none() {
         return;
     }
     let (Some(presentation), Some(at_ns)) = (presentation, monotonic_ns()) else {
         return;
     };
-    presentation.feedback(surface, qh, FeedbackMark { window: w, at_ns });
+    presentation.feedback(
+        surface,
+        qh,
+        FeedbackMark {
+            window: w,
+            at_ns,
+            stats,
+            frame,
+        },
+    );
 }
 
 /// Where a framed window's content goes in one of its X-pixel surface
@@ -1054,6 +1066,12 @@ impl State {
         if self.windows.get(&w).is_some_and(|s| s.suspended) {
             return Ok(());
         }
+        // its sync counter freezes it (`framesync`): an odd extended value
+        // (a frame being drawn, with no time limit) or a request not answered
+        // yet (bounded at 1 s)
+        if self.windows.get(&w).is_some_and(|s| s.frame_sync.frozen()) {
+            return Ok(());
+        }
         // a resize or a frame change: the input region follows the surface
         // box this frame commits
         self.follow_input_region(w);
@@ -1851,6 +1869,23 @@ impl State {
         if let Some(serial) = answers {
             s.xdg_surface.ack_configure(serial);
         }
+        // the commit's place in the window's frame sync (`framesync`): it
+        // carries the queued frames (their FRAME_DRAWN goes at its frame
+        // callback, their FRAME_TIMINGS with its presentation), and it is the
+        // commit of the answered frame when a drag resize waits for that
+        let now = (self.commit_clock)();
+        let answered_resize = s.deferred_resize.is_some() && !s.frame_sync.has_wait();
+        let (commit_id, _) = s.frame_sync.commit(now, self.throttle, answered_resize);
+        let sync_frame =
+            (s.frame_sync.mode() == Some(super::framesync::Mode::Extended)).then_some(commit_id);
+        if s.frame_sync.mode().is_some() {
+            crate::vlog!(
+                "-showwindows: {w:#x} committed a sync frame {}x{} (serial {})",
+                s.width,
+                s.height,
+                s.frame_sync.serial()
+            );
+        }
         if !commit_child && self.throttle {
             s.surface.frame(&self.qh, w);
             s.frame_pending = true;
@@ -1862,7 +1897,14 @@ impl State {
                 s.surface.commit();
             }
             if let Some(PresentKind::Gpu { child, .. }) = s.present.as_ref().map(|p| &p.kind) {
-                request_feedback(feedback.as_ref(), feedback_stats, &self.qh, w, child);
+                request_feedback(
+                    feedback.as_ref(),
+                    feedback_stats,
+                    &self.qh,
+                    w,
+                    child,
+                    sync_frame,
+                );
                 child.commit();
                 if self.throttle {
                     child.frame(&self.qh, w);
@@ -1870,7 +1912,14 @@ impl State {
                 }
             }
         } else {
-            request_feedback(feedback.as_ref(), feedback_stats, &self.qh, w, &s.surface);
+            request_feedback(
+                feedback.as_ref(),
+                feedback_stats,
+                &self.qh,
+                w,
+                &s.surface,
+                sync_frame,
+            );
             s.surface.commit();
         }
         if let Some(region) = opaque_region {
@@ -1938,6 +1987,16 @@ impl State {
                 t.set_minimized();
                 crate::log!("-showwindows: {w:#x} asked to start iconic: minimised");
             }
+        }
+        // without frame callbacks (XWLBRIDGE_SHOW_NOTHROTTLE) the drag resize
+        // waiting for the answered frame goes right after its commit
+        if !self.throttle
+            && self
+                .windows
+                .get_mut(&w)
+                .is_some_and(|s| s.frame_sync.take_release(commit_id))
+        {
+            self.framesync_send_deferred(w);
         }
         Ok(())
     }
