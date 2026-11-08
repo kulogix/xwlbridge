@@ -210,11 +210,21 @@ the bridge on GNOME:
   tiled. The content, header and shadow `wl_shm` pools carry 1.25x headroom and
   grow in place, so a resize inside the headroom only makes new buffers, and a
   slot the compositor still holds is never overwritten;
-- the content is copied and damaged by the rectangles of the window's X damage
-  region (at most 16; a more fragmented region becomes its bounding box), not
-  whole-window per frame, and only the changed area is re-uploaded.  Buffer age
-  2 copies the previous frame's damaged rectangles into the slot being reused
-  first, so a partially updated buffer never shows a stale tile;
+- the content is copied once per frame by the X server, straight into the
+  attached `wl_shm` buffer at its surface stride, with RENDER `Composite` over
+  an SHM pixmap on the slot (alpha, premultiplied corners and the A8 corner
+  masks included); one reply waits for the frame, not one per rectangle. A
+  depth-24 framed window also declares its opaque content to mutter (a surface
+  opaque region: the content less its bottom corner squares), for mutter's
+  culling. The CPU path stays as the fallback (`XWLBRIDGE_SHOW_COPY=cpu`, the
+  `-showscreen` root, emulated-mode presentations, shaped windows, depths
+  other than 24/32, content smaller than twice the corner radius, and a window
+  whose RENDER setup the X server refused), moving each damaged rectangle's
+  rows itself. Both paths produce the same bytes. Damage stays the window's X damage
+  rectangles (at most 16; a more fragmented region becomes its bounding box),
+  not whole-window per frame, and only the changed area is re-uploaded. Buffer
+  age 2 re-composites the previous frame's damaged rectangles into the slot
+  being reused first, so a partially updated buffer never shows a stale tile;
 - GNOME's live settings are followed through `org.freedesktop.portal.Settings`
   (`Read` and `SettingChanged`) with dconf as the fallback: `button-layout`,
   `action-double/middle/right-click-titlebar`, `titlebar-font`,

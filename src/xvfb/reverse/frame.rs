@@ -12,8 +12,10 @@ use wayland_client::protocol::{
 use wayland_protocols::wp::presentation_time::client::wp_presentation;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use x11rb::connection::Connection;
+use x11rb::protocol::render::ConnectionExt as _;
 use x11rb::protocol::xproto::{ConnectionExt as _, Window};
-use x11rb::protocol::{composite, shm};
+use x11rb::protocol::{composite, render, shm};
+use x11rb::wrapper::ConnectionExt as _;
 
 use super::decor;
 use super::shape;
@@ -134,6 +136,76 @@ fn content_placement(
     (base, damage, fx)
 }
 
+/// The content's bottom corner radii: a framed window's (square on a tiled
+/// edge), none for an unframed/maximised one.
+fn bottom_radii(frame: decor::FrameGeom, radius: f64) -> (f64, f64) {
+    if frame.is_framed() {
+        let (_, _, bl, br) = frame.corner_radii(radius);
+        (bl, br)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Whether a radius in X pixels is an integer: `corner_coverage` takes an
+/// integer `r` and the corner square is `r` x `r`, so a fractional radius
+/// would not line up with it (the CPU path handles those).
+fn integer_radius(radius: f64) -> bool {
+    (radius - radius.round()).abs() < f64::EPSILON
+}
+
+/// A RENDER setup of a shown window `$s` failed (its source picture, a slot
+/// destination or a corner mask): the frame goes through the CPU path
+/// (`$render`, its buffers' choice, becomes false), and so does every later
+/// one (`Shown::render_failed`, read by `render_choice`); the first failure
+/// is logged with the format arguments.
+macro_rules! render_setup_failed {
+    ($s:expr, $render:expr, $($why:tt)+) => {{
+        $render = false;
+        if !$s.render_failed {
+            crate::log!($($why)+);
+        }
+        $s.render_failed = true;
+        #[cfg(test)]
+        {
+            $s.render_fallbacks += 1;
+        }
+    }};
+}
+
+/// Whether window `w`'s frames go through RENDER, decided when its buffers
+/// are (re)allocated and when its content size changes inside them.  Never
+/// for the screen, an emulated presentation or a shaped window, nor after
+/// one of its RENDER setups failed (`Shown::render_failed`); otherwise when
+/// the server has the formats (`copy_formats`), the depth is 24 or 32, and
+/// the bottom corners are integer X-pixel squares of radius r that the
+/// content (at least 2r x 2r) holds whole: `corner_coverage` is then the
+/// whole story (smaller content keeps the CPU path).
+fn render_choice(
+    copy_formats: Option<super::CopyFormats>,
+    root: Window,
+    w: Window,
+    s: &super::Shown,
+    scale: u32,
+    decor_radius: f64,
+) -> bool {
+    if w == root || s.present.is_some() || s.shape.is_some() || s.render_failed {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(forced) = s.force_render {
+        return forced;
+    }
+    let radius = decor_radius * f64::from(scale.max(1));
+    let (bl, br) = bottom_radii(s.frame, radius);
+    let r = bl.max(br);
+    let (cw, ch) = (f64::from(s.width), f64::from(s.height));
+    copy_formats.is_some()
+        && matches!(s.depth, 24 | 32)
+        && integer_radius(r)
+        && (r == 0.0 || (cw >= 2.0 * r && ch >= 2.0 * r))
+}
+
 /// An X-pixel damage rectangle `(x, y, width, height)`.
 pub(super) type DamageRect = (i32, i32, i32, i32);
 
@@ -180,6 +252,75 @@ pub(super) fn coalesce_damage(rects: &mut Vec<DamageRect>) {
         rects.clear();
         rects.push(bbox);
     }
+}
+
+/// Splits overlapping damage rectangles into a disjoint set covering the same
+/// area.  Only the CPU path's in-place corner multiply (`round_corner_rects`)
+/// is not idempotent over an antialiased corner pixel: a pixel covered by two
+/// rectangles would be multiplied twice (`b*m*m`) instead of once (`b*m`).  On
+/// RENDER the split only removes duplicate composites (SRC writes src or
+/// src*m and never reads the destination); on the CPU it also removes
+/// duplicate GetImage reads.
+pub(super) fn normalize_damage_rects(rects: &[DamageRect]) -> Vec<DamageRect> {
+    let mut result: Vec<DamageRect> = Vec::new();
+    for &r in rects {
+        let mut pending = vec![r];
+        while let Some(cur) = pending.pop() {
+            let mut overlapping = None;
+            for &existing in &result {
+                if intersect(cur, existing).is_some() {
+                    overlapping = Some(existing);
+                    break;
+                }
+            }
+            match overlapping {
+                Some(existing) => {
+                    let (cx, cy, cw, ch) = cur;
+                    let (ex, ey, ew, eh) = existing;
+                    let x1 = cx.max(ex);
+                    let y1 = cy.max(ey);
+                    let x2 = (cx + cw).min(ex + ew);
+                    let y2 = (cy + ch).min(ey + eh);
+                    // Top strip
+                    if cy < y1 {
+                        pending.push((cx, cy, cw, y1 - cy));
+                    }
+                    // Bottom strip
+                    if cy + ch > y2 {
+                        pending.push((cx, y2, cw, cy + ch - y2));
+                    }
+                    // Left strip
+                    if cx < x1 {
+                        pending.push((cx, y1, x1 - cx, y2 - y1));
+                    }
+                    // Right strip
+                    if cx + cw > x2 {
+                        pending.push((x2, y1, cx + cw - x2, y2 - y1));
+                    }
+                }
+                None => {
+                    result.push(cur);
+                }
+            }
+        }
+    }
+    result
+}
+
+/// The rectangles of `pending` (the damage a reused slot missed: copied or
+/// read into it again) that no one rectangle of `written` (this frame's
+/// damage, read fresh over them) contains whole; the others would only be
+/// overwritten (a window that redraws all of itself every frame: one copy of
+/// it per frame, not two).
+fn uncovered(pending: &[DamageRect], written: &[DamageRect]) -> Vec<DamageRect> {
+    let contains = |o: &DamageRect, r: &DamageRect| {
+        r.0 >= o.0 && r.1 >= o.1 && r.0 + r.2 <= o.0 + o.2 && r.1 + r.3 <= o.1 + o.3
+    };
+    pending
+        .iter()
+        .filter(|r| !written.iter().any(|o| contains(o, r)))
+        .copied()
+        .collect()
 }
 
 /// Copies `rects` (buffer coordinates) from one slot to another of the same
@@ -263,7 +404,9 @@ fn opaque_rects(pixels: &mut [u8], slot: usize, width: u16, rects: &[DamageRect]
 
 /// Rounds the bottom corners of the parts of the content in `rects` that fall
 /// in the corner radius, using the whole content's geometry.  Only freshly
-/// read pixels are passed: copied damage is already rounded.
+/// read pixels are passed: copied damage is already rounded.  `rects` must be
+/// pairwise disjoint: a pixel in two rectangles would be multiplied twice.
+/// `try_paint` makes them so with `normalize_damage_rects`.
 fn round_corner_rects(
     pixels: &mut [u8],
     slot: usize,
@@ -284,9 +427,11 @@ fn round_corner_rects(
         if rw <= 0 || rh <= 0 || rx < 0 || ry < 0 || rx.saturating_add(rw) > stride as i32 {
             continue;
         }
-        for y in (ry + oy).max(oy + h as i32 - r as i32)..(ry + oy + rh).min(oy + h as i32) {
+        // the rectangles are already in buffer coordinates (`written`); only
+        // their part inside the content and its bottom corner rows is rounded
+        for y in ry.max(oy + h as i32 - r as i32)..(ry + rh).min(oy + h as i32) {
             let ly = (y - oy) as usize;
-            for x in rx + ox..rx + ox + rw {
+            for x in rx.max(ox)..(rx + rw).min(ox + w as i32) {
                 let lx = x - ox;
                 if lx < 0 || lx >= w as i32 {
                     continue;
@@ -306,12 +451,13 @@ fn round_corner_rects(
                 if c >= 1.0 {
                     continue;
                 }
-                let at = slot + (y as usize * stride + lx as usize) * 4;
+                let m = decor::mask_coverage(c);
+                let at = slot + (y as usize * stride + x as usize) * 4;
                 if at + 4 > pixels.len() {
                     continue;
                 }
                 for b in &mut pixels[at..at + 4] {
-                    *b = (f64::from(*b) * c).round() as u8;
+                    *b = decor::multiply_mask(*b, m);
                 }
             }
         }
@@ -592,6 +738,227 @@ impl Chrome {
         }
         self.surface.destroy();
         self.shadow_surface.destroy();
+    }
+}
+
+/// The wl_surface opaque region for a content commit, in surface-local
+/// logical pixels: a depth-24 framed window's content (rounded inward, less
+/// each non-zero bottom corner square) and a depth-24 padded unframed
+/// window's integer content cover.  Everything else has no opaque region.
+fn opaque_region_rects(
+    frame: decor::FrameGeom,
+    content: (u16, u16),
+    depth: u8,
+    shaped: bool,
+    radius: (f64, f64),
+    scale: u32,
+    padded: bool,
+) -> Option<Vec<(i32, i32, i32, i32)>> {
+    if depth != 24 || shaped {
+        return None;
+    }
+    let s = i32::try_from(scale.max(1)).unwrap_or(1);
+    let (cw, ch) = (i32::from(content.0), i32::from(content.1));
+    if frame.is_framed() {
+        let (x0, y0) = frame.content_origin();
+        let (x1, y1) = (x0 + cw / s, y0 + ch / s);
+        if x1 <= x0 || y1 <= y0 {
+            return None;
+        }
+        let (bl, br) = radius;
+        let mut cr = if bl <= 0.0 && br <= 0.0 {
+            0
+        } else {
+            (bl.max(br) / f64::from(s)).ceil() as i32
+        };
+        cr = cr.clamp(0, y1 - y0);
+        let mut out = Vec::with_capacity(2);
+        let top = (y1 - y0) - cr;
+        if top > 0 {
+            out.push((x0, y0, x1 - x0, top));
+        }
+        if cr > 0 {
+            let left = if bl > 0.0 { cr } else { 0 };
+            let right = if br > 0.0 { cr } else { 0 };
+            let w = (x1 - x0) - left - right;
+            if w > 0 {
+                out.push((x0 + left, y1 - cr, w, cr));
+            }
+        }
+        Some(out)
+    } else if padded {
+        let (w, h) = ((cw / s).max(1), (ch / s).max(1));
+        Some(vec![(0, 0, w, h)])
+    } else {
+        None
+    }
+}
+
+/// The intersection of two damage rectangles, or None.
+fn intersect(a: DamageRect, b: DamageRect) -> Option<DamageRect> {
+    let x0 = a.0.max(b.0);
+    let y0 = a.1.max(b.1);
+    let x1 = a.0.saturating_add(a.2).min(b.0.saturating_add(b.2));
+    let y1 = a.1.saturating_add(a.3).min(b.1.saturating_add(b.3));
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
+}
+
+/// The coverage of pixel `(dx, dy)` inside an `r`x`r` bottom corner square,
+/// as `round_bottom` computes it for content at least `2r` x `2r`: the
+/// position inside the square is all that matters.
+fn corner_coverage(r: usize, dx: usize, dy: usize, right: bool) -> f64 {
+    let rw = 2.0 * r as f64;
+    // the square's left edge is at x = 0 (BL) or x = r (BR); both bottom
+    // corner centres are at (r, r) in this 2r x 2r test box.
+    let x = if right {
+        r as f64 + dx as f64 + 0.5
+    } else {
+        dx as f64 + 0.5
+    };
+    let y = r as f64 + dy as f64 + 0.5;
+    let d = decor::rounded_sdf_corners(x, y, rw, rw, (0.0, 0.0, r as f64, r as f64));
+    (0.5 - d).clamp(0.0, 1.0)
+}
+
+/// Makes the corner masks of radius `r`, once per radius (`corner_masks`).
+/// Both are `r`x`r` A8 pixmaps holding `round(255 * coverage)`; a failure is
+/// reported and the window falls back to the CPU path.
+pub(super) fn ensure_corner_mask(
+    cache: &mut std::collections::HashMap<u32, super::CornerMask>,
+    x: &RustConnection,
+    root: Window,
+    r: u32,
+    a8: render::Pictformat,
+) -> Result<(), AnyError> {
+    if cache.contains_key(&r) {
+        return Ok(());
+    }
+    let ru = r as usize;
+    if ru == 0 || ru > 4096 {
+        return Err("corner mask radius out of range".into());
+    }
+    let stride = ru.div_ceil(4) * 4;
+    let mut left = vec![0u8; stride * ru];
+    let mut right = vec![0u8; stride * ru];
+    for dy in 0..ru {
+        for dx in 0..ru {
+            left[dy * stride + dx] = decor::mask_coverage(corner_coverage(ru, dx, dy, false));
+            right[dy * stride + dx] = decor::mask_coverage(corner_coverage(ru, dx, dy, true));
+        }
+    }
+    let m = |data: &[u8]| -> Result<
+        (
+            super::CopyDst,
+            [x11rb::cookie::VoidCookie<'_, RustConnection>; 4],
+        ),
+        AnyError,
+    > {
+        let pixmap = x.generate_id()?;
+        let cp = x.create_pixmap(8, pixmap, root, r as u16, r as u16)?;
+        // PutImage needs a valid GC (None is BadGC).
+        let gc = x.generate_id()?;
+        let cg = x.create_gc(gc, pixmap, &x11rb::protocol::xproto::CreateGCAux::new())?;
+        let pi = x.put_image(
+            x11rb::protocol::xproto::ImageFormat::Z_PIXMAP,
+            pixmap,
+            gc,
+            r as u16,
+            r as u16,
+            0,
+            0,
+            0,
+            8,
+            data,
+        )?;
+        x.free_gc(gc)?.ignore_error();
+        let picture = x.generate_id()?;
+        let cpic =
+            render::create_picture(x, picture, pixmap, a8, &render::CreatePictureAux::new())?;
+        Ok((super::CopyDst { pixmap, picture }, [cp, cg, pi, cpic]))
+    };
+    let (l, lcookies) = m(&left)?;
+    let (rr, rcookies) = m(&right)?;
+    // one sync: a server that cannot make A8 pictures reports it here,
+    // before any content composite runs.  A sync only returns its own
+    // request's error, never an earlier request's: every kept cookie is
+    // checked afterwards (answered from the queue without another round
+    // trip; one left unchecked would put its error in the event queue), and
+    // the first error is the one returned.
+    let mut failed: Option<AnyError> = x.sync().err().map(Into::into);
+    for c in lcookies.into_iter().chain(rcookies) {
+        if let Err(e) = c.check() {
+            failed.get_or_insert(e.into());
+        }
+    }
+    if let Some(e) = failed {
+        // some of these were never made: their frees' errors are discarded
+        for d in [l, rr] {
+            if let Ok(c) = x.render_free_picture(d.picture) {
+                c.ignore_error();
+            }
+            if let Ok(c) = x.free_pixmap(d.pixmap) {
+                c.ignore_error();
+            }
+        }
+        return Err(e);
+    }
+    cache.insert(
+        r,
+        super::CornerMask {
+            left: Some(l),
+            right: Some(rr),
+        },
+    );
+    Ok(())
+}
+
+/// Makes the RENDER destination picture of slot `i` over its SHM bytes, once
+/// after a (re)allocation.  One reply, the picture's check, answers the
+/// pixmap's kept cookie too: a failed pixmap is the cause returned (its
+/// picture then fails because the pixmap is missing), and nothing goes to
+/// the event queue.
+pub(super) fn ensure_copy_dst(
+    x: &RustConnection,
+    root: Window,
+    b: &mut Buffers,
+    i: usize,
+    formats: super::CopyFormats,
+) -> Result<(), AnyError> {
+    if b.copy_dst[i].is_some() {
+        return Ok(());
+    }
+    let (depth, format) = match b.format {
+        wl_shm::Format::Argb8888 => (32, formats.argb),
+        wl_shm::Format::Xrgb8888 => (24, formats.xrgb),
+        _ => return Err("no RENDER format for this wl_shm buffer".into()),
+    };
+    let pixmap = x.generate_id()?;
+    let made_pixmap = shm::create_pixmap(
+        x,
+        pixmap,
+        root,
+        b.width,
+        b.height,
+        depth,
+        b.seg,
+        b.slot(i) as u32,
+    )?;
+    let picture = x.generate_id()?;
+    let made_picture =
+        render::create_picture(x, picture, pixmap, format, &render::CreatePictureAux::new())?;
+    let picture_made = made_picture.check();
+    match (made_pixmap.check(), picture_made) {
+        (Ok(()), Ok(())) => {
+            b.copy_dst[i] = Some(super::CopyDst { pixmap, picture });
+            Ok(())
+        }
+        (Err(e), _) => Err(e.into()),
+        (Ok(()), Err(e)) => {
+            if let Ok(c) = x.free_pixmap(pixmap) {
+                c.ignore_error();
+            }
+            Err(e.into())
+        }
     }
 }
 
@@ -1060,6 +1427,7 @@ impl State {
     }
 
     pub(super) fn try_paint(&mut self, w: Window) -> Result<(), AnyError> {
+        let paint_started = Instant::now();
         // the compositor does not show it (`suspended`, xdg-shell v6): no X
         // pixels are copied and no frame (nor its callback) goes out; the
         // damage stays in `damage_rects` for the frame after the release
@@ -1154,6 +1522,7 @@ impl State {
             let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
             let qh = self.qh.clone();
             let x = &self.x;
+            let decor_radius = self.decor.as_ref().map_or(12.0, |p| p.metrics().radius);
             let s = self.windows.get_mut(&w).expect("checked");
             let (cw, ch) = (s.width, s.height);
             let (surf_w, surf_h) = surface_x(s.frame, (cw, ch), scale as u32);
@@ -1177,12 +1546,23 @@ impl State {
             // A shaped window needs alpha for the pixels outside its
             // bounding shape too, whatever its depth.
             let format = buffer_format(s.frame.is_framed(), s.depth, padded, s.shape.is_some());
+            // RENDER or CPU is chosen per window, here and at a content
+            // change inside these buffers (below)
+            let render = render_choice(
+                self.copy_formats,
+                self.root,
+                w,
+                s,
+                scale as u32,
+                decor_radius,
+            );
             let now = Instant::now();
             let replace = s.buffers.as_mut().is_some_and(|b| b.shrink_due(frame, now));
             if replace {
                 // the window stayed smaller than the pool: let it go (a
                 // wl_shm pool may only grow in place)
-                if let Some(b) = s.buffers.take() {
+                if let Some(mut b) = s.buffers.take() {
+                    super::free_copy_dst(x, &mut b);
                     let _ = shm::detach(x, b.seg);
                     for buf in &b.buffers {
                         buf.destroy();
@@ -1198,6 +1578,9 @@ impl State {
                 if frame > b.capacity {
                     grow_content_pool(b, x, frame)?;
                 }
+                // the new buffers may be bigger or use another format: drop
+                // the slot pictures before the buffers they describe
+                super::free_copy_dst(x, b);
                 for buf in &b.buffers {
                     buf.destroy();
                 }
@@ -1227,6 +1610,10 @@ impl State {
                 b.ready = [false; 2];
                 b.last_slot = None;
                 b.pending = [Vec::new(), Vec::new()];
+                b.render = render;
+                b.copy_dst = [None; 2];
+                b.content = ((cw, ch), s.frame);
+                b.whole_damage = false;
             } else {
                 let capacity = pool_capacity(frame);
                 // two buffers and one scratch area for the packed damage reads
@@ -1282,11 +1669,47 @@ impl State {
                     last_slot: None,
                     pending: [Vec::new(), Vec::new()],
                     smaller_at: None,
+                    render,
+                    copy_dst: [None; 2],
+                    content: ((cw, ch), s.frame),
+                    whole_damage: false,
                 });
             }
             // (the window geometry for these buffers goes with the commit
             // that attaches one, below: a commit before that, or none, must
             // not carry it)
+        }
+        // A content-size or frame-geometry change inside the same buffer (same
+        // surface size and format) does not realloc, but leaves stale pixels
+        // in the padding and margins.  A direct retile from tiled-left to
+        // tiled-right moves the 6 px margin from one side to the other without
+        // changing the size.  Reset the slots exactly as the realloc branch
+        // does: the next frame is full and cleared on both paths, and the
+        // render choice is re-made (the 2r test depends on the content size).
+        // The reset frame also damages the whole buffer (`whole_damage`):
+        // mutter keeps a same-size shm texture and uploads only the damaged
+        // region, so the moved margin's old bytes would otherwise stay on
+        // screen until a realloc.
+        {
+            let scale = self.scale();
+            let decor_radius = self.decor.as_ref().map_or(12.0, |p| p.metrics().radius);
+            let (copy_formats, root) = (self.copy_formats, self.root);
+            if let Some(s) = self.windows.get_mut(&w)
+                && s.buffers
+                    .as_ref()
+                    .is_some_and(|b| b.content != ((s.width, s.height), s.frame))
+            {
+                let render = render_choice(copy_formats, root, w, s, scale, decor_radius);
+                let content = ((s.width, s.height), s.frame);
+                let b = s.buffers.as_mut().expect("checked");
+                b.cleared = [false; 2];
+                b.ready = [false; 2];
+                b.last_slot = None;
+                b.pending = [Vec::new(), Vec::new()];
+                b.render = render;
+                b.content = content;
+                b.whole_damage = true;
+            }
         }
         let Some(s) = self.windows.get(&w) else {
             return Ok(());
@@ -1313,6 +1736,14 @@ impl State {
             return Ok(()); // the compositor holds both; repaint on release
         };
         let named = s.pixmap;
+        let copy_formats = self.copy_formats;
+        let source_format = copy_formats.and_then(|f| match s.depth {
+            32 => Some(f.argb),
+            24 => Some(f.xrgb),
+            _ => None,
+        });
+        let render_wanted = b.render && s.shape.is_none() && source_format.is_some();
+        let (cw, ch) = (s.width, s.height);
         // Stage the chrome's dirty subsurfaces first: they are synchronized,
         // so the parent commit below applies the header, the shadow and the
         // content in one commit (the header cannot go out at the new size
@@ -1323,10 +1754,59 @@ impl State {
         } else {
             match named {
                 Some(p) => p,
-                None => {
+                None if !render_wanted => {
+                    // the CPU path reads the pixmap with GetImage, whose
+                    // error renames a pixmap of an old size: one check
                     let p = self.x.generate_id()?;
                     composite::name_window_pixmap(&self.x, w, p)?.check()?;
+                    self.paint_stats.sync_replies += 1;
                     self.windows.get_mut(&w).expect("checked").pixmap = Some(p);
+                    p
+                }
+                None => {
+                    // RENDER: the source picture (made with the pixmap,
+                    // freed with it: `Shown::free_named`) and the size check
+                    // go out with the name.  GetGeometry's reply is the one
+                    // wait; it answers the two kept cookies too.
+                    let format = source_format.expect("render_wanted");
+                    let p = self.x.generate_id()?;
+                    let name = composite::name_window_pixmap(&self.x, w, p)?;
+                    let pic = self.x.generate_id()?;
+                    let made = render::create_picture(
+                        &self.x,
+                        pic,
+                        p,
+                        format,
+                        &render::CreatePictureAux::new(),
+                    )?;
+                    let geometry = self.x.get_geometry(p)?.reply();
+                    self.paint_stats.sync_replies += 1;
+                    let (name, made) = (name.check(), made.check());
+                    let s = self.windows.get_mut(&w).expect("checked");
+                    // no pixmap: nothing was made (as the CPU path's `?`)
+                    name?;
+                    s.pixmap = Some(p);
+                    match made {
+                        Ok(()) => s.source_picture = Some(pic),
+                        Err(e) => {
+                            let b = s.buffers.as_mut().expect("checked");
+                            render_setup_failed!(
+                                s,
+                                b.render,
+                                "-showwindows: {w:#x}: no RENDER source picture ({e}); copying on the CPU"
+                            );
+                        }
+                    }
+                    // A composite reads outside its source as transparent
+                    // (no error, unlike GetImage): a pixmap smaller than the
+                    // content is of an old size, which a resize that won the
+                    // race names again.
+                    let g = geometry?;
+                    if g.width < cw || g.height < ch {
+                        s.free_named(&self.x);
+                        s.dirty = true;
+                        return Ok(());
+                    }
                     p
                 }
             }
@@ -1368,9 +1848,16 @@ impl State {
         let (mut fetches, mut written): (Vec<(DamageRect, DamageRect)>, Vec<DamageRect>) = if full {
             (vec![((0, 0, cw.into(), ch.into()), content)], vec![content])
         } else {
-            let mut fetches = Vec::with_capacity(s.damage_rects.len());
-            let mut written = Vec::with_capacity(s.damage_rects.len());
-            for r in &s.damage_rects {
+            // Split overlapping damage rectangles into disjoint ones: a corner
+            // pixel covered twice would be rounded twice on the CPU (the
+            // in-place multiply is not idempotent); on RENDER SRC it would only
+            // be composited twice.  Disjoint rectangles also avoid duplicate
+            // GetImage reads on the CPU.
+            let mut normalized = normalize_damage_rects(&s.damage_rects);
+            coalesce_damage(&mut normalized);
+            let mut fetches = Vec::with_capacity(normalized.len());
+            let mut written = Vec::with_capacity(normalized.len());
+            for r in &normalized {
                 let r = (r.0 + damage.0, r.1 + damage.1, r.2, r.3);
                 fetches.push(((r.0 - damage.0, r.1 - damage.1, r.2, r.3), r));
                 written.push(r);
@@ -1391,75 +1878,263 @@ impl State {
             fetches = vec![((0, 0, cw.into(), ch.into()), content)];
             written = vec![content];
         }
-        self.paint_stats.image_requests += fetches.len() as u64;
-        self.paint_stats.image_bytes += fetches
-            .iter()
-            .map(|(_, r)| damage_area(*r).saturating_mul(4))
-            .sum::<u64>();
-        if !full {
-            self.paint_stats.x_damage_area += written.iter().map(|r| damage_area(*r)).sum::<u64>();
-        }
-        // The previous frame's damage is in the other slot; copy it into the
-        // one being reused, under the current damage (buffer age 2).
+        // The previous frame's damage is in the other slot; it is copied into
+        // the one being reused, under the current damage (buffer age 2).
         let patched = !full
             && b.ready[i]
             && !b.pending[i].is_empty()
             && b.last_slot.is_some_and(|prev| prev != i && b.ready[prev]);
-        if patched && let Some(prev) = b.last_slot {
-            copy_rects(b.map, b.slot(prev), slot, b.width, &b.pending[i]);
-        }
-        let scratch = b.scratch();
-        let mut packed = Vec::with_capacity(fetches.len());
-        let mut used = 0usize;
-        for (_, r) in &fetches {
-            packed.push(if full { 0 } else { scratch + used });
-            used = used.saturating_add(damage_area(*r) as usize * 4);
-        }
-        let mut cookies = Vec::with_capacity(fetches.len());
-        for ((x, r), packed) in fetches.iter().zip(&packed) {
-            let dest = if full {
-                slot + ((r.1 as usize) * (b.width as usize) + (r.0 as usize)) * 4
-            } else {
-                *packed
-            };
-            cookies.push(shm::get_image(
-                &self.x,
-                source,
-                x.0.try_into().unwrap_or(0),
-                x.1.try_into().unwrap_or(0),
-                x.2.try_into().unwrap_or(u16::MAX),
-                x.3.try_into().unwrap_or(u16::MAX),
-                !0,
-                x11rb::protocol::xproto::ImageFormat::Z_PIXMAP.into(),
-                b.seg,
-                dest as u32,
-            )?);
-        }
-        // all of this window's image requests are in before the first wait
-        let mut err = None;
-        for cookie in cookies {
-            if let Err(e) = cookie.reply() {
-                err = Some(e);
-                break;
-            }
-        }
-        if let Some(e) = err {
-            // a pixmap of the old size (resized since); name it again next time
-            if w != self.root
-                && let Some(p) = s.pixmap.take()
+        // The RENDER path (`render_choice`, made per window when its buffers
+        // were (re)allocated), re-checked per frame: a shape set since, or a
+        // setup that failed, takes this frame to the CPU.
+        let render_possible = b.render
+            && s.shape.is_none()
+            && s.pixmap.is_some()
+            && source_format.is_some()
+            && s.present.is_none()
+            && w != self.root;
+        let mut rendered = false;
+        if render_possible && let Some(formats) = copy_formats {
+            let mut ok = true;
+            // A window that became RENDER at a reallocation without a rename
+            // (a scale change) has its pixmap but no source picture yet: it
+            // is made now, before any composite, and its cookie is answered
+            // by the next reply (the destination's check, or one sync).
+            let mut lazy = None;
+            if s.source_picture.is_none()
+                && let (Some(p), Some(format)) = (s.pixmap, source_format)
             {
-                let _ = self.x.free_pixmap(p);
+                let pic = self.x.generate_id()?;
+                let made = render::create_picture(
+                    &self.x,
+                    pic,
+                    p,
+                    format,
+                    &render::CreatePictureAux::new(),
+                )?;
+                lazy = Some((pic, made));
             }
-            s.dirty = true;
-            return Err(e.into());
+            if b.copy_dst[i].is_none() {
+                // the destination's check is a blocking reply (before any
+                // content composite, so a CPU fallback is still ordered)
+                self.paint_stats.sync_replies += 1;
+                if let Err(e) = ensure_copy_dst(&self.x, self.root, b, i, formats) {
+                    render_setup_failed!(
+                        s,
+                        b.render,
+                        "-showwindows: {w:#x}: no RENDER destination pixmap ({e}); copying on the CPU"
+                    );
+                    ok = false;
+                }
+            } else if lazy.is_some() {
+                self.x.sync()?;
+                self.paint_stats.sync_replies += 1;
+            }
+            if let Some((pic, made)) = lazy {
+                match made.check() {
+                    Ok(()) => s.source_picture = Some(pic),
+                    Err(e) => {
+                        if ok {
+                            render_setup_failed!(
+                                s,
+                                b.render,
+                                "-showwindows: {w:#x}: no RENDER source picture ({e}); copying on the CPU"
+                            );
+                        }
+                        ok = false;
+                    }
+                }
+            }
+            let mut rects: Vec<DamageRect> = written.clone();
+            if patched {
+                rects.extend(uncovered(&b.pending[i], &written));
+            }
+            let decor_radius = self.decor.as_ref().map_or(12.0, |p| p.metrics().radius);
+            let radius = decor_radius * f64::from(scale);
+            let (bl, br) = bottom_radii(s.frame, radius);
+            let cr = bl.max(br) as i32;
+            let (left_on, right_on) = (bl > 0.0 && cr > 0, br > 0.0 && cr > 0);
+            let mut need = [false; 2];
+            let (left_sq, right_sq) = if ok && cr > 0 {
+                let y = damage.1 + i32::from(ch) - cr;
+                (
+                    (damage.0, y, cr, cr),
+                    (damage.0 + i32::from(cw) - cr, y, cr, cr),
+                )
+            } else {
+                ((0, 0, 0, 0), (0, 0, 0, 0))
+            };
+            if ok && cr > 0 {
+                for r in &rects {
+                    need[0] |= left_on && intersect(*r, left_sq).is_some();
+                    need[1] |= right_on && intersect(*r, right_sq).is_some();
+                }
+            }
+            // both masks of a radius are made together, with one reply
+            if ok && need.contains(&true) && !self.corner_masks.contains_key(&(cr as u32)) {
+                self.paint_stats.sync_replies += 1;
+                if let Err(e) = ensure_corner_mask(
+                    &mut self.corner_masks,
+                    &self.x,
+                    self.root,
+                    cr as u32,
+                    formats.a8,
+                ) {
+                    render_setup_failed!(
+                        s,
+                        b.render,
+                        "-showwindows: {w:#x}: no RENDER corner mask of radius {cr} ({e}); copying on the CPU"
+                    );
+                    ok = false;
+                }
+            }
+            if ok && let (Some(source), Some(dst)) = (s.source_picture, b.copy_dst[i]) {
+                self.paint_stats.image_requests += rects.len() as u64;
+                self.paint_stats.image_bytes += rects
+                    .iter()
+                    .map(|r| damage_area(*r).saturating_mul(4))
+                    .sum::<u64>();
+                if !full {
+                    self.paint_stats.x_damage_area +=
+                        written.iter().map(|r| damage_area(*r)).sum::<u64>();
+                }
+                let (ox, oy) = (damage.0, damage.1);
+                for r in &rects {
+                    render::composite(
+                        &self.x,
+                        render::PictOp::SRC,
+                        source,
+                        x11rb::NONE,
+                        dst.picture,
+                        (r.0 - ox).try_into().unwrap_or(0),
+                        (r.1 - oy).try_into().unwrap_or(0),
+                        0,
+                        0,
+                        r.0.try_into().unwrap_or(0),
+                        r.1.try_into().unwrap_or(0),
+                        r.2.try_into().unwrap_or(u16::MAX),
+                        r.3.try_into().unwrap_or(u16::MAX),
+                    )?;
+                }
+                let masks = self.corner_masks.get(&(cr as u32));
+                #[cfg(test)]
+                let masks_before = self.paint_stats.mask_requests;
+                for r in &rects {
+                    for (side, square) in [(0usize, left_sq), (1usize, right_sq)] {
+                        if !need[side] {
+                            continue;
+                        }
+                        let Some(part) = intersect(*r, square) else {
+                            continue;
+                        };
+                        let Some(mask) =
+                            masks.and_then(|m| if side == 0 { m.left } else { m.right })
+                        else {
+                            continue;
+                        };
+                        render::composite(
+                            &self.x,
+                            render::PictOp::SRC,
+                            source,
+                            mask.picture,
+                            dst.picture,
+                            (part.0 - ox).try_into().unwrap_or(0),
+                            (part.1 - oy).try_into().unwrap_or(0),
+                            (part.0 - square.0).try_into().unwrap_or(0),
+                            (part.1 - square.1).try_into().unwrap_or(0),
+                            part.0.try_into().unwrap_or(0),
+                            part.1.try_into().unwrap_or(0),
+                            part.2.try_into().unwrap_or(u16::MAX),
+                            part.3.try_into().unwrap_or(u16::MAX),
+                        )?;
+                        self.paint_stats.mask_requests += 1;
+                    }
+                }
+                // one reply: the server has composited every rectangle into
+                // the segment (it renders as it processes the requests)
+                self.x.sync()?;
+                self.paint_stats.sync_replies += 1;
+                rendered = true;
+                #[cfg(test)]
+                {
+                    s.render_frames += 1;
+                    s.mask_frames += u64::from(self.paint_stats.mask_requests > masks_before);
+                }
+            }
         }
-        // The server wrote each rectangle packed in the scratch area; copy its
-        // rows to the surface stride in the slot.  A full frame keeps the old
-        // arrangement path below, which also rounds corners and clears
-        // padding.
-        if !full {
-            for ((_, r), packed) in fetches.iter().zip(&packed) {
-                place_rect(b.map, *packed, slot, b.width, *r);
+        if !rendered {
+            self.paint_stats.image_requests += fetches.len() as u64;
+            self.paint_stats.image_bytes += fetches
+                .iter()
+                .map(|(_, r)| damage_area(*r).saturating_mul(4))
+                .sum::<u64>();
+            if !full {
+                self.paint_stats.x_damage_area +=
+                    written.iter().map(|r| damage_area(*r)).sum::<u64>();
+            }
+            if patched && let Some(prev) = b.last_slot {
+                let missed = uncovered(&b.pending[i], &written);
+                copy_rects(b.map, b.slot(prev), slot, b.width, &missed);
+                self.paint_stats.cpu_bytes += missed
+                    .iter()
+                    .map(|r| damage_area(*r).saturating_mul(4))
+                    .sum::<u64>();
+            }
+        }
+        if !rendered {
+            let scratch = b.scratch();
+            let mut packed = Vec::with_capacity(fetches.len());
+            let mut used = 0usize;
+            for (_, r) in &fetches {
+                packed.push(if full { 0 } else { scratch + used });
+                used = used.saturating_add(damage_area(*r) as usize * 4);
+            }
+            let mut cookies = Vec::with_capacity(fetches.len());
+            for ((x, r), packed) in fetches.iter().zip(&packed) {
+                let dest = if full {
+                    slot + ((r.1 as usize) * (b.width as usize) + (r.0 as usize)) * 4
+                } else {
+                    *packed
+                };
+                cookies.push(shm::get_image(
+                    &self.x,
+                    source,
+                    x.0.try_into().unwrap_or(0),
+                    x.1.try_into().unwrap_or(0),
+                    x.2.try_into().unwrap_or(u16::MAX),
+                    x.3.try_into().unwrap_or(u16::MAX),
+                    !0,
+                    x11rb::protocol::xproto::ImageFormat::Z_PIXMAP.into(),
+                    b.seg,
+                    dest as u32,
+                )?);
+            }
+            // all of this window's image requests are in before the first wait
+            let mut err = None;
+            for cookie in cookies {
+                self.paint_stats.sync_replies += 1;
+                if let Err(e) = cookie.reply() {
+                    err = Some(e);
+                    break;
+                }
+            }
+            if let Some(e) = err {
+                // a pixmap of the old size (resized since); name it again next time
+                if w != self.root {
+                    s.free_named(&self.x);
+                }
+                s.dirty = true;
+                return Err(e.into());
+            }
+            // The server wrote each rectangle packed in the scratch area; copy its
+            // rows to the surface stride in the slot.  A full frame keeps the old
+            // arrangement path below, which also rounds corners and clears
+            // padding.
+            if !full {
+                for ((_, r), packed) in fetches.iter().zip(&packed) {
+                    place_rect(b.map, *packed, slot, b.width, *r);
+                    self.paint_stats.cpu_bytes += damage_area(*r).saturating_mul(4);
+                }
             }
         }
         let (bw, bh) = (b.width, b.height);
@@ -1621,54 +2296,59 @@ impl State {
             let (_, _, bl, br) = s.frame.corner_radii(radius);
             // SAFETY: `map` is the mmap of `len` bytes made above.
             let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
-            if full {
-                decor::arrange_content(
-                    pixels,
-                    base,
-                    b.width,
-                    (cw, ch),
-                    fx.left.max(0) as u16,
-                    s.depth != 32,
-                    shape.as_ref(),
-                    (bl, br),
-                );
-            } else {
-                // the damage path already placed the rows at the surface
-                // stride: only the new pixels need the alpha and the corner
-                // coverage (copied damage was finished when it was read)
-                if s.depth != 32 {
-                    opaque_rects(pixels, b.slot(i), b.width, &written);
-                }
-                if let Some(region) = shape.as_ref() {
-                    shape::mask_rects(
+            if !rendered {
+                if full {
+                    decor::arrange_content(
+                        pixels,
+                        base,
+                        b.width,
+                        (cw, ch),
+                        fx.left.max(0) as u16,
+                        s.depth != 32,
+                        shape.as_ref(),
+                        (bl, br),
+                    );
+                    self.paint_stats.cpu_bytes +=
+                        u64::from(b.width).saturating_mul(u64::from(b.height)) * 4;
+                } else {
+                    // the damage path already placed the rows at the surface
+                    // stride: only the new pixels need the alpha and the corner
+                    // coverage (copied damage was finished when it was read)
+                    if s.depth != 32 {
+                        opaque_rects(pixels, b.slot(i), b.width, &written);
+                    }
+                    if let Some(region) = shape.as_ref() {
+                        shape::mask_rects(
+                            pixels,
+                            b.slot(i),
+                            usize::from(b.width) * 4,
+                            (damage.0, damage.1, i32::from(cw), i32::from(ch)),
+                            region,
+                            s.depth != 32,
+                            &written,
+                        );
+                    }
+                    round_corner_rects(
                         pixels,
                         b.slot(i),
-                        usize::from(b.width) * 4,
-                        (damage.0, damage.1, i32::from(cw), i32::from(ch)),
-                        region,
-                        s.depth != 32,
+                        b.width,
+                        (damage.0, damage.1, cw, ch),
+                        (bl, br),
                         &written,
                     );
                 }
-                round_corner_rects(
-                    pixels,
-                    b.slot(i),
+                let (real_w, real_h) = fx.surface_size((cw, ch));
+                clear_padding(
+                    &mut pixels[b.slot(i)..][..b.frame],
+                    usize::from(b.width) * 4,
                     b.width,
-                    (damage.0, damage.1, cw, ch),
-                    (bl, br),
-                    &written,
+                    b.height,
+                    real_w,
+                    real_h,
                 );
             }
             let (real_w, real_h) = fx.surface_size((cw, ch));
             let padded = b.width != real_w || b.height != real_h;
-            clear_padding(
-                &mut pixels[b.slot(i)..][..b.frame],
-                usize::from(b.width) * 4,
-                b.width,
-                b.height,
-                real_w,
-                real_h,
-            );
             // the buffer the bridge composed must stay premultiplied
             // (wl_shm ARGB8888: r, g, b at most the alpha)
             decor::debug_assert_premultiplied(&pixels[b.slot(i)..][..b.frame]);
@@ -1700,9 +2380,11 @@ impl State {
                 size,
                 geometry,
             );
-            if padded && full {
+            if (padded && full) || b.whole_damage {
                 // the transparent padding is part of the surface: clear it
-                // every full frame with the whole buffer's (padded) damage
+                // every full frame with the whole buffer's (padded) damage;
+                // a frame-geometry reset inside the same buffer also damages
+                // the whole buffer, so mutter uploads the moved margin
                 s.surface
                     .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
                 damaged_area = damaged_area
@@ -1735,57 +2417,48 @@ impl State {
                 let opaque = s.depth == 24;
                 // SAFETY: `map` is the mmap of `len` bytes made above.
                 let pixels = unsafe { std::slice::from_raw_parts_mut(b.map, b.len) };
-                if full {
-                    decor::arrange_content(
-                        pixels,
-                        base,
-                        b.width,
-                        (cw, ch),
-                        0,
-                        opaque,
-                        shape.as_ref(),
-                        (radius, radius),
-                    );
-                } else {
-                    if opaque {
-                        opaque_rects(pixels, b.slot(i), b.width, &written);
-                    }
-                    if let Some(region) = shape.as_ref() {
-                        shape::mask_rects(
+                if !rendered {
+                    if full {
+                        decor::arrange_content(
                             pixels,
-                            b.slot(i),
-                            usize::from(b.width) * 4,
-                            (0, 0, i32::from(cw), i32::from(ch)),
-                            region,
+                            base,
+                            b.width,
+                            (cw, ch),
+                            0,
                             opaque,
-                            &written,
+                            shape.as_ref(),
+                            (radius, radius),
                         );
+                        self.paint_stats.cpu_bytes +=
+                            u64::from(b.width).saturating_mul(u64::from(b.height)) * 4;
+                    } else {
+                        if opaque {
+                            opaque_rects(pixels, b.slot(i), b.width, &written);
+                        }
+                        if let Some(region) = shape.as_ref() {
+                            shape::mask_rects(
+                                pixels,
+                                b.slot(i),
+                                usize::from(b.width) * 4,
+                                (0, 0, i32::from(cw), i32::from(ch)),
+                                region,
+                                opaque,
+                                &written,
+                            );
+                        }
                     }
-                }
-                clear_padding(
-                    &mut pixels[b.slot(i)..][..b.frame],
-                    usize::from(b.width) * 4,
-                    b.width,
-                    b.height,
-                    cw,
-                    ch,
-                );
-                if opaque
-                    && shape.is_none()
-                    && let Some(compositor) = compositor.as_ref()
-                {
-                    // the content's integer cover is opaque; the padding
-                    // (outside it) stays transparent and gets no input
-                    let region = compositor.create_region(&self.qh, ());
-                    let (ow, oh) = (
-                        (i32::from(cw) / scale).max(1),
-                        (i32::from(ch) / scale).max(1),
+                    clear_padding(
+                        &mut pixels[b.slot(i)..][..b.frame],
+                        usize::from(b.width) * 4,
+                        b.width,
+                        b.height,
+                        cw,
+                        ch,
                     );
-                    region.add(0, 0, ow, oh);
-                    s.surface.set_opaque_region(Some(&region));
-                    opaque_region = Some(region);
                 }
-            } else if let Some(region) = shape.as_ref() {
+            } else if let Some(region) = shape.as_ref()
+                && !rendered
+            {
                 // unframed and unpadded: the GetImage wrote the content
                 // directly into the slot; mask its rows in place
                 // SAFETY: `map` is the mmap of `len` bytes made above.
@@ -1826,7 +2499,7 @@ impl State {
                 size,
                 (0, 0, size.0, size.1),
             );
-            if padded && full {
+            if (padded && full) || b.whole_damage {
                 s.surface
                     .damage_buffer(0, 0, i32::from(b.width), i32::from(b.height));
                 damaged_area = damaged_area
@@ -1838,6 +2511,44 @@ impl State {
                 {
                     s.surface.damage_buffer(r.0, r.1, r.2, r.3);
                     damaged_area = damaged_area.saturating_add(damage_area(*r));
+                }
+            }
+        }
+        // The X4 hook: only a depth-24 content buffer with real opaque
+        // pixels tells mutter what it can cull.  Sent only when it changes,
+        // with the commit that attaches the buffer.
+        let radius = self.decor.as_ref().map_or(12.0, |p| p.metrics().radius) * f64::from(scale);
+        let (bl, br) = bottom_radii(s.frame, radius);
+        let padded = !s.frame.is_framed() && (b.width != cw || b.height != ch);
+        let opaque_want = if s.present.is_some() {
+            None
+        } else {
+            opaque_region_rects(
+                s.frame,
+                (cw, ch),
+                s.depth,
+                s.shape.is_some(),
+                (bl, br),
+                scale as u32,
+                padded,
+            )
+        };
+        if opaque_want != s.opaque_told {
+            match &opaque_want {
+                Some(rects) => {
+                    if let Some(compositor) = compositor.as_ref() {
+                        let region = compositor.create_region(&self.qh, ());
+                        for r in rects {
+                            region.add(r.0, r.1, r.2, r.3);
+                        }
+                        s.surface.set_opaque_region(Some(&region));
+                        opaque_region = Some(region);
+                        s.opaque_told = Some(rects.clone());
+                    }
+                }
+                None => {
+                    s.surface.set_opaque_region(None);
+                    s.opaque_told = None;
                 }
             }
         }
@@ -1864,6 +2575,11 @@ impl State {
                 b.busy[i] = true;
             }
         }
+        // The frame's damage and slot bookkeeping are done; the whole-buffer
+        // reset damage has served its purpose and must not repeat next frame.
+        // Only reached on the commit path: every early return above leaves it
+        // set.
+        b.whole_damage = false;
         // the configure this commit answers (configack.rs): acked with it
         let answers = s.ack.take();
         if let Some(serial) = answers {
@@ -1934,6 +2650,24 @@ impl State {
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
+        self.paint_stats.paint_ns += paint_started.elapsed().as_nanos() as u64;
+        if self.paint_stats_on && self.paint_stats.frames.is_multiple_of(120) {
+            let p = self.paint_stats;
+            crate::log!(
+                "-showwindows: paint stats after {} frames ({}): image {} req / {} B, x damage {}, wl damage {}, {} sync replies, {} mask requests, {} CPU bytes, {} paint ns, {:.0} us/frame",
+                p.frames,
+                if rendered { "RENDER" } else { "CPU" },
+                p.image_requests,
+                p.image_bytes,
+                p.x_damage_area,
+                p.damage_area,
+                p.sync_replies,
+                p.mask_requests,
+                p.cpu_bytes,
+                p.paint_ns,
+                p.paint_ns as f64 / p.frames as f64 / 1000.0
+            );
+        }
         // a commit of a new S or window geometry, or one that answers a
         // configure: fenced, so what the compositor says about the state
         // before it is read in that state's terms (livescale.rs)
@@ -2013,6 +2747,8 @@ fn grow_content_pool(b: &mut Buffers, x: &RustConnection, needed: usize) -> Resu
         return Ok(());
     }
     let three = capacity.checked_mul(3).ok_or("too big")?;
+    // pixmaps made on the old segment go before it is detached
+    super::free_copy_dst(x, b);
     let busy = b.busy.iter().any(|&b| b);
     let old_len = b.len;
     let (base, len) = if busy {
@@ -2385,5 +3121,64 @@ mod tests {
                 "S = {s}: the click at {click:?} maps to {at:?}, but the paint shows {under:?} there"
             );
         }
+    }
+
+    /// Every coverage value `corner_coverage` gives the corner masks for the
+    /// radii in use (r = 12, 15, 24, 30 X px; both corners), quantized as the
+    /// A8 mask holds it and multiplied as pixman does, stays within one of
+    /// V1's float multiply `round(b * c)` for every byte.
+    #[test]
+    fn every_corner_coverage_multiplies_within_one_of_v1() {
+        for r in [12usize, 15, 24, 30] {
+            for dy in 0..r {
+                for dx in 0..r {
+                    for right in [false, true] {
+                        let c = corner_coverage(r, dx, dy, right);
+                        let m = decor::mask_coverage(c);
+                        for b in 0..=255u8 {
+                            let new = decor::multiply_mask(b, m);
+                            let v1 = (f64::from(b) * c).round() as u8;
+                            assert!(
+                                new.abs_diff(v1) <= 1,
+                                "r {r} dx {dx} dy {dy} right {right} b {b}: {new} vs V1 {v1}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pending_damage_inside_one_written_rectangle_is_not_copied_again() {
+        let written = [(0, 0, 100, 50), (10, 60, 20, 20)];
+        let pending = [
+            (0, 0, 100, 50),  // the same rectangle
+            (5, 5, 10, 10),   // inside the first
+            (10, 60, 20, 20), // the second
+            (90, 40, 20, 20), // across the first's edge
+            (0, 55, 30, 30),  // around the second
+            (200, 0, 1, 1),   // elsewhere
+        ];
+        assert_eq!(
+            uncovered(&pending, &written),
+            vec![(90, 40, 20, 20), (0, 55, 30, 30), (200, 0, 1, 1)]
+        );
+        assert_eq!(uncovered(&pending, &[]), pending.to_vec());
+    }
+
+    /// A fractional radius (radius * S not an integer) keeps the CPU path:
+    /// `corner_coverage` takes an integer `r` and the corner square is `r`
+    /// x `r`, so a fractional radius would not line up with it.
+    #[test]
+    fn integer_radius_recognizes_integer_and_fractional_radii() {
+        assert!(integer_radius(12.0));
+        assert!(integer_radius(15.0));
+        assert!(integer_radius(24.0));
+        assert!(integer_radius(30.0));
+        assert!(!integer_radius(12.5));
+        assert!(!integer_radius(15.1));
+        assert!(!integer_radius(24.01));
+        assert!(!integer_radius(30.3));
     }
 }

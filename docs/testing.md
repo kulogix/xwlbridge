@@ -92,6 +92,20 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   Qt 6, which keeps its X size with the new device pixel ratio, is printed as a `note` line with its logical size
   against a window opened at that scale. It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has
   them).
+- `run_render_copy.sh BRIDGE [xvnc|xvfb|xwayland]`: the SHM/RENDER frame copy path against the CPU one and against
+  GNOME's own Xwayland (R). `copy_probe.py` opens depth-24 and depth-32 windows with distinct corners and seeded
+  60 fps damage that stop after 300 frames (`frozen`), the same on every path. At S=1 and 2 a shot of each window
+  plus 40 px (framed depth 24 and 32, maximised) must show zero differing pixels between `XWLBRIDGE_SHOW_COPY=cpu`
+  and the default path, and the bridge's content must be no further from R's than the CPU path's (printed). At
+  S=2 on a 2560x1440 desktop it measures a 1920x1080 window's full and 64x64 animations, 3 runs per path, between
+  `XWLBRIDGE_PAINT_STATS` lines: frames/s, bridge and engine CPU ms/frame and their sum, replies/frame, image and
+  CPU bytes, paint time, and R's Xwayland and gnome-shell CPU; it fails unless the medians give a full-animation
+  bridge CPU/frame on RENDER at most half the CPU path's, at most one reply per frame and at least 95 % of the CPU
+  path's frame rate. With `MUTTER_DEBUG_PAINT=opaque-region` on the shell it classifies a #808080 framed depth-24
+  window's centre, bottom corner square and margin against an untinted shot (the probe extension turns the tint
+  off and on): the centre opaque, the corner and the margin blended; R's are printed. A missing window, shot or
+  comparison fails; a real skip (no PIL, no R, the variable unset) says `skipped:`. Needs gnome-shell, the engine,
+  python3-xlib, python3-dbus and PIL.
 - `run_max_toggle.sh BRIDGE [xvnc|xvfb|xwayland]`: a size the desktop asks for right after another one. For gaps of
   0 to 50 ms, a plain 400x300 X window asks to be maximised and then restored (`_NET_WM_STATE`), the desktop
   resizes it and then back (`move_resize_frame`), and the desktop maximises a focused window and restores it with

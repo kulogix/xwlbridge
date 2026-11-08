@@ -2193,6 +2193,25 @@ struct Buffers {
     pending: [Vec<frame::DamageRect>; 2],
     /// When the frame first fit a smaller pool (delayed shrink).
     smaller_at: Option<Instant>,
+    /// Whether this window's frames go through RENDER Composite into SHM
+    /// pixmaps over the slots (chosen at buffer (re)allocation).
+    render: bool,
+    /// The RENDER destination of each slot, made at first use (a size or
+    /// pool change frees them).
+    copy_dst: [Option<CopyDst>; 2],
+    /// The X-pixel content size and frame geometry the buffers were allocated
+    /// for: a change inside the same buffer (same surface size and format)
+    /// resets the slots so the next frame is full and both paths agree.  The
+    /// frame geometry matters for a tiled-left to tiled-right swap (same size,
+    /// same buffer): the margins move from one side to the other.
+    content: ((u16, u16), decor::FrameGeom),
+    /// The next committed frame must damage the whole buffer, not only the
+    /// content rectangle: a frame-geometry change inside the same buffer moves
+    /// the margins, and mutter uploads only the damaged region of a same-size
+    /// shm texture.  Cleared once that frame has committed; a realloc creates
+    /// a new texture and uploads all of it anyway, so both allocation sites
+    /// leave it false.
+    whole_damage: bool,
 }
 
 impl Buffers {
@@ -2541,6 +2560,27 @@ struct Shown {
     auto_empty: bool,
     damage: u32,
     pixmap: Option<u32>,
+    /// The RENDER source picture on `pixmap` (made with it, freed with it).
+    source_picture: Option<u32>,
+    /// The opaque region last set on the surface (None: none or cleared).
+    opaque_told: Option<Vec<(i32, i32, i32, i32)>>,
+    /// A RENDER setup of this window failed (its source picture, a slot
+    /// destination or a corner mask): it keeps the CPU path from then on,
+    /// across reallocations, and the failure is logged once.
+    render_failed: bool,
+    /// The testbed's override of the copy path choice (`render_choice`).
+    #[cfg(test)]
+    force_render: Option<bool>,
+    /// How many RENDER setups of this window failed (testbed only).
+    #[cfg(test)]
+    render_fallbacks: u32,
+    /// How many frames took the RENDER path (testbed only).
+    #[cfg(test)]
+    render_frames: u64,
+    /// How many frames sent at least one corner-mask composite (testbed
+    /// only).
+    #[cfg(test)]
+    mask_frames: u64,
     surface: wl_surface::WlSurface,
     xdg_surface: xdg_surface::XdgSurface,
     /// `wp_viewporter`: the destination is the logical size (X size / S),
@@ -2787,6 +2827,66 @@ impl Shown {
         self.resized
             .map_or((self.width, self.height), |(size, _)| size)
     }
+
+    /// Frees the named window pixmap and the RENDER source picture made on
+    /// it (the only two places that hold that picture).
+    fn free_named(&mut self, x: &RustConnection) {
+        if let Some(p) = self.source_picture.take() {
+            let _ = x.render_free_picture(p);
+        }
+        if let Some(p) = self.pixmap.take() {
+            let _ = x.free_pixmap(p);
+        }
+    }
+}
+
+/// Frees the RENDER destination pixmaps/pictures of a window's two slots
+/// before their segment is detached or replaced.
+fn free_copy_dst(x: &RustConnection, b: &mut Buffers) {
+    for d in b.copy_dst.iter_mut() {
+        if let Some(d) = d.take() {
+            let _ = x.render_free_picture(d.picture);
+            let _ = x.free_pixmap(d.pixmap);
+        }
+    }
+}
+
+/// `XWLBRIDGE_SHOW_COPY=cpu` forces the CPU copy path; anything else (or
+/// unset) lets RENDER be used where the server has it.
+fn show_copy_cpu(v: Option<&std::ffi::OsStr>) -> bool {
+    v.is_some_and(|v| v.to_str() == Some("cpu"))
+}
+
+/// The RENDER formats the SHM copy path needs, or None when the server lacks
+/// one of them: direct formats with the wl_shm channel layout (the masks
+/// AND the shifts; a8b8g8r8, x8b8g8r8 and b8g8r8a8 have the same masks).
+fn copy_formats_from(rf: &render::QueryPictFormatsReply) -> Option<CopyFormats> {
+    // an 8-bit channel at `shift`, or (None) no channel: a zero mask
+    let channel = |shift: u16, mask: u16, want: Option<u16>| match want {
+        Some(want) => shift == want && mask == 0xff,
+        None => mask == 0,
+    };
+    // the first direct format of `depth` with alpha at `alpha` and red,
+    // green and blue at `rgb`
+    let find = |depth: u8, alpha: Option<u16>, rgb: Option<(u16, u16, u16)>| {
+        rf.formats
+            .iter()
+            .find(|f| {
+                let d = &f.direct;
+                f.type_ == render::PictType::DIRECT
+                    && f.depth == depth
+                    && channel(d.alpha_shift, d.alpha_mask, alpha)
+                    && channel(d.red_shift, d.red_mask, rgb.map(|c| c.0))
+                    && channel(d.green_shift, d.green_mask, rgb.map(|c| c.1))
+                    && channel(d.blue_shift, d.blue_mask, rgb.map(|c| c.2))
+            })
+            .map(|f| f.id)
+    };
+    Some(CopyFormats {
+        argb: find(32, Some(24), Some((16, 8, 0)))?,
+        xrgb: find(24, None, Some((16, 8, 0)))?,
+        a8: find(8, Some(0), None)?,
+    })
 }
 
 /// `-showscreen`: a window of the X screen, composited onto the canvas.
@@ -3482,6 +3582,32 @@ fn synthetic_configure(
     }
 }
 
+/// The RENDER picture formats the SHM copy path needs, found in the server's
+/// `QueryPictFormats` by depth and channel masks.
+#[derive(Clone, Copy, Debug)]
+struct CopyFormats {
+    /// depth 32, eight bits per channel plus alpha (wl_shm ARGB8888).
+    argb: render::Pictformat,
+    /// depth 24, eight bits per channel, no alpha (wl_shm XRGB8888).
+    xrgb: render::Pictformat,
+    /// depth 8, alpha only (the corner masks).
+    a8: render::Pictformat,
+}
+
+/// An SHM pixmap and the picture made on it.
+#[derive(Clone, Copy, Debug)]
+struct CopyDst {
+    pixmap: u32,
+    picture: u32,
+}
+
+/// The two bottom-corner masks of one radius: bottom left and bottom right.
+#[derive(Default, Debug)]
+struct CornerMask {
+    left: Option<CopyDst>,
+    right: Option<CopyDst>,
+}
+
 /// Counters for the damage testbed: the X image bytes read, the X and
 /// wl_surface damage areas, and the number of GetImage requests.
 #[derive(Default, Debug, Clone, Copy)]
@@ -3491,6 +3617,15 @@ struct PaintStats {
     x_damage_area: u64,
     damage_area: u64,
     frames: u64,
+    /// Every blocking reply in `try_paint` (image reads, the one RENDER sync,
+    /// geometry and mask creation).
+    sync_replies: u64,
+    /// Slot bytes the CPU path writes (the reallocation clear excluded).
+    cpu_bytes: u64,
+    /// Corner-mask Composite requests.
+    mask_requests: u64,
+    /// Time spent in `try_paint`.
+    paint_ns: u64,
 }
 
 /// An `xdg_activation_token_v1` asked for a shown window: the surface it
@@ -3649,6 +3784,13 @@ struct State {
     adopted_damage: HashMap<Window, AdoptedDamage>,
     /// Damage-path counters, read by the testbed.
     paint_stats: PaintStats,
+    /// `XWLBRIDGE_PAINT_STATS`: log the counters every 120 frames.
+    paint_stats_on: bool,
+    /// The RENDER formats for the SHM copy path, when it is available and
+    /// not disabled by `XWLBRIDGE_SHOW_COPY=cpu`.
+    copy_formats: Option<CopyFormats>,
+    /// The corner masks made so far, by integer X-pixel radius.
+    corner_masks: HashMap<u32, CornerMask>,
     /// X errors the event loop read, checked by the testbed.
     #[cfg(test)]
     x_errors: Vec<String>,
@@ -4013,6 +4155,48 @@ fn new_state(
     if (v.major_version, v.minor_version) < (1, 2) {
         return Err("the X server's MIT-SHM can't take a file descriptor (needs 1.2)".into());
     }
+    // The frame copy path, decided once for the connection; each window
+    // picks RENDER or CPU again when its buffers are (re)allocated.
+    let copy_formats = if show_copy_cpu(std::env::var_os("XWLBRIDGE_SHOW_COPY").as_deref()) {
+        crate::log!("-showwindows: frame copy path: CPU (XWLBRIDGE_SHOW_COPY=cpu)");
+        None
+    } else if !v.shared_pixmaps {
+        crate::log!("-showwindows: frame copy path: CPU (MIT-SHM has no shared pixmaps)");
+        None
+    } else if v.pixmap_format != 2 {
+        crate::log!(
+            "-showwindows: frame copy path: CPU (MIT-SHM pixmap_format {})",
+            v.pixmap_format
+        );
+        None
+    } else {
+        match x.render_query_pict_formats() {
+            Ok(c) => match c.reply() {
+                Ok(rf) => match copy_formats_from(&rf) {
+                    Some(f) => {
+                        crate::log!(
+                            "-showwindows: frame copy path: RENDER (MIT-SHM shared pixmaps, a8r8g8b8/x8r8g8b8/a8)"
+                        );
+                        Some(f)
+                    }
+                    None => {
+                        crate::log!(
+                            "-showwindows: frame copy path: CPU (RENDER lacks a8r8g8b8/x8r8g8b8/a8)"
+                        );
+                        None
+                    }
+                },
+                Err(e) => {
+                    crate::log!("-showwindows: frame copy path: CPU (RENDER query failed: {e})");
+                    None
+                }
+            },
+            Err(e) => {
+                crate::log!("-showwindows: frame copy path: CPU (RENDER query failed: {e})");
+                None
+            }
+        }
+    };
     let shape = shape::available(&x)?;
     if shape {
         match shape::query_version(&x) {
@@ -4291,6 +4475,9 @@ fn new_state(
         desktop_icons: HashMap::new(),
         adopted_damage: HashMap::new(),
         paint_stats: PaintStats::default(),
+        paint_stats_on: std::env::var_os("XWLBRIDGE_PAINT_STATS").is_some_and(|v| !v.is_empty()),
+        copy_formats,
+        corner_masks: HashMap::new(),
         #[cfg(test)]
         x_errors: Vec::new(),
         commit_clock: Instant::now,
@@ -6358,6 +6545,17 @@ impl State {
             auto_empty: false,
             damage: dmg,
             pixmap: None,
+            source_picture: None,
+            opaque_told: None,
+            render_failed: false,
+            #[cfg(test)]
+            force_render: None,
+            #[cfg(test)]
+            render_fallbacks: 0,
+            #[cfg(test)]
+            render_frames: 0,
+            #[cfg(test)]
+            mask_frames: 0,
             surface,
             xdg_surface,
             viewport,
@@ -7187,6 +7385,17 @@ impl State {
                 auto_empty: kind == "tooltip" || kind == "notification",
                 damage: dmg,
                 pixmap: None,
+                source_picture: None,
+                opaque_told: None,
+                render_failed: false,
+                #[cfg(test)]
+                force_render: None,
+                #[cfg(test)]
+                render_fallbacks: 0,
+                #[cfg(test)]
+                render_frames: 0,
+                #[cfg(test)]
+                mask_frames: 0,
                 surface,
                 xdg_surface,
                 viewport,
@@ -7434,6 +7643,17 @@ impl State {
                 auto_empty,
                 damage: dmg,
                 pixmap: None,
+                source_picture: None,
+                opaque_told: None,
+                render_failed: false,
+                #[cfg(test)]
+                force_render: None,
+                #[cfg(test)]
+                render_fallbacks: 0,
+                #[cfg(test)]
+                render_frames: 0,
+                #[cfg(test)]
+                mask_frames: 0,
                 surface,
                 xdg_surface,
                 viewport,
@@ -7643,10 +7863,9 @@ impl State {
         crate::log!("-showwindows: {w:#x} went away after {} frame(s)", s.frames);
         // the window may be gone already, and its Damage with it
         super::destroy_damage(&self.x, s.damage);
-        if let Some(p) = s.pixmap {
-            let _ = self.x.free_pixmap(p);
-        }
-        if let Some(b) = s.buffers {
+        s.free_named(&self.x);
+        if let Some(mut b) = s.buffers {
+            free_copy_dst(&self.x, &mut b);
             let _ = shm::detach(&self.x, b.seg);
             for buf in &b.buffers {
                 buf.destroy();
@@ -7963,9 +8182,7 @@ impl State {
                             c.shadow_dirty = true;
                         }
                         // the window got a new pixmap
-                        if let Some(p) = s.pixmap.take() {
-                            let _ = self.x.free_pixmap(p);
-                        }
+                        s.free_named(&self.x);
                         s.dirty = true;
                         // The pixmap's new area may not be drawn yet (black
                         // for a background-None client): do not paint now.
@@ -8071,11 +8288,14 @@ impl State {
                         // `coalesce_damage`) for the one frame the release
                         // commits, and count the events held
                         s.suspended_damage = s.suspended_damage.saturating_add(1);
-                        s.damage_rects.extend(damage);
-                        frame::coalesce_damage(&mut s.damage_rects);
-                    } else {
-                        s.damage_rects = damage;
                     }
+                    // `take_damage` subtracted these from the Damage object:
+                    // they add to what an earlier notification left for a
+                    // frame not painted yet (one waiting for the compositor's
+                    // frame callback, or held). Replacing it lost those
+                    // rectangles, a stale tile until they were drawn again.
+                    s.damage_rects.extend(damage);
+                    frame::coalesce_damage(&mut s.damage_rects);
                     s.dirty = true;
                     self.paint(e.drawable);
                 } else if let Some(a) = self.adopted_damage.get_mut(&e.drawable) {
@@ -14707,6 +14927,17 @@ impl State {
                 auto_empty: false,
                 damage: 0,
                 pixmap: None,
+                source_picture: None,
+                opaque_told: None,
+                render_failed: false,
+                #[cfg(test)]
+                force_render: None,
+                #[cfg(test)]
+                render_fallbacks: 0,
+                #[cfg(test)]
+                render_frames: 0,
+                #[cfg(test)]
+                mask_frames: 0,
                 surface,
                 xdg_surface,
                 viewport: None,

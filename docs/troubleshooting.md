@@ -313,6 +313,22 @@ Try `-profile` with and without `-nodamage`.
 Note that RealVNC, by default, tests XDAMAGE for 6 seconds at startup if available and will only continue to use it if enough updates are seen and it's faster than it's own damage tracking. You can also force it with the [`CaptureMethod`](https://help.realvnc.com/hc/en-us/articles/360002251297-RealVNC-Server-Parameter-Reference) vncserver parameter.
 
 
+### Frame copy path and paint statistics
+
+`-showwindows` copies each shown window's frame with the X server (RENDER
+`Composite` into the `wl_shm` buffer) when the engine has MIT-SHM shared
+pixmaps and RENDER's `a8r8g8b8`/`x8r8g8b8`/`a8` formats. Set
+`XWLBRIDGE_SHOW_COPY=cpu` to force the older CPU copy path (useful to compare
+pixels or when an engine's RENDER is suspect); the bridge logs the chosen path
+once at start (`-showwindows: frame copy path: ...`). A window whose RENDER
+setup the X server refuses (its source picture, a slot pixmap or picture, or a
+corner mask) logs `no RENDER ...; copying on the CPU` once and keeps the CPU
+path. `XWLBRIDGE_PAINT_STATS=1` logs the frame path's counters every 120
+frames, as totals since the start (content requests and bytes, X and
+`wl_surface` damage, blocking replies, corner-mask requests, CPU-written
+bytes, paint time in ns and per frame), with the path of the frame that
+printed them; the difference of two lines is that interval's cost.
+
 ### New RealVNC versions
 
 - Confirm clipboard handling.

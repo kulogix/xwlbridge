@@ -365,7 +365,9 @@ pub(super) struct Books {
     pending_attach: HashMap<u32, u32>,
     pending_destination: HashMap<u32, (i32, i32)>,
     pending_geometry: HashMap<u32, (i32, i32, i32, i32)>,
-    pending_opaque: HashMap<u32, u32>,
+    /// set_opaque_region's region rectangles as they were at the request
+    /// (the region may be destroyed at once); None is the request's NULL.
+    pending_opaque: HashMap<u32, Option<RegionRects>>,
     /// set_input_region's region rectangles as they were at the request (the
     /// region may be destroyed at once); None is the request's NULL.
     pending_input: HashMap<u32, Option<RegionRects>>,
@@ -373,7 +375,12 @@ pub(super) struct Books {
     surface_buffer: HashMap<u32, Option<u32>>,
     surface_destination: HashMap<u32, (i32, i32)>,
     surface_geometry: HashMap<u32, (i32, i32, i32, i32)>,
-    surface_opaque: HashMap<u32, Option<u32>>,
+    /// The committed opaque region rectangles (a snapshot taken at the
+    /// request, so a region the bridge destroys right after the commit still
+    /// reads here).
+    surface_opaque: HashMap<u32, Option<RegionRects>>,
+    /// How many `wl_surface.set_opaque_region` requests each surface got.
+    pub opaque_sets: HashMap<u32, u32>,
     surface_input: HashMap<u32, Option<RegionRects>>,
     /// Each xdg_surface's wl_surface.
     xdg_surface_of: HashMap<u32, u32>,
@@ -1117,9 +1124,15 @@ impl Books {
                         out.extend(message(arg(0), 0, &0u32.to_ne_bytes()));
                     }
                 }
-                // wl_surface.set_opaque_region(region)
+                // wl_surface.set_opaque_region(region): snapshot the region,
+                // which the client may destroy before the commit (mutter
+                // keeps it across commits until the next set_opaque_region)
                 (_, Some(Kind::Surface), 4) => {
-                    self.pending_opaque.insert(id, arg(0));
+                    let region = arg(0);
+                    let rects = (region != 0)
+                        .then(|| self.regions.get(&region).cloned().unwrap_or_default());
+                    self.pending_opaque.insert(id, rects);
+                    *self.opaque_sets.entry(id).or_insert(0) += 1;
                 }
                 // wl_surface.set_input_region(region): snapshot the region,
                 // which the client may destroy before the commit
@@ -1148,9 +1161,8 @@ impl Books {
                     if let Some(geometry) = self.pending_geometry.remove(&id) {
                         self.surface_geometry.insert(id, geometry);
                     }
-                    if let Some(region) = self.pending_opaque.remove(&id) {
-                        self.surface_opaque
-                            .insert(id, (region != 0).then_some(region));
+                    if let Some(opaque) = self.pending_opaque.remove(&id) {
+                        self.surface_opaque.insert(id, opaque);
                     }
                     if let Some(input) = self.pending_input.remove(&id) {
                         self.surface_input.insert(id, input);
@@ -1171,12 +1183,7 @@ impl Books {
                     let buffer = buffer_id.and_then(|b| self.buffers.get(&b).copied());
                     let destination = self.surface_destination.get(&id).copied();
                     let geometry = self.surface_geometry.get(&id).copied();
-                    let opaque = self
-                        .surface_opaque
-                        .get(&id)
-                        .copied()
-                        .flatten()
-                        .and_then(|r| self.regions.get(&r).cloned());
+                    let opaque = self.surface_opaque.get(&id).cloned().flatten();
                     let input = self.surface_input.get(&id).cloned().flatten();
                     let commit = Commit {
                         surface: id,
@@ -12310,6 +12317,21 @@ pub(super) mod tests {
         }
     }
 
+    /// Compares two attached frames, reporting the first differing pixel
+    /// instead of dumping thousands of bytes.
+    fn assert_same_bytes(a: &[u8], b: &[u8], ctx: &str) {
+        assert_eq!(a.len(), b.len(), "{ctx}: lengths differ");
+        if let Some(i) = a.iter().zip(b).position(|(x, y)| x != y) {
+            let o = i / 4 * 4;
+            panic!(
+                "{ctx}: first diff at byte {i} (pixel {}): {:02x?} vs {:02x?}",
+                i / 4,
+                &a[o..o + 4],
+                &b[o..o + 4]
+            );
+        }
+    }
+
     /// The bytes of the buffer the last commit of `w` attached.
     fn attached_bytes(bed: &Bed, w: Window) -> Vec<u8> {
         let surface = bed.state.windows[&w].surface.id().protocol_id();
@@ -12338,14 +12360,15 @@ pub(super) mod tests {
         bed.client.poly_fill_rectangle(w, gc, &rects).unwrap();
     }
 
-    #[test]
-    fn one_damaged_rectangle_copies_and_damages_only_that_rectangle() {
+    fn one_damaged_rectangle_copies_and_damages_only_that_rectangle_body(render: bool) {
         use x11rb::protocol::xproto::CreateGCAux;
         let Some(mut bed) = Bed::new(true, []) else {
             eprintln!("skipped: no Xvfb here");
             return;
         };
         let w = shown_plain(&mut bed, 200, 150);
+        force_path(&mut bed, w, render);
+        let since = buffer_commit_count(&bed, w);
         let gc = bed.client.generate_id().unwrap();
         bed.client
             .create_gc(gc, w, &CreateGCAux::new().foreground(0x00ff00))
@@ -12369,17 +12392,26 @@ pub(super) mod tests {
             stats.damage_area,
             stats.x_damage_area
         );
+        assert_frames_on_path(&mut bed, w, render, since);
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
     #[test]
-    fn seventeen_damage_rectangles_become_one_bounding_box() {
+    fn one_damaged_rectangle_copies_and_damages_only_that_rectangle() {
+        for render in [false, true] {
+            one_damaged_rectangle_copies_and_damages_only_that_rectangle_body(render);
+        }
+    }
+
+    fn seventeen_damage_rectangles_become_one_bounding_box_body(render: bool) {
         use x11rb::protocol::xproto::CreateGCAux;
         let Some(mut bed) = Bed::new(true, []) else {
             eprintln!("skipped: no Xvfb here");
             return;
         };
         let w = shown_plain(&mut bed, 240, 200);
+        force_path(&mut bed, w, render);
+        let since = buffer_commit_count(&bed, w);
         let gc = bed.client.generate_id().unwrap();
         bed.client
             .create_gc(gc, w, &CreateGCAux::new().foreground(0xff00ff))
@@ -12421,11 +12453,18 @@ pub(super) mod tests {
             bed.state.paint_stats.image_requests, 1,
             "17 X rectangles are one bounding box"
         );
+        assert_frames_on_path(&mut bed, w, render, since);
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
     #[test]
-    fn five_hundred_damage_frames_over_two_buffers_never_leave_a_stale_tile() {
+    fn seventeen_damage_rectangles_become_one_bounding_box() {
+        for render in [false, true] {
+            seventeen_damage_rectangles_become_one_bounding_box_body(render);
+        }
+    }
+
+    fn five_hundred_damage_frames_over_two_buffers_never_leave_a_stale_tile_body(render: bool) {
         use x11rb::protocol::xproto::{CreateGCAux, ImageFormat};
         let Some(mut bed) = Bed::new(true, []) else {
             eprintln!("skipped: no Xvfb here");
@@ -12433,6 +12472,8 @@ pub(super) mod tests {
         };
         let (width, height) = (160u16, 120u16);
         let w = shown_plain(&mut bed, width, height);
+        force_path(&mut bed, w, render);
+        let since = buffer_commit_count(&bed, w);
         let gc = bed.client.generate_id().unwrap();
         bed.client
             .create_gc(gc, w, &CreateGCAux::new().foreground(0xffffff))
@@ -12479,7 +12520,1827 @@ pub(super) mod tests {
                 "frame {frame}: the attached buffer is the full reference"
             );
         }
+        assert_frames_on_path(&mut bed, w, render, since);
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// A window of `depth` (24 via CopyFromParent, or 32 with a matching
+    /// visual), shown and settled, with its buffers ready.
+    fn shown_depth(bed: &mut Bed, depth: u8, width: u16, height: u16) -> Window {
+        let id = bed.client.generate_id().unwrap();
+        let root = bed.root;
+        let (depth_arg, visual, aux_extra) = if depth == 32 {
+            let v = bed
+                .client
+                .setup()
+                .roots
+                .iter()
+                .flat_map(|r| r.allowed_depths.iter())
+                .find(|d| d.depth == 32)
+                .and_then(|d| d.visuals.first())
+                .map(|v| v.visual_id)
+                .expect("a 32-bit visual");
+            let cmap = bed.client.generate_id().unwrap();
+            bed.client
+                .create_colormap(x11rb::protocol::xproto::ColormapAlloc::NONE, cmap, root, v)
+                .unwrap()
+                .check()
+                .unwrap();
+            let bp = bed.client.generate_id().unwrap();
+            bed.client
+                .create_pixmap(32, bp, root, 1, 1)
+                .unwrap()
+                .check()
+                .unwrap();
+            (32, v, (cmap, bp))
+        } else {
+            (0, 0, (0, 0))
+        };
+        bed.client
+            .create_window(
+                depth_arg,
+                id,
+                root,
+                20,
+                20,
+                width,
+                height,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &CreateWindowAux::new()
+                    .colormap(aux_extra.0)
+                    .border_pixmap(aux_extra.1)
+                    .background_pixmap(aux_extra.1),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.client.map_window(id).unwrap();
+        bed.client.sync().unwrap();
+        redirect(bed, id);
+        bed.settle();
+        bed.painted(id);
+        bed.settle();
+        assert!(bed.state.windows[&id].buffers.is_some());
+        id
+    }
+
+    /// Forces one window onto the CPU or RENDER copy path, for its buffers
+    /// now and for every later choice (`render_choice` at a reallocation or
+    /// a content change), and zeroes its frame counters.
+    fn force_path(bed: &mut Bed, w: Window, render: bool) {
+        let s = bed.state.windows.get_mut(&w).expect("shown");
+        s.force_render = Some(render);
+        s.render_frames = 0;
+        s.mask_frames = 0;
+        let b = s.buffers.as_mut().expect("the window has buffers");
+        b.render = render;
+    }
+
+    /// How many frames of `w` took the RENDER path, and how many of those
+    /// sent a corner-mask composite.
+    fn render_counts(bed: &Bed, w: Window) -> (u64, u64) {
+        let s = &bed.state.windows[&w];
+        (s.render_frames, s.mask_frames)
+    }
+
+    /// How many commits on `w`'s surface carried a buffer (each frame
+    /// attaches one).
+    fn buffer_commit_count(bed: &Bed, w: Window) -> usize {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .books()
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.buffer.is_some())
+            .count()
+    }
+
+    /// Every frame `w` committed since `since` (its buffer commits then, right
+    /// after `force_path`) took the RENDER path when `render`, none otherwise.
+    fn assert_frames_on_path(bed: &mut Bed, w: Window, render: bool, since: usize) {
+        // the fake reads the last commit (a test may paint without a settle)
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        let frames = (buffer_commit_count(bed, w) - since) as u64;
+        assert!(frames > 0, "no frame was committed (render {render})");
+        let want = if render { frames } else { 0 };
+        assert_eq!(
+            render_counts(bed, w).0,
+            want,
+            "RENDER frames of the {frames} committed (render {render})"
+        );
+    }
+
+    fn fill_colored(bed: &Bed, w: Window, gc: u32, rects: &[(i16, i16, u16, u16)], color: u32) {
+        bed.client
+            .change_gc(
+                gc,
+                &x11rb::protocol::xproto::ChangeGCAux::new().foreground(color),
+            )
+            .unwrap();
+        fill_rects(bed, w, gc, rects);
+    }
+
+    #[test]
+    fn five_hundred_damage_frames_over_two_buffers_never_leave_a_stale_tile() {
+        for render in [false, true] {
+            five_hundred_damage_frames_over_two_buffers_never_leave_a_stale_tile_body(render);
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn both_copy_paths_produce_identical_bytes() {
+        struct Case {
+            depth: u8,
+            framed: bool,
+            size: (u16, u16),
+            scale: u32,
+        }
+        let cases = [
+            Case {
+                depth: 24,
+                framed: true,
+                size: (220, 140),
+                scale: 1,
+            },
+            Case {
+                depth: 24,
+                framed: true,
+                size: (220, 140),
+                scale: 2,
+            },
+            Case {
+                depth: 32,
+                framed: true,
+                size: (220, 140),
+                scale: 1,
+            },
+            Case {
+                depth: 32,
+                framed: true,
+                size: (220, 140),
+                scale: 2,
+            },
+            Case {
+                depth: 24,
+                framed: false,
+                size: (101, 77),
+                scale: 2,
+            },
+            Case {
+                depth: 24,
+                framed: false,
+                size: (160, 120),
+                scale: 1,
+            },
+            Case {
+                depth: 24,
+                framed: false,
+                size: (160, 120),
+                scale: 2,
+            },
+        ];
+        for c in cases {
+            let Some(mut bed) = (if c.framed {
+                framed_bed(true)
+            } else {
+                Bed::new(true, []).or_else(|| {
+                    eprintln!("skipped: no Xvfb here");
+                    None
+                })
+            }) else {
+                return;
+            };
+            set_sync_scale(&mut bed, c.scale);
+            let cpu = shown_depth(&mut bed, c.depth, c.size.0, c.size.1);
+            let render = shown_depth(&mut bed, c.depth, c.size.0, c.size.1);
+            force_path(&mut bed, cpu, false);
+            force_path(&mut bed, render, true);
+            let since = buffer_commit_count(&bed, render);
+            let gcs = [
+                bed.client.generate_id().unwrap(),
+                bed.client.generate_id().unwrap(),
+            ];
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                bed.client
+                    .create_gc(gc, w, &x11rb::protocol::xproto::CreateGCAux::new())
+                    .unwrap();
+            }
+            let (cw, ch) = {
+                let s = &bed.state.windows[&cpu];
+                (s.width, s.height)
+            };
+            // the first frame after a full drawing
+            let all = [(0, 0, cw, ch)];
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                let color = if c.depth == 32 {
+                    0xff_33_66_99
+                } else {
+                    0x0033_6699
+                };
+                fill_colored(&bed, w, gc, &all, color);
+            }
+            bed.settle();
+            assert_same_bytes(
+                &attached_bytes(&bed, cpu),
+                &attached_bytes(&bed, render),
+                &format!("first frame: depth {} framed {}", c.depth, c.framed),
+            );
+            let mut seed = 0x9e37_79b9u32;
+            for frame in 0..300u32 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let n = 1 + (seed >> 30) as usize;
+                let mut rects = Vec::with_capacity(n + 2);
+                // the bottom corner squares, seeded
+                rects.push((0, ch as i16 - 1, 1, 1));
+                rects.push((cw as i16 - 1, ch as i16 - 1, 1, 1));
+                for _ in 0..n {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    let rw = 1 + ((seed >> 8) % 20) as u16;
+                    let rh = 1 + ((seed >> 16) % 16) as u16;
+                    let x = ((seed >> 4) % u32::from(cw - rw)) as i16;
+                    let y = ((seed >> 12) % u32::from(ch - rh)) as i16;
+                    rects.push((x, y, rw, rh));
+                }
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let color = if c.depth == 32 {
+                    // every channel <= 0x7f, alpha >= 0x80: premultiplied
+                    let a = 0x80 | ((seed >> 24) & 0x7f);
+                    (a << 24) | (seed & 0x007f_7f7f)
+                } else {
+                    seed & 0x00ff_ffff
+                };
+                for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                    fill_colored(&bed, w, gc, &rects, color);
+                }
+                bed.settle();
+                assert_same_bytes(
+                    &attached_bytes(&bed, cpu),
+                    &attached_bytes(&bed, render),
+                    &format!(
+                        "frame {frame}: depth {} framed {} S {}",
+                        c.depth, c.framed, c.scale
+                    ),
+                );
+            }
+            // every one of the RENDER window's 301 frames took that path (a
+            // silent CPU fallback would compare the CPU with itself)
+            let ctx = format!("depth {} framed {} S {}", c.depth, c.framed, c.scale);
+            let committed = buffer_commit_count(&bed, render) - since;
+            assert_eq!(committed, 301, "{ctx}: the RENDER window's frames");
+            let (frames, masked) = render_counts(&bed, render);
+            assert_eq!(frames, committed as u64, "{ctx}: RENDER frames");
+            assert_eq!(render_counts(&bed, cpu), (0, 0), "{ctx}: the CPU window");
+            if c.framed {
+                assert!(masked > 0, "{ctx}: corner-mask frames");
+            } else {
+                assert_eq!(masked, 0, "{ctx}: an unframed window has no corners");
+            }
+            // At the end of each framed equality case, force a full frame on
+            // the RENDER window and verify the bytes match the incremental
+            // result.  This catches a bug both paths share.
+            if c.framed {
+                let incremental = attached_bytes(&bed, render);
+                let before = buffer_commit_count(&bed, render);
+                {
+                    let s = bed.state.windows.get_mut(&render).expect("shown");
+                    if let Some(b) = s.buffers.as_mut() {
+                        b.ready = [false; 2];
+                        b.cleared = [false; 2];
+                        b.last_slot = None;
+                        b.pending = [Vec::new(), Vec::new()];
+                    }
+                    s.damage_rects = Vec::new();
+                    s.dirty = true;
+                }
+                bed.settle();
+                // attached_bytes reads the last committed slot: the forced
+                // frame must really be a new RENDER commit
+                assert_eq!(
+                    buffer_commit_count(&bed, render),
+                    before + 1,
+                    "{ctx}: the forced full frame was committed"
+                );
+                assert_eq!(
+                    render_counts(&bed, render).0,
+                    frames + 1,
+                    "{ctx}: the forced full frame went through RENDER"
+                );
+                assert_same_bytes(
+                    &incremental,
+                    &attached_bytes(&bed, render),
+                    &format!("full frame after 300 damage frames: {ctx}"),
+                );
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// Two overlapping damage rectangles over a bottom corner, taken as two
+    /// DamageNotifys while a frame is in flight, then released.  The CPU path
+    /// used to round those corner pixels twice (`b*m*m`); RENDER's SRC
+    /// composites are idempotent.  Normalising the rectangles to disjoint
+    /// ones in `try_paint` keeps the two paths byte-identical and equal to a
+    /// forced full frame.  Mutation: remove `normalize_damage_rects` from
+    /// `try_paint`.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn overlapping_damage_rects_do_not_double_round_corners() {
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let cpu = shown_depth(&mut bed, 24, 220, 140);
+            let render = shown_depth(&mut bed, 24, 220, 140);
+            force_path(&mut bed, cpu, false);
+            force_path(&mut bed, render, true);
+            let since = buffer_commit_count(&bed, render);
+            let gcs = gcs_for(&bed, [cpu, render]);
+            bed.client.sync().unwrap();
+            bed.settle();
+            // base frame: the corner squares are painted and rounded once
+            let (cw, ch) = {
+                let s = &bed.state.windows[&cpu];
+                (s.width, s.height)
+            };
+            let all = [(0, 0, cw, ch)];
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                fill_colored(&bed, w, gc, &all, 0x0033_6699);
+            }
+            bed.settle();
+            assert_same_bytes(
+                &attached_bytes(&bed, cpu),
+                &attached_bytes(&bed, render),
+                "overlapping damage: base frame",
+            );
+            // a frame is in flight: the paints below wait for its callback
+            bed.state.windows.get_mut(&cpu).unwrap().frame_pending = true;
+            bed.state.windows.get_mut(&render).unwrap().frame_pending = true;
+            // two overlapping fills over the bottom-right corner square
+            // (r = 15, so the square is at (cw-15, ch-15))
+            let rect1 = (cw as i16 - 20, ch as i16 - 20, 20, 20);
+            let rect2 = (cw as i16 - 15, ch as i16 - 15, 15, 15);
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                fill_colored(&bed, w, gc, &[rect1], 0x0033_6699);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.turn();
+                fill_colored(&bed, w, gc, &[rect2], 0x00ff_00ff);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.turn();
+            }
+            // the callback comes: the next frame paints what is pending
+            for w in [cpu, render] {
+                let s = bed.state.windows.get_mut(&w).unwrap();
+                s.frame_pending = false;
+                s.dirty = true;
+            }
+            bed.state.paint(cpu);
+            bed.state.paint(render);
+            bed.settle();
+            assert_same_bytes(
+                &attached_bytes(&bed, cpu),
+                &attached_bytes(&bed, render),
+                &format!("overlapping damage: S {scale}"),
+            );
+            // force a full frame on the RENDER window: the incremental
+            // result must equal a clean full paint
+            let incremental = attached_bytes(&bed, render);
+            {
+                let s = bed.state.windows.get_mut(&render).expect("shown");
+                if let Some(b) = s.buffers.as_mut() {
+                    b.ready = [false; 2];
+                    b.cleared = [false; 2];
+                    b.last_slot = None;
+                    b.pending = [Vec::new(), Vec::new()];
+                }
+                s.damage_rects = Vec::new();
+                s.dirty = true;
+            }
+            bed.settle();
+            assert_same_bytes(
+                &incremental,
+                &attached_bytes(&bed, render),
+                &format!("overlapping damage: full frame after S {scale}"),
+            );
+            // the RENDER window really took that path (a silent CPU fallback
+            // would compare the CPU with itself)
+            let committed = buffer_commit_count(&bed, render) - since;
+            let (frames, masked) = render_counts(&bed, render);
+            assert_eq!(frames, committed as u64, "S {scale}: RENDER frames");
+            assert!(masked > 0, "S {scale}: corner-mask frames");
+            assert_eq!(
+                render_counts(&bed, cpu),
+                (0, 0),
+                "S {scale}: the CPU window"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// A direct retile from tiled-left to tiled-right at the same size (the
+    /// same buffer, no realloc) must clear the moved margin and damage the
+    /// whole buffer once, on both copy paths.  Mutation MA: compare/store the
+    /// size alone in the reset block; (b), (c) or (d) fails.  Mutation MB: drop
+    /// `|| b.whole_damage` at the framed damage site; (e) fails.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_retile_inside_the_same_buffer_clears_and_damages_the_whole_buffer() {
+        for scale in [1u32, 2] {
+            for pending in [false, true] {
+                retile_same_buffer_case(scale, pending);
+            }
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    fn retile_same_buffer_case(scale: u32, pending: bool) {
+        use crate::xvfb::decor::{RESIZE_MARGIN, TILE_BOTTOM, TILE_LEFT, TILE_RIGHT, TILE_TOP};
+        let Some(mut bed) = framed_bed(true) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, scale);
+        let cpu = shown_depth(&mut bed, 24, 220, 140);
+        let render = shown_depth(&mut bed, 24, 220, 140);
+        force_path(&mut bed, cpu, false);
+        force_path(&mut bed, render, true);
+        let gcs = gcs_for(&bed, [cpu, render]);
+        bed.client.sync().unwrap();
+        bed.settle();
+
+        let left = TILE_LEFT | TILE_TOP | TILE_BOTTOM;
+        let right = TILE_RIGHT | TILE_TOP | TILE_BOTTOM;
+        for w in [cpu, render] {
+            bed.state.configure_states(
+                w,
+                TopStates {
+                    tiles: left,
+                    activated: true,
+                    ..Default::default()
+                },
+                false,
+                &bed.qh,
+            );
+        }
+        bed.settle();
+        for w in [cpu, render] {
+            bed.painted(w);
+        }
+        bed.settle();
+
+        let (cw, ch) = {
+            let s = &bed.state.windows[&cpu];
+            (s.width, s.height)
+        };
+        let all = [(0, 0, cw, ch)];
+        for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+            fill_colored(&bed, w, gc, &all, 0x0033_6699);
+        }
+        bed.settle();
+        // fill the other slot: a full frame with no new damage
+        for w in [cpu, render] {
+            bed.state.windows.get_mut(&w).unwrap().dirty = true;
+        }
+        bed.settle();
+        for w in [cpu, render] {
+            let b = bed.state.windows[&w].buffers.as_ref().unwrap();
+            assert!(
+                b.ready[0] && b.ready[1],
+                "S {scale} pending {pending}: both slots hold a frame"
+            );
+        }
+
+        let dims = {
+            let b = bed.state.windows[&cpu].buffers.as_ref().unwrap();
+            (b.width, b.height)
+        };
+        let pools = bed.mutter.books().pools_made;
+
+        if pending {
+            for w in [cpu, render] {
+                let s = bed.state.windows.get_mut(&w).unwrap();
+                s.frame_pending = true;
+            }
+            let small = [(100, 60, 8, 8)];
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                fill_colored(&bed, w, gc, &small, 0x00ff_00ff);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.turn();
+                let s = &bed.state.windows[&w];
+                assert!(
+                    !s.damage_rects.is_empty(),
+                    "S {scale} pending {pending}: damage taken"
+                );
+            }
+        }
+
+        for w in [cpu, render] {
+            bed.state.configure_states(
+                w,
+                TopStates {
+                    tiles: right,
+                    activated: true,
+                    ..Default::default()
+                },
+                false,
+                &bed.qh,
+            );
+        }
+        // A direct retile keeps the X window's size, so the client need not
+        // redraw: the 100 ms RESIZE_HOLD bound ends the hold.
+        advance(100);
+
+        if pending {
+            for w in [cpu, render] {
+                let s = bed.state.windows.get_mut(&w).unwrap();
+                s.frame_pending = false;
+                s.dirty = true;
+            }
+        }
+
+        // Measure the whole-buffer damage of the first frame after the retile,
+        // one window at a time: keep the other window clean so its frame does
+        // not add to the delta.  Exactly one frame must be committed and its
+        // whole-buffer arm adds exactly width * height; (e) is asserted after
+        // (d) below, from these stored deltas.
+        let mut first_frame = [(0u64, 0u64, 0u64); 2];
+        for (idx, &w) in [cpu, render].iter().enumerate() {
+            let other = if w == cpu { render } else { cpu };
+            bed.state.windows.get_mut(&other).unwrap().dirty = false;
+            bed.state.windows.get_mut(&w).unwrap().dirty = true;
+            let bw = {
+                let b = bed.state.windows[&w].buffers.as_ref().unwrap();
+                u64::from(b.width) * u64::from(b.height)
+            };
+            let frames_before = bed.state.paint_stats.frames;
+            let before = bed.state.paint_stats.damage_area;
+            bed.state.paint(w);
+            bed.settle();
+            first_frame[idx] = (
+                bed.state.paint_stats.frames - frames_before,
+                bed.state.paint_stats.damage_area - before,
+                bw,
+            );
+            // leave the next measurement a clean other window
+            bed.state.windows.get_mut(&other).unwrap().dirty = false;
+        }
+
+        // (a) frame and buffer unchanged
+        for w in [cpu, render] {
+            let s = &bed.state.windows[&w];
+            assert_eq!(
+                s.frame,
+                crate::xvfb::decor::FrameGeom::framed(right),
+                "S {scale} pending {pending}: frame follows the tiled state"
+            );
+        }
+        let dims2 = {
+            let b = bed.state.windows[&cpu].buffers.as_ref().unwrap();
+            (b.width, b.height)
+        };
+        assert_eq!(dims, dims2, "S {scale} pending {pending}: same buffer size");
+        assert_eq!(
+            pools,
+            bed.mutter.books().pools_made,
+            "S {scale} pending {pending}: no realloc"
+        );
+
+        // (b) byte-identical
+        assert_same_bytes(
+            &attached_bytes(&bed, cpu),
+            &attached_bytes(&bed, render),
+            &format!("retile same buffer: S {scale} pending {pending}"),
+        );
+
+        // (c) the new left margin is zero in both buffers
+        let margin = RESIZE_MARGIN as usize * scale as usize;
+        for w in [cpu, render] {
+            let bytes = attached_bytes(&bed, w);
+            let b = bed.state.windows[&w].buffers.as_ref().unwrap();
+            let stride = usize::from(b.width) * 4;
+            for row in 0..usize::from(b.height) {
+                for col in 0..margin {
+                    let at = row * stride + col * 4;
+                    assert_eq!(
+                        &bytes[at..at + 4],
+                        &[0, 0, 0, 0],
+                        "S {scale} pending {pending}: left margin row {row} col {col}"
+                    );
+                }
+            }
+        }
+
+        // (d) equal to a forced full frame of the same window
+        for w in [cpu, render] {
+            let incremental = attached_bytes(&bed, w);
+            {
+                let s = bed.state.windows.get_mut(&w).expect("shown");
+                if let Some(b) = s.buffers.as_mut() {
+                    b.ready = [false; 2];
+                    b.cleared = [false; 2];
+                    b.last_slot = None;
+                    b.pending = [Vec::new(), Vec::new()];
+                }
+                s.damage_rects = Vec::new();
+                s.dirty = true;
+            }
+            bed.settle();
+            assert_same_bytes(
+                &incremental,
+                &attached_bytes(&bed, w),
+                &format!("retile same buffer: full frame S {scale} pending {pending}"),
+            );
+        }
+
+        // (e) the first frame after the retile damages exactly the whole buffer
+        for (idx, &w) in [cpu, render].iter().enumerate() {
+            let (frames, damage, bw) = first_frame[idx];
+            assert_eq!(
+                frames, 1,
+                "S {scale} pending {pending}: one frame committed for {w}"
+            );
+            assert_eq!(
+                damage, bw,
+                "S {scale} pending {pending}: wl damage {damage} != whole buffer {bw}"
+            );
+        }
+
+        // (f) paths
+        let (frames, _masked) = render_counts(&bed, render);
+        assert!(frames > 0, "S {scale} pending {pending}: RENDER frames");
+        assert_eq!(
+            render_counts(&bed, cpu),
+            (0, 0),
+            "S {scale} pending {pending}: CPU frames"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The five disjoint rectangles as the reverse thread reads them: directly
+    /// into `damage_rects` (X may report one bounding box for a fill), after
+    /// the pixels are really in the window pixmap.
+    fn five_rect_frame(bed: &mut Bed, w: Window, gc: u32) -> Vec<(i32, i32, i32, i32)> {
+        let rects = [
+            (4, 4, 7, 5),
+            (40, 8, 9, 6),
+            (12, 40, 5, 11),
+            (60, 50, 13, 7),
+            (90, 70, 6, 9),
+        ];
+        let xrects: Vec<(i16, i16, u16, u16)> = rects
+            .iter()
+            .map(|&(x, y, w, h)| (x as i16, y as i16, w as u16, h as u16))
+            .collect();
+        fill_colored(bed, w, gc, &xrects, 0x00ff_00ff);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        let damage: Vec<(i32, i32, i32, i32)> = rects.to_vec();
+        let s = bed.state.windows.get_mut(&w).unwrap();
+        s.damage_rects = damage.clone();
+        s.dirty = true;
+        damage
+    }
+
+    #[test]
+    fn five_damage_rectangles_are_one_reply_on_render_and_five_on_the_cpu() {
+        for render in [false, true] {
+            let Some(mut bed) = Bed::new(true, []) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            let w = shown_plain(&mut bed, 160, 120);
+            force_path(&mut bed, w, render);
+            let gc = bed.client.generate_id().unwrap();
+            bed.client
+                .create_gc(gc, w, &x11rb::protocol::xproto::CreateGCAux::new())
+                .unwrap();
+            bed.client.sync().unwrap();
+            bed.settle();
+            warm_both(&mut bed, w);
+            bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+            let damage = five_rect_frame(&mut bed, w, gc);
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.damage_rects = damage;
+            s.dirty = true;
+            bed.state.paint(w);
+            let stats = bed.state.paint_stats;
+            assert_eq!(stats.image_requests, 5, "five content rectangles, {render}");
+            if render {
+                assert_eq!(stats.sync_replies, 1, "one RENDER round trip");
+                assert_eq!(stats.cpu_bytes, 0, "no bridge writes on RENDER");
+            } else {
+                assert_eq!(stats.sync_replies, 5, "one GetImage reply per rectangle");
+                assert!(stats.cpu_bytes > 0, "the CPU moved the rows");
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    fn last_opaque(bed: &Bed, w: Window) -> Option<Vec<(i32, i32, i32, i32)>> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        buffer_commit(bed, surface).opaque
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_framed_depth_24_window_declares_its_opaque_content() {
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let w = shown_framed(&mut bed);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            let f = s.frame;
+            let (lw, lh) = (
+                i32::from(s.width) / scale as i32,
+                i32::from(s.height) / scale as i32,
+            );
+            let cr = 15;
+            // the content's logical origin: the left margin, and the top
+            // margin plus the header above it
+            let (x0, y0) = (f.left, f.top + f.header);
+            let want = vec![
+                (x0, y0, lw, lh - cr),
+                (x0 + cr, y0 + lh - cr, lw - 2 * cr, cr),
+            ];
+            assert_eq!(last_opaque(&bed, w), Some(want.clone()), "S = {scale}");
+            // mutter keeps the region across commits: it is sent once, and
+            // every later damage frame's commit still has it
+            let c0 = opaque_sets(&bed, w);
+            assert!(c0 >= 1, "S = {scale}: set at the first frame");
+            for k in 0..3 {
+                let before = buffer_commit_count(&bed, w);
+                bed.damaged(w);
+                bed.settle();
+                assert!(
+                    buffer_commit_count(&bed, w) > before,
+                    "damage frame {k} committed"
+                );
+                assert_eq!(
+                    last_opaque(&bed, w),
+                    Some(want.clone()),
+                    "damage frame {k}, S = {scale}"
+                );
+                assert_eq!(
+                    opaque_sets(&bed, w),
+                    c0,
+                    "damage frame {k}, S = {scale}: sent only on change"
+                );
+            }
+            // tiled left: the left corners are square, only the right corner
+            // square is cut away
+            bed.state.configure_states(
+                w,
+                TopStates {
+                    maximized: false,
+                    fullscreen: false,
+                    tiles: crate::xvfb::decor::TILE_LEFT,
+                    activated: true,
+                    resizing: false,
+                    suspended: false,
+                },
+                false,
+                &bed.qh,
+            );
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            let f = s.frame;
+            let (lw, lh) = (
+                i32::from(s.width) / scale as i32,
+                i32::from(s.height) / scale as i32,
+            );
+            let (x0, y0) = (f.left, f.top + f.header);
+            let want = vec![(x0, y0, lw, lh - cr), (x0, y0 + lh - cr, lw - cr, cr)];
+            assert_eq!(last_opaque(&bed, w), Some(want), "tiled left, S = {scale}");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn no_opaque_region_for_depth_32_shape_or_xrgb() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w32 = shown_depth(&mut bed, 32, 200, 120);
+        assert_eq!(last_opaque(&bed, w32), None, "depth 32 keeps its alpha");
+        // an unframed, unpadded depth-24 window is XRGB8888: no opaque region
+        let Some(mut plain_bed) = Bed::new(true, []) else {
+            return;
+        };
+        let plain = shown_plain(&mut plain_bed, 160, 120);
+        assert_eq!(
+            last_opaque(&plain_bed, plain),
+            None,
+            "XRGB8888 has no alpha"
+        );
+
+        // shaped: None, and back to Some once the shape covers the window
+        let w = shown_framed(&mut bed);
+        bed.settle();
+        assert!(last_opaque(&bed, w).is_some());
+        let c0 = opaque_sets(&bed, w);
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
+        bed.client
+            .shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                w,
+                0,
+                0,
+                &[Rectangle {
+                    x: 3,
+                    y: 3,
+                    width: 40,
+                    height: 30,
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(last_opaque(&bed, w), None, "a shaped window has none");
+        assert_eq!(opaque_sets(&bed, w), c0 + 1, "one set_opaque_region(NULL)");
+        let (cw, ch) = {
+            let s = &bed.state.windows[&w];
+            (s.width as u16, s.height as u16)
+        };
+        bed.client
+            .shape_rectangles(
+                SO::SET,
+                SK::BOUNDING,
+                ClipOrdering::UNSORTED,
+                w,
+                0,
+                0,
+                &[Rectangle {
+                    x: 0,
+                    y: 0,
+                    width: cw,
+                    height: ch,
+                }],
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            last_opaque(&bed, w).is_some(),
+            "its content is opaque again"
+        );
+        assert_eq!(opaque_sets(&bed, w), c0 + 2, "one more set");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn without_shared_pixmaps_the_cpu_path_is_used_and_replies_per_rectangle() {
+        use x11rb::protocol::xproto::ImageFormat;
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        // what new_state keeps when the server reports no shared pixmaps
+        bed.state.copy_formats = None;
+        let w = shown_plain(&mut bed, 160, 120);
+        assert!(
+            !bed.state.windows[&w].buffers.as_ref().unwrap().render,
+            "no shared pixmaps: CPU for this window"
+        );
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &x11rb::protocol::xproto::CreateGCAux::new())
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.settle();
+        warm_both(&mut bed, w);
+        bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+        let damage = five_rect_frame(&mut bed, w, gc);
+        let s = bed.state.windows.get_mut(&w).unwrap();
+        s.damage_rects = damage;
+        s.dirty = true;
+        bed.state.paint(w);
+        let stats = bed.state.paint_stats;
+        assert_eq!(stats.sync_replies, 5, "one reply per GetImage");
+        assert_eq!(stats.image_requests, 5);
+        bed.settle();
+        let reference = bed
+            .client
+            .get_image(ImageFormat::Z_PIXMAP, w, 0, 0, 160, 120, !0)
+            .unwrap()
+            .reply()
+            .unwrap()
+            .data;
+        assert_same_bytes(
+            &attached_bytes(&bed, w),
+            &reference,
+            "the CPU fallback frame",
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    fn resource_counts(bed: &Bed) -> (u32, u32) {
+        use x11rb::protocol::res;
+        res::query_version(&bed.state.x, 1, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let atom = |name: &[u8]| {
+            bed.state
+                .x
+                .intern_atom(false, name)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .atom
+        };
+        let (pixmap, picture) = (atom(b"PIXMAP"), atom(b"PICTURE"));
+        let r = res::query_client_resources(&bed.state.x, bed.state.x.setup().resource_id_base)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let count = |a| {
+            r.types
+                .iter()
+                .find(|t| t.resource_type == a)
+                .map_or(0, |t| t.count)
+        };
+        (count(pixmap), count(picture))
+    }
+
+    #[test]
+    fn resizes_hide_show_and_destroy_return_the_pixmap_and_picture_counts() {
+        for framed in [false, true] {
+            resizes_hide_show_and_destroy_body(framed);
+        }
+    }
+
+    /// 50 resizes past the headroom, hide/show and destroy of one RENDER
+    /// window (framed: with its corner masks): its slot pixmaps and pictures
+    /// and its source picture exist while it is shown, and every one is
+    /// freed again; no X error.
+    fn resizes_hide_show_and_destroy_body(framed: bool) {
+        use x11rb::protocol::xproto::{CreateGCAux, ImageFormat};
+        let Some(mut bed) = (if framed {
+            framed_bed(true)
+        } else {
+            Bed::new(true, []).or_else(|| {
+                eprintln!("skipped: no Xvfb here");
+                None
+            })
+        }) else {
+            return;
+        };
+        if render_formats(&bed).is_none() {
+            return;
+        }
+        let show = |bed: &mut Bed| {
+            if framed {
+                shown_framed(bed)
+            } else {
+                shown_plain(bed, 160, 120)
+            }
+        };
+        if framed {
+            // the corner masks are kept per radius for the connection: a
+            // first framed window of the same radius makes them
+            let first = show(&mut bed);
+            assert!(bed.state.corner_masks.contains_key(&15), "masks of r 15");
+            bed.client.unmap_window(first).unwrap();
+            bed.settle();
+            assert!(!bed.state.windows.contains_key(&first), "hidden");
+        }
+        let base = resource_counts(&bed);
+        let above = |bed: &Bed, what: &str| {
+            let now = resource_counts(bed);
+            assert!(
+                now.0 > base.0 && now.1 > base.1,
+                "{what} (framed {framed}): the slot pixmaps, their pictures and the source \
+                 picture exist: {now:?} vs {base:?} before the window"
+            );
+        };
+        let w = show(&mut bed);
+        bed.settle();
+        assert!(
+            render_counts(&bed, w).0 > 0,
+            "framed {framed}: shown through RENDER"
+        );
+        above(&bed, "shown");
+        for k in 0..50u32 {
+            let (width, height) = if k % 2 == 0 { (420, 320) } else { (40, 30) };
+            bed.resize(w, width, height);
+            bed.settle();
+        }
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "hidden");
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "shown again");
+        // a resize then a frame really shows the new content
+        bed.resize(w, 120, 90);
+        bed.settle();
+        let gc = bed.client.generate_id().unwrap();
+        bed.client.create_gc(gc, w, &CreateGCAux::new()).unwrap();
+        fill_colored(&bed, w, gc, &[(0, 0, 120, 90)], 0x0012_3456);
+        bed.settle();
+        above(&bed, "shown again and resized");
+        if framed {
+            // the content's centre (its corners are rounded)
+            let s = &bed.state.windows[&w];
+            assert_eq!((s.width, s.height), (120, 90));
+            let (ox, oy) = bed.state.frame_x(s.frame).content_origin();
+            let stride = usize::from(buffer_size(&bed, w).0) * 4;
+            let px = (oy as usize + 45) * stride + (ox as usize + 60) * 4;
+            assert_eq!(
+                &attached_bytes(&bed, w)[px..px + 4],
+                &[0x56, 0x34, 0x12, 0xff],
+                "the frame after the last resize"
+            );
+        } else {
+            let reference = bed
+                .client
+                .get_image(ImageFormat::Z_PIXMAP, w, 0, 0, 120, 90, !0)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .data;
+            assert_same_bytes(
+                &attached_bytes(&bed, w),
+                &reference,
+                "the frame after the last resize",
+            );
+        }
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            resource_counts(&bed),
+            base,
+            "framed {framed}: PIXMAP/PICTURE counts are back after the hide"
+        );
+        // shown again, then destroyed while shown
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            bed.state.windows.contains_key(&w),
+            "shown before the destroy"
+        );
+        above(&bed, "shown before the destroy");
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "destroyed");
+        assert_eq!(
+            resource_counts(&bed),
+            base,
+            "framed {framed}: PIXMAP/PICTURE counts are back after the destroy"
+        );
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn content_below_twice_the_corner_radius_keeps_the_cpu_path() {
+        let Some(mut bed) = framed_bed(true) else {
+            eprintln!("skipped: no cairo/pango or Xvfb here");
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_depth(&mut bed, 24, 20, 20);
+        assert!(
+            !bed.state.windows[&w].buffers.as_ref().unwrap().render,
+            "20 x 20 content is below 2r = 30"
+        );
+        // growing past 2r at the next (re)allocation switches it to RENDER
+        bed.resize(w, 100, 100);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].buffers.as_ref().unwrap().render,
+            "100 x 100 content uses RENDER"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn show_copy_parsing_only_cpu_forces_the_cpu_path() {
+        use std::ffi::OsStr;
+        assert!(super::super::show_copy_cpu(Some(OsStr::new("cpu"))));
+        assert!(!super::super::show_copy_cpu(None));
+        assert!(!super::super::show_copy_cpu(Some(OsStr::new("render"))));
+        assert!(!super::super::show_copy_cpu(Some(OsStr::new("CPU"))));
+    }
+
+    /// One GC per window, for `fill_colored`.
+    fn gcs_for(bed: &Bed, windows: [Window; 2]) -> [u32; 2] {
+        windows.map(|w| {
+            let gc = bed.client.generate_id().unwrap();
+            bed.client
+                .create_gc(gc, w, &x11rb::protocol::xproto::CreateGCAux::new())
+                .unwrap();
+            gc
+        })
+    }
+
+    /// The size of `w`'s content buffers (X pixels).
+    fn buffer_size(bed: &Bed, w: Window) -> (u16, u16) {
+        let b = bed.state.windows[&w].buffers.as_ref().expect("buffers");
+        (b.width, b.height)
+    }
+
+    /// The RENDER formats the testbed's Xvfb gives, or None (logged): no
+    /// MIT-SHM shared pixmaps or no RENDER formats there.
+    fn render_formats(bed: &Bed) -> Option<crate::xvfb::reverse::CopyFormats> {
+        let f = bed.state.copy_formats;
+        if f.is_none() {
+            eprintln!("skipped: this Xvfb has no RENDER copy path (shared pixmaps, formats)");
+        }
+        f
+    }
+
+    /// Two damage notifications that come while a frame is in flight (its
+    /// frame callback not done yet) are both in the next frame, on both
+    /// paths: the second adds to the window's damage. It replaced it, so the
+    /// first rectangle (already taken from the Damage object) was never
+    /// copied: a stale tile until it was drawn again (found by
+    /// run_render_copy.sh's frozen probes, whose RENDER and CPU shots differed
+    /// where the two paths had lost different tiles).
+    #[test]
+    fn damage_that_comes_while_a_frame_is_in_flight_is_all_painted() {
+        use x11rb::protocol::xproto::ImageFormat;
+        for render in [false, true] {
+            let Some(mut bed) = Bed::new(true, []) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            let w = shown_plain(&mut bed, 160, 120);
+            force_path(&mut bed, w, render);
+            let [gc, _] = gcs_for(&bed, [w, w]);
+            bed.client.sync().unwrap();
+            bed.settle();
+            warm_both(&mut bed, w);
+            assert!(
+                !bed.state.windows[&w].frame_pending,
+                "no frame in flight yet"
+            );
+            // a frame is in flight: the paints below wait for its callback
+            bed.state.windows.get_mut(&w).unwrap().frame_pending = true;
+            for (rect, color) in [
+                ((10, 10, 20, 20), 0x00ff_0000),
+                ((100, 60, 30, 20), 0x0000_ff00),
+            ] {
+                fill_colored(&bed, w, gc, &[rect], color);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                // the DamageNotify is worked (and taken from the Damage object)
+                bed.turn();
+            }
+            let commits = buffer_commit_count(&bed, w);
+            // the callback comes: the next frame paints what is pending
+            {
+                let s = bed.state.windows.get_mut(&w).unwrap();
+                s.frame_pending = false;
+                s.dirty = true;
+            }
+            bed.state.paint(w);
+            bed.settle();
+            assert_eq!(
+                buffer_commit_count(&bed, w),
+                commits + 1,
+                "render {render}: one frame"
+            );
+            let reference = bed
+                .client
+                .get_image(ImageFormat::Z_PIXMAP, w, 0, 0, 160, 120, !0)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .data;
+            assert_same_bytes(
+                &attached_bytes(&bed, w),
+                &reference,
+                &format!("render {render}: both damaged rectangles are in the frame"),
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// A window that redraws all of itself every frame is copied once per
+    /// frame on both paths: the previous frame's damage that this frame's
+    /// contains is not composited (RENDER) or copied between the slots (CPU)
+    /// first, only to be overwritten. Same bytes as the X window.
+    #[test]
+    fn a_whole_window_redraw_is_copied_once_per_frame() {
+        use x11rb::protocol::xproto::ImageFormat;
+        for render in [false, true] {
+            let Some(mut bed) = Bed::new(true, []) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            let (width, height) = (160u16, 120u16);
+            let w = shown_plain(&mut bed, width, height);
+            force_path(&mut bed, w, render);
+            let [gc, _] = gcs_for(&bed, [w, w]);
+            bed.client.sync().unwrap();
+            bed.settle();
+            warm_both(&mut bed, w);
+            let whole = u64::from(width) * u64::from(height) * 4;
+            for (k, color) in [0x0011_2233u32, 0x0044_5566, 0x0077_8899]
+                .into_iter()
+                .enumerate()
+            {
+                bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+                fill_colored(&bed, w, gc, &[(0, 0, width, height)], color);
+                bed.settle();
+                let p = bed.state.paint_stats;
+                let ctx = format!("render {render}, frame {k}: {p:?}");
+                assert_eq!(p.frames, 1, "{ctx}");
+                assert_eq!(p.image_requests, 1, "{ctx}: one content copy");
+                assert_eq!(p.image_bytes, whole, "{ctx}");
+                if render {
+                    assert_eq!(p.cpu_bytes, 0, "{ctx}");
+                } else {
+                    // the rows moved to the stride, no slot-to-slot copy
+                    assert_eq!(p.cpu_bytes, whole, "{ctx}");
+                }
+                let reference = bed
+                    .client
+                    .get_image(ImageFormat::Z_PIXMAP, w, 0, 0, width, height, !0)
+                    .unwrap()
+                    .reply()
+                    .unwrap()
+                    .data;
+                assert_same_bytes(&attached_bytes(&bed, w), &reference, &ctx);
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// S0: a window whose RENDER setup failed keeps the CPU path: the next
+    /// reallocations neither try RENDER again nor log and wait for it again.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_failed_render_setup_is_not_retried_at_the_next_resizes() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let Some(f) = render_formats(&bed) else {
+            return;
+        };
+        // a framed window's slots are ARGB8888: the A8 format as their
+        // picture format cannot be made on a depth-32 pixmap (BadMatch at
+        // ensure_copy_dst); its depth-24 source picture is fine
+        bed.state.copy_formats = Some(crate::xvfb::reverse::CopyFormats { argb: f.a8, ..f });
+        let w = shown_depth(&mut bed, 24, 220, 140);
+        {
+            let s = &bed.state.windows[&w];
+            assert!(s.render_failed, "the slot destination failed");
+            assert_eq!(s.render_fallbacks, 1, "the first frame's failed setup");
+        }
+        for (width, height) in [(240u16, 160u16), (260, 180)] {
+            bed.resize(w, width.into(), height.into());
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            let b = s.buffers.as_ref().unwrap();
+            assert_eq!(
+                b.content,
+                ((width, height), s.frame),
+                "reallocated for the new size"
+            );
+            assert!(!b.render, "{width}x{height}: still the CPU path");
+        }
+        let s = &bed.state.windows[&w];
+        assert_eq!(
+            s.render_fallbacks, 1,
+            "one failed RENDER setup, not one more per reallocation"
+        );
+        assert_eq!(s.render_frames, 0);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S2 (Fix 1 a): at S = 2, 102 and 101 X px share one buffer; the
+    /// content change inside it clears the slots on both paths, so no column
+    /// of the old content stays in the padding (nor a row after 78 -> 77).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_narrower_content_in_the_same_buffer_leaves_no_stale_column() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        if render_formats(&bed).is_none() {
+            return;
+        }
+        set_sync_scale(&mut bed, 2);
+        let cpu = shown_depth(&mut bed, 32, 102, 78);
+        let render = shown_depth(&mut bed, 32, 102, 78);
+        force_path(&mut bed, cpu, false);
+        force_path(&mut bed, render, true);
+        let gcs = gcs_for(&bed, [cpu, render]);
+        let draw = |bed: &mut Bed, size: (u16, u16), color: u32| {
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                fill_colored(bed, w, gc, &[(0, 0, size.0, size.1)], color);
+            }
+            bed.settle();
+        };
+        draw(&mut bed, (102, 78), 0xff33_6699);
+        let at = buffer_size(&bed, render);
+        let stride = usize::from(at.0) * 4;
+        for (size, colors) in [
+            ((101u16, 78u16), [0xff99_6633u32, 0x8040_2010]),
+            ((101, 77), [0xff10_2030, 0xc030_2010]),
+        ] {
+            for w in [cpu, render] {
+                bed.resize(w, size.0.into(), size.1.into());
+            }
+            bed.settle();
+            let before = render_counts(&bed, render).0;
+            // two frames, one in each slot: each attached frame is checked
+            for (k, color) in colors.into_iter().enumerate() {
+                draw(&mut bed, size, color);
+                let ctx = format!(
+                    "{}x{} in a {}x{} buffer, frame {k}",
+                    size.0, size.1, at.0, at.1
+                );
+                assert_eq!(buffer_size(&bed, render), at, "{ctx}: the same buffer");
+                assert_eq!(buffer_size(&bed, cpu), at, "{ctx}: the same buffer");
+                let (a, b) = (attached_bytes(&bed, cpu), attached_bytes(&bed, render));
+                assert_same_bytes(&a, &b, &ctx);
+                for (y, row) in b.chunks(stride).enumerate() {
+                    assert_eq!(
+                        &row[4 * 101..4 * 102],
+                        &[0u8; 4],
+                        "{ctx}: row {y}, column 101 (the padding)"
+                    );
+                }
+                if size.1 == 77 {
+                    assert!(
+                        b[77 * stride..78 * stride].iter().all(|&v| v == 0),
+                        "{ctx}: row 77 (the padding) is clear"
+                    );
+                }
+            }
+            let ctx = format!("{}x{}", size.0, size.1);
+            assert!(
+                render_counts(&bed, render).0 >= before + 2,
+                "{ctx}: the RENDER window's frames went through RENDER"
+            );
+            assert_eq!(render_counts(&bed, cpu).0, 0, "{ctx}: the CPU window");
+        }
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S2 (Fix 1 b): a framed depth-24 window at S = 2 going from 220x140 to
+    /// 219x139 keeps its buffer; the X-pixel column right of the new content
+    /// and the row below it (the margins) are clear on both paths.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_smaller_framed_content_in_the_same_buffer_leaves_clear_margins() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        if render_formats(&bed).is_none() {
+            return;
+        }
+        set_sync_scale(&mut bed, 2);
+        let cpu = shown_depth(&mut bed, 24, 220, 140);
+        let render = shown_depth(&mut bed, 24, 220, 140);
+        force_path(&mut bed, cpu, false);
+        force_path(&mut bed, render, true);
+        let gcs = gcs_for(&bed, [cpu, render]);
+        let draw = |bed: &mut Bed, size: (u16, u16), color: u32| {
+            for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+                fill_colored(bed, w, gc, &[(0, 0, size.0, size.1)], color);
+            }
+            bed.settle();
+        };
+        draw(&mut bed, (220, 140), 0x0033_6699);
+        let at = buffer_size(&bed, render);
+        for w in [cpu, render] {
+            bed.resize(w, 219, 139);
+        }
+        bed.settle();
+        let before = render_counts(&bed, render).0;
+        // two frames, one in each slot: each attached frame is checked
+        for (k, color) in [0x0099_6633u32, 0x0010_2030].into_iter().enumerate() {
+            draw(&mut bed, (219, 139), color);
+            let ctx = format!("framed 219x139 at S = 2, frame {k}");
+            assert_eq!(buffer_size(&bed, render), at, "{ctx}: the 220x140 buffer");
+            assert_eq!(buffer_size(&bed, cpu), at, "{ctx}: the 220x140 buffer");
+            let (a, b) = (attached_bytes(&bed, cpu), attached_bytes(&bed, render));
+            assert_same_bytes(&a, &b, &ctx);
+            let s = &bed.state.windows[&render];
+            assert_eq!((s.width, s.height), (219, 139));
+            let (ox, oy) = bed.state.frame_x(s.frame).content_origin();
+            let (ox, oy) = (ox as usize, oy as usize);
+            let stride = usize::from(at.0) * 4;
+            assert!(ox + 219 < usize::from(at.0) && oy + 139 < usize::from(at.1));
+            for y in oy..oy + 139 {
+                let px = y * stride + (ox + 219) * 4;
+                assert_eq!(
+                    &b[px..px + 4],
+                    &[0u8; 4],
+                    "{ctx}: row {y}, the column right of the content"
+                );
+            }
+            let row = (oy + 139) * stride;
+            assert!(
+                b[row + ox * 4..row + (ox + 220) * 4]
+                    .iter()
+                    .all(|&v| v == 0),
+                "{ctx}: the row below the content is clear"
+            );
+        }
+        assert!(render_counts(&bed, render).0 >= before + 2, "RENDER frames");
+        assert_eq!(render_counts(&bed, cpu).0, 0, "the CPU window");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// How many `set_opaque_region` requests `w`'s surface got.
+    fn opaque_sets(bed: &Bed, w: Window) -> u32 {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .books()
+            .opaque_sets
+            .get(&surface)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// S3 (Fix 2 c): maximised, a framed depth-24 window's buffer is
+    /// XRGB8888 and its opaque region is cleared (one NULL); restored, it
+    /// gets the framed region back (one more set).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximised_xrgb_window_clears_its_opaque_region_and_gets_it_back() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        bed.settle();
+        let framed = last_opaque(&bed, w);
+        assert!(framed.is_some(), "the framed window declares its content");
+        let (content, header) = {
+            let s = &bed.state.windows[&w];
+            ((s.width, s.height), s.frame.header)
+        };
+        let c0 = opaque_sets(&bed, w);
+        let configure = |bed: &mut Bed, size: (i32, i32), maximized: bool| {
+            let states = TopStates {
+                maximized,
+                activated: true,
+                ..TopStates::default()
+            };
+            let c = Configured {
+                window: w,
+                size,
+                states,
+                before: false,
+                asks: true,
+            };
+            bed.state.configure_size(&c, true);
+            bed.state.configure_states(w, states, false, &bed.qh);
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+        };
+        configure(&mut bed, (1280, 688), true);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let last = buffer_commit(&bed, surface);
+        assert_eq!(last.buffer, Some((1280, 688)), "the maximised content");
+        assert_eq!(
+            bed.state.windows[&w].buffers.as_ref().unwrap().format,
+            wayland_client::protocol::wl_shm::Format::Xrgb8888
+        );
+        assert_eq!(last.opaque, None, "an XRGB8888 buffer declares none");
+        assert_eq!(opaque_sets(&bed, w), c0 + 1, "one set_opaque_region(NULL)");
+        // a framed window's configure size is its window geometry: the
+        // header and the content (S = 1)
+        configure(
+            &mut bed,
+            (i32::from(content.0), i32::from(content.1) + header),
+            false,
+        );
+        let s = &bed.state.windows[&w];
+        assert_eq!((s.width, s.height), content, "restored to its own size");
+        assert_eq!(last_opaque(&bed, w), framed, "the framed region again");
+        assert_eq!(opaque_sets(&bed, w), c0 + 2, "one more set");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S4 (Fix 4 a): a corner mask the server refuses (the depth-32 ARGB
+    /// format on a depth-8 pixmap: BadMatch) is an error, nothing is cached,
+    /// and none of its requests' errors reaches the event queue.
+    #[test]
+    fn a_refused_corner_mask_is_an_error_and_not_cached() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let Some(f) = render_formats(&bed) else {
+            return;
+        };
+        let root = bed.state.root;
+        let made = super::super::frame::ensure_corner_mask(
+            &mut bed.state.corner_masks,
+            &bed.state.x,
+            root,
+            15,
+            f.argb,
+        );
+        assert!(made.is_err(), "a wrong A8 format must fail: {made:?}");
+        assert!(bed.state.corner_masks.is_empty(), "nothing cached");
+        bed.settle();
+        assert_eq!(bed.state.x_errors, Vec::<String>::new(), "no stray X error");
+        // the right format is made and cached (the failure was the format)
+        let made = super::super::frame::ensure_corner_mask(
+            &mut bed.state.corner_masks,
+            &bed.state.x,
+            root,
+            15,
+            f.a8,
+        );
+        assert!(made.is_ok(), "{made:?}");
+        assert!(bed.state.corner_masks.contains_key(&15));
+        bed.settle();
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    /// S4: a slot pixmap the server refuses (a segment it never attached) is
+    /// the error `ensure_copy_dst` returns (not the picture's that follows
+    /// from it), and neither error reaches the event queue.
+    #[test]
+    fn a_refused_slot_pixmap_is_the_error_returned_and_leaves_no_x_error() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let Some(f) = render_formats(&bed) else {
+            return;
+        };
+        // on the CPU path: no slot destination exists yet
+        bed.state.copy_formats = None;
+        let w = shown_plain(&mut bed, 160, 120);
+        let root = bed.state.root;
+        let x = &bed.state.x;
+        let b = bed
+            .state
+            .windows
+            .get_mut(&w)
+            .and_then(|s| s.buffers.as_mut())
+            .unwrap();
+        let seg = b.seg;
+        b.seg = x.generate_id().unwrap();
+        let made = super::super::frame::ensure_copy_dst(x, root, b, 0, f);
+        b.seg = seg;
+        assert!(b.copy_dst[0].is_none(), "nothing kept");
+        let e = format!("{:?}", made.expect_err("an unknown segment must fail"));
+        assert!(
+            e.contains("ShmBadSeg"),
+            "the pixmap's error is the cause: {e}"
+        );
+        bed.settle();
+        assert_eq!(bed.state.x_errors, Vec::<String>::new(), "no stray X error");
+    }
+
+    /// S4 (Fix 4 b): a framed RENDER window whose corner mask fails falls
+    /// back to the CPU in that frame (and stays there), byte for byte the CPU
+    /// window's, with no X error.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_failed_corner_mask_frame_is_painted_on_the_cpu() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let Some(f) = render_formats(&bed) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        // shown on the CPU, so no mask of this radius is cached yet
+        bed.state.copy_formats = None;
+        let cpu = shown_depth(&mut bed, 24, 220, 140);
+        let render = shown_depth(&mut bed, 24, 220, 140);
+        assert!(bed.state.corner_masks.is_empty());
+        bed.state.copy_formats = Some(crate::xvfb::reverse::CopyFormats { a8: f.argb, ..f });
+        force_path(&mut bed, cpu, false);
+        force_path(&mut bed, render, true);
+        let gcs = gcs_for(&bed, [cpu, render]);
+        for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
+            fill_colored(&bed, w, gc, &[(0, 0, 220, 140)], 0x0033_6699);
+        }
+        bed.settle();
+        let s = &bed.state.windows[&render];
+        assert_eq!(s.render_frames, 0, "the frame took the CPU path");
+        assert!(s.render_failed, "and the window stays there");
+        assert!(!s.buffers.as_ref().unwrap().render);
+        assert!(bed.state.corner_masks.is_empty(), "no mask cached");
+        assert_same_bytes(
+            &attached_bytes(&bed, cpu),
+            &attached_bytes(&bed, render),
+            "the CPU fallback frame",
+        );
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S5 (Fix 5): a RENDER window's first frame after a resize waits for
+    /// three replies (GetGeometry at the naming, the new slot's destination
+    /// check, the frame's sync), not five.
+    #[test]
+    fn a_resized_render_window_waits_for_three_replies() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        if render_formats(&bed).is_none() {
+            return;
+        }
+        let w = shown_plain(&mut bed, 160, 120);
+        force_path(&mut bed, w, true);
+        bed.damaged(w);
+        bed.settle();
+        assert!(bed.state.windows[&w].source_picture.is_some());
+        let [gc, _] = gcs_for(&bed, [w, w]);
+        bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+        bed.resize(w, 200, 150);
+        bed.settle();
+        fill_colored(&bed, w, gc, &[(0, 0, 200, 150)], 0x0012_3456);
+        bed.settle();
+        let p = bed.state.paint_stats;
+        assert_eq!(p.frames, 1, "one frame after the resize: {p:?}");
+        assert_eq!(buffer_size(&bed, w), (200, 150), "reallocated");
+        assert!(
+            p.sync_replies <= 3,
+            "GetGeometry, the destination check and the sync: {p:?}"
+        );
+        assert_eq!(render_counts(&bed, w).0, 2, "both frames through RENDER");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S5 (Fix 5): a CPU window's naming is one reply and makes no RENDER
+    /// picture.
+    #[test]
+    fn a_cpu_window_names_its_pixmap_with_one_reply_and_no_picture() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let Some(f) = render_formats(&bed) else {
+            return;
+        };
+        // shown on the CPU from its first frame (no RENDER resource yet),
+        // then kept there with RENDER available
+        bed.state.copy_formats = None;
+        let w = shown_plain(&mut bed, 160, 120);
+        bed.state.copy_formats = Some(f);
+        force_path(&mut bed, w, false);
+        bed.damaged(w);
+        bed.settle();
+        let [gc, _] = gcs_for(&bed, [w, w]);
+        bed.client.sync().unwrap();
+        let counts = resource_counts(&bed);
+        bed.state.paint_stats = crate::xvfb::reverse::PaintStats::default();
+        bed.resize(w, 200, 150);
+        bed.settle();
+        fill_colored(&bed, w, gc, &[(0, 0, 200, 150)], 0x0012_3456);
+        bed.settle();
+        let p = bed.state.paint_stats;
+        assert_eq!(p.frames, 1, "one frame after the resize: {p:?}");
+        assert!(bed.state.windows[&w].source_picture.is_none());
+        assert_eq!(
+            p.sync_replies,
+            1 + p.image_requests,
+            "the naming's one check plus one reply per GetImage: {p:?}"
+        );
+        assert_eq!(
+            resource_counts(&bed).1,
+            counts.1,
+            "no RENDER picture for a CPU window's pixmap"
+        );
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S5 (Fix 5): a framed window too small for RENDER at S = 2 (40 px <
+    /// 2r = 60) becomes RENDER at S = 1 (2r = 30) without a rename (a scale
+    /// change keeps the X size): its source picture is made lazily on that
+    /// first RENDER frame.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_that_becomes_render_at_a_scale_change_gets_its_picture_lazily() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        if render_formats(&bed).is_none() {
+            return;
+        }
+        set_sync_scale(&mut bed, 2);
+        let w = shown_depth(&mut bed, 24, 40, 40);
+        let pixmap = {
+            let s = &bed.state.windows[&w];
+            assert!(
+                !s.buffers.as_ref().unwrap().render,
+                "40 px < 2r = 60 at S = 2"
+            );
+            assert!(s.source_picture.is_none(), "no picture on the CPU path");
+            s.pixmap.expect("named")
+        };
+        let at = buffer_size(&bed, w);
+        set_sync_scale(&mut bed, 1);
+        bed.damaged(w);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        assert_ne!(buffer_size(&bed, w), at, "reallocated at S = 1");
+        assert!(
+            s.buffers.as_ref().unwrap().render,
+            "40 px >= 2r = 30 at S = 1"
+        );
+        assert_eq!(s.pixmap, Some(pixmap), "not renamed");
+        assert!(s.source_picture.is_some(), "the picture was made lazily");
+        assert!(s.render_frames >= 1, "and the frame went through RENDER");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// S6 (Fix 6): the formats are matched by their channel shifts too: BGR
+    /// formats with the same masks listed first are not taken.
+    #[test]
+    fn copy_formats_are_chosen_by_channel_shifts_not_only_masks() {
+        use x11rb::protocol::render::{
+            Directformat, PictType, Pictforminfo, QueryPictFormatsReply,
+        };
+        // id, depth, (alpha shift, mask), red, green, blue shifts, RGB mask
+        let format =
+            |id: u32, depth: u8, alpha: (u16, u16), rgb: (u16, u16, u16), mask: u16| Pictforminfo {
+                id,
+                type_: PictType::DIRECT,
+                depth,
+                direct: Directformat {
+                    red_shift: rgb.0,
+                    red_mask: mask,
+                    green_shift: rgb.1,
+                    green_mask: mask,
+                    blue_shift: rgb.2,
+                    blue_mask: mask,
+                    alpha_shift: alpha.0,
+                    alpha_mask: alpha.1,
+                },
+                colormap: 0,
+            };
+        let reply = QueryPictFormatsReply {
+            sequence: 0,
+            length: 0,
+            num_depths: 0,
+            num_visuals: 0,
+            formats: vec![
+                format(1, 32, (24, 0xff), (0, 8, 16), 0xff), // a8b8g8r8
+                format(2, 24, (0, 0), (0, 8, 16), 0xff),     // x8b8g8r8
+                format(3, 32, (0, 0xff), (24, 16, 8), 0xff), // b8g8r8a8
+                format(4, 32, (24, 0xff), (16, 8, 0), 0xff), // a8r8g8b8
+                format(5, 24, (0, 0), (16, 8, 0), 0xff),     // x8r8g8b8
+                format(6, 8, (0, 0xff), (0, 0, 0), 0),       // a8
+            ],
+            screens: Vec::new(),
+            subpixels: Vec::new(),
+        };
+        let f = super::super::copy_formats_from(&reply).expect("all three are listed");
+        assert_eq!((f.argb, f.xrgb, f.a8), (4, 5, 6), "the RGB-order formats");
+        // without a8r8g8b8 there is no ARGB format to take
+        let mut bgr = reply.clone();
+        bgr.formats.retain(|f| f.id != 4);
+        assert!(super::super::copy_formats_from(&bgr).is_none());
     }
 
     /// The client's next event matching `want`, within `ms`. Nothing flushes the bridge's connection here: what

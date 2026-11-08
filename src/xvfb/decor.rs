@@ -1313,6 +1313,19 @@ pub fn arrange_content(
     );
 }
 
+/// The 8-bit coverage a rounded corner's linear ramp `c` becomes in the A8
+/// mask, so the CPU path multiplies by exactly what RENDER's mask holds.
+pub fn mask_coverage(c: f64) -> u8 {
+    (c * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Multiplies one premultiplied byte by an A8 mask value exactly as pixman
+/// does in a RENDER Composite: `t = b*m + 128; (t + (t >> 8)) >> 8`.
+pub fn multiply_mask(b: u8, m: u8) -> u8 {
+    let t = u32::from(b) * u32::from(m) + 128;
+    ((t + (t >> 8)) >> 8) as u8
+}
+
 /// Rounds the bottom corners of the content buffer (the window's own bottom
 /// corners, as an Adwaita window has them — square where the window is tiled
 /// against the floor or a side) with the shape's pixel coverage:
@@ -1353,12 +1366,13 @@ pub fn round_bottom(
         if c >= 1.0 {
             return;
         }
+        let m = mask_coverage(c);
         let px = (origin.1 + y) * stride + (origin.0 + x) * 4;
         if px + 4 > pixels.len() {
             return;
         }
         for b in &mut pixels[px..px + 4] {
-            *b = (f64::from(*b) * c).round() as u8;
+            *b = multiply_mask(*b, m);
         }
     };
     for y in h - r..h {
@@ -2105,6 +2119,23 @@ mod tests {
                 "({x},{y}) all four bytes scale together"
             );
         }
+    }
+
+    /// The A8 mask value and pixman's multiply, for every byte and mask:
+    /// `t = b*m + 128; (t + (t >> 8)) >> 8` (the corner coverages are checked
+    /// against V1's float multiply in frame.rs, with its `corner_coverage`).
+    #[test]
+    fn mask_multiply_is_pixmans() {
+        for m in 0..=255u16 {
+            for b in 0..=255u16 {
+                let t = b * m + 128;
+                let want = ((t + (t >> 8)) >> 8) as u8;
+                assert_eq!(multiply_mask(b as u8, m as u8), want, "b {b} m {m}");
+            }
+        }
+        assert_eq!(mask_coverage(0.0), 0);
+        assert_eq!(mask_coverage(1.0), 255);
+        assert_eq!(mask_coverage(0.9914), 253);
     }
 
     /// 1000 random client frames through the masking (`arrange_content`),
