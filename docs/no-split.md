@@ -280,7 +280,19 @@ covered window, `XWLBRIDGE_SHOW_NOTHROTTLE`) get both, with zeroed timings,
 from mutter's timer at the last `FRAME_DRAWN` + 6 refresh intervals (at once
 for the value at show, as R measured); a frame of a shown window the bridge
 itself holds goes at the compositor's next refresh, where mutter paints the
-frozen window. `_NET_SUPPORTED` lists `_NET_WM_FRAME_DRAWN` and
+frozen window. The X windows the bridge does not show but mutter manages
+(every mapped InputOutput child of the root but mutter's own override-redirect
+1x1 at -100,-100: an override-redirect window off the screen or 1x1, such as
+GTK 3's drag IPC window at -99,-99, which the drag's pointer grab is on; a
+drag icon; a popup with no shown window of its client, or one the desktop
+dismissed) get the same frame messages from the timer
+(src/xvfb/reverse/unshown.rs), with zeroed timings: at the last
+`FRAME_DRAWN` + 6 refresh intervals (at once when none went) off the screen,
+and at the pace of the compositor's paints (at once, at most once a refresh
+interval) on it, where mutter paints them. Without them GTK 3's frame clock
+of its drag IPC window stays frozen after its first frame, and the drag of an
+X app never handles its motion toward a Wayland window.
+`_NET_SUPPORTED` lists `_NET_WM_FRAME_DRAWN` and
 `_NET_WM_FRAME_TIMINGS` with SYNC (not `_NET_WM_SYNC_REQUEST`, which mutter
 does not list either). Without SYNC, or without a counter, the bounded damage
 wait above is unchanged. `contrib/gnome-shell/tests/run_frame_sync.sh`

@@ -72,6 +72,13 @@ impl State {
             {
                 self.framesync_read(e.window, false)
             }
+            // ... and of a window the bridge does not show (`unshown`)
+            Event::PropertyNotify(e)
+                if e.atom == self.atoms.net_wm_sync_request_counter
+                    && self.unshown.contains_key(&e.window) =>
+            {
+                self.unshown_read(e.window, false)
+            }
             // GNOME Shell's startup id for a launch (A4): on the shown
             // toplevel or on its client leader (GTK 3 writes it there too).
             Event::PropertyNotify(e) if e.atom == self.atoms.net_startup_id => {

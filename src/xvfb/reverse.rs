@@ -158,6 +158,8 @@ mod repeat;
 mod registry;
 // the rules of mutter's that the shown windows' surfaces keep,
 mod surfaces;
+// the sync counters of the X windows the bridge does not show (S8),
+mod unshown;
 // a client's warp of the reverse pointer, from the RECORD facts,
 mod warps;
 // and the waits on a Wayland queue that another thread's reads also fill.
@@ -3654,6 +3656,13 @@ struct State {
     commit_clock: fn() -> Instant,
     /// The engine display's SYNC extension opcode, when it has one (3.1).
     sync_ext: Option<u8>,
+    /// The mapped X windows mutter would manage that the bridge does not
+    /// show: their sync counters, answered by the frame-message timer
+    /// (`unshown`).
+    unshown: HashMap<Window, unshown::Unshown>,
+    /// The compositor's refresh interval in us, as the last presentation with
+    /// one said (0: none yet), for the timers of windows with no surface.
+    refresh_us: u32,
     /// GNOME's activation tokens from the tray, by X client.
     tray_tokens: std::sync::Arc<tray_tokens::Store>,
     /// Shown popups, oldest first (the last is the topmost).
@@ -4286,6 +4295,8 @@ fn new_state(
         x_errors: Vec::new(),
         commit_clock: Instant::now,
         sync_ext,
+        unshown: HashMap::new(),
+        refresh_us: 0,
         tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
         dismissed: Vec::new(),
@@ -5661,14 +5672,20 @@ impl State {
         }
         let result = if attrs.override_redirect {
             if self.dismissed.contains(&w) {
-                return;
+                Ok(())
+            } else {
+                self.show_popup(w, qh)
             }
-            self.show_popup(w, qh)
         } else {
             self.show(w, qh)
         };
         if let Err(e) = result {
             crate::warning!("-showwindows: can't show {w:#x}: {e}");
+        }
+        // mutter manages it all the same: its sync counter gets frame
+        // messages (`unshown`)
+        if !self.windows.contains_key(&w) {
+            self.unshown_track(w, attrs.override_redirect, attrs.your_event_mask);
         }
     }
 
@@ -7786,6 +7803,7 @@ impl State {
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
                 self.hide(e.window, qh);
+                self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
                 if withdrawn {
                     withdraw(&self.x, e.window, &self.atoms);
@@ -7799,6 +7817,7 @@ impl State {
                     super::destroy_damage(&self.x, a.object);
                 }
                 self.hide(e.window, qh);
+                self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
                 self.early_gone(e.window);
             }
@@ -7807,6 +7826,7 @@ impl State {
                     super::destroy_damage(&self.x, a.object);
                 }
                 self.hide(e.window, qh);
+                self.unshown_drop(e.window);
                 self.early_gone(e.window);
             }
             // the X screen itself was resized (xrandr, a VNC client's size):
@@ -7827,6 +7847,7 @@ impl State {
             }
             Event::ConfigureNotify(e) if e.event == self.root => {
                 let (w, h) = (e.width + 2 * e.border_width, e.height + 2 * e.border_width);
+                self.unshown_configured(e.window, (e.x, e.y, w, h));
                 if let Some(c) = self.canvas.as_mut() {
                     c.restacked = true;
                     if let Some(m) = c.members.get_mut(&e.window) {
@@ -7931,6 +7952,8 @@ impl State {
                                 e.window
                             );
                             self.hide(e.window, qh);
+                            // still mapped: mutter manages and paints it
+                            self.unshown_follow(e.window);
                             return;
                         }
                         (s.width, s.height) = (w, h);
@@ -8244,6 +8267,9 @@ impl State {
             crate::log!("-showwindows: the desktop dismissed popup {w:#x}");
             self.hide(w, qh);
             self.dismissed.push(w);
+            // its X window is still up: mutter manages it and paints it
+            // (`unshown`)
+            self.unshown_follow(w);
         }
         // The keyboard went to a desktop window that isn't ours: take the X
         // focus away too, as Xwayland's window manager does, so X clients see
@@ -11964,8 +11990,14 @@ impl State {
     ///
     /// At show, an extended window that is not frozen queues a frame for its
     /// current value, which the frame-message timer sends at once (mutter's
-    /// `constructed`: the new actor is on no stage view yet).
+    /// `constructed`: the new actor is on no stage view yet). A window that
+    /// was mapped and not shown until now (`unshown`) leaves that model
+    /// first: its alarm goes, and the shown window's alarm and value are
+    /// read as here.
     fn framesync_read(&mut self, w: Window, show: bool) {
+        if show {
+            self.unshown_drop(w);
+        }
         if self.sync_ext.is_none() || !self.windows.contains_key(&w) {
             return;
         }
@@ -12127,7 +12159,9 @@ impl State {
             .iter()
             .find_map(|(w, s)| (s.frame_sync.alarm() == Some(alarm)).then_some(*w))
         else {
-            // a destroyed alarm's last (Destroyed) notification
+            // a window the bridge does not show, or a destroyed alarm's last
+            // (Destroyed) notification
+            self.unshown_alarm(alarm, value);
             return;
         };
         let now = (self.commit_clock)();
@@ -12307,6 +12341,7 @@ impl State {
             return;
         }
         let now = (self.commit_clock)();
+        self.unshown_tick(now);
         let due: Vec<Window> = self
             .windows
             .iter()
@@ -12376,7 +12411,9 @@ impl State {
     /// is painted with the dirty windows after it. The frame-sync deadlines
     /// below count for every window, frozen and suspended ones included: the
     /// request's 1 s bound, the frame-message timer and the odd freeze's log
-    /// are what end a freeze or are due during one.
+    /// are what end a freeze or are due during one. So does the
+    /// frame-message timer of each window the bridge does not show
+    /// (`unshown`), which has nothing else.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let until = |d: Instant| d.saturating_duration_since(now);
@@ -12392,7 +12429,9 @@ impl State {
                 .chain(f.frame_deadline().map(until))
                 .chain(f.odd_log_due().map(until))
         });
-        let us = holds.chain(frame_sync).min()?.as_micros();
+        // the frame-message timers of the windows the bridge does not show
+        let unshown = self.unshown_deadline().map(until);
+        let us = holds.chain(frame_sync).chain(unshown).min()?.as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
     }
 
@@ -15725,6 +15764,11 @@ impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FeedbackMark> fo
                     );
                     samples.clear();
                 }
+            }
+            // the compositor's refresh interval, for the timers of windows
+            // with no surface (`unshown`)
+            if refresh != 0 {
+                state.refresh_us = ((u64::from(refresh) + 500) / 1000) as u32;
             }
             // (wp_presentation's clock is CLOCK_MONOTONIC on mutter, the X
             // server's and mutter's own for the frame timings)

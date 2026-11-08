@@ -563,6 +563,31 @@ impl FrameSync {
         self.timer = Some(now + interval);
     }
 
+    /// The same timer at the pace of the compositor's paints, for a window
+    /// mutter paints that the bridge does not show (`unshown`): mutter sends
+    /// its `FRAME_DRAWN` after the stage's next paint, which comes at once on
+    /// an idle stage and at most once a refresh interval; with nothing to
+    /// paint the timer keeps that pace: at once, or one refresh interval
+    /// after the last `FRAME_DRAWN` when that is later.
+    pub(super) fn arm_timer_paint(&mut self, now: Instant) {
+        if self.timer.is_some() {
+            return;
+        }
+        let interval = Duration::from_micros(u64::from(refresh_or_default(self.refresh_us)));
+        let due = self.last_drawn.map_or(now, |d| (d + interval).max(now));
+        self.timer = Some(due);
+    }
+
+    /// The compositor's refresh interval in us as another window's
+    /// presentation said it (0: not known, kept as it is): a window with no
+    /// surface of its own has no presentation to learn it from, and mutter's
+    /// timer uses its monitor's refresh rate.
+    pub(super) fn set_refresh_us(&mut self, refresh_us: u32) {
+        if refresh_us != 0 {
+            self.refresh_us = refresh_us;
+        }
+    }
+
     /// The last commit's frame callback came: the surface is shown (a commit
     /// now would be painted and get its callback).
     pub(super) fn is_shown(&self) -> bool {
@@ -1043,6 +1068,46 @@ mod tests {
         assert_eq!(
             s.frame_deadline(),
             Some(at(10) + Duration::from_micros(16_667))
+        );
+    }
+
+    #[test]
+    fn a_painted_window_the_bridge_does_not_show_gets_its_frames_at_the_paint_pace() {
+        // an on-screen window mutter paints (a drag icon): its FRAME_DRAWN
+        // goes after the stage's next paint, at once on an idle stage and at
+        // most once a refresh interval, never mutter's six intervals of an
+        // unpainted window
+        let mut s = extended();
+        s.alarm_notify(2, at(0));
+        s.arm_timer_paint(at(0));
+        assert_eq!(s.frame_deadline(), Some(at(0)), "none drawn: at once");
+        assert_eq!(s.frames_due(at(0)), Some((vec![2], false)));
+        s.alarm_notify(4, at(5));
+        s.arm_timer_paint(at(5));
+        assert_eq!(
+            s.frame_deadline(),
+            Some(at(0) + Duration::from_micros(16_667)),
+            "one interval after the last FRAME_DRAWN"
+        );
+        assert_eq!(s.frames_due(at(16)), None);
+        assert_eq!(
+            s.frames_due(at(0) + Duration::from_micros(16_667)),
+            Some((vec![4], false))
+        );
+        // an idle stage: a frame long after the last goes at once
+        s.alarm_notify(6, at(500));
+        s.arm_timer_paint(at(500));
+        assert_eq!(s.frame_deadline(), Some(at(500)));
+        assert_eq!(s.frames_due(at(500)), Some((vec![6], false)));
+        // another window's presented refresh (144 Hz) sets the pace
+        s.set_refresh_us(6_944);
+        s.set_refresh_us(0);
+        s.alarm_notify(8, at(501));
+        s.arm_timer_paint(at(501));
+        assert_eq!(
+            s.frame_deadline(),
+            Some(at(500) + Duration::from_micros(6_944)),
+            "0 keeps the known interval"
         );
     }
 

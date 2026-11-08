@@ -7840,6 +7840,287 @@ pub(super) mod tests {
         assert!(content_count(&bed, w) > 0);
     }
 
+    // ---- S8 for the windows the bridge does not show (unshown.rs) ----
+
+    /// An unmapped override-redirect window of the client at `rect` with an
+    /// extended counter pair at `value` (GTK 3's popups: its drag IPC window,
+    /// its drag icon, its menus): (window, the counter that paces frames).
+    fn unmapped_or_sync_window(bed: &Bed, rect: (i16, i16, u16, u16), value: u64) -> (Window, u32) {
+        let w = unmapped_or_window(bed, rect);
+        let paced = sync_counter(bed, value);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_SYNC_REQUEST_COUNTER"),
+                AtomEnum::CARDINAL,
+                &[sync_counter(bed, 0), paced],
+            )
+            .unwrap();
+        (w, paced)
+    }
+
+    /// The serials of the `_NET_WM_FRAME_DRAWN` messages among `ev`.
+    fn drawn_serials(bed: &Bed, ev: &[ClientEv]) -> Vec<u64> {
+        frame_msgs(bed, ev, false)
+            .iter()
+            .map(|d| u64::from(d[0]) | (u64::from(d[1]) << 32))
+            .collect()
+    }
+
+    #[test]
+    fn gtk3s_drag_ipc_window_off_the_screen_gets_frame_drawn_by_mutters_timer() {
+        // GTK 3's drag IPC window (gtkdnd.c: a popup GtkWindow at -99,-99,
+        // 1x1, which takes the drag's pointer grab, so the drag's motion is
+        // reported on it): mapped while its first frame is drawn (odd), then
+        // even. The bridge does not show it (off the screen and 1x1), but
+        // mutter manages it (not InputOnly, not its own -100,-100 window)
+        // and, off every stage view, sends its frame messages by the timer;
+        // without them GTK 3's frame clock of it stays frozen and the drag
+        // never handles its motion (measured: run_dnd_actions.sh x-wl rows)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_or_sync_window(&bed, (-99, -99, 1, 1), 1);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "not shown");
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        // its odd value freezes nothing shown: no wakeups for it
+        assert_eq!(bed.state.commit_timeout_ms(), None);
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns <= 2, "the loop slept: {turns} turns");
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(drawn_serials(&bed, &ev), [2], "at once, none went: {ev:?}");
+        assert_eq!(
+            frame_msgs(&bed, &ev, true),
+            [[2, 0, 0, 0, 2000]],
+            "zeroed timings, as mutter's finish_incomplete"
+        );
+        // its next frame: six refresh intervals after the last FRAME_DRAWN
+        advance(10);
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.settle();
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        advance(90);
+        bed.settle();
+        assert!(
+            drawn_serials(&bed, &client_events(&bed, w)).is_empty(),
+            "100 ms: not yet (100.002)"
+        );
+        assert!(bed.state.commit_timeout_ms().is_some_and(|t| t <= 1));
+        advance(1);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(drawn_serials(&bed, &ev), [4], "{ev:?}");
+        assert_eq!(frame_msgs(&bed, &ev, true), [[4, 0, 0, 0, 2000]]);
+        assert_eq!(bed.state.commit_timeout_ms(), None, "nothing more due");
+        // unmapped: mutter unmanages it, the bridge's alarm goes
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.unshown.contains_key(&w));
+        set_counter(&bed, c, 6);
+        bed.settle();
+        advance(200);
+        bed.settle();
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_drag_icon_gets_frame_drawn_at_the_paint_pace_on_the_screen() {
+        // a drag icon is never shown (`show_popup`), but mutter paints it:
+        // FRAME_DRAWN after the stage's next paint, at most once a refresh
+        // interval; moved off the screen, by mutter's six-interval timer
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_or_sync_window(&bed, (300, 200, 24, 24), 2);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[bed.atom(b"_NET_WM_WINDOW_TYPE_DND")],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "not shown");
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [2],
+            "drawn at map: at once (mutter's constructed)"
+        );
+        advance(5);
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.settle();
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        advance(11);
+        bed.settle();
+        assert!(
+            drawn_serials(&bed, &client_events(&bed, w)).is_empty(),
+            "16 ms"
+        );
+        advance(1);
+        bed.settle();
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [4],
+            "one refresh interval (16.667 ms) after the last"
+        );
+        // off the screen now: mutter's timer, six intervals after the last
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(-50).y(-50))
+            .unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "still not shown");
+        advance(5);
+        set_counter(&bed, c, 5);
+        set_counter(&bed, c, 6);
+        bed.settle();
+        advance(90);
+        bed.settle();
+        assert!(
+            drawn_serials(&bed, &client_events(&bed, w)).is_empty(),
+            "95 ms after the last"
+        );
+        advance(6);
+        bed.settle();
+        assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [6]);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_at_mutters_own_offscreen_spot_gets_no_frame_messages() {
+        // mutter never manages an override-redirect 1x1 at -100,-100 (its
+        // own offscreen windows, `is_our_xwindow`): no frame messages there,
+        // where GTK 3's at -99,-99 gets them
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        // (one window at a time: `client_events` takes the client's events)
+        for (at, frames) in [((-100, -100), vec![]), ((-99, -99), vec![2, 4])] {
+            let (w, c) = unmapped_or_sync_window(&bed, (at.0, at.1, 1, 1), 2);
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            advance(200);
+            set_counter(&bed, c, 4);
+            bed.settle();
+            advance(200);
+            bed.settle();
+            assert_eq!(bed.state.unshown.contains_key(&w), !frames.is_empty());
+            assert_eq!(
+                drawn_serials(&bed, &client_events(&bed, w)),
+                frames,
+                "{at:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_popup_moved_onto_the_screen_has_one_counter_model() {
+        // mapped off the screen (not shown, its counter followed there), then
+        // moved onto a window of its client: shown, and from then on its
+        // frames go by the shown window's commits alone, once each (the
+        // unshown model's alarm went with it)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let parent = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(parent);
+        let (w, c) = unmapped_or_sync_window(&bed, (700, 60, 100, 60), 2);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            bed.state.unshown.contains_key(&w),
+            "followed off the screen"
+        );
+        assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [2]);
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(200).y(60))
+            .unwrap();
+        bed.settle();
+        assert_eq!(bed.parent_of(w), Some(parent), "a popup of it now");
+        assert!(!bed.state.unshown.contains_key(&w));
+        bed.painted(w);
+        bed.settle();
+        client_events(&bed, w);
+        advance(200);
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.damaged(w);
+        bed.settle();
+        advance(200);
+        bed.settle();
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [4],
+            "one FRAME_DRAWN for its frame"
+        );
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unshown_windows_new_counter_is_followed() {
+        // the counter property of a window the bridge does not show changes
+        // (mutter's set_counter): the new counter's frames are answered, the
+        // old counter's no longer
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, old) = unmapped_or_sync_window(&bed, (-99, -99, 1, 1), 2);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [2]);
+        let new = new_counters(&bed, w);
+        bed.settle();
+        advance(200);
+        set_counter(&bed, new, 1);
+        set_counter(&bed, new, 2);
+        set_counter(&bed, old, 4);
+        bed.settle();
+        advance(200);
+        bed.settle();
+        assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [2]);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_popup_the_desktop_dismissed_gets_frame_messages_while_its_x_window_is_up() {
+        // the compositor dismisses a shown popup (xdg_popup.popup_done) whose
+        // X window stays mapped: on GNOME's own Xwayland it is a managed,
+        // painted window all along, so its frames are answered still
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let parent = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(parent);
+        let (w, c) = unmapped_or_sync_window(&bed, (200, 60, 100, 60), 2);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(bed.parent_of(w), Some(parent));
+        client_events(&bed, w);
+        // (as the fake mutter's popup_done would come)
+        bed.state.popup_done.push(w);
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "dismissed");
+        assert!(bed.state.unshown.contains_key(&w));
+        advance(200);
+        client_events(&bed, w);
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.settle();
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [4],
+            "on the screen: at the paint pace (at once, 200 ms after the last)"
+        );
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn an_input_false_window_with_take_focus_takes_input() {
