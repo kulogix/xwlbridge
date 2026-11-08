@@ -91,6 +91,27 @@ probe() {
   fi
   local p=$!
   for i in $(seq 150); do grep -q '^grab' "$out" && break; sleep 0.1; done
+  # the grab line can come before the desktop has focused the probe (under load R had no focus window when the
+  # state was read): wait (bounded, 10 s) until the XI2 focus of the probe client's paired keyboard is the probe
+  # window or one of its children (x_focus_wait.py: XIGetFocus on the keyboard paired with its ClientPointer)
+  local wid
+  # the grab line is printed after the window line, but keep a bounded wait for the id as well
+  for i in $(seq 200); do
+    wid=$(awk '/^window /{print $2; exit}' "$out")
+    [ -n "$wid" ] && break
+    sleep 0.05
+  done
+  if [ -n "$wid" ]; then
+    if [ "$d" = R ]; then
+      env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/x_focus_wait.py" \
+        "$wid" 10000 "gp-$name-$d" || true
+    else
+      env -u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20 python3 "$HERE/x_focus_wait.py" \
+        "$wid" 10000 "gp-$name-$d" || true
+    fi
+  else
+    echo "gp-$name-$d: no window line in $out: cannot wait for the keyboard focus"
+  fi
   sleep 0.8
   local before after superline seen tabkey tab=no
   before=$(state)

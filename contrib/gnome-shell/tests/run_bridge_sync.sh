@@ -684,11 +684,39 @@ elif [ "$MODE" = state ]; then
   check "the first unmaximise restores its frame to 200,150 and its size to 400x300" \
     "$(dpos restore) $(X geom $R | cut -d, -f3) $(desk restore max)" "200,150 400x300 False"
   # GTK 3 reads _NET_WM_STATE back
-  env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
-    --maximize >"$OUT/gtk.log" 2>&1 & PIDS="$PIDS $!"
+  gtk_start() { # $1: the probe's log file
+    env -u WAYLAND_DISPLAY GDK_BACKEND=x11 NO_AT_BRIDGE=1 python3 "$HERE/gtk3_state_probe.py" "$OUT/gtk.jsonl" gtkprobe \
+      --maximize >"$1" 2>&1 & GTK_PID=$!; PIDS="$PIDS $GTK_PID"
+  }
+  GTK_B0=$(wc -l <"$OUT/bridge.log")
+  gtk_start "$OUT/gtk.log"
   # the probe writes its file only once its window is shown: wait for that and for the desktop's window (30 s at
   # most; a client start took over 12 s under host load), then 2 s in which GTK reads the state back
-  probe_ready "$OUT/gtk.jsonl" gtkprobe "the GTK 3 probe"; sleep 2
+  if ! probe_ready "$OUT/gtk.jsonl" gtkprobe "the GTK 3 probe"; then
+    # keep the first attempt's gtk.log and the bridge's log slice for its window, show its last 20 lines, retry once
+    tail -n +$((GTK_B0 + 1)) "$OUT/bridge.log" >"$OUT/gtk.bridge.log.timeout"
+    echo "GTK 3 probe: the readiness wait timed out; kept $OUT/gtk.log and $OUT/gtk.bridge.log.timeout"
+    echo "GTK 3 probe: its last 20 log lines:"
+    tail -n 20 "$OUT/gtk.log"
+    echo "GTK 3 probe: retrying the probe once"
+    kill "$GTK_PID" 2>/dev/null
+    for i in $(seq 20); do kill -0 "$GTK_PID" 2>/dev/null || break; sleep 0.1; done
+    # a first probe that survived TERM must not write gtk.jsonl under the retry
+    kill -KILL "$GTK_PID" 2>/dev/null
+    # a report the first attempt may have written before its window's title could be read must not make the
+    # retry pass without a window of its own
+    rm -f "$OUT/gtk.jsonl"
+    GTK_B0=$(wc -l <"$OUT/bridge.log")
+    gtk_start "$OUT/gtk.retry.log"
+    if ! probe_ready "$OUT/gtk.jsonl" gtkprobe "the GTK 3 probe (retry)"; then
+      tail -n +$((GTK_B0 + 1)) "$OUT/bridge.log" >"$OUT/gtk.retry.bridge.log.timeout"
+      echo "GTK 3 probe: the retry's readiness wait timed out too; kept $OUT/gtk.retry.log and $OUT/gtk.retry.bridge.log.timeout"
+      echo "GTK 3 probe: the retry's last 20 log lines:"
+      tail -n 20 "$OUT/gtk.retry.log"
+      check "the GTK 3 probe showed its window after one retry" no yes
+    fi
+  fi
+  sleep 2
   G() { X desk "$OUT/gtk.jsonl" gtkprobe "$@"; }
   check "GTK 3 gtk_window_maximize() before show: the desktop opens it maximised (its first frame)" \
     "$(first gtkprobe max)" True
@@ -1126,7 +1154,20 @@ print(icon.to_string() if icon else "")
   X latent Latentstop 0 hints >"$OUT/latentstop.id" 2>&1 & PIDS="$PIDS $!"
   for i in $(seq 100); do [ -f "$SE" ] && break; sleep 0.05; done
   SPNG=$(sed -n 's/^Icon=//p' "$SE" 2>/dev/null | head -1)
+  # the bridge writes the entry before its list file: wait for the list too (bounded, 10 s at most) before
+  # stopping it, saying what it waited for
   SLIST=$(ls "$HOME/.local/share/xwlbridge/"early-entries.* 2>/dev/null | head -1)
+  echo "V36: waiting up to 10 s for the early entry's list file (early-entries.*) to name xwlbridge-Latentstop.desktop"
+  TLIST=$(date +%s%N)
+  while [ $(( ($(date +%s%N) - TLIST) / 1000000 )) -lt 10000 ]; do
+    # the list is rewritten atomically per owner: end only when it exists AND names this entry, so a list
+    # kept for another entry cannot end the wait before Latentstop is recorded
+    NAMED=$(grep -lF "xwlbridge-Latentstop.desktop" "$HOME/.local/share/xwlbridge/"early-entries.* 2>/dev/null | head -1)
+    [ -n "$NAMED" ] && { SLIST=$NAMED; break; }
+    [ -z "$SLIST" ] && SLIST=$(ls "$HOME/.local/share/xwlbridge/"early-entries.* 2>/dev/null | head -1)
+    sleep 0.05
+  done
+  echo "V36: the early entry's list file after $(( ($(date +%s%N) - TLIST) / 1000000 )) ms: [${SLIST:-none}] (names the entry: $([ -n "$SLIST" ] && grep -qF "xwlbridge-Latentstop.desktop" "$SLIST" 2>/dev/null && echo yes || echo no))"
   kill -TERM $BPID; for i in $(seq 150); do kill -0 $BPID 2>/dev/null || break; sleep 0.1; done
   check "the bridge's clean exit removes an early entry no window was shown for, its PNG and its list" \
     "$([ -n "$SLIST" ] && [ -n "$SPNG" ] && [ ! -e "$SE" ] && [ ! -e "$SPNG" ] && [ ! -e "$SLIST" ] && echo yes)" yes
