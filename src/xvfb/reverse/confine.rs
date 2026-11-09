@@ -178,15 +178,31 @@ impl State {
 
     /// Watches a confine window that is not shown itself for its unmap and
     /// destroy (a shown window's own events already come through the root's
-    /// substructure selection).
+    /// substructure selection). The bridge's other selections on it stay: a
+    /// window mutter manages that the bridge does not show has
+    /// PropertyChange for its sync counter's property (`unshown_track`).
     fn watch_confine(&self, w: Window) {
+        use x11rb::protocol::xproto::{ChangeWindowAttributesAux, EventMask};
+
         if w == self.root || self.windows.contains_key(&w) {
+            return;
+        }
+        let Some(mask) = self
+            .x
+            .get_window_attributes(w)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .map(|a| a.your_event_mask)
+        else {
+            crate::vlog!("-showwindows: can't watch confine window {w:#x}: it is gone");
+            return;
+        };
+        if mask.contains(EventMask::STRUCTURE_NOTIFY) {
             return;
         }
         if let Err(e) = self.x.change_window_attributes(
             w,
-            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                .event_mask(x11rb::protocol::xproto::EventMask::STRUCTURE_NOTIFY),
+            &ChangeWindowAttributesAux::new().event_mask(mask | EventMask::STRUCTURE_NOTIFY),
         ) {
             crate::vlog!("-showwindows: can't watch confine window {w:#x}: {e}");
         }

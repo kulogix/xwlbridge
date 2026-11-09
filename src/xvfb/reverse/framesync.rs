@@ -19,12 +19,18 @@
 //!
 //! - `_NET_WM_SYNC_REQUEST_COUNTER`: 0 counters none, 1 basic (counter 0),
 //!   >= 2 extended (counter 1).
-//! - Frozen while (extended and serial odd) or serial < wait.
-//! - A request is `wait = serial + 240`; only one is outstanding; an alarm
+//! - Frozen while (extended and serial odd) or serial < wait. The values
+//!   are the X SYNC counter's INT64 and mutter's `int64_t`
+//!   (meta-sync-counter.h:34-35): compared signed, and "odd" is C's
+//!   `serial % 2 == 1`, which a negative value never is.
+//! - A request is `wait = serial + 240`; only one is outstanding (mutter's
+//!   `sync_request_timeout_id`, not the wait's value, says so); an alarm
 //!   value answers it when it is >= wait (and even, for an extended counter);
-//!   after 1 s without an answer the alarm is disabled and the window thaws,
-//!   until the counter is updated again.
-//! - Every extended even value queues one frame (`FrameData`). The commit
+//!   the wait value stays after its answer; after 1 s without an answer the
+//!   wait is 0 and the alarm is disabled, until the counter is updated again.
+//! - Every extended even value queues one frame (`FrameData`), at the head
+//!   of the window's list (mutter's `g_list_prepend`): every walk of the
+//!   list, so every batch of frame messages, goes newest first. The commit
 //!   that shows it carries it (mutter assigns the stage's frame counter at the
 //!   paint); its frame callback sends `FRAME_DRAWN` (mutter: after the
 //!   paint), its presentation `FRAME_TIMINGS` (`complete_frame`). A frame
@@ -88,13 +94,17 @@ pub(super) struct FrameSync {
     alarm: Option<u32>,
     /// The current counter value (mutter's `sync_request_serial`).
     serial: u64,
-    /// The wait value of the outstanding request (`0`: none).
+    /// mutter's `sync_request_wait_serial`: the last request's wait value,
+    /// kept after its answer, 0 before the first request and after a
+    /// timeout. Whether a request is outstanding is `requested_at`'s.
     wait: u64,
     /// The alarm was disabled after a timeout (`false` again on an update).
     disabled: bool,
-    /// When the outstanding request was sent.
+    /// When the outstanding request was sent (mutter's
+    /// `sync_request_timeout_id`: `None` when none is outstanding).
     requested_at: Option<Instant>,
-    /// The queued frames, oldest first (mutter's `frames` list).
+    /// The queued frames, newest first (mutter's `frames` list, which
+    /// `meta_sync_counter_queue_frame_drawn` prepends to).
     frames: Vec<Frame>,
     /// When the last `FRAME_DRAWN` went (mutter's `frame_drawn_time`).
     last_drawn: Option<Instant>,
@@ -116,6 +126,12 @@ pub(super) struct FrameSync {
     /// its frame callback sends that resize (mutter's after_paint ->
     /// `check_update_resize`).
     release: Option<u64>,
+    /// That drag resize was let go while the counter froze the window again
+    /// (an odd value, or one below the wait, written since the answer): it
+    /// goes when the window thaws, after the paint the thaw makes, as
+    /// mutter's `check_update_resize` returns until the after_paint of a
+    /// window no longer waiting (`hold_release`).
+    release_held: bool,
     /// The compositor's refresh interval in us (0: not said yet).
     refresh_us: u32,
     /// Since when an odd extended value freezes the window, and whether the
@@ -154,6 +170,7 @@ impl FrameSync {
                 refresh_us: self.refresh_us,
                 inflight: self.inflight.filter(|_| release.is_some()),
                 release,
+                release_held: self.release_held,
                 callback_due: self.callback_due.filter(|_| release.is_some()),
                 ..FrameSync::default()
             };
@@ -203,12 +220,8 @@ impl FrameSync {
     /// its 1 s timeout here (beyond R). It queues no frame: on R a frame is
     /// queued only by an `AlarmNotify` or at show.
     pub(super) fn queried(&mut self, value: u64, now: Instant) -> Answer {
-        let answered = value != self.serial
-            && self.wait != 0
-            && value >= self.wait
-            && (self.mode == Some(Mode::Basic) || value.is_multiple_of(2));
+        let answered = value != self.serial && self.answers(value);
         if answered {
-            self.wait = 0;
             self.requested_at = None;
         }
         self.update_serial(value, now);
@@ -219,8 +232,18 @@ impl FrameSync {
         }
     }
 
+    /// `value` answers the outstanding request (mutter's
+    /// `meta_sync_counter_update`, meta-sync-counter.c:296-303): one is
+    /// outstanding, the value is >= its wait (as the INT64 they are) and,
+    /// for an extended counter, even.
+    fn answers(&self, value: u64) -> bool {
+        self.has_wait()
+            && int64(value) >= int64(self.wait)
+            && (self.mode == Some(Mode::Basic) || value.is_multiple_of(2))
+    }
+
     fn track_odd(&mut self, now: Instant) {
-        if self.mode == Some(Mode::Extended) && self.serial % 2 == 1 {
+        if self.mode == Some(Mode::Extended) && odd(self.serial) {
             self.odd_since.get_or_insert(now);
         } else {
             self.odd_since = None;
@@ -229,18 +252,25 @@ impl FrameSync {
     }
 
     /// Nothing of the window reaches the screen: an odd extended value (no
-    /// time limit) or an unanswered request (bounded by [`TIMEOUT`]).
+    /// time limit) or a value below the wait (an unanswered request, bounded
+    /// by [`TIMEOUT`]). mutter's `meta_sync_counter_is_waiting`
+    /// (meta-sync-counter.c:333-344), signed as its `int64_t`s are.
     pub(super) fn frozen(&self) -> bool {
+        let below = int64(self.serial) < int64(self.wait);
         match self.mode {
             None => false,
-            Some(Mode::Basic) => self.serial < self.wait,
-            Some(Mode::Extended) => self.serial % 2 == 1 || self.serial < self.wait,
+            Some(Mode::Basic) => below,
+            Some(Mode::Extended) => odd(self.serial) || below,
         }
     }
 
-    /// A request is outstanding (the window is paced by it).
+    /// A request is outstanding (the window is paced by it). Keyed on when it
+    /// went, as mutter keys it on its timeout source, not on the wait's
+    /// value: at serial -240 (2^64 - 240 here) the wait is 0, which read as
+    /// "none" and left the request's 1 s bound due on every turn
+    /// (ux_s8small 2).
     pub(super) fn has_wait(&self) -> bool {
-        self.wait != 0
+        self.requested_at.is_some()
     }
 
     /// A request may go: a counter, an alarm, none outstanding, not disabled.
@@ -248,7 +278,7 @@ impl FrameSync {
         self.mode.is_some()
             && self.counter.is_some()
             && self.alarm.is_some()
-            && self.wait == 0
+            && !self.has_wait()
             && !self.disabled
     }
 
@@ -269,7 +299,7 @@ impl FrameSync {
     /// mutter handles it).
     pub(super) fn alarm_notify(&mut self, value: u64, now: Instant) -> Answer {
         if let Some(q) = self.queried {
-            if value <= q {
+            if int64(value) <= int64(q) {
                 return Answer::default();
             }
             self.queried = None;
@@ -277,21 +307,23 @@ impl FrameSync {
         self.serial = value;
         self.disabled = false;
         self.track_odd(now);
-        let answered = self.wait != 0
-            && value >= self.wait
-            && (self.mode == Some(Mode::Basic) || value.is_multiple_of(2));
+        // (the wait stays: a value below it later freezes the window again,
+        // as mutter's is_waiting reads its kept wait serial)
+        let answered = self.answers(value);
         if answered {
-            self.wait = 0;
             self.requested_at = None;
         }
         let frame = match self.mode {
             Some(Mode::Extended) if value.is_multiple_of(2) => {
-                self.frames.push(Frame {
-                    serial: value,
-                    commit: None,
-                    drawn: None,
-                    presented: None,
-                });
+                self.frames.insert(
+                    0,
+                    Frame {
+                        serial: value,
+                        commit: None,
+                        drawn: None,
+                        presented: None,
+                    },
+                );
                 Some(value)
             }
             _ => None,
@@ -305,18 +337,27 @@ impl FrameSync {
         if self.mode != Some(Mode::Extended) || self.frozen() {
             return false;
         }
-        self.frames.push(Frame {
-            serial: self.serial,
-            commit: None,
-            drawn: None,
-            presented: None,
-        });
+        self.frames.insert(
+            0,
+            Frame {
+                serial: self.serial,
+                commit: None,
+                drawn: None,
+                presented: None,
+            },
+        );
         true
     }
 
-    /// The outstanding request aged out: disable the alarm and thaw.
+    /// The outstanding request aged out: disable the alarm and reset the
+    /// wait, which thaws the window unless its value freezes it on its own
+    /// (odd, or below 0: mutter's `sync_request_timeout`,
+    /// meta-sync-counter.c:189-216).
     pub(super) fn timeout(&mut self, now: Instant) -> bool {
-        if self.wait == 0 || self.requested_at.is_none_or(|t| now - t < TIMEOUT) {
+        let Some(t) = self.requested_at else {
+            return false;
+        };
+        if now.saturating_duration_since(t) < TIMEOUT {
             return false;
         }
         self.wait = 0;
@@ -443,7 +484,8 @@ impl FrameSync {
 
     /// The frame callback of the commit in flight came, at `now` (`t` is
     /// mutter's `frame_time` of now): the serials whose `FRAME_DRAWN` goes
-    /// (every frame of that commit or an earlier one), each with its
+    /// (every frame of that commit or an earlier one, newest first as
+    /// `meta_sync_counter_send_frame_drawn` walks them), each with its
     /// presentation if that came first (its `FRAME_TIMINGS` goes right after),
     /// and whether the drag resize waiting for this commit goes now.
     /// `presentation`: the connection has wp_presentation; without it the
@@ -506,11 +548,32 @@ impl FrameSync {
     /// newer configure, a timeout): nothing waits for that callback.
     pub(super) fn clear_release(&mut self) {
         self.release = None;
+        self.release_held = false;
+    }
+
+    /// The drag resize let go now (the answered frame's callback, its missed
+    /// deadline, or the request's bound) waits: the counter froze the window
+    /// again. It goes when the window thaws ([`FrameSync::take_held_release`]).
+    pub(super) fn hold_release(&mut self) {
+        self.release_held = true;
+    }
+
+    /// A held drag resize goes now: the counter no longer freezes the window
+    /// (the client's even write, or an answer). Once; nothing waits for a
+    /// commit's callback for it any more.
+    pub(super) fn take_held_release(&mut self) -> bool {
+        let go = self.release_held && !self.frozen();
+        if go {
+            self.release_held = false;
+            self.release = None;
+        }
+        go
     }
 
     /// The commit numbered `id` was presented (or discarded: `None`): the
     /// `FRAME_TIMINGS` that go now, (serial, mutter's t of its
-    /// `FRAME_DRAWN`). Frames of that commit or an earlier one whose
+    /// `FRAME_DRAWN`), newest first (`meta_sync_counter_complete_frame`'s
+    /// walk). Frames of that commit or an earlier one whose
     /// `FRAME_DRAWN` has not gone keep the presentation for it.
     pub(super) fn presented(&mut self, id: u64, p: Presented) -> Vec<(u64, u64)> {
         if let Some((_, refresh_ns)) = p
@@ -578,6 +641,19 @@ impl FrameSync {
         self.timer = Some(due);
     }
 
+    /// An armed timer goes to the paint pace ([`FrameSync::arm_timer_paint`]),
+    /// never later than it was: mutter now paints the window, and its
+    /// `paint()` cancels the frame-message timer of a window it paints and
+    /// gives the frames to that paint, whose after_paint sends them
+    /// (meta-window-actor-x11.c:1137-1145, 1219-1229).
+    pub(super) fn rearm_timer_paint(&mut self, now: Instant) {
+        let Some(armed) = self.timer.take() else {
+            return;
+        };
+        self.arm_timer_paint(now);
+        self.timer = self.timer.map(|t| t.min(armed));
+    }
+
     /// The compositor's refresh interval in us as another window's
     /// presentation said it (0: not known, kept as it is): a window with no
     /// surface of its own has no presentation to learn it from, and mutter's
@@ -606,8 +682,9 @@ impl FrameSync {
     /// The frame messages are due at `now`: the timer fired, or the callback
     /// of a commit carrying frames did not come (the surface is not shown).
     /// mutter's `finish_incomplete`: every frame whose `FRAME_DRAWN` has not
-    /// gone, oldest first; the caller sends `FRAME_DRAWN` and then zeroed
-    /// `FRAME_TIMINGS` for each. A later callback or presentation sends
+    /// gone, newest first (its walk from the list's head,
+    /// meta-sync-counter.c:544-567); the caller sends `FRAME_DRAWN` and then
+    /// zeroed `FRAME_TIMINGS` for each. A later callback or presentation sends
     /// nothing more for them. The second value: a drag resize waited for the
     /// callback that did not come (it goes now).
     pub(super) fn frames_due(&mut self, now: Instant) -> Option<(Vec<u64>, bool)> {
@@ -636,6 +713,18 @@ impl FrameSync {
         let release = missed && self.release.take().is_some();
         Some((out, release))
     }
+}
+
+/// A counter value as the X SYNC INT64 it is (mutter's `int64_t`).
+fn int64(v: u64) -> i64 {
+    v as i64
+}
+
+/// mutter's `serial % 2 == 1` on its `int64_t`: C's remainder of a negative
+/// odd value is -1, so only a positive odd value is odd
+/// (meta-sync-counter.c:336-337).
+fn odd(v: u64) -> bool {
+    int64(v) % 2 == 1
 }
 
 fn refresh_or_default(refresh_us: u32) -> u32 {
@@ -863,6 +952,90 @@ mod tests {
     }
 
     #[test]
+    fn a_wait_that_wraps_to_zero_is_still_a_request() {
+        // ux_s8small 2: `wait = serial + 240` is 0 at serial -240 (2^64 - 240
+        // as the u64 the model keeps), which used to read as "no request":
+        // timeout() returned at `wait == 0` and never cleared requested_at,
+        // so remaining() stayed Some(0) and the main loop never slept, and a
+        // second request was accepted while one was outstanding. Practically
+        // unreachable (GTK 3 and Qt count up from 0); a latent spin all the
+        // same. The request is keyed on requested_at, as mutter keys it on
+        // its timeout source (meta-sync-counter.c:226-229, 296-303)
+        let serial = 0u64.wrapping_sub(240);
+        assert_eq!(serial.wrapping_add(WAIT_DELTA), 0, "the wrap");
+        let mut s = extended();
+        s.update_serial(serial, at(0));
+        assert_eq!(s.request(at(0)), Some(0), "the request goes, wait 0");
+        assert!(s.has_wait(), "an outstanding request");
+        assert!(!s.can_request(), "one outstanding, whatever its value");
+        assert_eq!(s.request(at(1)), None);
+        assert_eq!(
+            s.remaining(at(400)),
+            Some(Duration::from_millis(600)),
+            "its 1 s bound, never due before it"
+        );
+        assert!(!s.timeout(at(999)), "before the bound");
+        assert!(s.timeout(at(1000)), "the bound ends it");
+        assert!(!s.has_wait() && s.remaining(at(1000)).is_none());
+        assert!(!s.can_request(), "disabled, as after any timeout");
+        // and an answer ends it as any other: 0 is >= the wait 0
+        let mut s = extended();
+        s.update_serial(serial, at(0));
+        s.request(at(0));
+        let a = s.alarm_notify(0, at(10));
+        assert!(a.answered && !s.has_wait() && s.remaining(at(10)).is_none());
+        assert!(s.can_request() && !s.frozen());
+    }
+
+    #[test]
+    fn counter_values_compare_as_the_int64_they_are() {
+        // the X SYNC counter is an INT64 and so are mutter's serials
+        // (meta-sync-counter.h:34-35): -240 < 0 = its wait, so it freezes
+        // (is_waiting, meta-sync-counter.c:340), -238 is no answer to a wait
+        // of 0 (296), 0 is; C's `serial % 2 == 1` (336-337) is false for a
+        // negative odd value, which freezes only below the wait. The bridge's
+        // unsigned compare read -238 >= 0 and thawed the window at -240
+        let v = |n: i64| n as u64;
+        for basic in [false, true] {
+            let mut s = if basic {
+                let mut b = FrameSync::default();
+                b.set_counters(&[10]);
+                b.set_alarm(Some(20));
+                b
+            } else {
+                extended()
+            };
+            s.update_serial(v(-240), at(0));
+            assert_eq!(s.request(at(0)), Some(0));
+            assert!(s.frozen(), "-240 is below the wait of 0");
+            let a = s.alarm_notify(v(-239), at(1));
+            assert!(!a.answered && s.frozen(), "-239 < 0");
+            let a = s.alarm_notify(v(-238), at(2));
+            assert!(!a.answered && s.frozen(), "-238 < 0: no answer");
+            if basic {
+                assert_eq!(a.frame, None);
+            } else {
+                assert_eq!(a.frame, Some(v(-238)), "an even value: a frame");
+            }
+            let a = s.alarm_notify(0, at(3));
+            assert!(a.answered && !s.frozen(), "0 answers the wait of 0");
+        }
+        // a negative odd value is not mutter's odd (C's -259 % 2 is -1): past
+        // the wait, which stays after its answer, it freezes nothing; a
+        // positive odd value does. Before any request the wait is 0, so a
+        // negative value freezes the window as on mutter
+        let mut s = extended();
+        s.update_serial(v(-500), at(0));
+        assert!(s.frozen(), "below mutter's initial wait serial of 0");
+        assert_eq!(s.request(at(0)), Some(v(-260)));
+        assert!(s.alarm_notify(v(-260), at(1)).answered);
+        s.alarm_notify(v(-259), at(2));
+        assert!(!s.frozen(), "-259: not odd in C, and past the kept wait");
+        s.alarm_notify(1, at(3));
+        assert!(s.frozen(), "1 is odd");
+    }
+
+    #[test]
     fn frames_are_queued_only_for_even_extended_values_and_one_per_value() {
         let mut s = extended();
         assert_eq!(s.alarm_notify(9, at(0)).frame, None, "odd");
@@ -870,12 +1043,92 @@ mod tests {
         assert_eq!(s.alarm_notify(12, at(2)).frame, Some(12));
         let (id, carried) = s.commit(at(3), true, false);
         assert_eq!(carried, 2, "one commit carries both");
+        // (newest first, as mutter's prepended list: ux_s8small 5)
         let (drawn, _) = s.frame_done(at(10), 77, true);
-        assert_eq!(drawn, vec![(10, None), (12, None)], "one FRAME_DRAWN each");
-        assert_eq!(s.presented(id, Some((5, 0))), vec![(10, 77), (12, 77)]);
+        assert_eq!(drawn, vec![(12, None), (10, None)], "one FRAME_DRAWN each");
+        assert_eq!(s.presented(id, Some((5, 0))), vec![(12, 77), (10, 77)]);
         assert_eq!(s.presented(id, Some((5, 0))), vec![], "one TIMINGS each");
         let (drawn, _) = s.frame_done(at(20), 78, true);
         assert!(drawn.is_empty(), "nothing more");
+    }
+
+    #[test]
+    fn frames_go_newest_first_as_mutters_prepended_list_has_them() {
+        // ux_s8small 5: meta_sync_counter_queue_frame_drawn prepends each
+        // frame (g_list_prepend, meta-sync-counter.c:491) and every walk of
+        // the list starts at its head: finish_incomplete (the timer, 544-567),
+        // send_frame_drawn (after the paint, 569-585) and complete_frame (the
+        // presentation, 511-542) each send the newest frame first
+        let mut s = extended();
+        s.alarm_notify(2, at(0));
+        s.arm_timer(at(0));
+        assert_eq!(s.frames_due(at(0)), Some((vec![2], false)), "at once");
+        // two even values inside one six-interval wait: by the timer
+        for v in [3, 4, 5, 6] {
+            s.alarm_notify(v, at(10));
+        }
+        s.arm_timer(at(10));
+        let due = at(0) + Duration::from_micros(100_002);
+        assert_eq!(s.frames_due(due), Some((vec![6, 4], false)), "newest first");
+        // two carried by one commit: its callback, then its presentation
+        s.alarm_notify(8, at(200));
+        s.alarm_notify(10, at(201));
+        let (id, carried) = s.commit(at(202), true, false);
+        assert_eq!(carried, 2);
+        let (drawn, _) = s.frame_done(at(210), 7, true);
+        assert_eq!(drawn, vec![(10, None), (8, None)], "newest first");
+        assert_eq!(s.presented(id, Some((9, 0))), vec![(10, 7), (8, 7)]);
+    }
+
+    #[test]
+    fn a_painted_timer_comes_forward_to_the_paint_pace_never_later() {
+        // ux_s8small 3: mutter's paint() cancels the frame-message timer of
+        // a window it paints (meta-window-actor-x11.c:1137-1145): an armed
+        // six-interval timer goes to the paint pace, one refresh interval
+        // after the last FRAME_DRAWN (or at once when that is past)
+        let mut s = extended();
+        s.alarm_notify(2, at(0));
+        s.arm_timer(at(0));
+        assert_eq!(s.frames_due(at(0)), Some((vec![2], false)));
+        s.alarm_notify(4, at(5));
+        s.arm_timer(at(5));
+        assert_eq!(
+            s.frame_deadline(),
+            Some(at(0) + Duration::from_micros(100_002))
+        );
+        s.rearm_timer_paint(at(8));
+        assert_eq!(
+            s.frame_deadline(),
+            Some(at(0) + Duration::from_micros(16_667)),
+            "the paint pace"
+        );
+        // past one interval since the last: at once
+        let mut l = extended();
+        l.alarm_notify(2, at(0));
+        l.arm_timer(at(0));
+        l.frames_due(at(0));
+        l.alarm_notify(4, at(40));
+        l.arm_timer(at(40));
+        l.rearm_timer_paint(at(50));
+        assert_eq!(l.frame_deadline(), Some(at(50)));
+        // never later than it was armed (a refresh interval learnt since
+        // that is longer than the six intervals it was armed with), and
+        // nothing armed stays so
+        let mut e = extended();
+        e.alarm_notify(2, at(0));
+        e.arm_timer(at(0));
+        e.frames_due(at(0));
+        e.alarm_notify(4, at(5));
+        e.arm_timer(at(5));
+        e.set_refresh_us(200_000);
+        e.rearm_timer_paint(at(8));
+        assert_eq!(
+            e.frame_deadline(),
+            Some(at(0) + Duration::from_micros(100_002))
+        );
+        let mut n = extended();
+        n.rearm_timer_paint(at(0));
+        assert_eq!(n.frame_deadline(), None);
     }
 
     #[test]

@@ -237,10 +237,28 @@ impl State {
     }
 
     /// The unshown window `w` moved or was resized (its ConfigureNotify).
+    /// One that comes onto the screen has its frame-message timer armed at
+    /// mutter's six refresh intervals for a window no stage view shows, but
+    /// mutter paints it now, and its `paint()` cancels that timer and gives
+    /// the queued frames to the paint, whose after_paint sends them
+    /// (meta-window-actor-x11.c:1137-1145, 1219-1229): its timer goes to the
+    /// paint pace (`rearm_timer_paint`), as `unshown_arm` arms one for a
+    /// window on the screen.
     pub(super) fn unshown_configured(&mut self, w: Window, rect: (i16, i16, u16, u16)) {
-        if let Some(u) = self.unshown.get_mut(&w) {
-            u.rect = rect;
+        let (screen, refresh_us, now) = (self.screen, self.refresh_us, (self.commit_clock)());
+        let Some(u) = self.unshown.get_mut(&w) else {
+            return;
+        };
+        let was_on = on_screen(u.rect, screen);
+        u.rect = rect;
+        if was_on || !on_screen(rect, screen) || !u.frame_sync.timer_armed() {
+            return;
         }
+        u.frame_sync.set_refresh_us(refresh_us);
+        u.frame_sync.rearm_timer_paint(now);
+        crate::vlog!(
+            "-showwindows: {w:#x} (not shown) came onto the screen: its frame messages go at the paint pace"
+        );
     }
 
     /// The unshown windows' due frame messages: `FRAME_DRAWN`, then zeroed

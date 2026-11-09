@@ -7005,6 +7005,145 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_held_step_waits_at_the_answered_frames_callback_while_the_counter_is_odd_again() {
+        // ux_s8small 6 (S8 verifier 3.1): the client answers, then begins its
+        // next frame (an odd value) before the callback of the answered
+        // frame's commit. mutter's after_paint -> check_update_resize returns
+        // while meta_sync_counter_is_waiting (window-x11.c:4428-4443; odd:
+        // meta-sync-counter.c:336-338), so the step goes at the after_paint
+        // of the paint the even write makes at once (no_delay_frame). Here
+        // the callback while odd sends nothing, and the even write's paint
+        // is followed by the step
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        assert_eq!(
+            content_commits(&bed, w, before).len(),
+            1,
+            "the answered frame"
+        );
+        set_counter(&bed, c, 241);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.frozen(), "odd again");
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert!(
+            configures(&ev).is_empty() && requests(&bed, &ev).is_empty(),
+            "no step while the counter is odd: {ev:?}"
+        );
+        set_counter(&bed, c, 242);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 2, "the frame at the even write");
+        assert_eq!(
+            after[1].buffer,
+            Some((300, 200)),
+            "the paint, then the step"
+        );
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "the held step: {ev:?}");
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(requests(&bed, &ev)[0][2], 482, "serial 242 + 240");
+        // that paint's callback sends nothing more
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(configures(&client_events(&bed, w)), vec![], "once");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_held_step_waits_at_the_requests_bound_while_the_counter_is_odd() {
+        // ux_s8small 6, the request's bound: mutter's sync_request_timeout
+        // calls check_update_resize too (meta-sync-counter.c:209-215), which
+        // returns while the counter is odd; the step goes after the paint of
+        // the even write, with a request again (the write re-enabled the
+        // alarm, 305-309)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        let before = content_count(&bed, w);
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        // a frame begun and not finished within the request's second
+        set_counter(&bed, c, 1);
+        bed.settle();
+        advance(1000);
+        bed.settle();
+        bed.mutter.release_frames();
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert!(
+            configures(&ev).is_empty(),
+            "no step at the bound while odd: {ev:?}"
+        );
+        assert!(!bed.state.windows[&w].frame_sync.has_wait(), "it timed out");
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(
+            content_commits(&bed, w, before).len(),
+            1,
+            "the frame at the write"
+        );
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "the held step: {ev:?}");
+        assert_eq!(requests(&bed, &ev).len(), 1, "re-enabled: {ev:?}");
+        assert_eq!(requests(&bed, &ev)[0][2], 242, "serial 2 + 240");
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(configures(&client_events(&bed, w)), vec![], "once");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_held_step_of_a_covered_window_goes_at_the_even_write_after_an_odd_one() {
+        // ux_s8small 6, a covered window (its frame callbacks do not come):
+        // the answered frame's step goes when its callback misses its
+        // deadline, but not while the counter is odd again; it goes at the
+        // even write (whose paint can make no commit here: the callback is
+        // still outstanding), as mutter's after_paint of the stage paint
+        // after the write sends it for an obscured window too
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = sync_window(&mut bed, true, 0);
+        bed.mutter.books().hold_frames = true;
+        drag_configure(&mut bed, w, (300, 200));
+        drag_configure(&mut bed, w, (320, 220));
+        assert_eq!(configures(&client_events(&bed, w)), vec![(300, 200)]);
+        set_counter(&bed, c, 240);
+        bed.settle();
+        set_counter(&bed, c, 241);
+        bed.settle();
+        advance(101);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(
+            drawn_serials(&bed, &ev),
+            [240],
+            "the missed callback's frame"
+        );
+        assert!(
+            configures(&ev).is_empty(),
+            "no step at the missed callback while odd: {ev:?}"
+        );
+        set_counter(&bed, c, 242);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(configures(&ev), vec![(320, 220)], "the held step: {ev:?}");
+        assert_eq!(requests(&bed, &ev).len(), 1, "{ev:?}");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
     fn a_maximise_while_a_drag_step_waits_drops_that_step() {
         let mut bed = bed!(true, []);
         use_fake_clock(&mut bed);
@@ -7557,6 +7696,184 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// A window of the client mapped and shown that has not drawn: its
+    /// first frame waits for its first damage, up to the 250 ms hold (the
+    /// redirect comes after the DAMAGE made at CreateNotify, so it is no
+    /// draw: `a_new_windows_first_commit_waits_for_its_first_damage`).
+    fn undrawn_window(bed: &mut Bed, rect: (i16, i16, u16, u16)) -> Window {
+        let w = unmapped_window(bed, rect);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        redirect(bed, w);
+        bed.client.map_window(w).unwrap();
+        w
+    }
+
+    #[test]
+    fn a_first_size_wait_ends_in_its_turn_and_the_first_frame_hold_stays_the_poll_deadline() {
+        // ux_s8small 1, verified: S8's review (s8r6 5.2) asked whether a
+        // first frame that waits for its first size (`Shown::first_size`)
+        // longer than the 250 ms first-frame hold spins the loop, try_paint
+        // returning at that gate before CommitHold::blocked. That wait never
+        // reaches a poll: configure_size starts it in after_dispatch and
+        // first_frames_sized ends it in the same turn, before the poll
+        // timeout is taken. So the hold's own bound is the poll's deadline:
+        // the loop sleeps until it, and a client that never draws gets its
+        // first frame at 250 ms (a skip of that hold, as round 1 of this task
+        // made, left the loop no deadline at all)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let w = undrawn_window(&mut bed, (20, 20, 200, 150));
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].frames, 0, "no damage: no frame yet");
+        // the compositor's first configure gives it another size (it opens
+        // maximised): X is resized and the first frame waits for that size
+        let ((), lines) = crate::logcap::capture(|| {
+            configure_states(&mut bed, w, (400, 300), &[1]);
+        });
+        let said = |text: &str| lines.iter().any(|(_, l)| l.contains(text));
+        assert!(
+            said("first frame waits for its configured size"),
+            "the wait was armed: {lines:?}"
+        );
+        assert!(said("first frame at its configured size"), "and ended");
+        let s = &bed.state.windows[&w];
+        assert!(!s.first_size, "the wait ended in its turn");
+        assert_eq!(x_size(&bed, w), (400, 300));
+        assert_eq!(s.frames, 0, "no damage at the new size yet");
+        assert!(s.commit_hold.holding(), "the first frame's hold");
+        advance(100);
+        let timeout = bed.state.commit_timeout_ms();
+        assert!(
+            timeout.is_some_and(|t| t > 0 && t <= 250 - 100),
+            "the hold's bound is the poll's deadline: {timeout:?}"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 10, "{turns} turns over a second");
+        let after = content_commits(&bed, w, 0);
+        assert_eq!(after.len(), 1, "the first frame at the hold's bound");
+        assert_eq!(after[0].buffer, Some((400, 300)), "at the configured size");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_maximise_wait_does_not_spin_the_main_loop_past_the_first_frame_hold() {
+        // ux_s8small 1, the same gate that can outlast the hold: E10's
+        // pre-map one-axis maximise waits up to FIRST_AXES_HOLD (500 ms) for
+        // the configure that carries its axis, and try_paint returns at that
+        // gate before CommitHold::blocked, so from the 250 ms first-frame
+        // hold's bound to the axes' bound every turn had a poll timeout of 0
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = bed.window((20, 20, 220, 140), false, &[vert]);
+        redirect(&bed, w);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert!(bed.state.windows[&w].first_axes.is_some(), "the axes wait");
+        assert!(
+            bed.state.windows[&w].commit_hold.holding(),
+            "the 250 ms hold"
+        );
+        advance(300);
+        bed.settle();
+        assert_eq!(buffer_commits(&bed, w), Vec::<(i32, i32)>::new());
+        assert_ne!(
+            bed.state.commit_timeout_ms(),
+            Some(0),
+            "a hold behind the axes wait is not a poll timeout"
+        );
+        // the loop's turns as the main loop times them: the axes' bound is
+        // its own deadline (axes_timeout_ms)
+        let (mut turns, mut virtual_ms) = (0u32, 0u64);
+        while virtual_ms < 1000 && turns < 1000 {
+            let timeout = bed
+                .state
+                .commit_timeout_ms()
+                .into_iter()
+                .chain(bed.state.axes_timeout_ms())
+                .min()
+                .unwrap_or(1000);
+            let ms = u64::try_from(timeout.max(0)).unwrap_or(1000);
+            advance(ms);
+            bed.settle();
+            virtual_ms += ms;
+            turns += 1;
+        }
+        assert!(
+            turns < 10,
+            "the axes wait spun the loop {turns} times over a second"
+        );
+        assert_eq!(
+            buffer_commits(&bed, w),
+            vec![(220, 140)],
+            "shown as it is at the axes' bound"
+        );
+    }
+
+    #[test]
+    fn a_dialog_of_a_parent_suspended_before_its_first_frame_does_not_spin_the_main_loop() {
+        // ux_s8small 1, the other wait before CommitHold::blocked that the
+        // parent walk missed (integration of int58/59, item 3): a transient
+        // child's first frame waits for its parent's (review F4), and a
+        // parent the compositor suspended before its first frame has none
+        // until it is unsuspended, so the child's expired 250 ms hold was a
+        // poll timeout of 0 on every turn (the parent's own hold is skipped
+        // while it is suspended)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let p = undrawn_window(&mut bed, (20, 20, 300, 200));
+        bed.settle();
+        assert_eq!(bed.state.windows[&p].frames, 0, "no first frame yet");
+        configure_states(&mut bed, p, (0, 0), &[9]);
+        assert!(bed.state.windows[&p].suspended, "suspended");
+        let w = unmapped_window(&bed, (60, 60, 120, 80));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[p],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].parent, Some(p), "the dialog's parent");
+        advance(300);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].frames, 0, "behind its parent");
+        assert_ne!(
+            bed.state.commit_timeout_ms(),
+            Some(0),
+            "a hold behind a suspended parent is not a poll timeout"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(
+            turns < 100,
+            "a dialog of a suspended parent spun the loop {turns} times over a second"
+        );
+        // unsuspended: both first frames go
+        configure_states(&mut bed, p, (0, 0), &[]);
+        assert!(!bed.state.windows[&p].suspended);
+        advance(250);
+        bed.settle();
+        bed.settle();
+        assert_eq!(content_count(&bed, p), 1, "the parent's first frame");
+        assert_eq!(content_count(&bed, w), 1, "the dialog's, after it");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     #[test]
     fn a_resize_hold_on_an_odd_counter_window_does_not_spin_the_main_loop() {
         // B1: a maximise's 100 ms hold (no sync request) on a window whose
@@ -7638,7 +7955,9 @@ pub(super) mod tests {
         let ev = client_events(&bed, w);
         let drawn = frame_msgs(&bed, &ev, false);
         let serials: Vec<u32> = drawn.iter().map(|d| d[0]).collect();
-        assert_eq!(serials, vec![2, 4], "one FRAME_DRAWN each, in order");
+        // newest first, as mutter's send_frame_drawn walks its prepended
+        // list (meta-sync-counter.c:491, 569-585; ux_s8small 5)
+        assert_eq!(serials, vec![4, 2], "one FRAME_DRAWN each, newest first");
         let t = u64::from(drawn[0][2]) | (u64::from(drawn[0][3]) << 32);
         assert!(
             (framesync::frame_time(before)..=framesync::frame_time(after)).contains(&t),
@@ -7650,7 +7969,8 @@ pub(super) mod tests {
         let ev = client_events(&bed, w);
         let timings = frame_msgs(&bed, &ev, true);
         assert_eq!(timings.len(), 2, "one TIMINGS each: {timings:?}");
-        for (d, serial) in timings.iter().zip([2, 4]) {
+        // (complete_frame's walk, 511-542: newest first too)
+        for (d, serial) in timings.iter().zip([4, 2]) {
             assert_eq!(d[0], serial);
             let offset = framesync::frame_time(presented) as i64 - t as i64;
             assert_eq!(d[2] as i32 as i64, offset, "presentation - t, in us");
@@ -8085,6 +8405,176 @@ pub(super) mod tests {
         advance(6);
         bed.settle();
         assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [6]);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_unshown_window_moved_onto_the_screen_gets_its_frames_at_the_paint_pace() {
+        // ux_s8small 3: a window the bridge never shows (a drag icon) off the
+        // screen has its frames on mutter's six-interval timer; moved onto
+        // the screen, mutter paints it, and its paint() cancels that timer
+        // and gives the frames to the paint, whose after_paint sends them
+        // (meta-window-actor-x11.c:1137-1145, 1219-1229): FRAME_DRAWN at the
+        // paint pace (one refresh interval after the last), not up to the six
+        // intervals (100 ms) later
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_or_sync_window(&bed, (-50, -50, 24, 24), 2);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_WINDOW_TYPE"),
+                AtomEnum::ATOM,
+                &[bed.atom(b"_NET_WM_WINDOW_TYPE_DND")],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(bed.state.unshown.contains_key(&w), "followed, not shown");
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [2],
+            "at map: at once"
+        );
+        // off the screen: the next frame waits for the six intervals
+        advance(5);
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.settle();
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        assert!(
+            bed.state.commit_timeout_ms().is_some_and(|t| t > 80),
+            "mutter's timer for a window on no stage view"
+        );
+        // onto the screen 5 ms later
+        advance(5);
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(300).y(200))
+            .unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "still not shown");
+        assert!(
+            bed.state.commit_timeout_ms().is_some_and(|t| t <= 7),
+            "the paint pace: 16.667 ms after the last FRAME_DRAWN"
+        );
+        advance(6);
+        bed.settle();
+        assert!(
+            drawn_serials(&bed, &client_events(&bed, w)).is_empty(),
+            "16 ms"
+        );
+        advance(1);
+        bed.settle();
+        assert_eq!(
+            drawn_serials(&bed, &client_events(&bed, w)),
+            [4],
+            "one refresh interval after the last, not six"
+        );
+        assert_eq!(bed.state.commit_timeout_ms(), None, "nothing more due");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn frames_queued_inside_one_wait_go_newest_first() {
+        // ux_s8small 5: mutter prepends each queued frame (g_list_prepend,
+        // meta-sync-counter.c:491) and finish_incomplete walks the list from
+        // its head (544-567), so two even values inside one six-interval
+        // wait get their FRAME_DRAWN newest first, each followed by its
+        // zeroed FRAME_TIMINGS
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_or_sync_window(&bed, (-99, -99, 1, 1), 2);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(drawn_serials(&bed, &client_events(&bed, w)), [2]);
+        advance(10);
+        for v in [3, 4, 5, 6] {
+            set_counter(&bed, c, v);
+        }
+        bed.settle();
+        assert!(drawn_serials(&bed, &client_events(&bed, w)).is_empty());
+        advance(91);
+        bed.settle();
+        let ev = client_events(&bed, w);
+        assert_eq!(drawn_serials(&bed, &ev), [6, 4], "newest first: {ev:?}");
+        assert_eq!(
+            frame_msgs(&bed, &ev, true),
+            [[6, 0, 0, 0, 2000], [4, 0, 0, 0, 2000]]
+        );
+        let (drawn, timings) = (
+            bed.atom(b"_NET_WM_FRAME_DRAWN"),
+            bed.atom(b"_NET_WM_FRAME_TIMINGS"),
+        );
+        let order: Vec<(u32, u32)> = ev
+            .iter()
+            .filter_map(|e| match e {
+                ClientEv::Msg(t, d) if *t == drawn || *t == timings => Some((*t, d[0])),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            order,
+            [(drawn, 6), (timings, 6), (drawn, 4), (timings, 4)],
+            "each FRAME_DRAWN with its FRAME_TIMINGS, as finish_incomplete"
+        );
+    }
+
+    #[test]
+    fn a_grab_confined_to_an_unshown_window_keeps_its_counter_property_followed() {
+        // ux_s8small 4: a core grab confined to a window the bridge does not
+        // show made watch_confine set the bridge's selection on it to
+        // StructureNotify alone, dropping the PropertyChange that
+        // unshown_track added: a later _NET_WM_SYNC_REQUEST_COUNTER change
+        // was no longer read. The selections are ORed now
+        let mut bed = bed!(true, []);
+        let (w, c) = unmapped_or_sync_window(&bed, (-99, -99, 1, 1), 0);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(bed.state.unshown[&w].frame_sync.counter(), Some(c));
+        let mask = |bed: &Bed| {
+            bed.state
+                .x
+                .get_window_attributes(w)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .your_event_mask
+        };
+        assert!(
+            mask(&bed).contains(EventMask::PROPERTY_CHANGE),
+            "unshown_track's"
+        );
+        let client = bed.state.client_of(w);
+        bed.state.confine_grab_fact(&crate::xvfb::wmfacts::Fact {
+            client,
+            time: 1,
+            what: crate::xvfb::wmfacts::What::GrabPointer {
+                window: w,
+                owner_events: false,
+                event_mask: 0,
+                pointer_mode: 1,
+                keyboard_mode: 1,
+                confine_to: w,
+                cursor: 0,
+                grab_time: 1,
+                status: 0,
+            },
+        });
+        bed.settle();
+        let m = mask(&bed);
+        assert!(
+            m.contains(EventMask::STRUCTURE_NOTIFY) && m.contains(EventMask::PROPERTY_CHANGE),
+            "the confine window's watch and the counter's: {m:?}"
+        );
+        // the client's counter property changes: the new counter is followed
+        let paced = new_counters(&bed, w);
+        bed.settle();
+        assert_eq!(
+            bed.state.unshown[&w].frame_sync.counter(),
+            Some(paced),
+            "the counter property re-read"
+        );
         assert_eq!(bed.state.x_errors, Vec::<String>::new());
     }
 

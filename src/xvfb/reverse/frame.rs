@@ -1457,7 +1457,9 @@ impl State {
             return Ok(());
         }
         // a first frame that waits for the size the first configure gave the
-        // X window (`Shown::first_size`)
+        // X window (`Shown::first_size`): within the turn that resized X
+        // (`first_frames_sized` ends it before the poll timeout is taken), so
+        // the hold's bound needs no skip for it (`behind_a_wait`)
         if self
             .windows
             .get(&w)
@@ -1470,7 +1472,9 @@ impl State {
         // so the client's own size is never painted first; a request's also
         // ends at the extension's answer plus one roundtrip (`AxesMark`). The
         // wait is bounded: `axes_due` ends it at FIRST_AXES_HOLD (the window
-        // is then shown as it is, and says so once)
+        // is then shown as it is, and says so once). It can outlast the first
+        // frame's hold, whose expired bound the poll timeout skips meanwhile
+        // (`behind_a_wait`)
         if self
             .windows
             .get(&w)
@@ -1479,8 +1483,11 @@ impl State {
             return Ok(());
         }
         // X is being resized for a configure: the commit that answers it
-        // waits for X's answer, which comes within this main-loop turn
-        // (configack.rs); one now would answer it with the old size
+        // waits for X's answer (configack.rs), which comes within this
+        // main-loop turn, or, for a held drag step that a thawing write sent
+        // after that turn's roundtrip (`framesync_alarm`), with the step's
+        // ConfigureNotify, which wakes the loop; one now would answer it
+        // with the old size
         if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
             return Ok(());
         }

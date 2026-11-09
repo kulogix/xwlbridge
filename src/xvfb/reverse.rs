@@ -9221,6 +9221,9 @@ impl State {
     /// The first frames that waited for their X window's configured size
     /// (`Shown::first_size`) go now: the X events queued before the
     /// geometry replies are worked, so each window's size is the server's.
+    /// Every turn of the main loop, before its poll timeout is taken: no
+    /// window waits for its first size at a poll (`commit_timeout_ms` needs
+    /// no skip for that wait, `behind_a_wait`).
     fn first_frames_sized(&mut self) {
         let waited: Vec<Window> = self
             .windows
@@ -12464,6 +12467,21 @@ impl State {
         }
         // an answer, an even value after an odd one: the window thaws now
         self.paint(w);
+        // a drag resize held while the counter froze the window again goes
+        // after that paint (`framesync_release`), as mutter's after_paint of
+        // the paint the thaw makes at once sends it (`no_delay_frame` for
+        // the odd-then-even write, meta-sync-counter.c:287-291, 311-316, and
+        // `schedule_update_now`, meta-window-actor-x11.c:316-333)
+        if self
+            .windows
+            .get_mut(&w)
+            .is_some_and(|s| s.frame_sync.take_held_release())
+        {
+            crate::vlog!(
+                "-showwindows: {w:#x} thawed: the drag resize the sync request held back goes"
+            );
+            self.framesync_send_deferred(w);
+        }
     }
 
     /// A frame was queued: which commit shows it. mutter queues a redraw of
@@ -12550,8 +12568,33 @@ impl State {
             }
         }
         if release {
-            self.framesync_send_deferred(w);
+            self.framesync_release(w);
         }
+    }
+
+    /// The drag step held back for the answered frame may go (that frame's
+    /// commit was painted, its callback did not come in time, or the
+    /// request aged out), unless the counter waits again: the client wrote
+    /// an odd value since, or one below the wait. mutter's
+    /// `check_update_resize` returns while `meta_sync_counter_is_waiting`
+    /// (window-x11.c:4428-4443, meta-sync-counter.c:333-344), and its next
+    /// after_paint, which only a thawed window gets, sends the step: the
+    /// paint the even write makes at once (the odd-then-even write is
+    /// mutter's `no_delay_frame`). Here `framesync_alarm` sends it right
+    /// after its paint at the write that thaws the window
+    /// (`take_held_release`).
+    fn framesync_release(&mut self, w: Window) {
+        if let Some(s) = self.windows.get_mut(&w)
+            && s.deferred_resize.is_some()
+            && s.frame_sync.frozen()
+        {
+            s.frame_sync.hold_release();
+            crate::vlog!(
+                "-showwindows: {w:#x} the drag resize the sync request held back waits: its counter freezes the window again"
+            );
+            return;
+        }
+        self.framesync_send_deferred(w);
     }
 
     fn framesync_frame_drawn(&self, w: Window, serial: u64, t: u64) {
@@ -12655,7 +12698,7 @@ impl State {
                 crate::vlog!(
                     "-showwindows: {w:#x} sync request timed out after 1 s: the window thaws"
                 );
-                self.framesync_send_deferred(w);
+                self.framesync_release(w);
             }
             if let Some((serials, release)) = frames {
                 let t = framesync::frame_time(monotonic_ns().map_or(0, |ns| ns / 1000));
@@ -12664,7 +12707,7 @@ impl State {
                     self.framesync_timings(w, serial, t, None);
                 }
                 if release {
-                    self.framesync_send_deferred(w);
+                    self.framesync_release(w);
                 }
             }
         }
@@ -12681,29 +12724,34 @@ impl State {
     /// hold cannot end and its expired bound would otherwise be a `Some(0)`
     /// every turn and keep the loop awake. The hold is re-evaluated when the
     /// window is unsuspended (`try_paint` calls `blocked` then), exactly as
-    /// for a window that is not suspended.
+    /// for a window that is not suspended. So is the hold of a child whose
+    /// first frame waits for a suspended parent's (`behind_a_wait`).
     ///
-    /// The hold of a window behind a sync counter's freeze is skipped
-    /// ([`State::behind_frozen`]): `try_paint` returns before
-    /// [`CommitHold::blocked`] for it, so the hold cannot end and its expired
-    /// bound would otherwise be a `Some(0)` every turn and keep the loop
-    /// awake (an odd counter has no time limit). The hold is looked at again
-    /// when the window thaws: `framesync_alarm` paints at the even write or
-    /// the answer, a request's timeout (`framesync_tick`) marks the window
-    /// dirty for the paint after it, and a child waiting for that first frame
-    /// is painted with the dirty windows after it. The frame-sync deadlines
-    /// below count for every window, frozen and suspended ones included: the
-    /// request's 1 s bound, the frame-message timer and the odd freeze's log
-    /// are what end a freeze or are due during one. So does the
-    /// frame-message timer of each window the bridge does not show
-    /// (`unshown`), which has nothing else.
+    /// The hold of a window behind a sync counter's freeze, or behind
+    /// another wait of `try_paint`'s before [`CommitHold::blocked`] that can
+    /// outlast it, is skipped ([`State::behind_a_wait`]): the hold cannot
+    /// end meanwhile, and its expired bound would otherwise be a `Some(0)`
+    /// every turn and keep the loop awake (an odd counter has no time limit;
+    /// a pre-map maximise's axes wait up to 500 ms, past the first frame's
+    /// 250 ms). The hold is looked at again when the wait ends: for a freeze,
+    /// `framesync_alarm` paints at the even write or the answer, a request's
+    /// timeout (`framesync_tick`) marks the window dirty for the paint after
+    /// it; a first frame is dirty until it is committed, so the dirty pass
+    /// after the configure, the answer or the bound that ends its wait
+    /// (`axes_due`, whose bound is `axes_timeout_ms`'s) paints it, and a
+    /// child waiting for that first frame is painted with the dirty windows
+    /// after it. The frame-sync deadlines below count for every window,
+    /// frozen and suspended ones included: the request's 1 s bound, the
+    /// frame-message timer and the odd freeze's log are what end a freeze
+    /// or are due during one. So does the frame-message timer of each window
+    /// the bridge does not show (`unshown`), which has nothing else.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let until = |d: Instant| d.saturating_duration_since(now);
         let holds = self
             .windows
             .values()
-            .filter(|s| !s.suspended && !self.behind_frozen(s))
+            .filter(|s| !self.behind_a_wait(s))
             .filter_map(|s| s.commit_hold.remaining(now));
         let frame_sync = self.windows.values().flat_map(|s| {
             let f = &s.frame_sync;
@@ -12718,14 +12766,24 @@ impl State {
         Some(us.div_ceil(1000).min(1000) as i32)
     }
 
-    /// `s` cannot paint until a window its sync counter freezes paints
-    /// (`FrameSync::frozen`): it is frozen itself, or its first frame waits
-    /// for its parent's first frame (`try_paint`, review F4) and that parent
-    /// is behind a frozen window in turn. Bounded by the number of windows,
-    /// so a parent cycle cannot loop.
-    fn behind_frozen<'a>(&'a self, mut s: &'a Shown) -> bool {
+    /// `s`'s `try_paint` returns before [`CommitHold::blocked`] for a wait
+    /// whose end wakes the main loop: it is suspended (the configure that
+    /// unsuspends it), its sync counter freezes it (`FrameSync::frozen`: the
+    /// alarm's write, or the request's bound), its first frame waits for the
+    /// configure that carries a pre-map maximise's axes (`Shown::first_axes`:
+    /// that configure, the extension's answer, or `FIRST_AXES_HOLD`, which
+    /// `axes_timeout_ms` wakes the loop for), or its first frame waits for
+    /// its parent's (`try_paint`, review F4) and that parent is behind such a
+    /// wait in turn. Bounded by the number of windows, so a parent cycle
+    /// cannot loop.
+    ///
+    /// Not `Shown::first_size`: that wait ends in the turn that starts it
+    /// (`first_frames_sized`, before the poll timeout is taken), so it is
+    /// never one at a poll, and a `Some(0)` would be the right timeout for a
+    /// wait the next turn ends.
+    fn behind_a_wait<'a>(&'a self, mut s: &'a Shown) -> bool {
         for _ in 0..=self.windows.len() {
-            if s.frame_sync.frozen() {
+            if s.suspended || s.frame_sync.frozen() || (s.frames == 0 && s.first_axes.is_some()) {
                 return true;
             }
             // the parent whose first frame its own waits for (try_paint)
