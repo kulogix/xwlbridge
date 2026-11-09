@@ -18,10 +18,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      # the GNOME backend (feature "gnome") links libpipewire through bindgen; the tests that need a real X server
-      # or a private session bus use Xvfb and dbus-daemon (skipped without them)
+      # the GNOME backend (feature "gnome") links libpipewire through bindgen; the tests that need a real X server,
+      # a real Xwayland or a private session bus use Xvfb, Xwayland and dbus-daemon (skipped without them)
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends
-          pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev xvfb dbus-daemon
+          pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev xvfb xwayland dbus-daemon
           libcairo2 libpango-1.0-0 libpangocairo-1.0-0 fonts-dejavu-core
       # the toolchain pinned in rust-toolchain.toml, with clippy and rustfmt
       - run: rustup toolchain install
