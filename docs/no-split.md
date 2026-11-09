@@ -252,13 +252,17 @@ a phantom header), and the restore configure is converted with the frame it is
 coming back to. The doctor prints the setting and the values in force;
 `-verbose` logs the reason for every window's frame decision.
 
-After a size or state configure, the content commit waits until the X window
-has the size the configure asked for and the client has drawn since (at most
-100 ms, after which what there is is committed). A new window's first frame
-waits for its first draw for at most 250 ms; a draw before its map counts, and
-its DAMAGE object is made when the window is created, not when it is shown. An
-InputOnly top-level gets no DAMAGE object (DAMAGE Create on one is a BadMatch):
-it never draws and is never shown. A ConfigureNotify alone never paints.
+After a configure that resizes the X window, the content commit waits until
+the X window has the size the configure asked for and the client has drawn
+since (at most 100 ms, after which what there is is committed). A state change
+that leaves the X window at its size (a direct retile from one tiled side to
+the other, a maximise of a window already at the maximised size) asks the
+client for nothing: it commits at once, in the new frame, as GNOME's own
+Xwayland moves such a window at once. A new window's first frame waits for its
+first draw for at most 250 ms; a draw before its map counts, and its DAMAGE
+object is made when the window is created, not when it is shown. An InputOnly
+top-level gets no DAMAGE object (DAMAGE Create on one is a BadMatch): it never
+draws and is never shown. A ConfigureNotify alone never paints.
 
 A window with `_NET_WM_SYNC_REQUEST_COUNTER` (GTK 3 and Qt name one) is paced
 by its own frame clock instead, as mutter 50.1 paces it on GNOME's own

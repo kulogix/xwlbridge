@@ -13631,8 +13631,9 @@ pub(super) mod tests {
                 &bed.qh,
             );
         }
-        // A direct retile keeps the X window's size, so the client need not
-        // redraw: the 100 ms RESIZE_HOLD bound ends the hold.
+        // A direct retile keeps the X window's size, so no commit hold
+        // starts (v_retile); the advance past the old 100 ms bound keeps
+        // this test independent of that.
         advance(100);
 
         if pending {
@@ -13758,6 +13759,213 @@ pub(super) mod tests {
             (0, 0),
             "S {scale} pending {pending}: CPU frames"
         );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_retile: a tile and a direct retile (Super+Left, Super+Right on a
+    /// window tiled left, and back) at the size X has already ask the client
+    /// for nothing, so each configure's ack goes at once with the content
+    /// commit that lays the window out in its new frame (the margin on the
+    /// untiled side): no damage and no 100 ms bound, as mutter moves an X11
+    /// window at once on its own Xwayland (window-x11.c:1390-1417) and a
+    /// Wayland toplevel at the commit that acks (meta-window-wayland.c:
+    /// 597-598). (a)-(c) each configure commits once in its own turn, at S=1
+    /// and S=2; (d) a retile while the last commit's frame callback is
+    /// outstanding commits at that callback, not before it. Mutation M1: drop
+    /// `&& !keeps_size` in `configure_states` (the damage wait for every state
+    /// change): (a) fails for "tile left".
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_same_size_retile_acks_and_commits_in_its_own_turn() {
+        for scale in [1u32, 2] {
+            same_size_retile_case(scale);
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    fn same_size_retile_case(scale: u32) {
+        use crate::xvfb::decor::{
+            FrameGeom, RESIZE_MARGIN, TILE_BOTTOM, TILE_LEFT, TILE_RIGHT, TILE_TOP,
+        };
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, scale);
+        let w = shown_depth(&mut bed, 24, 220, 140);
+        bed.client.sync().unwrap();
+        bed.settle();
+        let x_size = bed.state.windows[&w].x_size();
+        let last = content_commits(&bed, w, 0)
+            .pop()
+            .expect("the window's frame");
+        let geometry = last.geometry.expect("a committed window geometry");
+        let size = (geometry.2, geometry.3);
+        let left = TILE_LEFT | TILE_TOP | TILE_BOTTOM;
+        let right = TILE_RIGHT | TILE_TOP | TILE_BOTTOM;
+        // xdg_toplevel_state 5 TILED_LEFT, 6 TILED_RIGHT, 7 TILED_TOP, 8 TILED_BOTTOM
+        let steps: [(&str, [u32; 3], u8, i32); 3] = [
+            ("tile left", [5, 7, 8], left, 0),
+            ("retile right", [6, 7, 8], right, RESIZE_MARGIN),
+            ("retile left", [5, 7, 8], left, 0),
+        ];
+        let mut buffer = None;
+        for (step, states, tiles, margin_x) in steps {
+            let before = content_count(&bed, w);
+            let serial = configure_states(&mut bed, w, size, &states);
+            let after = content_commits(&bed, w, before);
+            // (a) one content commit in the configure's own turn, acking it
+            assert_eq!(after.len(), 1, "S {scale} {step}: {after:?}");
+            assert_eq!(after[0].acked, Some(serial), "S {scale} {step}: the ack");
+            // (b) X keeps its size and the window its geometry size; the
+            // margin is on the untiled side
+            let s = &bed.state.windows[&w];
+            assert_eq!(s.x_size(), x_size, "S {scale} {step}: X was resized");
+            assert_eq!(s.frame, FrameGeom::framed(tiles), "S {scale} {step}");
+            assert!(!s.commit_hold.holding(), "S {scale} {step}: a hold is left");
+            let g = after[0].geometry.expect("the commit's window geometry");
+            assert_eq!((g.2, g.3), size, "S {scale} {step}: the geometry size");
+            assert_eq!(
+                g.0, margin_x,
+                "S {scale} {step}: the frame's x in the surface"
+            );
+            // (c) a retile keeps the buffer size: it moves the margin only
+            if buffer.is_some() {
+                assert_eq!(after[0].buffer, buffer, "S {scale} {step}: buffer size");
+            }
+            buffer = after[0].buffer;
+        }
+        // (d) the window's last frame is not presented yet (its callback is
+        // outstanding): the retile's commit goes at that callback, not at the
+        // 100 ms bound and not before
+        bed.mutter.books().hold_frames = true;
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].frame_pending,
+            "S {scale}: a frame outstanding"
+        );
+        let before = content_count(&bed, w);
+        let serial = configure_states(&mut bed, w, size, &[6, 7, 8]);
+        assert_eq!(
+            content_count(&bed, w),
+            before,
+            "S {scale}: before the callback"
+        );
+        bed.mutter.books().hold_frames = false;
+        bed.mutter.release_frames();
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "S {scale}: at the callback: {after:?}");
+        assert_eq!(after[0].acked, Some(serial), "S {scale}: the retile's ack");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_retile's guard: a resize the client has not drawn yet keeps its
+    /// hold through a later state configure at that size (a tile partner
+    /// adds the fourth tiled edge), so the undrawn pixmap is never committed;
+    /// the client's damage then commits once, acking the newest configure.
+    /// Mutation M4: in `configure_states`, end the hold in force when
+    /// `keeps_size` (`s.commit_hold = CommitHold::default()`): the commit
+    /// before the damage fails the "no commit" assertion.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_same_size_state_configure_keeps_the_hold_of_an_undrawn_resize() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let w = shown_framed(&mut bed);
+        let x_before = bed.state.windows[&w].x_size();
+        let geometry = content_commits(&bed, w, 0)
+            .pop()
+            .and_then(|c| c.geometry)
+            .expect("a committed window geometry");
+        let size = (geometry.2 + 100, geometry.3 + 60);
+        let before = content_count(&bed, w);
+        configure_states(&mut bed, w, size, &[5, 7, 8]);
+        let x_size = bed.state.windows[&w].x_size();
+        assert_ne!(x_size, x_before, "X was resized");
+        assert!(
+            bed.state.windows[&w].commit_hold.holding(),
+            "the resize's hold"
+        );
+        let serial = configure_states(&mut bed, w, size, &[5, 6, 7, 8]);
+        assert_eq!(bed.state.windows[&w].x_size(), x_size, "no second resize");
+        assert_eq!(
+            content_count(&bed, w),
+            before,
+            "a commit before the client drew the new size"
+        );
+        bed.damaged(w);
+        bed.settle();
+        let after = content_commits(&bed, w, before);
+        assert_eq!(after.len(), 1, "{after:?}");
+        assert_eq!(after[0].acked, Some(serial), "the newest configure");
+        let g = after[0].geometry.expect("the commit's window geometry");
+        assert_eq!((g.2, g.3), size, "the new size");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_retile, a configure that asks for the size X has already (not the
+    /// echo of a committed geometry that a retile is): a maximise of a window
+    /// whose X size is the maximised content size (`configure_size` finds the
+    /// asked size equal to X's) and the restore to its framed geometry (its
+    /// content is X's size: "X has that size already") each commit once in
+    /// the configure's own turn, acking it, with the header detached and
+    /// re-attached in that commit; X keeps its size. mutter moves an X11
+    /// window at once on its own Xwayland for a state that resizes nothing
+    /// (window-x11.c:1390-1417). At S=1 and S=2. Mutation M1 (drop
+    /// `&& !keeps_size`): the maximise commits nothing.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_same_size_maximise_and_restore_commit_in_their_own_turn() {
+        for scale in [1u32, 2] {
+            same_size_maximise_case(scale);
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    fn same_size_maximise_case(scale: u32) {
+        use crate::xvfb::decor::FrameGeom;
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, scale);
+        let w = shown_depth(&mut bed, 24, 220, 140);
+        bed.client.sync().unwrap();
+        bed.settle();
+        let x_size = bed.state.windows[&w].x_size();
+        assert_eq!(bed.state.windows[&w].border, 0, "S {scale}: no X border");
+        let framed = content_commits(&bed, w, 0)
+            .pop()
+            .and_then(|c| c.geometry)
+            .expect("a committed window geometry");
+        let framed = (framed.2, framed.3);
+        // the maximised content is the X window itself, in logical pixels
+        let sc = scale as i32;
+        let content = (i32::from(x_size.0) / sc, i32::from(x_size.1) / sc);
+        for (step, size, header) in [("maximise", content, false), ("restore", framed, true)] {
+            // xdg_toplevel_state 1 MAXIMIZED, 4 ACTIVATED
+            let states: &[u32] = if header { &[4] } else { &[1, 4] };
+            let before = content_count(&bed, w);
+            let serial = configure_states(&mut bed, w, size, states);
+            let after = content_commits(&bed, w, before);
+            assert_eq!(after.len(), 1, "S {scale} {step}: {after:?}");
+            assert_eq!(after[0].acked, Some(serial), "S {scale} {step}: the ack");
+            let s = &bed.state.windows[&w];
+            assert_eq!(s.x_size(), x_size, "S {scale} {step}: X was resized");
+            assert!(!s.commit_hold.holding(), "S {scale} {step}: a hold is left");
+            assert_eq!(s.frame.is_framed(), header, "S {scale} {step}: the frame");
+            if !header {
+                assert_eq!(s.frame, FrameGeom::NONE, "S {scale} {step}");
+            }
+            let c = s.chrome.as_ref().expect("the window's chrome");
+            assert_eq!(c.shown, header, "S {scale} {step}: the header");
+            let g = after[0].geometry.expect("the commit's window geometry");
+            assert_eq!((g.2, g.3), size, "S {scale} {step}: the geometry size");
+        }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 

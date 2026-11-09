@@ -1,11 +1,14 @@
 //! When a shown window's content may be committed after a configure.
 //!
-//! A state or size configure changes the surface's frame and size before X
+//! A configure that resizes X changes the surface's frame and size before X
 //! has done the resize and before the client has drawn at the new size: a
 //! commit then would carry a rectangle that is neither the old nor the new
-//! one, or the black of a pixmap area the client has not drawn yet. So a
-//! configure holds the next content commit until X has the size the configure
-//! asked for *and* the client has damaged the window since. The hold is
+//! one, or the black of a pixmap area the client has not drawn yet. So such a
+//! configure (and the client's own resize, and a state configure before the
+//! window's first frame) holds the next content commit until X has the size
+//! asked for *and* the client has damaged the window since. A state change of
+//! a shown window that leaves X at its size (a direct retile) asks the client
+//! for nothing and holds nothing (`configure_states`, v_retile). The hold is
 //! bounded (100 ms for a shown window; 250 ms for its first frame, which
 //! waits for the client's first damage since the map), after which what there
 //! is is committed: a client that never redraws cannot freeze its window.
@@ -15,12 +18,12 @@
 //! Xwayland: [`CommitHold::request`] holds the commit until the counter
 //! answers and X has the size asked for, with no damage needed, bounded at
 //! 1 s; the configure's own [`CommitHold::hold`] keeps that hold. Every other
-//! configure (and a window without a counter, or without SYNC) keeps the
-//! bounded damage wait.
+//! resize (and a window without a counter, or without SYNC) keeps the bounded
+//! damage wait.
 
 use std::time::{Duration, Instant};
 
-/// How long a shown window's commit waits after a size or state configure.
+/// How long a shown window's commit waits after a configure that resizes X.
 pub(super) const RESIZE_HOLD: Duration = Duration::from_millis(100);
 
 /// How long a new window's first commit waits for its first damage.
@@ -65,9 +68,11 @@ impl CommitHold {
         self.damage != 0
     }
 
-    /// A size or state configure of a shown window: its content commits wait
-    /// for `size` and a damage after this. `first`: the window's first frame
-    /// (it waits for the map's first damage, up to [`FIRST_HOLD`]).
+    /// A configure that resizes a shown window's X window (or the client's
+    /// own resize, or a state configure before the first frame): its content
+    /// commits wait for `size` and a damage after this. `first`: the
+    /// window's first frame (it waits for the map's first damage, up to
+    /// [`FIRST_HOLD`]).
     pub(super) fn hold(&mut self, size: (u16, u16), now: Instant, first: bool) {
         // the resize's sync request holds it already: the counter's answer
         // ends that hold, with no damage needed

@@ -1491,9 +1491,10 @@ impl State {
         if self.windows.get(&w).is_some_and(|s| s.ack.held()) {
             return Ok(());
         }
-        // A size or state configure holds the content until X has the size it
-        // asked for and the client has drawn since (or the hold's bound
-        // passes): the old X size in the new frame is neither rectangle.
+        // A configure that resizes X (or a state before the first frame)
+        // holds the content until X has the size it asked for and the client
+        // has drawn since (or the hold's bound passes): the old X size in the
+        // new frame is neither rectangle.
         let now = (self.commit_clock)();
         if let Some(s) = self.windows.get_mut(&w)
             && s.commit_hold.blocked(now, (s.width, s.height))
@@ -1689,10 +1690,11 @@ impl State {
         // A content-size or frame-geometry change inside the same buffer (same
         // surface size and format) does not realloc, but leaves stale pixels
         // in the padding and margins.  A direct retile from tiled-left to
-        // tiled-right moves the 6 px margin from one side to the other without
-        // changing the size.  Reset the slots exactly as the realloc branch
-        // does: the next frame is full and cleared on both paths, and the
-        // render choice is re-made (the 2r test depends on the content size).
+        // tiled-right moves the 12 px margin from one side to the other
+        // without changing the size.  Reset the slots exactly as the realloc
+        // branch does: the next frame is full and cleared on both paths, and
+        // the render choice is re-made (the 2r test depends on the content
+        // size).
         // The reset frame also damages the whole buffer (`whole_damage`):
         // mutter keeps a same-size shm texture and uploads only the damaged
         // region, so the moved margin's old bytes would otherwise stay on

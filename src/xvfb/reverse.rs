@@ -9012,13 +9012,13 @@ impl State {
             let (cx, cy, cw, ch) = want_frame.window_content_rect(vx, vy, vw, vh);
             sync.geo.reframe_desk(w, Rect::new(cx, cy, cw, ch));
         }
-        // A size or state came: its content commits wait for X to have the
-        // size the configure asked for and for the client to draw since
-        // (bounded, `commithold`). Without this the next commit could carry
-        // the old X size in the new frame: a rectangle neither the old nor
-        // the new one. A drag resize whose sync request went keeps the
-        // request's hold instead (`CommitHold::hold`): the counter's answer
-        // ends it.
+        // A size came (or a state before the first frame): its content
+        // commits wait for X to have the size the configure asked for and for
+        // the client to draw since (bounded, `commithold`). Without this the
+        // next commit could carry the old X size in the new frame: a
+        // rectangle neither the old nor the new one. A drag resize whose sync
+        // request went keeps the request's hold instead (`CommitHold::hold`):
+        // the counter's answer ends it.
         let resized = self.windows.get(&w).is_some_and(|s| s.resized.is_some());
         // E10: a pre-map one-axis window already at the axis's size, whose
         // client has drawn since its map: the configure that carries the
@@ -9027,7 +9027,21 @@ impl State {
         let drawn = axes_configured
             && !resized
             && self.windows.get(&w).is_some_and(|s| s.commit_hold.drawn());
-        if (changed || old_frame != want_frame || resized) && !drawn {
+        // A state or frame change of a shown window that leaves X at its size
+        // (no resize sent for this configure, none unanswered) asks the
+        // client for nothing, so no damage comes for it: the content the
+        // bridge holds is the window's, and the next commit lays it out in
+        // the new frame (a direct retile's moved margin is cleared and the
+        // whole buffer damaged, frame.rs). That commit carries the ack, and
+        // mutter moves a Wayland toplevel only at the commit that acks its
+        // configure (meta-window-wayland.c:597-598, 1566-1720), where on its
+        // own Xwayland it moves an X11 window at once and freezes its commits
+        // only for a resize (window-x11.c:1390-1417): so there is nothing to
+        // wait for (v_retile). A hold already in force (a resize the client
+        // has not drawn yet, a sync request's) is kept; a first frame still
+        // waits as before.
+        let keeps_size = !resized && self.windows.get(&w).is_some_and(|s| s.frames > 0);
+        if (changed || old_frame != want_frame || resized) && !drawn && !keeps_size {
             let now = (self.commit_clock)();
             if let Some(s) = self.windows.get_mut(&w) {
                 let first = s.frames == 0;
