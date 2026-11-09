@@ -5558,6 +5558,11 @@ mod tests {
             self._dir.as_ref().map(|d| d.0.join(super::XVNC_SOCKET))
         }
 
+        /// The X server's process id.
+        pub(super) fn pid(&self) -> u32 {
+            self.child.id()
+        }
+
         /// -engine xwayland: its compositor's seat (made only by
         /// [`TestXvfb::start_xwayland_with_seat`]).
         pub(super) fn seat(&self) -> Option<super::wlhost::Seat> {

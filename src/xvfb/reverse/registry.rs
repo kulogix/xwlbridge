@@ -39,8 +39,13 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "xdg_wm_base" => {
                     state.wm_base = Some(registry.bind(name, version.min(6), &state.ping_qh, ()))
                 }
+                // v8 (axis_value120, what GNOME's Xwayland binds) when the
+                // pointer goes to -engine xwayland's seat (`seatroute`): its
+                // wheel frames go on as they come; else v5, whose
+                // axis_discrete the XTest path clicks
                 "wl_seat" if state.seat.is_none() => {
-                    state.seat = Some(registry.bind(name, version.min(5), qh, ()))
+                    let v = if state.seat_route.is_some() { 8 } else { 5 };
+                    state.seat = Some(registry.bind(name, version.min(v), qh, ()))
                 }
                 "zwp_pointer_constraints_v1" => {
                     state.constraints = Some(registry.bind(name, 1, qh, ()))

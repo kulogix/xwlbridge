@@ -17,6 +17,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        // -engine xwayland: a key (or the focus, the modifiers' state) goes
+        // through XTest and XKB after what the pointer sent the seat, and the
+        // seat's next input after it (`seatroute`)
+        if matches!(
+            event,
+            wl_keyboard::Event::Enter { .. }
+                | wl_keyboard::Event::Key { .. }
+                | wl_keyboard::Event::Modifiers { .. }
+        ) {
+            state.x_input_follows();
+        }
         match event {
             wl_keyboard::Event::Enter {
                 serial,

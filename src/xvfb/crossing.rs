@@ -755,6 +755,16 @@ pub struct Fixer {
     /// Withheld by the rule as the fixer saw it, sent by the X server all the
     /// same (the oracle got them).
     vetoed: u64,
+    /// A selection or an event went out on the reverse connection since
+    /// [`take_wrote`](Self::take_wrote): with the Wayland seat moving the
+    /// reverse master (seatroute.rs), the seat's next input must wait until
+    /// the X server has done them.
+    wrote: std::cell::Cell<bool>,
+    /// Tests only: run once when `flush` has sent events, before it writes
+    /// them out (a test stops the X server there, to have the bridge's next
+    /// seat input reach it first unless the bridge waits).
+    #[cfg(test)]
+    pub before_write: Option<Box<dyn FnOnce() + std::marker::Send>>,
 }
 
 impl Fixer {
@@ -787,6 +797,9 @@ impl Fixer {
             delivered: Vec::new(),
             sent: 0,
             vetoed: 0,
+            wrote: std::cell::Cell::new(false),
+            #[cfg(test)]
+            before_write: None,
         }
     }
 
@@ -1062,6 +1075,19 @@ impl Fixer {
         self.moved
     }
 
+    /// Whether the motion [`moving`](Self::moving) just announced may
+    /// withhold an event (its request number then matters: seatroute.rs
+    /// makes it exact).
+    pub fn motion_is_due(&self) -> bool {
+        self.motion_due
+    }
+
+    /// Whether a selection or an event went out on the reverse connection
+    /// since the last call.
+    pub fn take_wrote(&self) -> bool {
+        self.wrote.replace(false)
+    }
+
     /// The caller read every event up to now (a round trip after the motion).
     pub fn settled(&mut self) {
         self.moved = false;
@@ -1258,6 +1284,7 @@ impl Fixer {
     }
 
     fn select(&self, x: &RustConnection, w: Window, on: bool) {
+        self.wrote.set(true);
         let mask = if on {
             vec![xinput::XIEventMask::ENTER | xinput::XIEventMask::LEAVE]
         } else {
@@ -1321,6 +1348,8 @@ impl Fixer {
             return;
         }
         let pending = std::mem::take(&mut self.pending);
+        #[cfg(test)]
+        let sent = self.sent;
         let mut start = 0;
         for i in 1..=pending.len() {
             let split = i == pending.len() || {
@@ -1333,6 +1362,12 @@ impl Fixer {
                 }
                 start = i;
             }
+        }
+        #[cfg(test)]
+        if self.sent > sent
+            && let Some(hook) = self.before_write.take()
+        {
+            hook();
         }
         let _ = x.flush();
     }
@@ -1605,6 +1640,7 @@ impl Fixer {
                 .ignore_error();
         }
         self.sent += 1;
+        self.wrote.set(true);
         if self.sent <= 4 || self.sent.is_multiple_of(500) {
             crate::vlog!(
                 "-showwindows: sent the core {} detail {} on {:#x} the X server withheld from the desktop pointer (it is under the core pointer's sprite; {} so far)",

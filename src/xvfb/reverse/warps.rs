@@ -36,6 +36,10 @@ impl State {
             return;
         }
         self.last_pos = Some(now);
+        // -engine xwayland: the client moved the X pointer, so the seat's
+        // next motion goes out even to where its last one went (XTest's
+        // always did; on GNOME mutter's next motion moves it back)
+        self.seat_forget_motion();
         if self.cursor.as_ref().is_some_and(|c| c.blank) {
             crate::log!(
                 "-showwindows: the client warped the hidden pointer ({},{} -> {},{}): locking the desktop's pointer for relative motion",

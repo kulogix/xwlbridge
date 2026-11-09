@@ -11,11 +11,15 @@
 # 12 (BTN_TASK) in either direction: it drops every non-tablet code above
 # BTN_TASK before a Wayland client sees it, logging "Unhandled evdev_button
 # event". On the shell's own Xwayland (R), core and XI2 clients both get 8-12,
-# all as real events. On the bridge a core client gets 8-12: 8-10 through
-# XTest, 11/12 through the bridge's core-event fallback (send_event=1), since
-# the stock engines' XTest pointer has 10 buttons. An XI2 client on the bridge
+# all as real events. On the bridge's stock engines (xvnc, xvfb) a core client
+# gets 8-12: 8-10 through XTest, 11/12 through the bridge's core-event fallback
+# (send_event=1), since their XTest pointer has 10 buttons. An XI2 client there
 # gets only 8-10, a known difference from R: 11/12 are core SendEvents, which
-# carry no XI2 event. Each probe run then injects 0x118, which must deliver
+# carry no XI2 event. On -engine xwayland the pointer goes through the
+# bridge's Wayland seat (D1-pointer), so it is R's: core and XI2 clients get
+# 8-12, every core press a real event (send_event=0), every XI2 press from the
+# one slave xwayland-relative-pointer:N. Each probe run then injects 0x118,
+# which must deliver
 # nothing and must make gnome-shell log "Unhandled evdev_button event 0x118".
 # The R checks run when the shell's own Xwayland can be found (its X socket
 # and mutter's cookie); else the summary line says "R skipped". Exit status: 0
@@ -96,12 +100,13 @@ check() {
 }
 # run_probe DISPLAY XAUTHORITY MODE WANT LABEL: start the probe, inject the
 # five codes, check nothing more arrives for 0x118, stop it. MODE is core or
-# xi2. WANT is the space-separated X button numbers the probe must log.
+# xi2. WANT is the space-separated X button numbers the probe must log; what
+# each press came as goes to $OUT/detail.LABEL (button_probe.py --detail).
 run_probe() {
   local disp=$1 auth=$2 mode=$3 want=$4 label=$5
   local out="$OUT/buttons.$label" stop="$OUT/stop.$label"
-  local flags=()
-  [ "$mode" = xi2 ] && flags=(--xi2)
+  local flags=(--detail "$OUT/detail.$label")
+  [ "$mode" = xi2 ] && flags+=(--xi2)
   if [ -n "$auth" ]; then
     DISPLAY="$disp" XAUTHORITY="$auth" python3 "$HERE/button_probe.py" --out "$out" --stop "$stop" "${flags[@]}" >"$OUT/probe.$label.log" 2>&1 & local probe=$!
   else
@@ -143,8 +148,20 @@ fi
 "$BRIDGE" -verbose -engine "$ENGINE" -display "$DISPLAY_NUM" -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 150); do [ -S "/tmp/.X11-unix/X$DISPLAY_NUM" ] && break; sleep 0.1; done; sleep 2
 run_probe ":$DISPLAY_NUM" "" core "8 9 10 11 12" "B-core"
-# a known difference from R: the bridge's 11/12 are core SendEvents
-run_probe ":$DISPLAY_NUM" "" xi2 "8 9 10" "B-xi2"
+if [ "$ENGINE" = xwayland ]; then
+  # the seat's buttons are R's: real core events, XI2 from one slave
+  run_probe ":$DISPLAY_NUM" "" xi2 "8 9 10 11 12" "B-xi2"
+  check "B-core: every press a real event (send_event 0)" \
+    "$(awk '{print $2}' "$OUT/detail.B-core" 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')" "0"
+  check "B-xi2: every press from the seat's xwayland-relative-pointer" \
+    "$(awk '{print $2}' "$OUT/detail.B-xi2" 2>/dev/null | sed 's/:[0-9]*$//' | sort -u | tr '\n' ' ' | sed 's/ $//')" \
+    "xwayland-relative-pointer"
+  routed=no; grep -q "pointer goes to Xwayland through the Wayland seat" "$OUT/bridge.log" && routed=yes
+  check "B: the bridge routes the pointer through its seat" "$routed" yes
+else
+  # a known difference from R: the bridge's 11/12 are core SendEvents
+  run_probe ":$DISPLAY_NUM" "" xi2 "8 9 10" "B-xi2"
+fi
 echo "gnome-shell logged 'Unhandled evdev_button event 0x118' $(unhandled_118) time(s)"
 echo "engine $ENGINE; $R_RAN; checks passed $PASS, failed $FAIL"
 if [ "$FAIL" != 0 ]; then

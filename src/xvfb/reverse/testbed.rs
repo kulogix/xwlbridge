@@ -410,7 +410,9 @@ const GLOBALS: [(u32, &str, u32, Kind); 14] = [
     // GApplication's identity, and its presence says this is mutter
     (5, "gtk_shell1", 6, Kind::GtkShell),
     (6, "wp_viewporter", 1, Kind::Viewporter),
-    (7, "wl_seat", 5, Kind::Seat),
+    // mutter 50.1's version (the bridge binds 5, or 8 for -engine
+    // xwayland's seat route)
+    (7, "wl_seat", 10, Kind::Seat),
     (
         8,
         "zwp_keyboard_shortcuts_inhibit_manager_v1",
@@ -1995,6 +1997,86 @@ impl Bed {
         })
     }
 
+    /// [`Bed::new`] on -engine xwayland -showwindows: a rootful Xwayland on the bridge's own compositor, its seat
+    /// made by `showwindows_seat` before it started (pointer only, entered at the screen centre), the seat's
+    /// devices wired to the reverse master and the desktop's pointer routed through the seat, as `run` does
+    /// (`seatwiring`, `seatroute`). None where Xwayland is not installed; an installed one must start and wire.
+    pub(super) fn on_xwayland() -> Option<Bed> {
+        Self::on_xwayland_as(false)
+    }
+
+    /// [`Bed::on_xwayland`] with the fake compositor `mutter` as in [`Bed::new`] (gtk_shell1 announced).
+    pub(super) fn on_xwayland_as(mutter: bool) -> Option<Bed> {
+        let (xvfb, n) = crate::xvfb::tests::TestXvfb::start_xwayland_showwindows()?;
+        let x = xvfb.connect();
+        x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let devs = create_master(&x).expect("the reverse master");
+        let (fake, sock) = FakeMutter::start_with(mutter, [], true, false, 6);
+        let wl = WlConnection::from_socket(sock).unwrap();
+        let mut queue = wl.new_event_queue::<State>();
+        let qh = queue.handle();
+        let pings = wl.new_event_queue::<Pinger>();
+        wl.display().get_registry(&qh, ());
+        let display = xvfb.display.trim_start_matches(':').parse().unwrap();
+        let mut state = new_state(
+            x,
+            0,
+            qh.clone(),
+            pings.handle(),
+            wl.clone(),
+            display,
+            devs,
+            PathBuf::from("/nonexistent/Xauthority"),
+            false,
+            None,
+            false,
+            false,
+            true,
+            Box::new(|_| {}),
+            [0; 16],
+        )
+        .expect("the reverse thread's state");
+        state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(
+            std::time::Instant::now,
+        ));
+        // as `run`: before the registry's binds
+        let seat = xvfb.seat().expect("the compositor's seat");
+        let root = state.root;
+        crate::xvfb::seatwiring::select_hierarchy(&state.x, root).expect("XI_HierarchyChanged");
+        state.seat_route = Some(super::seatroute::SeatRoute::new(seat.clone()));
+        state.engine_seat = Some((seat, n));
+        state.rewire(None);
+        queue.roundtrip(&mut state).unwrap();
+        queue.roundtrip(&mut state).unwrap();
+        let client = xvfb.connect();
+        let root = client.setup().roots[0].root;
+        let mut bed = Bed {
+            state,
+            queue,
+            qh,
+            _pings: pings,
+            wl,
+            mutter: fake,
+            client,
+            root,
+            _xvfb: xvfb,
+        };
+        // Xwayland made its devices before it reported its display; they go
+        // on the reverse master as the hierarchy events come
+        let start = std::time::Instant::now();
+        while !bed.state.seat_route.as_ref().is_some_and(|r| r.wired()) {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "the seat's devices were wired"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            bed.state.x.sync().unwrap();
+            bed.turn();
+            bed.state.rewire(None);
+        }
+        Some(bed)
+    }
+
     /// [`Bed::new`] with the bridge's decorations on: a framed window gets its header and shadow (`chrome`), as
     /// under a real session (the painter is loaded here; None where cairo or pango is missing).
     pub(super) fn framed(mutter: bool) -> Option<Bed> {
@@ -2008,6 +2090,11 @@ impl Bed {
     /// Another connection to the bed's X server (another X client, or the reverse thread's second one).
     pub(super) fn connect(&self) -> RustConnection {
         self._xvfb.connect()
+    }
+
+    /// The bed's X server's process id.
+    pub(super) fn engine_pid(&self) -> u32 {
+        self._xvfb.pid()
     }
 
     /// One pass of the reverse thread's loop (`run`): the X events, the compositor's, and what they leave to do.
@@ -16365,6 +16452,8 @@ pub(super) mod tests {
             // the reverse pointer into A, as the desktop pointer moves it
             bed.state
                 .motion(a, f64::from(rev.0 - 220), f64::from(rev.1 - 140), None);
+            // (on -engine xwayland's bed the motion goes through the Wayland seat: read by Xwayland first)
+            bed.state.seat_barrier();
             bed.settle();
             r.parked_in(bed, a);
             let at = bed
@@ -16435,6 +16524,13 @@ pub(super) mod tests {
                 }
             }
             out
+        }
+
+        /// [`Raising::on_b`] once Xwayland has read what went to its Wayland seat (`Bed::on_xwayland_as`): the
+        /// press through the seat is not on the bridge's X connection, whose sync alone would not wait for it.
+        fn on_b_after_the_seat(&self, bed: &mut Bed) -> Vec<(&'static str, bool, u8)> {
+            bed.state.seat_barrier();
+            self.on_b(bed)
         }
     }
 
@@ -16676,6 +16772,378 @@ pub(super) mod tests {
         bed.settle();
         assert_eq!(r.on_b(&bed), vec![("enter", false, 3), ("press", false, 1)]);
         assert_eq!(bed.state.crossing.sent(), sent, "nothing sent");
+    }
+
+    // ---- G7 (fb2 item 4): the core crossings' fixer with the Wayland seat as the sink, on -engine xwayland
+    // -showwindows (`Bed::on_xwayland_as`): the seat's motion is no XTest request, so the fixer's request number for
+    // it is a no-op's or a round trip's sent before it (`seatroute::State::seat_motion`); these are the stock bed's
+    // cases above, with what they assert, plus the races made to happen: Xwayland stopped (SIGSTOP) where X requests
+    // must go before seat input, and the wlhost thread stalled (`Seat::stall`) where seat input must go before X
+    // requests or a query.
+
+    macro_rules! seat_bed {
+        () => {
+            match Bed::on_xwayland_as(true) {
+                Some(b) => b,
+                None => {
+                    eprintln!("skipped: no Xwayland here");
+                    return;
+                }
+            }
+        };
+    }
+
+    /// Stops the bed's Xwayland (SIGSTOP) and has it go on `ms` later.
+    fn stop_engine(bed: &Bed, ms: u64) -> std::thread::JoinHandle<()> {
+        let pid = i32::try_from(bed.engine_pid()).unwrap();
+        // SAFETY: kill sends a signal to the bed's own Xwayland
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+        std::thread::sleep(Duration::from_millis(20));
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(ms));
+            // SAFETY: as above
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+        })
+    }
+
+    /// The wlhost thread sleeps `ms` before it writes the seat input queued after this.
+    fn stall_seat(bed: &Bed, ms: u64) {
+        bed.state
+            .seat_route
+            .as_ref()
+            .unwrap()
+            .seat()
+            .stall(Duration::from_millis(ms));
+    }
+
+    /// One wheel notch up through the desktop's wl_pointer (wl_seat v8: axis_source, axis_value120, axis, frame),
+    /// as mutter sends it: on the seat, Xwayland's smooth scroll and dix's emulated core button 4.
+    fn notch_up(bed: &mut Bed, w: Window) {
+        use wayland_client::protocol::wl_pointer;
+        use wayland_client::{Dispatch, WEnum};
+        bed.state.pointer_on = Some(w);
+        let p = bed.state.pointer.clone().expect("the bridge has a pointer");
+        for ev in [
+            wl_pointer::Event::AxisSource {
+                axis_source: WEnum::Value(wl_pointer::AxisSource::Wheel),
+            },
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value120: -120,
+            },
+            wl_pointer::Event::Axis {
+                time: 5,
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value: -10.0,
+            },
+            wl_pointer::Event::Frame,
+        ] {
+            Dispatch::<wl_pointer::WlPointer, ()>::event(
+                &mut bed.state,
+                &p,
+                ev,
+                &(),
+                &bed.wl,
+                &bed.qh,
+            );
+        }
+        bed.state.x.flush().unwrap();
+    }
+
+    #[test]
+    fn on_the_seat_the_withheld_enter_goes_before_a_click_right_after_the_motion() {
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        bed.state.motion(w, 100.0, 75.0, None);
+        assert!(bed.state.seat_active(), "the seat is the sink");
+        bed.state.button(0x110, true);
+        the_bridges_enter_then_the_press(&bed, w, 1);
+    }
+
+    #[test]
+    fn on_the_seat_the_withheld_enter_goes_before_a_wheel_notch_right_after_the_motion() {
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        bed.state.motion(w, 100.0, 75.0, None);
+        assert!(bed.state.seat_active(), "the seat is the sink");
+        notch_up(&mut bed, w);
+        the_bridges_enter_then_the_press(&bed, w, 4);
+    }
+
+    #[test]
+    fn on_the_seat_a_click_right_after_a_raising_enter_waits_for_the_bridges_enter() {
+        let mut got = Vec::new();
+        for (what, rev) in RAISE_VARIANTS {
+            let mut bed = seat_bed!();
+            let r = Raising::new(&mut bed, rev, RAISED_B, None);
+            assert!(bed.state.seat_active(), "the seat is the sink");
+            enter_raised(&mut bed, &r);
+            bed.state.button(0x110, true);
+            got.push((what, r.on_b_after_the_seat(&mut bed)));
+        }
+        assert_eq!(got, raise_variants(the_bridges_enter_then(1)));
+    }
+
+    #[test]
+    fn on_the_seat_a_wheel_notch_right_after_a_raising_enter_waits_for_the_bridges_enter() {
+        let mut got = Vec::new();
+        for (what, rev) in RAISE_VARIANTS {
+            let mut bed = seat_bed!();
+            let r = Raising::new(&mut bed, rev, RAISED_B, None);
+            enter_raised(&mut bed, &r);
+            notch_up(&mut bed, r.b);
+            got.push((what, r.on_b_after_the_seat(&mut bed)));
+        }
+        assert_eq!(got, raise_variants(the_bridges_enter_then(4)));
+    }
+
+    #[test]
+    fn on_the_seat_the_withheld_enter_goes_before_a_click_while_the_motion_is_on_its_way() {
+        // the motion is not yet written to Xwayland when the click comes: `crossing_settle` waits for Xwayland to
+        // have read it (a seat barrier) before its round trip, so that the round trip's answer comes after the
+        // motion's crossing events, and the bridge's EnterNotify goes before the press
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        stall_seat(&bed, 100);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.button(0x110, true);
+        the_bridges_enter_then_the_press(&bed, w, 1);
+    }
+
+    #[test]
+    fn on_the_seat_the_withheld_enter_goes_before_a_click_with_xwayland_stopped_over_the_motion() {
+        // Xwayland stopped while the motion goes out: woken, it works the seat's motion before any X request, so the
+        // crossing comes with the number of the request before the bridge's last one unless the bridge waited for
+        // the X server first (the fixer marks the motion due: a round trip)
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        let resume = stop_engine(&bed, 200);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.button(0x110, true);
+        resume.join().unwrap();
+        the_bridges_enter_then_the_press(&bed, w, 1);
+    }
+
+    #[test]
+    fn on_the_seat_a_click_after_a_raising_enter_and_more_requests_waits_for_the_bridges_enter() {
+        // a parity check with the stock bed: the raise's motion is not yet written to Xwayland when the bridge goes
+        // on with another X request (the loop's next turn, here one request), then a click: the bridge's EnterNotify
+        // still goes before the press. It does not fail without the raise's seat barrier: with a later request
+        // number the crossing is not tied to the raise, but the agent has not parked device 2 again here, so the
+        // fixer's verification finds it in B and sends the same EnterNotify. The test that fails without that
+        // barrier is `on_the_seat_a_raising_enter_gets_one_enter_also_when_the_agent_parked_first`.
+        let mut got = Vec::new();
+        for (what, rev) in RAISE_VARIANTS {
+            let mut bed = seat_bed!();
+            let r = Raising::new(&mut bed, rev, RAISED_B, None);
+            stall_seat(&bed, 100);
+            enter_raised(&mut bed, &r);
+            bed.state.x.no_operation().unwrap().ignore_error();
+            bed.state.x.flush().unwrap();
+            bed.state.button(0x110, true);
+            got.push((what, r.on_b_after_the_seat(&mut bed)));
+        }
+        assert_eq!(got, raise_variants(the_bridges_enter_then(1)));
+    }
+
+    #[test]
+    fn on_the_seat_the_roots_leave_the_loop_sent_goes_before_the_next_motions_events() {
+        // device 2 parked on the root by the agent's Park: the root's own crossings are what the X server withholds.
+        // The reverse pointer comes from the root's background into A, the loop sends the root's LeaveNotify, and
+        // the next motion inside A, which the fixer does not mark due (parked, and the pointer in a top-level), goes
+        // after it: an X round trip first (`seat_motion`'s `wrote`), with Xwayland stopped before the fixer's event
+        // is written out
+        use x11rb::protocol::xproto::ChangeWindowAttributesAux;
+        let mut bed = seat_bed!();
+        let r = Raising::new(&mut bed, RAISE_VARIANTS[0].1, RAISED_B, None);
+        bed.state.motion(r.a, -200.0, -120.0, None);
+        bed.state.seat_barrier();
+        bed.settle();
+        for (w, mask) in [
+            (bed.root, EventMask::LEAVE_WINDOW),
+            (r.a, EventMask::POINTER_MOTION),
+        ] {
+            bed.client
+                .change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(mask))
+                .unwrap();
+        }
+        bed.client.sync().unwrap();
+        while bed.client.poll_for_event().unwrap().is_some() {}
+        bed.state.motion(r.a, 100.0, 50.0, None);
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        let resumed = loop_reads_with_xwayland_stopped_before_the_write(&mut bed);
+        bed.state.motion(r.a, 110.0, 50.0, None);
+        resumed.recv().unwrap().join().unwrap();
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut got = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            match ev {
+                x11rb::protocol::Event::LeaveNotify(e) if e.event == bed.root => {
+                    got.push(("leave", e.response_type & 0x80 != 0, e.root_x));
+                }
+                x11rb::protocol::Event::MotionNotify(e) if e.event == r.a => {
+                    got.push(("motion", false, e.root_x));
+                }
+                _ => {}
+            }
+        }
+        let leave = got.iter().position(|e| *e == ("leave", true, 320));
+        let second = got.iter().position(|e| *e == ("motion", false, 330));
+        assert!(
+            leave.is_some() && second.is_some() && leave < second,
+            "the bridge's LeaveNotify on the root, then the second motion's MotionNotify: {got:?}"
+        );
+    }
+
+    #[test]
+    fn on_the_seat_a_raising_enter_gets_one_enter_also_when_the_agent_parked_first() {
+        // the stock case above (the agent parks device 2 again and the fixer takes that report before it reads the
+        // crossing), with the raise's motion not yet written to Xwayland when the bridge goes on with another request
+        // (the loop's next turn): the crossing comes with the raise's motion's request number, which ties it to the
+        // raise and device 2's path from before it, only because the bridge waits for Xwayland to have read that
+        // motion (`seat_motion`'s barrier after a raise); with a later number the parked device 2 verifies and the
+        // EnterNotify the X server withheld is never sent
+        let mut got = Vec::new();
+        for (what, rev) in RAISE_VARIANTS {
+            let mut bed = seat_bed!();
+            let mut r = Raising::new(&mut bed, rev, RAISED_B, None);
+            stall_seat(&bed, 100);
+            enter_raised(&mut bed, &r);
+            bed.state.x.no_operation().unwrap().ignore_error();
+            bed.state.x.flush().unwrap();
+            r.agent_turn();
+            let st = r.sprite.get().1.unwrap();
+            assert_eq!(
+                (st.window, st.sprite),
+                (bed.root, r.b),
+                "{what}: parked, device 2 in B"
+            );
+            bed.state.crossing.refresh(&bed.state.x);
+            bed.state.seat_barrier();
+            bed.state.x.sync().unwrap();
+            bed.turn();
+            got.push((what, r.on_b_after_the_seat(&mut bed)));
+        }
+        assert_eq!(got, raise_variants(vec![("enter", true, 3)]));
+    }
+
+    #[test]
+    fn on_the_seat_a_due_motions_crossing_once_worked_leaves_nothing_to_settle() {
+        // Xwayland stopped over a motion the fixer marks due: woken, it works the seat's motion before any X request,
+        // so its crossing has the motion's own request number (and the loop's working it settles the motion, so that
+        // the next click pays no round trip for it) only if the bridge's round trip came first
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        // nothing else orders the motion: the fixer's selections and the bridge's requests so far are done
+        bed.state.x.sync().unwrap();
+        let _ = bed.state.crossing.take_wrote();
+        bed.state.seat_x_done();
+        let resume = stop_engine(&bed, 200);
+        bed.state.motion(w, 100.0, 75.0, None);
+        assert!(bed.state.crossing.unsettled(), "the motion is due");
+        resume.join().unwrap();
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        assert!(
+            !bed.state.crossing.unsettled(),
+            "the loop worked the motion's crossing: the next click needs no settle"
+        );
+        bed.state.button(0x110, true);
+        the_bridges_enter_then_the_press(&bed, w, 1);
+    }
+
+    /// The loop's read of the reverse thread's X events (`turn`'s first part): the fixer works the crossings and
+    /// sends what the X server withheld; Xwayland is stopped once it has sent them and before they are written
+    /// out (`Fixer::before_write`), and goes on 200 ms later (the handle comes on the channel). So the fixer's
+    /// events wait in Xwayland's socket with the seat input the bridge sends next, which Xwayland, woken, works
+    /// first unless the bridge waited for the X server.
+    fn loop_reads_with_xwayland_stopped_before_the_write(
+        bed: &mut Bed,
+    ) -> std::sync::mpsc::Receiver<std::thread::JoinHandle<()>> {
+        let pid = i32::try_from(bed.engine_pid()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        bed.state.crossing.before_write = Some(Box::new(move || {
+            // SAFETY: kill sends a signal to the bed's own Xwayland
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+            std::thread::sleep(Duration::from_millis(20));
+            let resume = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(200));
+                // SAFETY: as above
+                unsafe { libc::kill(pid, libc::SIGCONT) };
+            });
+            let _ = tx.send(resume);
+        }));
+        let sent = bed.state.crossing.sent();
+        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+            bed.state.x_event(ev, seq, &bed.qh);
+        }
+        bed.state.crossing.flush(&bed.state.x);
+        assert!(
+            bed.state.crossing.sent() > sent,
+            "the loop sent the EnterNotify"
+        );
+        assert!(
+            !bed.state.crossing.unsettled(),
+            "the motion's crossing is worked: no settle before the next input"
+        );
+        rx
+    }
+
+    #[test]
+    fn on_the_seat_the_enter_the_loop_sent_goes_before_the_next_click() {
+        // the motion's crossing is worked by the loop (no click yet), which sends the withheld EnterNotify; the click
+        // that follows goes through the seat after it: an X round trip first (`seat_send`'s `fixed`)
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        let resumed = loop_reads_with_xwayland_stopped_before_the_write(&mut bed);
+        bed.state.button(0x110, true);
+        resumed.recv().unwrap().join().unwrap();
+        the_bridges_enter_then_the_press(&bed, w, 1);
+    }
+
+    #[test]
+    fn on_the_seat_the_enter_the_loop_sent_goes_before_the_next_motions_events() {
+        // a parity check with the stock bed: the same with a motion inside the window next, whose MotionNotify goes
+        // after the bridge's EnterNotify. It does not fail without `seat_motion`'s `wrote`: with device 2 parked
+        // under the window the fixer marks every motion due, which orders it by itself. The test that fails without
+        // `wrote` is `on_the_seat_the_roots_leave_the_loop_sent_goes_before_the_next_motions_events` (device 2 on
+        // the root, the next motion not due).
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::POINTER_MOTION);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        let resumed = loop_reads_with_xwayland_stopped_before_the_write(&mut bed);
+        bed.state.motion(w, 110.0, 75.0, None);
+        resumed.recv().unwrap().join().unwrap();
+        bed.state.seat_barrier();
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut got = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            match ev {
+                x11rb::protocol::Event::EnterNotify(e) if e.event == w => {
+                    got.push(("enter", e.response_type & 0x80 != 0, e.root_x));
+                }
+                x11rb::protocol::Event::MotionNotify(e) if e.event == w => {
+                    got.push(("motion", false, e.root_x));
+                }
+                _ => {}
+            }
+        }
+        let enter = got.iter().position(|e| *e == ("enter", true, 320));
+        let second = got.iter().position(|e| *e == ("motion", false, 330));
+        assert!(
+            enter.is_some() && second.is_some() && enter < second,
+            "the bridge's EnterNotify, then the second motion's MotionNotify: {got:?}"
+        );
     }
 
     #[test]

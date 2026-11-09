@@ -279,7 +279,29 @@ fn confines() -> std::sync::MutexGuard<'static, HashMap<u32, u32>> {
 /// window: the -showwindows relative-mode trigger, together with a hidden
 /// cursor.
 pub fn confining_grab() -> bool {
+    #[cfg(test)]
+    if !READS_SHARED_GRABS.with(std::cell::Cell::get) {
+        return false;
+    }
     !confines().is_empty()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: whether this thread reads the process-wide grab state.
+    /// The tests run in parallel in one process, and one that records a
+    /// client's confining grab (or sets the state itself) would make every
+    /// hidden-cursor bed test running at that moment lock the desktop's
+    /// pointer; a test that is about the shared state opts in
+    /// ([`read_shared_grabs`]).
+    static READS_SHARED_GRABS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests only: this thread reads the process-wide grab state (see
+/// `READS_SHARED_GRABS`).
+#[cfg(test)]
+pub fn read_shared_grabs() {
+    READS_SHARED_GRABS.with(|c| c.set(true));
 }
 
 /// Forgets every client's grab, at the start and end of a RECORD thread's
@@ -1645,6 +1667,7 @@ mod tests {
     /// thread's start and end forget it.
     #[test]
     fn the_grab_state_is_shared_and_forgotten() {
+        read_shared_grabs();
         clear_grabs();
         assert!(!confining_grab());
         grab_seen(&mut confines(), 3, 0x4000_0003);

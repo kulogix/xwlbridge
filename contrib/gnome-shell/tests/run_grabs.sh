@@ -1,6 +1,7 @@
 #!/bin/bash
 # X clients' grabs on the bridge (B) against GNOME's own Xwayland (R) in the same headless GNOME Shell 50 session.
-# B is the bridge given as $1 with -showwindows on the engine given as $2 (xvnc by default); R is the shell's own
+# B is the bridge given as $1 with -showwindows on the engine given as $2 (xvnc by default; xwayland is the bridge's
+# own rootful Xwayland, whose pointer input on shown windows goes through its Wayland seat); R is the shell's own
 # Xwayland. For each display client_grabs.py asks for GrabPointer (owner_events false and true), GrabKeyboard,
 # XIGrabDevice on the core master pointer and keyboard and on the client's own ClientPointer and its paired master
 # keyboard, then a passive GrabButton that waits for a real click from ct_input.py, then a GrabKeyboard of its own
@@ -23,13 +24,14 @@
 # ClientPointer (the reverse master on B) and match R. 54 checks.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
-#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grabs.sh /xwlbridge [xvnc|xvfb]
+#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grabs.sh /xwlbridge [xvnc|xvfb|xwayland]
 #
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-BRIDGE=${1:?usage: run_grabs.sh /path/to/xwlbridge [xvnc|xvfb]}; ENGINE=${2:-xvnc}
-case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; *) echo "run_grabs.sh: ENGINE is xvnc or xvfb" >&2; exit 2 ;; esac
+BRIDGE=${1:?usage: run_grabs.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
+case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;;
+  *) echo "run_grabs.sh: ENGINE is xvnc, xvfb or xwayland" >&2; exit 2 ;; esac
 for t in gnome-shell $ENGBIN python3; do
   command -v $t >/dev/null || { echo "run_grabs.sh: $t is not installed here" >&2; exit 2; }
 done

@@ -156,6 +156,8 @@ mod propnotify;
 mod repeat;
 // the compositor's globals,
 mod registry;
+// -engine xwayland: the desktop's pointer through the wlhost seat (D1-pointer),
+mod seatroute;
 // the rules of mutter's that the shown windows' surfaces keep,
 mod surfaces;
 // the sync counters of the X windows the bridge does not show (S8),
@@ -3852,6 +3854,10 @@ struct State {
     /// whose Xwayland devices this thread keeps on the reverse master
     /// (`seatwiring`).
     engine_seat: Option<(super::wlhost::Seat, u32)>,
+    /// -engine xwayland: the pointer's input through that seat (`seatroute`).
+    seat_route: Option<seatroute::SeatRoute>,
+    /// The time of the desktop's last pointer event (ms), for the seat's.
+    pointer_time: u32,
     /// The number of Wayland dispatches worked so far (`-verbose`): the
     /// measurement's event order is per dispatch.
     dispatch_count: u64,
@@ -3948,6 +3954,9 @@ struct State {
     axis_discrete_seen: bool,
     /// Smooth scroll not yet sent as wheel clicks (horizontal, vertical).
     axis_rest: (f64, f64),
+    /// value120 not yet sent as wheel clicks (horizontal, vertical): the
+    /// XTest path on a seat bound at v8 (`seatroute`) before it is wired.
+    axis_v120: (i32, i32),
     /// wl_pointer is entered on a shown surface (as against a pointer_on a
     /// touch point or a tablet tool is driving).
     pointer_entered: bool,
@@ -4504,6 +4513,8 @@ fn new_state(
         keys_held: coreroute::Held::default(),
         core_route: coreroute::CoreRoute::default(),
         engine_seat: None,
+        seat_route: None,
+        pointer_time: 0,
         dispatch_count: 0,
         dispatch_tagged: std::cell::Cell::new(false),
         injected_keys: Vec::new(),
@@ -4543,6 +4554,7 @@ fn new_state(
         axis_source: None,
         axis_discrete_seen: false,
         axis_rest: (0.0, 0.0),
+        axis_v120: (0, 0),
         pointer_entered: false,
         pointer_target: None,
         touch: None,
@@ -4673,6 +4685,8 @@ fn run(
     {
         match super::seatwiring::select_hierarchy(&state.x, root) {
             Ok(()) => {
+                // (before the registry's binds: wl_seat goes up to v8 for it)
+                state.seat_route = Some(seatroute::SeatRoute::new(seat.clone()));
                 state.engine_seat = Some((seat, n));
                 state.rewire(None);
             }
@@ -7938,6 +7952,9 @@ impl State {
             Some(flags) => super::seatwiring::on_hierarchy(&self.x, *n, self.devs.pointer, flags),
         };
         seat.set_wired(missing == 0);
+        if missing == 0 {
+            self.seat_wired();
+        }
     }
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
@@ -10687,13 +10704,18 @@ impl State {
         }
     }
 
-    fn query_pointer(&self) -> Option<(i16, i16)> {
+    fn query_pointer(&mut self) -> Option<(i16, i16)> {
+        // what went to the seat is in the answer, a frame still open
+        // included (Xwayland moves the pointer at the frame's end)
+        self.seat_barrier();
         let r = self
             .x
             .xinput_xi_query_pointer(self.root, self.devs.pointer)
             .ok()?
             .reply()
             .ok()?;
+        // a round trip: what the seat's next input had to follow is done
+        self.seat_x_done();
         Some(((r.root_x >> 16) as i16, (r.root_y >> 16) as i16))
     }
 
@@ -10998,6 +11020,15 @@ impl State {
     /// fixer told its request number, and a request after it, so that what
     /// the X server does after the motion has a later one (`crossing`).
     fn fake_motion(&mut self, detail: u8, x: i16, y: i16) {
+        // -engine xwayland: an absolute motion goes through the seat; the
+        // mouse-look's relative one stays XTest, after the seat's input
+        if detail == 0 && self.on_seat() {
+            self.seat_motion(x, y);
+            return;
+        }
+        if detail == 1 {
+            self.x_input_follows();
+        }
         // (not between a raise and its motion: they normally leave in one
         // flush, which a refresh's round trips would split; `motion`'s
         // `wm_facts` round trip before this can still split them, rare: F10)
@@ -11010,6 +11041,11 @@ impl State {
             if let Ok(n) = self.x.no_operation() {
                 n.ignore_error();
             }
+        }
+        // XTest moved the reverse master: the seat's next motion goes out
+        // even to where its last one went
+        if detail == 1 {
+            self.seat_forget_motion();
         }
     }
 
@@ -11053,16 +11089,21 @@ impl State {
             .get(&w)
             .map(|s| (s.at.0, s.at.1, s.width, s.height));
         self.crossing.raised(w, first, last, rect);
+        // the seat's motion into `w` goes after the raise (`seatroute`)
+        self.x_requests_sent();
     }
 
     /// The crossing events of the motions sent so far, read (one round trip
     /// after them) and the core ones the X server withheld sent
     /// (`crossing::Fixer`): before a click, so that they arrive before it.
+    /// The seat's motions are read by Xwayland first (`seatroute`), and the
+    /// click through the seat goes after what the fixer sent.
     fn crossing_settle(&mut self) {
         if !self.crossing.unsettled() {
             return;
         }
         self.crossing.settled();
+        self.seat_barrier();
         let answer = self
             .x
             .get_input_focus()
@@ -11077,6 +11118,9 @@ impl State {
             self.x_event(ev, seq, &qh);
         }
         self.crossing.flush(&self.x);
+        if self.crossing.take_wrote() {
+            self.x_requests_sent();
+        }
     }
 
     fn button(&mut self, button: u32, pressed: bool) {
@@ -11110,6 +11154,9 @@ impl State {
             );
             return;
         }
+        // -engine xwayland: through the seat (decided before the press is
+        // counted: a release goes through the sink its press went through)
+        let seat = self.on_seat();
         // a core crossing the X server withheld goes before the click and
         // before every request the click brings (the focus, the held
         // window's sync), as the crossing does on a server with one pointer
@@ -11163,7 +11210,12 @@ impl State {
         // reaches XTest (it would only produce an X error) and takes the core
         // event fallback.
         let by_xtest = injectable_button(button, self.devs.buttons).is_some();
-        if by_xtest {
+        if seat {
+            // the code as the desktop gave it: Xwayland numbers it, with no
+            // XTest button count to stop at (BTN_BACK and BTN_TASK are real
+            // 11 and 12, for XI2 clients too)
+            self.seat_button(button, pressed);
+        } else if by_xtest {
             let _ = xtest::fake_input(&self.x, ty, b, 0, self.root, 0, 0, 0);
         } else {
             // X's implicit grab: the release of a synthetic button goes back
@@ -11386,6 +11438,7 @@ impl State {
     /// carries the real modifier with it, physical or injected, each on its
     /// own keycode.
     fn dnd_modifier(&mut self, which: super::dnd::Modifier, down: bool) {
+        self.x_input_follows();
         let (mask, fallback) = Self::modifier_mask(which);
         let fallback = fallback + 8;
         if down {
@@ -11424,11 +11477,17 @@ impl State {
     fn release_buttons(&mut self) {
         let was_held = !self.buttons_down.is_empty();
         self.synthetic_press.clear();
-        for b in std::mem::take(&mut self.buttons_down) {
-            // XTest refuses a button above the pointer's count (it would only
-            // produce an X error); a held 11+ was never pressed there.
-            if b <= self.devs.buttons {
-                let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
+        let held = std::mem::take(&mut self.buttons_down);
+        if self.seat_active() {
+            // through the seat their presses went through (`seatroute`)
+            self.seat_release(&held);
+        } else {
+            for b in held {
+                // XTest refuses a button above the pointer's count (it would
+                // only produce an X error); a held 11+ was never pressed there.
+                if b <= self.devs.buttons {
+                    let _ = xtest::fake_input(&self.x, BUTTON_RELEASE, b, 0, self.root, 0, 0, 0);
+                }
             }
         }
         self.end_move();
@@ -11790,6 +11849,10 @@ impl State {
         };
         if let Some(r) = sync.geo.button(w, held) {
             self.apply_x(w, r);
+            // the seat's press or release goes after the configure and its
+            // synthetic ConfigureNotify, as XTest's did on this connection
+            // (`seatroute`)
+            self.x_requests_sent();
         }
     }
 
@@ -15284,6 +15347,8 @@ impl State {
             return; // a menu, or a window that never takes the keyboard
         }
         c.focus = Some(w);
+        // the click through the seat goes after the raise and the focus
+        self.x_requests_sent();
         let _ = self
             .x
             .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
@@ -15838,12 +15903,22 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for State {
         // motion (SDL's relative mode, XI2 RawMotion), and the X server
         // accelerates the XTest motion for the core pointer itself
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
+            utime_hi,
+            utime_lo,
+            dx,
+            dy,
             dx_unaccel,
             dy_unaccel,
-            ..
         } = event
         {
             state.relative.push((dx_unaccel, dy_unaccel));
+            // -engine xwayland: in the seat's frame with the motion, both
+            // pairs, as mutter sends them to its Xwayland (`seatroute`)
+            if state.seat_active() {
+                state.seat_desktop_event();
+                let utime = (u64::from(utime_hi) << 32) | u64::from(utime_lo);
+                state.seat_relative(utime, (dx, dy), (dx_unaccel, dy_unaccel));
+            }
         }
     }
 }
@@ -16595,6 +16670,7 @@ impl State {
                 }
                 Cmd::Modifier { which, down } => self.dnd_modifier(which, down),
                 Cmd::KeyEscape => {
+                    self.x_input_follows();
                     // X keycode 9 (evdev 1 + 8): the X source sees the key
                     // mutter's drag grab swallowed, so it cancels itself
                     let kc = 9u8;

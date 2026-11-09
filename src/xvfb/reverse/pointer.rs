@@ -4,6 +4,7 @@ use wayland_client::protocol::wl_pointer;
 use wayland_client::{Connection as WlConnection, Dispatch, Proxy, QueueHandle, WEnum};
 use x11rb::protocol::xproto::Window;
 
+use super::seatroute::Cmd;
 use super::{State, Target, scroll_forgets, x_button};
 use crate::xvfb::decor;
 
@@ -37,6 +38,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.dispatch_tag()
             ),
             _ => {}
+        }
+        // -engine xwayland: the seat's frame is this one (`seatroute`)
+        match &event {
+            wl_pointer::Event::Frame => {}
+            wl_pointer::Event::Motion { time, .. }
+            | wl_pointer::Event::Button { time, .. }
+            | wl_pointer::Event::Axis { time, .. }
+            | wl_pointer::Event::AxisStop { time, .. } => {
+                state.pointer_time = *time;
+                state.seat_desktop_event();
+            }
+            _ => state.seat_desktop_event(),
         }
         // during a held self-drag the motion of a frame goes at its end
         // (with its relative motion), before anything else the frame has
@@ -134,6 +147,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 {
                     state.dnd_origin_left();
                 }
+                // -engine xwayland: the motion this makes is the desktop's
+                // own (at once, or at the frame's end in a held self-drag),
+                // which the seat gets as the desktop sent it (`seatroute`)
+                state.seat_desktop_motion();
                 if state
                     .drag
                     .as_ref()
@@ -203,7 +220,52 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
             }
             wl_pointer::Event::AxisSource {
                 axis_source: WEnum::Value(src),
-            } => state.axis_source = Some(src),
+            } => {
+                state.axis_source = Some(src);
+                if state.pointer_on.is_some() && state.on_seat() {
+                    state.seat_axis(Cmd::AxisSource(src.into()));
+                }
+            }
+            // -engine xwayland: the axis events go to the seat as they came
+            // (Xwayland makes the XI 2.1 scroll valuators and dix the core
+            // buttons 4-7 of them)
+            wl_pointer::Event::Axis {
+                time,
+                axis: WEnum::Value(axis),
+                value,
+            } if state.pointer_on.is_some() && state.on_seat() => {
+                state.seat_axis(Cmd::Axis {
+                    t: time,
+                    axis: axis.into(),
+                    value,
+                });
+            }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(axis),
+                value120,
+            } if state.pointer_on.is_some() => {
+                if state.on_seat() {
+                    state.seat_axis(Cmd::AxisValue120 {
+                        axis: axis.into(),
+                        v120: value120,
+                    });
+                } else {
+                    // the XTest path on a v8 seat (before the seat is
+                    // wired): whole notches as wheel clicks
+                    state.axis_discrete_seen = true;
+                    let rest = if axis == wl_pointer::Axis::VerticalScroll {
+                        &mut state.axis_v120.1
+                    } else {
+                        &mut state.axis_v120.0
+                    };
+                    *rest += value120;
+                    let steps = *rest / 120;
+                    *rest -= steps * 120;
+                    if steps != 0 {
+                        state.wheel(axis, steps);
+                    }
+                }
+            }
             wl_pointer::Event::Axis {
                 axis: WEnum::Value(axis),
                 value,
@@ -218,13 +280,19 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 state.smooth_scroll(axis, value);
             }
             wl_pointer::Event::AxisStop {
+                time,
                 axis: WEnum::Value(axis),
-                ..
             } => {
                 if axis == wl_pointer::Axis::VerticalScroll {
                     state.axis_rest.1 = 0.0;
                 } else {
                     state.axis_rest.0 = 0.0;
+                }
+                if state.pointer_on.is_some() && state.on_seat() {
+                    state.seat_axis(Cmd::AxisStop {
+                        t: time,
+                        axis: axis.into(),
+                    });
                 }
             }
             wl_pointer::Event::Frame => {
@@ -238,6 +306,18 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 {
                     state.drag_frame(f);
                 }
+                state.seat_desktop_frame();
+            }
+            // (a compositor older than wl_seat v8: Xwayland's own reading of
+            // axis_discrete, 120 per step)
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(axis),
+                discrete,
+            } if state.pointer_on.is_some() && state.on_seat() => {
+                state.seat_axis(Cmd::AxisValue120 {
+                    axis: axis.into(),
+                    v120: discrete.saturating_mul(120),
+                });
             }
             wl_pointer::Event::AxisDiscrete {
                 axis: WEnum::Value(axis),
@@ -285,11 +365,15 @@ impl State {
             &mut self.axis_source,
             &mut self.axis_discrete_seen,
         );
+        self.axis_v120 = (0, 0);
         if w != self.root {
             // the reverse pointer must hit this window, not one stacked
             // above it on the X screen
             self.raise_for_pointer(w);
         }
+        // -engine xwayland: the X pointer may have been moved by others
+        // since the seat's last motion (the tray's XTest, a client's warp)
+        self.seat_forget_motion();
         self.motion(w, sx, sy, None);
         self.update_hover();
         self.update_edge_cursor();

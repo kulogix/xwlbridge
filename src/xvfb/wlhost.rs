@@ -16,8 +16,9 @@
 //!
 //! It can also offer Xwayland a Wayland seat, on request ([`Seat::create_seat`]:
 //! `-showwindows` makes it, pointer only, before Xwayland starts, and the
-//! reverse thread puts its devices on the reverse master; nothing routes input
-//! through it yet, so input still goes through XTest): only then are
+//! reverse thread puts its devices on the reverse master and then sends it
+//! every pointer event of the shown windows, `reverse/seatroute.rs`; keys
+//! stay on XTest): only then are
 //! `wl_seat` v8 (pointer and touch, never a keyboard: Xwayland keeps its XKB
 //! keymap and keys stay on XTest), `zwp_pointer_gestures_v1` v3 and
 //! `zwp_relative_pointer_manager_v1` v1 created, and Xwayland makes its
@@ -100,7 +101,8 @@ pub struct Stats {
 /// makes Xwayland's xwayland-tablet stylus/eraser/cursor and
 /// xwayland-tablet-pad on the first zwp_tablet_v2.done) are not here yet: a
 /// later task adds the global and its commands.
-// The input router (G5) drives it; only the tests do now.
+// The pointer router drives it (reverse/seatroute.rs); gestures and touch
+// only the tests do so far.
 #[cfg_attr(not(test), allow(dead_code))]
 enum InputCmd {
     CreateSeat {
@@ -117,6 +119,18 @@ enum InputCmd {
     },
     /// Whether the seat's devices are wired (see [`Seat::set_wired`]).
     Wired(bool),
+    /// Answered once Xwayland has read everything sent before it (see
+    /// [`Seat::barrier`]).
+    Barrier {
+        reply: mpsc::Sender<bool>,
+    },
+    /// The next motion is sent even to where the last one went (see
+    /// [`Seat::forget_motion`]).
+    ForgetMotion,
+    /// Tests only: the compositor's thread sleeps before it handles the
+    /// commands queued after this one (see [`Seat::stall`]).
+    #[cfg(test)]
+    Stall(Duration),
     Enter {
         x: f64,
         y: f64,
@@ -269,18 +283,26 @@ const HOLD_HARD: usize = 8 * HOLD_CAP;
 impl SeatState {
     /// Queues `cmd` while the seat is held. Over [`HOLD_CAP`] the oldest
     /// absolute or relative motion goes, with its frame when it was alone in
-    /// it; never an enter, button, axis, gesture or touch command, whose loss
-    /// would leave Xwayland with a held button, an open gesture or touch, or
-    /// no focus.
+    /// it, but never the newest absolute motion (where the pointer is when
+    /// the hold ends); never an enter, button, axis, gesture or touch
+    /// command, whose loss would leave Xwayland with a held button, an open
+    /// gesture or touch, or no focus.
     fn hold(&mut self, cmd: InputCmd) {
         self.queue.push_back(cmd);
         if self.queue.len() <= HOLD_CAP {
             return;
         }
-        let motion = self
+        // never the newest absolute motion: it is the pointer's position
+        // when the hold ends (G6 verifier, addition 2)
+        let newest = self
             .queue
             .iter()
-            .position(|c| matches!(c, InputCmd::Motion { .. } | InputCmd::Relative { .. }));
+            .rposition(|c| matches!(c, InputCmd::Motion { .. }));
+        let motion = self.queue.iter().enumerate().position(|(i, c)| match c {
+            InputCmd::Motion { .. } => Some(i) != newest,
+            InputCmd::Relative { .. } => true,
+            _ => false,
+        });
         let what = match motion {
             Some(i) => {
                 self.queue.remove(i);
@@ -422,7 +444,8 @@ impl Ctl {
 /// forward-only xwayland engine keeps the compositor's original three globals
 /// and no seat at all. Commands are queued in order and sent by the
 /// compositor's thread.
-// The input router (G5) drives it; only the tests do now.
+// The pointer router drives it (reverse/seatroute.rs); its gesture and touch
+// commands only the tests do so far.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone)]
 pub struct Seat {
@@ -478,6 +501,43 @@ impl Seat {
         self.send(InputCmd::SetCaps { caps });
     }
 
+    /// Waits (`timeout` at most) until Xwayland has read every command
+    /// queued before this one: the compositor pings it (xdg_wm_base.ping)
+    /// after them and answers on its pong. Xwayland reads its Wayland events
+    /// in order and queues their input as it reads them, and the X server
+    /// works queued input before it reads a client's next request
+    /// (dix/dispatch.c, Dispatch), so an X request sent after this returns
+    /// true is handled after that input, and an X reply to it comes after
+    /// the X events the input made. False at once while the seat is held
+    /// (what it holds has not gone out), and when the compositor has
+    /// stopped, Xwayland has no xdg_wm_base, or the time ran out.
+    pub fn barrier(&self, timeout: Duration) -> bool {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self.tx.send(InputCmd::Barrier { reply: reply_tx }).is_err() {
+            return false;
+        }
+        self.ctl.poke();
+        reply_rx.recv_timeout(timeout).unwrap_or(false)
+    }
+
+    /// The pointer may have moved by other means than this seat (XTest
+    /// moved the master its devices are on): the next motion is sent even
+    /// if it goes where the last one went. Sends nothing itself.
+    pub fn forget_motion(&self) {
+        self.send(InputCmd::ForgetMotion);
+    }
+
+    /// Tests only: the compositor's thread sleeps for `d` before it handles
+    /// (and writes to Xwayland) the commands queued after this one, so that
+    /// a test can have X requests reach Xwayland before seat input the
+    /// bridge sent earlier, which is the race [`Seat::barrier`] closes. A
+    /// barrier queued meanwhile waits for it (keep `d` below the barrier's
+    /// wait).
+    #[cfg(test)]
+    pub fn stall(&self, d: Duration) {
+        self.send(InputCmd::Stall(d));
+    }
+
     /// Waits (2 s at most) until the compositor has handled every command
     /// queued before this one, so that what they sent is ahead of the
     /// answer to anything the client asks after it. False if the compositor
@@ -495,6 +555,10 @@ impl Seat {
     /// enter (follow it with [`Seat::frame`]); with no toplevel yet, they get
     /// it, and a frame, when the toplevel is first configured, and a pointer
     /// made later gets it at once. Until then pointer events are dropped.
+    /// While the pointer is on the X screen already, nothing: mutter's
+    /// set_focus to the focus surface returns at once (the focus keeps its
+    /// serial and position), and a second wl_pointer.enter would make
+    /// Xwayland release every button its device holds and warp it.
     pub fn enter(&self, x: f64, y: f64) {
         self.send(InputCmd::Enter { x, y });
     }
@@ -676,6 +740,9 @@ impl Host {
             frames: Vec::new(),
             seat: None,
             rx: seat_rx,
+            wm_bases: Vec::new(),
+            pings: Vec::new(),
+            ping_serial: 0,
         };
         let thread_ctl = ctl.clone();
         let thread = std::thread::Builder::new()
@@ -806,6 +873,12 @@ struct State {
     seat: Option<SeatState>,
     /// The engine's input commands, drained by the run loop.
     rx: mpsc::Receiver<InputCmd>,
+    /// The bound xdg_wm_bases (Xwayland's one), which [`Seat::barrier`]
+    /// pings.
+    wm_bases: Vec<ObjectId>,
+    /// The barriers' pings not answered yet: serial, and who waits.
+    pings: Vec<(u32, mpsc::Sender<bool>)>,
+    ping_serial: u32,
 }
 
 impl State {
@@ -953,6 +1026,15 @@ impl State {
                     released.extend(self.set_wired(wired));
                     continue;
                 }
+                InputCmd::Barrier { reply } => {
+                    self.barrier(handle, reply);
+                    continue;
+                }
+                #[cfg(test)]
+                InputCmd::Stall(d) => {
+                    std::thread::sleep(d);
+                    continue;
+                }
                 cmd => cmd,
             };
             let focus_surface = self.focus_surface();
@@ -968,7 +1050,20 @@ impl State {
                 InputCmd::CreateSeat { .. }
                 | InputCmd::Sync { .. }
                 | InputCmd::SetCaps { .. }
-                | InputCmd::Wired(_) => {}
+                | InputCmd::Wired(_)
+                | InputCmd::Barrier { .. } => {}
+                #[cfg(test)]
+                InputCmd::Stall(_) => {}
+                InputCmd::ForgetMotion => {
+                    if let Some(f) = seat.focus.as_mut() {
+                        f.sent = None;
+                    }
+                }
+                // mutter's set_focus to the surface that has the focus
+                // returns at once (meta-wayland-pointer.c): no enter, the
+                // focus's serial kept; there is one surface here, so a focus
+                // is always that one
+                InputCmd::Enter { .. } if seat.focus.is_some() => {}
                 InputCmd::Enter { x, y } => {
                     let serial = seat.next_serial();
                     seat.focus = Some(Focus {
@@ -1323,6 +1418,21 @@ impl State {
         queue
     }
 
+    /// [`Seat::barrier`]: a ping after what was sent so far, answered by
+    /// Xwayland's pong; false at once when nothing can answer it or the
+    /// seat holds its input.
+    fn barrier(&mut self, handle: &Handle, reply: mpsc::Sender<bool>) {
+        let held = self.seat.as_ref().is_some_and(|s| s.held);
+        let Some(wm_base) = self.wm_bases.first().filter(|_| !held) else {
+            let _ = reply.send(false);
+            return;
+        };
+        self.ping_serial = self.ping_serial.wrapping_add(1);
+        let serial = self.ping_serial;
+        let _ = handle.send_event(event(wm_base, "ping", vec![Argument::Uint(serial)]));
+        self.pings.push((serial, reply));
+    }
+
     /// mutter's meta_wayland_seat_set_capabilities: nothing when the
     /// capabilities are the same, else every bound wl_seat gets the new
     /// ones. Xwayland then adds, removes or re-enables the seat's devices,
@@ -1447,6 +1557,9 @@ impl GlobalHandler<State> for Global {
         _global_id: GlobalId,
         object_id: ObjectId,
     ) -> Arc<dyn ObjectData<State>> {
+        if object_id.interface().name == XDG_WM_BASE_INTERFACE.name {
+            data.wm_bases.push(object_id.clone());
+        }
         if object_id.interface().name == WL_SHM_INTERFACE.name {
             // the two formats every wl_shm has
             for format in [0u32, 1] {
@@ -1522,6 +1635,15 @@ impl ObjectData<State> for Obj {
                 }
             }
             ("wl_surface", "commit") => state.commit(handle, &id),
+            // a barrier's ping answered: Xwayland has read what came before it
+            ("xdg_wm_base", "pong") => {
+                if let Some(Argument::Uint(serial)) = msg.args.first()
+                    && let Some(i) = state.pings.iter().position(|(s, _)| s == serial)
+                {
+                    let (_, reply) = state.pings.swap_remove(i);
+                    let _ = reply.send(true);
+                }
+            }
             ("xdg_wm_base", "get_xdg_surface") => {
                 if let (Some(xs), Some(surface)) = (new_id(), object(1)) {
                     state.xdg_surfaces.insert(xs, surface);
@@ -1647,6 +1769,7 @@ impl ObjectData<State> for Obj {
                 }
             }
             "wl_callback" => state.frames.retain(|(_, cb, _)| *cb != object_id),
+            "xdg_wm_base" => state.wm_bases.retain(|id| *id != object_id),
             "wl_seat" => {
                 if let Some(seat) = &mut state.seat {
                     seat.seats.retain(|id| *id != object_id);
@@ -1776,6 +1899,8 @@ mod tests {
         relative_manager: Option<zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1>,
         /// (utime_hi, utime_lo, dx, dy, dx_unaccel, dy_unaccel)
         relative_events: Vec<(u32, u32, f64, f64, f64, f64)>,
+        /// xdg_wm_base pings, not answered unless a test does.
+        pings: Vec<u32>,
     }
 
     impl Dispatch<wl_registry::WlRegistry, ()> for T {
@@ -2100,7 +2225,20 @@ mod tests {
     delegate_noop!(T: ignore wl_compositor::WlCompositor);
     delegate_noop!(T: ignore wl_surface::WlSurface);
     delegate_noop!(T: ignore wl_shm_pool::WlShmPool);
-    delegate_noop!(T: ignore xdg_wm_base::XdgWmBase);
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for T {
+        fn event(
+            t: &mut Self,
+            _: &xdg_wm_base::XdgWmBase,
+            e: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping { serial } = e {
+                t.pings.push(serial);
+            }
+        }
+    }
     delegate_noop!(T: ignore zwp_pointer_gestures_v1::ZwpPointerGesturesV1);
     delegate_noop!(T: ignore zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1);
 
@@ -2773,28 +2911,152 @@ mod tests {
     }
 
     /// M3: a motion to where the last motion went is not sent (mutter's
-    /// last_rel_x/y), though its frame is; the first one after an enter is.
+    /// last_rel_x/y), though its frame is; the first one after an enter is,
+    /// and the first one after `forget_motion` (XTest moved the pointer).
     #[test]
     fn a_motion_to_the_same_place_is_not_sent_again() {
         let mut s = Seated::new(8);
         let _pointer = entered(&mut s);
-        s.seat.enter(10.0, 20.0);
-        for (t, x) in [(1, 10.0), (2, 10.0), (3, 11.0)] {
-            s.seat.motion(t, x, 20.0);
+        for (t, x) in [(1, 1.0), (2, 1.0), (3, 11.0)] {
+            s.seat.motion(t, x, 2.0);
             s.seat.frame();
         }
+        s.seat.forget_motion();
+        s.seat.motion(4, 11.0, 2.0);
+        s.seat.frame();
+        s.seat.motion(5, 11.0, 2.0);
+        s.seat.frame();
         s.roundtrip();
         assert_eq!(
             s.t.pointer_events,
             [
-                PointerEvent::Enter(10.0, 20.0),
-                PointerEvent::Motion(1, 10.0, 20.0),
+                PointerEvent::Motion(1, 1.0, 2.0),
                 PointerEvent::Frame,
                 PointerEvent::Frame,
-                PointerEvent::Motion(3, 11.0, 20.0),
+                PointerEvent::Motion(3, 11.0, 2.0),
+                PointerEvent::Frame,
+                PointerEvent::Motion(4, 11.0, 2.0),
+                PointerEvent::Frame,
                 PointerEvent::Frame,
             ]
         );
+    }
+
+    /// G4/G6 requirement: an Enter while the pointer is on the X screen sends
+    /// nothing (mutter's set_focus to the focus surface returns at once): no
+    /// second wl_pointer.enter, whose handling in Xwayland would release the
+    /// buttons its device holds and warp it; the focus keeps its serial (a
+    /// held button's release follows its press) and its position (a pointer
+    /// made later is entered where the last motion went).
+    #[test]
+    fn a_second_enter_while_on_the_screen_sends_nothing() {
+        let mut s = Seated::new(8);
+        let _pointer = entered(&mut s);
+        s.seat.button(1, 0x110, true);
+        s.seat.frame();
+        s.seat.motion(2, 30.0, 40.0);
+        s.seat.frame();
+        s.seat.enter(5.0, 6.0);
+        s.seat.frame();
+        s.seat.button(3, 0x110, false);
+        s.seat.frame();
+        s.roundtrip();
+        let names: Vec<&str> = s.t.serial_events.iter().map(|(n, _)| *n).collect();
+        assert_eq!(names, ["enter", "button", "button"], "no second enter");
+        let press = s.t.serial_events[1].1;
+        let release = s.t.serial_events[2].1;
+        assert_eq!(
+            s.t.pointer_events,
+            [
+                PointerEvent::Button(press, 1, 0x110, 1),
+                PointerEvent::Frame,
+                PointerEvent::Motion(2, 30.0, 40.0),
+                PointerEvent::Frame,
+                PointerEvent::Frame,
+                PointerEvent::Button(release, 3, 0x110, 0),
+                PointerEvent::Frame,
+            ]
+        );
+        // a pointer made now is entered at the last motion's position, with
+        // the first enter's serial
+        s.t.pointer_events.clear();
+        let _late = s.pointer();
+        s.roundtrip();
+        assert_eq!(
+            s.t.pointer_events,
+            [PointerEvent::Enter(30.0, 40.0), PointerEvent::Frame]
+        );
+        assert_eq!(s.t.serial_events[3], ("enter", s.t.serial_events[0].1));
+    }
+
+    /// G7's barrier: an xdg_wm_base ping after the commands queued before
+    /// it, answered when the client pongs it (Xwayland's pong means it has
+    /// read the events before the ping); false while unanswered, at once
+    /// while the seat is held.
+    #[test]
+    fn a_barrier_returns_once_the_client_has_read_what_came_before_it() {
+        let mut s = Seated::new(8);
+        let _pointer = entered(&mut s);
+        let seat = s.seat.clone();
+        let waiter = std::thread::spawn(move || {
+            seat.motion(9, 50.0, 60.0);
+            seat.frame();
+            seat.barrier(Duration::from_secs(5))
+        });
+        // the ping comes after the motion it follows
+        let start = Instant::now();
+        while s.t.pings.is_empty() && start.elapsed() < Duration::from_secs(5) {
+            s.queue.roundtrip(&mut s.t).unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(s.t.pings.len(), 1, "one ping");
+        assert_eq!(
+            s.t.pointer_events,
+            [PointerEvent::Motion(9, 50.0, 60.0), PointerEvent::Frame],
+            "what came before the ping"
+        );
+        assert!(!waiter.is_finished(), "waiting for the pong");
+        s.t.wm.as_ref().unwrap().pong(s.t.pings[0]);
+        s.queue.roundtrip(&mut s.t).unwrap();
+        assert!(waiter.join().unwrap(), "answered by the pong");
+        // unanswered: false after the wait
+        assert!(!s.seat.barrier(Duration::from_millis(50)));
+        // held: false at once, and no ping
+        s.queue.roundtrip(&mut s.t).unwrap();
+        let pings = s.t.pings.len();
+        s.seat.set_wired(false);
+        let start = Instant::now();
+        assert!(!s.seat.barrier(Duration::from_secs(5)));
+        assert!(start.elapsed() < Duration::from_secs(1), "at once");
+        s.queue.roundtrip(&mut s.t).unwrap();
+        assert_eq!(s.t.pings.len(), pings, "no ping while held");
+    }
+
+    /// G6 verifier, addition 2: a hold over 1024 commands that are not
+    /// motions (here button presses and releases) keeps the newest motion,
+    /// the pointer's position when the hold ends.
+    #[test]
+    fn a_held_seat_keeps_its_newest_motion() {
+        let mut s = Seated::with(8, |seat| seat.set_wired(false));
+        s.toplevel();
+        let _pointer = s.pointer();
+        s.roundtrip();
+        s.seat.enter(0.5, 0.5);
+        for i in 0..1100u32 {
+            s.seat.button(i, 0x110, i % 2 == 0);
+        }
+        s.seat.motion(7, 70.0, 80.0);
+        s.seat.frame();
+        s.roundtrip();
+        assert!(s.t.pointer_events.is_empty(), "held");
+        s.seat.set_wired(true);
+        s.roundtrip();
+        assert_eq!(
+            s.t.pointer_events[s.t.pointer_events.len() - 2..],
+            [PointerEvent::Motion(7, 70.0, 80.0), PointerEvent::Frame],
+            "the newest motion kept"
+        );
+        assert_eq!(s.t.pointer_events.len(), 1 + 1100 + 2);
     }
 
     /// The relative pointer's event: the microsecond time in its high and
