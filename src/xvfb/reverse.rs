@@ -6759,6 +6759,9 @@ impl State {
                 "-showwindows: {w:#x} belongs to a main window: none of its client's is shown yet"
             );
         }
+        // (a new window has no frames: this adopts for a window shown again;
+        // its first frame adopts for one shown before its main was painted,
+        // `p1_first_frame`)
         self.p1_shown(w);
         self.sync_flags(w);
         self.sync_desktop_hides(w);
@@ -7030,6 +7033,22 @@ impl State {
         Some(main)
     }
 
+    /// P1: `w`'s first frame is on the desktop (`frames` went 0 -> 1,
+    /// `try_paint`): a main window only for now, it takes the panels of its
+    /// client that have waited for one since they were shown (a panel mapped
+    /// before its main window painted: v_p1adopt). No other order changes:
+    /// a panel takes a main window that was painted when it was shown
+    /// (`p1_shown`), never one that paints after it.
+    pub(super) fn p1_first_frame(&mut self, w: Window) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if s.frames != 1 || !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        self.p1_shown(w);
+    }
+
     /// P1: `w` is shown (`self.windows` has it): the panels of its client
     /// that waited for their first main window take `w` if it is one, and a
     /// panel without a main window waits for one.
@@ -7048,12 +7067,12 @@ impl State {
                 }
             }
         }
-        let Some(Role::Toplevel(t)) = self.windows.get(&w).map(|s| &s.role) else {
-            return;
-        };
         if took.is_empty() {
             return;
         }
+        let Some(Role::Toplevel(t)) = self.windows.get(&w).map(|s| &s.role) else {
+            return;
+        };
         let t = t.clone();
         for o in took {
             if let Some(Role::Toplevel(c)) = self.windows.get(&o).map(|s| &s.role) {

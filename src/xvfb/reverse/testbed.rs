@@ -387,6 +387,9 @@ pub(super) struct Books {
     surface_input: HashMap<u32, Option<RegionRects>>,
     /// Each xdg_surface's wl_surface.
     xdg_surface_of: HashMap<u32, u32>,
+    /// Every `xdg_toplevel.set_parent` in protocol order: the toplevel and
+    /// the parent it took (None: none).
+    pub toplevel_parents: Vec<(u32, Option<u32>)>,
     /// Each live popup's xdg_surface, and its parent's.
     popup_parent: HashMap<u32, u32>,
     /// Each live gtk_surface1's wl_surface.
@@ -1046,6 +1049,14 @@ impl Books {
                     self.parent_goes(xdg, "the xdg_toplevel");
                     self.toplevels.remove(&id);
                     self.destroyed(id, &mut out);
+                }
+                // xdg_toplevel.set_parent(parent): mutter takes it at once;
+                // the role checks (a parent that is the toplevel itself, a
+                // popup, a gone xdg_surface) are the bridge's side of it.
+                (_, Some(Kind::Toplevel), 1) => {
+                    let parent = arg(0);
+                    self.toplevel_parents
+                        .push((id, (parent != 0).then_some(parent)));
                 }
                 (_, Some(Kind::Toplevel), 2) => {
                     let (title, _) = read_string(data, at + 8);
@@ -2455,6 +2466,151 @@ pub(super) mod tests {
                 }
             }
         };
+    }
+
+    /// P1 helper: a toplevel of the client, mapped as production maps one
+    /// (`ShowWindows` redirects every toplevel's content, MANUAL) and shown.
+    /// `kind`: its `_NET_WM_WINDOW_TYPE`, set before the map (as a toolkit
+    /// does), if any.
+    fn shown_toplevel(
+        bed: &mut Bed,
+        (x, y, w, h): (i16, i16, u16, u16),
+        kind: Option<&[u8]>,
+    ) -> Window {
+        let id = unmapped_window(bed, (x, y, w, h));
+        if let Some(kind) = kind {
+            set_window_type(bed, id, &[kind]);
+        }
+        bed.client.map_window(id).unwrap();
+        redirect(bed, id);
+        bed.settle();
+        id
+    }
+
+    /// P1 helper: `w` is about to paint its first frame: it has painted
+    /// nothing yet (the testbed's windows paint at their map) and nothing
+    /// holds the frame.
+    fn before_first_frame(bed: &mut Bed, w: Window) {
+        let s = bed.state.windows.get_mut(&w).expect("shown");
+        s.frames = 0;
+        s.commit_hold = crate::xvfb::reverse::commithold::CommitHold::default();
+    }
+
+    /// P1 helper: the client draws the whole of `w` and the bridge paints it
+    /// (`try_paint`; its first frame waits for a damage after its map, which
+    /// this is).
+    fn painted(bed: &mut Bed, w: Window) {
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0xffffff))
+            .unwrap();
+        let (width, height) = {
+            let s = &bed.state.windows[&w];
+            (s.width, s.height)
+        };
+        fill_rects(bed, w, gc, &[(0, 0, width, height)]);
+        bed.client.free_gc(gc).unwrap();
+        bed.settle();
+    }
+
+    /// P1 helper: every `xdg_toplevel.set_parent` the fake mutter took, as
+    /// X windows: (whose toplevel, the parent it took).
+    #[cfg(feature = "gnome")]
+    fn parents_set(bed: &Bed) -> Vec<(Window, Option<Window>)> {
+        let toplevels: Vec<(u32, Window)> = bed
+            .state
+            .windows
+            .keys()
+            .map(|w| (toplevel_of(bed, *w), *w))
+            .collect();
+        let xid = |id: u32| toplevels.iter().find(|(t, _)| *t == id).map(|(_, w)| *w);
+        bed.mutter
+            .books()
+            .toplevel_parents
+            .iter()
+            .filter_map(|&(child, parent)| Some((xid(child)?, parent.and_then(xid))))
+            .collect()
+    }
+
+    /// v_p1adopt: P1 gives a client's panels (UTILITY, TOOLBAR, DIALOG, MENU,
+    /// or a modal window, with no `WM_TRANSIENT_FOR`) its main window as
+    /// xdg_toplevel parent. A panel mapped before its main window has painted
+    /// waited for one (`p1_waiting`): the main window's first frame then
+    /// takes it, where before it was skipped in `show()` (`frames == 0`
+    /// there) and nothing retried. The other order (the main window painted
+    /// first) is unchanged. Mutation: remove the `self.p1_first_frame(w)`
+    /// call at the end of `try_paint`'s first-frame branch (frame.rs): the
+    /// panel never gets the parent.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_panel_mapped_before_its_main_window_is_painted_belongs_to_it_once_it_is() {
+        let mut bed = bed!(true, []);
+        let main = shown_toplevel(&mut bed, (20, 20, 200, 150), None);
+        before_first_frame(&mut bed, main);
+        let panel = shown_toplevel(
+            &mut bed,
+            (240, 20, 100, 100),
+            Some(b"_NET_WM_WINDOW_TYPE_UTILITY"),
+        );
+        assert!(!bed.state.windows[&main].p1_grouped);
+        assert!(bed.state.windows[&panel].p1_grouped, "a panel");
+        // the main window has painted nothing: the panel waits for one
+        assert_eq!(bed.state.windows[&main].frames, 0);
+        assert!(bed.state.windows[&panel].p1_waiting);
+        assert_eq!(bed.state.windows[&panel].parent, None);
+        assert_eq!(parents_set(&bed), [], "no parent yet");
+        bed.settle();
+        assert!(bed.state.windows[&panel].p1_waiting, "still waiting");
+        // the main window's first frame: the panel belongs to it now
+        painted(&mut bed, main);
+        assert_eq!(bed.state.windows[&main].frames, 1, "the first frame");
+        assert!(!bed.state.windows[&panel].p1_waiting);
+        assert_eq!(bed.state.windows[&panel].parent, Some(main));
+        // (one set_parent, of the panel, on the main window's toplevel)
+        let panel_toplevel = toplevel_of(&bed, panel);
+        let main_toplevel = toplevel_of(&bed, main);
+        assert_eq!(
+            bed.mutter.books().toplevel_parents,
+            [(panel_toplevel, Some(main_toplevel))],
+            "the panel's toplevel has the main window's as parent"
+        );
+        // and it stays so
+        painted(&mut bed, panel);
+        painted(&mut bed, main);
+        assert_eq!(bed.state.windows[&panel].parent, Some(main));
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    /// v_p1adopt, the order today has: a main window already painted when the
+    /// panel maps gives it its parent at the map (unchanged), and the main
+    /// window's frames after the first change nothing.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_panel_mapped_after_its_main_window_has_painted_belongs_to_it_at_once() {
+        let mut bed = bed!(true, []);
+        let main = shown_toplevel(&mut bed, (20, 20, 200, 150), None);
+        before_first_frame(&mut bed, main);
+        painted(&mut bed, main);
+        assert_eq!(bed.state.windows[&main].frames, 1);
+        let panel = shown_toplevel(
+            &mut bed,
+            (240, 20, 100, 100),
+            Some(b"_NET_WM_WINDOW_TYPE_UTILITY"),
+        );
+        assert!(bed.state.windows[&panel].p1_grouped);
+        assert!(!bed.state.windows[&panel].p1_waiting);
+        assert_eq!(bed.state.windows[&panel].parent, Some(main));
+        assert_eq!(
+            parents_set(&bed),
+            [(panel, Some(main))],
+            "the parent at the panel's map"
+        );
+        let set = bed.mutter.books().toplevel_parents.len();
+        painted(&mut bed, main);
+        assert_eq!(bed.state.windows[&main].frames, 2);
+        assert_eq!(bed.mutter.books().toplevel_parents.len(), set, "no more");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
     #[test]

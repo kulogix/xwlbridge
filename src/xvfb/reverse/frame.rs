@@ -2740,6 +2740,9 @@ impl State {
                 crate::log!("-showwindows: {w:#x} asked to start iconic: minimised");
             }
         }
+        // P1: a main window painted first is one its client's panels that
+        // waited since they were shown can belong to now (v_p1adopt)
+        self.p1_first_frame(w);
         // without frame callbacks (XWLBRIDGE_SHOW_NOTHROTTLE) the drag resize
         // waiting for the answered frame goes right after its commit
         if !self.throttle
