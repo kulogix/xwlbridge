@@ -150,6 +150,8 @@ pub(super) mod keymap;
 mod livescale;
 mod ping;
 mod pointer;
+// the window manager's state written at a map, before the show (v_firstframe),
+mod manage;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
 // GNOME's key repeat rate and delay on the reverse keyboards,
@@ -2695,6 +2697,11 @@ struct Shown {
     /// still to be answered, each request by its own configure
     /// (`wmstate::configured`).
     answers: wmstate::Answers,
+    /// The state the client last asked for, (maximised on both axes,
+    /// fullscreen): its pre-map one, then its own requests' (`clientmsg`). A
+    /// configure in it before the first frame settles what the client drew
+    /// for (v_firsthold, `configure_states`).
+    asked: (bool, bool),
     /// The client's fullscreen requests (accepted at once, as mutter's are)
     /// that the compositor has not read yet: a `wl_display.sync` sent right
     /// before each ([`FullscreenMark`]), until its `done`. A configure that
@@ -3766,6 +3773,28 @@ struct State {
     /// App ids to send again at a deadline: GNOME Shell rescans its app
     /// directories asynchronously.
     desktop_resends: Vec<(Window, String, Instant)>,
+    /// The generated entries of shown windows still to write, with when the
+    /// window was shown: written once the window's first frame is committed
+    /// or `pending_entry_bound` after the show (`pending_entries_due`).
+    pending_entries: Vec<(Window, String, String, Instant)>,
+    /// How long a pending entry waits for its window's first frame (a test
+    /// may change it).
+    pending_entry_bound: Duration,
+    /// The windows whose initial commit show() queued and that are not
+    /// flushed yet (`flush_initial_commits`).
+    initial_commits_queued: Vec<Window>,
+    /// The framed windows shown since the last `flush_initial_commits`,
+    /// whose header and shadow it paints right after their initial commit
+    /// went (v_firstframe A4).
+    chrome_due: Vec<Window>,
+    /// Called as a header is about to be painted, with the window and its
+    /// parent surface's protocol id (tests: what the compositor had by
+    /// then).
+    #[cfg(test)]
+    on_chrome_paint: Option<Box<dyn FnMut(Window, u32) + Send>>,
+    /// The window's `frames` at each pending entry's write (tests).
+    #[cfg(test)]
+    entry_written_at_frames: Vec<u64>,
     /// V36: unmapped top-levels seen since their CreateNotify, with the
     /// deadline of their early-entry decision when one is armed (`early`).
     early_windows: HashMap<Window, Option<Instant>>,
@@ -3804,6 +3833,16 @@ struct State {
     /// show: their sync counters, answered by the frame-message timer
     /// (`unshown`).
     unshown: HashMap<Window, unshown::Unshown>,
+    /// The managed state written at a MapNotify, until that map's show() has
+    /// run (`manage`).
+    managed_at_map: HashMap<Window, manage::ManagedAtMap>,
+    /// The map path's steps in order (tests: the early state comes first).
+    #[cfg(test)]
+    map_steps: Vec<(Window, &'static str)>,
+    /// Makes show() fail right after it took the map's state (tests: the
+    /// early state's restore).
+    #[cfg(test)]
+    show_fails: bool,
     /// The compositor's refresh interval in us, as the last presentation with
     /// one said (0: none yet), for the timers of windows with no surface.
     refresh_us: u32,
@@ -4477,6 +4516,14 @@ fn new_state(
         desktop_files_dir: None,
         desktop_files_not_ours: HashSet::new(),
         desktop_resends: Vec::new(),
+        pending_entries: Vec::new(),
+        pending_entry_bound: early::PENDING_ENTRY_BOUND,
+        initial_commits_queued: Vec::new(),
+        chrome_due: Vec::new(),
+        #[cfg(test)]
+        on_chrome_paint: None,
+        #[cfg(test)]
+        entry_written_at_frames: Vec::new(),
         early_windows: HashMap::new(),
         early_delay: early::EARLY_ENTRY_DELAY,
         provisional: Default::default(),
@@ -4492,6 +4539,11 @@ fn new_state(
         commit_clock: Instant::now,
         sync_ext,
         unshown: HashMap::new(),
+        managed_at_map: HashMap::new(),
+        #[cfg(test)]
+        map_steps: Vec::new(),
+        #[cfg(test)]
+        show_fails: false,
         refresh_us: 0,
         tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
@@ -4892,9 +4944,7 @@ fn run(
         }
         state.sync = start_sync(display, state.tags.is_some());
         let scale = state.scale();
-        if let Some(p) = state.decor.as_mut() {
-            p.set_scale(f64::from(scale));
-        }
+        state.decor_scale(scale);
     }
     // what is already up
     let tree = state.x.query_tree(root)?.reply()?;
@@ -4911,6 +4961,10 @@ fn run(
     state.facts_subscribed = true;
     let mut facts_due = true;
     loop {
+        // the generated entries due: first, so every commit made so far went
+        // out with the previous turn's flush (a first commit made from a
+        // DamageNotify in the X events below must not wait for the write)
+        state.pending_entries_due();
         // the core pointer's sprite as the agent last saw it
         state.crossing.refresh(&state.x);
         // (with their full sequence numbers: the window sync tells our own
@@ -4918,6 +4972,8 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        // the initial commits of the windows those events showed
+        state.flush_initial_commits();
         state.crossing.flush(&state.x);
         if std::mem::take(&mut facts_due) {
             state.wm_facts();
@@ -4957,6 +5013,9 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        // (a map those later reads pulled in: its initial commit, then its
+        // chrome, before the poll)
+        state.flush_initial_commits();
         state.crossing.flush(&state.x);
         state.x.flush()?;
         match wl.flush() {
@@ -5026,6 +5085,7 @@ fn run(
             .into_iter()
             .chain(state.commit_timeout_ms())
             .chain(state.desktop_resend_timeout_ms())
+            .chain(state.pending_entry_timeout_ms())
             .chain(state.early_entry_timeout_ms())
             .chain(state.pending_lock_timeout_ms())
             .chain(state.ping_timeout_ms())
@@ -5374,8 +5434,16 @@ impl State {
         self.double_action = s.double_click;
         self.middle_action = s.middle_click;
         self.right_action = s.right_click;
+        let font_before = self.title_font.clone();
         self.title_font = s.title_font();
         self.accent = s.accent.clone();
+        // the first header painted with a new title font loads its face:
+        // done now, off any map's path (v_firstframe A4b)
+        if self.title_font != font_before
+            && let Some(p) = self.decor.as_ref()
+        {
+            p.warm(self.title_font.as_deref());
+        }
         if self.settings_origin != Some(s.origin) {
             self.settings_origin = Some(s.origin);
             crate::log!(
@@ -5853,6 +5921,8 @@ impl State {
 
     /// Shows `w` if it is a mapped top-level InputOutput window.
     fn consider(&mut self, w: Window, qh: &QueueHandle<State>) {
+        #[cfg(test)]
+        self.map_steps.push((w, "consider"));
         if self.windows.contains_key(&w) || w == self.root || self.bridge_window(w) {
             return;
         }
@@ -5927,6 +5997,8 @@ impl State {
     /// drawn_before_show)`.
     #[allow(clippy::type_complexity)]
     fn watch(&mut self, w: Window) -> Result<(i16, i16, u16, u16, u8, u32, u16, bool), AnyError> {
+        #[cfg(test)]
+        self.map_steps.push((w, "watch"));
         let g = self.x.get_geometry(w)?.reply()?;
         let (width, height) = (g.width + 2 * g.border_width, g.height + 2 * g.border_width);
         if frame_bytes(width, height).is_none() {
@@ -6110,48 +6182,33 @@ impl State {
         }
         let (input, iconic) = self.hints(w);
         let no_input = !input && !self.protocols(w).contains(&self.atoms.wm_take_focus);
-        // the client's pre-map _NET_WM_STATE, read once as mutter reads it at
-        // manage time; from here on the property is the bridge's
-        // (`publish_state`)
-        let mut pre_map = wmstate::initial(&self.net_wm_state(w), &self.atoms.state());
-        // E8/W4: initial _NET_WM_DESKTOP = 0xFFFFFFFF asks for all
-        // workspaces, as the client message's sentinel does; the pre-map
-        // property is read once here, as mutter reads it at manage.
-        let initial_workspace = self.initial_workspace(w, pre_map.sticky);
-        if initial_workspace == Some(-1) {
-            pre_map.sticky = true;
-        }
-        // what of it the compositor carries out is asked for before the
-        // first commit, as mutter applies it at manage (winstate audit W9a);
-        // a pre-map HIDDEN is minimised after the first frame, as a WM_HINTS
-        // IconicState is
-        let asks = wmstate::at_map(&pre_map);
-        // with the window extension's `hidden` feature a pre-map HIDDEN is
-        // Iconic (and in the property) from the map on, as mutter manages it
-        let hidden_feature = self.sync.as_ref().is_some_and(|s| s.has("hidden"));
-        let (mut managed_wm, managed_state) = wmstate::managed(pre_map, hidden_feature);
-        // the type mutter would see for this X window (its declared
-        // `_NET_WM_WINDOW_TYPE` recalculated from modality and a transient
-        // parent) and the skips it forces
-        let transient_for = self.transient_for(w).is_some();
-        let kind = wmstate::recalc_type(
-            self.declared_kind(w),
-            self.is_modal(w, pre_map.modal),
-            transient_for,
-        );
-        let (skip_taskbar, skip_pager) = wmstate::skip_hints(
+        // The window manager's state at map, from the client's pre-map
+        // properties read once as mutter reads them at manage (`at_manage`):
+        // those the MapNotify's early write read (the property holds the
+        // bridge's value since then, `manage_at_map`), else read now (a
+        // window up before the bridge started). From here on _NET_WM_STATE
+        // is the bridge's (`publish_state`).
+        let early = self.managed_at_map.get(&w).map(|m| m.props.clone());
+        let props = early.unwrap_or_else(|| self.map_props(w));
+        let manage::AtManage {
+            pre_map,
+            initial_workspace,
+            asks,
+            managed_wm,
+            managed_state,
             kind,
-            transient_for,
-            pre_map.skip_taskbar,
-            pre_map.skip_pager,
-        );
+            skip_taskbar,
+            skip_pager,
+            synced_initial_state,
+            maximize_axes,
+            attention: attention_at_map,
+            ..
+        } = self.at_manage(w, &props);
+        #[cfg(test)]
+        if self.show_fails {
+            return Err("a test makes show() fail".into());
+        }
         let starts_iconic = iconic;
-        // V26: with the extension's keys a maximised window is placed at its
-        // own requested rectangle before it maximises (so the first
-        // unmaximise restores there), and an iconic map is minimised before
-        // its first frame instead of after it
-        let synced_initial_state =
-            self.state_synced() && self.sync.as_ref().is_some_and(|s| s.has("initial-state"));
         let workspace_requests = self
             .sync
             .as_ref()
@@ -6166,22 +6223,7 @@ impl State {
                 .sync
                 .as_ref()
                 .is_some_and(|s| s.has("initial-minimized"));
-        // E10: with `maximize-axes` the extension carries out a pre-map
-        // maximise on one axis (xdg-shell has none) before the first commit,
-        // and the property keeps that axis, as mutter sets it at manage
-        // (window-props.c:851-853). Both axes stay xdg_toplevel.set_maximized
-        // before the initial commit: the protocol orders it before the first
-        // configure, where a D-Bus call can come after it
-        let has_maximize_axes =
-            synced_initial_state && self.sync.as_ref().is_some_and(|s| s.has("maximize-axes"));
-        let pre_map_axes = winsync::maximize_axes(pre_map.max_horz, pre_map.max_vert);
-        let maximize_axes = has_maximize_axes
-            .then_some(pre_map_axes)
-            .filter(|a| *a == winsync::MAXIMIZE_HORIZONTAL || *a == winsync::MAXIMIZE_VERTICAL);
-        if maximize_axes.is_some() {
-            managed_wm.max_horz = pre_map.max_horz;
-            managed_wm.max_vert = pre_map.max_vert;
-        }
+        // (E10's one-axis maximise is in `managed_wm`: `at_manage`)
         let initial_minimized = has_initial_minimized && (starts_iconic || asks.minimize);
         let iconic = iconic || asks.minimize;
         self.adopt_client(w);
@@ -6261,13 +6303,23 @@ impl State {
         // no WM_CLASS at all: no app id, as before (GNOME then goes by the pid)
         if !app_id.is_empty() {
             send_app_id(&toplevel, &app_id);
-            // An app no entry matches gets its generated entry now. A matched
+            // An app no entry matches gets its generated entry once the
+            // window's first frame is committed (`pending_entries_due`: the
+            // write and its fsyncs are off the path to that frame). A matched
             // generated entry is left alone (an earlier run's, or one apps of
             // one class share: a rewrite would make the shell's app stale and
             // swap its shown windows), except this client's own early entry,
             // refreshed for what changed since (rewritten only if it differs).
-            if !matched || self.own_provisional(&app_id, self.client_of(w)) {
-                self.ensure_generated_desktop(w, &app_id, &class);
+            // One write per app: a window of an app whose entry is still to be
+            // written (another of its windows shown less than the bound ago)
+            // adds none, as it matched the entry written at that show before
+            // the write waited for the first frame (two clients of one class
+            // would rewrite it: the stale app above).
+            if (!matched || self.own_provisional(&app_id, self.client_of(w)))
+                && !self.pending_entries.iter().any(|(_, a, ..)| *a == app_id)
+            {
+                self.pending_entries
+                    .push((w, app_id.clone(), class.clone(), Instant::now()));
             }
             // a shown window has the app id: an early entry is in use now
             self.confirm_provisional(&app_id);
@@ -6361,7 +6413,8 @@ impl State {
         // initial state at manage, so its first frame already has it and the
         // request cannot race the window's tag (winstate audit C2)
         if synced_initial_state {
-            let attention = pre_map.attention || winsync::urgent(&self.wm_hints(w));
+            // (what `at_manage` took as told for the value written at map)
+            let attention = attention_at_map;
             // E2: the type and skip-taskbar go with the same pending state,
             // before the first show, so the desktop applies them as mutter
             // applies an X window's type at manage (a UTILITY palette opens
@@ -6470,6 +6523,9 @@ impl State {
         let opacity = wmstate::opacity_u8(self.window_opacity(w));
         self.opacity_at_map(w, opacity);
         surface.commit();
+        // the initial commit goes once the X events read with this map are
+        // worked, not at the end of the loop's turn (`flush_initial_commits`)
+        self.initial_commits_queued.push(w);
         if chrome.is_none() {
             frame = decor::FrameGeom::NONE;
         }
@@ -6611,9 +6667,16 @@ impl State {
             skip_taskbar,
             skip_pager,
             desktop_hides: None,
-            property: wmstate::Property::default(),
+            // the record of the value written at the map, if it was: the
+            // end-of-show publish writes nothing unless the state changed
+            property: self
+                .managed_at_map
+                .get_mut(&w)
+                .map(|m| std::mem::take(&mut m.property))
+                .unwrap_or_default(),
             allowed: wmstate::Property::default(),
             answers: wmstate::Answers::new(asks),
+            asked: (asks.maximize, asks.fullscreen),
             fullscreen_due: Vec::new(),
             fullscreen_after: None,
             first_size: false,
@@ -6658,6 +6721,8 @@ impl State {
             commit_hold: {
                 let mut h = CommitHold::default();
                 h.hold((width, height), commit_now, true);
+                // (X's size at the show: a draw from here on is at it)
+                h.sized((width, height));
                 if drawn {
                     h.damaged();
                 }
@@ -6707,12 +6772,27 @@ impl State {
         self.tray_activation(w, "mapped");
         // and the window is managed: ICCCM WM_STATE Normal (Iconic for a
         // pre-map HIDDEN), as mutter sets it at manage (a client that waits
-        // for a window manager sees one)
+        // for a window manager sees one); written at the map already when
+        // the MapNotify wrote the managed state (`manage_at_map`)
+        let wrote_at_map = self
+            .managed_at_map
+            .get(&w)
+            .is_some_and(|m| m.icccm == managed_state);
         if self.wm_announced
+            && !wrote_at_map
             && let Ok(c) = set_wm_state(&self.x, w, &self.atoms, managed_state)
         {
             // (the window may be gone again already)
             c.ignore_error();
+        }
+        // A framed window's header and shadow are painted right after its
+        // initial commit went (`flush_initial_commits`), so the paint (1-2
+        // ms, more at S=2) overlaps mutter's answer, the first configure,
+        // instead of coming before the request for it. Not when the show
+        // asked for a maximise or fullscreen, which has no header; a first
+        // configure that says so anyway detaches it (`update_header`).
+        if frame.is_framed() && !asks.maximize && !asks.fullscreen {
+            self.chrome_due.push(w);
         }
         Ok(())
     }
@@ -6750,8 +6830,13 @@ impl State {
     /// understands"); `None` when there is none. mutter then recalculates it
     /// ([`wmstate::recalc_type`]).
     fn declared_kind(&self, w: Window) -> Option<wmstate::Type> {
+        self.declared_kind_of(&self.window_types(w))
+    }
+
+    /// [`State::declared_kind`] of the `_NET_WM_WINDOW_TYPE` atoms `types`.
+    fn declared_kind_of(&self, types: &[u32]) -> Option<wmstate::Type> {
         use wmstate::Type;
-        for a in self.window_types(w) {
+        for &a in types {
             let kind = if a == self.atoms.group_normal {
                 Some(Type::Normal)
             } else if a == self.atoms.group_types[0] {
@@ -7455,6 +7540,7 @@ impl State {
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
+                asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
                 first_size: false,
@@ -7709,6 +7795,7 @@ impl State {
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
+                asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
                 first_size: false,
@@ -8024,9 +8111,13 @@ impl State {
                 }
             }
             Event::MapNotify(e) if e.event == self.root => {
+                // the window manager's state first, before GTK's first
+                // layout, as mutter writes it at manage (`manage`)
+                self.manage_at_map(e.window, e.override_redirect);
                 self.dismissed.retain(|d| *d != e.window);
                 self.early_mapped(e.window);
-                self.consider(e.window, qh)
+                self.consider(e.window, qh);
+                self.manage_at_map_done(e.window);
             }
             Event::UnmapNotify(e) if e.event == self.root => {
                 // the client withdrew its window: the window manager's state
@@ -9041,11 +9132,32 @@ impl State {
         // has not drawn yet, a sync request's) is kept; a first frame still
         // waits as before.
         let keeps_size = !resized && self.windows.get(&w).is_some_and(|s| s.frames > 0);
+        // v_firsthold (F3, the first-frame twin): before the first frame, a
+        // configure that leaves X at its size and is in the state the client
+        // asked for (at its map, or by a request of its own since) asks the
+        // client for nothing either, so no draw comes for it: the draw the
+        // client made since X has that size is its first frame
+        // (`CommitHold::hold_first_drawn`). With a fresh mark that draw was
+        // discarded and the first frame waited the whole FIRST_HOLD (a client
+        // that draws on Expose only, opening maximised at the work area's or
+        // fullscreen at the monitor's size; Wine restoring a window in the
+        // flush of its map). A configure in a state the client did not ask
+        // for (one the configure of the client's own later request corrects,
+        // or the desktop's own choice) still waits for a draw after it.
+        let settles_first = !resized
+            && self
+                .windows
+                .get(&w)
+                .is_some_and(|s| s.frames == 0 && s.asked == (maximized, fullscreen));
         if (changed || old_frame != want_frame || resized) && !drawn && !keeps_size {
             let now = (self.commit_clock)();
             if let Some(s) = self.windows.get_mut(&w) {
-                let first = s.frames == 0;
-                s.commit_hold.hold(s.x_size(), now, first);
+                if settles_first {
+                    s.commit_hold.hold_first_drawn(s.x_size(), now);
+                } else {
+                    let first = s.frames == 0;
+                    s.commit_hold.hold(s.x_size(), now, first);
+                }
             }
         }
         // A maximise/restore (or fullscreen) transition: the compositor has
@@ -10543,44 +10655,17 @@ impl State {
         )
     }
 
-    /// `w`'s `_NET_WM_STATE` as it is on the X server: read only at map,
-    /// for the client's pre-map state (after that the property is ours).
-    fn net_wm_state(&self, w: Window) -> Vec<u32> {
-        self.x
-            .get_property(false, w, self.atoms.net_wm_state, AtomEnum::ATOM, 0, 64)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().map(|v| v.collect::<Vec<u32>>()))
-            .unwrap_or_default()
-    }
-
-    /// `w`'s `_NET_WM_DESKTOP` as the client wrote it before map, read once
-    /// at manage as mutter reads it (`u32::MAX`: on all workspaces).
-    fn net_wm_desktop(&self, w: Window) -> Option<u32> {
-        self.x
-            .get_property(
-                false,
-                w,
-                self.atoms.net_wm_desktop,
-                AtomEnum::CARDINAL,
-                0,
-                1,
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .and_then(|r| r.value32().and_then(|mut v| v.next()))
-    }
-
     /// The workspace an X client asked its window to open on: its pre-map
-    /// `_NET_WM_DESKTOP` (an index, or 0xFFFFFFFF for all workspaces) or a
-    /// pre-map `_NET_WM_STATE_STICKY`, as mutter reads them at manage. An
-    /// index that does not exist is ignored (mutter's rule for the client
+    /// `_NET_WM_DESKTOP` (`desktop`: an index, or 0xFFFFFFFF for all
+    /// workspaces; read once at manage as mutter reads it, `manage::MapProps`)
+    /// or a pre-map `_NET_WM_STATE_STICKY`, as mutter reads them at manage.
+    /// An index that does not exist is ignored (mutter's rule for the client
     /// message).
-    fn initial_workspace(&self, w: Window, sticky: bool) -> Option<i32> {
+    fn initial_workspace_of(&self, desktop: Option<u32>, sticky: bool) -> Option<i32> {
         if sticky {
             return Some(-1);
         }
-        let desktop = self.net_wm_desktop(w)?;
+        let desktop = desktop?;
         if desktop == u32::MAX {
             return Some(-1);
         }
@@ -10615,7 +10700,7 @@ impl State {
             .and_then(|c| c.reply().ok())
             .and_then(|r| r.value32().map(|v| v.collect()))
             .unwrap_or_default();
-        v.len() >= 4 && v[0] & 4 != 0 && v[3] != 0
+        manage::modal_hints(&v, false)
     }
 
     /// WM_NORMAL_HINTS' minimum and maximum size on the shown toplevel.
@@ -10672,13 +10757,12 @@ impl State {
         if !matches!(s.role, Role::Toplevel(_)) {
             return;
         }
-        let mut published = s.wm.published(carried);
         // E2: the effective value (the hints plus what the type forces) is
         // what mutter's property says, once the desktop was told it;
         // skip-pager is native-equivalent because GNOME Shell reads only
-        // skip-taskbar
-        published.skip_taskbar = s.skip_taskbar && carried.skip_taskbar;
-        published.skip_pager = s.skip_pager;
+        // skip-taskbar (the value written at the map is the same:
+        // `at_manage`)
+        let published = wmstate::published_with_skips(&s.wm, carried, s.skip_taskbar, s.skip_pager);
         let v = wmstate::net_wm_state(&published, &atoms);
         if let Some(v) = s.property.write(v) {
             crate::vlog!(
@@ -11718,6 +11802,25 @@ impl State {
         livescale::SurfaceScale::new(self.showings)
     }
 
+    /// Sets the header painter's scale to S (`scale`); whether it changed.
+    /// At a new scale the first header painted loads the title's glyphs at
+    /// that size (at S=2 a run's first header took 3.6 ms against 0.8 ms
+    /// for the next one, with the load-time warm-up at scale 1): one scratch
+    /// header with the title font is painted at once, at the start or at the
+    /// scale change, off any map's path (v_firstframe A4b).
+    fn decor_scale(&mut self, scale: u32) -> bool {
+        let want = f64::from(scale);
+        let Some(p) = self.decor.as_mut() else {
+            return false;
+        };
+        if (p.scale() - want).abs() <= 1e-6 {
+            return false;
+        }
+        p.set_scale(want);
+        p.warm(self.title_font.as_deref());
+        true
+    }
+
     /// Publishes S through XSETTINGS/Xft.dpi and mirrors GNOME's live
     /// settings (theme, fonts, cursor, ...) as they change (M3/M4).
     fn update_settings(&mut self) {
@@ -11729,15 +11832,7 @@ impl State {
         self.rescale_cursor();
         // the header painter draws in logical pixels into an X-pixel buffer:
         // keep its cairo transform at S, and repaint the headers when S moves
-        let mut scale_changed = false;
-        if let Some(p) = self.decor.as_mut() {
-            let want = f64::from(scale);
-            if (p.scale() - want).abs() > 1e-6 {
-                p.set_scale(want);
-                scale_changed = true;
-            }
-        }
-        if scale_changed {
+        if self.decor_scale(scale) {
             for sh in self.windows.values_mut() {
                 if let Some(c) = sh.chrome.as_mut() {
                     c.drop_buffers();
@@ -15114,6 +15209,7 @@ impl State {
                 property: wmstate::Property::default(),
                 allowed: wmstate::Property::default(),
                 answers: wmstate::Answers::default(),
+                asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
                 first_size: false,

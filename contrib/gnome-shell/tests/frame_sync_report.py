@@ -4,8 +4,9 @@ the probe extension's desk.json and the bridge's -verbose log.
 
   frame_sync_report.py frame DESK TITLE X11          the window's frame "x y w h" (nothing while it is not there)
   frame_sync_report.py supported XPROP_OUTPUT        the sync atoms of _NET_SUPPORTED, as one JSON line
-  frame_sync_report.py case LOG DESK X11 KIND        one case's metrics as one JSON line (KIND: drag, anim, frames,
-                                                     map, odd, never, gtk3)
+  frame_sync_report.py case LOG DESK X11 KIND [BLOG] one case's metrics as one JSON line (KIND: drag, anim, frames,
+                                                     map, odd, never, gtk3; BLOG: B's -verbose log, for gtk3's
+                                                     first commit)
   frame_sync_report.py table OUT TARGET...           the R/B table of OUT/metrics.TARGET.jsonl
   frame_sync_report.py blog BRIDGE_LOG               exit 1 when a sync window's content was committed between one
                                                      of its requests and its answer (other than at the timeout)
@@ -134,11 +135,26 @@ def frames_metrics(ev):
             'late (no FRAME_DRAWN within 1 s)': sum(1 for e in ev if e[1] == 'frame_drawn_late')}
 
 
-def map_metrics(ev):
+def map_metrics(j, ev, desk_log, title, x11):
     m0 = next(e[0] for e in ev if e[1] == 'map')
     drawn, timings = frame_msgs(ev)
-    return {'FRAME_DRAWN after map': [[e[2], rnd(e[0] - m0)] for e in drawn][:4],
-            'FRAME_TIMINGS after map': [[e[2], rnd(e[0] - m0), e[3:]] for e in timings][:4]}
+    # the window's first buffer at the desktop: its first size, which mutter sets when it applies that commit
+    t_map = j['mono_t0_us'] + m0 * 1000
+    sizes = [e['t'] for e in desk_log if e['title'] == title and e['x11'] == x11 and e['ev'] == 'size'
+             and e['t'] >= t_map]
+    m = {'FRAME_DRAWN after map': [[e[2], rnd(e[0] - m0)] for e in drawn][:4],
+         'FRAME_TIMINGS after map': [[e[2], rnd(e[0] - m0), e[3:]] for e in timings][:4],
+         'buffer at the desktop after map ms': rnd((sizes[0] - t_map) / 1000) if sizes else None}
+    # a dialog of the window (--dialog-at): its own first buffer and first frame after its map
+    dm = next((e[0] for e in ev if e[1] == 'dlg_map'), None)
+    if dm is not None:
+        t_dlg = j['mono_t0_us'] + dm * 1000
+        dlg = [e for e in desk_log if e['title'] == title + '-dlg' and e['x11'] == x11 and e['t'] >= t_dlg]
+        size = next((e['t'] for e in dlg if e['ev'] == 'size'), None)
+        ff = next((e['t'] for e in dlg if e['ev'] == 'first-frame'), None)
+        m['dialog buffer at the desktop after its map ms'] = rnd((size - t_dlg) / 1000) if size else None
+        m['dialog first-frame after its map ms'] = rnd((ff - t_dlg) / 1000) if ff else None
+    return m
 
 
 def first_frame_ms(j, ev, desk_log, title, x11):
@@ -182,7 +198,72 @@ def never_metrics(ev):
     return m
 
 
-def gtk3_metrics(j, desk_log, title, x11):
+FOCUSED = 128  # GDK_WINDOW_STATE_FOCUSED
+
+
+def gtk3_first_commit(blog, title):
+    """B's first content commit of the window called title: the serial of its first "committed a sync frame" line
+    (the window's id from its "showing" line), or None."""
+    wid, serial = None, None
+    try:
+        lines = open(blog, errors='replace')
+    except OSError:
+        return None
+    for line in lines:
+        if wid is None:
+            m = re.search(r'-showwindows: showing (0x[0-9a-f]+) "' + re.escape(title) + '"', line)
+            if m:
+                wid = m.group(1)
+            continue
+        m = re.search(r'-showwindows: ' + wid + r' committed a sync frame \S+ \(serial (\d+)\)', line)
+        if m:
+            serial = int(m.group(1))
+            break
+    return serial
+
+
+def gtk3_draws(j, desk_log, title, x11, blog):
+    """GTK 3's draws at map, from the show (the map-event comes after mutter's manage on R, review C7): the first
+    frame on the desktop after the show, the draws before the drag and their GDK state, and on B which frame the
+    bridge committed first."""
+    ev = j['events']
+    s0 = next((e[0] for e in ev if e[1] == 'show'), None)
+    if s0 is None:
+        return {}
+    t_show = j['mono_t0_us'] + s0 * 1000
+    ff = [e['t'] for e in desk_log if e['title'] == title and e['x11'] == x11 and e['ev'] == 'first-frame']
+    drag = next((e[0] for e in ev if e[1] == 'configure' and e[0] >= s0 and e[2:4] != [400, 300]), 1e18)
+    dstates = [e for e in ev if e[1] == 'dstate' and s0 <= e[0] < drag]
+    draws = [e for e in ev if e[1] == 'draw' and s0 <= e[0] < drag]
+    gstates = [[rnd(e[0] - s0), e[2]] for e in ev if e[1] == 'gstate' and e[0] < drag]
+    focused_off = next((e[0] for e in ev if e[1] == 'gstate' and e[0] >= s0 and not e[2] & FOCUSED), None)
+    layout = next((e[0] for e in ev if e[1] == 'layout' and e[0] >= s0), None)
+    m = {'first-frame after show ms': rnd((ff[0] - t_show) / 1000) if ff else None,
+         'draws before the drag': len(draws),
+         'draws (ms after show, GDK state, GTK flags)': [[rnd(e[0] - s0), e[2], e[3]] for e in dstates][:8],
+         'first draw focused': bool(dstates[0][2] & FOCUSED) if dstates else None,
+         'focused -> not focused between draws': any(a[2] & FOCUSED and not b[2] & FOCUSED
+                                                      for a, b in zip(dstates, dstates[1:])),
+         'GDK window states (ms after show, state)': gstates[:6],
+         'FOCUSED off ms after show': rnd(focused_off - s0) if focused_off is not None else None,
+         'first layout ms after show': rnd(layout - s0) if layout is not None else None}
+    if blog:
+        serial = gtk3_first_commit(blog, title)
+        m['first commit serial'] = serial
+        focused = None
+        if serial is not None:
+            # the counter the bridge's serial is (the extended one: the last GTK names) reaching that value ends
+            # the frame whose draw it carries
+            idx = len(j.get('counters') or [1]) - 1
+            at = next((e[0] for e in ev if e[1] in ('alarm', 'sample') and e[2] == idx and e[3] == serial), None)
+            if at is not None:
+                before = [e for e in ev if e[1] == 'dstate' and e[0] <= at]
+                focused = bool(before[-1][2] & FOCUSED) if before else None
+        m['first commit focused'] = focused
+    return m
+
+
+def gtk3_metrics(j, desk_log, title, x11, blog=None):
     ev = j['events']
     vals = [e for e in ev if e[1] == 'alarm'] or [e for e in ev if e[1] == 'sample' and e[2] == 1]
     m0 = next((e[0] for e in ev if e[1] == 'map'), 0)
@@ -195,10 +276,11 @@ def gtk3_metrics(j, desk_log, title, x11):
                 [rnd(e[0] - drag0), e[3]] for e in vals if drag0 is not None and e[0] >= drag0 - 5][:12],
             'value writes': len(vals), 'odd': sum(1 for e in vals if e[3] % 2), 'configures': len(cfg),
             'longest gap between configures ms': rnd(max([b[0] - a[0] for a, b in zip(cfg, cfg[1:])] or [0])),
-            'desktop size changes': sum(1 for e in desk_log if e['title'] == title and e['x11'] == x11 and e['ev'] == 'size')}
+            'desktop size changes': sum(1 for e in desk_log if e['title'] == title and e['x11'] == x11 and e['ev'] == 'size'),
+            **gtk3_draws(j, desk_log, title, x11, blog)}
 
 
-def cmd_case(log, desk, x11, kind):
+def cmd_case(log, desk, x11, kind, blog=None):
     j = json.load(open(log))
     ev = j['events']
     title = j['title']
@@ -213,13 +295,13 @@ def cmd_case(log, desk, x11, kind):
         m = drag_metrics(j, ev, dl, title, x11)
         m.update(frames_metrics(ev))
     elif kind == 'map':
-        m = map_metrics(ev)
+        m = map_metrics(j, ev, dl, title, x11)
     elif kind == 'odd':
         m = odd_metrics(j, ev, dl, title, x11)
     elif kind == 'never':
         m = never_metrics(ev)
     else:
-        m = gtk3_metrics(j, dl, title, x11)
+        m = gtk3_metrics(j, dl, title, x11, blog)
     if kind in ('drag', 'anim', 'never', 'map', 'frames'):
         ff, _ = first_frame_ms(j, ev, dl, title, x11)
         m['first-frame after map ms'] = ff

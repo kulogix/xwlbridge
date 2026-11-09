@@ -235,6 +235,9 @@ pub(super) struct Books {
     /// Send `capabilities` below v5 too: the v4 test proves the bridge's own
     /// version gate ignores an event a compositor should never send.
     pub capabilities_any_version: bool,
+    /// The next toplevel's first configure says maximised (the compositor's own choice: a window that asked
+    /// for nothing), once.
+    pub first_configure_maximized: bool,
     /// Keep `wl_surface.frame` callbacks until [`FakeMutter::release_frames`]
     /// (otherwise each is answered at once).
     pub hold_frames: bool,
@@ -986,11 +989,13 @@ impl Books {
                     self.objects.insert(new, Kind::Toplevel);
                     self.role_xdg.insert(new, id);
                     let surface = self.xdg_surface_of.get(&id).copied().unwrap_or(0);
+                    let max = std::mem::take(&mut self.first_configure_maximized);
                     self.toplevels.insert(
                         new,
                         Top {
                             xdg: id,
                             surface,
+                            max,
                             ..Top::default()
                         },
                     );
@@ -1630,6 +1635,11 @@ impl FakeMutter {
         self.books.lock().unwrap()
     }
 
+    /// The books themselves, for a test hook that reads them while the bridge runs.
+    pub(super) fn books_handle(&self) -> Arc<Mutex<Books>> {
+        self.books.clone()
+    }
+
     /// Sends events to the bridge as mutter would. (Tests call this when no
     /// request of the bridge is being answered; the fake's reader thread is
     /// then waiting.)
@@ -2099,11 +2109,14 @@ impl Bed {
 
     /// One pass of the reverse thread's loop (`run`): the X events, the compositor's, and what they leave to do.
     pub(super) fn turn(&mut self) {
+        // (first, as the loop: the generated entries due)
+        self.state.pending_entries_due();
         // (the core crossings' fixer as the loop runs it: off unless a test puts one on)
         self.state.crossing.refresh(&self.state.x);
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
+        self.state.flush_initial_commits();
         self.state.crossing.flush(&self.state.x);
         self.state.axes_due();
         self.queue.dispatch_pending(&mut self.state).unwrap();
@@ -2122,9 +2135,19 @@ impl Bed {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
+        // (as the loop: a map those reads pulled in)
+        self.state.flush_initial_commits();
         self.state.crossing.flush(&self.state.x);
         self.state.x.flush().unwrap();
         self.wl.flush().unwrap();
+    }
+
+    /// The X events the bridge has read, worked as `turn` works them, and nothing else (no Wayland dispatch, no
+    /// flush): what a map's own handling sends by itself.
+    pub(super) fn x_events_only(&mut self) {
+        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+            self.state.x_event(ev, seq, &self.qh);
+        }
     }
 
     /// Until the client's requests are done, the bridge has worked their events, and the fake mutter has handled
@@ -4443,12 +4466,20 @@ pub(super) mod tests {
         redirect(&bed, w);
         bed.ask_state(w, 0, horz, vert);
         bed.settle();
-        bed.damaged(w);
-        bed.settle();
+        // v_firsthold: the restore's configure keeps X's size and is the state the client asked for, so the draw
+        // at its map is the first frame, with that configure (no draw comes for it: the first frame waited the
+        // whole FIRST_HOLD for one, run_max_axes.sh's Wine case)
         assert_eq!(
             buffer_commits(&bed, w),
             vec![(220, 140)],
             "the first frame is the client's own size"
+        );
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            buffer_commits(&bed, w).iter().all(|b| *b == (220, 140)),
+            "never the maximised size: {:?}",
+            buffer_commits(&bed, w)
         );
         let (toplevel, _) = toplevel_ids(&bed, w);
         let books = bed.mutter.books();
@@ -15613,6 +15644,8 @@ pub(super) mod tests {
     #[test]
     fn an_unmatched_window_gets_a_generated_entry_and_resends_its_app_id() {
         let mut bed = bed!(true, []);
+        // its windows never draw: the entry is due at the turn after the show (v_firstframe A3)
+        bed.state.pending_entry_bound = Duration::ZERO;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -16042,6 +16075,8 @@ pub(super) mod tests {
         // the map, and no provisional entry
         let mut bed = bed!(true, []);
         let (root, apps) = early_home(&mut bed, "early-t3");
+        // it never draws: its entry is due at the turn after the show (v_firstframe A3)
+        bed.state.pending_entry_bound = Duration::ZERO;
         let w = unmapped(&bed, b"prompt\0Prompt\0", true);
         bed.settle();
         std::thread::sleep(Duration::from_millis(100));
@@ -16370,6 +16405,8 @@ pub(super) mod tests {
         let apps = root.join("applications");
         std::fs::create_dir_all(&apps).unwrap();
         bed.state.desktop_files = true;
+        // it never draws: its entry is due at the turn after the show (v_firstframe A3)
+        bed.state.pending_entry_bound = Duration::ZERO;
         bed.state.desktop_files_dir = Some(apps.clone());
         bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
             vec![apps.clone()],
@@ -22594,5 +22631,1044 @@ pub(super) mod tests {
             next_client_message(&bed, 100).is_none(),
             "the dialog's ping is off too"
         );
+    }
+
+    // ---- v_firstframe: the window manager's state at the map (step 1) ----
+
+    /// A window of the client at `rect`, not mapped: `_NET_WM_STATE` `state`
+    /// before the map when not empty, override-redirect when `or`, and the
+    /// client selecting `mask` on it (after its own pre-map writes).
+    fn ff_window(
+        bed: &Bed,
+        (x, y, width, height): (i16, i16, u16, u16),
+        or: bool,
+        state: &[u32],
+        mask: EventMask,
+    ) -> Window {
+        let c = &bed.client;
+        let w = c.generate_id().unwrap();
+        c.create_window(
+            0,
+            w,
+            bed.root,
+            x,
+            y,
+            width,
+            height,
+            0,
+            WindowClass::INPUT_OUTPUT,
+            0,
+            &CreateWindowAux::new().override_redirect(u32::from(or)),
+        )
+        .unwrap();
+        if !state.is_empty() {
+            c.change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_STATE"),
+                AtomEnum::ATOM,
+                state,
+            )
+            .unwrap();
+        }
+        c.change_window_attributes(w, &ChangeWindowAttributesAux::new().event_mask(mask))
+            .unwrap();
+        c.sync().unwrap();
+        w
+    }
+
+    /// What the client saw on `w`, in order (this section's tests).
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum FfEv {
+        Map,
+        Unmap,
+        /// A PropertyNotify of the atom (written or deleted).
+        Prop(u32),
+        Configure,
+    }
+
+    /// Every event the client has (after a sync), by window, in order.
+    fn ff_all_events(bed: &Bed) -> Vec<(Window, FfEv)> {
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            use x11rb::protocol::Event as E;
+            match ev {
+                E::MapNotify(e) => out.push((e.window, FfEv::Map)),
+                E::UnmapNotify(e) => out.push((e.window, FfEv::Unmap)),
+                E::PropertyNotify(e) => out.push((e.window, FfEv::Prop(e.atom))),
+                E::ConfigureNotify(e) => out.push((e.window, FfEv::Configure)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// The client's events on `w` (the others are dropped).
+    fn ff_events(bed: &Bed, w: Window) -> Vec<FfEv> {
+        of_window(&ff_all_events(bed), w)
+    }
+
+    fn of_window(all: &[(Window, FfEv)], w: Window) -> Vec<FfEv> {
+        all.iter()
+            .filter(|(x, _)| *x == w)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+
+    /// `w`'s property `atom` as 32-bit values; None when it has none.
+    fn ff_prop(bed: &Bed, w: Window, atom: u32) -> Option<Vec<u32>> {
+        let r = bed
+            .client
+            .get_property(false, w, atom, AtomEnum::ANY, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        (r.type_ != 0).then(|| r.value32().map(|v| v.collect()).unwrap_or_default())
+    }
+
+    #[test]
+    fn wm_state_and_net_wm_state_come_before_the_bridges_first_configure() {
+        // v_firstframe step 1: mutter writes WM_STATE, then _NET_WM_STATE at
+        // manage, before the client's MapNotify (core/window.c:1447-1448). The
+        // bridge's first requests at the map are the same two writes, before
+        // the show's own requests (a framed window's gravity move here, which
+        // configures the X window)
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        let w = ff_window(&bed, (20, 20, 220, 140), false, &[], mask);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let ev = ff_events(&bed, w);
+        let (wm_state, net) = (bed.atom(b"WM_STATE"), bed.atom(b"_NET_WM_STATE"));
+        let map = ev.iter().position(|e| *e == FfEv::Map).expect("MapNotify");
+        let after = &ev[map + 1..];
+        let at = |want: FfEv| after.iter().position(|e| *e == want);
+        let configure = at(FfEv::Configure).unwrap_or_else(|| panic!("no move: {ev:?}"));
+        let ws = at(FfEv::Prop(wm_state)).unwrap_or_else(|| panic!("no WM_STATE: {ev:?}"));
+        let ns = at(FfEv::Prop(net)).unwrap_or_else(|| panic!("no _NET_WM_STATE: {ev:?}"));
+        assert!(
+            ws < ns && ns < configure,
+            "WM_STATE, then _NET_WM_STATE, then the first ConfigureNotify: {ev:?}"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_managed_state_is_written_before_the_map_is_considered() {
+        // the early state races GTK 3's first layout: it must be the map's
+        // first step, before consider()'s and watch()'s reads (0.1-0.6 ms
+        // measured, review C9), not at the top of show()
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let steps: Vec<&str> = bed
+            .state
+            .map_steps
+            .iter()
+            .filter(|(x, _)| *x == w)
+            .map(|(_, s)| *s)
+            .collect();
+        assert!(
+            steps.starts_with(&["managed", "consider", "watch"]),
+            "{steps:?}"
+        );
+        assert!(bed.state.windows.contains_key(&w));
+        assert!(bed.state.managed_at_map.is_empty(), "the record went");
+    }
+
+    /// One case of [`the_managed_state_is_written_once_at_map`]: the client's
+    /// pre-map `_NET_WM_STATE` atoms, `_NET_WM_WINDOW_TYPE` and WM_HINTS
+    /// flags, the extension's features (None: no extension), and the value
+    /// p6/int63 (a0dcfbf) writes for it, by atom names.
+    #[cfg(feature = "gnome")]
+    struct FfCase {
+        name: &'static str,
+        pre_map: &'static [&'static [u8]],
+        window_type: Option<&'static [u8]>,
+        wm_hints_flags: u32,
+        features: Option<&'static [&'static str]>,
+        written: &'static [&'static [u8]],
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_managed_state_is_written_once_at_map() {
+        // the early write is the value the end-of-show publish writes (the
+        // values below are what p6/int63 writes for each case, run there), so
+        // the client sees one _NET_WM_STATE and one WM_STATE, and the end of
+        // show() writes nothing again
+        const URGENT: u32 = 1 << 8;
+        let cases = [
+            FfCase {
+                name: "plain",
+                pre_map: &[],
+                window_type: None,
+                wm_hints_flags: 0,
+                features: None,
+                written: &[],
+            },
+            FfCase {
+                name: "above, initial-state",
+                pre_map: &[b"_NET_WM_STATE_ABOVE"],
+                window_type: None,
+                wm_hints_flags: 0,
+                features: Some(&["above", "initial-state"]),
+                written: &[b"_NET_WM_STATE_ABOVE"],
+            },
+            FfCase {
+                name: "above, sync_flags",
+                pre_map: &[b"_NET_WM_STATE_ABOVE"],
+                window_type: None,
+                wm_hints_flags: 0,
+                features: Some(&["above"]),
+                written: &[b"_NET_WM_STATE_ABOVE"],
+            },
+            FfCase {
+                name: "one axis",
+                pre_map: &[b"_NET_WM_STATE_MAXIMIZED_VERT"],
+                window_type: None,
+                wm_hints_flags: 0,
+                features: Some(&["initial-state", "maximize-axes"]),
+                written: &[b"_NET_WM_STATE_MAXIMIZED_VERT"],
+            },
+            FfCase {
+                name: "skip-taskbar utility",
+                pre_map: &[b"_NET_WM_STATE_SKIP_TASKBAR"],
+                window_type: Some(b"_NET_WM_WINDOW_TYPE_UTILITY"),
+                wm_hints_flags: 0,
+                features: Some(&["skip-taskbar"]),
+                written: &[b"_NET_WM_STATE_SKIP_PAGER", b"_NET_WM_STATE_SKIP_TASKBAR"],
+            },
+            FfCase {
+                name: "urgent, xdg_activation",
+                pre_map: &[],
+                window_type: None,
+                wm_hints_flags: URGENT,
+                features: None,
+                written: &[],
+            },
+            FfCase {
+                name: "demands attention, xdg_activation",
+                pre_map: &[b"_NET_WM_STATE_DEMANDS_ATTENTION"],
+                window_type: None,
+                wm_hints_flags: 0,
+                features: None,
+                written: &[b"_NET_WM_STATE_DEMANDS_ATTENTION"],
+            },
+        ];
+        for case in cases {
+            let mut bed = bed!(true, []);
+            if let Some(features) = case.features {
+                set_sync_scale(&mut bed, 1);
+                sync_features(&mut bed, features);
+            }
+            bed.state.announce_wm().unwrap();
+            let pre_map: Vec<u32> = case.pre_map.iter().map(|n| bed.atom(n)).collect();
+            let w = ff_window(
+                &bed,
+                (20, 20, 200, 150),
+                false,
+                &pre_map,
+                EventMask::PROPERTY_CHANGE,
+            );
+            if let Some(t) = case.window_type {
+                let t = bed.atom(t);
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        bed.atom(b"_NET_WM_WINDOW_TYPE"),
+                        AtomEnum::ATOM,
+                        &[t],
+                    )
+                    .unwrap();
+            }
+            if case.wm_hints_flags != 0 {
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        AtomEnum::WM_HINTS,
+                        AtomEnum::WM_HINTS,
+                        &[case.wm_hints_flags, 0, 0, 0, 0, 0, 0, 0, 0],
+                    )
+                    .unwrap();
+            }
+            // the client's own pre-map writes are not the bridge's
+            ff_events(&bed, w);
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            let written: Vec<u32> = case.written.iter().map(|n| bed.atom(n)).collect();
+            assert_eq!(writes(&bed, w), vec![written.clone()], "{}", case.name);
+            assert_eq!(
+                ff_prop(&bed, w, bed.atom(b"_NET_WM_STATE")),
+                Some(written),
+                "{}",
+                case.name
+            );
+            let ev = ff_events(&bed, w);
+            let count = |a: &[u8]| {
+                let a = bed.atom(a);
+                ev.iter().filter(|e| **e == FfEv::Prop(a)).count()
+            };
+            assert_eq!(
+                (count(b"_NET_WM_STATE"), count(b"WM_STATE")),
+                (1, 1),
+                "{}: one write of each: {ev:?}",
+                case.name
+            );
+        }
+    }
+
+    #[test]
+    fn an_override_redirect_or_unviewable_map_gets_no_managed_state() {
+        // the early state is for the windows show() shows: an
+        // override-redirect window is never managed, and a window unmapped
+        // again before the bridge read its MapNotify is not viewable (as
+        // consider() skips both)
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let mask = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        let or = ff_window(&bed, (20, 20, 200, 150), true, &[], mask);
+        bed.client.map_window(or).unwrap();
+        let quick = ff_window(&bed, (40, 40, 200, 150), false, &[], mask);
+        bed.client.map_window(quick).unwrap();
+        bed.client.unmap_window(quick).unwrap();
+        bed.settle();
+        let (wm_state, net) = (bed.atom(b"WM_STATE"), bed.atom(b"_NET_WM_STATE"));
+        let all = ff_all_events(&bed);
+        for (what, w) in [("override-redirect", or), ("unmapped again", quick)] {
+            let ev = of_window(&all, w);
+            assert!(ev.contains(&FfEv::Map), "{what}: mapped: {ev:?}");
+            assert!(
+                !ev.contains(&FfEv::Prop(wm_state)) && !ev.contains(&FfEv::Prop(net)),
+                "{what}: the bridge wrote its state: {ev:?}"
+            );
+            assert_eq!(ff_prop(&bed, w, wm_state), None, "{what}");
+            assert_eq!(ff_prop(&bed, w, net), None, "{what}");
+        }
+        assert!(bed.state.managed_at_map.is_empty());
+    }
+
+    #[test]
+    fn a_window_the_bridge_does_not_show_gets_its_own_state_back_and_no_wm_state() {
+        // step 1d: the early state was written, then show() failed (a test
+        // hook makes it fail right after it took the map's state): the
+        // client's pre-map _NET_WM_STATE comes back (none when it had none)
+        // and WM_STATE goes, as mutter writes nothing on a window it does not
+        // manage and as the UnmapNotify arm never withdraws an unshown window
+        // (ICCCM 4.1.4: a client waiting for the withdraw would not see it)
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        bed.state.show_fails = true;
+        let (wm_state, net) = (bed.atom(b"WM_STATE"), bed.atom(b"_NET_WM_STATE"));
+        let (above, modal) = (
+            bed.atom(b"_NET_WM_STATE_ABOVE"),
+            bed.atom(b"_NET_WM_STATE_MODAL"),
+        );
+        let mask = EventMask::PROPERTY_CHANGE;
+        let with = ff_window(&bed, (20, 20, 200, 150), false, &[above, modal], mask);
+        let without = ff_window(&bed, (40, 40, 200, 150), false, &[], mask);
+        bed.client.map_window(with).unwrap();
+        bed.client.map_window(without).unwrap();
+        bed.settle();
+        let all = ff_all_events(&bed);
+        for (what, w, own) in [
+            ("ABOVE MODAL", with, Some(vec![above, modal])),
+            ("none", without, None),
+        ] {
+            assert!(!bed.state.windows.contains_key(&w), "{what}: not shown");
+            let ev = of_window(&all, w);
+            assert!(
+                ev.contains(&FfEv::Prop(wm_state)),
+                "{what}: the early state was written: {ev:?}"
+            );
+            assert_eq!(ff_prop(&bed, w, wm_state), None, "{what}: no WM_STATE");
+            assert_eq!(ff_prop(&bed, w, net), own, "{what}: the client's own back");
+        }
+        assert!(bed.state.managed_at_map.is_empty());
+    }
+
+    // ---- v_firstframe: the first commit, the generated entry, the chrome (steps 2-5) ----
+
+    /// The commits the fake has seen on `surface`, waited for up to 1 s until `done` says so (the fake reads on
+    /// its own thread: what the bridge flushed arrives without a dispatch); whether it did.
+    fn ff_books_until(bed: &Bed, done: impl Fn(&Books) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(1) {
+            if done(&bed.mutter.books()) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        false
+    }
+
+    #[test]
+    fn a_mapped_windows_initial_commit_is_flushed_once_the_maps_x_events_are_worked() {
+        // step 2: the initial commit goes to the compositor once the X events read with the map are worked (the
+        // loop's `flush_initial_commits` after its first X-event loop), not at the end of the loop's turn (mutter
+        // answers it with the first configure, which the first buffer waits for), and not from show() itself: a
+        // state the client asks for in the same flush as its map (a maximise, Java, Wine) must go with it. No
+        // decorations, so no chrome is painted.
+        let mut bed = bed!(true, []);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let initial = |b: &Books| {
+            b.commits
+                .iter()
+                .any(|c| c.surface == surface && !c.attached)
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            !initial(&bed.mutter.books()),
+            "the initial commit went before the map's X events were all worked"
+        );
+        bed.state.flush_initial_commits();
+        assert!(
+            ff_books_until(&bed, initial),
+            "the initial commit did not reach the compositor: {:?}",
+            bed.mutter.books().commits
+        );
+    }
+
+    /// A bed whose generated entries go to a fresh applications directory (the index's only one), as the
+    /// generated-entry tests make it; returns (root, applications directory).
+    fn ff_entries(bed: &mut Bed, tag: &str) -> (PathBuf, PathBuf) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-{tag}-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        bed.state.desktop_files = true;
+        bed.state.desktop_files_dir = Some(apps.clone());
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+        (root, apps)
+    }
+
+    /// A window of the client with `WM_CLASS` `class` (`instance\0Class\0`), not mapped.
+    fn ff_classed(bed: &Bed, class: &[u8]) -> Window {
+        let w = ff_window(bed, (20, 20, 220, 140), false, &[], EventMask::NO_EVENT);
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                class,
+            )
+            .unwrap();
+        w
+    }
+
+    /// The client draws `w` (one filled rectangle): a DamageNotify for the bridge.
+    fn ff_draw(bed: &Bed, w: Window) {
+        use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0x3366cc))
+            .unwrap();
+        let r = Rectangle {
+            x: 0,
+            y: 0,
+            width: 220,
+            height: 140,
+        };
+        bed.client.poly_fill_rectangle(w, gc, &[r]).unwrap();
+        bed.client.free_gc(gc).unwrap();
+    }
+
+    #[test]
+    fn the_generated_entry_is_written_after_the_first_frame() {
+        // step 3: an unmatched app's entry (two synced files, 2-3 ms) is written once the window's first frame is
+        // committed, not in show() before the initial commit
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "ff-after-frame");
+        let w = ff_classed(&bed, b"ffapp\0FfApp\0");
+        bed.client.map_window(w).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        let path = apps.join("xwlbridge-FfApp.desktop");
+        assert!(!path.exists(), "no entry before the first frame");
+        redirect(&bed, w);
+        ff_draw(&bed, w);
+        bed.settle();
+        assert!(bed.state.windows[&w].frames >= 1, "the first frame");
+        assert!(path.exists(), "the entry after the first frame");
+        assert_eq!(bed.state.generated_writes, 1);
+        assert!(
+            matches!(bed.state.entry_written_at_frames.as_slice(), [f] if *f >= 1),
+            "written once, at the window's first frame or later: {:?}",
+            bed.state.entry_written_at_frames
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_window_gone_before_its_first_frame_writes_no_entry() {
+        // step 3b (review C12): the write reads the live window (its client's argv0, its icon); a window destroyed
+        // before its first frame was never on the screen, so its entry is dropped, and the app's next unmatched map
+        // writes the whole entry
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "ff-gone");
+        bed.state.pending_entry_bound = Duration::from_secs(10);
+        let w = ff_classed(&bed, b"ffgone\0FfGone\0");
+        bed.client.map_window(w).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        let path = apps.join("xwlbridge-FfGone.desktop");
+        assert!(
+            !path.exists(),
+            "no entry for a window gone before its first frame"
+        );
+        assert_eq!(bed.state.generated_writes, 0);
+        assert!(bed.state.pending_entries.is_empty(), "dropped");
+        // the app's next window (it never draws: the entry is due at once)
+        bed.state.pending_entry_bound = Duration::ZERO;
+        let again = ff_classed(&bed, b"ffgone\0FfGone\0");
+        bed.client.map_window(again).unwrap();
+        bed.settle();
+        let entry = std::fs::read_to_string(&path).expect("the entry of the app's next map");
+        assert_eq!(bed.state.generated_writes, 1);
+        let argv0 = std::env::args().next().unwrap();
+        let name = std::path::Path::new(&argv0)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            !entry.contains("X-Xwlbridge-NoExec")
+                && entry.contains(" run ")
+                && entry.contains(&name),
+            "the Exec line runs the client's argv0 {argv0}: {entry}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_entry_is_written_only_after_the_flush_of_a_late_first_commit() {
+        // step 3c (review C11): a client that draws after the first configure gets its first buffer commit from the
+        // DamageNotify in the turn's first X-event loop; the entry must not be written between that commit and the
+        // turn's flush, so the loop drains the entries first, before that loop
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (root, apps) = ff_entries(&mut bed, "ff-late");
+        bed.state.pending_entry_bound = Duration::from_secs(10);
+        let w = ff_classed(&bed, b"fflate\0FfLate\0");
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        // The map's exposure is a DamageNotify, worked now; a client that draws late is one whose content the
+        // configure waits for (the hold armed again, as a configure that resizes X arms it: `commit_hold.hold`),
+        // so its own draw after the configure is what commits.
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            let size = (s.width, s.height);
+            s.commit_hold.hold(size, fake_clock(), true);
+        }
+        bed.settle();
+        assert!(bed.state.windows[&w].configured, "configured");
+        assert_eq!(
+            bed.state.windows[&w].frames, 0,
+            "the first-frame hold waits"
+        );
+        ff_draw(&bed, w);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        assert_eq!(
+            bed.state.windows[&w].frames, 1,
+            "the first buffer commit came in this turn"
+        );
+        let path = apps.join("xwlbridge-FfLate.desktop");
+        assert!(!path.exists(), "the entry waited for the turn's flush");
+        bed.turn();
+        assert!(path.exists(), "the next turn wrote it");
+        assert_eq!(bed.state.generated_writes, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_framed_windows_chrome_is_staged_before_its_first_configure() {
+        // step 4: the header and shadow are painted once the window's initial commit went to the compositor
+        // (`flush_initial_commits`), so the paint (1-2 ms, more at S=2) overlaps mutter's round trip to the first
+        // configure instead of coming before the request for it; they are staged in their synchronized subsurfaces
+        // before that configure is worked, and the parent is not committed with a buffer for them
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let books = bed.mutter.books_handle();
+        let seen: Arc<Mutex<Vec<(Window, bool)>>> = Arc::default();
+        let record = seen.clone();
+        bed.state.on_chrome_paint = Some(Box::new(move |w, surface| {
+            // what the compositor had as the header was about to be painted: the window's initial commit
+            // (waited for: the fake reads on its own thread)
+            let start = Instant::now();
+            let initial = loop {
+                if books
+                    .lock()
+                    .unwrap()
+                    .commits
+                    .iter()
+                    .any(|c| c.surface == surface && !c.attached)
+                {
+                    break true;
+                }
+                if start.elapsed() > Duration::from_millis(300) {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            };
+            record.lock().unwrap().push((w, initial));
+        }));
+        let w = ff_window(&bed, (20, 20, 220, 140), false, &[], EventMask::NO_EVENT);
+        let ((), lines) = crate::logcap::capture(|| {
+            bed.client.map_window(w).unwrap();
+            bed.client.sync().unwrap();
+            bed.state.x.sync().unwrap();
+            bed.x_events_only();
+            assert_eq!(
+                *seen.lock().unwrap(),
+                Vec::new(),
+                "the chrome was painted in the map's X events, before its initial commit went"
+            );
+            bed.state.flush_initial_commits();
+        });
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(w, true)],
+            "the initial commit reached the compositor before the header was painted"
+        );
+        assert!(
+            !bed.state.windows[&w].configured,
+            "painted before the first configure was worked"
+        );
+        let at = |what: String| {
+            lines
+                .iter()
+                .position(|(_, l)| l.contains(&what))
+                .unwrap_or_else(|| panic!("no {what:?} in {lines:?}"))
+        };
+        let (flushed, header, shadow) = (
+            at(format!("{w:#x}'s initial commit flushed")),
+            at(format!("{w:#x} header painted")),
+            at(format!("{w:#x} shadow painted")),
+        );
+        assert!(
+            flushed < header && header < shadow,
+            "flushed, then the header, then the shadow: {lines:?}"
+        );
+        let s = &bed.state.windows[&w];
+        let parent = s.surface.id().protocol_id();
+        let c = s.chrome.as_ref().expect("framed");
+        let (header, shadow) = (
+            c.surface.id().protocol_id(),
+            c.shadow_surface.id().protocol_id(),
+        );
+        assert!(
+            ff_books_until(&bed, |b| [header, shadow].iter().all(|x| b
+                .staged
+                .iter()
+                .any(|c| c.surface == *x && c.buffer_id.is_some()))),
+            "the header and shadow were not staged: {:?}",
+            bed.mutter.books().staged
+        );
+        assert!(
+            !bed.mutter
+                .books()
+                .commits
+                .iter()
+                .any(|c| c.surface == parent && c.attached),
+            "no content commit before the first configure"
+        );
+    }
+
+    #[test]
+    fn a_staged_header_is_not_in_a_maximised_first_frame() {
+        // step 4: a first configure that says maximised (the compositor's choice; the window asked for nothing)
+        // detaches the pre-painted header as any maximise does (`update_header`'s shown branch), so the first
+        // frame is the maximised one without a header or shadow
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        bed.mutter.books().first_configure_maximized = true;
+        let w = ff_window(&bed, (20, 20, 220, 140), false, &[], EventMask::NO_EVENT);
+        bed.client.map_window(w).unwrap();
+        redirect(&bed, w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].maximized,
+            "the first configure maximised it"
+        );
+        bed.painted(w);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        let parent = s.surface.id().protocol_id();
+        let c = s.chrome.as_ref().unwrap();
+        let (header, shadow) = (
+            c.surface.id().protocol_id(),
+            c.shadow_surface.id().protocol_id(),
+        );
+        let books = bed.mutter.books();
+        let first = books
+            .commits
+            .iter()
+            .find(|c| c.surface == parent && c.attached && c.buffer_id.is_some())
+            .expect("the first content commit");
+        for (what, surface) in [("header", header), ("shadow", shadow)] {
+            if let Some(i) = commit_at(&books, surface, first.batch) {
+                assert_eq!(
+                    books.commits[i].buffer_id, None,
+                    "the {what} has a buffer in the maximised first frame"
+                );
+            }
+        }
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn no_header_is_pre_painted_for_a_pre_map_maximised_window() {
+        // step 4: a show that asks for a maximise (or fullscreen) has no header, so none is painted for it
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let (vert, horz) = (
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+        );
+        let w = ff_window(
+            &bed,
+            (20, 20, 220, 140),
+            false,
+            &[vert, horz],
+            EventMask::NO_EVENT,
+        );
+        let before = bed.state.decor.as_ref().unwrap().paints();
+        bed.client.map_window(w).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        // (where the initial commit goes, and the chrome is painted for a show that asks no maximise)
+        bed.state.flush_initial_commits();
+        assert!(
+            !bed.state.windows[&w].configured,
+            "before the first configure"
+        );
+        assert_eq!(
+            bed.state.decor.as_ref().unwrap().paints(),
+            before,
+            "a header painted for a window that opens maximised"
+        );
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_new_title_font_is_warmed_when_it_arrives() {
+        // step 5b (review C13): the headers use GNOME's titlebar font, which arrives from the settings thread
+        // after start; its face is loaded by one scratch header when it arrives, not at the first map
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let settings = crate::xvfb::decor_settings::Settings {
+            titlebar_uses_system_font: false,
+            titlebar_font: Some("Sans 13".into()),
+            ..Default::default()
+        };
+        let paints = |bed: &Bed| bed.state.decor.as_ref().unwrap().paints();
+        let before = paints(&bed);
+        bed.state.apply_settings(&settings);
+        assert_eq!(paints(&bed), before + 1, "the new font is warmed");
+        bed.state.apply_settings(&settings);
+        assert_eq!(paints(&bed), before + 1, "the same font again: nothing");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_pre_map_hidden_the_managed_state_drops_is_still_minimised_after_the_first_frame() {
+        // T7b: show() takes the client's pre-map state from the map's read, not from the property, which holds the
+        // bridge's managed value from the map on: without the extension's `hidden` feature that value has no HIDDEN,
+        // and the window must still be minimised after its first frame, as a pre-map HIDDEN asks
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let hidden = bed.atom(b"_NET_WM_STATE_HIDDEN");
+        let w = ff_window(
+            &bed,
+            (20, 20, 200, 150),
+            false,
+            &[hidden],
+            EventMask::NO_EVENT,
+        );
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            writes(&bed, w),
+            vec![Vec::<u32>::new()],
+            "the managed value has no HIDDEN"
+        );
+        redirect(&bed, w);
+        {
+            let s = bed.state.windows.get_mut(&w).unwrap();
+            s.frames = 0;
+            s.first_size = false;
+            s.commit_hold.clear();
+            s.dirty = true;
+        }
+        bed.settle();
+        bed.state.paint(w);
+        bed.settle();
+        let toplevel = match &bed.state.windows[&w].role {
+            Role::Toplevel(t) => t.id().protocol_id(),
+            _ => panic!("not a toplevel"),
+        };
+        assert_eq!(
+            bed.mutter.books().minimizes,
+            [toplevel],
+            "minimised after its first frame"
+        );
+    }
+
+    // ---- v_firstframe round 2: the warm-up at S, one entry per app, v_firsthold (F3) ----
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_new_scale_is_warmed_when_it_comes() {
+        // verifier item 2: the load-time warm-up paints at scale 1, so at S=2 a run's first header still loaded the
+        // title's glyphs at the map (3.6 ms against 0.8 ms for the next one): the painter is warmed again at the
+        // startup scale and at a scale change (`decor_scale`), once per change
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let paints = |bed: &Bed| bed.state.decor.as_ref().unwrap().paints();
+        let before = paints(&bed);
+        assert!(!bed.state.decor_scale(1), "S=1 is the load's scale");
+        assert_eq!(paints(&bed), before, "no change: nothing painted");
+        assert!(bed.state.decor_scale(2), "S=2 changes it");
+        assert_eq!(paints(&bed), before + 1, "the new scale is warmed");
+        assert_eq!(bed.state.decor.as_ref().unwrap().scale(), 2.0);
+        assert!(!bed.state.decor_scale(2));
+        assert_eq!(paints(&bed), before + 1, "the same scale again: nothing");
+    }
+
+    #[test]
+    fn two_windows_of_one_unmatched_app_write_its_entry_once() {
+        // verifier item 3: a second window of an app shown before the first one's entry was written (the write
+        // waits for the first frame now) matched the entry written at the first show before; it adds no write
+        // of its own, which for two clients of one class would rewrite the entry (the stale app) and arm resends
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "ff-twice");
+        bed.state.pending_entry_bound = Duration::from_secs(10);
+        let first = ff_classed(&bed, b"fftwice\0FfTwice\0");
+        let second = ff_classed(&bed, b"fftwice\0FfTwice\0");
+        bed.client.map_window(first).unwrap();
+        bed.client.map_window(second).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(
+            bed.state.windows.contains_key(&first) && bed.state.windows.contains_key(&second),
+            "both shown"
+        );
+        assert_eq!(
+            bed.state.pending_entries.len(),
+            1,
+            "one pending entry for the app: {:?}",
+            bed.state.pending_entries
+        );
+        for w in [first, second] {
+            redirect(&bed, w);
+            ff_draw(&bed, w);
+        }
+        bed.settle();
+        assert!(apps.join("xwlbridge-FfTwice.desktop").exists(), "the entry");
+        assert_eq!(
+            bed.state.entry_written_at_frames.len(),
+            1,
+            "one write for the app: {:?}",
+            bed.state.entry_written_at_frames
+        );
+        assert_eq!(bed.state.generated_writes, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_gone_windows_pending_entry_goes_to_another_window_of_its_app() {
+        // the guard's other side: the app's one pending entry belongs to its first window; when that window is
+        // gone before its first frame, the entry is written for the app's next shown window (which show() gave
+        // none), not dropped with it, so the app keeps its entry, the client's argv0 in its Exec line
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "ff-handoff");
+        bed.state.pending_entry_bound = Duration::from_secs(10);
+        let first = ff_classed(&bed, b"ffhand\0FfHand\0");
+        let second = ff_classed(&bed, b"ffhand\0FfHand\0");
+        bed.client.map_window(first).unwrap();
+        bed.client.map_window(second).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert_eq!(bed.state.pending_entries.len(), 1, "one pending entry");
+        bed.client.destroy_window(first).unwrap();
+        bed.settle();
+        let path = apps.join("xwlbridge-FfHand.desktop");
+        assert!(!path.exists(), "not before the second window's first frame");
+        redirect(&bed, second);
+        ff_draw(&bed, second);
+        bed.settle();
+        assert!(
+            bed.state.windows[&second].frames >= 1,
+            "the second window's first frame"
+        );
+        let entry = std::fs::read_to_string(&path).expect("the app's entry, for its second window");
+        assert_eq!(bed.state.generated_writes, 1);
+        let argv0 = std::env::args().next().unwrap();
+        let name = std::path::Path::new(&argv0)
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            entry.contains(" run ") && entry.contains(&name),
+            "the Exec line runs the client's argv0 {argv0}: {entry}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v_firsthold (F3, the first-frame twin of v_retile; the completeness critic's probe made a test): a window
+    /// maximised or fullscreen before its map at the size X already has (an Xt or Motif client, Wine's
+    /// SW_SHOWMAXIMIZED at the work area, a kiosk at the monitor's size), drawn once right after its map, before the
+    /// compositor's first configure is worked, and never again, shows that draw with the configure: the configure
+    /// keeps X's size, so the client is asked for nothing and draws nothing more. The configure's state change
+    /// restarted the first-frame hold with a fresh damage mark, which discarded the draw, so the first frame waited
+    /// for FIRST_HOLD (250 ms; measured B 268.7 / 272.1 ms against GNOME's own Xwayland's 10.0 / 17.2). Plain and
+    /// framed, against the same window opening normal; no time passes on the fake clock.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_opening_maximised_or_fullscreen_at_its_own_size_shows_its_first_draw_at_once() {
+        for framed in [false, true] {
+            for (name, rect, state) in [
+                ("normal", (100i16, 100i16, 640u16, 400u16), ""),
+                ("maximised", (0, 32, 1280, 688), "max"),
+                ("fullscreen", (0, 0, 1280, 720), "full"),
+            ] {
+                let mut bed = if framed {
+                    let Some(bed) = framed_bed(true) else {
+                        return;
+                    };
+                    bed
+                } else {
+                    bed!(true, [])
+                };
+                use_fake_clock(&mut bed);
+                set_sync_scale(&mut bed, 1);
+                sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+                bed.state.announce_wm().unwrap();
+                let atoms: Vec<u32> = match state {
+                    "max" => vec![
+                        bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                        bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                    ],
+                    "full" => vec![bed.atom(b"_NET_WM_STATE_FULLSCREEN")],
+                    _ => vec![],
+                };
+                let case = format!("{} {name}", if framed { "framed" } else { "plain" });
+                let w = bed.window(rect, false, &atoms);
+                redirect(&bed, w);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                // shown, its initial commit flushed; the client draws at once, before the first configure is worked
+                bed.turn();
+                ff_draw(&bed, w);
+                bed.settle();
+                let s = &bed.state.windows[&w];
+                assert_eq!(
+                    (s.maximized, s.fullscreen),
+                    (state == "max", state == "full"),
+                    "{case}: the first configure's state"
+                );
+                assert_eq!(s.x_size(), (rect.2, rect.3), "{case}: X keeps its size");
+                let buffers = buffer_commits(&bed, w);
+                assert_eq!(
+                    buffers.len(),
+                    1,
+                    "{case}: the first frame goes with the configure, no time passed: {buffers:?}"
+                );
+                if !state.is_empty() {
+                    let size = (i32::from(rect.2), i32::from(rect.3));
+                    assert_eq!(buffers[0], size, "{case}: the buffer is X's size");
+                }
+                assert!(!s.commit_hold.holding(), "{case}: no hold left");
+                assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+            }
+        }
+    }
+
+    /// v_firsthold's other side (v_retile's M3 guard): a configure before the first frame in a state the client
+    /// did not ask for, at the size X keeps, still waits for a draw after it. Here the desktop maximises a window
+    /// that asked for nothing and has the work area's size already: the client drew before it was told it is
+    /// maximised (the bridge writes the state after that configure), so that draw is not committed in the new
+    /// state; its redraw is the first frame.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_state_the_client_did_not_ask_for_waits_for_a_draw_before_the_first_frame() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        bed.mutter.books().first_configure_maximized = true;
+        let w = bed.window((0, 32, 1280, 688), false, &[]);
+        redirect(&bed, w);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        ff_draw(&bed, w);
+        bed.settle();
+        let s = &bed.state.windows[&w];
+        assert!(s.maximized, "the desktop's configure maximised it");
+        assert_eq!(s.x_size(), (1280, 688), "X keeps its size");
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "the draw made before the window was maximised is not its first frame"
+        );
+        ff_draw(&bed, w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            vec![(1280, 688)],
+            "the client's draw since is"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 }

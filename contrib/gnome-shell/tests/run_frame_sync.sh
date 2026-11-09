@@ -17,14 +17,18 @@
 #   - ten gtk-like frames at rest: each even value's _NET_WM_FRAME_DRAWN delay and _NET_WM_FRAME_TIMINGS words,
 #     and a gtk-like window animating while it is dragged (its frames' delays and the drag's steps);
 #   - an extended window at map (even): its first FRAME_DRAWN/FRAME_TIMINGS;
+#   - a window without any counter at map (`none`): the first-frame baseline of the show pipeline;
 #   - an extended counter odd at map and even 400 ms later: the first-frame signal's time after the map;
+#   - a dialog (another client's, WM_TRANSIENT_FOR, no counter) of an extended window, 150 ms after the parent's map
+#     (`evendlg`): the dialog's first frame after its map;
 #   - a drag whose requests are never answered: when the next resize comes after the first request, the requests
 #     until a counter write 1300 ms after it, and the first request after that write;
 #   - with python3-gi's Gtk 3.0: a GTK 3 window's counter values (an alarm on each of its counters) around its map
-#     and one drag (gtk3_sync_probe.py).
+#     and one drag (gtk3_sync_probe.py), its draws and their GDK state, and which frame B commits first.
 # B's -verbose log is checked as well: no content commit of a sync window ("committed a sync frame") between one of
 # its requests and its answer, except at the 1 s timeout; the run exits non-zero on such a commit. TARGETS="R" runs R
-# alone (no bridge needed: give any path as $1), TARGETS="B" the bridge alone; ONLY=case,... runs those cases. Run it
+# alone (no bridge needed: give any path as $1), TARGETS="B" the bridge alone; ONLY=case,... runs those cases;
+# SCALE=2 runs the desktop at 2x on a 2560x1440 monitor (set before the bridge starts, so B's S is 2). Run it
 # in a container or VM with gnome-shell, the engine, python3-xlib and libei, never inside your own desktop session (it
 # refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
@@ -36,7 +40,7 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BRIDGE=${1:?usage: run_frame_sync.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
-TARGETS=${TARGETS:-R B}
+TARGETS=${TARGETS:-R B}; SCALE=${SCALE:-1}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_frame_sync.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in gnome-shell python3 xprop; do command -v $t >/dev/null || { echo "run_frame_sync.sh: $t is not installed here" >&2; exit 2; }; done
 [[ " $TARGETS " == *" B "* ]] && { command -v $ENGBIN >/dev/null || { echo "run_frame_sync.sh: $ENGBIN is not installed here" >&2; exit 2; }; }
@@ -114,7 +118,8 @@ gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-wind
 # GNOME's own Xwayland (R) is the X display that appears with the shell; stale sockets would hide it
 rm -f /tmp/.X11-unix/X* 2>/dev/null
 ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
-gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
+gnome-shell --headless --wayland --virtual-monitor "$([ "$SCALE" = 1 ] && echo 1280x720 || echo 2560x1440)" \
+  >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
@@ -123,12 +128,27 @@ for i in $(seq 50); do RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/de
   [ -n "$RX" ] && break; sleep 0.1; done
 [ -n "$RX" ] && RX=:$RX
 RA=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+if [ "$SCALE" != 1 ]; then
+  python3 - "$SCALE" <<'P' || echo "run_frame_sync.sh: could not set the monitor's scale to $SCALE" >&2
+import sys, dbus
+want = float(sys.argv[1])
+o = dbus.SessionBus().get_object('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig')
+serial, mons, lms, props = o.GetCurrentState(dbus_interface='org.gnome.Mutter.DisplayConfig')
+conn = mons[0][0][0]
+mode = next(m for m in mons[0][1] if m[6].get('is-current'))
+scale = min(mode[5], key=lambda s: abs(float(s) - want))
+o.ApplyMonitorsConfig(serial, dbus.UInt32(1), [(dbus.Int32(0), dbus.Int32(0), dbus.Double(scale), dbus.UInt32(0),
+                      True, [(conn, mode[0], dbus.Dictionary({}, signature='sv'))])],
+                      dbus.Dictionary({}, signature='sv'), dbus_interface='org.gnome.Mutter.DisplayConfig')
+P
+  sleep 3
+fi
 if [[ " $TARGETS " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
   for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
 fi
 for i in $(seq 100); do [ -s "$OUT/desk.json" ] && break; sleep 0.1; done; sleep 1
-echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS"
+echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; scale $SCALE"
 [[ " $TARGETS " == *" R "* ]] && [ -z "$RX" ] && { echo "run_frame_sync.sh: GNOME's own Xwayland did not appear" >&2; exit 2; }
 REPORT="python3 $HERE/frame_sync_report.py"
 picked() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
@@ -156,8 +176,8 @@ probe() { local t=$1 case=$2 mode=$3; shift 3; local title=$case-$t
 }
 finish() { local title=$1; touch "$OUT/done.$title"; wait "$PROBE" 2>/dev/null
   for i in $(seq 50); do [ -s "$OUT/$title.json" ] && break; sleep 0.1; done; }
-summary() { # T CASE KIND
-  $REPORT case "$OUT/$2-$1.json" "$OUT/desk.json" "$(x11of "$1")" "$3" >>"$OUT/metrics.$1.jsonl" \
+summary() { # T CASE KIND [BRIDGE_LOG]
+  $REPORT case "$OUT/$2-$1.json" "$OUT/desk.json" "$(x11of "$1")" "$3" ${4:+"$4"} >>"$OUT/metrics.$1.jsonl" \
     || echo "{\"case\": \"$2\", \"error\": \"no data\"}" >>"$OUT/metrics.$1.jsonl"
 }
 for T in $TARGETS; do
@@ -211,6 +231,12 @@ for T in $TARGETS; do
     probe "$T" odd extended --odd-at-map --even-after 400 --run-ms 6000; sleep 1.5
     finish "odd-$T"; summary "$T" odd odd
   fi
+  if picked evendlg; then
+    # a dialog of a normal parent: an extended window shown at once and, 150 ms after its map, a dialog of it
+    # (another X client, WM_TRANSIENT_FOR, no counter): the dialog's first frame (v_frozendialog's control)
+    probe "$T" evendlg extended --dialog-at 150 --fill-rgb 3366cc --run-ms 4000; sleep 1.7
+    finish "evendlg-$T"; summary "$T" evendlg map
+  fi
   if picked never; then
     probe "$T" never extended --never-answer --write-after 1300 --run-ms 9000; sleep 0.5
     drag "$T" "never-$T" 150 16; sleep 2.5; finish "never-$T"; summary "$T" never never
@@ -220,7 +246,8 @@ for T in $TARGETS; do
     env $(xenv "$T") GDK_BACKEND=x11 python3 "$HERE/gtk3_sync_probe.py" "gtk3-$T" "$OUT/gtk3-$T.json" "$OUT/done.gtk3-$T" \
       >"$OUT/gtk3-$T.log" 2>&1 & PROBE=$!
     waitframe "$T" "gtk3-$T" >/dev/null || echo "  (gtk3-$T did not appear on the desktop)"
-    sleep 1; drag "$T" "gtk3-$T" 30 16; sleep 1.5; finish "gtk3-$T"; summary "$T" gtk3 gtk3
+    sleep 1; drag "$T" "gtk3-$T" 30 16; sleep 1.5; finish "gtk3-$T"
+    summary "$T" gtk3 gtk3 "$([ "$T" = B ] && echo "$OUT/bridge.log")"
   fi
 done
 $REPORT table "$OUT" $TARGETS

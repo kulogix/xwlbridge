@@ -52,6 +52,10 @@ use crate::xvfb::identity;
 /// write, short enough to cost the regroup little.
 pub(super) const EARLY_ENTRY_DELAY: Duration = Duration::from_millis(250);
 
+/// How long the generated entry of a shown window waits for the window's
+/// first frame before it is written anyway (`State::pending_entries_due`).
+pub(super) const PENDING_ENTRY_BOUND: Duration = Duration::from_millis(100);
+
 /// An early entry no shown window has used yet.
 #[derive(Clone, Debug)]
 pub(super) struct Provisional {
@@ -200,7 +204,8 @@ impl State {
         }
     }
 
-    /// `w` mapped: the map path writes its entry, as before.
+    /// `w` mapped: the map path writes its entry (after its first frame:
+    /// `pending_entries_due`), as before.
     pub(super) fn early_mapped(&mut self, w: Window) {
         self.early_windows.remove(&w);
     }
@@ -298,6 +303,62 @@ impl State {
             set.save(data_home.as_deref());
             crate::vlog!("-showwindows: the early entry of {app_id:?} is in use");
         }
+    }
+
+    /// The generated entries of shown windows that are due: written once the
+    /// window's first frame is committed (`frames >= 1`), or
+    /// `pending_entry_bound` after its show (a window that never draws). The
+    /// write (the entry and its icon, each synced) is 2-3 ms, more on a slow
+    /// disk; GNOME loads a new entry about 5 s after it appears, so the
+    /// first frame need not wait for it. The loop calls this first in its
+    /// turn, after the previous turn's flush. The entry of a window that is
+    /// gone (hidden or destroyed before its first frame) goes to another shown
+    /// window of its app, which show() gave none (one pending entry per app),
+    /// else it is dropped: its write would read no argv0 and no icon from the
+    /// live window, and such a degraded entry would match the app from then
+    /// on; the app's next unmatched map writes the whole one.
+    pub(super) fn pending_entries_due(&mut self) {
+        if self.pending_entries.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        for (w, app_id, class, shown_at) in std::mem::take(&mut self.pending_entries) {
+            // (the window, or another shown window of its app: see above)
+            let Some(w) = self.windows.contains_key(&w).then_some(w).or_else(|| {
+                let of_app = self.windows.iter().filter(|(_, s)| s.app_id == app_id);
+                of_app.map(|(&x, _)| x).min()
+            }) else {
+                continue;
+            };
+            let frames = self.windows[&w].frames;
+            if frames >= 1 || now.saturating_duration_since(shown_at) >= self.pending_entry_bound {
+                #[cfg(test)]
+                self.entry_written_at_frames.push(frames);
+                self.ensure_generated_desktop(w, &app_id, &class);
+            } else {
+                self.pending_entries.push((w, app_id, class, shown_at));
+            }
+        }
+    }
+
+    /// How long the main loop may sleep before a pending entry is due: 0
+    /// once one is (its window's first frame, or its window gone), else
+    /// until the oldest one's bound.
+    pub(super) fn pending_entry_timeout_ms(&self) -> Option<i32> {
+        let now = Instant::now();
+        let mut next: Option<i32> = None;
+        for (w, _, _, shown_at) in &self.pending_entries {
+            if self.windows.get(w).is_none_or(|s| s.frames >= 1) {
+                return Some(0);
+            }
+            let ms = (*shown_at + self.pending_entry_bound)
+                .saturating_duration_since(now)
+                .as_micros()
+                .div_ceil(1000)
+                .min(1000) as i32;
+            next = Some(next.map_or(ms, |n| n.min(ms)));
+        }
+        next
     }
 
     /// The early writes whose deadline has passed.

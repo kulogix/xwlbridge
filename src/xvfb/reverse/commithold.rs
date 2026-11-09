@@ -8,10 +8,12 @@
 //! window's first frame) holds the next content commit until X has the size
 //! asked for *and* the client has damaged the window since. A state change of
 //! a shown window that leaves X at its size (a direct retile) asks the client
-//! for nothing and holds nothing (`configure_states`, v_retile). The hold is
-//! bounded (100 ms for a shown window; 250 ms for its first frame, which
-//! waits for the client's first damage since the map), after which what there
-//! is is committed: a client that never redraws cannot freeze its window.
+//! for nothing and holds nothing (`configure_states`, v_retile); before the
+//! first frame such a configure, in the state the client asked for, keeps the
+//! draw the client made at that size (v_firsthold). The hold is bounded (100
+//! ms for a shown window; 250 ms for its first frame, which waits for the
+//! client's first damage since the map), after which what there is is
+//! committed: a client that never redraws cannot freeze its window.
 //!
 //! A window with a sync counter (`_NET_WM_SYNC_REQUEST`, `framesync`) whose
 //! resize sent a request waits for the counter instead, as on GNOME's own
@@ -53,6 +55,10 @@ struct Hold {
 pub(super) struct CommitHold {
     hold: Option<Hold>,
     damage: u64,
+    /// X's size (border included) since it was last set, the show's or a
+    /// ConfigureNotify's, with [`CommitHold::damage`] then: a later damage
+    /// is a draw at that size.
+    sized: Option<((u16, u16), u64)>,
 }
 
 impl CommitHold {
@@ -66,6 +72,14 @@ impl CommitHold {
     /// `DamageNotify`, the map's exposure included).
     pub(super) fn drawn(&self) -> bool {
         self.damage != 0
+    }
+
+    /// X has `size` from now on (the show's size, or a ConfigureNotify's):
+    /// a damage after this is a draw at it.
+    pub(super) fn sized(&mut self, size: (u16, u16)) {
+        if self.sized.is_none_or(|(s, _)| s != size) {
+            self.sized = Some((size, self.damage));
+        }
     }
 
     /// A configure that resizes a shown window's X window (or the client's
@@ -87,6 +101,23 @@ impl CommitHold {
             requested: false,
             answered: false,
         });
+    }
+
+    /// A configure before the window's first frame that leaves X at `size`
+    /// and is in the state the client asked for (v_firsthold): the first
+    /// frame waits for a draw at `size`, up to [`FIRST_HOLD`] from now, as
+    /// [`CommitHold::hold`]'s does, but a draw the client made since X has
+    /// had `size` counts. Such a configure asks the client for nothing, so
+    /// no draw comes for it: with a fresh mark the draw the client made at
+    /// its map was discarded, and the first frame waited the whole bound.
+    pub(super) fn hold_first_drawn(&mut self, size: (u16, u16), now: Instant) {
+        self.hold(size, now, true);
+        if let (Some(h), Some((at, mark))) = (self.hold.as_mut(), self.sized)
+            && !h.requested
+            && at == size
+        {
+            h.seen = mark;
+        }
     }
 
     /// A drag resize paced by a sync counter: X gets the target size and the
@@ -117,6 +148,7 @@ impl CommitHold {
     /// keeps its damage mark (the damage may have come before the notify);
     /// a new one (the client's own resize) waits for a damage after it.
     pub(super) fn x_configured(&mut self, size: (u16, u16), now: Instant, first: bool) {
+        self.sized(size);
         if self.hold.is_some_and(|h| h.target == size) {
             return;
         }
@@ -268,6 +300,51 @@ mod tests {
         h.hold((300, 200), t0, true);
         assert!(h.blocked(at(249), (300, 200)), "no damage yet");
         assert!(!h.blocked(at(250), (300, 200)), "the first frame is due");
+    }
+
+    #[test]
+    fn a_first_frame_configure_at_the_size_x_keeps_counts_the_draw_since_that_size() {
+        // v_firsthold: the map's hold, the client's draw, then a state
+        // configure that keeps X's size: the draw counts (no draw comes for
+        // it), where a fresh hold waits for another one
+        let t0 = at(0);
+        let mut h = CommitHold::default();
+        h.hold((300, 200), t0, true);
+        h.sized((300, 200));
+        h.damaged();
+        let mut fresh = h;
+        fresh.hold((300, 200), at(5), true);
+        assert!(fresh.blocked(at(6), (300, 200)), "a fresh mark waits");
+        h.hold_first_drawn((300, 200), at(5));
+        assert!(
+            !h.blocked(at(6), (300, 200)),
+            "the draw at that size counts"
+        );
+        // a draw before X got the size does not count
+        let mut h = CommitHold::default();
+        h.hold((300, 200), t0, true);
+        h.sized((300, 200));
+        h.damaged();
+        h.x_configured((400, 300), at(2), true);
+        h.hold_first_drawn((400, 300), at(5));
+        assert!(h.blocked(at(6), (400, 300)), "drawn at the old size only");
+        h.damaged();
+        assert!(!h.blocked(at(7), (400, 300)), "a draw at the new size");
+        assert!(!h.blocked(at(8), (300, 200)), "the hold is over");
+        // X resized away and back before the first frame: a draw made at the
+        // other size is not one at this size (its layout may differ)
+        let mut h = CommitHold::default();
+        h.hold((300, 200), t0, true);
+        h.sized((300, 200));
+        h.damaged();
+        h.x_configured((300, 600), at(2), true);
+        h.damaged();
+        h.x_configured((300, 200), at(3), true);
+        h.hold_first_drawn((300, 200), at(5));
+        assert!(
+            h.blocked(at(6), (300, 200)),
+            "no draw since X has this size again"
+        );
     }
 
     #[test]

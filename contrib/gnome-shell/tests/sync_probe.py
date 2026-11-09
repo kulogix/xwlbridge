@@ -32,6 +32,10 @@ Options:
   --reshow-at MS      unmap MS after the map, map again 400 ms later (the counter keeps its value)
   --maximize-after MS, --restore-after MS   _NET_WM_STATE requests (both maximised axes)
   --run-ms MS         how long the window stays mapped at most (default 4000)
+  --fill-rgb RRGGBB   paint the window this TrueColor pixel instead of black/white
+  --dialog-at MS      MS after the map, another X client maps a 300x150 dialog TITLE-dlg
+                      (WM_TRANSIENT_FOR the window, _NET_WM_WINDOW_TYPE_DIALOG, no counter) that
+                      paints cc6633 at each Expose (v_frozendialog measurement)
 
 The script ends a run by creating DONE. LOG is JSON: title, mode, counters, mono_t0_us (this
 process's CLOCK_MONOTONIC origin, in us, as GLib.get_monotonic_time() in gnome-shell) and
@@ -76,6 +80,8 @@ maximize_after = opt('--maximize-after')
 restore_after = opt('--restore-after')
 run_ms = float(opt('--run-ms', 4000))
 resize_inc = opt('--resize-inc')
+dialog_at = opt('--dialog-at')
+fill_rgb = opt('--fill-rgb')
 
 
 def int64(v):
@@ -192,6 +198,10 @@ gcs = [w.create_gc(foreground=screen.black_pixel), w.create_gc(foreground=screen
 size = (400, 300)
 
 
+if fill_rgb:
+    gcs = [w.create_gc(foreground=int(fill_rgb, 16))] * 2
+
+
 def paint():
     w.fill_rectangle(gcs[(size[0] * 7 + size[1] * 13) & 1], 0, 0, size[0], size[1])
     d.flush()
@@ -252,6 +262,41 @@ def watch_allow(win):
         pass
 
 
+dlg_d = dlg = dlg_gc = None
+
+
+def map_dialog():
+    global dlg_d, dlg, dlg_gc
+    dlg_d = display.Display()
+    ds = dlg_d.screen()
+    dlg = ds.root.create_window(0, 0, 300, 150, 0, ds.root_depth, X.InputOutput, X.CopyFromParent,
+                                background_pixmap=0, event_mask=X.StructureNotifyMask | X.ExposureMask)
+    name = title + '-dlg'
+    dlg.set_wm_name(name)
+    dlg.change_property(dlg_d.intern_atom('_NET_WM_NAME'), dlg_d.intern_atom('UTF8_STRING'), 8, name.encode())
+    dlg.set_wm_class(name, name)
+    dlg.change_property(dlg_d.intern_atom('WM_TRANSIENT_FOR'), dlg_d.intern_atom('WINDOW'), 32, [w.id])
+    dlg.change_property(dlg_d.intern_atom('_NET_WM_WINDOW_TYPE'), dlg_d.intern_atom('ATOM'), 32,
+                        [dlg_d.intern_atom('_NET_WM_WINDOW_TYPE_DIALOG')])
+    dlg_gc = dlg.create_gc(foreground=0xcc6633)
+    dlg.map()
+    dlg_d.flush()
+    note('dlg_map', dlg.id)
+
+
+def dialog_events():
+    while dlg_d.pending_events():
+        e = dlg_d.next_event()
+        if e.type == X.Expose and e.count == 0:
+            dlg.fill_rectangle(dlg_gc, 0, 0, 300, 150)
+            dlg_d.flush()
+            note('dlg_draw')
+        elif e.type == X.ConfigureNotify:
+            note('dlg_configure', e.x, e.y, e.width, e.height)
+        elif e.type == X.MapNotify:
+            note('dlg_mapnotify')
+
+
 map_window()
 watch_allow(w)
 while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
@@ -260,6 +305,10 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
     if even_after is not None and not even_done and since_map >= float(even_after):
         even_done = True
         write(value + 1 if value % 2 else value + 2)
+    if dialog_at is not None and dlg is None and since_map >= float(dialog_at):
+        map_dialog()
+    if dlg_d is not None:
+        dialog_events()
     if write_after is not None and not write_after_done and first_request_at is not None \
             and (now - first_request_at) * 1000 >= float(write_after):
         write_after_done = True
@@ -339,5 +388,8 @@ with open(log + '.tmp', 'w') as f:
     json.dump({'title': title, 'mode': mode, 'counters': counters, 'opts': opts,
                'mono_t0_us': int(t0 * 1e6), 'events': events}, f)
 os.replace(log + '.tmp', log)
+if dlg is not None:
+    dlg.destroy()
+    dlg_d.flush()
 w.destroy()
 d.flush()

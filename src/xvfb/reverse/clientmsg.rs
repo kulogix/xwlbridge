@@ -113,6 +113,8 @@ impl State {
             // E10: the axes asked of the desktop, which its reports must
             // carry before they say otherwise (`wmstate::AskedAxes`)
             let mut asked_axes = None;
+            // the maximise (both axes) the request leaves asked
+            let mut asked_max = None;
             if let Some(on) = asks.fullscreen {
                 if s.axes.unanswered() || s.fullscreen_after.is_some() {
                     // E10: a maximise asked before it went to the extension
@@ -206,6 +208,7 @@ impl State {
                         first_axes = Some(winsync::maximize_axes(wm.max_horz, wm.max_vert));
                     }
                     asked_axes = Some((m.horz.then_some(m.on), vert_asked));
+                    asked_max = Some(wm.max_horz && wm.max_vert);
                     crate::log!(
                         "-showwindows: {:#x} asks to be maximised {}{}",
                         e.window,
@@ -222,6 +225,7 @@ impl State {
                     } else {
                         t.unset_maximized();
                     }
+                    asked_max = Some(m.on);
                     let axes = match (m.horz, m.vert) {
                         (true, true) => "",
                         (true, false) => " (horizontally only: the desktop does both axes)",
@@ -242,6 +246,15 @@ impl State {
                 // a request of its own: the state it names is no longer
                 // what was asked at map (`wmstate::Answers::superseded`)
                 s.answers.superseded(&asks);
+                // (what a configure before the first frame is to settle to:
+                // xdg-shell maximises both axes, the extension the axes now
+                // asked)
+                if let Some(max) = asked_max {
+                    s.asked.0 = max;
+                }
+                if let Some(full) = asks.fullscreen {
+                    s.asked.1 = full;
+                }
                 s.fullscreen_due.extend(mark);
                 if fullscreen_after.is_some() {
                     s.fullscreen_after = fullscreen_after;

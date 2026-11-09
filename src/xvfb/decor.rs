@@ -804,6 +804,9 @@ pub struct Painter {
     font_description_from_string: unsafe extern "C" fn(*const c_char) -> PangoFontDescription,
     font_description_free: unsafe extern "C" fn(PangoFontDescription),
     g_object_unref: unsafe extern "C" fn(*mut c_void),
+    /// How many headers were painted (tests: the warm-up).
+    #[cfg(test)]
+    paints: std::cell::Cell<u32>,
 }
 
 unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, String> {
@@ -818,6 +821,32 @@ unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, St
 impl Painter {
     /// Loads cairo/pango and picks the Adwaita metrics.
     pub fn load(dark: bool) -> Result<Painter, String> {
+        let painter = Self::open(dark)?;
+        // fontconfig, pango, cairo and the default title face load at the
+        // first paint (5.7-7.4 ms measured at a run's first map): done now,
+        // before any map (v_firstframe A4b)
+        painter.warm(None);
+        Ok(painter)
+    }
+
+    /// Paints one header into a scratch buffer with the title font `font`
+    /// (None: the default one), so the first header painted with it does not
+    /// load it: 400 logical px wide at the painter's scale.
+    pub fn warm(&self, font: Option<&str>) {
+        let scale = self.scale.max(1.0);
+        let width = (400.0 * scale).round() as u16;
+        let height = (f64::from(HEADER_HEIGHT) * scale).round() as u16;
+        let stride = usize::from(width) * 4;
+        let mut scratch = vec![0u8; stride * usize::from(height)];
+        let st = HeaderState {
+            title: "xwlbridge".into(),
+            font: font.map(str::to_owned),
+            ..HeaderState::default()
+        };
+        self.paint(&mut scratch, width, height, stride, &st);
+    }
+
+    fn open(dark: bool) -> Result<Painter, String> {
         // SAFETY: the libraries are opened with RTLD_NODELETE, so they stay
         // mapped for the life of the process: GLib, pango and fontconfig are
         // not safe to unload (they leave thread-exit destructors and caches
@@ -881,12 +910,20 @@ impl Painter {
                 cairo,
                 pango,
                 gobject,
+                #[cfg(test)]
+                paints: std::cell::Cell::new(0),
             })
         }
     }
 
     pub fn metrics(&self) -> Metrics {
         self.metrics
+    }
+
+    /// How many headers this painter painted (tests).
+    #[cfg(test)]
+    pub fn paints(&self) -> u32 {
+        self.paints.get()
     }
 
     /// Sets the buffer scale (X pixels per logical pixel) used by [`Self::paint`].
@@ -915,6 +952,8 @@ impl Painter {
         stride: usize,
         st: &HeaderState,
     ) {
+        #[cfg(test)]
+        self.paints.set(self.paints.get() + 1);
         let scale = self.scale.max(1.0);
         // `width`/`height` are the buffer's physical (X) pixels; all drawing
         // below is in logical pixels, scaled up by the cairo transform.
@@ -2415,6 +2454,17 @@ mod tests {
             width,
             height
         );
+    }
+
+    #[test]
+    fn the_header_painter_is_warm_when_it_loads() {
+        // v_firstframe A4b: the first header of a bridge run paid for loading
+        // fontconfig, pango, cairo and the face (5.7-7.4 ms at its map); a
+        // painter paints one scratch header when it loads, before any window
+        let Ok(p) = Painter::load(false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        assert_eq!(p.paints(), 1, "one header painted at load");
     }
 
     #[test]

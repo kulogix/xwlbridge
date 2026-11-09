@@ -860,6 +860,24 @@ impl WinState {
     }
 }
 
+/// The state a shown toplevel's `_NET_WM_STATE` says (`publish_state`):
+/// [`WinState::published`] for what the desktop carries out (`c`), with E2's
+/// effective skips: the hints plus what the window type forces
+/// (`skip_taskbar`, once the desktop was told it) and skip-pager, which is
+/// native-equivalent because GNOME Shell reads only skip-taskbar.
+pub fn published_with_skips(
+    wm: &WinState,
+    c: Carried,
+    skip_taskbar: bool,
+    skip_pager: bool,
+) -> WinState {
+    WinState {
+        skip_taskbar: skip_taskbar && c.skip_taskbar,
+        skip_pager,
+        ..wm.published(c)
+    }
+}
+
 /// The property as the bridge last wrote it on one window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Property {

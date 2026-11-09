@@ -1088,6 +1088,15 @@ impl State {
             // only the shadow changed (focus, scheme, size): no title repaint
             return self.paint_shadow(w);
         }
+        #[cfg(test)]
+        if let Some(surface) = self
+            .windows
+            .get(&w)
+            .map(|s| wayland_client::Proxy::id(&s.surface).protocol_id())
+            && let Some(hook) = self.on_chrome_paint.as_mut()
+        {
+            hook(w, surface);
+        }
         let scale = self.scale();
         let overlap = header_overlap(self.desktop_scale());
         let Some(s) = self.windows.get_mut(&w) else {

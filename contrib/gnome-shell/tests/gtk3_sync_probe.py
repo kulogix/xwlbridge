@@ -9,7 +9,10 @@ counter GTK names in _NET_WM_SYNC_REQUEST_COUNTER, made after the window is real
 value GTK writes, around its map and during a drag, is logged with its time. The run ends when DONE exists. LOG is
 JSON: title, counters, mono_t0_us, watcher_events (the alarm connection's events by type) and events [ms, kind, ...]:
 map, configure (w, h), draw (w, h), alarm (counter index, value), sample (counter index, value: each counter queried
-every 2 ms, a change logged) and final (each counter's value at the end). Needs python3-gi with Gtk 3.0 and GdkX11 3.0, and python3-xlib. SPDX-License-Identifier: MIT
+every 2 ms, a change logged) and final (each counter's value at the end); and around the map: show (right before
+show_all), layout (the frame clock's layout phase), gstate (GDK's window-state-event: new state, changed mask) and
+dstate (at the start of each draw: GDK's window state and the window's GTK state flags; GDK 128 is FOCUSED). Needs
+python3-gi with Gtk 3.0 and GdkX11 3.0, and python3-xlib. SPDX-License-Identifier: MIT
 """
 import json
 import os
@@ -79,6 +82,8 @@ win.add(area)
 
 
 def draw(widget, cr):
+    gw = win.get_window()
+    note('dstate', int(gw.get_state()) if gw is not None else -1, int(win.get_state_flags()))
     w, h = widget.get_allocated_width(), widget.get_allocated_height()
     c = ((w * 7 + h * 13) % 5) / 5
     cr.set_source_rgb(c, 0.4, 1 - c)
@@ -90,7 +95,10 @@ def draw(widget, cr):
 area.connect('draw', draw)
 win.connect('configure-event', lambda w, e: note('configure', e.width, e.height) or False)
 win.connect('map-event', lambda w, e: note('map') or False)
+win.connect('window-state-event',
+            lambda w, e: note('gstate', int(e.new_window_state), int(e.changed_mask)) or False)
 win.realize()
+win.get_window().get_frame_clock().connect('layout', lambda clock: note('layout'))
 xid = win.get_window().get_xid()
 prop = x.create_resource_object('window', xid).get_full_property(
     x.intern_atom('_NET_WM_SYNC_REQUEST_COUNTER'), 0)
@@ -153,5 +161,6 @@ def poll():
 threading.Thread(target=watch, daemon=True).start()
 GLib.timeout_add(2, sample)
 GLib.timeout_add(20, poll)
+note('show')
 win.show_all()
 Gtk.main()
