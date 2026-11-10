@@ -1,18 +1,23 @@
 #!/usr/bin/env python3
-"""frame_sync_report.py: the numbers of run_frame_sync.sh, from sync_probe.py's and gtk3_sync_probe.py's JSON logs,
-the probe extension's desk.json and the bridge's -verbose log.
+"""frame_sync_report.py: the numbers of run_frame_sync.sh, from sync_probe.py's, gtk3_sync_probe.py's and
+gtk3_anim_probe.py's JSON logs, the probe extension's desk.json (and trace.jsonl, its stage trace) and the bridge's
+-verbose log.
 
   frame_sync_report.py frame DESK TITLE X11          the window's frame "x y w h" (nothing while it is not there)
   frame_sync_report.py supported XPROP_OUTPUT        the sync atoms of _NET_SUPPORTED, as one JSON line
   frame_sync_report.py case LOG DESK X11 KIND [BLOG] one case's metrics as one JSON line (KIND: drag, anim, frames,
-                                                     map, odd, never, gtk3, dlg, dlgclick (dlg plus the parent's
-                                                     input notes and ct_input's marks of oddclick); any other kind
-                                                     is an error; BLOG: B's -verbose log, for gtk3's first commit)
+                                                     map, none, odd, never, gtk3, spaced, gtk3anim, gtk3spaced, dlg,
+                                                     dlgclick (dlg plus the parent's input notes and ct_input's marks
+                                                     of oddclick); any other kind is an error; BLOG: B's -verbose
+                                                     log, for gtk3's first commit; the stage trace of spaced, gtk3anim
+                                                     and gtk3spaced is trace.jsonl in LOG's directory, and their
+                                                     trace rows are null when it has none)
   frame_sync_report.py table OUT TARGET...           the R/B table of OUT/metrics.TARGET.jsonl
   frame_sync_report.py blog BRIDGE_LOG               exit 1 when a sync window's content was committed between one
                                                      of its requests and its answer (other than at the timeout)
 SPDX-License-Identifier: MIT
 """
+import bisect
 import json
 import os
 import re
@@ -422,21 +427,220 @@ def dlg_metrics(j, ev, desk_log, title, x11, out, click):
     return m
 
 
+def load_trace(path):
+    """The probe extension's stage trace: paints (us, sorted), damaged times by window title (sorted) and presented
+    times (us, sorted); empty when there is no trace (TRACE=0)."""
+    paints, dmg, pres = [], {}, []
+    try:
+        f = open(path, errors='replace')
+    except OSError:
+        return paints, dmg, pres
+    with f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue  # the extension appends batches: a line cut by a kill is not a frame
+            if e[1] == 'paint':
+                paints.append(e[0])
+            elif e[1] == 'presented':
+                pres.append(e[0])
+            elif e[1] == 'damaged':
+                dmg.setdefault(e[2], []).append(e[0])
+    for v in dmg.values():
+        v.sort()
+    return sorted(paints), dmg, sorted(pres)
+
+
+def after(a, t):
+    """The first element of the sorted list a after t."""
+    i = bisect.bisect_right(a, t)
+    return a[i] if i < len(a) else None
+
+
+def pct(xs, q):
+    if not xs:
+        return None
+    xs = sorted(xs)
+    return rnd(xs[min(len(xs) - 1, int(len(xs) * q))])
+
+
+def pacing(m, ev, rate_rows=False):
+    """How the target paces a window's frames: its FRAME_DRAWN delay in refresh intervals and how many frames were
+    presented before their FRAME_DRAWN; with rate_rows (the animation) also whether the display paces them at all
+    (C0a: an unpaced R is mutter's virtual monitor presenting every frame at once, a fake swap)."""
+    # the window's own serials only: serial 0 is the compositor's presentation of the window at its map (the message
+    # goes to the event window, so a client reads every window's)
+    drawn = [e for e in ev if e[1] == 'frame_drawn' and e[2] > 0]
+    timings = [e for e in ev if e[1] == 'frame_timings' and e[2] > 0]
+    refresh = [e[4] for e in timings if e[4]]
+    us = statistics.median(refresh) if refresh else None
+    first = {}
+    for e in drawn:
+        first.setdefault(e[2], e[0])
+    # the probe's event times are ms (sync_probe.py's ms()); the delays are ms and the rate per second
+    writes = [e for e in ev if e[1] == 'counter' and e[2] % 2 == 0]
+    delay = [first[e[2]] - e[0] for e in writes if e[2] in first]
+    m['refresh us (median of nonzero TIMINGS data[3])'] = int(round(us)) if us else None
+    m['FRAME_DRAWN delay in refresh intervals (median)'] = rnd(1000.0 * statistics.median(delay) / us, 1) \
+        if delay and us else None
+    t2 = [e[3] for e in timings]
+    m['presented before FRAME_DRAWN (data[2] <= 0) n/N'] = '%d/%d' % (
+        sum(1 for v in t2 if v is not None and v <= 0), len(t2))
+    if not rate_rows:
+        return
+    rate = None
+    if len(writes) > 1:
+        span = (writes[-1][0] - writes[0][0]) / 1000.0
+        rate = (len(writes) - 1) / span if span > 0 else None
+    m['even writes/s'] = rnd(rate)
+    pace = None if rate is None or not us else rate <= 1.5e6 / us
+    m['paced by the display'] = pace
+    m['pacing'] = None if pace is None else ('paced' if pace else 'unpaced: mutter-paced virtual monitor (fake swap)')
+
+
+def probe_us(j):
+    """The probe's events on the desktop's clock: sync_probe.py records ms since its start and the JSON's
+    mono_t0_us is that start as GLib.get_monotonic_time() (us) — the domain of trace.jsonl and desk.json. The
+    conversion t0 + e[0] * 1000, then the kind and data."""
+    t0 = j['mono_t0_us']
+    return [[t0 + e[0] * 1000] + e[1:] for e in j['events']]
+
+
+def gtk_animation_draws(ev_us):
+    """A GTK 3 probe's animated draws (its events on the desktop clock): those after START_MS (500 ms) past
+    its map."""
+    map_t = next((e[0] for e in ev_us if e[1] == 'map'), 0)
+    return [e for e in ev_us if e[1] == 'draw' and e[0] > map_t + 500000]
+
+
+def spaced_metrics(j, paints, dmg, title):
+    """Timer-driven gtk-like frames: per frame its even write, its FRAME_DRAWN, and when its content is on the stage
+    (the first stage paint after the window's content commit that follows the frame's odd write: the rule of
+    v_fdlate's analysis)."""
+    ev = probe_us(j)
+    counters = [(e[0], e[2]) for e in ev if e[1] == 'counter']
+    odd = {v: t for t, v in counters if v % 2 == 1}
+    drawn = {}
+    for e in ev:
+        if e[1] == 'frame_drawn':
+            drawn.setdefault(e[2], e[0])
+    evens = [(t, v) for t, v in counters if v % 2 == 0 and v > 0]
+    gaps = [(b[0] - a[0]) / 1000 for a, b in zip(evens, evens[1:])]  # the cadence the probe made (--frame-every)
+    dm = dmg.get(title, [])
+    fd, firstpaint, content, empty = [], [], [], 0
+    for t, v in evens:
+        if v in drawn:
+            fd.append((drawn[v] - t) / 1000)
+        dk = after(dm, odd.get(v - 1, t))
+        fp = after(paints, t)
+        if fp is not None:
+            firstpaint.append((fp - t) / 1000)
+        if dk is not None:
+            cp = after(paints, max(dk, t))
+            if cp is not None:
+                content.append((cp - t) / 1000)
+                if fp is not None and cp > fp:
+                    empty += 1
+    out = {'frames': len(evens),
+           'even write interval ms (median, p90)': [median(gaps), pct(gaps, 0.9)],
+           'FRAME_DRAWN delay ms (median, p90)': [median(fd), pct(fd, 0.9)],
+           'even write -> first stage paint ms (median)': median(firstpaint),
+           'even write -> frame on the stage ms (median, p90)': [median(content), pct(content, 0.9)],
+           'first paint after the even write without the frame (n/N)': '%d/%d' % (empty, len(evens)) if paints else None}
+    pacing(out, j['events'])
+    return out
+
+
+def gtk3anim_metrics(j, paints, dmg, title):
+    """A GTK 3 animation (its draws on the desktop clock): its draws per second and their interval, the stage paints
+    while it runs (and how many of them show no new frame of the window: no 'damaged' since the paint before), the
+    interval from a stage paint to the next draw, from a draw to the window's next content commit ('damaged', within
+    50 ms) and from that draw to the first stage paint after that commit (the C0b row: when the frame is on the
+    stage)."""
+    ev = probe_us(j)
+    draws = [e[0] for e in gtk_animation_draws(ev)]
+    dm = dmg.get(title, [])
+    span = (draws[-1] - draws[0]) / 1e6 if len(draws) > 1 else 0
+    # the stage paints while the animation runs
+    first = bisect.bisect_left(paints, draws[0]) if draws else len(paints)
+    runs = [k for k in range(first, len(paints)) if paints[k] <= draws[-1]]
+    noframe = sum(1 for k in runs
+                  if bisect.bisect_right(dm, paints[k]) == bisect.bisect_right(dm, paints[k - 1] if k else 0))
+    p2d, d2dmg, d2stage = [], [], []
+    for x in draws:
+        fp = after(paints, x)
+        if fp is not None:
+            p2d.append((fp - x) / 1000)
+        dk = after(dm, x)
+        if dk is not None and dk - x < 50000:
+            d2dmg.append((dk - x) / 1000)
+            cp = after(paints, dk)
+            if cp is not None:
+                d2stage.append((cp - x) / 1000)
+    # the frame timings the client got: gtk3_anim_probe.py's own list [counter, frame time us, presented us, refresh us]
+    refresh = [e[3] for e in j.get('timings', []) if e[0] > 0 and len(e) > 3 and e[3]]
+    return {'draws (after START_MS)': len(draws),
+            'frames/s inside the animation window': rnd(len(draws) / span) if span else None,
+            'draw interval ms (median)': median([(b - a) / 1000 for a, b in zip(draws, draws[1:])]),
+            'host stage paints/s inside the window': rnd(len(runs) / span) if span and paints else None,
+            'host paints without a new frame (n/N)': '%d/%d' % (noframe, len(runs)) if paints else None,
+            'stage paint -> next draw ms (median, p90)': [median(p2d), pct(p2d, 0.9)],
+            'draw -> next damaged ms (median, p90)': [median(d2dmg), pct(d2dmg, 0.9)],
+            'draw -> frame on the stage ms (median, p90)': [median(d2stage), pct(d2stage, 0.9)],
+            'refresh us (median of frame timings)': int(round(statistics.median(refresh))) if refresh else None}
+
+
+def gtk3spaced_metrics(j, paints, dmg, title):
+    """A GTK 3 timed redraw: when the frame each draw makes reaches the stage (its next content commit within 50 ms,
+    then the first stage paint after it), and the draw to the first stage paint."""
+    ev = probe_us(j)
+    draws = [e[0] for e in gtk_animation_draws(ev)]
+    dm = dmg.get(title, [])
+    lat, fpl = [], []
+    for x in draws:
+        dk = after(dm, x)
+        if dk is not None and dk - x < 100000:
+            cp = after(paints, dk)
+            if cp is not None:
+                lat.append((cp - x) / 1000)
+        fp = after(paints, x)
+        if fp is not None:
+            fpl.append((fp - x) / 1000)
+    return {'draws (after START_MS)': len(draws), 'queued': sum(1 for e in ev if e[1] == 'queued'),
+            'draw -> first stage paint ms (median)': median(fpl),
+            'draw -> frame on the stage ms (median, p90)': [median(lat), pct(lat, 0.9)]}
+
+
+KINDS = ('drag', 'frames', 'anim', 'map', 'none', 'odd', 'never', 'gtk3', 'spaced', 'gtk3anim', 'gtk3spaced', 'dlg',
+         'dlgclick')
+
+
 def cmd_case(log, desk, x11, kind, blog=None):
+    if kind not in KINDS:  # every kind is dispatched below: an unknown one must not fall into another's metrics
+        sys.exit('frame_sync_report.py: unknown case kind %r (one of %s)' % (kind, ', '.join(KINDS)))
     j = json.load(open(log))
     ev = j['events']
     title = j['title']
     case = title.rsplit('-', 1)[0]
     x11 = x11 == 'true'
     dl = load_desk(desk)['log']
+    paints, dmg = [], {}
+    if kind in ('spaced', 'gtk3anim', 'gtk3spaced'):  # the stage trace: the run's, beside the case log
+        paints, dmg, _ = load_trace(os.path.join(os.path.dirname(os.path.abspath(log)), 'trace.jsonl'))
     if kind == 'drag':
         m = drag_metrics(j, ev, dl, title, x11)
     elif kind == 'frames':
         m = frames_metrics(ev)
+        pacing(m, ev)
     elif kind == 'anim':
         m = drag_metrics(j, ev, dl, title, x11)
         m.update(frames_metrics(ev))
-    elif kind == 'map':
+        pacing(m, ev, rate_rows=True)
+    elif kind in ('map', 'none'):
         m = map_metrics(j, ev, dl, title, x11)
     elif kind == 'odd':
         m = odd_metrics(j, ev, dl, title, x11)
@@ -446,9 +650,16 @@ def cmd_case(log, desk, x11, kind, blog=None):
         m = dlg_metrics(j, ev, dl, title, x11, os.path.dirname(os.path.abspath(log)), kind == 'dlgclick')
     elif kind == 'gtk3':
         m = gtk3_metrics(j, dl, title, x11, blog)
+    elif kind == 'spaced':
+        m = spaced_metrics(j, paints, dmg, title)
+    elif kind in ('gtk3anim', 'gtk3spaced'):
+        if j.get('backend') != 'X11Display':  # run_frame_sync.sh runs them with GDK_BACKEND=x11: say so if not
+            print(json.dumps({'case': case, 'error': 'not on X11 (GDK backend %s)' % j.get('backend')}))
+            return
+        m = (gtk3anim_metrics if kind == 'gtk3anim' else gtk3spaced_metrics)(j, paints, dmg, title)
     else:
         raise SystemExit(f'frame_sync_report.py: unknown case kind {kind}')
-    if kind in ('drag', 'anim', 'never', 'map', 'frames'):
+    if kind in ('drag', 'anim', 'never', 'map', 'frames', 'none'):
         ff, _ = first_frame_ms(j, ev, dl, title, x11)
         m['first-frame after map ms'] = ff
     print(json.dumps({'case': case, **m}))

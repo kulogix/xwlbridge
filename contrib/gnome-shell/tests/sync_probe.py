@@ -29,6 +29,9 @@ Options:
   --write-after MS    write the next even value MS after the first request (with --never-answer:
                       a counter update after the 1 s timeout re-enables requests)
   --frames N          N gtk-like frames, the first one --frames-at ms after the map (default 600)
+  --frame-every MS    the next of those frames starts MS (+ a phase step of 7.3 ms modulo 16.7) after the previous
+                      frame's even write, not at its FRAME_DRAWN: a timer-driven client (typing, a clock); it still
+                      never starts while the frame clock waits for FRAME_DRAWN
   --reshow-at MS      unmap MS after the map, map again 400 ms later (the counter keeps its value)
   --maximize-after MS, --restore-after MS   _NET_WM_STATE requests (both maximised axes)
   --run-ms MS         how long the window stays mapped at most (default 4000)
@@ -80,6 +83,8 @@ never_answer = flag('--never-answer')
 write_after = opt('--write-after')
 frames = int(opt('--frames', 0))
 frames_at = float(opt('--frames-at', 600))
+frame_every = opt('--frame-every')
+next_frame_at = 0.0
 reshow_at = opt('--reshow-at')
 maximize_after = opt('--maximize-after')
 restore_after = opt('--restore-after')
@@ -356,9 +361,12 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
     if draw_at is not None and now >= draw_at and waiting_drawn is None:
         draw_at = None
         frame()
-    elif frames_left > 0 and since_map >= frames_at and waiting_drawn is None and draw_at is None:
+    elif frames_left > 0 and since_map >= frames_at and waiting_drawn is None and draw_at is None \
+            and now >= next_frame_at:
         frames_left -= 1
         frame()
+        if frame_every is not None:
+            next_frame_at = time.monotonic() + (float(frame_every) + (frames_left * 7.3) % 16.7) / 1000
     while d.pending_events():
         e = d.next_event()
         if e.type == X.ClientMessage:

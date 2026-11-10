@@ -30,13 +30,21 @@
 #   - a drag whose requests are never answered: when the next resize comes after the first request, the requests
 #     until a counter write 1300 ms after it, and the first request after that write;
 #   - with python3-gi's Gtk 3.0: a GTK 3 window's counter values (an alarm on each of its counters) around its map
-#     and one drag (gtk3_sync_probe.py), its draws and their GDK state, and which frame B commits first.
+#     and one drag (gtk3_sync_probe.py), its draws and their GDK state, and which frame B commits first;
+#   - timer-driven gtk-like frames 150-167 ms apart (typing, a clock; sync_probe.py --frame-every), on R and on B:
+#     FRAME_DRAWN per frame, and when each frame's content first reaches the stage (`spaced`);
+#   - a real GTK 3 animation (a tick callback that redraws every frame; gtk3_anim_probe.py), as a counter and on the
+#     stage (`gtk3anim`), and the same with a redraw every 150-167 ms (`gtk3spaced`).
+# A probe extension trace of the stage (Gio, OUT/trace.jsonl: one [us, 'paint'] line per stage paint, one
+# [us, 'damaged', title, x11] line per content commit the desktop applies, and [us, 'presented'] per presented
+# frame) and of each window's state (desk.json's `state` rows: mapped, the window actor's visible and opacity, focus,
+# frame rect, transient parent and the actor's children) is what the `frame on the stage` rows read; TRACE=0 runs
+# without the trace handlers (trace.jsonl is not written and the trace rows are null).
 # B's -verbose log is checked as well: no content commit of a sync window ("committed a sync frame") between one of
 # its requests and its answer, except at the 1 s timeout; the run exits non-zero on such a commit. TARGETS="R" runs R
 # alone (no bridge needed: give any path as $1), TARGETS="B" the bridge alone; ONLY=case,... runs those cases;
-# SCALE=2 runs the desktop at 2x on a 2560x1440 monitor (set before the bridge starts, so B's S is 2); KBD=1 puts a
-# keyboard (and pointer) on the desktop's seat before any probe maps (ct_input.py --serve: otherwise the seat has
-# none until the first ct_input.py gesture, so no window gets the keyboard at its map). Run it
+# KBD=1 puts a keyboard (and pointer) on the desktop's seat before any probe maps (ct_input.py --serve: otherwise the
+# seat has none until the first ct_input.py gesture, so no window gets the keyboard at its map). Run it
 # in a container or VM with gnome-shell, the engine, python3-xlib and libei, never inside your own desktop session (it
 # refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
@@ -46,13 +54,26 @@
 # Pacing: this headless shell presents each frame at its paint (a virtual monitor, no vblank), so R answers a
 # gtk-like frame's even value with FRAME_DRAWN at once (about 0.7 ms) and an animation on R is unpaced, while B's
 # FRAME_DRAWN waits for the compositor's next refresh-paced paint (one refresh interval): docs/no-split.md.
-# OUT=dir keeps the logs (each probe's JSON, desk.json, bridge.log). Exit status: 0 when every case ran and B's log
-# has no commit inside a request. SPDX-License-Identifier: MIT
+# VMODE is the headless desktop's monitor mode, any mutter mode WxH[@HZ] (gnome-shell's --virtual-monitor; default
+# 1280x720, mutter's 60 Hz; 1280x720@30 is a 30 Hz monitor). SCALE is the desktop's scale (default 1): another SCALE
+# sets the monitor's scale through org.gnome.Mutter.DisplayConfig before the bridge starts (ApplyMonitorsConfig, as the retile suite does)
+# and aborts the run when the desktop does not report it back; with the default VMODE it is 2560x1440, so the desktop
+# keeps its 1280x720 logical size. The probes' sizes are X px, and each shot is the whole stage (its PNG is at the
+# monitor's scale); oddclick's click positions are laid out for scale 1.
+# TRACE (default 1) is the probe extension's stage trace (see above); TRACE=0 measures without it.
+# OUT=dir keeps the logs (each probe's JSON, desk.json, trace.jsonl, bridge.log). fsdrag.sh LOG reads the drag rows of
+# the table a run printed, and fs_vs_base.sh BASE_LOG FIX_LOG applies the tasks' rule ("no more drag cases over 5 ms
+# than the same-session base") to two runs.
+# Exit status: 0 when every case ran and B's log has no commit inside a request. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BRIDGE=${1:?usage: run_frame_sync.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
-TARGETS=${TARGETS:-R B}; SCALE=${SCALE:-1}
+TARGETS=${TARGETS:-R B}; VMODE=${VMODE:-1280x720}; SCALE=${SCALE:-1}; TRACE=${TRACE:-1}
+case $SCALE in ''|*[!0-9.]*|0|0.|.) echo "run_frame_sync.sh: SCALE must be a positive number, not $SCALE" >&2; exit 2 ;; esac
+case $VMODE in *[!0-9x@.]*|''|x*|*x) echo "run_frame_sync.sh: VMODE must be WxH[@HZ], not $VMODE" >&2; exit 2 ;; esac
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_frame_sync.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
+# SCALE != 1 with the default VMODE: a 2560x1440 monitor, so the desktop keeps 1280x720 logical
+case $SCALE in 1|1.0|1.00|1.000) ;; *) [ "$VMODE" = 1280x720 ] && VMODE=2560x1440 ;; esac
 for t in gnome-shell python3 xprop; do command -v $t >/dev/null || { echo "run_frame_sync.sh: $t is not installed here" >&2; exit 2; }; done
 [[ " $TARGETS " == *" B "* ]] && { command -v $ENGBIN >/dev/null || { echo "run_frame_sync.sh: $ENGBIN is not installed here" >&2; exit 2; }; }
 python3 -c 'import Xlib' 2>/dev/null || { echo "run_frame_sync.sh: python3-xlib is not installed here" >&2; exit 2; }
@@ -65,6 +86,9 @@ export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_D
 OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; unset WAYLAND_DISPLAY DISPLAY
 PIDS=""; trap 'touch "$OUT"/done.* 2>/dev/null; sleep 0.3; kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
 EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
+# the bridge's desktop partner (the service its -showwindows moves and resizes its windows through): a silently
+# missing copy would measure something else than the header claims, so refuse to run without it
+[ -f "$HERE/../xwlbridge-windows@xwlbridge/extension.js" ] || { echo "run_frame_sync.sh: no xwlbridge-windows@xwlbridge/extension.js beside this script's repo dir: the run would have no bridge chrome" >&2; exit 2; }
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 echo '{"uuid": "probe@test", "name": "probe", "description": "frame-sync probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
 cat >"$EX/probe@test/extension.js" <<J
@@ -74,9 +98,20 @@ import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+const TRACE = $([[ "$TRACE" = 0 ]] && echo false || echo true);
 export default class Probe extends Extension {
     enable() {
         this._log = [];
+        // the stage trace: one line per stage paint, per content commit the desktop applies ('damaged') and per
+        // presented frame, appended to trace.jsonl (not desk.json, which is rewritten every 20 ms: the trace grows)
+        this._trace = [];
+        if (TRACE) {
+            this._traceOut = Gio.File.new_for_path('$OUT/trace.jsonl').append_to(Gio.FileCreateFlags.NONE, null);
+            this._paintId = global.stage.connect('after-paint', () => { try {
+                this._trace.push([GLib.get_monotonic_time(), 'paint']); } catch (e) {} });
+            this._presId = global.stage.connect('presented', () => { try {
+                this._trace.push([GLib.get_monotonic_time(), 'presented']); } catch (e) {} });
+        }
         const x11 = mw => mw.get_client_type() === Meta.WindowClientType.X11;
         const hook = actor => {
             const mw = actor.meta_window;
@@ -92,6 +127,11 @@ export default class Probe extends Extension {
             mw.connect('shown', () => { const r = mw.get_frame_rect(); this._log.push({t: GLib.get_monotonic_time(), ev: 'shown',
                 title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], all: all()}); });
             this._log.push({t: GLib.get_monotonic_time(), ev: 'actor', title: mw.get_title(), x11: x11(mw)});
+            if (TRACE) {
+                // every content commit applied to the window (any of its surfaces)
+                actor.connect('damaged', () => { try {
+                    this._trace.push([GLib.get_monotonic_time(), 'damaged', mw.get_title(), x11(mw)]); } catch (e) {} });
+            }
             mw.connect('size-changed', () => { const r = mw.get_frame_rect();
                 this._log.push({t: GLib.get_monotonic_time(), ev: 'size', title: mw.get_title(), x11: x11(mw),
                     w: r.width, h: r.height}); });
@@ -108,7 +148,8 @@ export default class Probe extends Extension {
                 const r = w.get_frame_rect();
                 return {title: w.get_title(), x11: x11(w), frame: [r.x, r.y, r.width, r.height]};
             });
-            // v_frozendialog: each window's (mapped, actor visible, opacity, focus, frame) as it changes
+            // v_frozendialog: each window's (mapped, actor visible, opacity, focus, frame, transient parent, the
+            // actor's children's [class, x, y, w, h, reactive]) as it changes
             this._seen = this._seen || new Map();
             global.get_window_actors().forEach(a => { const w = a.meta_window; if (!w) return;
                 const r = w.get_frame_rect();
@@ -119,6 +160,14 @@ export default class Probe extends Extension {
                     this._log.push({t: GLib.get_monotonic_time(), ev: 'state', title: w.get_title(), x11: x11(w),
                         state: JSON.parse(st)}); } });
             GLib.file_set_contents('$OUT/desk.json', JSON.stringify({windows: wins, log: this._log}));
+            if (this._trace.length) {
+                const lines = this._trace.map(e => JSON.stringify(e)).join('\\n') + '\\n';
+                this._trace = [];
+                try {
+                    this._traceOut.write_all(new TextEncoder().encode(lines), null);
+                    this._traceOut.flush(null);
+                } catch (e) { log('probe: trace ' + e); }
+            }
             try {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
                 if (ok) {
@@ -129,14 +178,25 @@ export default class Probe extends Extension {
                     if (w && verb === 'max') w.maximize();
                     if (w && verb === 'unmax') w.unmaximize();
                     if (w && verb === 'raise') w.activate(global.get_current_time());
-                    if (verb === 'shot') {  // v_frozendialog: the whole stage, FILE.done when written
-                        const stream = Gio.File.new_for_path(title).replace(null, false, Gio.FileCreateFlags.NONE, null);
+                    if (verb === 'shot') {  // the whole stage, TITLE = FILE (v_frozendialog step 9's shot verb):
+                        // Shell.Screenshot writes FILE and FILE.done says 'ok' or the error. The area is the stage's
+                        // own size, the framebuffer: the whole desktop at any SCALE (the design's 100000x100000
+                        // would be clipped on a GPU box but was seen to SIGSEGV this image's software Cogl). This
+                        // activates the external org.gnome.Shell.Screencast service, which needs the shell's
+                        // WAYLAND_DISPLAY and XDG_RUNTIME_DIR in the session bus's activation environment: the
+                        // dbus-update-activation-environment below the shell's start gives it both (without them
+                        // the service cannot open a display, exits and mutter aborts the shell).
                         this._log.push({t: GLib.get_monotonic_time(), ev: 'shot', title: title, x11: false});
-                        new Shell.Screenshot().screenshot_area(0, 0, 1280, 720, stream, (o, res) => {
-                            try { o.screenshot_area_finish(res); } catch (err) { log('probe: shot ' + err); }
-                            stream.close(null);
-                            GLib.file_set_contents(title + '.done', '');
-                        });
+                        const stream = Gio.File.new_for_path(title).replace(null, false, Gio.FileCreateFlags.NONE, null);
+                        const [sw, sh] = [Math.round(global.stage.width), Math.round(global.stage.height)];
+                        try {
+                            new Shell.Screenshot().screenshot_area(0, 0, sw, sh, stream, (o, res) => {
+                                let r = 'ok';
+                                try { o.screenshot_area_finish(res); } catch (e) { r = String(e); }
+                                stream.close(null);
+                                GLib.file_set_contents(title + '.done', r);
+                            });
+                        } catch (e) { GLib.file_set_contents(title + '.done', 'sync ' + e); }
                     }
                 }
             } catch (e) {}
@@ -147,6 +207,8 @@ export default class Probe extends Extension {
         GLib.source_remove(this._id);
         global.window_group.disconnect(this._added);
         Main.layoutManager.disconnectObject(this);
+        if (this._paintId) global.stage.disconnect(this._paintId);
+        if (this._presId) global.stage.disconnect(this._presId);
     }
 }
 J
@@ -158,30 +220,64 @@ gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-wind
 # GNOME's own Xwayland (R) is the X display that appears with the shell; stale sockets would hide it
 rm -f /tmp/.X11-unix/X* 2>/dev/null
 ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
-gnome-shell --headless --wayland --virtual-monitor "$([ "$SCALE" = 1 ] && echo 1280x720 || echo 2560x1440)" \
-  >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
+# the desktop: a mutter virtual monitor of mode VMODE (its refresh rate is the virtual monitor's: 60 Hz unless @HZ)
+gnome-shell --headless --wayland --virtual-monitor "$VMODE" >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
+# the session bus captured its activation environment before these exports (dbus-run-session started it in the
+# caller's environment), and the external org.gnome.Shell.Screencast service that the shot verb activates needs the
+# shell's Wayland display: without it the service "Failed to open display", exits and mutter aborts the shell
+dbus-update-activation-environment WAYLAND_DISPLAY XDG_SESSION_TYPE
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 for i in $(seq 50); do RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && break; sleep 0.1; done
 [ -n "$RX" ] && RX=:$RX
 RA=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
-if [ "$SCALE" != 1 ]; then
-  python3 - "$SCALE" <<'P' || echo "run_frame_sync.sh: could not set the monitor's scale to $SCALE" >&2
-import sys, dbus
+# the monitor as mutter reports it (connector, current mode, scale), after setting SCALE through
+# org.gnome.Mutter.DisplayConfig (ApplyMonitorsConfig) before the bridge starts, so B's S is SCALE too. The run
+# aborts when the desktop's mode is not VMODE or does not report SCALE back; only at SCALE 1 may the desktop go unread
+# (no python3-dbus).
+python3 - "$SCALE" "$XDG_RUNTIME_DIR/display.json" "$VMODE" <<'P'
+import json, re, sys, time
+import dbus
 want = float(sys.argv[1])
-o = dbus.SessionBus().get_object('org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig')
-serial, mons, lms, props = o.GetCurrentState(dbus_interface='org.gnome.Mutter.DisplayConfig')
+IFACE = 'org.gnome.Mutter.DisplayConfig'
+o = dbus.SessionBus().get_object(IFACE, '/org/gnome/Mutter/DisplayConfig')
+for _ in range(100):
+    try:
+        serial, mons, lms, props = o.GetCurrentState(dbus_interface=IFACE)
+        break
+    except dbus.DBusException:
+        time.sleep(0.1)
+else:
+    sys.exit('no ' + IFACE)
 conn = mons[0][0][0]
 mode = next(m for m in mons[0][1] if m[6].get('is-current'))
-scale = min(mode[5], key=lambda s: abs(float(s) - want))
-o.ApplyMonitorsConfig(serial, dbus.UInt32(1), [(dbus.Int32(0), dbus.Int32(0), dbus.Double(scale), dbus.UInt32(0),
-                      True, [(conn, mode[0], dbus.Dictionary({}, signature='sv'))])],
-                      dbus.Dictionary({}, signature='sv'), dbus_interface='org.gnome.Mutter.DisplayConfig')
+if abs(float(lms[0][2]) - want) > 0.01:
+    scales = [float(x) for x in mode[5]]
+    scale = min(scales, key=lambda x: abs(x - want))
+    if abs(scale - want) > 0.01:
+        sys.exit('mutter offers no scale %g for this monitor (mode scales %s)' % (want, scales))
+    o.ApplyMonitorsConfig(serial, dbus.UInt32(1), [(dbus.Int32(0), dbus.Int32(0), dbus.Double(scale), dbus.UInt32(0),
+                          True, [(conn, mode[0], dbus.Dictionary({}, signature='sv'))])],
+                          dbus.Dictionary({}, signature='sv'), dbus_interface=IFACE)
+    time.sleep(3)
+    serial, mons, lms, props = o.GetCurrentState(dbus_interface=IFACE)
+    mode = next(m for m in mons[0][1] if m[6].get('is-current'))
+if abs(float(lms[0][2]) - want) > 0.01:
+    sys.exit('the desktop reports scale %g, not %g' % (float(lms[0][2]), want))
+json.dump({'connector': conn, 'mode': mode[0], 'scale': float(lms[0][2])}, open(sys.argv[2], 'w'))
+# VMODE WxH[@HZ] against the current mode id WxH@HZ (a mismatch is exit 3: the run would not measure its header)
+asked, cur = re.match(r'(\d+)x(\d+)(?:@([\d.]+))?$', sys.argv[3]), re.match(r'(\d+)x(\d+)@([\d.]+)$', mode[0])
+if asked and cur and (asked.group(1, 2) != cur.group(1, 2)
+                      or (asked.group(3) and abs(float(asked.group(3)) - float(cur.group(3))) > 0.5)):
+    print('the desktop reports mode %s, not VMODE %s' % (mode[0], sys.argv[3]), file=sys.stderr)
+    sys.exit(3)
 P
-  sleep 3
+rc=$?
+if [ $rc -ne 0 ] && { [ $rc -eq 3 ] || [ "$SCALE" != 1 ]; }; then
+  echo "run_frame_sync.sh: the desktop is not as asked (VMODE $VMODE, SCALE $SCALE: see above)" >&2; exit 2
 fi
 if [[ " $TARGETS " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
@@ -192,11 +288,10 @@ if [ -n "${KBD:-}" ]; then
   mkfifo "$OUT/kbd.fifo"; python3 "$HERE/ct_input.py" --serve <"$OUT/kbd.fifo" >"$OUT/kbd.log" 2>&1 & PIDS="$PIDS $!"
   exec 7>"$OUT/kbd.fifo"; sleep 2
 fi
-echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; scale $SCALE"
+DISP=$(cat "$XDG_RUNTIME_DIR/display.json" 2>/dev/null || echo '(the monitor was not read back)')
+echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; monitor $VMODE scale $SCALE $DISP; trace $TRACE"
 [[ " $TARGETS " == *" R "* ]] && [ -z "$RX" ] && { echo "run_frame_sync.sh: GNOME's own Xwayland did not appear" >&2; exit 2; }
 REPORT="python3 $HERE/frame_sync_report.py"
-# shot FILE: the stage as the probe extension sees it, saved as FILE (waits up to 5 s for it)
-shot() { rm -f "$1" "$1.done"; echo "shot $1 x" >"$OUT/cmd"; for i in $(seq 100); do [ -e "$1.done" ] && break; sleep 0.05; done; }
 picked() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 # xenv T: the environment of target T's X clients
 xenv() { if [ "$1" = R ]; then echo "-u WAYLAND_DISPLAY DISPLAY=$RX XAUTHORITY=$RA"; else echo "-u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20"; fi; }
@@ -222,9 +317,32 @@ probe() { local t=$1 case=$2 mode=$3; shift 3; local title=$case-$t
 }
 finish() { local title=$1; touch "$OUT/done.$title"; wait "$PROBE" 2>/dev/null
   for i in $(seq 50); do [ -s "$OUT/$title.json" ] && break; sleep 0.1; done; }
-summary() { # T CASE KIND [BRIDGE_LOG]
+# gtk3case T TITLE PROBE ARGS...: a Gtk 3.0 client (GDK_BACKEND=x11, an X client of target T; Gtk's backend is checked
+# once, here, and written to the probe's log) named TITLE: its log is OUT/TITLE.json, finish TITLE ends it
+gtk3case() { local t=$1 title=$2 py=$3; shift 3
+  rm -f "$OUT/done.$title" "$OUT/$title.json"
+  env $(xenv "$t") GDK_BACKEND=x11 python3 "$HERE/$py" "$title" "$OUT/$title.json" "$OUT/done.$title" "$@" \
+    >"$OUT/$title.log" 2>&1 & PROBE=$!
+  waitframe "$t" "$title" >/dev/null || echo "  ($title did not appear on the desktop)"
+}
+GTK3=; python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("GdkX11", "3.0")' 2>/dev/null && GTK3=1
+# summary T CASE KIND [BRIDGE_LOG]: the case's metrics line; the report reads the run's trace.jsonl, the shots and
+# ct_input's marks from the case log's directory (OUT), and BRIDGE_LOG (B's -verbose log, gtk3 only) for the first commit
+summary() {
   $REPORT case "$OUT/$2-$1.json" "$OUT/desk.json" "$(x11of "$1")" "$3" ${4:+"$4"} >>"$OUT/metrics.$1.jsonl" \
     || echo "{\"case\": \"$2\", \"error\": \"no data\"}" >>"$OUT/metrics.$1.jsonl"
+}
+# shot FILE: the whole stage (Shell.Screenshot in the probe extension, over the stage's own size, so it is the
+# whole desktop at any SCALE), saved as FILE; the extension writes FILE and FILE.done ('ok' or the error)
+shot() {
+  rm -f "$1" "$1.done"; echo "shot $1 x" >"$OUT/cmd"
+  for i in $(seq 250); do [ -e "$1.done" ] && break; sleep 0.02; done
+  local r; r=$(cat "$1.done" 2>/dev/null)
+  if [ "$r" = ok ] && [ -s "$1" ]; then
+    echo "  shot $1 (ok)"
+  else
+    rm -f "$1" "$1.done"; echo "  (no shot $1: ${r:-no answer in 5 s})"
+  fi
 }
 for T in $TARGETS; do
   : >"$OUT/metrics.$T.jsonl"
@@ -271,11 +389,16 @@ for T in $TARGETS; do
   fi
   if picked none; then
     # the bridge's show pipeline without any counter: the baseline for the first-frame gap
-    probe "$T" none none --run-ms 4000; sleep 1.5; finish "none-$T"; summary "$T" none map
+    probe "$T" none none --run-ms 4000; sleep 1.5; finish "none-$T"; summary "$T" none none
   fi
   if picked odd; then
     probe "$T" odd extended --odd-at-map --even-after 400 --run-ms 6000; sleep 1.5
     finish "odd-$T"; summary "$T" odd odd
+  fi
+  if picked spaced; then
+    # timer-driven gtk-like frames 150-167 ms apart (typing, a clock): FRAME_DRAWN and content per frame
+    probe "$T" spaced extended --gtk-like --frames 20 --frames-at 600 --frame-every 150 --run-ms 6000; sleep 4.2
+    finish "spaced-$T"; summary "$T" spaced spaced
   fi
   for c in "odddlg" "oddmodal --dialog-modal"; do
     read -r name args <<<"$c"; picked "$name" || continue
@@ -287,6 +410,7 @@ for T in $TARGETS; do
       --odd-at-map --even-after 2000 --dialog-at 150 --fill-rgb 3366cc $args --run-ms 6000 >"$OUT/$title.log" 2>&1 & PROBE=$!
     sleep 1.2; shot "$OUT/$title-freeze.png"; sleep 1.6; shot "$OUT/$title-thawed.png"; sleep 0.3
     finish "$title"; summary "$T" "$name" dlg
+    [ -s "$OUT/$title.json" ] || echo "FAIL $title wrote no log: $(tail -3 "$OUT/$title.log" 2>/dev/null)"
   done
   if picked oddclick; then
     # v_frozendialog review: the odddlg setup (even at 3000 ms); 1.2 s after the start a click inside the
@@ -306,12 +430,14 @@ for T in $TARGETS; do
       mark move3 move 460 500 sleep 120 mark click3 click 1 sleep 250 >>"$OUT/input-$title.log" 2>&1
     sleep 1.0
     finish "$title"; summary "$T" oddclick dlgclick
+    [ -s "$OUT/$title.json" ] || echo "FAIL $title wrote no log: $(tail -3 "$OUT/$title.log" 2>/dev/null)"
   fi
   if picked evendlg; then
     # a dialog of a normal parent: an extended window shown at once and, 150 ms after its map, a dialog of it
     # (another X client, WM_TRANSIENT_FOR, no counter): the dialog's first frame (v_frozendialog's control)
     probe "$T" evendlg extended --dialog-at 150 --fill-rgb 3366cc --run-ms 4000; sleep 1.7
     finish "evendlg-$T"; summary "$T" evendlg map
+    [ -s "$OUT/evendlg-$T.json" ] || echo "FAIL evendlg-$T wrote no log: $(tail -3 "$OUT/evendlg-$T.log" 2>/dev/null)"
   fi
   if picked evenmodal; then
     # oddmodal's control: the modal dialog of a parent shown at once (an attached dialog is centred on both axes
@@ -321,18 +447,28 @@ for T in $TARGETS; do
       --dialog-at 150 --fill-rgb 3366cc --dialog-modal --run-ms 4000 >"$OUT/$title.log" 2>&1 & PROBE=$!
     sleep 1.2; shot "$OUT/$title-shown.png"; sleep 0.5
     finish "$title"; summary "$T" evenmodal dlg
+    [ -s "$OUT/$title.json" ] || echo "FAIL $title wrote no log: $(tail -3 "$OUT/$title.log" 2>/dev/null)"
   fi
   if picked never; then
     probe "$T" never extended --never-answer --write-after 1300 --run-ms 9000; sleep 0.5
     drag "$T" "never-$T" 150 16; sleep 2.5; finish "never-$T"; summary "$T" never never
   fi
-  if picked gtk3 && python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("GdkX11", "3.0")' 2>/dev/null; then
-    rm -f "$OUT/done.gtk3-$T" "$OUT/gtk3-$T.json"
-    env $(xenv "$T") GDK_BACKEND=x11 python3 "$HERE/gtk3_sync_probe.py" "gtk3-$T" "$OUT/gtk3-$T.json" "$OUT/done.gtk3-$T" \
-      >"$OUT/gtk3-$T.log" 2>&1 & PROBE=$!
-    waitframe "$T" "gtk3-$T" >/dev/null || echo "  (gtk3-$T did not appear on the desktop)"
+  if picked gtk3 && [ -n "$GTK3" ]; then
+    gtk3case "$T" "gtk3-$T" gtk3_sync_probe.py
     sleep 1; drag "$T" "gtk3-$T" 30 16; sleep 1.5; finish "gtk3-$T"
+    # its draws' GDK state, and on B the first sync frame it commits (B's -verbose log)
     summary "$T" gtk3 gtk3 "$([ "$T" = B ] && echo "$OUT/bridge.log")"
+  fi
+  if picked gtk3anim && [ -n "$GTK3" ]; then
+    # a real GTK 3 animation (a tick callback that redraws every frame): its frame rate on R and on B, and when each
+    # frame's content reaches the stage (the probe collects the frame timings until DONE, 3 s after the start)
+    gtk3case "$T" "gtk3anim-$T" gtk3_anim_probe.py 500 2000
+    sleep 3; finish "gtk3anim-$T"; summary "$T" gtk3anim gtk3anim
+  fi
+  if picked gtk3spaced && [ -n "$GTK3" ]; then
+    # a redraw every 150-167 ms: when the frame it makes reaches the stage
+    gtk3case "$T" "gtk3spaced-$T" gtk3_anim_probe.py 500 3000 150
+    sleep 4; finish "gtk3spaced-$T"; summary "$T" gtk3spaced gtk3spaced
   fi
 done
 $REPORT table "$OUT" $TARGETS
