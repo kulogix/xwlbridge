@@ -338,6 +338,27 @@ does not list either). Without SYNC, or without a counter, the bounded damage
 wait above is unchanged. `contrib/gnome-shell/tests/run_frame_sync.sh`
 measures all of it on the bridge and on GNOME's own Xwayland.
 
+Pacing differs from GNOME's own Xwayland (R) on a virtual monitor that mutter
+paces itself: that suite's `gnome-shell --headless --virtual-monitor`, and, by
+mutter 50.1's code (not measured), the monitor of a remote-login session,
+whose screen-cast stream mutter drives. mutter presents each frame there at
+its paint, with no vblank, and for a GTK 3 frame's even counter value it
+paints at once. So R's `_NET_WM_FRAME_DRAWN` comes about 0.7 ms after the
+write (medians here and below), and a GTK 3 animation on R is unpaced:
+750-1180 frames a second at 30, 60 and 120 Hz, each frame on the stage under 1
+ms after its draw. The bridge's `_NET_WM_FRAME_DRAWN` goes at the frame
+callback of the commit carrying the frame, which there is the compositor's
+next refresh-paced paint: 16.3-17.3 ms at 60 Hz, 32.7-32.8 ms at 30 Hz, 8.4 ms
+at 120 Hz. Its GTK 3 animation runs at the refresh rate, each frame on the
+stage one refresh interval after its draw. An isolated GTK 3 frame (a key
+press, a timer) is on the stage sooner on the bridge: 2.4-2.9 ms after its
+draw, against 17.4-18.0 ms at 60 Hz and 34.7 ms at 30 Hz on R, whose at-once
+paint usually runs before Xwayland has committed the frame. On a display paced
+by vblank (an ordinary desktop) mutter holds that paint until the previous
+page flip completes. So both pace a GTK 3 animation at the refresh rate, and
+the bridge's frame reaches the screen at the same refresh as R's or earlier
+(from mutter 50.1's frame clock; not measured on hardware).
+
 Measured on GNOME 50.1 (headless bed, window sync on): xterm, GTK 3, GTK 4,
 Qt 5, Qt 6, Java/Swing, Tk, Motif (nedit), SDL 2, Wine and Chromium (800x450,
 so the measured +80,+40 move and +60,+40 resize fit the work area; a 900x600

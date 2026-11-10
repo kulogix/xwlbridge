@@ -43,6 +43,9 @@
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_frame_sync.sh /xwlbridge xvnc
 #
+# Pacing: this headless shell presents each frame at its paint (a virtual monitor, no vblank), so R answers a
+# gtk-like frame's even value with FRAME_DRAWN at once (about 0.7 ms) and an animation on R is unpaced, while B's
+# FRAME_DRAWN waits for the compositor's next refresh-paced paint (one refresh interval): docs/no-split.md.
 # OUT=dir keeps the logs (each probe's JSON, desk.json, bridge.log). Exit status: 0 when every case ran and B's log
 # has no commit inside a request. SPDX-License-Identifier: MIT
 set -u
