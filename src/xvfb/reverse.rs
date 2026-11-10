@@ -652,6 +652,17 @@ fn apply_input_region(
     s.input_for = Some((s.frame, (s.width, s.height), scale));
 }
 
+/// The `wl_surface.frame` callback of a frozen parent's invisible first
+/// commit (`frame::Blank`): mutter answers it once it showed the window, and
+/// the parent's transient may then go (`frame::Blank::ready`).
+struct BlankShown(Window);
+
+/// The buffer of an invisible first commit, and its size in buffer pixels:
+/// the shared 1x1 one, or a surface's own zero-filled one without a viewport.
+/// Its release says nothing (the shared one is on several surfaces at once,
+/// and neither is a frame's slot).
+struct BlankBuffer((i32, i32));
+
 /// The window geometry to send with a parent commit, given the geometry
 /// `sent` last: `origin` and `size` unless that is what was sent last.
 ///
@@ -2837,6 +2848,11 @@ struct Shown {
     /// request) at the frame callback of the commit carrying the answered
     /// frame, or at the 1 s timeout (`framesync_frame_done`, `framesync_tick`).
     deferred_resize: Option<Configured>,
+    /// The invisible first commit that shows this toplevel on the desktop
+    /// while its sync counter froze it before its first frame, so its
+    /// transient can be centred on it and shown during the freeze
+    /// (`commit_blank`): the window's real first frame replaces it.
+    blank: Option<frame::Blank>,
 }
 
 impl Shown {
@@ -3798,6 +3814,11 @@ struct State {
     /// whose header and shadow it paints right after their initial commit
     /// went (v_firstframe A4).
     chrome_due: Vec<Window>,
+    /// The shared 1x1 zeroed ARGB8888 buffer of the invisible first commits
+    /// (`commit_blank`), made on first use: its viewport scales it to the
+    /// surface's logical size, and a surface without a viewport gets a
+    /// zero-filled buffer of its own (`frame::Blank::own`) instead.
+    blank_buffer: Option<wl_buffer::WlBuffer>,
     /// Called as a header is about to be painted, with the window and its
     /// parent surface's protocol id (tests: what the compositor had by
     /// then).
@@ -4531,6 +4552,7 @@ fn new_state(
         pending_entry_bound: early::PENDING_ENTRY_BOUND,
         initial_commits_queued: Vec::new(),
         chrome_due: Vec::new(),
+        blank_buffer: None,
         #[cfg(test)]
         on_chrome_paint: None,
         #[cfg(test)]
@@ -6355,6 +6377,23 @@ impl State {
                 None => waiting = true,
             }
         }
+        // v_frozendialog: a parent its sync counter froze before its first
+        // frame is placed on the desktop now with an invisible first commit,
+        // so this transient is centred on it and takes the focus when it
+        // shows, as on R (mutter places an X window at map whether or not it
+        // drew). It goes ahead of this toplevel's initial commit (queued
+        // below, flushed by `flush_initial_commits`). A P1 parent always has
+        // a frame (`p1_may_be_main`), so only a WM_TRANSIENT_FOR parent
+        // comes here; if it is not configured yet or X is being resized,
+        // the child's first paint tries again (try_paint's F4 gate).
+        if let Some(p) = parent
+            && self
+                .windows
+                .get(&p)
+                .is_some_and(|ps| ps.frames == 0 && ps.blank.is_none() && ps.frame_sync.frozen())
+        {
+            self.commit_blank(p, Some(w), 0);
+        }
         // WM_NORMAL_HINTS' min/max size, as a window manager honours them
         self.apply_size_hints(w, &toplevel, frame);
         // a modal dialog (_NET_WM_STATE_MODAL, or Motif's modal input mode)
@@ -6742,6 +6781,7 @@ impl State {
             ping: ping::Ping::default(),
             frame_sync: framesync::FrameSync::default(),
             deferred_resize: None,
+            blank: None,
         };
         if let Some(sync) = self.sync.as_mut() {
             let r = Rect::new(
@@ -7618,6 +7658,7 @@ impl State {
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,
+                blank: None,
             },
         );
         self.refresh_input_region(w, qh);
@@ -7865,6 +7906,7 @@ impl State {
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,
+                blank: None,
             },
         );
         // mutter loads _NET_WM_SYNC_REQUEST_COUNTER for override-redirect
@@ -7978,6 +8020,12 @@ impl State {
         }
         if let Some(p) = s.present.take() {
             destroy_present(p);
+        }
+        // the buffer of its invisible first commit, if it had its own (no
+        // viewport; the shared one stays)
+        if let Some((buffer, pool)) = s.blank.take().and_then(|b| b.own) {
+            buffer.destroy();
+            pool.destroy();
         }
         // A transient that had the keyboard and goes away gives it back to its
         // parent, as an X window manager does; GNOME alone leaves it nowhere
@@ -12566,7 +12614,7 @@ impl State {
             }
             if s.frame_sync.odd_freeze_to_log(now, true) {
                 crate::log!(
-                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: not shown until the client writes an even value"
+                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: no frame of it is shown until the client writes an even value"
                 );
             }
         }
@@ -12895,7 +12943,7 @@ impl State {
             let frames = s.frame_sync.frames_due(now);
             if s.frame_sync.odd_freeze_to_log(now, false) {
                 crate::log!(
-                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: not shown until the client writes an even value"
+                    "-showwindows: {w:#x} is frozen by an odd sync counter, as mutter: no frame of it is shown until the client writes an even value"
                 );
             }
             if timed_out {
@@ -12948,7 +12996,10 @@ impl State {
     /// frozen and suspended ones included: the request's 1 s bound, the
     /// frame-message timer and the odd freeze's log are what end a freeze
     /// or are due during one. So does the frame-message timer of each window
-    /// the bridge does not show (`unshown`), which has nothing else.
+    /// the bridge does not show (`unshown`), which has nothing else, and the
+    /// 50 ms bound of an invisible first commit whose frame callback has not
+    /// come (`frame::Blank::deadline`, v_frozendialog): the transient that
+    /// waits for it goes then.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let until = |d: Instant| d.saturating_duration_since(now);
@@ -12966,38 +13017,56 @@ impl State {
         });
         // the frame-message timers of the windows the bridge does not show
         let unshown = self.unshown_deadline().map(until);
-        let us = holds.chain(frame_sync).chain(unshown).min()?.as_micros();
+        // the invisible first commits not on screen yet
+        let blanks = self
+            .windows
+            .values()
+            .filter_map(|s| s.blank.as_ref())
+            .filter_map(|b| b.deadline(now));
+        let us = holds
+            .chain(frame_sync)
+            .chain(unshown)
+            .chain(blanks)
+            .min()?
+            .as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
     }
 
     /// `s`'s `try_paint` returns before [`CommitHold::blocked`] for a wait
-    /// whose end wakes the main loop: it is suspended (the configure that
-    /// unsuspends it), its sync counter freezes it (`FrameSync::frozen`: the
-    /// alarm's write, or the request's bound), its first frame waits for the
-    /// configure that carries a pre-map maximise's axes (`Shown::first_axes`:
-    /// that configure, the extension's answer, or `FIRST_AXES_HOLD`, which
+    /// whose end wakes the main loop, so its hold's bound is no poll
+    /// deadline: it is suspended (the configure that unsuspends it), its
+    /// sync counter freezes it (`FrameSync::frozen`: the alarm's write, or
+    /// the request's bound), its first frame waits for the configure that
+    /// carries a pre-map maximise's axes (`Shown::first_axes`: that
+    /// configure, the extension's answer, or `FIRST_AXES_HOLD`, which
     /// `axes_timeout_ms` wakes the loop for), or its first frame waits for
-    /// its parent's (`try_paint`, review F4) and that parent is behind such a
-    /// wait in turn. Bounded by the number of windows, so a parent cycle
-    /// cannot loop.
+    /// its parent's (review F4: `frame::f4_waits`, the gate's own condition).
+    ///
+    /// That last one is "the parent has no frame yet" whatever holds the
+    /// parent's: its sync counter, its first xdg configure, its own commit
+    /// hold (one a configure restarted after the child's started), its
+    /// parent in turn. Each of those ends by an event or by a deadline
+    /// counted for the parent itself (its hold unless it is behind a wait
+    /// of its own, its frame sync's, its invisible first commit's bound), and
+    /// the parent's first frame ends the child's wait; the child's own
+    /// expired hold must not be a poll timeout of 0 meanwhile (s8small's
+    /// verifier). A parent whose invisible first commit is on screen (or
+    /// whose 50 ms bound passed) lets the child through: its hold counts
+    /// again (v_frozendialog).
     ///
     /// Not `Shown::first_size`: that wait ends in the turn that starts it
     /// (`first_frames_sized`, before the poll timeout is taken), so it is
     /// never one at a poll, and a `Some(0)` would be the right timeout for a
     /// wait the next turn ends.
-    fn behind_a_wait<'a>(&'a self, mut s: &'a Shown) -> bool {
-        for _ in 0..=self.windows.len() {
-            if s.suspended || s.frame_sync.frozen() || (s.frames == 0 && s.first_axes.is_some()) {
-                return true;
-            }
-            // the parent whose first frame its own waits for (try_paint)
-            let waits_for = s.parent.filter(|_| s.frames == 0);
-            match waits_for.and_then(|p| self.windows.get(&p)) {
-                Some(p) if p.frames == 0 => s = p,
-                _ => return false,
-            }
+    fn behind_a_wait(&self, s: &Shown) -> bool {
+        if s.suspended || s.frame_sync.frozen() || (s.frames == 0 && s.first_axes.is_some()) {
+            return true;
         }
-        false
+        let now = (self.commit_clock)();
+        s.frames == 0
+            && s.parent
+                .and_then(|p| self.windows.get(&p))
+                .is_some_and(|p| frame::f4_waits(p, now))
     }
 
     /// How long the main loop may sleep before a pending pointer lock's
@@ -15345,6 +15414,7 @@ impl State {
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,
+                blank: None,
             },
         );
         self.resolve_pending_keyboard_grabs();
@@ -16011,6 +16081,48 @@ impl Dispatch<wl_buffer::WlBuffer, BufferMark> for State {
                 b.busy[i] = false;
             }
         }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, BlankShown> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        data: &BlankShown,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event
+            && let Some(b) = state
+                .windows
+                .get_mut(&data.0)
+                .and_then(|s| s.blank.as_mut())
+            && !b.shown
+        {
+            // (a callback for a window whose blank is gone came after its
+            // first frame: ignored)
+            b.shown = true;
+            crate::vlog!(
+                "-showwindows: {:#x}'s invisible first commit is on screen",
+                data.0
+            );
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, BlankBuffer> for State {
+    fn event(
+        _: &mut Self,
+        _: &wl_buffer::WlBuffer,
+        event: wl_buffer::Event,
+        _: &BlankBuffer,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        // the shared buffer is on several surfaces at once, a blank's own
+        // one is no frame's slot: a release needs nothing
+        let _ = event;
     }
 }
 

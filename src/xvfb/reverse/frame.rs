@@ -3,12 +3,12 @@
 //! content's frames that shows them (`try_paint`).
 
 use std::os::fd::{AsFd, AsRawFd, OwnedFd};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use wayland_client::QueueHandle;
 use wayland_client::protocol::{
     wl_buffer, wl_region, wl_shm, wl_shm_pool, wl_subsurface, wl_surface,
 };
+use wayland_client::{Proxy, QueueHandle};
 use wayland_protocols::wp::presentation_time::client::wp_presentation;
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use x11rb::connection::Connection;
@@ -20,10 +20,10 @@ use x11rb::wrapper::ConnectionExt as _;
 use super::decor;
 use super::shape;
 use super::{
-    AnyError, BufferMark, Buffers, FeedbackMark, Fence, POOL_SHRINK_AFTER, Parent, PresentKind,
-    Role, RustConnection, State, Target, attach_parent, buffer_x, content_logical, frame_bytes,
-    frame_geometry, frame_x, letterbox, logical_x, memfd, monotonic_ns, pad_to_scale,
-    pool_capacity, surface_logical, surface_x,
+    AnyError, BlankBuffer, BlankShown, BufferMark, Buffers, FeedbackMark, Fence, Geometry,
+    POOL_SHRINK_AFTER, Parent, PresentKind, Role, RustConnection, State, Target, attach_parent,
+    buffer_x, content_logical, frame_bytes, frame_geometry, frame_x, letterbox, logical_x, memfd,
+    monotonic_ns, pad_to_scale, pool_capacity, surface_logical, surface_x,
 };
 
 /// Where a window of `len` pixels at `p` goes so it is wholly on a screen of
@@ -208,6 +208,68 @@ fn render_choice(
 
 /// An X-pixel damage rectangle `(x, y, width, height)`.
 pub(super) type DamageRect = (i32, i32, i32, i32);
+
+/// How long a frozen parent's invisible first commit may wait for its frame
+/// callback before the dialog of it goes anyway (`Blank::ready`). Mutter
+/// shows the parent at its next stage update: one refresh at 60 Hz, two at
+/// 30 Hz, and under heavy load the review measured the callback ~40 ms after
+/// the commit, so the bound is 50 ms (not a prototype's 33).
+pub(super) const BLANK_SHOW_BOUND: Duration = Duration::from_millis(50);
+
+/// An invisible first commit on the surface of a toplevel frozen by its sync
+/// counter before its first frame ("the blank"): it makes mutter place,
+/// stack, show and focus the window as at map, so its transient can be
+/// centred on it and shown during the freeze (as on R). It is not a frame:
+/// `frames` stays 0, and the parent's real first frame replaces it.
+pub(super) struct Blank {
+    /// When the first blank commit went.
+    pub(super) at: Instant,
+    /// Its frame callback came: mutter showed the parent.
+    pub(super) shown: bool,
+    /// The (logical surface size, window geometry) and S last committed: a
+    /// re-commit goes only when they or a pending ack change.
+    pub(super) sent: ((i32, i32), Geometry, u32),
+    /// Without a viewport the blank is a full-size zeroed buffer of its own
+    /// (replaced, and the old one destroyed, when the size changes).
+    pub(super) own: Option<(wl_buffer::WlBuffer, wl_shm_pool::WlShmPool)>,
+}
+
+impl Blank {
+    /// Whether mutter has shown the parent (its callback came, or the bound
+    /// passed): `at` and `shown` are the first commit's, kept by a re-commit.
+    pub(super) fn ready(&self, now: Instant) -> bool {
+        self.shown || now >= self.at + BLANK_SHOW_BOUND
+    }
+
+    /// The poll deadline of the bound, while it is still to come (never
+    /// `Some(0)` once it passed: `ready` is true then).
+    pub(super) fn deadline(&self, now: Instant) -> Option<Duration> {
+        if self.shown {
+            return None;
+        }
+        let end = self.at + BLANK_SHOW_BOUND;
+        (now < end).then(|| end - now)
+    }
+}
+
+/// The (logical surface size, window geometry) a content commit of `s`
+/// attaches, from `try_paint` and from the blank that must match its first
+/// frame: a framed window's surface box through its viewport and the window
+/// geometry of its visible frame; an unframed one (maximised, fullscreen)
+/// its buffer, declared as the whole surface.
+pub(super) fn attach_size(s: &super::Shown, scale: u32) -> ((i32, i32), Geometry) {
+    let content = (s.width, s.height);
+    let viewport = s.viewport.is_some();
+    if s.frame.is_framed() {
+        let (sw, sh) = frame_x(s.frame, scale).surface_size(content);
+        let size = surface_logical(viewport, i32::from(sw), i32::from(sh), scale);
+        (size, frame_geometry(s.frame, content, viewport, scale))
+    } else {
+        let (bw, bh) = buffer_x(viewport, i32::from(content.0), i32::from(content.1), scale);
+        let size = surface_logical(viewport, bw, bh, scale);
+        (size, (0, 0, size.0, size.1))
+    }
+}
 
 /// More disjoint damaged rectangles than this are replaced by their bounding
 /// box: one GetImage and one `damage_buffer` per box stay cheaper than the
@@ -962,7 +1024,254 @@ pub(super) fn ensure_copy_dst(
     }
 }
 
+/// Whether a transient's first frame waits for its parent `p` (try_paint's
+/// review-F4 gate): `p` has no frame yet, and no invisible first commit
+/// (`Blank`) that mutter showed or whose bound passed. The gate and the
+/// poll timeout's parent step (`State::behind_a_wait`) both ask this, so the
+/// two cannot drift.
+pub(super) fn f4_waits(p: &super::Shown, now: Instant) -> bool {
+    p.frames == 0 && !p.blank.as_ref().is_some_and(|b| b.ready(now))
+}
+
 impl State {
+    /// The shared 1x1 zeroed ARGB8888 buffer of the invisible first commits
+    /// (`State::blank_buffer`), made on first use: a memfd of 4 zero bytes
+    /// (one transparent pixel), a pool of it, its one buffer; the pool goes
+    /// at once (the buffer keeps the memory).
+    fn shared_blank_buffer(&mut self) -> Result<wl_buffer::WlBuffer, AnyError> {
+        if let Some(b) = &self.blank_buffer {
+            return Ok(b.clone());
+        }
+        let shm = self.shm.clone().expect("checked at start");
+        let fd = memfd(4)?;
+        let pool = shm.create_pool(fd.as_fd(), 4, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            1,
+            1,
+            4,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            BlankBuffer((1, 1)),
+        );
+        pool.destroy();
+        self.blank_buffer = Some(buffer.clone());
+        Ok(buffer)
+    }
+
+    /// A zero-filled (transparent) ARGB8888 buffer of `size` buffer pixels
+    /// and its pool, for the invisible first commit of a surface without a
+    /// viewport (no wp_viewporter: the surface is its buffer, as the first
+    /// frame's will be). A fresh memfd is zeroed.
+    fn own_blank_buffer(
+        &self,
+        size: (i32, i32),
+    ) -> Result<(wl_buffer::WlBuffer, wl_shm_pool::WlShmPool), AnyError> {
+        let shm = self.shm.clone().expect("checked at start");
+        let (w, h) = (size.0.max(1), size.1.max(1));
+        let len = usize::try_from(w)?
+            .checked_mul(usize::try_from(h)?)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or("too big")?;
+        let fd = memfd(len)?;
+        let pool = shm.create_pool(fd.as_fd(), i32::try_from(len)?, &self.qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            w,
+            h,
+            w * 4,
+            wl_shm::Format::Argb8888,
+            &self.qh,
+            BlankBuffer((w, h)),
+        );
+        Ok((buffer, pool))
+    }
+
+    /// The invisible first commit ("blank") of `p`, a toplevel its sync
+    /// counter froze before its first frame, for its transient `child`:
+    /// mutter places, stacks, shows and focuses it as at map (what it does
+    /// with an X window on R, whether or not it drew), so the child's first
+    /// frame, which waits for it (`f4_waits`), is centred on it and shown in
+    /// a later pass than it, and then takes the focus, as on R. Returns
+    /// whether `p` has a blank after the call.
+    ///
+    /// Only for a toplevel that is configured, has no frame, is frozen, does
+    /// not wait for its first size or a pre-map maximise's axes, has no ack
+    /// held for an X resize, and is neither iconic (R hides a minimised
+    /// ancestor's transients, window.c:1815-1823: the wait is R's screen),
+    /// suspended, nor an emulated game's presentation (it composes itself:
+    /// it keeps the wait). A parent of `p` that has no frame and no blank
+    /// on screen goes first (its own blank if it is frozen too): `p` is not
+    /// committed meanwhile, as mutter could not centre it on that parent;
+    /// the caller tries again on a later pass (that parent's callback or
+    /// first frame wakes the loop). `depth` bounds that chain
+    /// (WM_TRANSIENT_FOR loops).
+    ///
+    /// An existing blank is committed again only for a configure waiting
+    /// for its ack (mutter resized the frozen window), or a new attach size
+    /// or S (the X resize that answered it, a new S, the client's own resize:
+    /// on R the frozen window takes them at once, window-x11.c:2957-2981);
+    /// `at` and `shown` stay the first commit's.
+    pub(super) fn commit_blank(&mut self, p: Window, child: Option<Window>, depth: usize) -> bool {
+        if depth > self.windows.len() {
+            return false;
+        }
+        let now = (self.commit_clock)();
+        let scale = self.scale();
+        let Some(s) = self.windows.get(&p) else {
+            return false;
+        };
+        let had = s.blank.is_some();
+        if !(matches!(s.role, Role::Toplevel(_))
+            && s.configured
+            && s.frames == 0
+            && s.frame_sync.frozen()
+            && !s.first_size
+            && s.first_axes.is_none()
+            && !s.ack.held()
+            && !s.iconic
+            && !s.suspended
+            && s.present.is_none())
+        {
+            return had;
+        }
+        // its own parent first: one with no frame and no blank on screen has
+        // no frame rect for mutter to centre `p` on
+        if let Some(q) = s.parent.filter(|q| *q != p)
+            && let Some(qs) = self.windows.get(&q)
+            && f4_waits(qs, now)
+        {
+            if qs.frame_sync.frozen() {
+                self.commit_blank(q, Some(p), depth + 1);
+            }
+            return had;
+        }
+        let (size, geometry) = attach_size(s, scale);
+        if let Some(b) = s.blank.as_ref()
+            && !s.ack.pending()
+            && b.sent == (size, geometry, scale)
+        {
+            return true;
+        }
+        // the shared 1x1 buffer, which the viewport scales to `size`; without
+        // one, a zero-filled buffer of the first frame's size, kept until
+        // the size changes
+        let old_own = s.blank.as_ref().and_then(|b| b.own.clone());
+        let (buffer, own, replaced) = if s.viewport.is_some() {
+            match self.shared_blank_buffer() {
+                Ok(b) => (b, None, old_own),
+                Err(e) => {
+                    crate::warning!(
+                        "-showwindows: can't make the invisible first commit's buffer: {e}"
+                    );
+                    return had;
+                }
+            }
+        } else {
+            match old_own {
+                Some((b, pool)) if b.data::<BlankBuffer>().is_some_and(|d| d.0 == size) => {
+                    (b.clone(), Some((b, pool)), None)
+                }
+                old => match self.own_blank_buffer(size) {
+                    Ok((b, pool)) => (b.clone(), Some((b, pool)), old),
+                    Err(e) => {
+                        crate::warning!(
+                            "-showwindows: can't make {p:#x}'s invisible first commit: {e}"
+                        );
+                        return had;
+                    }
+                },
+            }
+        };
+        let bsize = buffer.data::<BlankBuffer>().map_or((1, 1), |d| d.0);
+        let compositor = self.compositor.clone().expect("checked at start");
+        let Some(s) = self.windows.get_mut(&p) else {
+            return had;
+        };
+        // The header and shadow staged for its first commit (`paint_chrome`
+        // after show(), v_firstframe A4) come off: this parent commit would
+        // apply them, a header and shadow around an invisible window, which
+        // R never shows. (Mutter releases the staged buffers this replaces,
+        // meta_wayland_surface_state_merge_into; the first frame stages
+        // them again, the chrome being dirty.)
+        if let Some(c) = s.chrome.as_mut()
+            && c.shown
+        {
+            c.surface.attach(None, 0, 0);
+            c.surface.commit();
+            c.shadow_surface.attach(None, 0, 0);
+            c.shadow_surface.commit();
+            c.shown = false;
+        }
+        if let Some(c) = s.chrome.as_mut() {
+            c.dirty = true;
+            c.shadow_dirty = true;
+        }
+        // No input: on R the frozen frame's buffer is the 29x69 one Xwayland
+        // committed before mutter froze it (measured: a click on the
+        // invisible parent, title band or client area, reaches nothing and
+        // leaves the dialog focused). The first frame's region comes back by
+        // itself (`input_for` is None: `follow_input_region`).
+        let region = compositor.create_region(&self.qh, ());
+        s.surface.set_input_region(Some(&region));
+        region.destroy();
+        s.input_for = None;
+        let parent = Parent {
+            surface: &s.surface,
+            xdg: &s.xdg_surface,
+            viewport: s.viewport.as_ref(),
+            role: &s.role,
+        };
+        attach_parent(&parent, &mut s.window_geometry, &buffer, size, geometry);
+        s.surface.damage_buffer(0, 0, bsize.0, bsize.1);
+        let answers = s.ack.take();
+        if let Some(serial) = answers {
+            s.xdg_surface.ack_configure(serial);
+        }
+        s.surface.frame(&self.qh, BlankShown(p));
+        // fenced as a content commit (try_paint's tail): a new S or window
+        // geometry, or an answered configure (livescale.rs)
+        if let Some(fence) = s
+            .scales
+            .commit(scale, (geometry.2, geometry.3), answers.is_some())
+        {
+            let showing = s.scales.generation();
+            self.wl_display.sync(
+                &self.qh,
+                Fence {
+                    window: p,
+                    showing,
+                    fence,
+                },
+            );
+        }
+        s.surface.commit();
+        let (at, shown) = s.blank.as_ref().map_or((now, false), |b| (b.at, b.shown));
+        s.blank = Some(Blank {
+            at,
+            shown,
+            sent: (size, geometry, scale),
+            own,
+        });
+        if let Some((b, pool)) = replaced {
+            b.destroy();
+            pool.destroy();
+        }
+        if had {
+            crate::vlog!(
+                "-showwindows: {p:#x}'s invisible first commit again ({}x{} logical, geometry {geometry:?}, S = {scale}, ack {answers:?})",
+                size.0,
+                size.1
+            );
+        } else {
+            let child = child.map_or_else(String::new, |c| format!(" {c:#x}"));
+            crate::log!(
+                "-showwindows: {p:#x} is frozen by its sync counter before its first frame: placed on the desktop with an invisible first commit for its transient{child}, as mutter places, stacks and focuses it at map"
+            );
+        }
+        true
+    }
+
     /// The header subsurface of a framed window: above the content, at the
     /// visible frame's origin `(left margin, top margin)` — exactly as wide
     /// as the content, like a native Adwaita header (the margins around it
@@ -1217,7 +1526,15 @@ impl State {
         // go out ahead of the old content (the content's frame throttle may
         // hold that commit for a frame). A suspended window commits nothing:
         // its chrome waits for the release (`try_paint` stages it then).
-        if self.windows.get(&w).is_none_or(|s| s.dirty || s.suspended) {
+        // Nor before its first frame, which stages the chrome: a frameless
+        // window is dirty anyway, but one whose first copy failed after
+        // `dirty` was cleared must not get a header around its invisible
+        // first commit (v_frozendialog), R showing nothing of it there
+        if self
+            .windows
+            .get(&w)
+            .is_none_or(|s| s.dirty || s.suspended || s.frames == 0)
+        {
             return;
         }
         if self.paint_chrome(w)
@@ -1445,8 +1762,18 @@ impl State {
         }
         // its sync counter freezes it (`framesync`): an odd extended value
         // (a frame being drawn, with no time limit) or a request not answered
-        // yet (bounded at 1 s)
+        // yet (bounded at 1 s). One frozen before its first frame whose
+        // invisible first commit placed it (v_frozendialog) commits that
+        // again when what it shows changed: a configure to ack, a resize of
+        // X, a new S (`commit_blank` decides)
         if self.windows.get(&w).is_some_and(|s| s.frame_sync.frozen()) {
+            if self
+                .windows
+                .get(&w)
+                .is_some_and(|s| s.frames == 0 && s.blank.is_some())
+            {
+                self.commit_blank(w, None, 0);
+            }
             return Ok(());
         }
         // a resize or a frame change: the input region follows the surface
@@ -1457,13 +1784,24 @@ impl State {
         let feedback = self.presentation.clone();
         let feedback_stats = self.present_stats;
         // a transient child's first frame waits for its parent's, so the
-        // compositor can place it on the parent (review F4)
+        // compositor can place it on the parent (review F4). A parent frozen
+        // by its sync counter before its first frame gets an invisible first
+        // commit (v_frozendialog), as mutter places an X window at map
+        // whether or not it drew; the child goes once that is on screen
+        // (its frame callback, or the 50 ms bound: `f4_waits`)
+        let f4_now = (self.commit_clock)();
         if let Some(s) = self.windows.get(&w)
             && s.frames == 0
             && let Some(p) = s.parent
-            && self.windows.get(&p).is_some_and(|p| p.frames == 0)
+            && let Some(ps) = self.windows.get(&p)
+            && ps.frames == 0
         {
-            return Ok(());
+            if ps.frame_sync.frozen() && ps.blank.is_none() {
+                self.commit_blank(p, Some(w), 0);
+            }
+            if self.windows.get(&p).is_some_and(|ps| f4_waits(ps, f4_now)) {
+                return Ok(());
+            }
         }
         // a first frame that waits for the size the first configure gave the
         // X window (`Shown::first_size`): within the turn that resized X
@@ -1831,6 +2169,9 @@ impl State {
         };
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let s = self.windows.get_mut(&w).expect("checked");
+        // the surface size and window geometry this frame attaches (an
+        // invisible first commit attached the same, `commit_blank`)
+        let (size, geometry) = attach_size(s, scale as u32);
         let b = s.buffers.as_mut().expect("checked");
         s.dirty = false;
         let (cw, ch) = (s.width, s.height);
@@ -2377,14 +2718,6 @@ impl State {
             // other branch shows the content).
             // The protocol geometry is logical (X / S), the viewport's
             // destination.
-            let (sw, sh) = fx.surface_size((cw, ch));
-            let size = surface_logical(
-                s.viewport.is_some(),
-                i32::from(sw),
-                i32::from(sh),
-                scale as u32,
-            );
-            let geometry = frame_geometry(s.frame, (cw, ch), s.viewport.is_some(), scale as u32);
             let parent = Parent {
                 surface: &s.surface,
                 xdg: &s.xdg_surface,
@@ -2421,11 +2754,15 @@ impl State {
             // window: that one keeps its viewport in its role (`rescale` sets
             // the destination), so `size` here is its buffer and serves no
             // geometry: it declares none (`declares_geometry`)
-            let size = surface_logical(
-                s.viewport.is_some(),
-                i32::from(b.width),
-                i32::from(b.height),
-                scale as u32,
+            debug_assert_eq!(
+                size,
+                surface_logical(
+                    s.viewport.is_some(),
+                    i32::from(b.width),
+                    i32::from(b.height),
+                    scale as u32
+                ),
+                "the buffer try_paint attaches is the one attach_size describes"
             );
             let padded = b.width != cw || b.height != ch;
             if padded {
@@ -2515,7 +2852,7 @@ impl State {
                 &mut s.window_geometry,
                 &b.buffers[i],
                 size,
-                (0, 0, size.0, size.1),
+                geometry,
             );
             if (padded && full) || b.whole_damage {
                 s.surface
@@ -2668,6 +3005,17 @@ impl State {
         }
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
+        // the real first frame replaces the invisible one (v_frozendialog):
+        // its own buffer goes, the input region comes back by itself
+        // (follow_input_region) and the chrome the blank took off is staged
+        // again (it is dirty) with this commit
+        if let Some(b) = s.blank.take() {
+            if let Some((buffer, pool)) = b.own {
+                buffer.destroy();
+                pool.destroy();
+            }
+            crate::vlog!("-showwindows: first frame of {w:#x} replaces its invisible first commit");
+        }
         self.paint_stats.paint_ns += paint_started.elapsed().as_nanos() as u64;
         if self.paint_stats_on && self.paint_stats.frames.is_multiple_of(120) {
             let p = self.paint_stats;

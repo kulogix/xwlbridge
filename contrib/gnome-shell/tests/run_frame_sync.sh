@@ -21,6 +21,12 @@
 #   - an extended counter odd at map and even 400 ms later: the first-frame signal's time after the map;
 #   - a dialog (another client's, WM_TRANSIENT_FOR, no counter) of an extended window, 150 ms after the parent's map
 #     (`evendlg`): the dialog's first frame after its map;
+#   - v_frozendialog: the same dialog of a window odd at map and even 2000 ms later (`odddlg`): when and where the
+#     dialog is shown during the freeze (its offset from centred on the parent), the final focus, and a screenshot
+#     during the freeze (the parent paints 3366cc, the dialog cc6633) and after it; the same with a modal dialog
+#     (_NET_WM_STATE_MODAL, attached: `oddmodal`, and its control without the odd counter, `evenmodal`: the
+#     dialog's place relative to its parent); and clicks on the frozen parent's client area and title band and a key
+#     during the freeze, and the same client-area click after the even write (`oddclick`: which X window gets them);
 #   - a drag whose requests are never answered: when the next resize comes after the first request, the requests
 #     until a counter write 1300 ms after it, and the first request after that write;
 #   - with python3-gi's Gtk 3.0: a GTK 3 window's counter values (an alarm on each of its counters) around its map
@@ -28,7 +34,9 @@
 # B's -verbose log is checked as well: no content commit of a sync window ("committed a sync frame") between one of
 # its requests and its answer, except at the 1 s timeout; the run exits non-zero on such a commit. TARGETS="R" runs R
 # alone (no bridge needed: give any path as $1), TARGETS="B" the bridge alone; ONLY=case,... runs those cases;
-# SCALE=2 runs the desktop at 2x on a 2560x1440 monitor (set before the bridge starts, so B's S is 2). Run it
+# SCALE=2 runs the desktop at 2x on a 2560x1440 monitor (set before the bridge starts, so B's S is 2); KBD=1 puts a
+# keyboard (and pointer) on the desktop's seat before any probe maps (ct_input.py --serve: otherwise the seat has
+# none until the first ct_input.py gesture, so no window gets the keyboard at its map). Run it
 # in a container or VM with gnome-shell, the engine, python3-xlib and libei, never inside your own desktop session (it
 # refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
@@ -57,8 +65,10 @@ EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 echo '{"uuid": "probe@test", "name": "probe", "description": "frame-sync probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
 cat >"$EX/probe@test/extension.js" <<J
+import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
+import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 export default class Probe extends Extension {
@@ -69,8 +79,16 @@ export default class Probe extends Extension {
             const mw = actor.meta_window;
             if (!mw || actor._probe) return;
             actor._probe = true;
-            actor.connect('first-frame', () => this._log.push({t: GLib.get_monotonic_time(), ev: 'first-frame',
-                title: mw.get_title(), x11: x11(mw)}));
+            const all = () => global.get_window_actors().map(a => a.meta_window).map(w => {
+                const r = w.get_frame_rect(); const p = w.get_transient_for();
+                return {title: w.get_title(), x11: x11(w), mapped: w.mapped, frame: [r.x, r.y, r.width, r.height],
+                    parent: p ? p.get_title() : null, focus: global.display.focus_window === w};
+            });
+            actor.connect('first-frame', () => { const r = mw.get_frame_rect(); this._log.push({t: GLib.get_monotonic_time(), ev: 'first-frame',
+                title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], all: all()}); });
+            mw.connect('shown', () => { const r = mw.get_frame_rect(); this._log.push({t: GLib.get_monotonic_time(), ev: 'shown',
+                title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], all: all()}); });
+            this._log.push({t: GLib.get_monotonic_time(), ev: 'actor', title: mw.get_title(), x11: x11(mw)});
             mw.connect('size-changed', () => { const r = mw.get_frame_rect();
                 this._log.push({t: GLib.get_monotonic_time(), ev: 'size', title: mw.get_title(), x11: x11(mw),
                     w: r.width, h: r.height}); });
@@ -87,6 +105,16 @@ export default class Probe extends Extension {
                 const r = w.get_frame_rect();
                 return {title: w.get_title(), x11: x11(w), frame: [r.x, r.y, r.width, r.height]};
             });
+            // v_frozendialog: each window's (mapped, actor visible, opacity, focus, frame) as it changes
+            this._seen = this._seen || new Map();
+            global.get_window_actors().forEach(a => { const w = a.meta_window; if (!w) return;
+                const r = w.get_frame_rect();
+                const st = JSON.stringify([w.mapped, a.visible, a.opacity, global.display.focus_window === w,
+                    [r.x, r.y, r.width, r.height], w.get_transient_for() ? w.get_transient_for().get_title() : null,
+                    a.get_children().map(c => [c.constructor.name, Math.round(c.x), Math.round(c.y), Math.round(c.width), Math.round(c.height), c.reactive])]);
+                if (this._seen.get(a) !== st) { this._seen.set(a, st);
+                    this._log.push({t: GLib.get_monotonic_time(), ev: 'state', title: w.get_title(), x11: x11(w),
+                        state: JSON.parse(st)}); } });
             GLib.file_set_contents('$OUT/desk.json', JSON.stringify({windows: wins, log: this._log}));
             try {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
@@ -98,6 +126,15 @@ export default class Probe extends Extension {
                     if (w && verb === 'max') w.maximize();
                     if (w && verb === 'unmax') w.unmaximize();
                     if (w && verb === 'raise') w.activate(global.get_current_time());
+                    if (verb === 'shot') {  // v_frozendialog: the whole stage, FILE.done when written
+                        const stream = Gio.File.new_for_path(title).replace(null, false, Gio.FileCreateFlags.NONE, null);
+                        this._log.push({t: GLib.get_monotonic_time(), ev: 'shot', title: title, x11: false});
+                        new Shell.Screenshot().screenshot_area(0, 0, 1280, 720, stream, (o, res) => {
+                            try { o.screenshot_area_finish(res); } catch (err) { log('probe: shot ' + err); }
+                            stream.close(null);
+                            GLib.file_set_contents(title + '.done', '');
+                        });
+                    }
                 }
             } catch (e) {}
             return GLib.SOURCE_CONTINUE;
@@ -148,9 +185,15 @@ if [[ " $TARGETS " == *" B "* ]]; then
   for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
 fi
 for i in $(seq 100); do [ -s "$OUT/desk.json" ] && break; sleep 0.1; done; sleep 1
+if [ -n "${KBD:-}" ]; then
+  mkfifo "$OUT/kbd.fifo"; python3 "$HERE/ct_input.py" --serve <"$OUT/kbd.fifo" >"$OUT/kbd.log" 2>&1 & PIDS="$PIDS $!"
+  exec 7>"$OUT/kbd.fifo"; sleep 2
+fi
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; scale $SCALE"
 [[ " $TARGETS " == *" R "* ]] && [ -z "$RX" ] && { echo "run_frame_sync.sh: GNOME's own Xwayland did not appear" >&2; exit 2; }
 REPORT="python3 $HERE/frame_sync_report.py"
+# shot FILE: the stage as the probe extension sees it, saved as FILE (waits up to 5 s for it)
+shot() { rm -f "$1" "$1.done"; echo "shot $1 x" >"$OUT/cmd"; for i in $(seq 100); do [ -e "$1.done" ] && break; sleep 0.05; done; }
 picked() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
 # xenv T: the environment of target T's X clients
 xenv() { if [ "$1" = R ]; then echo "-u WAYLAND_DISPLAY DISPLAY=$RX XAUTHORITY=$RA"; else echo "-u WAYLAND_DISPLAY -u XAUTHORITY DISPLAY=:20"; fi; }
@@ -231,11 +274,50 @@ for T in $TARGETS; do
     probe "$T" odd extended --odd-at-map --even-after 400 --run-ms 6000; sleep 1.5
     finish "odd-$T"; summary "$T" odd odd
   fi
+  for c in "odddlg" "oddmodal --dialog-modal"; do
+    read -r name args <<<"$c"; picked "$name" || continue
+    # v_frozendialog: an extended counter odd at map, even 2000 ms later, and a dialog of it (another X client,
+    # WM_TRANSIENT_FOR; oddmodal: _NET_WM_STATE_MODAL too) mapped 150 ms after the map: when and where the dialog is
+    # shown, and a screenshot during the freeze and after it (the parent paints 3366cc, the dialog cc6633)
+    title=$name-$T; rm -f "$OUT/done.$title" "$OUT/$title.json"
+    env $(xenv "$T") python3 "$HERE/sync_probe.py" "$title" extended "$OUT/$title.json" "$OUT/done.$title" \
+      --odd-at-map --even-after 2000 --dialog-at 150 --fill-rgb 3366cc $args --run-ms 6000 >"$OUT/$title.log" 2>&1 & PROBE=$!
+    sleep 1.2; shot "$OUT/$title-freeze.png"; sleep 1.6; shot "$OUT/$title-thawed.png"; sleep 0.3
+    finish "$title"; summary "$T" "$name" dlg
+  done
+  if picked oddclick; then
+    # v_frozendialog review: the odddlg setup (even at 3000 ms); 1.2 s after the start a click inside the
+    # invisible parent's client area outside the dialog (460,500), then one on its title band (600,226),
+    # then a key: which X window gets them while the parent is frozen
+    title=oddclick-$T; rm -f "$OUT/done.$title" "$OUT/$title.json"
+    env $(xenv "$T") python3 "$HERE/sync_probe.py" "$title" extended "$OUT/$title.json" "$OUT/done.$title" \
+      --odd-at-map --even-after 3000 --dialog-at 150 --fill-rgb 3366cc --log-input --run-ms 9000 >"$OUT/$title.log" 2>&1 & PROBE=$!
+    sleep 1.2; shot "$OUT/$title-before.png"
+    python3 "$HERE/ct_input.py" mark warm move 100 650 sleep 150 move 110 655 sleep 150 \
+      mark move1 move 460 500 sleep 120 mark click1 click 1 sleep 250 \
+      mark move2 move 600 226 sleep 120 mark click2 click 1 sleep 250 mark key key a sleep 100 >>"$OUT/input-$title.log" 2>&1
+    sleep 0.2; shot "$OUT/$title-after.png"
+    # the control: after the even write (3000 ms after the map) the same client-area click must reach the parent
+    # (--run-ms 9000: the review ran 6000 and R's control came after the windows were gone)
+    sleep 1.3; python3 "$HERE/ct_input.py" mark warm2 move 100 650 sleep 150 move 110 655 sleep 150 \
+      mark move3 move 460 500 sleep 120 mark click3 click 1 sleep 250 >>"$OUT/input-$title.log" 2>&1
+    sleep 1.0
+    finish "$title"; summary "$T" oddclick dlgclick
+  fi
   if picked evendlg; then
     # a dialog of a normal parent: an extended window shown at once and, 150 ms after its map, a dialog of it
     # (another X client, WM_TRANSIENT_FOR, no counter): the dialog's first frame (v_frozendialog's control)
     probe "$T" evendlg extended --dialog-at 150 --fill-rgb 3366cc --run-ms 4000; sleep 1.7
     finish "evendlg-$T"; summary "$T" evendlg map
+  fi
+  if picked evenmodal; then
+    # oddmodal's control: the modal dialog of a parent shown at once (an attached dialog is centred on both axes
+    # of its parent, constraints.c:1248-1293, not by place.c's third)
+    title=evenmodal-$T; rm -f "$OUT/done.$title" "$OUT/$title.json"
+    env $(xenv "$T") python3 "$HERE/sync_probe.py" "$title" extended "$OUT/$title.json" "$OUT/done.$title" \
+      --dialog-at 150 --fill-rgb 3366cc --dialog-modal --run-ms 4000 >"$OUT/$title.log" 2>&1 & PROBE=$!
+    sleep 1.2; shot "$OUT/$title-shown.png"; sleep 0.5
+    finish "$title"; summary "$T" evenmodal dlg
   fi
   if picked never; then
     probe "$T" never extended --never-answer --write-after 1300 --run-ms 9000; sleep 0.5

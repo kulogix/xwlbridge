@@ -218,6 +218,8 @@ pub(super) struct Books {
     pub batch: u64,
     /// Every `xdg_surface.ack_configure`: (xdg_surface, serial, batch).
     pub acks: Vec<(u32, u32, u64)>,
+    /// Every `xdg_surface.configure` sent: (xdg_surface, serial).
+    pub configures: Vec<(u32, u32)>,
     /// Every object destroyed, in protocol order.
     pub destroys: Vec<u32>,
     /// Every popup made, with its positioner state (see [`PopupSpec`]).
@@ -246,6 +248,9 @@ pub(super) struct Books {
     /// Announce `wp_presentation` (set before the registry is asked:
     /// [`Bed::with_presentation`]).
     pub presentation: bool,
+    /// Leave `wp_viewporter` out of the registry (set before it is asked:
+    /// [`Bed::without_viewporter`]; mutter always has it).
+    pub no_viewporter: bool,
     /// `wp_presentation.feedback` objects not committed yet: (feedback, surface).
     pending_feedback: Vec<(u32, u32)>,
     /// Committed feedback objects waiting for [`FakeMutter::present`]: (feedback, surface).
@@ -305,7 +310,9 @@ pub(super) struct Books {
     pub confined: HashSet<u32>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
-    /// Every live wl_shm_pool's current size in bytes.
+    /// Every wl_shm_pool's current size in bytes. A destroyed pool keeps
+    /// its entry: its memory lives on while buffers made from it do
+    /// (wl_shm_pool.destroy), and they are checked against it.
     pub pool_sizes: HashMap<u32, usize>,
     /// Every `zwp_pointer_constraints_v1.lock_pointer`: (surface, pointer, lifetime).
     pub lock_pointers: Vec<(u32, u32, u32)>,
@@ -543,6 +550,7 @@ impl Books {
         }
         out.extend(message(id, 0, &args));
         self.serial += 1;
+        self.configures.push((xdg, self.serial));
         out.extend(message(xdg, 0, &self.serial.to_ne_bytes()));
     }
 
@@ -648,6 +656,7 @@ impl Books {
                         if (*interface == "gtk_shell1" && !mutter)
                             || (*interface == "xdg_activation_v1" && !activation)
                             || (*interface == "wp_presentation" && !self.presentation)
+                            || (*interface == "wp_viewporter" && self.no_viewporter)
                         {
                             continue;
                         }
@@ -894,7 +903,6 @@ impl Books {
                     self.buffer_pools.insert(arg(0), (id, arg(1) as i32, len));
                 }
                 (_, Some(Kind::ShmPool), 1) => {
-                    self.pool_sizes.remove(&id);
                     self.destroyed(id, &mut out);
                 }
                 // wl_shm_pool.resize(size)
@@ -1725,7 +1733,9 @@ impl FakeMutter {
         let serial = {
             let mut books = self.books();
             books.serial += 1;
-            books.serial
+            let serial = books.serial;
+            books.configures.push((xdg, serial));
+            serial
         };
         self.send_event(xdg, 0, &serial.to_ne_bytes());
     }
@@ -1947,13 +1957,21 @@ impl Bed {
             manager_first,
             wm_base_version,
             false,
+            true,
         )
     }
 
     /// [`Bed::new`] with the compositor's `wp_presentation` (mutter's), whose
     /// feedback the test answers with [`FakeMutter::present`].
     pub(super) fn with_presentation(mutter: bool) -> Option<Bed> {
-        Self::build(mutter, [], true, false, 6, true)
+        Self::build(mutter, [], true, false, 6, true, true)
+    }
+
+    /// [`Bed::new`] with a compositor that has no `wp_viewporter`: the
+    /// bridge's surfaces then have no viewport (their buffers are the
+    /// surface, buffer scale 1).
+    pub(super) fn without_viewporter() -> Option<Bed> {
+        Self::build(true, [], true, false, 6, false, false)
     }
 
     fn build(
@@ -1963,6 +1981,7 @@ impl Bed {
         manager_first: bool,
         wm_base_version: u32,
         presentation: bool,
+        viewporter: bool,
     ) -> Option<Bed> {
         let xvfb = crate::xvfb::tests::TestXvfb::start()?;
         let x = xvfb.connect();
@@ -1971,6 +1990,7 @@ impl Bed {
         let (fake, sock) =
             FakeMutter::start_with(mutter, waiting, activation, manager_first, wm_base_version);
         fake.books().presentation = presentation;
+        fake.books().no_viewporter = !viewporter;
         let wl = WlConnection::from_socket(sock).unwrap();
         let mut queue = wl.new_event_queue::<State>();
         let qh = queue.handle();
@@ -7837,16 +7857,75 @@ pub(super) mod tests {
     #[test]
     fn a_dialog_of_an_odd_counter_window_does_not_spin_the_main_loop() {
         // B1's other face: a transient child's first frame waits for its
-        // parent's (try_paint returns before CommitHold::blocked, review F4),
-        // and a parent frozen by its odd counter has none for as long as it
-        // stays odd, so the child's expired 250 ms hold cannot end either
+        // parent's (try_paint returns before CommitHold::blocked, review F4).
+        // A parent frozen by its odd counter has none for as long as it stays
+        // odd; it is placed with an invisible first commit (v_frozendialog),
+        // which lets the child through, so the child's own 250 ms first-frame
+        // hold is the poll's deadline again (exactly: the parent's odd-freeze
+        // log at 1 s is in the minimum too) and a child that never draws
+        // gets its first frame at that bound, while the parent is odd
         let mut bed = bed!(true, []);
         use_fake_clock(&mut bed);
         let (p, c) = unmapped_sync_window(&bed, false, true, 1);
         bed.client.map_window(p).unwrap();
         redirect(&bed, p);
         bed.settle();
-        let w = unmapped_window(&bed, (60, 60, 120, 80));
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].parent, Some(p), "the dialog's parent");
+        assert!(!bed.state.windows[&w].frame_sync.frozen(), "no counter");
+        assert_eq!(
+            blanks_of(&bed, p).len(),
+            1,
+            "the parent is placed invisibly"
+        );
+        let now = (bed.state.commit_clock)();
+        let left = bed.state.windows[&w]
+            .commit_hold
+            .remaining(now)
+            .expect("the dialog's first-frame hold");
+        let timeout = bed.state.commit_timeout_ms();
+        assert!(
+            timeout
+                .is_some_and(|t| t <= 250 && (i64::from(t) - left.as_millis() as i64).abs() <= 1),
+            "the dialog's own hold is the poll's deadline: {timeout:?} vs {left:?}"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(
+            turns < 100,
+            "a dialog of an odd-frozen window spun the loop {turns} times over a second"
+        );
+        assert_eq!(
+            content_count(&bed, w),
+            1,
+            "the dialog's first frame at its own hold's bound, while its parent is odd"
+        );
+        assert_eq!(bed.state.windows[&p].frames, 0, "the parent is still odd");
+        // the parent's even write: its first frame replaces the blank
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert_eq!(content_count(&bed, p), 2, "the blank and the first frame");
+        assert_eq!(content_count(&bed, w), 1, "the dialog's one frame");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "the holds are over");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_frozendialog: an extended sync window of the client, odd at map
+    /// (frozen), mapped, redirected and settled: (window, its counter).
+    fn frozen_at_map(bed: &mut Bed) -> (Window, u32) {
+        let (p, c) = unmapped_sync_window(bed, false, true, 1);
+        bed.client.map_window(p).unwrap();
+        redirect(bed, p);
+        bed.settle();
+        assert!(bed.state.windows[&p].frame_sync.frozen(), "odd at map");
+        assert_eq!(content_count(bed, p), 0, "nothing at map");
+        (p, c)
+    }
+
+    /// A window of the client with WM_TRANSIENT_FOR `p` (no counter) that
+    /// has not drawn, mapped and redirected, not settled.
+    fn map_transient_of(bed: &mut Bed, p: Window, rect: (i16, i16, u16, u16)) -> Window {
+        let w = unmapped_window(bed, rect);
         bed.client
             .change_property32(
                 PropMode::REPLACE,
@@ -7856,31 +7935,899 @@ pub(super) mod tests {
                 &[p],
             )
             .unwrap();
+        // as `undrawn_window`: the redirect after the bridge's DAMAGE, so the
+        // map is no draw (its first frame waits for one, `draw_all`)
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        redirect(bed, w);
         bed.client.map_window(w).unwrap();
-        redirect(&bed, w);
+        w
+    }
+
+    /// The client draws all of `w` (one damage).
+    fn draw_all(bed: &Bed, w: Window) {
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        let gc = bed.client.generate_id().unwrap();
+        bed.client
+            .create_gc(gc, w, &CreateGCAux::new().foreground(0xcc6633))
+            .unwrap();
+        fill_rects(bed, w, gc, &[(0, 0, g.width, g.height)]);
+    }
+
+    /// `w`'s invisible first commits (the shared 1x1 buffer), in order.
+    fn blanks_of(bed: &Bed, w: Window) -> Vec<Commit> {
+        content_commits(bed, w, 0)
+            .into_iter()
+            .filter(|c| c.buffer == Some((1, 1)))
+            .collect()
+    }
+
+    /// The batches before `batch` that left `surface` (a synchronized
+    /// subsurface) with a buffer, by their last commit of it: mutter merges
+    /// the commits cached before a parent commit into one state (a later
+    /// attach replaces an earlier buffer, meta_wayland_surface_state_merge_into),
+    /// so a batch shows the last of them.
+    fn chrome_shown_before(books: &Books, surface: u32, batch: u64) -> Vec<Commit> {
+        let mut last = std::collections::BTreeMap::new();
+        for c in books
+            .commits
+            .iter()
+            .filter(|c| c.surface == surface && c.batch < batch)
+        {
+            last.insert(c.batch, c);
+        }
+        last.into_values()
+            .filter(|c| c.buffer_id.is_some())
+            .cloned()
+            .collect()
+    }
+
+    /// A framed window's header and shadow surface numbers.
+    fn chrome_surfaces(bed: &Bed, w: Window) -> (u32, u32) {
+        let c = bed.state.windows[&w].chrome.as_ref().expect("its chrome");
+        (
+            c.surface.id().protocol_id(),
+            c.shadow_surface.id().protocol_id(),
+        )
+    }
+
+    #[test]
+    fn a_dialog_of_an_odd_counter_window_places_the_parent_invisibly_and_shows_before_the_even_write()
+     {
+        // v_frozendialog: R (mutter 50.1) places, shows and focuses an X
+        // window at map whether or not it drew (window.c:1855-1871,
+        // 2423-2472, 2580-2592), so a dialog of a window an odd counter
+        // freezes is centred on it and shown during the freeze. The bridge
+        // places the frozen parent with an invisible first commit: the shared
+        // 1x1 transparent buffer scaled to its first frame's surface, that
+        // frame's window geometry, no input (R's frozen frame takes no
+        // click), no opaque region, no chrome, the pending configure's ack,
+        // and no frame (no FRAME_DRAWN). The dialog's first frame follows it;
+        // the even write's first frame replaces it in place.
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (p, c) = frozen_at_map(&mut bed);
+        assert!(bed.state.windows[&p].frame.is_framed(), "a framed parent");
+        assert!(
+            bed.state.windows[&p].ack.pending(),
+            "its configure waits for an ack"
+        );
+        let xdg = bed.state.windows[&p].xdg_surface.id().protocol_id();
+        let configured = bed
+            .mutter
+            .books()
+            .configures
+            .iter()
+            .rev()
+            .find(|(x, _)| *x == xdg)
+            .map(|(_, serial)| *serial);
+        let (header, shadow) = chrome_surfaces(&bed, p);
+        let ps = bed.state.windows[&p].surface.id().protocol_id();
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
         bed.settle();
-        assert_eq!(bed.state.windows[&w].parent, Some(p), "the dialog's parent");
-        assert!(!bed.state.windows[&w].frame_sync.frozen(), "no counter");
-        advance(300);
+        let ws = bed.state.windows[&w].surface.id().protocol_id();
+        let blank = {
+            let b = blanks_of(&bed, p);
+            assert_eq!(b.len(), 1, "one invisible first commit");
+            assert_eq!(content_count(&bed, p), 1, "and nothing else: {b:?}");
+            b[0].clone()
+        };
+        assert_eq!(blank.input, Some(Vec::new()), "no input");
+        assert_eq!(blank.opaque, None, "no opaque region");
+        assert!(
+            blank.acked.is_some() && blank.acked == configured,
+            "it acks the pending configure: {:?} vs {configured:?}",
+            blank.acked
+        );
+        assert!(!bed.state.windows[&p].ack.pending(), "acked");
+        {
+            let books = bed.mutter.books();
+            let at = books
+                .commits
+                .iter()
+                .position(|x| x.surface == ps && x.buffer == Some((1, 1)))
+                .unwrap();
+            // (what the blank's batch left on them: mutter merges what was
+            // cached before it, `chrome_shown_before`)
+            let chrome: Vec<_> = [header, shadow]
+                .into_iter()
+                .flat_map(|c| chrome_shown_before(&books, c, blank.batch + 1))
+                .filter(|x| x.batch == blank.batch)
+                .collect();
+            assert!(chrome.is_empty(), "no header or shadow with it: {chrome:?}");
+            let first = books
+                .commits
+                .iter()
+                .position(|x| x.surface == ws && x.attached)
+                .expect("the dialog's first frame");
+            assert!(
+                at < first,
+                "the parent is placed before the dialog shows ({at} > {first})"
+            );
+        }
+        assert_eq!(
+            content_count(&bed, w),
+            1,
+            "the dialog is shown while its parent is odd"
+        );
+        assert_eq!(bed.state.windows[&p].frames, 0, "the blank is no frame");
+        assert!(
+            frame_msgs(&bed, &client_events(&bed, p), false).is_empty(),
+            "no frame message for the parent"
+        );
+        // the even write: the parent's first frame, where the blank was
+        set_counter(&bed, c, 2);
         bed.settle();
-        assert_eq!(bed.state.windows[&w].frames, 0, "behind its parent");
+        let after = content_commits(&bed, p, 0);
+        assert_eq!(after.len(), 2, "the blank and the first frame: {after:?}");
+        let first = &after[1];
+        assert_ne!(first.buffer, Some((1, 1)), "the first frame's own buffer");
+        assert_eq!(
+            first.destination, blank.destination,
+            "the same surface size"
+        );
+        assert_eq!(first.geometry, blank.geometry, "the same window geometry");
+        assert!(
+            first.input.as_ref().is_some_and(|r| !r.is_empty()),
+            "its input region is back: {:?}",
+            first.input
+        );
+        let books = bed.mutter.books();
+        assert!(
+            books
+                .commits
+                .iter()
+                .any(|x| x.surface == header && x.batch == first.batch && x.buffer_id.is_some()),
+            "the header comes with the first frame"
+        );
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_staged_chrome_is_taken_off_by_its_invisible_commit() {
+        // v_frozendialog x v_firstframe A4: a framed window's header and
+        // shadow are painted right after its initial commit, staged on their
+        // synchronized subsurfaces before any buffer. The invisible first
+        // commit is a parent commit and would apply them: a header and
+        // shadow around an invisible window, which R never shows. It
+        // detaches both first; the first frame stages them again.
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (p, c) = frozen_at_map(&mut bed);
+        // what A4 does after the initial commit (a no-op if that ran it)
+        bed.state.paint_chrome(p);
+        assert!(
+            bed.state.windows[&p].chrome.as_ref().unwrap().shown,
+            "the header is staged"
+        );
+        let (header, shadow) = chrome_surfaces(&bed, p);
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        let blank = blanks_of(&bed, p);
+        assert_eq!(blank.len(), 1, "the blank");
+        assert_eq!(content_count(&bed, w), 1, "the dialog");
+        {
+            let books = bed.mutter.books();
+            for surface in [header, shadow] {
+                let applied: Vec<_> = books
+                    .commits
+                    .iter()
+                    .filter(|x| x.surface == surface && x.batch == blank[0].batch)
+                    .collect();
+                assert!(
+                    applied
+                        .last()
+                        .is_some_and(|x| x.attached && x.buffer_id.is_none()),
+                    "the blank's batch detaches {surface}: {applied:?}"
+                );
+            }
+        }
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let after = content_commits(&bed, p, 0);
+        assert_eq!(after.len(), 2, "the blank and the first frame");
+        let first = after[1].clone();
+        let books = bed.mutter.books();
+        for surface in [header, shadow] {
+            let early = chrome_shown_before(&books, surface, first.batch);
+            assert!(
+                early.is_empty(),
+                "{surface} on screen before the first frame: {early:?}"
+            );
+            assert!(
+                books.commits.iter().any(|x| x.surface == surface
+                    && x.batch == first.batch
+                    && x.buffer_id.is_some()),
+                "the first frame's batch attaches {surface}"
+            );
+        }
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_dialog_waits_for_its_parents_invisible_commit_to_be_on_screen() {
+        // mutter shows the placed parent at its next stage update and
+        // answers the blank's frame callback after that pass
+        // (meta-wayland.c:182-221): the dialog's first frame waits for it,
+        // so it is centred on the parent and shown in a later pass (it then
+        // takes the focus, display.c:3233-3277), up to 50 ms
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "the blank");
+        assert_eq!(content_count(&bed, w), 0, "the dialog waits for it");
+        advance(10);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "still");
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the dialog goes at its callback");
+        // a callback that never comes: the bound
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "the blank");
+        advance(49);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "within the bound");
+        advance(1);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "at the 50 ms bound");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_invisible_commit_whose_callback_never_comes_does_not_spin_the_main_loop() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "the blank");
+        let timeout = bed.state.commit_timeout_ms();
+        assert!(
+            timeout.is_some_and(|t| t > 0 && t <= 50),
+            "the bound is the poll's deadline: {timeout:?}"
+        );
+        advance(60);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the dialog went by the bound");
         assert_ne!(
             bed.state.commit_timeout_ms(),
             Some(0),
-            "a hold behind a frozen parent is not a poll timeout"
+            "a passed bound is no poll timeout"
         );
         let turns = loop_turns_over_a_second(&mut bed);
-        assert!(
-            turns < 100,
-            "a dialog of an odd-frozen window spun the loop {turns} times over a second"
-        );
-        // the parent's even write: both first frames go
+        assert!(turns < 100, "{turns} turns over a second");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_dialog_of_an_iconic_odd_counter_window_still_waits_for_it() {
+        // R hides the transients of a minimised ancestor
+        // (window.c:1815-1823): a parent mapped iconic gets no invisible
+        // first commit, and its dialog keeps the wait for its first frame
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, c) = unmapped_sync_window(&bed, false, true, 1);
+        set_wm_hints_iconic(&bed, p);
+        bed.client.map_window(p).unwrap();
+        redirect(&bed, p);
+        bed.settle();
+        assert!(bed.state.windows[&p].iconic, "mapped iconic");
+        assert!(bed.state.windows[&p].frame_sync.frozen(), "odd");
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        advance(300);
+        bed.settle();
+        assert!(blanks_of(&bed, p).is_empty(), "no invisible first commit");
+        assert_eq!(content_count(&bed, w), 0, "the dialog waits for its parent");
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 100, "{turns} turns over a second");
         set_counter(&bed, c, 2);
         bed.settle();
-        assert_eq!(content_count(&bed, p), 1, "the parent's first frame");
-        assert_eq!(content_count(&bed, w), 1, "the dialog's, after it");
-        assert_eq!(bed.state.commit_timeout_ms(), None, "the holds are over");
+        assert!(blanks_of(&bed, p).is_empty(), "none at the thaw either");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_invisible_commit_follows_a_configure_a_new_scale_and_the_clients_resize() {
+        // what the frozen window would show changes: the invisible first
+        // commit goes again, so its frame rect stays the one its first frame
+        // will have (R carries out a configure and the client's own resize
+        // of a frozen window at once, window-x11.c:2957-2981; only drags wait
+        // for its counter)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        let (p, c) = frozen_at_map(&mut bed);
+        // the dialog maps (not drawn yet): the blank at its show
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 1, "the blank");
+        assert_eq!(b[0].destination, Some((220, 140)));
+        assert_eq!(b[0].geometry, Some((0, 0, 220, 140)));
+        // (i) mutter resizes the frozen window: X follows, the blank goes
+        // again with that configure's ack
+        let serial = configure_states(&mut bed, p, (500, 400), &[]);
+        assert_eq!(x_size(&bed, p), (500, 400), "X resized");
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 2, "again for the configure");
+        assert_eq!(b[1].acked, Some(serial), "acking it");
+        assert_eq!(b[1].destination, Some((500, 400)));
+        assert_eq!(b[1].geometry, Some((0, 0, 500, 400)));
+        // (ii) a new S: every window is painted again (rescale_windows)
+        set_monitor_scale(&mut bed, 1.25);
+        bed.state.sync.as_mut().unwrap().scale = 2;
+        bed.state.rescale_windows(1);
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 3, "again at the new S");
+        assert_eq!(b[2].destination, Some((250, 200)), "at S = 2");
+        assert_eq!(b[2].geometry, Some((0, 0, 250, 200)));
+        // (iii) the client's own resize
+        bed.resize(p, 440, 330);
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 4, "again for the client's resize");
+        assert_eq!(b[3].destination, Some((220, 165)));
+        assert_eq!(b[3].geometry, Some((0, 0, 220, 165)));
+        assert_eq!(b[3].acked, None, "nothing to ack");
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 4, "nothing changed: no commit");
+        // (iv) readiness is the first commit's: a re-commit whose callback
+        // is held does not make the dialog wait again
+        bed.mutter.books().hold_frames = true;
+        let serial = configure_states(&mut bed, p, (260, 210), &[]);
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 5, "again for the configure");
+        assert_eq!(b[4].acked, Some(serial));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the dialog in the same settle");
+        bed.mutter.release_frames();
+        // the even write: the first frame where the last blank was
+        draw_all(&bed, p);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        advance(300);
+        bed.settle();
+        let after = content_commits(&bed, p, 0);
+        assert_eq!(after.len(), 6, "five blanks and the first frame: {after:?}");
+        assert_ne!(after[5].buffer, Some((1, 1)));
+        assert_eq!(
+            after[5].destination, b[4].destination,
+            "the same surface size"
+        );
+        assert_eq!(after[5].geometry, b[4].geometry, "the same window geometry");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_header_is_not_shown_before_its_first_frame() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (p, c) = frozen_at_map(&mut bed);
+        let (header, shadow) = chrome_surfaces(&bed, p);
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "the blank");
+        // A frameless window is always dirty (its first copy clears
+        // `dirty`, frame.rs), so paint_header returns at its `dirty` check;
+        // a first copy that failed after clearing it is the only way past
+        // that check, simulated here. Then the focus moves to the invisible
+        // parent: after_dispatch marks its chrome active and calls
+        // paint_header, which must stage nothing before the first frame.
+        bed.state.windows.get_mut(&p).unwrap().dirty = false;
+        focus_keyboard(&mut bed, p, 77);
+        bed.settle();
+        draw_all(&bed, p);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let after = content_commits(&bed, p, 0);
+        assert_eq!(after.len(), 2, "the blank and the first frame: {after:?}");
+        let first = after[1].clone();
+        let books = bed.mutter.books();
+        for surface in [header, shadow] {
+            let early = chrome_shown_before(&books, surface, first.batch);
+            assert!(
+                early.is_empty(),
+                "{surface} on screen before the first frame: {early:?}"
+            );
+            assert!(
+                books.commits.iter().any(|x| x.surface == surface
+                    && x.batch == first.batch
+                    && x.buffer_id.is_some()),
+                "the first frame's batch attaches {surface}"
+            );
+        }
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dialog_of_a_frozen_dialog_of_a_frozen_window_places_both_in_order() {
+        // q odd, p its transient with its own odd counter, mapped in the
+        // same turn (so q is not configured at p's show), then c a
+        // transient of p: q is placed first (mutter centres p on q's frame
+        // rect), then p after q's blank is on screen, then c shows
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (q, _) = unmapped_sync_window(&bed, false, true, 1);
+        let (p, _) = unmapped_sync_window(&bed, false, true, 1);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                p,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[q],
+            )
+            .unwrap();
+        bed.client.map_window(q).unwrap();
+        bed.client.map_window(p).unwrap();
+        redirect(&bed, q);
+        redirect(&bed, p);
+        bed.settle();
+        assert_eq!(bed.state.windows[&p].parent, Some(q), "p's parent");
+        assert!(
+            blanks_of(&bed, q).is_empty(),
+            "nothing without a transient to show"
+        );
+        let c = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, c);
+        bed.settle();
+        bed.settle();
+        let (qs, ps, cs) = (
+            bed.state.windows[&q].surface.id().protocol_id(),
+            bed.state.windows[&p].surface.id().protocol_id(),
+            bed.state.windows[&c].surface.id().protocol_id(),
+        );
+        let books = bed.mutter.books();
+        let at = |s: u32, blank: bool| {
+            books
+                .commits
+                .iter()
+                .position(|x| x.surface == s && x.attached && (x.buffer == Some((1, 1))) == blank)
+        };
+        let (qb, pb, cf) = (at(qs, true), at(ps, true), at(cs, false));
+        assert!(
+            qb.is_some() && pb.is_some() && cf.is_some(),
+            "q's blank {qb:?}, p's {pb:?}, c's first frame {cf:?}"
+        );
+        assert!(qb < pb && pb < cf, "in order: q {qb:?}, p {pb:?}, c {cf:?}");
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_invisible_commit_goes_at_its_dialogs_show() {
+        // the show-time trigger: the blank goes ahead of the dialog's
+        // initial commit (both flushed by flush_initial_commits)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        bed.settle();
+        let (ps, ws) = (
+            bed.state.windows[&p].surface.id().protocol_id(),
+            bed.state.windows[&w].surface.id().protocol_id(),
+        );
+        let books = bed.mutter.books();
+        let blank = books
+            .commits
+            .iter()
+            .position(|x| x.surface == ps && x.buffer == Some((1, 1)))
+            .expect("the blank");
+        let initial = books
+            .commits
+            .iter()
+            .position(|x| x.surface == ws)
+            .expect("the dialog's initial commit");
+        assert!(!books.commits[initial].attached, "bufferless");
+        assert!(
+            blank < initial,
+            "the blank goes first ({blank} > {initial})"
+        );
+    }
+
+    #[test]
+    fn a_dialogs_expired_hold_does_not_spin_the_loop_while_its_parents_own_hold_runs() {
+        // s8small's verifier (missed observation 2): a transient's first
+        // frame waits for its parent's (review F4) whatever holds the
+        // parent's, here the parent's own hold, which a configure restarted
+        // after the dialog's started. The dialog's hold expires first and
+        // cannot end (try_paint returns at the F4 gate, before
+        // CommitHold::blocked): it must not be a poll timeout of 0 until the
+        // parent paints. The parent's own hold is the deadline.
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let p = undrawn_window(&mut bed, (20, 20, 220, 140));
+        bed.settle();
+        assert_eq!(bed.state.windows[&p].frames, 0, "no damage: no frame yet");
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "behind its parent");
+        advance(200);
+        // smaller: no exposure, so no damage ends the restarted hold
+        configure_states(&mut bed, p, (180, 120), &[]);
+        let s = &bed.state.windows[&p];
+        assert_eq!(s.frames, 0, "still no frame");
+        assert!(s.commit_hold.holding(), "the parent's hold restarted");
+        advance(60);
+        bed.settle();
+        assert_eq!(
+            content_count(&bed, w),
+            0,
+            "the dialog's hold passed: still behind"
+        );
+        let now = (bed.state.commit_clock)();
+        let left = bed.state.windows[&p]
+            .commit_hold
+            .remaining(now)
+            .expect("the parent's hold");
+        assert!(left > Duration::ZERO, "the parent's hold runs");
+        let timeout = bed.state.commit_timeout_ms();
+        assert!(
+            timeout.is_some_and(|t| (i64::from(t) - left.as_millis() as i64).abs() <= 1),
+            "the parent's hold is the deadline: {timeout:?} vs {left:?}"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 100, "{turns} turns over a second");
+        assert_eq!(content_count(&bed, p), 1, "the parent at its hold's bound");
+        assert_eq!(content_count(&bed, w), 1, "and the dialog after it");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_invisible_commit_without_a_viewporter_is_a_clear_buffer_of_its_size() {
+        // without wp_viewporter (mutter always has it) the surface is its
+        // buffer: the invisible first commit is a zero-filled (transparent)
+        // buffer of the first frame's size, its own, replaced when the size
+        // changes and destroyed when the first frame replaces it
+        let Some(mut bed) = Bed::without_viewporter() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (p, c) = frozen_at_map(&mut bed);
+        assert!(bed.state.windows[&p].viewport.is_none(), "no viewport");
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        let b = content_commits(&bed, p, 0);
+        assert_eq!(b.len(), 1, "the blank");
+        assert_eq!(
+            b[0].buffer,
+            Some((220, 140)),
+            "a buffer of the surface's size"
+        );
+        assert_eq!(b[0].destination, None, "no viewport");
+        assert_eq!(b[0].input, Some(Vec::new()), "no input");
+        assert_eq!(content_count(&bed, w), 1, "the dialog shows");
+        let old = b[0].buffer_id.expect("its buffer");
+        bed.resize(p, 300, 200);
+        bed.settle();
+        let b = content_commits(&bed, p, 0);
+        assert_eq!(b.len(), 2, "again at the new size");
+        assert_eq!(b[1].buffer, Some((300, 200)));
+        let last = b[1].buffer_id.expect("its buffer");
+        assert_ne!(last, old, "a new buffer");
+        assert!(
+            bed.mutter.books().destroys.contains(&old),
+            "the old one destroyed"
+        );
+        draw_all(&bed, p);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        advance(300);
+        bed.settle();
+        let after = content_commits(&bed, p, 0);
+        assert_eq!(after.len(), 3, "and the first frame: {after:?}");
+        assert_ne!(after[2].buffer_id, Some(last), "the frame's own buffer");
+        assert!(
+            bed.mutter.books().destroys.contains(&last),
+            "the blank's destroyed"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parents_invisible_commit_goes_again_to_ack_an_activation_at_its_size() {
+        // the re-commit rule's other trigger: a configure that asks for no
+        // new size (mutter activating the placed parent, as it does when it
+        // shows it: the container's runs log "invisible first commit again
+        // ... ack Some(N)" after "activated true") still waits for its ack,
+        // which only a commit carries; the invisible first commit goes again
+        // with it, at the same surface size and window geometry
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 1, "the blank");
+        assert!(!bed.state.windows[&p].ack.pending(), "its configure acked");
+        // xdg_toplevel's activated state (4), at the size it has
+        let serial = configure_states(&mut bed, p, (220, 140), &[4]);
+        assert_eq!(x_size(&bed, p), (220, 140), "X keeps its size");
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 2, "again for the activation's ack: {b:?}");
+        assert_eq!(b[1].acked, Some(serial), "acking it");
+        assert_eq!(b[1].destination, b[0].destination, "the same surface size");
+        assert_eq!(b[1].geometry, b[0].geometry, "the same window geometry");
+        assert!(!bed.state.windows[&p].ack.pending(), "nothing left to ack");
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 2, "nothing more to commit");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parent_waiting_for_its_size_its_axes_its_ack_or_its_showing_gets_no_invisible_commit()
+     {
+        // commit_blank's other guards, each alone (the iconic one is
+        // the_dialog_of_an_iconic_odd_counter_window_still_waits_for_it):
+        // while the ack of the parent's configure is held for an X resize, a
+        // commit would answer nothing at the size from before the resize
+        // (for its first configure: a buffer attached before that ack,
+        // xdg-shell's unconfigured_buffer); while its first frame waits for
+        // the size a configure gave X (`first_size`) or for a pre-map
+        // maximise's axes (`first_axes`), it would show a frame rect its
+        // first frame will not have; a suspended window commits nothing until
+        // mutter shows it again. With the hold gone the same parent is
+        // placed at once, acking its first configure.
+        for what in [
+            "its ack is held for an X resize",
+            "its first frame waits for its configured size",
+            "it waits for a pre-map maximise's axes",
+            "it is suspended",
+        ] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            let (p, _) = frozen_at_map(&mut bed);
+            let now = (bed.state.commit_clock)();
+            let s = bed.state.windows.get_mut(&p).unwrap();
+            assert!(s.ack.pending(), "its first configure waits for its ack");
+            match what {
+                "its ack is held for an X resize" => s.ack.request(),
+                "its first frame waits for its configured size" => s.first_size = true,
+                "it waits for a pre-map maximise's axes" => s.first_axes = Some((1, now)),
+                _ => s.suspended = true,
+            }
+            assert!(
+                !bed.state.commit_blank(p, None, 0),
+                "no invisible first commit while {what}"
+            );
+            assert!(bed.state.windows[&p].blank.is_none(), "while {what}");
+            let s = bed.state.windows.get_mut(&p).unwrap();
+            s.ack.decided();
+            (s.first_size, s.first_axes, s.suspended) = (false, None, false);
+            assert!(
+                bed.state.commit_blank(p, None, 0),
+                "placed once nothing holds it ({what})"
+            );
+            bed.settle();
+            let b = blanks_of(&bed, p);
+            assert_eq!(b.len(), 1, "{what}: {b:?}");
+            assert!(b[0].acked.is_some(), "acking its first configure ({what})");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    #[test]
+    fn the_dialog_of_a_suspended_odd_counter_window_waits_until_mutter_shows_it_again() {
+        // mutter suspends a window it does not show (xdg-shell's suspended
+        // state): a suspended frozen parent is not placed (a suspended window
+        // commits nothing) and its dialog keeps the wait; the configure that
+        // takes the state off lets the dialog's next paint place the parent,
+        // and the dialog follows
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        // xdg_toplevel's suspended state (9, xdg_wm_base 6)
+        configure_states(&mut bed, p, (220, 140), &[9]);
+        assert!(bed.state.windows[&p].suspended, "suspended");
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        advance(300);
+        bed.settle();
+        assert!(
+            blanks_of(&bed, p).is_empty(),
+            "no invisible first commit while it is suspended"
+        );
+        assert_eq!(content_count(&bed, w), 0, "the dialog waits for its parent");
+        configure_states(&mut bed, p, (220, 140), &[]);
+        assert!(!bed.state.windows[&p].suspended, "shown again");
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert_eq!(b.len(), 1, "placed now: {b:?}");
+        assert_eq!(content_count(&bed, w), 1, "and the dialog shows");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parent_presented_on_its_emulated_mode_gets_no_invisible_commit() {
+        // a fullscreen game shown on its emulated mode composes its monitor
+        // itself (the letterbox on its parent surface, `refresh_presentation`):
+        // it keeps the wait, and its parent surface gets no invisible first
+        // commit over that letterbox
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        // the agent's emulated 640x480 mode for it on the 1280x720 monitor
+        let mode = bed.atom(b"_XWLBRIDGE_EMULATED_MODE");
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                p,
+                mode,
+                AtomEnum::CARDINAL,
+                &[0, 0, 1280, 720, 640, 480],
+            )
+            .unwrap();
+        bed.settle();
+        assert!(
+            bed.state.windows[&p].present.is_some(),
+            "presented on its emulated mode"
+        );
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        advance(300);
+        bed.settle();
+        assert!(
+            bed.state.windows[&p].blank.is_none(),
+            "no invisible first commit for a presented game"
+        );
+        assert!(blanks_of(&bed, p).is_empty(), "none on its surface");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_dialog_shown_before_its_frozen_parents_first_resize_is_answered_places_it_at_that_size() {
+        // The parent's first configure gives it a size (it opens maximised):
+        // the bridge resizes X, the ack of that configure waits for X's
+        // answer (configack: held) and the first frame for X's size
+        // (`first_size`). The dialog's map, queued before that answer, is
+        // read with it (after_dispatch's reply), and shows the dialog while
+        // the ack is held: its show must not place the parent then, which
+        // would attach a buffer before acking the first configure
+        // (xdg-shell's unconfigured_buffer) at the size from before the
+        // resize. The parent's first invisible commit acks that configure,
+        // at the size X has after it.
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        bed.mutter.books().first_configure_maximized = true;
+        let (p, _) = unmapped_sync_window(&bed, false, true, 1);
+        bed.client.map_window(p).unwrap();
+        redirect(&bed, p);
+        let d = unmapped_window(&bed, (60, 60, 120, 80));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                d,
+                AtomEnum::WM_TRANSIENT_FOR,
+                AtomEnum::WINDOW,
+                &[p],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        // p is shown and its initial commit goes; the fake answers with the
+        // maximised first configure, not read yet
+        bed.turn();
+        assert!(bed.state.windows.contains_key(&p), "the parent is shown");
+        assert!(!bed.state.windows[&p].configured, "not configured yet");
+        // the dialog's map, done by the server before the bridge's resize
+        redirect(&bed, d);
+        bed.client.map_window(d).unwrap();
+        bed.client.sync().unwrap();
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        assert!(bed.state.windows[&p].configured, "the first configure read");
+        let xdg = bed.state.windows[&p].xdg_surface.id().protocol_id();
+        let first = bed
+            .mutter
+            .books()
+            .configures
+            .iter()
+            .find(|(x, _)| *x == xdg)
+            .map(|(_, serial)| *serial)
+            .expect("the first configure");
+        bed.state.after_dispatch(&bed.qh);
+        assert!(
+            bed.state.windows.contains_key(&d),
+            "the dialog was shown in the turn that resized X"
+        );
+        assert_eq!(x_size(&bed, p), (1280, 688), "X resized");
+        draw_all(&bed, d);
+        bed.settle();
+        let b = blanks_of(&bed, p);
+        assert!(!b.is_empty(), "the parent is placed");
+        assert_eq!(
+            b[0].acked,
+            Some(first),
+            "its first invisible commit acks its first configure: {b:?}"
+        );
+        assert!(
+            b.iter().all(|c| c.destination == Some((1280, 688))),
+            "none at the size from before the resize: {b:?}"
+        );
+        assert_eq!(b.len(), 1, "placed once: {b:?}");
+        assert_eq!(content_count(&bed, d), 1, "and the dialog shows");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_frozen_parent_that_goes_away_before_its_first_frame_destroys_its_invisible_commits_buffer()
+    {
+        // without a viewporter the invisible first commit's buffer and pool
+        // are the window's own (`Blank::own`): a window that goes away still
+        // frozen destroys them (the unshow path), as the first frame does
+        // when it replaces them
+        let Some(mut bed) = Bed::without_viewporter() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        let b = content_commits(&bed, p, 0);
+        assert_eq!(b.len(), 1, "the blank");
+        let buffer = b[0].buffer_id.expect("its own buffer");
+        let pool = bed.mutter.books().buffer_pools[&buffer].0;
+        // the client withdraws the parent while it is still odd
+        bed.client.unmap_window(p).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&p), "it went away");
+        let books = bed.mutter.books();
+        assert!(books.destroys.contains(&buffer), "its buffer destroyed");
+        assert!(books.destroys.contains(&pool), "and its pool");
+        assert_eq!(books.errors, Vec::<String>::new());
     }
 
     /// A window of the client mapped and shown that has not drawn: its

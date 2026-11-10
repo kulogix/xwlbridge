@@ -5,17 +5,21 @@ the probe extension's desk.json and the bridge's -verbose log.
   frame_sync_report.py frame DESK TITLE X11          the window's frame "x y w h" (nothing while it is not there)
   frame_sync_report.py supported XPROP_OUTPUT        the sync atoms of _NET_SUPPORTED, as one JSON line
   frame_sync_report.py case LOG DESK X11 KIND [BLOG] one case's metrics as one JSON line (KIND: drag, anim, frames,
-                                                     map, odd, never, gtk3; BLOG: B's -verbose log, for gtk3's
-                                                     first commit)
+                                                     map, odd, never, gtk3, dlg, dlgclick (dlg plus the parent's
+                                                     input notes and ct_input's marks of oddclick); any other kind
+                                                     is an error; BLOG: B's -verbose log, for gtk3's first commit)
   frame_sync_report.py table OUT TARGET...           the R/B table of OUT/metrics.TARGET.jsonl
   frame_sync_report.py blog BRIDGE_LOG               exit 1 when a sync window's content was committed between one
                                                      of its requests and its answer (other than at the timeout)
 SPDX-License-Identifier: MIT
 """
 import json
+import os
 import re
 import statistics
+import struct
 import sys
+import zlib
 
 
 def load_desk(path):
@@ -280,6 +284,144 @@ def gtk3_metrics(j, desk_log, title, x11, blog=None):
             **gtk3_draws(j, desk_log, title, x11, blog)}
 
 
+def png_rows(path):
+    """(width, height, bytes per pixel, rows) of an 8-bit non-interlaced RGB or RGBA PNG (gnome-shell's
+    screenshots), unfiltered, without image libraries (as png_pixel.py)."""
+    data = open(path, 'rb').read()
+    if data[:8] != b'\x89PNG\r\n\x1a\n':
+        raise ValueError(f'{path}: not a PNG')
+    at, idat, hdr = 8, b'', None
+    while at < len(data):
+        n = struct.unpack('>I', data[at:at + 4])[0]
+        what, body = data[at + 4:at + 8], data[at + 8:at + 8 + n]
+        if what == b'IHDR':
+            hdr = struct.unpack('>IIBBBBB', body)
+        elif what == b'IDAT':
+            idat += body
+        elif what == b'IEND':
+            break
+        at += 12 + n
+    w, h, depth, ctype, _, _, interlace = hdr
+    if depth != 8 or interlace != 0 or ctype not in (2, 6):
+        raise ValueError(f'{path}: unsupported PNG')
+    bpp = 3 if ctype == 2 else 4
+    stride = w * bpp
+    raw, rows, prev = zlib.decompress(idat), [], bytearray(stride)
+    at = 0
+    for _ in range(h):
+        kind, line = raw[at], bytearray(raw[at + 1:at + 1 + stride])
+        at += 1 + stride
+        if kind == 2:
+            line = bytearray((a + b) & 0xff for a, b in zip(line, prev))
+        elif kind in (1, 3, 4):
+            for i in range(stride):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                if kind == 1:
+                    line[i] = (line[i] + a) & 0xff
+                elif kind == 3:
+                    line[i] = (line[i] + (a + b) // 2) & 0xff
+                else:
+                    p = a + b - c
+                    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                    line[i] = (line[i] + (a if pa <= pb and pa <= pc else (b if pb <= pc else c))) & 0xff
+        rows.append(line)
+        prev = line
+    return w, h, bpp, rows
+
+
+def colour_px(path, colours):
+    """How many pixels of each colour (rrggbb) the screenshot has, sampled every second pixel each way and
+    counted x4 (the review's count), or None without the shot."""
+    try:
+        w, h, bpp, rows = png_rows(path)
+    except (OSError, ValueError, TypeError, zlib.error, struct.error):
+        return None
+    want = {bytes.fromhex(c): c for c in colours}
+    n = dict.fromkeys(colours, 0)
+    for y in range(0, h, 2):
+        r = rows[y]
+        for x in range(0, w * bpp, 2 * bpp):
+            c = want.get(bytes(r[x:x + 3]))
+            if c:
+                n[c] += 4
+    return [n[c] for c in colours]
+
+
+def dlg_metrics(j, ev, desk_log, title, x11, out, click):
+    """The dialog cases (sync_probe.py --dialog-at: the dialog TITLE-dlg of the window TITLE): when the dialog is
+    shown and its first frame comes after its own map, its offset from centred on the parent's first-frame rect
+    (place.c: the parent's centre across, a third of the height difference down), its rect relative to the parent's
+    at the last state row (an attached modal dialog is centred on both axes instead), the final focus, the parent's
+    FRAME_DRAWN after its even write, and the screenshot's dialog (cc6633) and parent (3366cc) pixels. With click
+    (oddclick): the parent's input notes, ct_input.py's marks and the focus around the even write."""
+    t0 = j['mono_t0_us']
+    m0 = next(e[0] for e in ev if e[1] == 'map')
+    dm = next((e[0] for e in ev if e[1] == 'dlg_map'), None)
+    even = next((e[0] for e in ev if e[1] == 'counter' and e[2] % 2 == 0), None)
+    par, dlg = title, title + '-dlg'
+    rows = [e for e in desk_log if e.get('title') in (par, dlg) and e.get('x11') == x11]
+    ms = lambda e: (e['t'] - t0) / 1000  # the probe's clock (ms since its start)
+    first = lambda name, kind: next((e for e in rows if e['title'] == name and e['ev'] == kind), None)
+    ff, pff = first(dlg, 'first-frame'), first(par, 'first-frame')
+    states = [e for e in rows if e['ev'] == 'state']
+    shown = next((e for e in states if e['title'] == dlg and e['state'][0]), None)
+    last = {}
+    for e in states:
+        last[e['title']] = e['state']
+    lp, ld = last.get(par), last.get(dlg)
+    focus = 'dialog' if ld and ld[3] else ('parent' if lp and lp[3] else None)
+    off = None
+    if ff and pff and ff.get('frame') and pff.get('frame'):
+        px, py, pw, ph = pff['frame']
+        dx, dy, dw, dh = ff['frame']
+        off = [dx - (px + pw // 2 - dw // 2), dy - (py + int((ph - dh) / 3))]
+    drawn, _ = frame_msgs(ev)
+    m = {'dialog shown after its map ms': rnd(ms(shown) - dm) if shown and dm is not None else None,
+         'dialog first-frame after its map ms': rnd(ms(ff) - dm) if ff and dm is not None else None,
+         'parent first-frame after map ms': rnd(ms(pff) - m0) if pff else None,
+         'dialog offset from centred on the parent': off,
+         'dialog rect from the parent at the end (dx, dy)':
+             [ld[4][0] - lp[4][0], ld[4][1] - lp[4][1]] if ld and lp else None,
+         'final focus': focus,
+         'even write after map ms': rnd(even - m0) if even is not None else None,
+         'parent FRAME_DRAWN after the even write (serial, ms)':
+             [[e[2], rnd(e[0] - even)] for e in drawn if even is not None and e[0] >= even][:2],
+         'parent FRAME_DRAWN before the even write': len([e for e in drawn if even is None or e[0] < even])}
+    for name in ('freeze', 'before', 'shown'):
+        shot = os.path.join(out, f'{title}-{name}.png')
+        if os.path.exists(shot):
+            m[f'{name} shot px (dialog cc6633, parent 3366cc)'] = colour_px(shot, ['cc6633', '3366cc'])
+            break
+    if not click:
+        return m
+    marks = {}
+    try:
+        for line in open(os.path.join(out, f'input-{title}.log')):
+            p = line.split()
+            if len(p) == 3 and p[0] == 'mark':
+                marks[p[1]] = rnd(float(p[2]) * 1000 - t0 / 1000 - m0)
+    except OSError:
+        pass
+    thaw = even if even is not None else float('inf')
+    dfocus = next((ms(e) for e in states if e['title'] == dlg and e['state'][3]), None)
+    notes = [e for e in ev if e[1] in ('press', 'focus_in', 'focus_out', 'key')]
+    frozen_states = [e for e in states if e['title'] == dlg and ms(e) < thaw]
+    m.update({
+        'input marks (ms after map)': {k: marks[k] for k in ('click1', 'click2', 'key', 'click3') if k in marks},
+        'parent notes (ms after map, kind)': [[rnd(e[0] - m0), e[1]] for e in notes],
+        'dialog focused after map ms': rnd(dfocus - m0) if dfocus is not None else None,
+        'parent ButtonPress during the freeze': len([e for e in notes if e[1] == 'press' and e[0] < thaw]),
+        'parent FocusIn after the dialog focused, during the freeze': len(
+            [e for e in notes if e[1] == 'focus_in' and dfocus is not None and dfocus <= e[0] < thaw]),
+        'dialog has the keyboard at the even write': bool(frozen_states and frozen_states[-1]['state'][3]),
+        'parent ButtonPress after the even write': len([e for e in notes if e[1] == 'press' and e[0] >= thaw]),
+        'click3 mark before the probe ended': (marks.get('click3') is not None and ev
+                                               and marks['click3'] < ev[-1][0] - m0)})
+    return m
+
+
 def cmd_case(log, desk, x11, kind, blog=None):
     j = json.load(open(log))
     ev = j['events']
@@ -300,8 +442,12 @@ def cmd_case(log, desk, x11, kind, blog=None):
         m = odd_metrics(j, ev, dl, title, x11)
     elif kind == 'never':
         m = never_metrics(ev)
-    else:
+    elif kind in ('dlg', 'dlgclick'):
+        m = dlg_metrics(j, ev, dl, title, x11, os.path.dirname(os.path.abspath(log)), kind == 'dlgclick')
+    elif kind == 'gtk3':
         m = gtk3_metrics(j, dl, title, x11, blog)
+    else:
+        raise SystemExit(f'frame_sync_report.py: unknown case kind {kind}')
     if kind in ('drag', 'anim', 'never', 'map', 'frames'):
         ff, _ = first_frame_ms(j, ev, dl, title, x11)
         m['first-frame after map ms'] = ff

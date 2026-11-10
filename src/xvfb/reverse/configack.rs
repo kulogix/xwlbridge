@@ -166,6 +166,12 @@ impl ConfigureAck {
         matches!(self.hold, Hold::Request | Hold::X(_))
     }
 
+    /// Whether `take` would give a serial: a configure is waiting to be
+    /// acked (true exactly when `take` would return `Some`).
+    pub fn pending(&self) -> bool {
+        !self.held() && self.serial.is_some()
+    }
+
     /// The serial to ack with the commit being made, if any (none while
     /// held: that commit answers nothing; while a resize is deferred, the
     /// configure before it).
@@ -198,6 +204,22 @@ mod tests {
         a.configured(8);
         a.configured(9);
         assert_eq!(a.take(), Some(9));
+    }
+
+    #[test]
+    fn pending_is_true_exactly_when_take_gives_a_serial() {
+        let mut a = ConfigureAck::default();
+        assert!(!a.pending(), "nothing configured");
+        a.configured(2);
+        assert!(a.pending(), "a configure waits for its ack");
+        assert_eq!(a.take(), Some(2));
+        assert!(!a.pending(), "acked");
+        a.request();
+        a.configured(3);
+        assert!(!a.pending(), "held: take would give nothing");
+        a.decided();
+        assert!(a.pending(), "X has the size: the next commit acks it");
+        assert_eq!(a.take(), Some(3));
     }
 
     #[test]

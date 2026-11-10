@@ -36,6 +36,11 @@ Options:
   --dialog-at MS      MS after the map, another X client maps a 300x150 dialog TITLE-dlg
                       (WM_TRANSIENT_FOR the window, _NET_WM_WINDOW_TYPE_DIALOG, no counter) that
                       paints cc6633 at each Expose (v_frozendialog measurement)
+  --dialog-modal      the dialog gets _NET_WM_STATE = [_NET_WM_STATE_MODAL] before its map (an
+                      attached dialog on R and on B)
+  --log-input         also log the window's ButtonPress/Release (press/release: button, root x y,
+                      event x y), Enter/LeaveNotify (enter/leave: root x y, mode, detail),
+                      FocusIn/Out (focus_in/focus_out: mode, detail) and KeyPress (key: keycode)
 
 The script ends a run by creating DONE. LOG is JSON: title, mode, counters, mono_t0_us (this
 process's CLOCK_MONOTONIC origin, in us, as GLib.get_monotonic_time() in gnome-shell) and
@@ -82,6 +87,8 @@ run_ms = float(opt('--run-ms', 4000))
 resize_inc = opt('--resize-inc')
 dialog_at = opt('--dialog-at')
 fill_rgb = opt('--fill-rgb')
+dialog_modal = flag('--dialog-modal')
+log_input = flag('--log-input')
 
 
 def int64(v):
@@ -148,6 +155,10 @@ HORZ = atom('_NET_WM_STATE_MAXIMIZED_HORZ')
 w = root.create_window(100, 100, 400, 300, 0, screen.root_depth, X.InputOutput, X.CopyFromParent,
                        background_pixmap=0,
                        event_mask=X.StructureNotifyMask | X.ExposureMask | X.PropertyChangeMask)
+if log_input:  # v_frozendialog review: pointer and focus events of the parent
+    w.change_attributes(event_mask=X.StructureNotifyMask | X.ExposureMask | X.PropertyChangeMask |
+                        X.ButtonPressMask | X.ButtonReleaseMask | X.EnterWindowMask | X.LeaveWindowMask |
+                        X.FocusChangeMask | X.KeyPressMask)
 w.set_wm_name(title)
 w.change_property(atom('_NET_WM_NAME'), atom('UTF8_STRING'), 8, title.encode())
 w.set_wm_class(title, title)
@@ -278,6 +289,9 @@ def map_dialog():
     dlg.change_property(dlg_d.intern_atom('WM_TRANSIENT_FOR'), dlg_d.intern_atom('WINDOW'), 32, [w.id])
     dlg.change_property(dlg_d.intern_atom('_NET_WM_WINDOW_TYPE'), dlg_d.intern_atom('ATOM'), 32,
                         [dlg_d.intern_atom('_NET_WM_WINDOW_TYPE_DIALOG')])
+    if dialog_modal:
+        dlg.change_property(dlg_d.intern_atom('_NET_WM_STATE'), dlg_d.intern_atom('ATOM'), 32,
+                            [dlg_d.intern_atom('_NET_WM_STATE_MODAL')])
     dlg_gc = dlg.create_gc(foreground=0xcc6633)
     dlg.map()
     dlg_d.flush()
@@ -365,6 +379,14 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
                 note('frame_timings', data[0] | (data[1] << 32), d2, data[3], data[4])
             else:
                 note('cm', d.get_atom_name(e.client_type), data)
+        elif e.type in (X.ButtonPress, X.ButtonRelease):
+            note('press' if e.type == X.ButtonPress else 'release', e.detail, e.root_x, e.root_y, e.event_x, e.event_y)
+        elif e.type in (X.EnterNotify, X.LeaveNotify):
+            note('enter' if e.type == X.EnterNotify else 'leave', e.root_x, e.root_y, e.mode, e.detail)
+        elif e.type in (X.FocusIn, X.FocusOut):
+            note('focus_in' if e.type == X.FocusIn else 'focus_out', e.mode, e.detail)
+        elif e.type == X.KeyPress:
+            note('key', e.detail)
         elif e.type == X.ConfigureNotify and e.window.id == w.id:
             if (e.width, e.height) != size:
                 size = (e.width, e.height)
