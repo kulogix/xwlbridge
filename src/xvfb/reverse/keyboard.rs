@@ -161,6 +161,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     "-showwindows: dispatch {} wl_keyboard leave (not a drag)",
                     state.dispatch_tag()
                 );
+                // -engine xwayland: the XTest releases (and the menus'
+                // Escape) after what the pointer sent the seat, and the
+                // seat's next input after them, as for a key (`seatroute`)
+                state.x_input_follows();
                 state.release_keys();
                 state.kbd_state.clear_held();
                 // (mutter tells the next client its own modifiers)

@@ -38,19 +38,37 @@
 //! Xwayland then also reports a RawMotion of 0, 0, where a warp on GNOME
 //! reports none.
 //!
-//! XTest stays for keys, for the mouse-look relative motion while the
-//! desktop's pointer is locked (Xwayland turns a frame of relative motion
-//! alone into raw events only) and for X-side injectors (the tray, the
+//! Mouse-look (the desktop's pointer locked: `relative_motion`) goes through
+//! the seat too. GNOME's Xwayland posts the desktop's relative motion then
+//! through its warp emulator, as one relative event of
+//! xwayland-relative-pointer (`dispatch_relative_motion_with_warp`,
+//! POINTER_RELATIVE): a raw event of the desktop's deltas and a motion by
+//! them, from the slave the clicks come from. This Xwayland has no warp
+//! emulator (the bridge's compositor offers no pointer constraints), so a
+//! step is the X pointer's new position and the desktop's relative motion in
+//! one frame ([`Framer::look`]): Xwayland's `dispatch_relative_motion` makes
+//! the raw event (POINTER_RAWONLY) and `dispatch_absolute_motion` the motion
+//! (POINTER_NORAW), both from xwayland-relative-pointer. The new position is
+//! the X pointer's plus the step, read under a server grab that lasts until
+//! Xwayland has read the step (`seat_look`): a client's warp (a game's warp
+//! back to its window's centre) is then never undone by a step worked out
+//! before it, as the warp emulator's relative event never undoes one. A step
+//! under a pixel is the relative motion alone: the raw event without a motion
+//! (GNOME's Xwayland also posts a motion of the fractional position).
+//!
+//! XTest stays for keys and for X-side injectors (the tray, the
 //! -reverseinput proxy). The two channels are unordered inside Xwayland: it
 //! reads its Wayland events in its poll and works their input before the next
 //! client request (dix/dispatch.c, Dispatch). So seat input that follows X
 //! requests it must come after (an XTest key, the raise of the window the
 //! pointer enters, the core crossings' selections and events, the window
 //! sync's configure on a release) waits for an X round trip on the reverse
-//! connection first, and X input or a query that follows seat input waits
-//! for a seat [`barrier`](crate::xvfb::wlhost::Seat::barrier) (Xwayland's
-//! pong): a Ctrl+click keeps its Ctrl, a Shift held over a click is released
-//! after it, and a key typed after a click goes to what the click focused.
+//! connection first, and X input or a request or a query that follows seat
+//! input waits for a seat [`barrier`](crate::xvfb::wlhost::Seat::barrier)
+//! (Xwayland's pong): a Ctrl+click keeps its Ctrl, a Shift held over a click
+//! is released after it (also by the keyboard's leave), a key typed after a
+//! click goes to what the click focused, and a release on the pointer's leave
+//! goes before the window sync's configure it brings.
 //! The core route's XTest keys (a client that grabbed the core keyboard,
 //! `coreroute`) go on a connection of their own, which that round trip does
 //! not order: for such a client a Ctrl and a seat click are not ordered, as
@@ -63,6 +81,7 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use x11rb::connection::Connection as _;
+use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
 use super::State;
@@ -70,6 +89,12 @@ use crate::xvfb::wlhost;
 
 /// How long a seat barrier waits for Xwayland's pong at most.
 const BARRIER_WAIT: Duration = Duration::from_millis(250);
+
+/// How long a mouse-look step keeps its server grab at most, waiting for
+/// Xwayland to read the step ([`State::seat_look`]): every X client waits
+/// meanwhile, so it is short. A step not read by then is let go (logged
+/// once), and a client's warp may then overtake it.
+const LOOK_WAIT: Duration = Duration::from_millis(20);
 
 /// Where the reverse pointer's input goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -245,6 +270,33 @@ impl Framer {
         self.end_unless_in_frame(out);
     }
 
+    /// A mouse-look step ([`State::seat_look`]): the X pointer's new
+    /// position (none under a pixel) and the desktop's relative motion, in
+    /// a frame of their own.
+    pub(super) fn look(
+        &mut self,
+        out: &mut Vec<Cmd>,
+        motion: Option<(u32, f64, f64)>,
+        utime: u64,
+        (dx, dy): (f64, f64),
+        (dxu, dyu): (f64, f64),
+    ) {
+        if self.open {
+            self.close(out);
+        }
+        if let Some((t, x, y)) = motion {
+            out.push(Cmd::Motion { t, x, y });
+        }
+        out.push(Cmd::Relative {
+            utime,
+            dx,
+            dy,
+            dxu,
+            dyu,
+        });
+        out.push(Cmd::Frame);
+    }
+
     /// Ends the frame being sent: a motion of the bridge's own without
     /// relative motion gets a zero one (so it comes from the relative
     /// device; the desktop's own goes as it came), then `frame`.
@@ -288,6 +340,20 @@ pub(super) struct SeatRoute {
     seat_dirty: Cell<bool>,
     /// A barrier timed out (logged once).
     barrier_failed: Cell<bool>,
+    /// A mouse-look step was not confirmed read under its grab (logged
+    /// once).
+    look_failed: Cell<bool>,
+    /// Tests: the X round trips the seat's input waited for, and
+    /// `crossing_settle`'s.
+    #[cfg(test)]
+    pub(super) round_trips: Cell<u32>,
+    /// Tests: called in [`State::seat_look`] between the query of the X
+    /// pointer's position and the step's sending, under the grab.
+    #[cfg(test)]
+    pub(super) before_look: Option<Box<dyn FnMut() + Send>>,
+    /// Tests: how long each mouse-look step held its server grab.
+    #[cfg(test)]
+    pub(super) look_holds: std::cell::RefCell<Vec<Duration>>,
 }
 
 impl SeatRoute {
@@ -300,6 +366,13 @@ impl SeatRoute {
             x_dirty: Cell::new(false),
             seat_dirty: Cell::new(false),
             barrier_failed: Cell::new(false),
+            look_failed: Cell::new(false),
+            #[cfg(test)]
+            round_trips: Cell::new(0),
+            #[cfg(test)]
+            before_look: None,
+            #[cfg(test)]
+            look_holds: std::cell::RefCell::new(Vec::new()),
         }
     }
 
@@ -332,6 +405,16 @@ impl SeatRoute {
     #[cfg(test)]
     pub(super) fn wired(&self) -> bool {
         self.wired_once
+    }
+
+    /// Tests: the route on (the seat, as once wired) or off (XTest, as
+    /// before the wiring).
+    #[cfg(test)]
+    pub(super) fn set_route(&mut self, seat: bool) {
+        self.active = seat;
+        self.wired_once = seat;
+        // (XTest moved the pointer meanwhile)
+        self.seat.forget_motion();
     }
 
     /// The seat (tests: its [`stall`](wlhost::Seat::stall)).
@@ -402,10 +485,20 @@ impl State {
     /// An X round trip on the reverse connection: the X server has done every
     /// request before it. Its request number.
     fn x_round_trip(&self) -> Option<u64> {
+        self.count_round_trip();
         let c = self.x.get_input_focus().ok()?;
         let seq = c.sequence_number();
         c.reply().ok()?;
         Some(seq)
+    }
+
+    /// Tests: one more X round trip on the reverse connection for the
+    /// pointer's input (`SeatRoute::round_trips`).
+    pub(super) fn count_round_trip(&self) {
+        #[cfg(test)]
+        if let Some(r) = self.seat_route.as_ref() {
+            r.round_trips.set(r.round_trips.get() + 1);
+        }
     }
 
     /// Sends what `f` makes of one input event to the seat, after the X
@@ -514,16 +607,117 @@ impl State {
     }
 
     /// The desktop's relative motion (logical), to the seat times S, while
-    /// the pointer is on a shown window and not locked (mouse-look moves the
-    /// X pointer with XTest relative motion then).
+    /// the pointer is on a shown window and not in mouse-look (its steps
+    /// carry it then: `relative_motion`). A lock the desktop made inactive
+    /// (mutter's `unlocked`: the window stopped appearing focused) is no
+    /// mouse-look: the motion goes as the desktop sent it, from the relative
+    /// device with its raw deltas, not as an absolute device's.
     pub(super) fn seat_relative(&mut self, utime: u64, d: (f64, f64), du: (f64, f64)) {
-        if self.pointer_on.is_none() || self.lock.is_some() || !self.on_seat() {
+        if self.pointer_on.is_none()
+            || self
+                .lock
+                .as_ref()
+                .is_some_and(|l| super::emulation_applies_relative(l.emulation()))
+            || !self.on_seat()
+        {
             return;
         }
         let s = f64::from(self.scale());
         self.seat_send(|f, out| {
             f.relative(out, utime, (d.0 * s, d.1 * s), (du.0 * s, du.1 * s));
         });
+    }
+
+    /// Mouse-look's relative motion under a pixel through the seat (see
+    /// the module doc): `d` and `du` times S, the raw event alone.
+    pub(super) fn seat_look_raw(&mut self, utime: u64, d: (f64, f64), du: (f64, f64)) {
+        self.seat_send(|f, out| f.look(out, None, utime, d, du));
+    }
+
+    /// One mouse-look step of `step` whole pixels through the seat, with
+    /// the desktop's relative motion `d` (accelerated) and `du`
+    /// (unaccelerated), times S: the X pointer goes to where it is plus
+    /// `step` (see the module doc). The X server is grabbed from the query
+    /// of that position until Xwayland has read the step ([`LOOK_WAIT`] at
+    /// most), so that no other client's request (a warp) is done in between,
+    /// as GNOME's Xwayland applies the warp emulator's relative event to the
+    /// position the pointer has (dix `moveRelative`). The core crossings'
+    /// fixer hears of the step as of a motion done after that query (see
+    /// `seat_motion`). The position before the step; None if the X server
+    /// did not answer.
+    pub(super) fn seat_look(
+        &mut self,
+        utime: u64,
+        d: (f64, f64),
+        du: (f64, f64),
+        step: (i16, i16),
+    ) -> Option<(i16, i16)> {
+        // what went to the seat before is read first (a motion moves the
+        // pointer that the query reads), outside the grab
+        self.seat_barrier();
+        // (not between a raise and its motion, as in `seat_motion`)
+        if !self.crossing.raising() {
+            self.crossing.refresh(&self.x);
+        }
+        self.crossing.moving();
+        // (the query below orders what the fixer sent)
+        let _ = self.crossing.take_wrote();
+        #[cfg(test)]
+        let grabbed = std::time::Instant::now();
+        let _ = self.x.grab_server();
+        let at = self
+            .x
+            .xinput_xi_query_pointer(self.root, self.devs.pointer)
+            .ok()
+            .and_then(|c| {
+                let seq = c.sequence_number();
+                let r = c.reply().ok()?;
+                Some((seq, ((r.root_x >> 16) as i16, (r.root_y >> 16) as i16)))
+            });
+        let Some((seq, (x, y))) = at else {
+            let _ = self.x.ungrab_server();
+            let _ = self.x.flush();
+            return None;
+        };
+        self.seat_x_done();
+        self.crossing.moved_by(seq);
+        #[cfg(test)]
+        if let Some(f) = self
+            .seat_route
+            .as_mut()
+            .and_then(|r| r.before_look.as_mut())
+        {
+            f();
+        }
+        let to = (
+            f64::from(x.saturating_add(step.0)),
+            f64::from(y.saturating_add(step.1)),
+        );
+        let t = self.pointer_time;
+        // even to where the seat's last motion went: the X pointer may have
+        // been moved since (a client's warp)
+        self.seat_forget_motion();
+        self.seat_send(|f, out| f.look(out, Some((t, to.0, to.1)), utime, d, du));
+        let read = self.seat_route.as_ref().is_some_and(|r| {
+            let read = r.seat.barrier(LOOK_WAIT);
+            r.seat_dirty.set(!read);
+            read
+        });
+        let _ = self.x.ungrab_server();
+        let _ = self.x.flush();
+        #[cfg(test)]
+        if let Some(r) = self.seat_route.as_ref() {
+            r.look_holds.borrow_mut().push(grabbed.elapsed());
+        }
+        if !read
+            && let Some(r) = self.seat_route.as_ref()
+            && !r.look_failed.replace(true)
+        {
+            crate::vlog!(
+                "-showwindows: a mouse-look step was not confirmed read within {LOOK_WAIT:?}: its server grab is let go (once logged)"
+            );
+        }
+        Some((x, y))
     }
 
     /// A button (BTN_* `code`) through the seat.
@@ -559,9 +753,10 @@ impl State {
         }
     }
 
-    /// X input of the reverse master's (an XTest key, the mouse-look's
-    /// relative motion) is about to go out: the seat's input before it is
-    /// read first, and the seat's next input waits for it.
+    /// X input of the reverse master's (an XTest key; the mouse-look's
+    /// relative motion while XTest is the sink) is about to go out: the
+    /// seat's input before it is read first, and the seat's next input waits
+    /// for it.
     pub(super) fn x_input_follows(&mut self) {
         if self.seat_active() {
             self.seat_barrier();
@@ -878,7 +1073,7 @@ mod tests {
 mod bed_tests {
     use std::time::{Duration, Instant};
 
-    use wayland_client::protocol::{wl_keyboard, wl_pointer};
+    use wayland_client::protocol::{wl_keyboard, wl_pointer, wl_seat};
     use wayland_client::{Dispatch, Proxy as _, WEnum};
     use wayland_protocols::wp::relative_pointer::zv1::client::zwp_relative_pointer_v1;
     use x11rb::connection::Connection as _;
@@ -1146,6 +1341,17 @@ mod bed_tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The source device of an XI2 event of `xi`.
+    fn x_source(x: &Xi) -> u16 {
+        match x {
+            Xi::Motion(s, ..)
+            | Xi::Press(s, ..)
+            | Xi::Key(s, _)
+            | Xi::SlaveSwitch(s)
+            | Xi::Raw(s, ..) => *s,
+        }
     }
 
     /// The core button presses: (button, send_event).
@@ -1588,19 +1794,40 @@ mod bed_tests {
             .unwrap_or(0)
     }
 
+    /// Until Xwayland has read the seat's input so far (its pong), before
+    /// the test asks the X server what that input did: the seat and the
+    /// test's X connection are two channels (the module doc). The bridge's
+    /// own barrier gives up after [`BARRIER_WAIT`]; this one waits 10 s, so a
+    /// saturated host cannot make the question overtake the input.
+    fn seat_read(bed: &Bed) {
+        let r = bed.state.seat_route.as_ref().unwrap();
+        assert!(!r.framer.open, "no seat frame left open");
+        assert!(
+            r.seat().barrier(Duration::from_secs(10)),
+            "Xwayland read the seat's input"
+        );
+    }
+
     /// `release_buttons` (the desktop's pointer left with a button held):
     /// the button goes up through the seat it went down through, so the X
     /// server's state is released (an XTest release of a button its XTest
-    /// device never pressed changes nothing).
+    /// device never pressed changes nothing). G7b item 4: each question to
+    /// the X server waits until Xwayland has read the seat's input
+    /// ([`seat_read`]); the wlhost thread is stalled before the press and
+    /// before the leave, which is the race the test lost about 2 in 9
+    /// whole-binary runs (`settle` is no seat barrier), made to happen.
     #[test]
     fn a_held_button_goes_up_through_the_seat_when_the_pointer_leaves() {
         let mut bed = xwayland_bed!();
         let (w, _, _core) = shown(&mut bed);
         enter(&mut bed, w, (100.0, 80.0));
+        stall(&bed, 100);
         button(&mut bed, 60, 0x110, true);
         bed.settle();
+        seat_read(&bed);
         assert_eq!(buttons_held(&bed) & 0b10, 0b10, "button 1 is down");
         let surface = bed.state.windows[&w].surface.clone();
+        stall(&bed, 100);
         pointer(
             &mut bed,
             wl_pointer::Event::Leave {
@@ -1610,6 +1837,7 @@ mod bed_tests {
         );
         frame(&mut bed);
         bed.settle();
+        seat_read(&bed);
         assert!(bed.state.buttons_down.is_empty());
         assert_eq!(buttons_held(&bed) & 0b10, 0, "button 1 went up in X");
     }
@@ -1792,6 +2020,24 @@ mod bed_tests {
                 surface,
                 keys: Vec::new(),
             },
+            &(),
+            &bed.wl,
+            &bed.qh,
+        );
+    }
+
+    /// The desktop's keyboard leaves shown window `w`.
+    fn keyboard_leave(bed: &mut Bed, w: Window, serial: u32) {
+        let surface = bed.state.windows[&w].surface.clone();
+        let kbd = bed
+            .state
+            .keyboard
+            .clone()
+            .expect("the bridge has a keyboard");
+        Dispatch::<wl_keyboard::WlKeyboard, ()>::event(
+            &mut bed.state,
+            &kbd,
+            wl_keyboard::Event::Leave { serial, surface },
             &(),
             &bed.wl,
             &bed.qh,
@@ -2045,62 +2291,295 @@ mod bed_tests {
         );
     }
 
-    /// fb2 item 2 (a) and the task's "XTest stays for mouse-look": while
-    /// the desktop's pointer is locked, its relative motion moves the
-    /// reverse master through the master's own XTest pointer (not the
-    /// seat's slave), and a click right after it, through the seat, is at
-    /// the position that motion made, with Xwayland stopped between the two
-    /// so that the click would be worked first if the bridge had not
-    /// waited. (`relative_motion` asks XIQueryPointer right after the XTest
-    /// motion: that round trip is what orders it, with or without the mark
-    /// `x_input_follows` leaves.)
+    /// A mouse-look step of the desktop's relative motion `d`
+    /// (accelerated) and `du` (unaccelerated), as `after_dispatch` works it.
+    fn look(bed: &mut Bed, d: (f64, f64), du: (f64, f64)) {
+        bed.state
+            .relative_motion(super::super::RelMotion { utime: 7000, d, du });
+    }
+
+    /// The raw motions `c` gets (5 s at most for `n`), the zero ones (the
+    /// bridge's own moves) left out.
+    #[allow(clippy::type_complexity)]
+    fn nonzero_raws(
+        c: &RustConnection,
+        n: usize,
+    ) -> Vec<(u16, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> {
+        let nonzero = |r: &(u16, Option<f64>, Option<f64>, Option<f64>, Option<f64>)| {
+            r.3.is_some_and(|v| v != 0.0) || r.4.is_some_and(|v| v != 0.0)
+        };
+        raw_motions(&events_until(c, |e| {
+            raw_motions(e).iter().filter(|r| nonzero(r)).count() >= n
+        }))
+        .into_iter()
+        .filter(nonzero)
+        .collect()
+    }
+
+    /// G7b item 1 (the G7 judge's note 1, the supervisor's decision): while
+    /// the desktop's pointer is locked, its relative motion moves the X
+    /// pointer through the seat, as GNOME's Xwayland's warp emulator does
+    /// (`dispatch_relative_motion_with_warp`: one POINTER_RELATIVE event of
+    /// xwayland-relative-pointer, the raw event of the desktop's deltas and
+    /// a motion by them). The XI2 client gets the step's motion, then a
+    /// click, from that one slave with no SlaveSwitch (with XTest's motion it
+    /// got the reverse master's XTest pointer, then a SlaveSwitch); its
+    /// RawMotion carries the accelerated and the unaccelerated deltas (dix
+    /// puts the unaccelerated ones in the raw values, getevents.c
+    /// set_raw_valuators). The pointer moves by the accelerated motion (no
+    /// acceleration of Xwayland's own: no POINTER_ACCELERATE), whole pixels,
+    /// the fraction kept: a step under a pixel is the raw event alone, and
+    /// the next one takes its fraction along. Xwayland is stopped between the
+    /// step and the click, so the click would be worked first if the two
+    /// were not in order.
     #[test]
-    fn a_click_after_a_mouse_look_motion_is_where_that_motion_put_the_pointer() {
+    fn a_mouse_look_motion_and_a_click_come_from_one_slave_with_the_raw_deltas() {
         let mut bed = xwayland_bed!();
         let (w, _c, _core) = shown(&mut bed);
         let seat = seat_device(&bed, "xwayland-relative-pointer");
         let xtest = xtest_pointer(&bed);
+        let raw = raw_client(&bed);
         enter(&mut bed, w, (100.0, 80.0));
         locked(&mut bed, w);
-        bed.state.seat_barrier();
-        let _ = events_until(&bed.client, |_| true);
         let before = x_pointer(&mut bed);
-        bed.state.relative_motion(7.0, 4.0);
+        let _ = events_until(&bed.client, |_| true);
+        let _ = nonzero_raws(&raw, 0);
+        look(&mut bed, (7.5, 4.25), (3.0, 2.0));
         let after = bed.state.last_pos.unwrap();
-        assert_eq!(after, (before.0 + 7, before.1 + 4), "XTest moved it");
+        assert_eq!(
+            after,
+            (before.0 + 7, before.1 + 4),
+            "moved by the accelerated motion, in whole pixels"
+        );
+        // 0.5 + 0.25 and 0.25 + 0.5: under a pixel, the raw event alone
+        look(&mut bed, (0.25, 0.5), (0.125, 0.25));
+        assert_eq!(x_pointer(&mut bed), after, "under a pixel: not moved");
+        // 0.75 + 0.5 and 0.75 + 0.5: one pixel each way
+        look(&mut bed, (0.5, 0.5), (0.25, 0.25));
+        let after = (after.0 + 1, after.1 + 1);
+        assert_eq!(bed.state.last_pos, Some(after), "the fractions add up");
         let resume = stop_xwayland(&bed, 200);
         button(&mut bed, 70, 0x110, true);
         button(&mut bed, 71, 0x110, false);
         resume.join().unwrap();
         bed.state.x.flush().unwrap();
-        let events = events_until(&bed.client, |e| !xi_presses(e).is_empty());
-        let presses = xi_presses(&events);
+        let got = xi(&events_until(&bed.client, |e| !xi_presses(e).is_empty()));
+        let first = got
+            .iter()
+            .position(|x| matches!(x, Xi::Motion(..)))
+            .expect("the steps' motions");
         assert_eq!(
-            presses,
-            [(seat, f64::from(after.0), f64::from(after.1))],
-            "the press, through the seat, where the XTest motion put the pointer"
+            got[first..],
+            [
+                Xi::Motion(seat, f64::from(before.0 + 7), f64::from(before.1 + 4), None),
+                Xi::Motion(seat, f64::from(after.0), f64::from(after.1), None),
+                Xi::Press(seat, 1, false),
+            ],
+            "the steps' motions and the click, from xwayland-relative-pointer: {got:?}"
         );
-        let moved = xi(&events).into_iter().find_map(|x| match x {
-            Xi::Motion(src, mx, my, None)
-                if (mx, my) == (f64::from(after.0), f64::from(after.1)) =>
-            {
-                Some(src)
-            }
-            _ => None,
-        });
+        assert!(
+            !got.iter()
+                .any(|x| matches!(x, Xi::SlaveSwitch(_)) || x_source(x) == xtest),
+            "no SlaveSwitch, nothing from the reverse master's XTest pointer: {got:?}"
+        );
         assert_eq!(
-            moved,
-            Some(xtest),
-            "the mouse-look motion is the reverse master's XTest pointer's"
+            nonzero_raws(&raw, 3),
+            [
+                (seat, Some(7.5), Some(4.25), Some(3.0), Some(2.0)),
+                (seat, Some(0.25), Some(0.5), Some(0.125), Some(0.25)),
+                (seat, Some(0.5), Some(0.5), Some(0.25), Some(0.25)),
+            ],
+            "every step's raw event, with the desktop's deltas"
+        );
+        // leftwards: 0.25 - 0.5 is a quarter pixel left of the pixel's
+        // edge, so the pointer is in the pixel to the left (R's position
+        // is fractional, its root coordinate that pixel)
+        look(&mut bed, (-0.5, -0.25), (-0.5, -0.25));
+        assert_eq!(
+            bed.state.last_pos,
+            Some((after.0 - 1, after.1)),
+            "the pixel the fractional position is in"
         );
     }
 
-    /// fb2 item 2 (a), the other direction (the verifier's M1): a click
-    /// through the seat, then a locked relative motion: the XTest motion
-    /// goes after the click, so the press is at the position before it. The
-    /// wlhost thread is stalled so that the click is not yet written when
-    /// the motion goes out; only the seat barrier of `x_input_follows`
-    /// keeps the motion back until Xwayland has read the click.
+    /// G7b item 1, what the step's server grab costs other X clients: while
+    /// mouse-look steps go out (400, one every 2 ms, the routes taking turns
+    /// two by two), another client times its round trips (GetInputFocus)
+    /// back to back; each is put to the route that was on when it started.
+    /// On the seat a round trip that meets a step's grab waits until the
+    /// step is read; on XTest nothing holds it. Printed: p50, p95 and the
+    /// longest, per route. A measurement, run on its own
+    /// (`--include-ignored other_clients_round_trips --nocapture`).
+    #[test]
+    #[ignore = "a measurement: run explicitly"]
+    fn other_clients_round_trips_during_mouse_look_measured() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        enter(&mut bed, w, (150.0, 100.0));
+        locked(&mut bed, w);
+        let other = bed.connect();
+        let route = Arc::new(AtomicU8::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let timer = {
+            let (route, stop) = (route.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut ms = [Vec::new(), Vec::new()];
+                while !stop.load(Ordering::Relaxed) {
+                    let on = route.load(Ordering::Relaxed);
+                    let t0 = Instant::now();
+                    other.get_input_focus().unwrap().reply().unwrap();
+                    ms[usize::from(on)].push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                ms
+            })
+        };
+        for i in 0..400u32 {
+            let seat = (i / 2) % 2 == 1;
+            set_route(&mut bed, seat);
+            route.store(u8::from(seat), Ordering::Relaxed);
+            let dx = if i % 2 == 0 { 3.0 } else { -3.0 };
+            bed.state.relative_motion_by(dx, 0.0);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::Relaxed);
+        let ms = timer.join().unwrap();
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        let at = |v: &[f64], q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        for (name, mut v) in ["XTest", "seat"].iter().zip(ms) {
+            v.sort_by(f64::total_cmp);
+            println!(
+                "other client's round trips during mouse-look, {name}: {} of them, p50 {:.3} p95 {:.3} p99 {:.3} p99.9 {:.3} max {:.3} ms (loadavg {})",
+                v.len(),
+                at(&v, 0.5),
+                at(&v, 0.95),
+                at(&v, 0.99),
+                at(&v, 0.999),
+                at(&v, 1.0),
+                load.trim()
+            );
+        }
+        let mut held: Vec<f64> = bed
+            .state
+            .seat_route
+            .as_ref()
+            .unwrap()
+            .look_holds
+            .borrow()
+            .iter()
+            .map(|d| d.as_secs_f64() * 1000.0)
+            .collect();
+        held.sort_by(f64::total_cmp);
+        println!(
+            "other client's round trips during mouse-look: the seat's steps held the server grab {} times, p50 {:.3} p95 {:.3} max {:.3} ms",
+            held.len(),
+            at(&held, 0.5),
+            at(&held, 0.95),
+            at(&held, 1.0)
+        );
+        bed.state.unlock();
+    }
+
+    /// G7b item 1, the step's server grab: a client's warp (a game's warp
+    /// back to its window's centre) that reaches the X server while a
+    /// mouse-look step is on its way is not undone by the step: the step is
+    /// done at the position it read and the warp after it, as GNOME's
+    /// Xwayland applies the warp emulator's relative event to whatever
+    /// position the pointer has. The warp is sent (from another connection)
+    /// between the step's query and its sending ([`SeatRoute::before_look`]),
+    /// and the wlhost thread writes the step 5 ms later: without the grab the
+    /// X server does the warp first, and the step then moves the pointer to
+    /// the old position plus the step, the warp lost.
+    #[test]
+    fn a_clients_warp_during_a_mouse_look_step_is_not_undone() {
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        enter(&mut bed, w, (100.0, 80.0));
+        locked(&mut bed, w);
+        let before = x_pointer(&mut bed);
+        let centre = (200i16, 150i16);
+        let warper = std::sync::Arc::new(bed.connect());
+        // (XInput's opcode known before the grab: its QueryExtension would
+        // wait for the ungrab, which waits for this)
+        warper
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let (root, dev) = (bed.root, bed.state.devs.pointer);
+        let c = warper.clone();
+        bed.state.seat_route.as_mut().unwrap().before_look = Some(Box::new(move || {
+            c.xinput_xi_warp_pointer(
+                x11rb::NONE,
+                root,
+                0,
+                0,
+                0,
+                0,
+                i32::from(centre.0) << 16,
+                i32::from(centre.1) << 16,
+                dev,
+            )
+            .unwrap();
+            c.flush().unwrap();
+        }));
+        stall(&bed, 5);
+        bed.state.relative_motion_by(5.0, 3.0);
+        bed.state.seat_route.as_mut().unwrap().before_look = None;
+        warper.sync().unwrap();
+        assert_eq!(
+            x_pointer(&mut bed),
+            centre,
+            "the client's warp, after the step from {before:?}"
+        );
+    }
+
+    /// G7b item 1, the step's barrier: a step reads the X pointer's
+    /// position once Xwayland has read what the seat was sent before it, so
+    /// a motion still on its way (here one of the bridge's own, with the
+    /// wlhost thread stalled) is where the step starts from.
+    #[test]
+    fn a_mouse_look_step_starts_where_the_seats_motion_on_its_way_put_the_pointer() {
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        enter(&mut bed, w, (100.0, 80.0));
+        locked(&mut bed, w);
+        let _ = x_pointer(&mut bed);
+        stall(&bed, 100);
+        bed.state.fake_motion(0, 160, 140);
+        bed.state.relative_motion_by(5.0, 3.0);
+        assert_eq!(x_pointer(&mut bed), (165, 143));
+    }
+
+    /// G7b item 1: a step to the point the seat's last motion went to
+    /// still moves the X pointer when a client warped it away since (the
+    /// seat forgets its last motion before each step; wlhost would drop a
+    /// motion to the same point, as mutter does).
+    #[test]
+    fn a_mouse_look_step_back_to_the_seats_last_point_after_a_clients_warp_moves_the_pointer() {
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        enter(&mut bed, w, (100.0, 80.0));
+        locked(&mut bed, w);
+        let start = x_pointer(&mut bed);
+        bed.state.relative_motion_by(5.0, 0.0);
+        assert_eq!(x_pointer(&mut bed), (start.0 + 5, start.1));
+        client_warp(&bed, start.0 + 10, start.1);
+        bed.state.relative_motion_by(-5.0, 0.0);
+        assert_eq!(
+            x_pointer(&mut bed),
+            (start.0 + 5, start.1),
+            "the step from the warped position, to the seat's last point"
+        );
+    }
+
+    /// The other direction (the G7r2 verifier's M1): a click through the
+    /// seat, then a mouse-look step: the step goes after the click, so the
+    /// press is at the position before it. The wlhost thread is stalled so
+    /// that the click is not yet written when the step goes out; the step's
+    /// seat barrier waits for it before the step reads the pointer's
+    /// position, and both go on the seat's one channel.
     #[test]
     fn a_mouse_look_motion_after_a_click_goes_after_it() {
         let mut bed = xwayland_bed!();
@@ -2113,7 +2592,7 @@ mod bed_tests {
         let before = x_pointer(&mut bed);
         stall(&bed, 100);
         button(&mut bed, 72, 0x110, true);
-        bed.state.relative_motion(7.0, 4.0);
+        bed.state.relative_motion_by(7.0, 4.0);
         button(&mut bed, 73, 0x110, false);
         bed.state.x.flush().unwrap();
         let presses = xi_presses(&events_until(&bed.client, |e| !xi_presses(e).is_empty()));
@@ -2125,59 +2604,9 @@ mod bed_tests {
         assert_eq!(x_pointer(&mut bed), (before.0 + 7, before.1 + 4));
     }
 
-    /// fb2 item 2 (a) again, with the XTest motion written out at once:
-    /// `relative_motion`'s XIQueryPointer right after the motion has a seat
-    /// barrier of its own, which keeps a motion still in x11rb's write buffer
-    /// behind the click; a motion the buffer writes out itself (it was full:
-    /// x11rb writes its 16 KiB buffer when the next request does not fit,
-    /// rust_connection/write_buffer.rs) is only kept behind the click by
-    /// `x_input_follows`. The bridge's buffer is filled with no-ops so that
-    /// the request after the XTest motion writes it out, at each fill level
-    /// around the one that does it.
-    #[test]
-    fn a_mouse_look_motion_written_out_at_once_still_goes_after_the_click() {
-        let mut bed = xwayland_bed!();
-        let (w, _c, _core) = shown(&mut bed);
-        let seat = seat_device(&bed, "xwayland-relative-pointer");
-        x11rb::connection::RequestConnection::extension_information(
-            &bed.state.x,
-            x11rb::protocol::xtest::X11_EXTENSION_NAME,
-        )
-        .unwrap()
-        .expect("XTEST");
-        enter(&mut bed, w, (100.0, 80.0));
-        locked(&mut bed, w);
-        let mut wrong = Vec::new();
-        // 16384 bytes: 4087 four-byte no-ops and the 36-byte FakeInput fill
-        // it, and the no-op after the motion writes it out
-        for (i, noops) in (4080u32..=4094).enumerate() {
-            bed.state.seat_barrier();
-            let _ = events_until(&bed.client, |_| true);
-            let before = x_pointer(&mut bed);
-            stall(&bed, 60);
-            button(&mut bed, 300 + 2 * noops, 0x110, true);
-            for _ in 0..noops {
-                bed.state.x.no_operation().unwrap().ignore_error();
-            }
-            let dx = if i % 2 == 0 { 3.0 } else { -3.0 };
-            bed.state.relative_motion(dx, 0.0);
-            button(&mut bed, 301 + 2 * noops, 0x110, false);
-            bed.state.x.flush().unwrap();
-            let presses = xi_presses(&events_until(&bed.client, |e| !xi_presses(e).is_empty()));
-            if presses != [(seat, f64::from(before.0), f64::from(before.1))] {
-                wrong.push((noops, before, presses));
-            }
-        }
-        assert!(
-            wrong.is_empty(),
-            "presses not where the pointer was before the motion that followed: {wrong:?}"
-        );
-    }
-
     /// fb2 item 2 (b): after mouse-look the desktop's pointer moves back to
     /// the last point the seat was sent before the lock; the X pointer goes
-    /// there, though the seat's last motion went there too, since XTest
-    /// moved it meanwhile (`seat_forget_motion` after the XTest motion).
+    /// there (the seat's last motion was the step's since).
     #[test]
     fn after_mouse_look_a_motion_back_to_the_seats_last_point_moves_the_pointer() {
         let mut bed = xwayland_bed!();
@@ -2185,7 +2614,7 @@ mod bed_tests {
         enter(&mut bed, w, (100.0, 80.0));
         let start = x_pointer(&mut bed);
         locked(&mut bed, w);
-        bed.state.relative_motion(9.0, 5.0);
+        bed.state.relative_motion_by(9.0, 5.0);
         assert_eq!(x_pointer(&mut bed), (start.0 + 9, start.1 + 5));
         // the cursor shows again: the lock ends
         if let Some(c) = bed.state.cursor.as_mut() {
@@ -2199,6 +2628,55 @@ mod bed_tests {
             x_pointer(&mut bed),
             start,
             "the X pointer back at the seat's last point"
+        );
+    }
+
+    /// D1 (the G7r2 verifier): mutter deactivates a persistent lock when the
+    /// window stops appearing focused (`unlocked`,
+    /// meta-wayland-pointer-constraints.c), and the bridge keeps its lock,
+    /// inactive. The desktop's motion then goes to the seat with its
+    /// relative motion, as the desktop sent it: the motion and the click
+    /// after it come from xwayland-relative-pointer with no SlaveSwitch, and
+    /// the raw event carries the deltas (not an absolute device's motion
+    /// from xwayland-pointer with raw events of the position).
+    #[test]
+    fn after_mutters_unlocked_the_desktops_relative_motion_still_reaches_the_seat() {
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        let seat = seat_device(&bed, "xwayland-relative-pointer");
+        let raw = raw_client(&bed);
+        enter(&mut bed, w, (100.0, 80.0));
+        locked(&mut bed, w);
+        let lp = *bed.mutter.books().locked_pointer_ids.last().unwrap();
+        bed.mutter.lock_event(lp, false);
+        bed.settle();
+        assert!(
+            bed.state
+                .lock
+                .as_ref()
+                .is_some_and(|l| !l.active && !l.pending),
+            "the lock kept, inactive"
+        );
+        let _ = x_pointer(&mut bed);
+        let _ = events_until(&bed.client, |_| true);
+        let _ = nonzero_raws(&raw, 0);
+        motion(&mut bed, 140, (120.0, 90.0), (6.0, 3.0));
+        button(&mut bed, 141, 0x110, true);
+        button(&mut bed, 142, 0x110, false);
+        bed.state.x.flush().unwrap();
+        let got = xi(&events_until(&bed.client, |e| !xi_presses(e).is_empty()));
+        assert_eq!(
+            got,
+            [
+                Xi::Motion(seat, 170.0, 140.0, None),
+                Xi::Press(seat, 1, false)
+            ],
+            "the motion and the click from xwayland-relative-pointer, no SlaveSwitch"
+        );
+        assert_eq!(
+            nonzero_raws(&raw, 1).first().copied(),
+            Some((seat, Some(6.0), Some(3.0), Some(6.0), Some(3.0))),
+            "the desktop's deltas"
         );
     }
 
@@ -2310,6 +2788,179 @@ mod bed_tests {
         );
     }
 
+    /// A core connection whose ClientPointer is the reverse master (so XKB
+    /// gives its events that master's keyboard state), the XTest extension
+    /// known to the bridge's connection, the pointer and the keyboard on
+    /// window `c`.
+    fn shift_bed(bed: &mut Bed, c: Window, core: &RustConnection) {
+        core.xinput_xi_set_client_pointer(x11rb::NONE, bed.state.devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        x11rb::connection::RequestConnection::extension_information(
+            &bed.state.x,
+            x11rb::protocol::xtest::X11_EXTENSION_NAME,
+        )
+        .unwrap()
+        .expect("XTEST");
+        enter(bed, c, (20.0, 20.0));
+        keyboard_enter(bed, c, 100);
+        bed.settle();
+        bed.state.seat_barrier();
+    }
+
+    /// The core ButtonPress events' state, `n` of them (5 s at most).
+    fn press_states(core: &RustConnection, n: usize) -> Vec<u16> {
+        let states = |e: &[Event]| -> Vec<u16> {
+            e.iter()
+                .filter_map(|e| match e {
+                    Event::ButtonPress(b) => Some(u16::from(b.state)),
+                    _ => None,
+                })
+                .collect()
+        };
+        states(&events_until(core, |e| states(e).len() >= n))
+    }
+
+    /// G7b item 5 (the G7r2 judge's note 2): the desktop's keyboard leaves
+    /// the window while Shift is held over a click through the seat: the
+    /// leave's XTest release of Shift (`release_keys`) goes after the click,
+    /// which still carries ShiftMask, with the wlhost thread stalled so that
+    /// the click is not yet written when the release goes out (the leave's
+    /// seat barrier).
+    #[test]
+    fn the_keyboards_leave_releases_a_shift_after_the_click_before_it() {
+        let mut bed = xwayland_bed!();
+        let (_, c, core) = shown(&mut bed);
+        shift_bed(&mut bed, c, &core);
+        // KEY_LEFTSHIFT
+        key(&mut bed, 101, 42, true);
+        stall(&bed, 100);
+        button(&mut bed, 102, 0x110, true);
+        keyboard_leave(&mut bed, c, 103);
+        button(&mut bed, 104, 0x110, false);
+        bed.state.x.flush().unwrap();
+        let states = press_states(&core, 1);
+        assert_eq!(
+            states.first().map(|s| s & 1),
+            Some(1),
+            "the click carries ShiftMask ({states:?})"
+        );
+    }
+
+    /// G7b item 5: the deferred leave of the bridge's own drag, applied
+    /// once the drag ends without a keyboard enter (`apply_deferred_leave`,
+    /// from the loop's after-dispatch, no handler's mark before it), releases
+    /// the keys as the leave does: after a click on its way to the seat, so
+    /// the click carries ShiftMask (the wlhost thread stalled).
+    #[test]
+    fn the_deferred_leave_releases_a_shift_after_the_click_before_it() {
+        let mut bed = xwayland_bed!();
+        let (_, c, core) = shown(&mut bed);
+        shift_bed(&mut bed, c, &core);
+        key(&mut bed, 101, 42, true);
+        bed.settle();
+        bed.state.seat_barrier();
+        stall(&bed, 100);
+        button(&mut bed, 102, 0x110, true);
+        bed.state.dnd_deferred_leave = Some(c);
+        bed.state.apply_deferred_leave();
+        button(&mut bed, 103, 0x110, false);
+        bed.state.x.flush().unwrap();
+        let states = press_states(&core, 1);
+        assert_eq!(
+            states.first().map(|s| s & 1),
+            Some(1),
+            "the click carries ShiftMask ({states:?})"
+        );
+    }
+
+    /// The same ordering where a shown window goes away while the keyboard
+    /// is on it (`hide`, whose `release_keys` had no mark of its own): the
+    /// XTest release of Shift goes after the click on its way to the seat,
+    /// which carries ShiftMask (the wlhost thread stalled).
+    #[test]
+    fn a_shown_windows_going_away_releases_a_shift_after_the_click_before_it() {
+        let mut bed = xwayland_bed!();
+        let (_, c, core) = shown(&mut bed);
+        shift_bed(&mut bed, c, &core);
+        key(&mut bed, 101, 42, true);
+        stall(&bed, 100);
+        button(&mut bed, 102, 0x110, true);
+        bed.state.hide(c, &bed.qh);
+        bed.state.x.flush().unwrap();
+        let states = press_states(&core, 1);
+        assert_eq!(
+            states.first().map(|s| s & 1),
+            Some(1),
+            "the click carries ShiftMask ({states:?})"
+        );
+    }
+
+    /// And where the desktop's seat loses its keyboard (`wl_seat`
+    /// capabilities without it): the keys it held are released after the
+    /// click on its way to the seat, which carries ShiftMask.
+    #[test]
+    fn the_seat_losing_its_keyboard_releases_a_shift_after_the_click_before_it() {
+        let mut bed = xwayland_bed!();
+        let (_, c, core) = shown(&mut bed);
+        shift_bed(&mut bed, c, &core);
+        key(&mut bed, 101, 42, true);
+        stall(&bed, 100);
+        button(&mut bed, 102, 0x110, true);
+        let seat = bed
+            .state
+            .seat
+            .clone()
+            .expect("the bridge has the desktop's seat");
+        Dispatch::<wl_seat::WlSeat, ()>::event(
+            &mut bed.state,
+            &seat,
+            wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(wl_seat::Capability::Pointer),
+            },
+            &(),
+            &bed.wl,
+            &bed.qh,
+        );
+        bed.state.x.flush().unwrap();
+        let states = press_states(&core, 1);
+        assert_eq!(
+            states.first().map(|s| s & 1),
+            Some(1),
+            "the click carries ShiftMask ({states:?})"
+        );
+    }
+
+    /// G7b item 5, the other direction: a click through the seat right
+    /// after the keyboard's leave released Shift (XTest) goes after that
+    /// release (the leave's mark: the click waits for an X round trip), with
+    /// Xwayland stopped over both so that, woken, it would work the seat's
+    /// click first: the press carries no ShiftMask.
+    #[test]
+    fn a_click_after_the_keyboards_leave_goes_after_its_releases() {
+        let mut bed = xwayland_bed!();
+        let (_, c, core) = shown(&mut bed);
+        shift_bed(&mut bed, c, &core);
+        key(&mut bed, 101, 42, true);
+        bed.settle();
+        // the key's own mark taken by a query of the bridge's (its round
+        // trip orders the key): only the leave's can hold the click back
+        assert!(bed.state.query_pointer().is_some());
+        let resume = stop_xwayland(&bed, 200);
+        keyboard_leave(&mut bed, c, 102);
+        button(&mut bed, 103, 0x110, true);
+        resume.join().unwrap();
+        button(&mut bed, 104, 0x110, false);
+        bed.state.x.flush().unwrap();
+        let states = press_states(&core, 1);
+        assert_eq!(
+            states.first().map(|s| s & 1),
+            Some(0),
+            "the click after the leave's release of Shift ({states:?})"
+        );
+    }
+
     /// The verifier's M2 and the supervisor's decision: a desktop motion
     /// frame with no relative motion (an absolute device: mutter sends no
     /// relative motion for a VM tablet or the remote-desktop pointer,
@@ -2402,6 +3053,9 @@ mod bed_tests {
             Instant::now(),
         );
         assert_eq!(held, None, "held: X is authoritative");
+        // (the press read: `sync_held`'s barrier before the configure then
+        // waits for nothing while Xwayland is stopped)
+        bed.state.seat_barrier();
         let _ = events_until(&core, |_| true);
         let resume = stop_xwayland(&bed, 200);
         button(&mut bed, 111, 0x110, false);
@@ -2424,6 +3078,76 @@ mod bed_tests {
             order,
             ["configure", "release"],
             "the sync's ConfigureNotify, then the release: {events:?}"
+        );
+    }
+
+    /// G7b item 5 (the G7r2 judge's note 2): the pointer leaves the window
+    /// with a button held (`release_buttons`), and the release brings the
+    /// window sync's configure of the held window: the release through the
+    /// seat goes before it, as XTest's release did on its one connection
+    /// (`sync_held`'s seat barrier). The wlhost thread is stalled so that
+    /// the release is not yet written when the configure goes out.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_release_on_the_pointers_leave_goes_before_the_window_sync_it_brings() {
+        let mut bed = xwayland_bed!();
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        {
+            let s = bed.state.sync.as_mut().unwrap();
+            s.available = true;
+            s.on = true;
+        }
+        let (_, c, core) = shown(&mut bed);
+        core.change_window_attributes(
+            c,
+            &ChangeWindowAttributesAux::new().event_mask(
+                EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::STRUCTURE_NOTIFY,
+            ),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        enter(&mut bed, c, (20.0, 20.0));
+        button(&mut bed, 120, 0x110, true);
+        bed.settle();
+        let held = bed.state.sync.as_mut().unwrap().geo.changed(
+            c,
+            crate::xvfb::winsync::Rect::new(400, 50, 240, 220),
+            0,
+            1,
+            Instant::now(),
+        );
+        assert_eq!(held, None, "held: X is authoritative");
+        bed.state.seat_barrier();
+        let _ = events_until(&core, |_| true);
+        stall(&bed, 100);
+        let surface = bed.state.windows[&c].surface.clone();
+        pointer(
+            &mut bed,
+            wl_pointer::Event::Leave {
+                serial: 121,
+                surface,
+            },
+        );
+        frame(&mut bed);
+        bed.state.x.flush().unwrap();
+        let order = |events: &[Event]| -> Vec<&'static str> {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::ConfigureNotify(n) if n.window == c && n.response_type & 0x80 == 0 => {
+                        Some("configure")
+                    }
+                    Event::ButtonRelease(_) => Some("release"),
+                    _ => None,
+                })
+                .collect()
+        };
+        let events = events_until(&core, |e| order(e).len() >= 2);
+        assert_eq!(
+            order(&events),
+            ["release", "configure"],
+            "the release, then the sync's ConfigureNotify: {events:?}"
         );
     }
 
@@ -2579,9 +3303,13 @@ mod bed_tests {
     /// (i) a click right after a key (an X round trip first), (ii) a key
     /// right after a motion (a seat barrier first), (iii) an enter into a
     /// second shown window (its raise, then a round trip), (iv) a click
-    /// while mouse-look moves the pointer by XTest, (v) a mouse-look motion
-    /// right after a click (a barrier), (vi) steady motion with the cursor
-    /// hidden and no lock (a barrier before each motion's XIQueryPointer).
+    /// right after a mouse-look step, (v) a mouse-look step right after a
+    /// click (on the seat: the step's barrier, its grabbed query, the step and
+    /// its read under the grab; on XTest: a barrier, then XTest's relative
+    /// motion), (vi) steady motion with the cursor hidden and no lock (a
+    /// barrier before each motion's XIQueryPointer), (vii) steady mouse-look
+    /// steps (G7b item 1: the seat's grabbed step against XTest's relative
+    /// motion).
     /// The seat's p95 within 1 ms of XTest's in each. A measurement, run on
     /// its own (`cargo test --features gnome,xvfb -- --include-ignored
     /// channel_changes --nocapture`, alone and beside the rest of the test
@@ -2638,10 +3366,10 @@ mod bed_tests {
             serial
         };
         let mut results = Vec::new();
-        for case in ["i", "ii", "iii", "iv", "v", "vi"] {
+        for case in ["i", "ii", "iii", "iv", "v", "vi", "vii"] {
             enter(&mut bed, a, (100.0, 80.0));
             bed.settle();
-            if matches!(case, "iv" | "v") {
+            if matches!(case, "iv" | "v" | "vii") {
                 locked(&mut bed, a);
             }
             if case == "vi" {
@@ -2702,7 +3430,7 @@ mod bed_tests {
                             t0.elapsed()
                         }
                         "iv" => {
-                            bed.state.relative_motion(dx, 0.0);
+                            bed.state.relative_motion_by(dx, 0.0);
                             let t0 = Instant::now();
                             button(&mut bed, next(), 0x110, true);
                             bed.state.x.flush().unwrap();
@@ -2714,7 +3442,7 @@ mod bed_tests {
                         "v" => {
                             button(&mut bed, next(), 0x110, true);
                             let t0 = Instant::now();
-                            bed.state.relative_motion(dx, 0.0);
+                            bed.state.relative_motion_by(dx, 0.0);
                             bed.state.x.flush().unwrap();
                             assert!(
                                 spin_until(&bed.client, |e| matches!(e, Event::XinputMotion(_))),
@@ -2723,6 +3451,16 @@ mod bed_tests {
                             let took = t0.elapsed();
                             button(&mut bed, next(), 0x110, false);
                             took
+                        }
+                        "vii" => {
+                            let t0 = Instant::now();
+                            bed.state.relative_motion_by(dx, 0.0);
+                            bed.state.x.flush().unwrap();
+                            assert!(
+                                spin_until(&bed.client, |e| matches!(e, Event::XinputMotion(_))),
+                                "{case} {i}"
+                            );
+                            t0.elapsed()
                         }
                         _ => {
                             let want = 50.0 + x;
@@ -2750,7 +3488,7 @@ mod bed_tests {
                     break;
                 }
             }
-            if matches!(case, "iv" | "v") {
+            if matches!(case, "iv" | "v" | "vii") {
                 bed.state.unlock();
             }
             if case == "vi" {

@@ -17751,6 +17751,114 @@ pub(super) mod tests {
         the_bridges_enter_then_the_press(&bed, w, 1);
     }
 
+    /// The X round trips the pointer's input waited for so far on the seat (`seatroute::SeatRoute::round_trips`).
+    fn seat_round_trips(bed: &Bed) -> u32 {
+        bed.state.seat_route.as_ref().unwrap().round_trips.get()
+    }
+
+    #[test]
+    fn on_the_seat_a_click_after_a_key_and_a_due_motion_pays_one_round_trip() {
+        // G7b item 3 (the G7r2 verifier's correction 5): a click right after a key (whose XTest request the seat's
+        // next input must follow) and a motion whose crossing is not settled yet: `crossing_settle`'s round trip
+        // also orders the key, so the click through the seat pays no second one
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.button(0x110, true);
+        bed.state.button(0x110, false);
+        // (the first click read by Xwayland before the settle, so that what it makes is worked there)
+        bed.state.seat_barrier();
+        bed.settle();
+        // inside W: due (device 2 is parked under W), with no crossing to send
+        bed.state.motion(w, 110.0, 80.0, None);
+        assert!(bed.state.crossing.unsettled(), "the motion is due");
+        let sent = bed.state.crossing.sent();
+        // what the key handler does: its mark, then the XTest key (KEY_A)
+        bed.state.x_input_follows();
+        bed.state.key(30, true);
+        let before = seat_round_trips(&bed);
+        bed.state.button(0x110, true);
+        assert_eq!(
+            seat_round_trips(&bed) - before,
+            1,
+            "the settle's round trip, and none of the seat's own"
+        );
+        assert!(!bed.state.crossing.unsettled(), "settled");
+        assert_eq!(bed.state.crossing.sent(), sent, "nothing withheld");
+        bed.state.button(0x110, false);
+        bed.state.x_input_follows();
+        bed.state.key(30, false);
+        bed.settle();
+    }
+
+    /// p50 and p95 of `ms`.
+    fn quantiles(mut ms: Vec<f64>) -> (f64, f64) {
+        ms.sort_by(f64::total_cmp);
+        let at = |q: f64| ms[((ms.len() - 1) as f64 * q).round() as usize];
+        (at(0.5), at(0.95))
+    }
+
+    #[test]
+    #[ignore = "a measurement: run explicitly (`--include-ignored with_the_fixer_on_measured --nocapture`)"]
+    fn on_the_seat_the_handlers_with_the_fixer_on_measured() {
+        // G7b items 3 and 5 (the G7r2 judge's note 4), the reverse thread's time in two handlers with the core
+        // crossings' fixer on (every session has it), on the seat and on XTest (the route off) by turns: (a) a click
+        // right after a key and a due motion, 200 each; (b) the enter whose raise may move device 2 into the window
+        // (`Raising`: the seat's motion then waits for the seat's barrier), 10 each, a bed of its own each time.
+        // Printed, not asserted
+        let set_route = |bed: &mut Bed, seat: bool| {
+            bed.state.seat_route.as_mut().unwrap().set_route(seat);
+        };
+        let mut bed = seat_bed!();
+        let (_agent, w) = parked_under_a_shown_window(&mut bed, EventMask::BUTTON_PRESS);
+        bed.state.motion(w, 100.0, 75.0, None);
+        bed.state.button(0x110, true);
+        bed.state.button(0x110, false);
+        bed.settle();
+        let mut click = [Vec::new(), Vec::new()];
+        for i in 0..400u32 {
+            let seat = (i / 2) % 2 == 1;
+            set_route(&mut bed, seat);
+            bed.state.motion(w, 110.0 + f64::from(i % 2), 80.0, None);
+            bed.state.x_input_follows();
+            bed.state.key(30, true);
+            let t0 = Instant::now();
+            bed.state.button(0x110, true);
+            click[usize::from(seat)].push(t0.elapsed().as_secs_f64() * 1000.0);
+            bed.state.button(0x110, false);
+            bed.state.x_input_follows();
+            bed.state.key(30, false);
+            bed.settle();
+            while bed.client.poll_for_event().unwrap().is_some() {}
+        }
+        let mut enter = [Vec::new(), Vec::new()];
+        for i in 0..20u32 {
+            let seat = i % 2 == 1;
+            let mut bed = seat_bed!();
+            let r = Raising::new(&mut bed, RAISE_VARIANTS[0].1, RAISED_B, None);
+            set_route(&mut bed, seat);
+            let t0 = Instant::now();
+            enter_raised(&mut bed, &r);
+            enter[usize::from(seat)].push(t0.elapsed().as_secs_f64() * 1000.0);
+            assert!(!bed.state.crossing.raising(), "the raise's motion went");
+        }
+        let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_default();
+        for (what, ms) in [
+            ("a click after a key and a due motion", click),
+            ("a raising enter", enter),
+        ] {
+            let [x, s] = ms.map(quantiles);
+            println!(
+                "fixer on, {what}: handler XTest p50/p95 {:.3}/{:.3} ms, seat {:.3}/{:.3} ms (loadavg {})",
+                x.0,
+                x.1,
+                s.0,
+                s.1,
+                load.trim()
+            );
+        }
+    }
+
     #[test]
     fn on_the_seat_the_withheld_enter_goes_before_a_wheel_notch_right_after_the_motion() {
         let mut bed = seat_bed!();

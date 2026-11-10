@@ -38,8 +38,10 @@
 //!   cursor of that master is the desktop's cursor over shown windows.
 //!   Mouse-look: when the cursor is blank and the client warps the pointer or
 //!   holds a pointer grab (SDL2's relative mode), the desktop's pointer is
-//!   locked (pointer-constraints) and its unaccelerated relative motion is
-//!   injected as relative XTest motion, as Xwayland emulates warps.
+//!   locked (pointer-constraints) and its relative motion is injected as
+//!   Xwayland emulates warps: as relative XTest motion (the unaccelerated
+//!   deltas) on the stock engines, through the seat's
+//!   xwayland-relative-pointer on `-engine xwayland` (`seatroute`).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
@@ -368,6 +370,15 @@ enum Emulation {
     None,
     Pending,
     Active,
+}
+
+/// The desktop's relative motion (`zwp_relative_pointer_v1`), in logical
+/// units: microseconds, the accelerated and the unaccelerated deltas.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RelMotion {
+    utime: u64,
+    d: (f64, f64),
+    du: (f64, f64),
 }
 
 /// Xwayland's warp emulator stops injecting absolute motion from the warp
@@ -3940,8 +3951,8 @@ struct State {
     popup_done: Vec<Window>,
     /// Pointer-lock state changes: (window, locked).
     lock_events: Vec<bool>,
-    /// Relative motion while locked.
-    relative: Vec<(f64, f64)>,
+    /// The desktop's relative motion, for mouse-look (`relative_motion`).
+    relative: Vec<RelMotion>,
     /// Serial of the last button press on a shown window (for an interactive move).
     press_serial: u32,
     /// A button the header consumed (no XTest press/release reaches X).
@@ -8027,6 +8038,9 @@ impl State {
             self.pointer_on = None;
         }
         if self.keyboard_on == Some(w) {
+            // -engine xwayland: after what the pointer sent the seat, as
+            // for the keyboard's leave (`keyboard.rs`)
+            self.x_input_follows();
             self.release_keys();
             self.keyboard_on = None;
         }
@@ -8641,8 +8655,8 @@ impl State {
             }
         }
         self.expire_pending_lock();
-        for (dx, dy) in std::mem::take(&mut self.relative) {
-            self.relative_motion(dx, dy);
+        for m in std::mem::take(&mut self.relative) {
+            self.relative_motion(m);
         }
         // after the last drain of X events: a window that moved or grew off
         // the X screen goes back on it (P2)
@@ -11043,7 +11057,25 @@ impl State {
         self.update_confine();
     }
 
-    fn relative_motion(&mut self, dx: f64, dy: f64) {
+    /// Tests: a mouse-look step of `(dx, dy)` logical pixels, accelerated
+    /// and unaccelerated alike.
+    #[cfg(test)]
+    fn relative_motion_by(&mut self, dx: f64, dy: f64) {
+        self.relative_motion(RelMotion {
+            utime: 0,
+            d: (dx, dy),
+            du: (dx, dy),
+        });
+    }
+
+    /// The desktop's relative motion while the X pointer is in mouse-look
+    /// (the lock pending or active): it moves the X pointer, by XTest on
+    /// the stock engines (the unaccelerated deltas; the X server does not
+    /// accelerate XTest's relative motion, xtest.c passes no
+    /// POINTER_ACCELERATE), through the seat on `-engine xwayland` (the
+    /// desktop's motion as GNOME's Xwayland's warp emulator applies it,
+    /// `seatroute::State::seat_look`).
+    fn relative_motion(&mut self, m: RelMotion) {
         self.expire_pending_lock();
         // the lock ends when the cursor shows again, or (for one taken for
         // a client's confining grab) when the grab does; a warp-triggered
@@ -11052,29 +11084,60 @@ impl State {
         if self.lock_ended(blank) {
             self.unlock();
         }
+        // from the first event after the warp, pending or active
+        if !self
+            .lock
+            .as_ref()
+            .is_some_and(|l| emulation_applies_relative(l.emulation()))
+        {
+            return;
+        }
         // relative motion is in the compositor's logical units; the X
         // pointer is in X pixels
         let scale = f64::from(self.scale());
-        let (ix, iy, window, grab, before) = {
-            let Some(l) = self.lock.as_mut() else {
-                return;
-            };
-            // from the first event after the warp, pending or active
-            if !emulation_applies_relative(l.emulation()) {
+        let seat = self.on_seat();
+        let Some(l) = self.lock.as_mut() else {
+            return;
+        };
+        let (window, grab, before) = (l.window, l.grab, l.pos);
+        let (x, y) = if seat {
+            // the accelerated motion, as GNOME's Xwayland moves by it (no
+            // acceleration of its own: POINTER_RELATIVE without
+            // POINTER_ACCELERATE); the pixel the X server's fractional
+            // position is in (`floor`), the fraction kept
+            let d = (m.d.0 * scale, m.d.1 * scale);
+            let du = (m.du.0 * scale, m.du.1 * scale);
+            let (rx, ry) = (l.rest.0 + d.0, l.rest.1 + d.1);
+            let (ix, iy) = (rx.floor(), ry.floor());
+            l.rest = (rx - ix, ry - iy);
+            if ix == 0.0 && iy == 0.0 {
+                // under a pixel: the raw event alone
+                self.seat_look_raw(m.utime, d, du);
                 return;
             }
-            let (rx, ry) = (l.rest.0 + dx * scale, l.rest.1 + dy * scale);
+            if self
+                .seat_look(m.utime, d, du, (ix as i16, iy as i16))
+                .is_none()
+            {
+                return;
+            }
+            let Some(p) = self.query_pointer() else {
+                return;
+            };
+            p
+        } else {
+            let (rx, ry) = (l.rest.0 + m.du.0 * scale, l.rest.1 + m.du.1 * scale);
             let (ix, iy) = (rx.trunc(), ry.trunc());
             l.rest = (rx - ix, ry - iy);
             if ix == 0.0 && iy == 0.0 {
                 return;
             }
-            (ix, iy, l.window, l.grab, l.pos)
-        };
-        // XTest relative motion: detail 1
-        self.fake_motion(1, ix as i16, iy as i16);
-        let Some((x, y)) = self.query_pointer() else {
-            return;
+            // XTest relative motion: detail 1
+            self.fake_motion(1, ix as i16, iy as i16);
+            let Some(p) = self.query_pointer() else {
+                return;
+            };
+            p
         };
         self.last_pos = Some((x, y));
         let moved = before != Some((x, y));
@@ -11140,8 +11203,9 @@ impl State {
     /// fixer told its request number, and a request after it, so that what
     /// the X server does after the motion has a later one (`crossing`).
     fn fake_motion(&mut self, detail: u8, x: i16, y: i16) {
-        // -engine xwayland: an absolute motion goes through the seat; the
-        // mouse-look's relative one stays XTest, after the seat's input
+        // -engine xwayland: an absolute motion goes through the seat (and
+        // so does mouse-look, `relative_motion`); a relative one is XTest's
+        // only while XTest is the sink, after the seat's input
         if detail == 0 && self.on_seat() {
             self.seat_motion(x, y);
             return;
@@ -11224,6 +11288,7 @@ impl State {
         }
         self.crossing.settled();
         self.seat_barrier();
+        self.count_round_trip();
         let answer = self
             .x
             .get_input_focus()
@@ -11233,6 +11298,10 @@ impl State {
             crate::vlog!("-showwindows: no X answer before the click: {e}");
             return;
         }
+        // a round trip: the X requests the seat's next input had to follow
+        // (an XTest key's) are done, so the click pays no second one for
+        // them; what the fixer sends below marks again
+        self.seat_x_done();
         let qh = self.qh.clone();
         while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
             self.x_event(ev, seq, &qh);
@@ -11500,6 +11569,9 @@ impl State {
         if self.dnd_deferred_leave.take().is_none() {
             return;
         }
+        // the XTest releases after the seat's input, and the seat's next
+        // input after them (`seatroute`), as the leave arm does
+        self.x_input_follows();
         // the machine's injected modifiers go first, so each is released
         // exactly once: `release_injected` removes them from keys_held, then
         // `release_keys` releases only what is left
@@ -11979,6 +12051,10 @@ impl State {
             return;
         };
         if let Some(r) = sync.geo.button(w, held) {
+            // the seat's input before goes first, as on XTest's one
+            // connection: a release `release_buttons` sent through the seat
+            // precedes the configure (`seatroute`)
+            self.seat_barrier();
             self.apply_x(w, r);
             // the seat's press or release goes after the configure and its
             // synthetic ConfigureNotify, as XTest's did on this connection
@@ -15609,6 +15685,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 }
             } else if let Some(k) = state.keyboard.take() {
                 crate::vlog!("-showwindows: the seat has no keyboard now");
+                // (the XTest releases after what the seat was sent, as for
+                // the keyboard's leave)
+                state.x_input_follows();
                 state.release_keys();
                 state.keyboard_on = None;
                 if k.version() >= 3 {
@@ -16086,9 +16165,9 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
-        // unaccelerated, as Xwayland's raw events: mouse-look reads raw
-        // motion (SDL's relative mode, XI2 RawMotion), and the X server
-        // accelerates the XTest motion for the core pointer itself
+        // for mouse-look (`relative_motion`): both pairs, the seat's step
+        // moves by the accelerated one as GNOME's Xwayland does, XTest's by
+        // the unaccelerated one (not accelerated by the X server)
         if let zwp_relative_pointer_v1::Event::RelativeMotion {
             utime_hi,
             utime_lo,
@@ -16098,12 +16177,16 @@ impl Dispatch<zwp_relative_pointer_v1::ZwpRelativePointerV1, ()> for State {
             dy_unaccel,
         } = event
         {
-            state.relative.push((dx_unaccel, dy_unaccel));
+            let utime = (u64::from(utime_hi) << 32) | u64::from(utime_lo);
+            state.relative.push(RelMotion {
+                utime,
+                d: (dx, dy),
+                du: (dx_unaccel, dy_unaccel),
+            });
             // -engine xwayland: in the seat's frame with the motion, both
             // pairs, as mutter sends them to its Xwayland (`seatroute`)
             if state.seat_active() {
                 state.seat_desktop_event();
-                let utime = (u64::from(utime_hi) << 32) | u64::from(utime_lo);
                 state.seat_relative(utime, (dx, dy), (dx_unaccel, dy_unaccel));
             }
         }
