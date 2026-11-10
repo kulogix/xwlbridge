@@ -14903,29 +14903,61 @@ pub(super) mod tests {
     /// untiled side): no damage and no 100 ms bound, as mutter moves an X11
     /// window at once on its own Xwayland (window-x11.c:1390-1417) and a
     /// Wayland toplevel at the commit that acks (meta-window-wayland.c:
-    /// 597-598). (a)-(c) each configure commits once in its own turn, at S=1
-    /// and S=2; (d) a retile while the last commit's frame callback is
+    /// 597-598). (a)-(c) each configure commits once in its own turn, at S=1,
+    /// at S=2 and at S=2 with the desktop's monitor at 125 % (the fractional
+    /// pass also checks the commit's geometry, buffer and viewport
+    /// destination); (d) a retile while the last commit's frame callback is
     /// outstanding commits at that callback, not before it. Mutation M1: drop
-    /// `&& !keeps_size` in `configure_states` (the damage wait for every state
-    /// change): (a) fails for "tile left".
+    /// `&& !keeps_size` in `configure_states`
+    /// (the damage wait for every state change): (a) fails for "tile left",
+    /// in every pass (each runs under `catch_unwind`, so a failing pass shows
+    /// its own assertion and does not hide the passes after it).
     #[cfg(feature = "gnome")]
     #[test]
     fn a_same_size_retile_acks_and_commits_in_its_own_turn() {
-        for scale in [1u32, 2] {
-            same_size_retile_case(scale);
+        // (S, the monitor's fractional scale): the integer passes are
+        // v_retile's, exactly as they are; the third adds 125 %.
+        let mut failed: Vec<String> = Vec::new();
+        for (scale, fractional) in [(1u32, None), (2, None), (2, Some(1.25))] {
+            let label = match fractional {
+                Some(f) => format!("S{scale}@{f}"),
+                None => format!("S{scale}"),
+            };
+            if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                same_size_retile_case(scale, fractional)
+            })) {
+                // the failed assertion of this pass, named by the pass (the
+                // integer messages say "S 2", shared by the S=2 integer and
+                // the 125 % pass; the hook also printed it when caught)
+                let msg = e
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                    .unwrap_or_else(|| "panicked".to_string());
+                failed.push(format!("{label}: {msg}"));
+            }
         }
+        assert!(failed.is_empty(), "{failed:?}: a pass failed");
     }
 
     #[cfg(feature = "gnome")]
-    fn same_size_retile_case(scale: u32) {
+    fn same_size_retile_case(scale: u32, fractional: Option<f64>) {
         use crate::xvfb::decor::{
-            FrameGeom, RESIZE_MARGIN, TILE_BOTTOM, TILE_LEFT, TILE_RIGHT, TILE_TOP,
+            FrameGeom, HEADER_HEIGHT, RESIZE_MARGIN, TILE_BOTTOM, TILE_LEFT, TILE_RIGHT, TILE_TOP,
         };
+        use crate::xvfb::reverse::{buffer_x, frame_x, logical_x};
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
         use_fake_clock(&mut bed);
         set_sync_scale(&mut bed, scale);
+        if let Some(f) = fractional {
+            // the desktop's monitor at 125 %, S staying 2: the header gains
+            // the seam row (frame::header_overlap decides it from this
+            // scale alone); every parent value below stays the S x logical
+            // conversion of the frame (`frame_x`)
+            set_monitor_scale(&mut bed, f);
+        }
         let w = shown_depth(&mut bed, 24, 220, 140);
         bed.client.sync().unwrap();
         bed.settle();
@@ -14944,6 +14976,7 @@ pub(super) mod tests {
             ("retile left", [5, 7, 8], left, 0),
         ];
         let mut buffer = None;
+        let mut destination = None;
         for (step, states, tiles, margin_x) in steps {
             let before = content_count(&bed, w);
             let serial = configure_states(&mut bed, w, size, &states);
@@ -14968,6 +15001,86 @@ pub(super) mod tests {
                 assert_eq!(after[0].buffer, buffer, "S {scale} {step}: buffer size");
             }
             buffer = after[0].buffer;
+            // The fractional pass's own checks (the integer lines above are
+            // v_retile's, untouched).  Every expected value follows from the
+            // product's rules: the step's frame `framed(tiles)` in X pixels
+            // (`frame_x`: 12 and 46 logical px times S), the surface box
+            // around the 220x140 content (`surface_size`: 220 + 0 + 24 by
+            // 140 + 0 + 92 + 0 = 244x232; the side margin is 24 X px on the
+            // untiled side and 0 on the tiled one, top and bottom are
+            // tiled), that padded to a whole S by `buffer_x` and divided by S
+            // by `logical_x`; and the geometry of `frame_geometry`: the
+            // visible frame (content + header) at logical size, its origin
+            // the left and top margins rounded up.
+            if let Some(f) = fractional {
+                let fx = frame_x(FrameGeom::framed(tiles), scale);
+                let (sx, sy) = fx.surface_size(x_size);
+                let buf = buffer_x(true, i32::from(sx), i32::from(sy), scale);
+                assert_eq!(
+                    after[0].buffer,
+                    Some(buf),
+                    "S{scale}@{f} {step}: the buffer: the surface box {sx}x{sy} padded to S"
+                );
+                let dest = logical_x(buf.0, buf.1, scale);
+                assert_eq!(
+                    after[0].destination,
+                    Some(dest),
+                    "S{scale}@{f} {step}: the viewport destination: buffer / S.  Not the
+                     geometry box g.0 + g.2 x g.1 + g.3: that is the visible frame and
+                     leaves out the 24 X px margin on the untiled side"
+                );
+                let s = i32::try_from(scale).expect("S fits");
+                assert_eq!(
+                    after[0].buffer,
+                    Some((dest.0 * s, dest.1 * s)),
+                    "S{scale}@{f} {step}: the buffer is the destination x S (V6)"
+                );
+                // (c') a retile moves the margin from side to side inside the
+                // same surface: like the buffer, the destination is unchanged
+                if destination.is_some() {
+                    assert_eq!(
+                        after[0].destination, destination,
+                        "S{scale}@{f} {step}: the destination moved"
+                    );
+                }
+                destination = after[0].destination;
+                let (gw, gh) = fx.window_size(x_size);
+                let (lgw, lgh) = logical_x(i32::from(gw), i32::from(gh), scale);
+                assert_eq!(
+                    g,
+                    (margin_x, 0, lgw, lgh),
+                    "S{scale}@{f} {step}: the geometry: origin = the step's left and top
+                     margins (top is tiled: 0), size = content + header at logical S"
+                );
+            }
+        }
+        // The fractional desktop scale's own mark is the seam row:
+        // `header_overlap(1.25)` is 1 (0 at whole scales), so the header's
+        // buffer and destination carry one logical row more than its 46
+        // (`header_buffer_size`) while the parent's box above stays the plain
+        // S x logical conversion.
+        if let Some(f) = fractional {
+            let header = bed.state.windows[&w]
+                .chrome
+                .as_ref()
+                .expect("the framed window has a header")
+                .surface
+                .id()
+                .protocol_id();
+            let hc = buffer_commit(&bed, header);
+            assert_eq!(
+                hc.destination,
+                Some((i32::from(x_size.0) / 2, HEADER_HEIGHT + 1)),
+                "S{scale}@{f}: the header's destination covers the seam row"
+            );
+            assert_eq!(
+                hc.buffer,
+                Some((
+                    i32::from(x_size.0),
+                    (HEADER_HEIGHT + 1) * i32::try_from(scale).expect("S fits")
+                )),
+                "S{scale}@{f}: the seam row is painted at buffer scale S"
+            );
         }
         // (d) the window's last frame is not presented yet (its callback is
         // outstanding): the retile's commit goes at that callback, not at the
