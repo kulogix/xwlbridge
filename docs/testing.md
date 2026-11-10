@@ -253,6 +253,21 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   drawing into it. Every window must be shown and go away, and the `-verbose` bridge log must hold no
   `X error ... Damage` line (the X server frees a closed window's Damage with it; the bridge's own DamageDestroy and
   DamageSubtract for it are expected to fail and are discarded). `screen` runs it under `-showscreen`.
+- `run_tagreuse.sh BRIDGE [xvnc|xvfb|xwayland]`: a window shown again, or another client's window that got a
+  just-freed window id, opens with its own initial state and position, and a framed window withdrawn and mapped
+  again in place stays where it was, on GNOME's own Xwayland and the bridge (`TARGETS`, default `R B`).
+  `tagreuse_probe.py` ends an "old" window and maps a "new" one within a millisecond, `N` times (default 12) per
+  variant in `VARIANTS` (default all): `xn` another client and window id (the control), `xc` another client with
+  the same id, `xi` the same asking to start iconic, `rs` the same window withdrawn and mapped again in place
+  (USPosition), `rp` the same moved to 60,400 first, `or` an override-redirect window unmapped, moved and mapped
+  again, `rc` one positioned window withdrawn and mapped again in place `CHAIN` times (default 5). A probe
+  extension logs every window's life with the shell's clock, and `STALL_MS` makes it busy-wait on the shell's main
+  thread across each swap (a long frame or a GC pause: the shell then runs the bridge's D-Bus calls before the
+  Wayland requests that end the old window). `tagreuse_report.py` checks the bridge: no request or report of one
+  show reaches the other's window (the old window is not moved, made above or minimised after the swap), the new
+  window's first frame at R's race-free place (100,100; 60,400; 700,420; where it was), above, skip-taskbar or
+  iconic as asked, every rc cycle where the first show was, and a bridge log with no panic. With an extension copy
+  that carries a call trace (`XWLB_TR_LOG`) it also counts every call that ran on the old window.
 - `run_lock_stop.sh BRIDGE`: lock versus the local user's Stop, with `CYCLES` (default 10) each. It first asks
   whether the scratch headless session can lock (`org.gnome.ScreenSaver.Lock` or `loginctl lock-session`) and
   whether `org.gnome.Mutter.RemoteDesktop.Session.Stop` is permitted for a bus connection other than the session's

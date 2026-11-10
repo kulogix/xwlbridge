@@ -68,8 +68,10 @@ user extensions: `gsettings get org.gnome.shell disable-user-extensions` shows `
 ## What the bridge does with it
 
 With `-showwindows` (per-window mode; not `-showscreen`) the bridge tags each shown toplevel
-`xwlbridge:<display>:<window id>`, finds the extension on the session bus and checks its version and features.
-While the extension is there:
+`xwlbridge:<display>:<window id>:<show>`, finds the extension on the session bus and checks its version and
+features. The show number is new for every toplevel the bridge makes, so a window shown again, or another app's
+window that got a just-freed window id, is never taken for the window that had the id before (the desktop may
+still be closing that one when the bridge's first calls for the new one arrive). While the extension is there:
 
 - **The X window moves the desktop window.** When an app moves or resizes its own top-level window (its own
   drag loop, an animation, a slide-in panel), the bridge sends `MoveResize` with the clamp to the work area of
@@ -189,7 +191,8 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
 
 - **Only windows the caller created.** A window is reachable only when it is a Wayland toplevel (not an X11
   window of GNOME's own Xwayland, not override-redirect), its Wayland client tagged it with
-  `xdg_toplevel_tag_v1`, and the tag starts with `xwlbridge:` (the bridge uses `xwlbridge:<display>:<xid>`).
+  `xdg_toplevel_tag_v1`, and the tag starts with `xwlbridge:` (the bridge uses
+  `xwlbridge:<display>:<window id>:<show>`, a new show number for every toplevel it makes).
   Windows are found by that tag, never by title, app id or position. Tagging is unprivileged, so any process
   can tag its own windows and then move them, keep them above or raise them, as it could with any X window
   manager hint; what it cannot do is reach another process's windows (below) or take the keyboard from

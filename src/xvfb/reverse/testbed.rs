@@ -2916,6 +2916,7 @@ pub(super) mod tests {
         bed.settle();
         bed.state.sync_event_from(Event::Changed {
             xid: w,
+            show: show_of(&bed, w),
             rect: winsync::Rect::new(20, 20, 200, 150),
             monitor: 0,
             workspace: -1,
@@ -2943,6 +2944,7 @@ pub(super) mod tests {
         assert_eq!(desktop_at(&bed, w), Some(vec![u32::MAX]));
         bed.state.sync_event_from(Event::Changed {
             xid: w,
+            show: show_of(&bed, w),
             rect: winsync::Rect::new(20, 20, 200, 150),
             monitor: 0,
             workspace: 1,
@@ -4474,6 +4476,7 @@ pub(super) mod tests {
         assert_eq!(window_state_atoms(&bed, w), vec![vert], "at once");
         bed.state.sync_event(Event::Failed {
             xid: w,
+            show: show_of(&bed, w),
             method: "SetMaximized",
             error: "org.freedesktop.DBus.Error.Failed: refused".into(),
             answered: true,
@@ -4486,13 +4489,14 @@ pub(super) mod tests {
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
         bed.state.sync.as_mut().unwrap().sent.clear();
-        let no_window = || Event::Failed {
+        let no_window = |show| Event::Failed {
             xid: w,
+            show,
             method: "SetMaximized",
             error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
             answered: true,
         };
-        bed.state.sync_event(no_window());
+        bed.state.sync_event(no_window(show_of(&bed, w)));
         bed.state.x.sync().unwrap();
         assert_eq!(
             bed.state.sync.as_ref().unwrap().sent,
@@ -4504,7 +4508,7 @@ pub(super) mod tests {
             "told again"
         );
         assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
-        bed.state.sync_event(no_window());
+        bed.state.sync_event(no_window(show_of(&bed, w)));
         bed.state.x.sync().unwrap();
         assert_eq!(bed.state.sync.as_ref().unwrap().sent.len(), 1, "once");
         assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "undone");
@@ -4802,8 +4806,9 @@ pub(super) mod tests {
         sync_features(&mut bed, &["state", "maximize-axes"]);
         bed.state.announce_wm().unwrap();
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
-        let no_window = |xid| Event::Failed {
+        let no_window = |xid, show| Event::Failed {
             xid,
+            show,
             method: "SetMaximized",
             error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
             answered: true,
@@ -4821,7 +4826,7 @@ pub(super) mod tests {
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
         bed.state.sync.as_mut().unwrap().sent.clear();
-        bed.state.sync_event(no_window(w));
+        bed.state.sync_event(no_window(w, show_of(&bed, w)));
         assert_eq!(sent(&bed), [], "not before mutter has the tag");
         bed.settle();
         assert_eq!(sent(&bed), [vert_on(w)], "told again after one roundtrip");
@@ -4835,7 +4840,7 @@ pub(super) mod tests {
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
         bed.state.sync.as_mut().unwrap().sent.clear();
-        bed.state.sync_event(no_window(w));
+        bed.state.sync_event(no_window(w, show_of(&bed, w)));
         advance(2000);
         bed.state.axes_due();
         bed.state.x.sync().unwrap();
@@ -4922,7 +4927,10 @@ pub(super) mod tests {
             window_state_atoms(&bed, w).contains(&full),
             "the maximise's configure does not take it out"
         );
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         assert_eq!(fullscreens(&bed), 1, "after the answer");
     }
@@ -4953,8 +4961,9 @@ pub(super) mod tests {
         bed.state.announce_wm().unwrap();
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
         let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
-        let no_window = |xid| Event::Failed {
+        let no_window = |xid, show| Event::Failed {
             xid,
+            show,
             method: "SetMaximized",
             error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
             answered: true,
@@ -4966,7 +4975,7 @@ pub(super) mod tests {
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
         bed.state.sync.as_mut().unwrap().sent.clear();
-        bed.state.sync_event(no_window(w));
+        bed.state.sync_event(no_window(w, show_of(&bed, w)));
         assert_eq!(sent(&bed), [], "not before mutter has the tag");
         bed.damaged(w);
         bed.settle();
@@ -4989,7 +4998,10 @@ pub(super) mod tests {
         let (toplevel, xdg) = toplevel_ids(&bed, w);
         bed.mutter
             .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         bed.damaged(w);
         bed.settle();
@@ -5006,7 +5018,7 @@ pub(super) mod tests {
         bed.settle();
         assert_eq!(x_size(&bed, w), (1280, 688), "the at-map maximise came");
         bed.state.sync.as_mut().unwrap().sent.clear();
-        bed.state.sync_event(no_window(w));
+        bed.state.sync_event(no_window(w, show_of(&bed, w)));
         bed.damaged(w);
         bed.settle();
         assert_eq!(
@@ -5026,7 +5038,10 @@ pub(super) mod tests {
         let (toplevel, xdg) = toplevel_ids(&bed, w);
         bed.mutter
             .toplevel_configure(toplevel, xdg, 0, 688, &[7, 8]);
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         bed.damaged(w);
         bed.settle();
@@ -5039,7 +5054,7 @@ pub(super) mod tests {
         redirect(&bed, w);
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
-        bed.state.sync_event(no_window(w));
+        bed.state.sync_event(no_window(w, show_of(&bed, w)));
         bed.settle();
         bed.ask_state(w, 0, vert, 0);
         bed.damaged(w);
@@ -5047,7 +5062,10 @@ pub(super) mod tests {
         let (toplevel, xdg) = toplevel_ids(&bed, w);
         bed.mutter
             .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         bed.damaged(w);
         bed.settle();
@@ -5057,7 +5075,10 @@ pub(super) mod tests {
             "the REMOVE is not answered yet"
         );
         bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         bed.damaged(w);
         bed.settle();
@@ -5217,7 +5238,10 @@ pub(super) mod tests {
         // the ADD carried out and answered: its tiled configure, its answer
         bed.mutter
             .toplevel_configure(toplevel, xdg, 220, 688, &[7, 8]);
-        bed.state.sync_event(Event::Maximized { xid: w2 });
+        bed.state.sync_event(Event::Maximized {
+            xid: w2,
+            show: show_of(&bed, w2),
+        });
         bed.settle();
         bed.damaged(w2);
         bed.settle();
@@ -5228,7 +5252,10 @@ pub(super) mod tests {
         );
         // the REMOVE: mutter's untiled configure, then its answer
         bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
-        bed.state.sync_event(Event::Maximized { xid: w2 });
+        bed.state.sync_event(Event::Maximized {
+            xid: w2,
+            show: show_of(&bed, w2),
+        });
         bed.settle();
         bed.damaged(w2);
         bed.settle();
@@ -5307,7 +5334,10 @@ pub(super) mod tests {
             "nothing before the extension's answer"
         );
         // its answer: one roundtrip more, not at the answer itself
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         assert!(
             bed.state.windows[&w].first_axes.is_some(),
             "held until the roundtrip"
@@ -5354,7 +5384,10 @@ pub(super) mod tests {
             Vec::<(i32, i32)>::new(),
             "held for the axis"
         );
-        bed.state.sync_event(Event::Maximized { xid: w });
+        bed.state.sync_event(Event::Maximized {
+            xid: w,
+            show: show_of(&bed, w),
+        });
         bed.settle();
         bed.damaged(w);
         bed.settle();
@@ -10092,8 +10125,10 @@ pub(super) mod tests {
         let w = bed.window((20, 20, 200, 150), false, &[above]);
         bed.settle();
         bed.state.sync.as_mut().unwrap().sent.clear();
+        let show = show_of(&bed, w);
         let failed = || Event::Failed {
             xid: w,
+            show,
             method: "SetAbove",
             error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
             answered: true,
@@ -12044,10 +12079,23 @@ pub(super) mod tests {
     #[cfg(feature = "gnome")]
     pub(crate) fn set_sync_scale(bed: &mut Bed, scale: u32) {
         use crate::xvfb::winsync;
+        // v_tagreuse: the toplevels shown so far keep their shows (`tag`
+        // numbered them; a sync made here did not see it)
+        let shows = bed
+            .state
+            .windows
+            .iter()
+            .filter(|(_, s)| s.tag_show != 0)
+            .map(|(w, s)| (*w, s.tag_show))
+            .collect();
         bed.state.sync = Some(Sync {
             client: winsync::bus::Client::spawn_at(0, None).unwrap(),
             #[cfg(test)]
             sent: Vec::new(),
+            #[cfg(test)]
+            sent_shows: Vec::new(),
+            #[cfg(test)]
+            unsent: Vec::new(),
             available: false,
             on: false,
             monitors: None,
@@ -12081,10 +12129,18 @@ pub(super) mod tests {
             opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
+            shows,
         });
         if let Some(p) = bed.state.decor.as_mut() {
             p.set_scale(f64::from(scale));
         }
+    }
+
+    /// v_tagreuse: the show shown toplevel `w`'s tag names now (what a
+    /// report about it carries).
+    #[cfg(feature = "gnome")]
+    pub(crate) fn show_of(bed: &Bed, w: Window) -> crate::xvfb::winsync::Show {
+        bed.state.sync.as_ref().expect("set_sync_scale first").shows[&w]
     }
 
     /// The desktop's monitor scale, as the extension would report it: S
@@ -24994,5 +25050,644 @@ pub(super) mod tests {
             "the client's draw since is"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    // ---- v_tagreuse: a window's tag names its show; v_withdrawpos: a withdrawn framed window keeps its place
+
+    /// What the window sync told, each request with the show it went with.
+    #[cfg(feature = "gnome")]
+    fn told(bed: &Bed) -> Vec<(crate::xvfb::winsync::Request, crate::xvfb::winsync::Show)> {
+        let sync = bed.state.sync.as_ref().expect("set_sync_scale first");
+        assert_eq!(sync.sent.len(), sync.sent_shows.len(), "a show per request");
+        sync.sent
+            .iter()
+            .cloned()
+            .zip(sync.sent_shows.iter().copied())
+            .collect()
+    }
+
+    /// Forgets what the window sync told (and did not tell) so far.
+    #[cfg(feature = "gnome")]
+    fn clear_told(bed: &mut Bed) {
+        let sync = bed.state.sync.as_mut().expect("set_sync_scale first");
+        sync.sent.clear();
+        sync.sent_shows.clear();
+        sync.unsent.clear();
+    }
+
+    /// `w`'s initial requests among what was told, by name, with their shows.
+    #[cfg(feature = "gnome")]
+    fn initial_shows(bed: &Bed, w: Window) -> Vec<(&'static str, crate::xvfb::winsync::Show)> {
+        use crate::xvfb::winsync::Request;
+        told(bed)
+            .into_iter()
+            .filter_map(|(r, n)| match r {
+                Request::SetInitialPosition { xid, .. } if xid == w => {
+                    Some(("SetInitialPosition", n))
+                }
+                Request::SetInitialState { xid, .. } if xid == w => Some(("SetInitialState", n)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// `WM_NORMAL_HINTS` with USPosition and USSize at `pos`, `size` (ICCCM 4.1.2.3; NorthWest gravity).
+    fn set_us_position(bed: &Bed, w: Window, pos: (i16, i16), size: (u16, u16)) {
+        let mut hints = [0u32; 18];
+        hints[0] = 1 | 2;
+        hints[1] = i32::from(pos.0) as u32;
+        hints[2] = i32::from(pos.1) as u32;
+        hints[3] = u32::from(size.0);
+        hints[4] = u32::from(size.1);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .unwrap();
+    }
+
+    /// The X window's position, as the X server has it now.
+    fn x_at(bed: &Bed, w: Window) -> (i16, i16) {
+        bed.state.x.sync().unwrap();
+        let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+        (g.x, g.y)
+    }
+
+    /// v_tagreuse T1: a window withdrawn and mapped again in one client flush is a new toplevel with a new show,
+    /// and its initial requests name that show, so none of them can reach the desktop window of the first show,
+    /// which is still closing when they arrive (the shell runs a D-Bus call before the Wayland destroy whenever
+    /// both wait).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_shown_again_names_its_new_show() {
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (100, 100, 200, 150));
+        set_us_position(&bed, w, (100, 100), (200, 150));
+        set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s1 = show_of(&bed, w);
+        assert_ne!(s1, 0, "0 names no show");
+        assert_eq!(bed.state.windows[&w].tag_show, s1);
+        assert_eq!(
+            initial_shows(&bed, w),
+            [("SetInitialPosition", s1), ("SetInitialState", s1)]
+        );
+        clear_told(&mut bed);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        assert_ne!(s2, s1, "shown again: a show no earlier window had");
+        assert_eq!(bed.state.windows[&w].tag_show, s2);
+        assert_eq!(
+            initial_shows(&bed, w),
+            [("SetInitialPosition", s2), ("SetInitialState", s2)],
+            "the new show's requests name it"
+        );
+    }
+
+    /// v_tagreuse T2: another client's first window that got a departed client's XID (the X server gives a new
+    /// client the lowest free slot) is a new show: its requests never name the departed window's show.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn another_clients_window_with_a_freed_xid_names_a_new_show() {
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "window-type"]);
+        bed.state.announce_wm().unwrap();
+        let root = bed.root;
+        let first_window = |c: &RustConnection| -> Window {
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                w,
+                root,
+                100,
+                100,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+            c.map_window(w).unwrap();
+            c.sync().unwrap();
+            w
+        };
+        let a = bed.connect();
+        let wa = first_window(&a);
+        bed.settle();
+        let s1 = show_of(&bed, wa);
+        drop(a); // the X server destroys its window and frees its slot
+        let start = Instant::now();
+        while bed.state.windows.contains_key(&wa) {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "client A's window went away"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            bed.settle();
+        }
+        clear_told(&mut bed);
+        let b = bed.connect();
+        let wb = first_window(&b);
+        if wb != wa {
+            eprintln!(
+                "skipped: the X server gave client B another resource base ({wb:#x}, not {wa:#x})"
+            );
+            return;
+        }
+        bed.settle();
+        let s2 = show_of(&bed, wb);
+        assert_ne!(s2, s1, "the freed XID's new window is a new show");
+        let asked = initial_shows(&bed, wb);
+        assert!(!asked.is_empty(), "its initial position was told");
+        assert!(
+            asked.iter().all(|(_, n)| *n == s2),
+            "its requests name its own show {s2}: {asked:?}"
+        );
+    }
+
+    /// v_tagreuse T3 (review C2): a request about a window that has no show now (withdrawn, never shown, a
+    /// popup) is not sent: no desktop window is that window, and with the XID's tag it could reach the closing
+    /// window of its last show, or park a pending entry a later show of the XID would take.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_request_about_a_window_that_is_not_shown_is_not_sent() {
+        use crate::xvfb::winsync::{Rect, Request};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "opacity"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        let v = bed.window((300, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "w withdrawn");
+        clear_told(&mut bed);
+        let gone = [
+            Request::Raise { xid: w },
+            Request::SetOpacity {
+                xid: w,
+                opacity: 128,
+            },
+            Request::MoveResize {
+                xid: w,
+                rect: Rect::new(0, 0, 100, 100),
+                flags: 0,
+            },
+        ];
+        let sync = bed.state.sync.as_mut().unwrap();
+        for r in gone.clone() {
+            sync.tell(r);
+        }
+        sync.tell(Request::Raise { xid: v });
+        sync.tell(Request::GetState);
+        assert_eq!(sync.unsent, gone, "not sent: w has no show");
+        assert_eq!(
+            told(&bed),
+            [
+                (Request::Raise { xid: v }, show_of(&bed, v)),
+                (Request::GetState, 0)
+            ],
+            "a shown window's request goes with its show, one about no window with none"
+        );
+    }
+
+    /// v_tagreuse T4: a report the desktop made about the previous show of a window (its closing MetaWindow)
+    /// that arrives after the window is shown again is not about the window shown now: dropped, not taken as
+    /// its first report (a far move and a minimise of the closing window would otherwise move and iconify it).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_report_about_an_earlier_show_is_dropped() {
+        use crate::xvfb::winsync::{Event, Rect, st};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "hidden"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let s1 = show_of(&bed, w);
+        report(&mut bed, w, 0, 1);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2);
+        let hidden = bed.atom(b"_NET_WM_STATE_HIDDEN");
+        let at = x_at(&bed, w);
+        let changed = |show| Event::Changed {
+            xid: w,
+            show,
+            rect: Rect::new(900, 500, 200, 150),
+            monitor: 0,
+            workspace: 0,
+            flags: st::HIDDEN,
+            serial: 5,
+            wire: 10,
+        };
+        bed.state.sync_event(changed(s1));
+        assert_eq!(x_at(&bed, w), at, "the X window stays");
+        assert!(
+            !state_atoms(&bed, w).contains(&hidden),
+            "not HIDDEN: the earlier show was minimised, not this one"
+        );
+        assert!(
+            !bed.state.sync.as_ref().unwrap().stamps.seen(w),
+            "no report of the show shown now yet"
+        );
+        bed.state.sync_event(changed(s2));
+        bed.state.x.sync().unwrap();
+        assert!(
+            bed.state.sync.as_ref().unwrap().stamps.seen(w),
+            "its own show's report is taken"
+        );
+        assert!(state_atoms(&bed, w).contains(&hidden), "HIDDEN");
+    }
+
+    /// v_tagreuse T5: E10's first-frame hold of a window shown again waits for the answer to its own
+    /// SetMaximized: the answer the closing window of the earlier show gives to that show's call does not end
+    /// it (the head ended the hold there, before the extension had carried out the new show's request). As
+    /// a_pre_map_axis_taken_back_in_the_maps_turn_waits_for_the_extensions_answer_and_a_roundtrip, for show 2.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_earlier_shows_maximise_answer_does_not_end_the_new_shows_first_frame_hold() {
+        use crate::xvfb::winsync::{Event, Request};
+
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["initial-state", "state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let maximize = |bed: &Bed| -> Vec<(Request, crate::xvfb::winsync::Show)> {
+            told(bed)
+                .into_iter()
+                .filter(|(r, _)| matches!(r, Request::SetMaximized { .. }))
+                .collect()
+        };
+        let vert_off = |xid| Request::SetMaximized {
+            xid,
+            axes: 2,
+            on: false,
+        };
+        // show 1: pre-map VERT, REMOVE VERT in the map's flush; its call is not answered before it goes
+        let w = bed.window((20, 20, 220, 140), false, &[vert]);
+        redirect(&bed, w);
+        bed.ask_state(w, 0, vert, 0);
+        bed.settle();
+        let s1 = show_of(&bed, w);
+        assert_eq!(maximize(&bed), [(vert_off(w), s1)]);
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        // show 2: the same, after the withdraw
+        clear_told(&mut bed);
+        let net_wm_state = bed.atom(b"_NET_WM_STATE");
+        bed.client
+            .change_property32(PropMode::REPLACE, w, net_wm_state, AtomEnum::ATOM, &[vert])
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.ask_state(w, 0, vert, 0);
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2);
+        assert_eq!(maximize(&bed), [(vert_off(w), s2)], "told for show 2");
+        bed.damaged(w);
+        bed.settle();
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 0, 720, &[7, 8]);
+        bed.settle();
+        bed.mutter.toplevel_configure(toplevel, xdg, 220, 140, &[]);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            buffer_commits(&bed, w),
+            Vec::<(i32, i32)>::new(),
+            "nothing before the extension's answer"
+        );
+        // show 1's answer (its closing desktop window answered its own call)
+        bed.state.sync_event(Event::Maximized { xid: w, show: s1 });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].first_axes.is_some(),
+            "still held for show 2's answer"
+        );
+        assert_eq!(buffer_commits(&bed, w), Vec::<(i32, i32)>::new());
+        // its own answer: one roundtrip more, then its own size
+        bed.state.sync_event(Event::Maximized { xid: w, show: s2 });
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let commits = buffer_commits(&bed, w);
+        assert!(
+            !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
+            "the hold ends at its own answer: {commits:?}"
+        );
+    }
+
+    /// v_tagreuse T6: the stacking lists and GetState's snapshot keep only the entries of the shows shown now.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn restack_stacking_and_state_drop_entries_of_earlier_shows() {
+        use crate::xvfb::winsync::{Event, Rect, WindowState};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "restacked", "stacking"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        let v = bed.window((300, 20, 200, 150), false, &[]);
+        bed.settle();
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let (s2, sv) = (show_of(&bed, w), show_of(&bed, v));
+        assert_ne!(s1, s2);
+        bed.state
+            .sync_event(Event::Restacked(vec![(w, s1), (v, sv)], 1));
+        assert_eq!(bed.state.sync.as_ref().unwrap().order, [v]);
+        bed.state
+            .sync_event(Event::Stacking(vec![(v, sv), (w, s1)], 2));
+        assert_eq!(bed.state.sync.as_ref().unwrap().stacking, [v]);
+        let at = x_at(&bed, w);
+        bed.state.sync_event(Event::State(
+            vec![WindowState {
+                xid: w,
+                show: s1,
+                rect: Rect::new(700, 400, 200, 150),
+                monitor: 0,
+                workspace: 0,
+                flags: 0,
+                serial: 1,
+                shown: true,
+            }],
+            3,
+        ));
+        assert_eq!(
+            x_at(&bed, w),
+            at,
+            "the earlier show's rectangle does not move w"
+        );
+        // the shows shown now are taken
+        bed.state
+            .sync_event(Event::Restacked(vec![(w, s2), (v, sv)], 4));
+        assert_eq!(bed.state.sync.as_ref().unwrap().order, [w, v]);
+    }
+
+    /// v_tagreuse T7: a desktop report that waited for a new monitor layout is dropped there when the window
+    /// has been shown again meanwhile: it is about the earlier show.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_held_report_of_an_earlier_show_is_dropped_at_the_new_layout() {
+        use crate::xvfb::winsync::{Event, MonitorInfo, Rect};
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let s1 = show_of(&bed, w);
+        // the layout changes: a report stamped after it waits for GetMonitors' answer
+        bed.state.sync_event_from(Event::MonitorsChanged(10));
+        bed.state.sync_event_from(Event::Changed {
+            xid: w,
+            show: s1,
+            rect: Rect::new(700, 400, 200, 150),
+            monitor: 0,
+            workspace: 0,
+            flags: 0,
+            serial: 1,
+            wire: 11,
+        });
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_ne!(show_of(&bed, w), s1);
+        let at = x_at(&bed, w);
+        let (sw, sh) = (i32::from(bed.state.screen.0), i32::from(bed.state.screen.1));
+        bed.state.sync_event_from(Event::Monitors(vec![MonitorInfo {
+            index: 0,
+            rect: Rect::new(0, 0, sw, sh),
+            work_area: Rect::new(0, 0, sw, sh),
+            scale: 1.0,
+            primary: true,
+        }]));
+        assert_eq!(
+            x_at(&bed, w),
+            at,
+            "the held rectangle of the earlier show does not move the window shown now"
+        );
+    }
+
+    /// v_tagreuse T9 (review C3): the stale-report line is for a window shown again; the normal close (the
+    /// desktop's WindowGone after the bridge hid the window, which then has no show) drops the report silently.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_normal_close_logs_no_dropped_report() {
+        use crate::xvfb::winsync::Event;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state"]);
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        let (e, line) = bed.state.current_show_report(Event::WindowGone(w, s1));
+        assert_eq!(e, None, "dropped");
+        assert_eq!(line, None, "a normal close logs nothing");
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        let (e, line) = bed.state.current_show_report(Event::WindowGone(w, s1));
+        assert_eq!(e, None, "about the earlier show: dropped");
+        let line = line.expect("one line for a window shown again");
+        assert!(
+            line.contains(&format!("show {s1} of {w:#x}")) && line.contains(&format!("show {s2},")),
+            "it names both shows: {line}"
+        );
+        let (e, line) = bed.state.current_show_report(Event::WindowGone(w, s2));
+        assert_eq!(e, Some(Event::WindowGone(w, s2)), "the show shown now");
+        assert_eq!(line, None);
+    }
+
+    /// A framed toplevel of the client with USPosition at `pos` (NorthWest), mapped and painted; it selects
+    /// StructureNotify, as toolkits do, to hear its ConfigureNotify events.
+    fn shown_framed_at(bed: &mut Bed, pos: (i16, i16)) -> Window {
+        let w = unmapped_window(bed, (pos.0, pos.1, 220, 140));
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::STRUCTURE_NOTIFY),
+            )
+            .unwrap();
+        set_us_position(bed, w, pos, (220, 140));
+        bed.client.sync().unwrap();
+        bed.client.map_window(w).unwrap();
+        redirect(bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        w
+    }
+
+    /// The ConfigureNotify positions `w`'s client has heard since the last call: (x, y, synthetic).
+    fn heard_configures(bed: &Bed, w: Window) -> Vec<(i16, i16, bool)> {
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::ConfigureNotify(e) = ev
+                && e.window == w
+            {
+                out.push((e.x, e.y, e.response_type & 0x80 != 0));
+            }
+        }
+        out
+    }
+
+    /// v_withdrawpos W1: mutter's unframe puts a withdrawn window's X window at the visible frame's top-left and
+    /// says so with a synthetic ConfigureNotify (meta-x11-frame.c:248-268, window-x11.c:340-358, 682-688), so a
+    /// client that maps it again where it is opens where it was. The bridge does the same: no title bar of creep
+    /// per withdraw and map, whether the map comes later or in the same flush.
+    #[test]
+    fn a_framed_window_withdrawn_and_mapped_again_in_place_stays_where_it_was() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let header = i16::try_from(crate::xvfb::decor::HEADER_HEIGHT).expect("header fits i16");
+        let w = shown_framed_at(&mut bed, (50, 100));
+        let content = (50, 100 + header);
+        assert_eq!(
+            x_at(&bed, w),
+            content,
+            "the frame at 50,100, the content a header lower"
+        );
+        heard_configures(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert_eq!(
+            x_at(&bed, w),
+            (50, 100),
+            "withdrawn: at the frame's top-left"
+        );
+        assert!(
+            heard_configures(&bed, w).contains(&(50, 100, true)),
+            "the client is told (the synthetic ConfigureNotify)"
+        );
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert_eq!(x_at(&bed, w), content, "mapped again: where it was");
+        assert_eq!(bed.state.windows[&w].at, content);
+        for cycle in 0..5 {
+            bed.client.unmap_window(w).unwrap();
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            bed.painted(w);
+            bed.settle();
+            assert_eq!(
+                x_at(&bed, w),
+                content,
+                "withdrawn and mapped again in one flush, cycle {cycle}: no creep"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_withdrawpos W2: a client that moves its withdrawn window before mapping it again opens where it put it
+    /// (mutter applies that ConfigureRequest after its unframe), and with the geometry sync on, the frame
+    /// position of a withdraw whose map came in the same flush (its ConfigureNotify is read after the new show
+    /// moved the X window back to its content position) sends the desktop no MoveResize: nothing goes before the
+    /// desktop's first report of the window, and by then X's last word is the content position.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_withdrawn_window_moved_by_its_client_opens_where_the_client_put_it() {
+        use crate::xvfb::winsync::Request;
+
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "initial-state", "state"]);
+        let header = i16::try_from(crate::xvfb::decor::HEADER_HEIGHT).expect("header fits i16");
+        let w = shown_framed_at(&mut bed, (50, 100));
+        assert_eq!(x_at(&bed, w), (50, 100 + header));
+        // withdrawn, moved to 60,200 and mapped again in one flush
+        bed.client.unmap_window(w).unwrap();
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(60).y(200))
+            .unwrap();
+        set_us_position(&bed, w, (60, 200), (220, 140));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert_eq!(
+            x_at(&bed, w),
+            (60, 200 + header),
+            "the client's position is the frame's, as on mutter"
+        );
+        // withdrawn and mapped again in place in one flush
+        clear_told(&mut bed);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (60, 200 + header), "where it was");
+        let moves: Vec<_> = told(&bed)
+            .into_iter()
+            .filter(|(r, _)| matches!(r, Request::MoveResize { .. }))
+            .collect();
+        assert_eq!(
+            moves,
+            [],
+            "no MoveResize: the withdraw's frame position is not a move of the window shown again"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_withdrawpos W3: an unframed window (no header: the bridge does not decorate it, as mutter does not
+    /// frame it) stays where it is at its withdraw.
+    #[test]
+    fn an_unframed_window_stays_where_it_is_at_its_withdraw() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (50, 100, 220, 140));
+        set_us_position(&bed, w, (50, 100), (220, 140));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (50, 100));
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (50, 100), "not moved");
     }
 }

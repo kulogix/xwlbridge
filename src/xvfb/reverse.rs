@@ -2623,6 +2623,13 @@ struct Shown {
     /// own: never focusable on the desktop, so later code (such as an
     /// input-false click) must not give it the keyboard.
     or_toplevel: bool,
+    /// v_tagreuse: the show number in this toplevel's window-sync tag
+    /// (`State::tag`; 0 for a popup and the -showscreen toplevel, which the
+    /// window sync does not address). The sync keeps its own map of the
+    /// current shows (`Sync::shows`); the testbed mirrors this into one it
+    /// makes after windows are shown (`set_sync_scale`).
+    #[cfg_attr(not(test), allow(dead_code))]
+    tag_show: winsync::Show,
     /// The last never-focusable value the desktop was told (`SetNoFocus`, E14): a WM_HINTS or
     /// WM_PROTOCOLS change sends it again only when it changes (urgency toggles WM_HINTS too).
     no_focus_told: bool,
@@ -3015,6 +3022,14 @@ struct Sync {
     /// tells the desktop without a bus).
     #[cfg(test)]
     sent: Vec<winsync::Request>,
+    /// The show each of `sent` went with (the same length; 0: a request
+    /// about no window).
+    #[cfg(test)]
+    sent_shows: Vec<winsync::Show>,
+    /// The requests not sent because their window has no current show
+    /// (`tell`).
+    #[cfg(test)]
+    unsent: Vec<winsync::Request>,
     /// The extension is there and compatible: window state (keep-above,
     /// attention, activation) syncs (`State::state_synced`).
     available: bool,
@@ -3095,6 +3110,12 @@ struct Sync {
     /// a second failure before the desktop's next word does not retell
     /// them again.
     retried: HashSet<Window>,
+    /// v_tagreuse: the show number in each shown toplevel's tag
+    /// (`State::tag`, `winsync::tag`; removed when the window is hidden,
+    /// `State::sync_forget`): every request names its window's current show,
+    /// and a report about an earlier show of the same XID is dropped
+    /// (`State::current_show_report`).
+    shows: HashMap<Window, winsync::Show>,
 }
 
 /// A desktop geometry report that waits for its layout
@@ -3103,6 +3124,9 @@ enum Held {
     /// A `Changed`'s rectangle (its state bits were taken at once).
     Geometry {
         xid: Window,
+        /// The show it is about (v_tagreuse: dropped when the window has
+        /// been shown again while it waited, `State::take_held`).
+        show: winsync::Show,
         rect: Rect,
         flags: u32,
         wire: u32,
@@ -3112,11 +3136,32 @@ enum Held {
 }
 
 impl Sync {
-    /// Tells the extension `r` (and, in tests, remembers it).
+    /// Tells the extension `r` (and, in tests, remembers it), addressed to
+    /// its window's current show (v_tagreuse). A request about a window with
+    /// no current show (hidden, never shown as a toplevel, or a popup, which
+    /// the extension never tracks) is not sent: no desktop window is that
+    /// window, and nobody waits for its answer (a MoveResize's or
+    /// SetMaximized's waiter goes with the window, `sync_forget`). Without
+    /// this an earlier show's closing desktop window, or a pending entry that
+    /// a later show of the XID would claim, could take it.
     fn tell(&mut self, r: winsync::Request) {
+        let show = match r.xid() {
+            None => 0,
+            Some(x) => match self.shows.get(&x) {
+                Some(&show) => show,
+                None => {
+                    #[cfg(test)]
+                    self.unsent.push(r);
+                    return;
+                }
+            },
+        };
         #[cfg(test)]
-        self.sent.push(r.clone());
-        self.client.send(r);
+        {
+            self.sent.push(r.clone());
+            self.sent_shows.push(show);
+        }
+        self.client.send(r, show);
     }
 
     /// Whether the extension has `feature` (its `Features`).
@@ -3548,6 +3593,10 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             client,
             #[cfg(test)]
             sent: Vec::new(),
+            #[cfg(test)]
+            sent_shows: Vec::new(),
+            #[cfg(test)]
+            unsent: Vec::new(),
             available: false,
             on: false,
             monitors: None,
@@ -3581,6 +3630,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
+            shows: HashMap::new(),
         }),
         Err(e) => {
             crate::log!("-showwindows: no window sync with the desktop ({e}): {keep}");
@@ -3766,9 +3816,17 @@ struct State {
     /// (once: later ones are verbose only).
     showing_desktop_ignored: bool,
     /// xdg_toplevel_tag_v1: every shown toplevel is tagged
-    /// `xwlbridge:<display>:<xid>` (`winsync::tag`), the name the desktop
-    /// side of the window sync finds it by.
+    /// `xwlbridge:<display>:0x<xid>:<show>` (`winsync::tag`), the name the
+    /// desktop side of the window sync finds it by; the show number is new
+    /// for every toplevel (`last_show`), so a window shown again, or another
+    /// client's window that got a just-freed XID, never shares a tag with
+    /// the desktop window of the earlier show (v_tagreuse).
     tags: Option<xdg_toplevel_tag_manager_v1::XdgToplevelTagManagerV1>,
+    /// The last toplevel's show number (`winsync::Show`; 0: none yet). The
+    /// reverse thread lives as long as the process (`spawn_once`), so the
+    /// numbers never restart within a pid (the extension keys its state by
+    /// pid and tag).
+    last_show: winsync::Show,
     /// xdg_activation_v1: activation and attention when the window extension
     /// is absent or disabled.
     activation: Option<xdg_activation_v1::XdgActivationV1>,
@@ -4536,6 +4594,7 @@ fn new_state(
         shortcuts_missing_logged: false,
         showing_desktop_ignored: false,
         tags: None,
+        last_show: 0,
         activation: None,
         activation_tokens: Vec::new(),
         gtk_shell: None,
@@ -6187,13 +6246,24 @@ impl State {
     }
 
     /// Tags a new toplevel for the desktop's window sync (before its first
-    /// commit, as the protocol asks), if the compositor offers tags.
-    fn tag(&self, toplevel: &xdg_toplevel::XdgToplevel, w: Window) {
+    /// commit, as the protocol asks), if the compositor offers tags, and
+    /// returns its show number. v_tagreuse: every toplevel the bridge makes
+    /// gets a new show (`winsync::Show`, from 1), numbered even without a
+    /// tag manager, and the window sync addresses `w` by it from now on
+    /// (`Sync::shows`): a request for this show never reaches the desktop
+    /// window of an earlier show of `w` that is still closing.
+    fn tag(&mut self, toplevel: &xdg_toplevel::XdgToplevel, w: Window) -> winsync::Show {
+        self.last_show = self.last_show.wrapping_add(1).max(1);
+        let show = self.last_show;
+        if let Some(sync) = self.sync.as_mut() {
+            sync.shows.insert(w, show);
+        }
         if let Some(tags) = &self.tags
-            && !send_tag(tags, toplevel, &winsync::tag(self.display, w))
+            && !send_tag(tags, toplevel, &winsync::tag(self.display, w, show))
         {
             crate::warning!("-showwindows: {w:#x}'s window-sync tag is too long to send");
         }
+        show
     }
 
     fn show(&mut self, w: Window, qh: &QueueHandle<State>) -> Result<(), AnyError> {
@@ -6327,7 +6397,7 @@ impl State {
             let (lw, lh) = self.logical_size(i32::from(sx), i32::from(sy));
             v.set_destination(lw.max(1), lh.max(1));
         }
-        self.tag(&toplevel, w);
+        let tag_show = self.tag(&toplevel, w);
         let title = self.title(w);
         send_title(&toplevel, &title);
         let (instance, class) = self.wm_class(w);
@@ -6682,6 +6752,7 @@ impl State {
             fractional,
             role: Role::Toplevel(toplevel),
             or_toplevel: false,
+            tag_show,
             no_focus_told,
             configured: false,
             buffers: None,
@@ -7575,6 +7646,7 @@ impl State {
                     at: rel,
                 },
                 or_toplevel: false,
+                tag_show: 0,
                 no_focus_told: false,
                 configured: false,
                 buffers: None,
@@ -7730,7 +7802,7 @@ impl State {
         // mutter neither resizes nor tiles it: its size is the X window's
         toplevel.set_min_size(lw, lh);
         toplevel.set_max_size(lw, lh);
-        self.tag(&toplevel, w);
+        let tag_show = self.tag(&toplevel, w);
         let title = self.title(w);
         send_title(&toplevel, &title);
         if auto_empty {
@@ -7831,6 +7903,7 @@ impl State {
                 fractional,
                 role: Role::Toplevel(toplevel),
                 or_toplevel: true,
+                tag_show,
                 no_focus_told,
                 configured: false,
                 buffers: None,
@@ -7966,6 +8039,73 @@ impl State {
         let back = self.hide_one(w, qh);
         let again = self.rehome.end(back);
         self.show_again(again, qh);
+    }
+
+    /// v_withdrawpos: the client withdrew framed toplevel `w` (its
+    /// UnmapNotify, before `hide`): its X window goes to the visible frame's
+    /// top-left, with the synthetic ConfigureNotify, as mutter's unframe puts
+    /// a withdrawn window (`meta_window_destroy_frame` reparents it to the
+    /// root at the visible frame's position, meta-x11-frame.c:248-268, after
+    /// `send_configure_notify` said so, window-x11.c:682-688 and 340-358).
+    /// A client that maps it again where it is (USPosition or PPosition,
+    /// NorthWest gravity) then opens where it was, not one header lower
+    /// every time (`show` takes the position as the frame's). The frame's
+    /// top-left is the content's minus the header in X pixels (the visible
+    /// frame has no side border). Only while the X window is where the
+    /// bridge last knew it: a client that moved its withdrawn window (before
+    /// its map, as GTK's gtk_window_move does) keeps its own position, as
+    /// mutter applies that ConfigureRequest after the unframe. The check and
+    /// the move are under a server grab, so no client move comes between.
+    fn withdraw_to_frame(&mut self, w: Window) {
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let hh = frame_x(s.frame, self.scale()).header;
+        if hh <= 0 {
+            return; // not framed (or maximised/fullscreen: no header)
+        }
+        // where the bridge last had the X window: its own last configure
+        // (the sync's) or the last ConfigureNotify
+        let known = self
+            .sync
+            .as_ref()
+            .and_then(|sync| sync.geo.x_rect(w))
+            .map_or((i32::from(s.at.0), i32::from(s.at.1)), |r| (r.x, r.y));
+        let grabbed = self.x.grab_server().is_ok();
+        let at = self
+            .x
+            .get_geometry(w)
+            .ok()
+            .and_then(|c| c.reply().ok())
+            .filter(|g| (i32::from(g.x), i32::from(g.y)) == known);
+        if let Some(g) = at {
+            let (x, y) = (known.0, known.1.saturating_sub(hh));
+            if self
+                .x
+                .configure_window(w, &ConfigureWindowAux::new().x(x).y(y))
+                .is_ok()
+            {
+                let ev = synthetic_configure(
+                    w,
+                    x,
+                    y,
+                    u32::from(g.width),
+                    u32::from(g.height),
+                    g.border_width,
+                );
+                let _ = self.x.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev);
+                crate::vlog!(
+                    "-showwindows: {w:#x} withdrawn: its X window goes to its frame's top-left {x},{y}"
+                );
+            }
+        }
+        if grabbed {
+            let _ = self.x.ungrab_server();
+            let _ = self.x.flush();
+        }
     }
 
     /// Shows the popups `hide`s took again (`surfaces::Rehome::end`: none
@@ -8210,6 +8350,10 @@ impl State {
                         .windows
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
+                if withdrawn {
+                    // before `hide`: it needs the frame the window had
+                    self.withdraw_to_frame(e.window);
+                }
                 self.hide(e.window, qh);
                 self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
@@ -13223,11 +13367,18 @@ impl State {
             match h {
                 Held::Geometry {
                     xid,
+                    show,
                     rect,
                     flags,
                     wire,
                 } => {
-                    if self.synced() {
+                    // v_tagreuse: the window shown again while the report
+                    // waited for the layout: it is about the earlier show
+                    let current = self
+                        .sync
+                        .as_ref()
+                        .is_some_and(|s| s.shows.get(&xid) == Some(&show));
+                    if current && self.synced() {
                         self.desktop_geometry(xid, rect, flags, wire);
                     }
                 }
@@ -13276,12 +13427,83 @@ impl State {
         }
     }
 
+    /// v_tagreuse: `e` without what is about another show of a window than
+    /// the one shown now (None: all of it is), and the line to log about it.
+    /// A single-window report (an answer, `Changed`, `WindowGone`,
+    /// `CloseDialogResponse`) whose show is not the window's current one is
+    /// dropped; `Restacked`, `Stacking` and `State` keep only the entries of
+    /// current shows. The desktop sends such a report about the closing
+    /// window of an earlier show (or of another client's window that had
+    /// the XID) after the bridge has shown the XID again: taking it would
+    /// move, minimise or restack the window shown now. The line is only for
+    /// that case, a window shown again; a report about a window with no show
+    /// now is the normal close (the desktop's `WindowGone` comes after
+    /// `hide_one`), and needs none.
+    fn current_show_report(&self, e: winsync::Event) -> (Option<winsync::Event>, Option<String>) {
+        use winsync::Event as E;
+        let shows = self.sync.as_ref().map(|s| &s.shows);
+        let now = |xid: Window| shows.and_then(|m| m.get(&xid).copied());
+        let current = |xid: Window, show: winsync::Show| now(xid) == Some(show);
+        match e {
+            E::Applied { xid, show, .. }
+            | E::Maximized { xid, show }
+            | E::Failed { xid, show, .. }
+            | E::Changed { xid, show, .. }
+            | E::ShortcutsGrant { xid, show, .. }
+            | E::WindowGone(xid, show)
+            | E::CloseDialogResponse { xid, show, .. }
+                if !current(xid, show) =>
+            {
+                let line = now(xid).map(|n| {
+                    format!(
+                        "-showwindows: a desktop report about show {show} of {xid:#x}, not the one shown now (show {n}, previous window): dropped"
+                    )
+                });
+                (None, line)
+            }
+            E::Restacked(list, wire) => (
+                Some(E::Restacked(
+                    list.into_iter().filter(|&(x, n)| current(x, n)).collect(),
+                    wire,
+                )),
+                None,
+            ),
+            E::Stacking(list, wire) => (
+                Some(E::Stacking(
+                    list.into_iter().filter(|&(x, n)| current(x, n)).collect(),
+                    wire,
+                )),
+                None,
+            ),
+            E::State(list, wire) => (
+                Some(E::State(
+                    list.into_iter()
+                        .filter(|w| current(w.xid, w.show))
+                        .collect(),
+                    wire,
+                )),
+                None,
+            ),
+            e => (Some(e), None),
+        }
+    }
+
     /// One event of the extension's, after the layout's (`sync_event_from`):
     /// each part of it is taken only at a reach where it means something
     /// (`winsync::Reach::takes`): window state whenever the extension is
     /// there, geometry only while the layout fits too.
     fn sync_event(&mut self, e: winsync::Event) {
         use winsync::Event as E;
+        // v_tagreuse: a report about another show of a window than the one
+        // shown now (the closing desktop window of an earlier show) is not
+        // about the window shown now; held reports come back through here
+        let (e, line) = self.current_show_report(e);
+        if let Some(line) = line {
+            crate::vlog!("{line}");
+        }
+        let Some(e) = e else {
+            return;
+        };
         // a `NoSuchWindow` retelling is once per window per burst: anything
         // else the extension says starts a new one
         if !matches!(e, E::Failed { .. })
@@ -13342,7 +13564,7 @@ impl State {
                 // (GNOME's dialog, as without the extension).
                 self.refresh_keyboard_grabs();
             }
-            E::ShortcutsGrant { xid, granted } => self.shortcuts_grant(xid, granted),
+            E::ShortcutsGrant { xid, granted, .. } => self.shortcuts_grant(xid, granted),
             E::AppsChanged(_) => self.desktop_rematch(),
             E::WorkArea(_) => {
                 if let Some(sync) = self.sync.as_mut()
@@ -13361,12 +13583,13 @@ impl State {
                     self.sync_layout();
                 }
             }
-            E::Maximized { xid } => self.axes_answered(xid, true),
+            E::Maximized { xid, .. } => self.axes_answered(xid, true),
             E::Failed {
                 xid,
                 method,
                 error,
                 answered,
+                ..
             } => {
                 let mut kick = false;
                 if method == "MoveResize"
@@ -13452,6 +13675,7 @@ impl State {
             }
             E::Changed {
                 xid,
+                show,
                 rect,
                 flags,
                 workspace,
@@ -13470,6 +13694,7 @@ impl State {
                     {
                         sync.layout.hold(Held::Geometry {
                             xid,
+                            show,
                             rect,
                             flags,
                             wire,
@@ -13524,6 +13749,7 @@ impl State {
                 requested,
                 applied,
                 wire,
+                ..
             } => {
                 let f = self.frame_of(xid);
                 let to_content = |r: Rect| {
@@ -13558,7 +13784,7 @@ impl State {
                         .order_stamp
                         .is_none_or(|s| winsync::serial_newer(wire, s))
                 {
-                    sync.order = order;
+                    sync.order = order.into_iter().map(|(x, _)| x).collect();
                     sync.order_stamp = Some(wire);
                 }
                 self.restack_x();
@@ -13570,30 +13796,24 @@ impl State {
                         .stacking_stamp
                         .is_none_or(|s| winsync::serial_newer(wire, s))
                 {
-                    sync.stacking = order;
+                    sync.stacking = order.into_iter().map(|(x, _)| x).collect();
                     sync.stacking_stamp = Some(wire);
                 }
                 self.publish_client_list();
             }
-            E::WindowGone(xid) => {
-                // A re-shown X window can put a grant on its old MetaWindow
-                // (the tag is per xid, and the old window's destroy races
-                // the new window's SetShortcutsInhibitGrant): forget what it
-                // was told and tell the new window once more.
-                let retell = self.windows.get(&xid).is_some_and(|s| {
-                    matches!(s.role, Role::Toplevel(_)) && s.grant_told == Some(true)
-                });
-                if retell {
-                    if let Some(s) = self.windows.get_mut(&xid) {
-                        s.grant_told = None;
-                        s.grant_confirmed = None;
-                        s.grant_failed = false;
-                    }
-                    self.announce_shortcuts_grant_at_show(xid);
-                }
+            E::WindowGone(xid, _) => {
+                // The window shown now (`current_show_report` dropped the
+                // WindowGone of an earlier show, the usual case, so a grant
+                // told for this show can no longer have landed on the
+                // closing desktop window of the last one): the desktop lost
+                // it while the bridge shows it.
                 crate::vlog!("-showwindows: the desktop's window of {xid:#x} is gone")
             }
-            E::CloseDialogResponse { xid, response } => self.ping_response(xid, response),
+            // only about the show shown now (`current_show_report`): a stale
+            // FORCE_CLOSE of an earlier show never kills the client that
+            // has the XID now; `ping_response` takes it only while the
+            // bridge shows a dialog for the window
+            E::CloseDialogResponse { xid, response, .. } => self.ping_response(xid, response),
             E::WorkspaceSwitched => {
                 if let Some(sync) = self.sync.as_mut() {
                     sync.current_desktop = true;
@@ -15218,6 +15438,7 @@ impl State {
         sync.stack_echo.remove(&w);
         sync.sent_at.remove(&w);
         sync.retried.remove(&w);
+        sync.shows.remove(&w);
         sync.due.remove(&w);
         sync.opacity_sent.remove(&w);
         sync.opacity_sent_at.remove(&w);
@@ -15338,6 +15559,7 @@ impl State {
                 fractional: None,
                 role: Role::Screen { toplevel, viewport },
                 or_toplevel: false,
+                tag_show: 0,
                 no_focus_told: false,
                 configured: false,
                 buffers: None,
@@ -19747,13 +19969,14 @@ mod tests {
         assert!(send_tag(
             &w.tags,
             &w.toplevel,
-            &winsync::tag(u32::MAX, u32::MAX)
+            &winsync::tag(u32::MAX, u32::MAX, u32::MAX)
         ));
         // -showscreen's own
         send_title(&w.toplevel, &screen_title(u32::MAX));
         send_app_id(&w.toplevel, SCREEN_APP_ID);
         let pad = |len: usize| 8 + 4 + (len + 1).div_ceil(4) * 4;
-        let tag_len = winsync::tag(u32::MAX, u32::MAX).len();
+        let tag_len = winsync::tag(u32::MAX, u32::MAX, u32::MAX).len();
+        assert_eq!(tag_len, 42, "the longest tag, show included");
         assert_eq!(pad(4082), MAX_MESSAGE);
         assert_eq!(
             w.sent(),

@@ -4,7 +4,10 @@
 //!
 //! A Wayland client cannot place its own toplevel, so a shown X window's
 //! position reaches the desktop only through the extension, which finds the
-//! window by its xdg_toplevel_tag_v1 tag (`tag`). This module holds:
+//! window by its xdg_toplevel_tag_v1 tag (`tag`):
+//! `xwlbridge:<display>:0x<xid>:<show>`, where the show number is new for
+//! every toplevel the bridge makes, so two shows of one X window id never
+//! share a tag. This module holds:
 //! - the decisions, pure and unit-tested: the tag, the per-window geometry
 //!   sync (`Geometry`: coalescing, echo suppression, authority, clamping) and
 //!   raise gating (`RaiseGate`);
@@ -25,19 +28,32 @@ pub type Xid = u32;
 /// What every tag of ours starts with; the extension serves nothing else.
 pub const TAG_PREFIX: &str = "xwlbridge:";
 
-/// The tag of shown window `xid` of display `:display`:
-/// `xwlbridge:<display>:0x<xid in lowercase hex>`. The display number keeps
-/// several bridges' windows apart.
-pub fn tag(display: u32, xid: Xid) -> String {
-    format!("{TAG_PREFIX}{display}:{xid:#x}")
+/// One show of an X window: the bridge numbers each toplevel it makes (from
+/// 1; 0 is no show), so a window shown again, or another client's window that
+/// got the XID of one that has just gone, gets a number (and so a tag) no
+/// earlier window had. Every request names its window's current show and every
+/// report names the show it is about, so a desktop window that is still
+/// closing never takes what is meant for the next show of its XID.
+pub type Show = u32;
+
+/// The tag of show `show` of window `xid` of display `:display`:
+/// `xwlbridge:<display>:0x<xid in lowercase hex>:<show>`. The display number
+/// keeps several bridges' windows apart, the show number one window's shows.
+pub fn tag(display: u32, xid: Xid, show: Show) -> String {
+    format!("{TAG_PREFIX}{display}:{xid:#x}:{show}")
 }
 
-/// A tag's display and window, for tags exactly as `tag` writes them (no
-/// leading zeros, lowercase, a non-zero window), so a tag has one spelling
-/// and nothing else parses.
+/// A tag's display, window and show, for tags exactly as `tag` writes them
+/// (three fields; no leading zeros, lowercase, a non-zero window, a decimal
+/// show up to `u32::MAX`), so a tag has one spelling and nothing else parses
+/// (the two-field form of earlier bridges neither).
 #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // the D-Bus client's
-pub fn parse_tag(s: &str) -> Option<(u32, Xid)> {
-    let (display, xid) = s.strip_prefix(TAG_PREFIX)?.split_once(':')?;
+pub fn parse_tag(s: &str) -> Option<(u32, Xid, Show)> {
+    let (display, rest) = s.strip_prefix(TAG_PREFIX)?.split_once(':')?;
+    let (xid, show) = rest.split_once(':')?;
+    let canonical_show = !show.is_empty()
+        && show.bytes().all(|b| b.is_ascii_digit())
+        && (show == "0" || !show.starts_with('0'));
     let canonical_decimal = !display.is_empty()
         && display.bytes().all(|b| b.is_ascii_digit())
         && (display == "0" || !display.starts_with('0'));
@@ -46,16 +62,20 @@ pub fn parse_tag(s: &str) -> Option<(u32, Xid)> {
         && hex.len() <= 8
         && !hex.starts_with('0')
         && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-    if !canonical_decimal || !canonical_hex {
+    if !canonical_decimal || !canonical_hex || !canonical_show {
         return None;
     }
-    Some((display.parse().ok()?, Xid::from_str_radix(hex, 16).ok()?))
+    Some((
+        display.parse().ok()?,
+        Xid::from_str_radix(hex, 16).ok()?,
+        show.parse().ok()?,
+    ))
 }
 
-/// The window of `s` if it is a tag of display `display`.
+/// The window and show of `s` if it is a tag of display `display`.
 #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // the D-Bus client's
-pub fn tag_window(s: &str, display: u32) -> Option<Xid> {
-    parse_tag(s).filter(|t| t.0 == display).map(|t| t.1)
+pub fn tag_window(s: &str, display: u32) -> Option<(Xid, Show)> {
+    parse_tag(s).filter(|t| t.0 == display).map(|t| (t.1, t.2))
 }
 
 /// A window rectangle. Two coordinate spaces are in play: the desktop's
@@ -1450,7 +1470,7 @@ impl Reach {
             | Event::AppsChanged(_)
             | Event::MonitorsFailed
             | Event::ShortcutsGrant { .. }
-            | Event::WindowGone(_)
+            | Event::WindowGone(..)
             | Event::Monitors(_)
             | Event::WorkArea(_)
             | Event::WorkspaceSwitched
@@ -2077,6 +2097,8 @@ impl Request {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowState {
     pub xid: Xid,
+    /// The show its tag names.
+    pub show: Show,
     pub rect: Rect,
     pub monitor: i32,
     /// `ALL_WORKSPACES` when on all.
@@ -2114,6 +2136,7 @@ pub enum Event {
     /// The reply to a MoveResize.
     Applied {
         xid: Xid,
+        show: Show,
         requested: Rect,
         applied: Rect,
         /// The reply's order stamp (`Stamp`).
@@ -2126,6 +2149,7 @@ pub enum Event {
     /// bridge sends the compositor after this (E10's first-frame fence).
     Maximized {
         xid: Xid,
+        show: Show,
     },
     /// A request about `xid` failed. Every MoveResize ends in exactly
     /// one `Applied` or `Failed`, every SetMaximized in one `Maximized` or
@@ -2134,12 +2158,14 @@ pub enum Event {
     /// connection went, and the desktop may still carry it out.
     Failed {
         xid: Xid,
+        show: Show,
         method: &'static str,
         error: String,
         answered: bool,
     },
     Changed {
         xid: Xid,
+        show: Show,
         rect: Rect,
         monitor: i32,
         workspace: i32,
@@ -2148,11 +2174,11 @@ pub enum Event {
         /// The signal's order stamp (`Stamp`).
         wire: u32,
     },
-    /// Our display's windows, bottom to top, and the order stamp.
-    Restacked(Vec<Xid>, u32),
+    /// Our display's windows (and shows), bottom to top, and the order stamp.
+    Restacked(Vec<(Xid, Show)>, u32),
     /// Our display's windows in the desktop's true stacking order (hidden
     /// windows at their real position, not first), and the order stamp.
-    Stacking(Vec<Xid>, u32),
+    Stacking(Vec<(Xid, Show)>, u32),
     /// The monitors or work areas changed (and the order stamp: the reports
     /// after it are in the new layout, `LayoutGate`).
     MonitorsChanged(u32),
@@ -2164,9 +2190,10 @@ pub enum Event {
     /// The extension applied `SetShortcutsInhibitGrant` for `xid`.
     ShortcutsGrant {
         xid: Xid,
+        show: Show,
         granted: bool,
     },
-    WindowGone(Xid),
+    WindowGone(Xid, Show),
     /// Our display's windows, bottom to top, and the reply's order stamp.
     State(Vec<WindowState>, u32),
     Monitors(Vec<MonitorInfo>),
@@ -2184,6 +2211,7 @@ pub enum Event {
     /// FORCE_CLOSE = 1 (mutter's `Meta.CloseDialogResponse`).
     CloseDialogResponse {
         xid: Xid,
+        show: Show,
         response: u32,
     },
 }
@@ -2214,7 +2242,7 @@ pub mod bus {
             ))
         }
 
-        pub fn send(&self, _: Request) {
+        pub fn send(&self, _: Request, _: super::Show) {
             match *self {}
         }
 
@@ -2287,7 +2315,7 @@ pub mod bus {
     use zbus::proxy::CacheProperties;
     use zbus::zvariant::OwnedValue;
 
-    use super::{Rect, WorkspaceInfo, Workspaces, Xid, tag, tag_window};
+    use super::{Rect, Show, WorkspaceInfo, Workspaces, Xid, tag, tag_window};
 
     pub const BUS_NAME: &str = "org.xwlbridge.Windows";
     pub const PATH: &str = "/org/xwlbridge/Windows";
@@ -2322,8 +2350,10 @@ pub mod bus {
     /// window of `display`.
     pub(super) fn changed_event(display: u32, b: ChangedBody, wire: u32) -> Option<Event> {
         let (t, r, monitor, workspace, flags, serial) = b;
+        let (xid, show) = tag_window(&t, display)?;
         Some(Event::Changed {
-            xid: tag_window(&t, display)?,
+            xid,
+            show,
             rect: rect(r),
             monitor,
             workspace,
@@ -2336,8 +2366,10 @@ pub mod bus {
     /// `CloseDialogResponse` (WAIT=0, FORCE_CLOSE=1) as an event, if it is
     /// about a window of `display`.
     pub(super) fn close_dialog_event(display: u32, b: (String, u32)) -> Option<Event> {
+        let (xid, show) = tag_window(&b.0, display)?;
         Some(Event::CloseDialogResponse {
-            xid: tag_window(&b.0, display)?,
+            xid,
+            show,
             response: b.1,
         })
     }
@@ -2351,8 +2383,10 @@ pub mod bus {
                     let get = |k: &str| props.get(k).and_then(|v| v.try_clone().ok());
                     let int = |k: &str| get(k).and_then(|v| i32::try_from(v).ok()).unwrap_or(0);
                     let uint = |k: &str| get(k).and_then(|v| u32::try_from(v).ok()).unwrap_or(0);
+                    let (xid, show) = tag_window(&t, display)?;
                     Some(WindowState {
-                        xid: tag_window(&t, display)?,
+                        xid,
+                        show,
                         rect: rect(get("rect").and_then(|v| Quad::try_from(v).ok())?),
                         monitor: int("monitor"),
                         workspace: int("workspace"),
@@ -2436,7 +2470,8 @@ pub mod bus {
 
     /// The client's threads' inputs.
     enum Cmd {
-        Req(Request),
+        /// A request, and the show its window's tag names (0: none).
+        Req(Request, Show),
         /// The bus name's owner changed (its new unique name, if any).
         Owner(Option<String>),
         /// The signal stream ended: the session bus is gone.
@@ -2465,7 +2500,11 @@ pub mod bus {
     }
 
     /// The client: `send` never blocks; events are drained with `events`
-    /// when `fd` is readable (or at any time).
+    /// when `fd` is readable (or at any time). Every request about a window
+    /// names it by the tag of its current show,
+    /// `xwlbridge:<display>:0x<xid>:<show>` (`super::tag`), and every reply
+    /// and signal about a window carries the show its tag names, so the
+    /// reverse thread can drop what is about an earlier show of the XID.
     pub struct Client {
         cmds: Sender<Cmd>,
         events: Receiver<Event>,
@@ -2511,10 +2550,11 @@ pub mod bus {
             })
         }
 
-        /// Queues a request (dropped, or for a MoveResize or a SetMaximized answered with
-        /// `Failed`, while the extension is unavailable).
-        pub fn send(&self, r: Request) {
-            let _ = self.cmds.send(Cmd::Req(r));
+        /// Queues a request about show `show` of its window (0 for a request
+        /// about no window): dropped, or for a MoveResize or a SetMaximized
+        /// answered with `Failed`, while the extension is unavailable.
+        pub fn send(&self, r: Request, show: Show) {
+            let _ = self.cmds.send(Cmd::Req(r, show));
         }
 
         /// Whether the extension is there and compatible right now.
@@ -2574,7 +2614,7 @@ pub mod bus {
             }
             for cmd in rx {
                 match cmd {
-                    Cmd::Req(r) => self.request(r),
+                    Cmd::Req(r, show) => self.request(r, show),
                     Cmd::Owner(o) => self.owner_changed(o),
                     Cmd::BusLost => {
                         self.conn = None;
@@ -2731,12 +2771,13 @@ pub mod bus {
             }
         }
 
-        fn request(&mut self, r: Request) {
+        fn request(&mut self, r: Request, show: Show) {
             let method = r.method();
             let Some(proxy) = self.proxy.as_ref() else {
                 if let Request::MoveResize { xid, .. } | Request::SetMaximized { xid, .. } = r {
                     self.shared.emit(Event::Failed {
                         xid,
+                        show,
                         method,
                         error: "the extension is not available".into(),
                         answered: true,
@@ -2745,7 +2786,7 @@ pub mod bus {
                 return;
             };
             let d = self.display;
-            let t = |xid: Xid| tag(d, xid);
+            let t = |xid: Xid| tag(d, xid, show);
             let none = |_: ()| None;
             let result: zbus::Result<Option<Event>> = match r {
                 Request::MoveResize {
@@ -2758,6 +2799,7 @@ pub mod bus {
                         let q: Quad = m.body().deserialize()?;
                         Ok(Some(Event::Applied {
                             xid,
+                            show,
                             requested: req,
                             applied: rect(q),
                             wire: wire(&m),
@@ -2823,7 +2865,7 @@ pub mod bus {
                 Request::SetNoFocus { xid, on } => proxy.call(method, &(t(xid), on)).map(none),
                 Request::SetShortcutsInhibitGrant { xid, granted } => proxy
                     .call(method, &(t(xid), granted))
-                    .map(|_: ()| Some(Event::ShortcutsGrant { xid, granted })),
+                    .map(|_: ()| Some(Event::ShortcutsGrant { xid, show, granted })),
                 Request::SetShowDesktopHides { xid, hides } => {
                     proxy.call(method, &(t(xid), hides)).map(none)
                 }
@@ -2842,7 +2884,7 @@ pub mod bus {
                 Request::SetAlive { xid, alive } => proxy.call(method, &(t(xid), alive)).map(none),
                 Request::SetMaximized { xid, axes, on } => proxy
                     .call(method, &(t(xid), axes, on))
-                    .map(|()| Some(Event::Maximized { xid })),
+                    .map(|()| Some(Event::Maximized { xid, show })),
                 Request::SetWorkspace { xid, index } => {
                     proxy.call(method, &(t(xid), index)).map(none)
                 }
@@ -2885,6 +2927,7 @@ pub mod bus {
                     if let Some(xid) = r.xid() {
                         self.shared.emit(Event::Failed {
                             xid,
+                            show,
                             method,
                             error: e.to_string(),
                             answered: matches!(
@@ -2974,10 +3017,10 @@ pub mod bus {
             "WorkspaceSwitched" => Some(Event::WorkspaceSwitched),
             "WorkspacesChanged" => Some(Event::WorkspacesChanged(stamp)),
             "AppsChanged" => Some(Event::AppsChanged(stamp)),
-            "WindowGone" => Some(Event::WindowGone(tag_window(
-                &body.deserialize::<String>().ok()?,
-                display,
-            )?)),
+            "WindowGone" => {
+                let (xid, show) = tag_window(&body.deserialize::<String>().ok()?, display)?;
+                Some(Event::WindowGone(xid, show))
+            }
             "CloseDialogResponse" => {
                 close_dialog_event(display, body.deserialize::<(String, u32)>().ok()?)
             }
@@ -3004,8 +3047,86 @@ pub mod bus {
                 .unwrap()
                 .sender(sender)
                 .unwrap()
-                .build(&(tag(display, 0x40_0001), 1u32))
+                .build(&(tag(display, 0x40_0001, 5), 1u32))
                 .unwrap()
+        }
+
+        /// Signal `member` with body `body` from `sender`.
+        macro_rules! signal {
+            ($sender:expr, $member:expr, $body:expr) => {
+                zbus::Message::signal(PATH, IFACE, $member)
+                    .unwrap()
+                    .sender($sender)
+                    .unwrap()
+                    .build($body)
+                    .unwrap()
+            };
+        }
+
+        #[test]
+        fn reports_carry_the_show_their_tag_names() {
+            // v_tagreuse U3: every report about a window names the show of
+            // the tag it came with (not 0, not the window's newest), so the
+            // reverse thread can drop one about an earlier show of the XID
+            let s = shared(":1.7");
+            let (d, x) = (20, 0x40_0001);
+            let t = |n| tag(d, x, n);
+            let unstamped = |e: Option<Event>| match e {
+                Some(Event::Changed { xid, show, .. }) => Some((xid, vec![show])),
+                Some(Event::Restacked(l, _) | Event::Stacking(l, _)) => Some((
+                    l.first().map_or(0, |p| p.0),
+                    l.iter().map(|p| p.1).collect(),
+                )),
+                Some(Event::WindowGone(xid, show))
+                | Some(Event::CloseDialogResponse { xid, show, .. }) => Some((xid, vec![show])),
+                other => panic!("{other:?}"),
+            };
+            let changed = (t(6), (1, 2, 3, 4), 0, 0, 0u32, 9u32);
+            assert_eq!(
+                unstamped(signal_event(&s, d, &signal!(":1.7", "Changed", &changed))),
+                Some((x, vec![6]))
+            );
+            let list = (vec![t(6), tag(d, x + 1, 9), t(7)],);
+            for member in ["Restacked", "Stacking"] {
+                assert_eq!(
+                    unstamped(signal_event(&s, d, &signal!(":1.7", member, &list))),
+                    Some((x, vec![6, 9, 7])),
+                    "{member}"
+                );
+            }
+            assert_eq!(
+                unstamped(signal_event(
+                    &s,
+                    d,
+                    &signal!(":1.7", "WindowGone", &(t(41),))
+                )),
+                Some((x, vec![41]))
+            );
+            assert_eq!(
+                unstamped(signal_event(
+                    &s,
+                    d,
+                    &signal!(":1.7", "CloseDialogResponse", &(t(u32::MAX), 1u32))
+                )),
+                Some((x, vec![u32::MAX]))
+            );
+            // GetState's reply
+            let rect = |q: Quad| OwnedValue::try_from(zbus::zvariant::Value::from(q)).unwrap();
+            let entry = |tg: String| {
+                (
+                    tg,
+                    HashMap::from([("rect".to_string(), rect((1, 2, 3, 4)))]),
+                )
+            };
+            let Event::State(list, 3) =
+                state_event(d, vec![entry(t(12)), entry(tag(d, x + 1, 2))], 3)
+            else {
+                panic!()
+            };
+            assert_eq!(
+                list.iter().map(|w| (w.xid, w.show)).collect::<Vec<_>>(),
+                [(x, 12), (x + 1, 2)]
+            );
         }
 
         #[test]
@@ -3017,6 +3138,7 @@ pub mod bus {
                 signal_event(&s, 20, &response(":1.7", 20)),
                 Some(Event::CloseDialogResponse {
                     xid: 0x40_0001,
+                    show: 5,
                     response: 1
                 })
             );
@@ -3073,18 +3195,62 @@ mod tests {
     // ---- tags ----
 
     #[test]
-    fn tag_is_display_and_hex_window() {
-        assert_eq!(tag(2, 0x1a00003), "xwlbridge:2:0x1a00003");
-        assert_eq!(tag(0, 0xffff_ffff), "xwlbridge:0:0xffffffff");
-        assert_eq!(parse_tag("xwlbridge:2:0x1a00003"), Some((2, 0x1a00003)));
-        for (d, x) in [
-            (0, 1),
-            (2, 0x200001),
-            (99, 0xdeadbeef),
-            (u32::MAX, u32::MAX),
+    fn a_tag_names_the_display_the_window_and_the_show() {
+        // v_tagreuse U1: the show is the tag's third field, so two shows of
+        // one XID never share a tag (the closing window of show 6 is not
+        // found by a request for show 7)
+        assert_eq!(tag(2, 0x1a00003, 7), "xwlbridge:2:0x1a00003:7");
+        assert_eq!(tag(0, 0xffff_ffff, 1), "xwlbridge:0:0xffffffff:1");
+        assert_ne!(tag(2, 0x1a00003, 6), tag(2, 0x1a00003, 7));
+        assert_eq!(
+            parse_tag("xwlbridge:2:0x1a00003:7"),
+            Some((2, 0x1a00003, 7))
+        );
+        for (d, x, n) in [
+            (0, 1, 0),
+            (0, 1, 1),
+            (2, 0x200001, 7),
+            (99, 0xdeadbeef, 4096),
+            (2, 0x1a00003, u32::MAX),
+            (u32::MAX, u32::MAX, u32::MAX),
         ] {
-            assert_eq!(parse_tag(&tag(d, x)), Some((d, x)), "round trip");
+            assert_eq!(parse_tag(&tag(d, x, n)), Some((d, x, n)), "round trip");
         }
+        // the two-field form (0.4.0-dev bridges) is not a tag of ours
+        assert_eq!(parse_tag("xwlbridge:2:0x1a00003"), None);
+        // the show: decimal, canonical, at most u32::MAX, nothing after it
+        for bad in [
+            "xwlbridge:2:0x1a00003:07",
+            "xwlbridge:2:0x1a00003:00",
+            "xwlbridge:2:0x1a00003:",
+            "xwlbridge:2:0x1a00003:4294967296",
+            "xwlbridge:2:0x1a00003:7:extra",
+            "xwlbridge:2:0x1a00003:7 ",
+            "xwlbridge:2:0x1a00003: 7",
+            "xwlbridge:2:0x1a00003:+7",
+            "xwlbridge:2:0x1a00003:-7",
+            "xwlbridge:2:0x1a00003:0x7",
+            "xwlbridge:2:0x1a00003:7a",
+        ] {
+            assert_eq!(parse_tag(bad), None, "{bad:?}");
+        }
+        assert_eq!(
+            tag_window("xwlbridge:2:0x1a00003:7", 2),
+            Some((0x1a00003, 7))
+        );
+        assert_eq!(tag_window("xwlbridge:2:0x1a00003", 2), None);
+    }
+
+    #[test]
+    fn a_tag_fits_the_extension_and_the_request() {
+        // v_tagreuse U2: the longest tag (42 bytes) is within the
+        // extension's MAX_TAG_LENGTH (256, extension.js) and the request's
+        // own limit, so no show is ever untaggable
+        let longest = tag(u32::MAX, u32::MAX, u32::MAX);
+        assert_eq!(longest, "xwlbridge:4294967295:0xffffffff:4294967295");
+        assert_eq!(longest.len(), 42);
+        assert!(longest.len() <= 256);
+        assert!(longest.len() <= crate::util::wire::SET_TOPLEVEL_TAG);
     }
 
     #[test]
@@ -3094,33 +3260,38 @@ mod tests {
             "xwlbridge:",
             "xwlbridge:2",
             "xwlbridge:2:",
-            "xwlbridge::0x1",
-            "xwlbridge:2:1a00003",     // no 0x
-            "xwlbridge:2:0X1A00003",   // upper case
-            "xwlbridge:2:0x1A00003",   // upper case digits
-            "xwlbridge:2:0x01a00003",  // leading zero
-            "xwlbridge:02:0x1a00003",  // leading zero in the display
-            "xwlbridge:2:0x0",         // no window
-            "xwlbridge:2:0x",          // empty
-            "xwlbridge:2:0x100000000", // more than 32 bits
-            "xwlbridge:-2:0x1",
-            "xwlbridge:+2:0x1",
-            "xwlbridge:2:0x1:extra",
-            "xwlbridge:2:0x1 ",
-            "xwlbridge:4294967296:0x1", // display out of range
-            "Xwlbridge:2:0x1",
-            "other:2:0x1",
+            "xwlbridge:2::1",
+            "xwlbridge::0x1:1",
+            "xwlbridge:2:1a00003:1",     // no 0x
+            "xwlbridge:2:0X1A00003:1",   // upper case
+            "xwlbridge:2:0x1A00003:1",   // upper case digits
+            "xwlbridge:2:0x01a00003:1",  // leading zero
+            "xwlbridge:02:0x1a00003:1",  // leading zero in the display
+            "xwlbridge:2:0x0:1",         // no window
+            "xwlbridge:2:0x:1",          // empty
+            "xwlbridge:2:0x100000000:1", // more than 32 bits
+            "xwlbridge:-2:0x1:1",
+            "xwlbridge:+2:0x1:1",
+            "xwlbridge:2:0x1:1:extra",
+            "xwlbridge:2:0x1:1 ",
+            "xwlbridge:2:0x1 :1",
+            "xwlbridge:4294967296:0x1:1", // display out of range
+            "Xwlbridge:2:0x1:1",
+            "other:2:0x1:1",
             "x11:0x1a00003", // GNOME's own Xwayland windows
         ] {
             assert_eq!(parse_tag(bad), None, "{bad:?}");
         }
-        assert_eq!(parse_tag("xwlbridge:0:0x1"), Some((0, 1)));
+        assert_eq!(parse_tag("xwlbridge:0:0x1:0"), Some((0, 1, 0)));
     }
 
     #[test]
     fn tags_of_other_displays_are_not_ours() {
-        assert_eq!(tag_window("xwlbridge:2:0x1a00003", 2), Some(0x1a00003));
-        assert_eq!(tag_window("xwlbridge:3:0x1a00003", 2), None);
+        assert_eq!(
+            tag_window("xwlbridge:2:0x1a00003:5", 2),
+            Some((0x1a00003, 5))
+        );
+        assert_eq!(tag_window("xwlbridge:3:0x1a00003:5", 2), None);
         assert_eq!(tag_window("garbage", 2), None);
     }
 
@@ -4978,19 +5149,22 @@ mod tests {
             Event::Unavailable,
             Event::Applied {
                 xid: XID,
+                show: 1,
                 requested: R0,
                 applied: R0,
                 wire: 7,
             },
             Event::Failed {
                 xid: XID,
+                show: 1,
                 method: "SetAbove",
                 error: "NoSuchWindow".into(),
                 answered: true,
             },
-            Event::Maximized { xid: XID },
+            Event::Maximized { xid: XID, show: 1 },
             Event::Changed {
                 xid: XID,
+                show: 1,
                 rect: R0,
                 monitor: 0,
                 workspace: 0,
@@ -4998,11 +5172,11 @@ mod tests {
                 serial: 3,
                 wire: 8,
             },
-            Event::Restacked(vec![XID], 9),
-            Event::Stacking(vec![XID], 9),
+            Event::Restacked(vec![(XID, 1)], 9),
+            Event::Stacking(vec![(XID, 1)], 9),
             Event::MonitorsChanged(11),
             Event::MonitorsFailed,
-            Event::WindowGone(XID),
+            Event::WindowGone(XID, 1),
             Event::State(Vec::new(), 10),
             Event::Monitors(Vec::new()),
             Event::WorkArea(R0),
@@ -5258,8 +5432,8 @@ mod bus_tests {
 
     #[test]
     fn signals_and_replies_decode_for_our_display_only() {
-        let ours = tag(2, 0x400001);
-        let theirs = tag(3, 0x400001);
+        let ours = tag(2, 0x400001, 7);
+        let theirs = tag(3, 0x400001, 7);
         assert_eq!(
             changed_event(
                 2,
@@ -5268,6 +5442,7 @@ mod bus_tests {
             ),
             Some(Event::Changed {
                 xid: 0x400001,
+                show: 7,
                 rect: Rect::new(1, 2, 3, 4),
                 monitor: 1,
                 workspace: ALL_WORKSPACES,
@@ -5281,8 +5456,18 @@ mod bus_tests {
             None
         );
         assert_eq!(
-            restacked_event(2, vec![ours, theirs, "junk".into(), tag(2, 5)], 46),
-            Event::Restacked(vec![0x400001, 5], 46)
+            restacked_event(
+                2,
+                vec![
+                    ours,
+                    theirs,
+                    "junk".into(),
+                    tag(2, 5, 8),
+                    "xwlbridge:2:0x6".into()
+                ],
+                46
+            ),
+            Event::Restacked(vec![(0x400001, 7), (5, 8)], 46)
         );
         assert_eq!(
             monitors_event(vec![(
@@ -5316,9 +5501,11 @@ mod live_tests {
     use crate::util::testbus::{self, TestBus};
 
     const DISPLAY: u32 = 5;
+    /// The show of the stand-in's window (its tag's third field).
+    const SHOW: Show = 3;
     const WAIT: Duration = Duration::from_secs(5);
 
-    /// The stand-in: the window `xwlbridge:5:0x400001` is the caller's;
+    /// The stand-in: the window `xwlbridge:5:0x400001:3` (show `SHOW`) is the caller's;
     /// MoveResize with CLAMP keeps x >= 0. `org.xwlbridge.Test` at
     /// /org/xwlbridge/Test: `Calls() -> as` (what it was asked), `Emit()`
     /// (a set of signals to the last caller of Version).
@@ -5373,7 +5560,7 @@ const TEST = `<node><interface name="org.xwlbridge.Test">
  <method name="EmitSwitch"/>
  <method name="EmitWorkspaces"/>
 </interface></node>`;
-const MINE = 'xwlbridge:5:0x400001';
+const MINE = 'xwlbridge:5:0x400001:3';
 const calls = [];
 let subscriber = null;
 const conn = Gio.DBusConnection.new_for_address_sync(address,
@@ -5467,11 +5654,11 @@ const windows = {
     GetStateAsync(_, inv) {
         const v = (t, x) => new GLib.Variant(t, x);
         inv.return_value(new GLib.Variant('(a(sa{sv}))', [[
-            ['xwlbridge:6:0x400001', {rect: v('(iiii)', [0, 0, 10, 10])}],
+            ['xwlbridge:6:0x400001:3', {rect: v('(iiii)', [0, 0, 10, 10])}],
             [MINE, {rect: v('(iiii)', [10, 20, 300, 200]), monitor: v('i', 1), workspace: v('i', -1),
                 flags: v('u', 32), serial: v('u', 7), shown: v('b', true), stack: v('u', 1),
                 minimized: v('b', false)}],
-            ['xwlbridge:5:0x400002', {monitor: v('i', 0)}],
+            ['xwlbridge:5:0x400002:4', {monitor: v('i', 0)}],
         ]]));
     },
     GetWorkspacesAsync(_, inv) {
@@ -5513,10 +5700,10 @@ const test = {
     EmitAsync(_, inv) {
         const e = (name, sig, vals) => conn.emit_signal(subscriber, '/org/xwlbridge/Windows',
             'org.xwlbridge.Windows1', name, sig ? new GLib.Variant(sig, vals) : null);
-        e('Changed', '(s(iiii)iiuu)', ['xwlbridge:6:0x400001', [1, 1, 1, 1], 0, 0, 0, 102]);
+        e('Changed', '(s(iiii)iiuu)', ['xwlbridge:6:0x400001:3', [1, 1, 1, 1], 0, 0, 0, 102]);
         e('Changed', '(s(iiii)iiuu)', [MINE, [50, 60, 300, 200], 1, -1, 1, 103]);
-        e('Restacked', '(as)', [['xwlbridge:5:0x1', 'xwlbridge:6:0x2', 'xwlbridge:5:0x3']]);
-        e('Stacking', '(as)', [['xwlbridge:5:0x3', 'xwlbridge:6:0x4', 'xwlbridge:5:0x1']]);
+        e('Restacked', '(as)', [['xwlbridge:5:0x1:1', 'xwlbridge:6:0x2:2', 'xwlbridge:5:0x3:3']]);
+        e('Stacking', '(as)', [['xwlbridge:5:0x3:3', 'xwlbridge:6:0x4:4', 'xwlbridge:5:0x1:1']]);
         e('MonitorsChanged', null, null);
         e('WindowGone', '(s)', [MINE]);
         inv.return_value(null);
@@ -5653,17 +5840,20 @@ new GLib.MainLoop(null, false).run();
         match e {
             Event::Applied {
                 xid,
+                show,
                 requested,
                 applied,
                 ..
             } => Event::Applied {
                 xid,
+                show,
                 requested,
                 applied,
                 wire: 0,
             },
             Event::Changed {
                 xid,
+                show,
                 rect,
                 monitor,
                 workspace,
@@ -5672,6 +5862,7 @@ new GLib.MainLoop(null, false).run();
                 ..
             } => Event::Changed {
                 xid,
+                show,
                 rect,
                 monitor,
                 workspace,
@@ -5702,13 +5893,13 @@ new GLib.MainLoop(null, false).run();
         );
         // the bridge asks once at a time: without this event it would wait
         // for the answer for good (and never ask again)
-        c.send(Request::GetMonitors);
+        c.send(Request::GetMonitors, 0);
         let e = wait_for(&c, &mut seen, |e| {
             matches!(e, Event::MonitorsFailed | Event::Monitors(_))
         });
         assert_eq!(e, Some(Event::MonitorsFailed), "{seen:?}");
         // and once more (the bridge's retry): the same
-        c.send(Request::GetMonitors);
+        c.send(Request::GetMonitors, 0);
         let e = wait_for(&c, &mut seen, |e| {
             matches!(e, Event::MonitorsFailed | Event::Monitors(_))
         });
@@ -5739,7 +5930,7 @@ new GLib.MainLoop(null, false).run();
         test_call(&test, "EmitWorkspaces");
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::WorkspacesChanged(_)));
         assert!(matches!(e, Some(Event::WorkspacesChanged(_))), "{seen:?}");
-        c.send(Request::GetWorkspaces);
+        c.send(Request::GetWorkspaces, 0);
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Workspaces(_)));
         let Some(Event::Workspaces(ws)) = e else {
             panic!("{e:?}")
@@ -5775,7 +5966,7 @@ new GLib.MainLoop(null, false).run();
             wait_for(&c, &mut seen, |e| matches!(e, Event::Available { .. })).is_some(),
             "{seen:?}"
         );
-        c.send(Request::GetWorkspaces);
+        c.send(Request::GetWorkspaces, 0);
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Workspaces(_)));
         let Some(Event::Workspaces(ws)) = e else {
             panic!("{e:?} {seen:?}")
@@ -5783,8 +5974,8 @@ new GLib.MainLoop(null, false).run();
         assert_eq!(ws.showing_desktop, Some(true));
         assert_eq!((ws.active, ws.list.len()), (1, 2));
         assert_eq!(ws.list[1].name, "Ünïcode");
-        c.send(Request::ShowDesktop { on: true });
-        c.send(Request::ShowDesktop { on: false });
+        c.send(Request::ShowDesktop { on: true }, 0);
+        c.send(Request::ShowDesktop { on: false }, 0);
         let test = connect(&bus);
         let end = Instant::now() + WAIT;
         let mut calls: Vec<String> = Vec::new();
@@ -5809,12 +6000,15 @@ new GLib.MainLoop(null, false).run();
         assert!(settle(&c, Duration::from_millis(300)).is_empty());
         assert!(!c.available());
         let rect = Rect::new(-5, 10, 100, 100);
-        c.send(Request::MoveResize {
-            xid: mine,
-            rect,
-            flags: mr::CLAMP,
-        });
-        c.send(Request::Raise { xid: mine }); // dropped
+        c.send(
+            Request::MoveResize {
+                xid: mine,
+                rect,
+                flags: mr::CLAMP,
+            },
+            SHOW,
+        );
+        c.send(Request::Raise { xid: mine }, SHOW); // dropped
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Failed { .. }));
         assert!(
             matches!(
@@ -5841,26 +6035,30 @@ new GLib.MainLoop(null, false).run();
         assert!(c.available());
 
         // calls
-        c.send(Request::MoveResize {
-            xid: mine,
-            rect,
-            flags: mr::CLAMP,
-        });
+        c.send(
+            Request::MoveResize {
+                xid: mine,
+                rect,
+                flags: mr::CLAMP,
+            },
+            SHOW,
+        );
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Applied { .. }));
         assert_eq!(
             e.map(unstamped),
             Some(Event::Applied {
                 xid: mine,
+                show: SHOW,
                 requested: rect,
                 applied: Rect::new(0, 10, 100, 100),
                 wire: 0,
             }),
             "the (iiii) reply"
         );
-        c.send(Request::Raise { xid: 0x400002 });
+        c.send(Request::Raise { xid: 0x400002 }, SHOW);
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Failed { .. }));
         assert!(
-            matches!(&e, Some(Event::Failed { xid: 0x400002, method: "Raise", error, answered: true }) if error.contains("NoSuchWindow")),
+            matches!(&e, Some(Event::Failed { xid: 0x400002, show: SHOW, method: "Raise", error, answered: true }) if error.contains("NoSuchWindow")),
             "{e:?}"
         );
         for r in [
@@ -5963,7 +6161,8 @@ new GLib.MainLoop(null, false).run();
             },
             Request::GetState,
         ] {
-            c.send(r);
+            let show = r.xid().map_or(0, |_| SHOW);
+            c.send(r, show);
         }
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::State(..)));
         assert_eq!(
@@ -5971,6 +6170,7 @@ new GLib.MainLoop(null, false).run();
             Some(Event::State(
                 vec![WindowState {
                     xid: mine,
+                    show: SHOW,
                     rect: Rect::new(10, 20, 300, 200),
                     monitor: 1,
                     workspace: ALL_WORKSPACES,
@@ -5982,7 +6182,7 @@ new GLib.MainLoop(null, false).run();
             )),
             "only display 5's windows, and only with a rectangle"
         );
-        c.send(Request::GetMonitors);
+        c.send(Request::GetMonitors, 0);
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Monitors(_)));
         let Some(Event::Monitors(m)) = e else {
             panic!("{e:?}")
@@ -5995,12 +6195,12 @@ new GLib.MainLoop(null, false).run();
         assert!(seen.is_empty(), "nothing else came: {seen:?}");
         let test = connect(&bus);
         let calls: Vec<String> = test_call(&test, "Calls").body().deserialize().unwrap();
-        let t = tag(DISPLAY, mine);
+        let t = tag(DISPLAY, mine, SHOW);
         assert_eq!(
             calls,
             vec![
                 format!("MoveResize {t} -5,10 100x100 1"),
-                format!("Raise {}", tag(DISPLAY, 0x400002)),
+                format!("Raise {}", tag(DISPLAY, 0x400002, SHOW)),
                 format!("SetInitialPosition {t} 40,-30"),
                 format!("SetInitialState {t} true,false"),
                 format!("SetInitialState {t} false,false,type=1,skip=true"),
@@ -6051,6 +6251,7 @@ new GLib.MainLoop(null, false).run();
             vec![
                 Event::Changed {
                     xid: mine,
+                    show: SHOW,
                     rect: Rect::new(50, 60, 300, 200),
                     monitor: 1,
                     workspace: ALL_WORKSPACES,
@@ -6058,10 +6259,10 @@ new GLib.MainLoop(null, false).run();
                     serial: 103,
                     wire: 0,
                 },
-                Event::Restacked(vec![1, 3], 0),
-                Event::Stacking(vec![3, 1], 0),
+                Event::Restacked(vec![(1, 1), (3, 3)], 0),
+                Event::Stacking(vec![(3, 3), (1, 1)], 0),
                 Event::MonitorsChanged(0),
-                Event::WindowGone(mine),
+                Event::WindowGone(mine, SHOW),
             ],
             "only the extension's, only ours, in order"
         );
@@ -6123,11 +6324,14 @@ new GLib.MainLoop(null, false).run();
         // one Maximized or Failed: the bridge counts them for E10's
         // first-frame fence)
         assert!(settle(&c, Duration::from_millis(300)).is_empty());
-        c.send(Request::SetMaximized {
-            xid: mine,
-            axes: 2,
-            on: true,
-        });
+        c.send(
+            Request::SetMaximized {
+                xid: mine,
+                axes: 2,
+                on: true,
+            },
+            SHOW,
+        );
         let e = wait_for(&c, &mut seen, |e| matches!(e, Event::Failed { .. }));
         assert!(
             matches!(
@@ -6152,37 +6356,47 @@ new GLib.MainLoop(null, false).run();
             "{e:?}"
         );
         for (axes, on) in [(1, true), (2, false), (3, true)] {
-            c.send(Request::SetMaximized {
-                xid: mine,
-                axes,
-                on,
-            });
+            c.send(
+                Request::SetMaximized {
+                    xid: mine,
+                    axes,
+                    on,
+                },
+                SHOW,
+            );
         }
-        c.send(Request::SetInitialState {
-            xid: mine,
-            above: false,
-            attention: false,
-            type_: 0,
-            skip_taskbar: None,
-            user_time: None,
-            no_input: None,
-            restore_rect: None,
-            minimized: None,
-            maximize_axes: Some(2),
-            workspace: None,
-        });
+        c.send(
+            Request::SetInitialState {
+                xid: mine,
+                above: false,
+                attention: false,
+                type_: 0,
+                skip_taskbar: None,
+                user_time: None,
+                no_input: None,
+                restore_rect: None,
+                minimized: None,
+                maximize_axes: Some(2),
+                workspace: None,
+            },
+            SHOW,
+        );
         let answers = settle(&c, Duration::from_millis(300));
         assert_eq!(
             answers
                 .iter()
-                .filter(|e| **e == Event::Maximized { xid: mine })
+                .filter(|e| **e
+                    == Event::Maximized {
+                        xid: mine,
+                        show: SHOW
+                    })
                 .count(),
             3,
             "each SetMaximized is answered: {answers:?}"
         );
         let test = connect(&bus);
         let calls: Vec<String> = test_call(&test, "Calls").body().deserialize().unwrap();
-        let t = tag(DISPLAY, mine);
+        let t = tag(DISPLAY, mine, SHOW);
         assert_eq!(
             calls,
             vec![
@@ -6221,6 +6435,8 @@ mod e2e_tests {
 
     const DISPLAY: u32 = 77;
     const XID: Xid = 0x2a00001;
+    /// The show the test's toplevel is tagged with.
+    const SHOW: Show = 1;
     const WAIT: Duration = Duration::from_secs(10);
 
     #[derive(Default)]
@@ -6336,7 +6552,7 @@ mod e2e_tests {
             .unwrap()
             .get_xdg_surface(&surface, &qh, ());
         let top = xs.get_toplevel(&qh, ());
-        tags.set_toplevel_tag(&top, tag(DISPLAY, XID));
+        tags.set_toplevel_tag(&top, tag(DISPLAY, XID, SHOW));
         top.set_title("winsync e2e".into());
         surface.commit();
         while !wl.configured {
@@ -6367,7 +6583,7 @@ mod e2e_tests {
         eprintln!("e2e: {e:?}");
         // the window as the desktop has it, once shown
         let state = loop {
-            c.send(Request::GetState);
+            c.send(Request::GetState, 0);
             let Event::State(s, swire) =
                 wait(&mut q, &mut wl, &c, |e| matches!(e, Event::State(..)))
             else {
@@ -6381,7 +6597,7 @@ mod e2e_tests {
         let (state, swire) = state;
         eprintln!("e2e: shown as {state:?}");
         assert_eq!((state.rect.w, state.rect.h), (w, h));
-        c.send(Request::GetMonitors);
+        c.send(Request::GetMonitors, 0);
         let Event::Monitors(monitors) =
             wait(&mut q, &mut wl, &c, |e| matches!(e, Event::Monitors(_)))
         else {
@@ -6403,11 +6619,14 @@ mod e2e_tests {
         let t = Instant::now();
         assert_eq!(g.x_configured(XID, past, 1, t), None);
         let m = g.frame(XID).expect("a move to send");
-        c.send(Request::MoveResize {
-            xid: XID,
-            rect: m.rect,
-            flags: m.flags,
-        });
+        c.send(
+            Request::MoveResize {
+                xid: XID,
+                rect: m.rect,
+                flags: m.flags,
+            },
+            SHOW,
+        );
         let Event::Applied {
             applied,
             requested,
@@ -6445,7 +6664,7 @@ mod e2e_tests {
         assert_eq!(g.frame(XID), None, "converged after one round trip");
 
         // state requests come back as state bits
-        c.send(Request::SetAbove { xid: XID, on: true });
+        c.send(Request::SetAbove { xid: XID, on: true }, SHOW);
         wait(
             &mut q,
             &mut wl,
@@ -6453,7 +6672,7 @@ mod e2e_tests {
             |e| matches!(e, Event::Changed { xid: XID, flags, .. } if flags & st::ABOVE != 0),
         );
         // a window that is not ours (no such tag in this process)
-        c.send(Request::Raise { xid: XID + 1 });
+        c.send(Request::Raise { xid: XID + 1 }, SHOW);
         let e = wait(&mut q, &mut wl, &c, |e| matches!(e, Event::Failed { .. }));
         assert!(
             matches!(&e, Event::Failed { xid, error, .. } if *xid == XID + 1 && error.contains("NoSuchWindow")),
@@ -6463,7 +6682,7 @@ mod e2e_tests {
         top.destroy();
         xs.destroy();
         surface.destroy();
-        let e = wait(&mut q, &mut wl, &c, |e| matches!(e, Event::WindowGone(_)));
-        assert_eq!(e, Event::WindowGone(XID));
+        let e = wait(&mut q, &mut wl, &c, |e| matches!(e, Event::WindowGone(..)));
+        assert_eq!(e, Event::WindowGone(XID, SHOW));
     }
 }

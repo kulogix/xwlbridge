@@ -1068,6 +1068,39 @@ def main():
           ext.error('SetOpacity', '(su)', tag_a, 128) == 'org.freedesktop.DBus.Error.InvalidArgs')
     ext.call('SetOpacity', '(sy)', tag_a, 255)
 
+    # -- v_tagreuse E1: a tag is a whole string. The bridge numbers each show of an X window in the tag's last
+    # field (xwlbridge:<display>:0x<xid>:<show>), so the calls it makes for show 2 of an X window id while the
+    # desktop window of show 1 is still up (closing, or another app's window that had the id) never reach that
+    # window: they wait for the window tagged with show 2 (or answer NoSuchWindow until it is there). This guards
+    # the contract the bridge's fix rests on against a later "smart" match on the tag's prefix.
+    tag_e1 = 'xwlbridge:99:0x4a0200:1'
+    tag_e2 = 'xwlbridge:99:0x4a0200:2'
+    e1 = Toplevel(wl, tag_e1, size=(240, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_e1)) is not None and s['shown'] and e1.configured >= 1)
+    pump(wl, 0.3)
+    e1_before = state_of(ext, tag_e1)
+    check('E1: show 1 tracked and shown', e1_before is not None and e1_before['shown'], e1_before)
+    check('E1: SetInitialState for show 2 is accepted while show 1 is up',
+          ext.error('SetInitialState', '(sa{sv})', tag_e2, {'above': GLib.Variant('b', True)}) is None)
+    check('E1: SetInitialPosition for show 2 is accepted while show 1 is up',
+          ext.error('SetInitialPosition', '(sii)', tag_e2, 40, 300) is None)
+    err = ext.error('Raise', '(s)', tag_e2)
+    check('E1: Raise of show 2 answers NoSuchWindow (show 1 is another window)',
+          err is not None and 'NoSuchWindow' in err, err)
+    pump(wl, 0.5)
+    e1_after = state_of(ext, tag_e1)
+    check('E1: show 1 is not made above and not moved',
+          e1_before is not None and e1_after is not None and not e1_after['above'] and
+          tuple(e1_after['rect'][:2]) == tuple(e1_before['rect'][:2]), (e1_before, e1_after))
+    e2 = Toplevel(wl, tag_e2, size=(240, 160))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_e2)) is not None and s['shown'] and e2.configured >= 1)
+    s = state_of(ext, tag_e2)
+    check('E1: show 2 is above and at 40,300 at its first show',
+          s is not None and s['above'] and tuple(s['rect'][:2]) == (40, 300), s)
+    e1.destroy()
+    e2.destroy()
+    pump(wl, 3, lambda: state_of(ext, tag_e1) is None and state_of(ext, tag_e2) is None)
+
     i3_checks(wl, ext, seat, shortcuts, shell_ext)
 
     helper.terminate()

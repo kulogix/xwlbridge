@@ -1624,6 +1624,8 @@ mod tests {
 
     #[cfg(feature = "gnome")]
     use super::super::testbed::Bed;
+    #[cfg(feature = "gnome")]
+    use super::super::testbed::tests::show_of;
 
     #[cfg(feature = "gnome")]
     fn grant_features(bed: &mut Bed, features: &[&str]) {
@@ -1782,6 +1784,7 @@ mod tests {
         // the extension's confirmed grant makes the inhibitor
         bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
             xid: w,
+            show: show_of(&bed, w),
             granted: true,
         });
         bed.settle();
@@ -1807,6 +1810,7 @@ mod tests {
         let client = bed.state.client_of(w);
         bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
             xid: w,
+            show: show_of(&bed, w),
             granted: true,
         });
         // confirmed before the grab: the inhibitor is made at once
@@ -1819,10 +1823,12 @@ mod tests {
         // true grant, the next grab makes its inhibitor at once
         bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
             xid: w,
+            show: show_of(&bed, w),
             granted: false,
         });
         bed.state.sync_event_from(SyncEvent::Failed {
             xid: w,
+            show: show_of(&bed, w),
             method: "SetShortcutsInhibitGrant",
             error: "NoSuchWindow".into(),
             answered: true,
@@ -1875,6 +1881,7 @@ mod tests {
         // itself (the real loop's second poll would otherwise wait 1 s).
         bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
             xid: w,
+            show: show_of(&bed, w),
             granted: true,
         });
         assert!(bed.state.windows[&w].shortcuts.is_some());
@@ -1895,6 +1902,7 @@ mod tests {
         let (w, _) = waiting_granted_grab(&mut bed);
         bed.state.sync_event_from(SyncEvent::Failed {
             xid: w,
+            show: show_of(&bed, w),
             method: "SetShortcutsInhibitGrant",
             error: "NoSuchWindow".into(),
             answered: true,
@@ -1961,9 +1969,17 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gnome")]
-    fn a_window_gone_forgets_the_grant_and_tells_the_new_one() {
+    fn a_window_gone_of_an_earlier_show_leaves_the_grant_of_the_window_shown_now() {
         use crate::xvfb::winsync::Event as SyncEvent;
 
+        // v_tagreuse T8: the window withdrawn and mapped again (one client
+        // flush) is a new show with its own tag; its grant is told and
+        // confirmed for that show. The desktop's WindowGone of the earlier
+        // show (its closing MetaWindow, which no request for the new show can
+        // reach) comes after: it is not about the window shown now, so the
+        // grant stays in force and is not told again, and a grab inhibits at
+        // once. (The head re-told the grant here, as its tag could land on
+        // the closing window.)
         let Some(mut bed) = Bed::new(true, []) else {
             eprintln!("skipped: no Xvfb here");
             return;
@@ -1973,25 +1989,37 @@ mod tests {
         bed.state.apply_grab_rules(grant_rules(&[]));
         let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
         let client = bed.state.client_of(w);
-        assert_eq!(grants(&bed), vec![(w, true)]);
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        assert_eq!(
+            grants(&bed),
+            vec![(w, true), (w, true)],
+            "told at each show"
+        );
         bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
             xid: w,
+            show: s2,
             granted: true,
         });
         assert_eq!(bed.state.windows[&w].grant_confirmed, Some(true));
 
-        // the old MetaWindow goes (a re-show raced it): the grant is not in
-        // force for the new one, so it is told again
-        bed.state.sync_event_from(SyncEvent::WindowGone(w));
-        assert_eq!(grants(&bed), vec![(w, true), (w, true)]);
-        assert_eq!(bed.state.windows[&w].grant_confirmed, None);
+        // the earlier show's desktop window goes
+        bed.state.sync_event_from(SyncEvent::WindowGone(w, s1));
+        assert_eq!(
+            grants(&bed),
+            vec![(w, true), (w, true)],
+            "no new SetShortcutsInhibitGrant"
+        );
+        assert_eq!(bed.state.windows[&w].grant_confirmed, Some(true));
         bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
-        assert!(bed.state.windows[&w].shortcuts.is_none(), "it waits again");
-        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
-            xid: w,
-            granted: true,
-        });
-        assert!(bed.state.windows[&w].shortcuts.is_some());
+        assert!(
+            bed.state.windows[&w].shortcuts.is_some(),
+            "the grab inhibits without waiting"
+        );
         bed.settle();
         assert_eq!(bed.mutter.books().inhibits.len(), 1);
     }
