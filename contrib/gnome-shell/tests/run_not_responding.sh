@@ -14,7 +14,17 @@
 #
 # SIDES="R B" (default) or one of them; ONLY=motion,timeout,... runs some cases; NOFEATURE=1 removes 'not-responding'
 # from the window extension's FEATURES in its scratch copy (B must then FAIL the dialog rows). OUT=dir keeps the logs.
-# Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
+# Exit status: 0 when every check passed.
+#
+# Nothing waits on a fixed delay for something a log can show (a0a67af's shape for run_grabs.sh): a client says
+# ready once its window is mapped and synced, its watcher once it is watching, and every step waits for the event it
+# stands for - gnome-shell's own state (the probe extension's state.json and shell.events) and the clients' logs -
+# for 30 s at most, saying what it waited for when it gives up. The delays that stay are: the pacing inside one
+# ct_input.py session (the ping counts are the input's pacing), the not-responding timeouts and the resume's
+# show+1000 ms (the rows measure them), and the absences that can only be shown by waiting (the 2 s of the noping
+# case and after the answering client's last move, the 1 s after a delete that must not be pinged, the 0.4 s of
+# the dialog's fade-in before its dimmed pixel is read).
+# SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BRIDGE=${1:?usage: run_not_responding.sh /path/to/xwlbridge [xvnc|xvfb]}; ENGINE=${2:-xvnc}
@@ -97,17 +107,19 @@ export default class Probe extends Extension {
             // closeDialog.js: a Dialog child of the window actor whose box has the style class 'close-dialog'
             const dialog = a.get_children().find(c => c.get_first_child()?.has_style_class_name?.('close-dialog')) ?? null;
             const text = dialog ? this._texts(dialog, []).find(t => t.includes('Not Responding')) ?? '' : '';
+            const kf = global.stage.get_key_focus();
             const r = w.get_frame_rect();
             const b = w.get_buffer_rect();
             const now = {title, alive: w.is_alive, frozen, dialog: !!dialog, text, effects,
                 x: r.x, y: r.y, w: r.width, h: r.height, bx: b.x, by: b.y, bw: b.width, bh: b.height,
                 pid: w.get_pid(), focus: global.display.focus_window === w,
+                keys: !!(dialog && kf && dialog.contains(kf)),
                 client: w.get_client_type() === 0 ? 'wayland' : 'x11'};
             wins.push(now);
             const was = this._last.get(title);
             if (!was)
                 this._emit({ev: 'managed', title, client: now.client, x: r.x, y: r.y, w: r.width, h: r.height});
-            for (const k of ['alive', 'frozen', 'dialog', 'focus']) {
+            for (const k of ['alive', 'frozen', 'dialog', 'focus', 'keys']) {
                 if (!was || was[k] !== now[k])
                     this._emit({ev: k, title, on: now[k], text: k === 'dialog' ? text : undefined, effects: k === 'frozen' ? effects : undefined});
             }
@@ -125,7 +137,7 @@ export default class Probe extends Extension {
         const [pt] = t.get_pointer();
         const cursor = tex ? {w: tex.get_width(), h: tex.get_height(), hx, hy, scale: t.get_scale()} : null;
         GLib.file_set_contents(OUT + '/state.json', JSON.stringify({started: this._started,
-            overview: Main.overview.visible, ptr: [pt.x, pt.y], cursor, wins}));
+            overview: Main.overview.visible, ptr: [pt.x, pt.y], cursor, wins, settle: this._settle(wins)}));
         let c;
         try {
             [, c] = GLib.file_get_contents(OUT + '/cmd');
@@ -161,6 +173,20 @@ export default class Probe extends Extension {
             });
         }
     }
+    _settle(wins) {
+        // per probe window: the ticks in a row on which it has had the same, nonempty, frame and content rectangle
+        // (its 0x0 report at the map, before the first frame, differs at once)
+        this._rects = this._rects || new Map();
+        const out = {};
+        for (const w of wins) {
+            const rect = w.w > 0 && w.bw > 0 && w.bh > 0 ? `${w.x} ${w.y} ${w.w} ${w.h}|${w.bx} ${w.by} ${w.bw} ${w.bh}` : null;
+            const was = this._rects.get(w.title);
+            const n = rect ? (was && was.rect === rect ? was.n + 1 : 1) : 0;
+            this._rects.set(w.title, {rect, n});
+            out[w.title] = n;
+        }
+        return out;
+    }
     disable() {
         GLib.source_remove(this._id);
         Main.layoutManager.disconnectObject(this);
@@ -190,31 +216,7 @@ for i in $(seq 100); do
   sleep 0.1
 done
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
-st() { python3 -c "import json,sys; s=json.load(open('$OUT/state.json')); print(eval(sys.argv[1]))" "$1" 2>/dev/null; }
-for i in $(seq 300); do [ "$(st "s['started'] and not s['overview']")" = True ] && break; sleep 0.1; done
-for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
-  -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
-BPID=""
-if [[ " $SIDES " == *" B "* ]]; then
-  "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-  for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
-fi
-echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; sides $SIDES"
-echo "wmctrl: $(command -v wmctrl || echo 'not installed: its message (_NET_CLOSE_WINDOW, data 0 0 0 0 0) is sent instead')"
 
-PASS=0 FAIL=0
-check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
-near() { # $1 label, $2 got, $3 want, $4 tolerance: |got - want| <= tolerance
-  local ok
-  ok=$(python3 -c "import sys; g, w, t = sys.argv[1:]; print('yes' if g not in ('', 'none') and w not in ('', 'none') and abs(float(g) - float(w)) <= float(t) else 'no')" "$2" "$3" "$4")
-  if [ "$ok" = yes ]; then PASS=$((PASS+1)); echo "ok   $1 ($2 vs $3, tolerance $4)"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3] +-$4"; fi
-}
-picked() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
-input() { env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" "$@" >/dev/null 2>>"$OUT/ct.err"; }
-xenv() { if [ "$1" = R ]; then echo "DISPLAY=$RX XAUTHORITY=$RXAUTH"; else echo "DISPLAY=:20"; fi; }
-xrun() { local side=$1; shift; env -u WAYLAND_DISPLAY -u XAUTHORITY $(xenv "$side") "$@"; }
-cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; for i in $(seq 100); do [ -e "$OUT/cmd" ] || break; sleep 0.01; done; }
-setto() { gsettings set org.gnome.mutter check-alive-timeout "$1"; sleep 0.3; }
 # a value from the logs: q PYTHON-EXPR (P: the probe's events, W: the watcher's, S: the shell's for this title)
 q() {
   python3 - "$PLOG" "$WLOG" "$OUT/shell.events" "$TITLE" "$1" <<'P' 2>/dev/null || echo none
@@ -239,51 +241,161 @@ SHOW = [e['t'] for e in S if e['ev'] == 'frozen' and e['on']]
 HIDE = [e['t'] for e in S if e['ev'] == 'frozen' and not e['on'] and SHOW and e['t'] > SHOW[0]]
 def at(xs, i):
     return xs[i] if len(xs) > i else None
+def state(kind):
+    # the last report of an on/off state of this window (focus, keys): on?
+    evs = [e for e in S if e['ev'] == kind]
+    return bool(evs) and bool(evs[-1]['on'])
 def times(evs, kind, t0=0):
     return sorted({e['time'] for e in evs if e['ev'] == kind and e['t'] >= t0})
 r = eval(sys.argv[5])
 print('none' if r is None else r)
 P
 }
+
+st() { python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); print(eval(sys.stdin.read()))' "$OUT/state.json" <<<"$1" 2>/dev/null; }
+for i in $(seq 300); do [ "$(st "s['started'] and not s['overview']")" = True ] && break; sleep 0.1; done
+for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
+  -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
+BPID=""
+if [[ " $SIDES " == *" B "* ]]; then
+  "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
+  for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+  # the socket, then the bridge's own word that its X server serves :20 (it says so on a timeout, B only)
+  for i in $(seq 300); do grep -q ' serving display :20 ' "$OUT/bridge.log" 2>/dev/null && break; sleep 0.1; done
+  grep -q ' serving display :20 ' "$OUT/bridge.log" 2>/dev/null ||
+    echo "run_not_responding.sh: waited 30s for the bridge's own line that its X server serves :20 ($OUT/bridge.log)" >&2
+fi
+echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; sides $SIDES"
+echo "wmctrl: $(command -v wmctrl || echo 'not installed: its message (_NET_CLOSE_WINDOW, data 0 0 0 0 0) is sent instead')"
+
+PASS=0 FAIL=0
+check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
+near() { # $1 label, $2 got, $3 want, $4 tolerance: |got - want| <= tolerance
+  local ok
+  ok=$(python3 -c "import sys; g, w, t = sys.argv[1:]; print('yes' if g not in ('', 'none') and w not in ('', 'none') and abs(float(g) - float(w)) <= float(t) else 'no')" "$2" "$3" "$4")
+  if [ "$ok" = yes ]; then PASS=$((PASS+1)); echo "ok   $1 ($2 vs $3, tolerance $4)"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3] +-$4"; fi
+}
+picked() { [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$1,"* ]]; }
+input() { env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" "$@" >/dev/null 2>>"$OUT/ct.err"; }
+xenv() { if [ "$1" = R ]; then echo "DISPLAY=$RX XAUTHORITY=$RXAUTH"; else echo "DISPLAY=:20"; fi; }
+xrun() { local side=$1; shift; env -u WAYLAND_DISPLAY -u XAUTHORITY $(xenv "$side") "$@"; }
+cmd() { echo "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; for i in $(seq 300); do [ -e "$OUT/cmd" ] || break; sleep 0.01; done; }
+setto() { gsettings set org.gnome.mutter check-alive-timeout "$1"; }   # (no wait: the next client's start takes longer than mutter's reading of it)
+# bounded waits, each saying what it waited for when it gives up (30 s unless the call says otherwise); the bound is a
+# wall-clock deadline, as one read of the logs is a python process, which takes a second under load
+mono() { python3 -c 'import time; print(time.monotonic())'; }   # (the clock of the clients' 't' and of the shell's)
+waitline() { # [-F] $1 file, $2 regex (with -F, a fixed string), $3 what, $4 seconds (default 30)
+  local mode=-E; [ "${1:-}" = -F ] && { mode=-F; shift; }
+  local end=$((SECONDS + ${4:-30}))
+  while [ $SECONDS -lt $end ]; do grep -q "$mode" -- "$2" "$1" 2>/dev/null && return 0; sleep 0.1; done
+  grep -q "$mode" -- "$2" "$1" 2>/dev/null && return 0
+  echo "run_not_responding.sh: waited ${4:-30}s for $3 ($2 in $1)" >&2
+  tail -n 5 "$1" 2>/dev/null | sed 's/^/  /' >&2
+  return 1
+}
+waitfile() { # $1 file, $2 what, $3 seconds (default 30)
+  local end=$((SECONDS + ${3:-30}))
+  while [ $SECONDS -lt $end ]; do [ -e "$1" ] && return 0; sleep 0.05; done
+  [ -e "$1" ] && return 0
+  echo "run_not_responding.sh: waited ${3:-30}s for $2 ($1)" >&2
+  return 1
+}
+# evwait PYTHON-CONDITION WHAT [seconds] [quiet]: until the condition holds of P, W and S (the client's events, the
+# watcher's, the shell's for the case's window), 30 s at most; with quiet it gives up without a message (the caller
+# retries and says so)
+evwait() {
+  local cond=$1 end=$((SECONDS + ${3:-30}))
+  while [ $SECONDS -lt $end ]; do
+    [ "$(q "$cond")" = True ] && return 0
+    sleep 0.05
+  done
+  [ "$(q "$cond")" = True ] && return 0
+  [ -n "${4:-}" ] && return 1
+  echo "run_not_responding.sh: waited ${3:-30}s for $TITLE to say: $2" >&2
+  tail -n 3 "$OUT/shell.events" 2>/dev/null | sed 's/^/  /' >&2
+  return 1
+}
+# change_mode MODE WHAT: write the client's mode file, then wait until the client logged taking it (its pong and the
+# dialog's answer follow from it)
+change_mode() {
+  local t0; t0=$(mono); mode "$1"
+  evwait "any(e['ev'] == 'mode' and e['mode'] == '$1' and e['t'] >= $t0 for e in P)" "the client to take mode $1 ($2)" 30
+}
+
 # start the probe on $1 (R|B) as case $2 with the probe's options $3...; sets TITLE PLOG WLOG MODE PPID_ WPID_ WID and
-# the frame rectangle FX FY FW FH and the content centre CX CY on the desktop
+# the frame rectangle FX FY FW FH and the content centre CX CY on the desktop. A client that does not say ready in 30 s
+# leaves TITLE=none (the case ends, and the end of the run counts it as a failure)
 start() {
-  local side=$1 name=$2; shift 2
+  local side=$1 name=$2 geo end; shift 2
+  w "start $name $side"
   TITLE="pingprobe $name $side"; PLOG=$OUT/$name.$side.probe; WLOG=$OUT/$name.$side.watch; MODE=$OUT/$name.$side.mode
   STOP=$OUT/$name.$side.stop; rm -f "$STOP" "$PLOG" "$WLOG"; echo echo >"$MODE"
+  # (each log is truncated by its client when it opens it: never truncate one after the client may have opened it)
   xrun "$side" python3 "$HERE/ping_probe.py" client "$PLOG" "$STOP" "$TITLE" --mode "$MODE" "$@" >>"$OUT/probe.err" 2>&1 &
   PPID_=$!; echo $PPID_ >"$OUT/$name.$side.pid"
-  for i in $(seq 200); do grep -q '"ev": "ready"' "$PLOG" 2>/dev/null && break; sleep 0.05; done
+  waitline "$PLOG" '^ready ' "the client $TITLE to map its window (ready)" 30 || :
+  if ! grep -q '^ready ' "$PLOG" 2>/dev/null; then TITLE=none; WID=none; WPID_=; return 1; fi
+  w "start: ready line"
   WID=$(q "first(P, ev='ready')['win']")
   xrun "$side" python3 "$HERE/ping_probe.py" watch "$WLOG" "$STOP" "$WID" >>"$OUT/probe.err" 2>&1 &
   WPID_=$!
+  waitline "$WLOG" '^watch ready ' "the second connection of $TITLE to watch it (watch ready)" 30 || :
   # (a Wayland window is reported before its first frame, at 0x0; an override-redirect window may have no title on
   # the desktop, and it is where its X position says on both)
-  [[ " $* " == *" --override "* ]] && { sleep 1; FX=200 FY=150 FW=400 FH=300 CX=400 CY=300; return; }
-  for i in $(seq 200); do [ "$(st "any(w['title'] == '$TITLE' and w['w'] > 0 for w in s['wins'])")" = True ] && break; sleep 0.05; done
-  sleep 0.5
-  read -r FX FY FW FH <<<"$(st "' '.join(str(w[k]) for w in s['wins'] if w['title'] == '$TITLE' for k in ('x', 'y', 'w', 'h'))")"
-  read -r CX CY <<<"$(st "' '.join(str(w[k]) for w in s['wins'] if w['title'] == '$TITLE' for k in ('bx', 'by', 'bw', 'bh'))" |
-    awk '{print int($1 + $3 / 2), int($2 + $4 * 0.6)}')"
-  echo "  $side $name: window $WID, frame ${FX:-?},${FY:-?} ${FW:-?}x${FH:-?}, content point $CX,$CY" >>"$OUT/geometry"
+  if [[ " $* " == *" --override "* ]]; then FX=200 FY=150 FW=400 FH=300 CX=400 CY=300; return; fi
+  # the frame and the content rectangle, once the shell has reported the same nonempty pair of them for this window
+  # on 10 ticks in a row (the extension's settle: its 0x0 report at the map, before the first frame, differs at once)
+  end=$((SECONDS + 30)); geo=''
+  while [ $SECONDS -lt $end ]; do
+    geo=$(st "(lambda w: ' '.join(str(v) for v in (w['x'], w['y'], w['w'], w['h'], int(w['bx'] + w['bw'] / 2), int(w['by'] + w['bh'] * 0.6))) if w and s['settle'].get('$TITLE', 0) >= 10 else '')(next((w for w in s['wins'] if w['title'] == '$TITLE'), None))")
+    [ -n "$geo" ] && break
+    sleep 0.05
+  done
+  w "start: settled [${geo:-nothing}]"
+  [ -n "$geo" ] || echo "run_not_responding.sh: waited 30s for the shell to report a stable frame and content rectangle of $TITLE; the case's input aims at nothing" >&2
+  read -r FX FY FW FH CX CY <<<"$geo"
+  echo "  $side $name: window $WID, frame ${FX:-?},${FY:-?} ${FW:-?}x${FH:-?}, content point ${CX:-?},${CY:-?}" >>"$OUT/geometry"
 }
-finish() { touch "$STOP"; kill -CONT "$PPID_" 2>/dev/null; sleep 0.3; kill "$PPID_" "$WPID_" 2>/dev/null; wait "$PPID_" "$WPID_" 2>/dev/null; sleep 0.3; }
+# finish: the stop file, then each client's own 'end' event (a process that is gone has none; 3 s at most), then the kill
+finish() {
+  w "finish $TITLE"
+  touch "$STOP"; kill -CONT "$PPID_" 2>/dev/null
+  local i
+  for i in $(seq 300); do
+    { ! kill -0 "$PPID_" 2>/dev/null || grep -q '"ev": "end"' "$PLOG" 2>/dev/null; } &&
+      { [ -z "$WPID_" ] || ! kill -0 "$WPID_" 2>/dev/null || grep -q '"ev": "end"' "$WLOG" 2>/dev/null; } && break
+    sleep 0.01
+  done
+  kill "$PPID_" $WPID_ 2>/dev/null; wait "$PPID_" $WPID_ 2>/dev/null
+}
 mode() { echo "$1" >"$MODE.tmp"; mv "$MODE.tmp" "$MODE"; }
-wait_shell() { # $1 python condition on S, $2 seconds
-  local i; for i in $(seq $(( ${2:-10} * 20 ))); do [ "$(q "$1")" = True ] && return 0; sleep 0.05; done; return 1
-}
 # results: put SIDE KEY VALUE; the table and the checks come at the end
-put() { echo "$3" >"$OUT/res.$1.$2"; }
+w() { echo "  [$(awk -v a="$T0" -v b="$(date +%s.%N)" "BEGIN { printf \"%.1f\", b - a }")s] $*" >&2; }
+put() { w "$STEP $1.$2 = $3"; echo "$3" >"$OUT/res.$1.$2"; }
 get() { cat "$OUT/res.$1.$2" 2>/dev/null || echo none; }
+# a client that never said ready: the case ends (the side is $s of the case), and the end of the run counts a FAIL
+notready() { put "$s" "notready.$1" "the client of the $1 case never said ready (the timeout above)"; finish; }
 ROWS=()
 row() { ROWS+=("$1|$2|$3|${4:-}"); } # key, label, kind (eq|near), fact (the source's expectation for SIDES=R)
-
 # (1) motion over the window pings it, the serial is the event's time, mutter's bytes
 c_motion() {
   local s=$1; start "$s" motion
+  [ "$TITLE" = none ] && { notready motion; return 1; }
   input move 40 40 sleep 300
-  input move "$CX" "$CY" sleep 200 move $((CX + 7)) "$CY" sleep 200 move $((CX + 14)) "$CY" sleep 200 \
-    move $((CX + 21)) "$CY" sleep 200 move $((CX + 28)) "$CY" sleep 300
+  # (one session of five moves 200 ms apart, the pacing the serial row's pairing needs; each move also waits
+  # (waitfile) for the file this script makes once the ping of the move before it reached the client - mutter sends
+  # no ping while the one before is unanswered, so a compositor that stalls for 200 ms under load would turn two
+  # moves into one ping; the row counts one ping per move)
+  local feeder k; rm -f "$OUT/mv.$s".*
+  ( for k in 1 2 3 4; do
+      evwait "len([e for e in P if e['ev'] == 'ping']) >= $k" "the ping of move $k to reach the client" || :
+      touch "$OUT/mv.$s.$k"
+    done ) & feeder=$!
+  input move "$CX" "$CY" waitfile "$OUT/mv.$s.1" sleep 200 move $((CX + 7)) "$CY" waitfile "$OUT/mv.$s.2" sleep 200 \
+    move $((CX + 14)) "$CY" waitfile "$OUT/mv.$s.3" sleep 200 move $((CX + 21)) "$CY" waitfile "$OUT/mv.$s.4" sleep 200 \
+    move $((CX + 28)) "$CY" sleep 300
+  wait $feeder
+  evwait "len([e for e in P if e['ev'] == 'motion']) >= 5 and len([e for e in P if e['ev'] == 'ping']) >= 5" "the five moves and their five pings to reach the client" || :
   put "$s" motion.pings "$(q "len([e for e in P if e['ev'] == 'ping'])")"
   put "$s" motion.bytes "$(q "all(e['format'] == 32 and e['data'][2:] == [0, 0, 0] and e['window'] == first(P, ev='ready')['win'] for e in P if e['ev'] == 'ping') and any(e['ev'] == 'ping' for e in P)")"
   # (the X event is the server's own stamp: later than the compositor's, by up to 31 ms for Xwayland's entering one,
@@ -299,21 +411,31 @@ row motion.serial_is_time "motion: the serial is the motion's time (the client's
 c_timeout() {
   local s=$1 t
   for t in 1500 5000; do
-    setto $t; start "$s" timeout$t --size 800x500; mode ignore
+    setto $t; start "$s" timeout$t --size 800x500
+    [ "$TITLE" = none ] && { notready timeout$t; return 1; }
+    change_mode ignore "before the pointer comes" || :
     # a content pixel well away from the dialog box (centred on the window), and one of the title bar
     local px=$((FX + 30)) py=$((FY + FH - 30))
-    input move 40 40 sleep 300 move "$CX" "$CY" sleep 100
     if [ $t = 1500 ]; then
+      # (the pictures before the dialog are taken before the pointer comes, so before the ping that starts its clock;
+      # a picture is done when the shell has written its .done file)
       cmd shot "$px" "$py" 4 4 "$OUT/timeout.$s.before.png"
       cmd shot "$((FX + FW / 2))" "$((FY + 4))" 4 4 "$OUT/timeout.$s.frame_before.png"
+      waitfile "$OUT/timeout.$s.before.png.done" "the shell's screenshot of the content before the dialog" || :
+      waitfile "$OUT/timeout.$s.frame_before.png.done" "the shell's screenshot of the title bar before the dialog" || :
     fi
-    wait_shell "len(SHOW) >= 1" $((t / 1000 + 4))
+    input move 40 40 sleep 300 move "$CX" "$CY" sleep 100
+    # (the delay itself is what the row measures: the case waits for the dialog's event, not for the clock)
+    evwait "len(SHOW) >= 1" "the dialog (the frozen effect) $t ms after the ping" || :
     put "$s" timeout$t.delay "$(q "ms(first(P, ev='ping')['t'], at(SHOW, 0))")"
     if [ $t = 1500 ]; then
+      evwait "first(S, ev='dialog', on=True) is not None" "the shell's record of the dialog naming the window" 10 || :
+      # (kept: the dialog fades in over a time of the shell's own; the dimmed pixel is read after it, as the base did)
       sleep 0.4
       cmd shot "$px" "$py" 4 4 "$OUT/timeout.$s.after.png"
       cmd shot "$((FX + FW / 2))" "$((FY + 4))" 4 4 "$OUT/timeout.$s.frame.png"
-      sleep 0.5
+      waitfile "$OUT/timeout.$s.after.png.done" "the shell's screenshot of the content under the dialog" || :
+      waitfile "$OUT/timeout.$s.frame.png.done" "the shell's screenshot of the title bar under the dialog" || :
       put "$s" timeout.title "$(q "first(S, ev='dialog', on=True)['text']")"
       put "$s" timeout.effect "$(q "','.join(first(S, ev='frozen', on=True)['effects'])")"
       put "$s" timeout.content_before "$(python3 "$HERE/png_pixel.py" "$OUT/timeout.$s.before.png" 1 1 2>/dev/null)"
@@ -334,11 +456,14 @@ row timeout.frame_pixel "a title-bar pixel before -> under the dialog (recorded)
 
 # (2b) more than 400 motions while the ping is pending: not alive before the timeout, no dialog until it
 c_motions400() {
-  local s=$1; setto 12000; start "$s" motions400; mode ignore
+  local s=$1; setto 12000; start "$s" motions400
+  [ "$TITLE" = none ] && { notready motions400; return 1; }
+  change_mode ignore "before the pointer comes" || :
   input move 40 40 sleep 300
+  # (the burst: 460 moves 20 ms apart in one session, the pacing the row counts; it ends 3 s before the timeout)
   { echo "move $CX $CY sleep 30"; for i in $(seq 1 460); do echo "move $((CX - 100 + (i % 200))) $((CY + (i / 200) * 3)) sleep 20"; done; } |
     env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" >/dev/null 2>>"$OUT/ct.err"
-  wait_shell "len(SHOW) >= 1" 8
+  evwait "len(SHOW) >= 1" "the dialog 12000 ms after the ping" || :
   # the moves after the first are numbered 1..460 (x = centre - 100 + i % 200, y 3 px lower per 200): the index of
   # the last one that reached the client, counted from the client's own coordinates
   put "$s" motions400.last "$(q "(lambda m, f: m['x'] - (f['x'] - 100) + 200 * ((m['y'] - f['y']) // 3))([e for e in P if e['ev'] == 'motion'][-1], after(P, first(P, ev='ping')['t'] - 0.1, ev='motion'))")"
@@ -354,11 +479,17 @@ row motions400.leave "400 motions: Enter/Leave the second connection saw" info
 
 # (3) the app answers again at show + 1000 ms: a late pong first (ignored), the dialog's next ping is answered
 c_resume() {
-  local s=$1; start "$s" resume; mode ignore
+  local s=$1 show; start "$s" resume
+  [ "$TITLE" = none ] && { notready resume; return 1; }
+  change_mode ignore "before the pointer comes" || :
   input move 40 40 sleep 300 move "$CX" "$CY" sleep 100
-  wait_shell "len(SHOW) >= 1" 5
-  sleep 1; mode late
-  wait_shell "len(HIDE) >= 1" 9
+  evwait "len(SHOW) >= 1" "the dialog" || :
+  # (kept: the 1000 ms are what the row measures, from the shell's own record of the show - not from this script
+  # noticing it, which under load comes late)
+  show=$(q "at(SHOW, 0)")
+  sleep "$(python3 -c 'import sys, time; print(max(0.0, float(sys.argv[1]) + 1.0 - time.monotonic()))' "$show" 2>/dev/null || echo 0)"
+  mode late
+  evwait "len(HIDE) >= 1" "the dialog to hide (the dialog's ping answered)" || :
   put "$s" resume.hide_after_show "$(q "ms(at(SHOW, 0), at(HIDE, 0))")"
   put "$s" resume.late_pong_ignored "$(q "first(P, ev='late-pong')['t'] < at(HIDE, 0) - 3")"
   finish
@@ -369,12 +500,15 @@ row resume.late_pong_ignored "resume: the late pong (at show+1000) did not hide 
 # (4) Escape is Wait: hidden, shown again check-alive-timeout ms later
 c_wait() {
   local s=$1; start "$s" wait
+  [ "$TITLE" = none ] && { notready wait; return 1; }
   input move 40 40 sleep 300 move "$CX" "$CY" sleep 150 click 1 sleep 400
-  mode ignore
+  evwait "any(e['ev'] == 'release' for e in P)" "the click's release to reach the client" || :
+  change_mode ignore "after the click" || :
   input move $((CX + 10)) "$CY" sleep 100
-  wait_shell "len(SHOW) >= 1" 5; sleep 0.4
+  evwait "len(SHOW) >= 1" "the dialog 1500 ms after the move's ping" || :
+  evwait "state('keys')" "the dialog to take the keyboard before Escape" || :
   input key Escape sleep 200
-  wait_shell "len(SHOW) >= 2" 5
+  evwait "len(SHOW) >= 2" "the dialog shown again one timeout after Escape hid it" || :
   put "$s" wait.focused "$(q "[e for e in S if e['ev'] == 'focus'][-1]['on'] if [e for e in S if e['ev'] == 'focus'] else False")"
   put "$s" wait.reshow "$(q "ms(at(HIDE, 0), at(SHOW, 1))")"
   finish
@@ -382,27 +516,38 @@ c_wait() {
 row wait.focused "wait: the window had the focus (the dialog took the keys)" eq True
 row wait.reshow "wait: ms from Escape's hide to the next show" near 1500
 
-# (5) close: the shell's delete with a roundtrip time, _NET_CLOSE_WINDOW 0 and T, wmctrl -c, the frame's button
+# (5) close: the shell's delete with a roundtrip time, _NET_CLOSE_WINDOW 0 and T, wmctrl -c, the frame's button.
+# Each message is over when the event it asserts has come (its delete; for T and the shell's, the ping with its time).
+# A "no ping" is an absence: it is shown by waiting after the delete, which the ping, had the message caused one,
+# would follow in the same batch (mutter sends the delete, then pings with its time) - 1 s, kept for that.
 c_close() {
-  local s=$1; start "$s" close
-  cmd delete "$TITLE"; sleep 0.6
+  local s=$1 t0 T; start "$s" close
+  [ "$TITLE" = none ] && { notready close; return 1; }
+  cmd delete "$TITLE"
+  evwait "(lambda d: d is not None and any(e['ev'] == 'ping' and e['serial'] == d['time'] for e in P))(first(P, ev='delete'))" "the shell's WM_DELETE_WINDOW (with a roundtrip time) and the ping with that time" || :
   put "$s" close.shell "$(q "(first(P, ev='delete')['time'] != 0, [e['serial'] for e in P if e['ev'] == 'ping'] == [first(P, ev='delete')['time']])")"
-  local t0; t0=$(python3 -c 'import time; print(time.monotonic())')
-  xrun "$s" python3 "$HERE/ping_probe.py" send close "$WID" 0 >/dev/null; sleep 0.6
+  t0=$(mono)
+  xrun "$s" python3 "$HERE/ping_probe.py" send close "$WID" 0 >/dev/null
+  evwait "after(P, $t0, ev='delete') is not None" "the delete of _NET_CLOSE_WINDOW with data[0] = 0" || :
+  sleep 1
   put "$s" close.zero "$(q "(after(P, $t0, ev='delete')['time'], after(P, $t0, ev='ping') is None)")"
-  t0=$(python3 -c 'import time; print(time.monotonic())')
-  local T; T=$(xrun "$s" python3 "$HERE/ping_probe.py" send close "$WID" fresh); sleep 0.6
+  t0=$(mono)
+  T=$(xrun "$s" python3 "$HERE/ping_probe.py" send close "$WID" fresh)
+  evwait "after(P, $t0, ev='delete') is not None and any(e['ev'] == 'ping' and e['t'] >= $t0 and e['serial'] == $T for e in P)" "the delete of _NET_CLOSE_WINDOW with T and the ping with T" || :
   put "$s" close.T "$(q "(after(P, $t0, ev='delete')['time'] == $T, after(P, $t0, ev='ping')['serial'] == $T)")"
-  t0=$(python3 -c 'import time; print(time.monotonic())')
+  t0=$(mono)
   if command -v wmctrl >/dev/null; then xrun "$s" wmctrl -c "$TITLE"; else xrun "$s" python3 "$HERE/ping_probe.py" send close "$WID" 0 >/dev/null; fi
-  sleep 0.6
+  evwait "after(P, $t0, ev='delete') is not None" "the delete of wmctrl -c" || :
+  sleep 1
   put "$s" close.wmctrl "$(q "(after(P, $t0, ev='delete')['time'], after(P, $t0, ev='ping') is None)")"
-  # the frame's close button (top right of the frame), with the pointer
-  t0=$(python3 -c 'import time; print(time.monotonic())')
-  input move 40 40 sleep 300 move $((FX + FW - 22)) $((FY + 20)) sleep 200 click 1 sleep 600
-  if [ "$(q "after(P, $t0, ev='delete') is not None")" != True ]; then
-    echo "run_not_responding.sh: $s: no delete from the close button within 600 ms: clicking it again" >&2
-    input move $((FX + FW - 22)) $((FY + 20)) sleep 300 move $((FX + FW - 23)) $((FY + 20)) sleep 200 click 1 sleep 800
+  # the frame's close button (top right of the frame), with the pointer: a click whose delete has not come in 2 s is
+  # clicked again once (the retry is reported), then the delete is waited for
+  t0=$(mono)
+  input move 40 40 sleep 300 move $((FX + FW - 22)) $((FY + 20)) sleep 200 click 1
+  if ! evwait "after(P, $t0, ev='delete') is not None" "the frame's close button to send its delete" 2 quiet; then
+    echo "run_not_responding.sh: $s: no delete from the close button within 2 s: clicking it again" >&2
+    input move $((FX + FW - 22)) $((FY + 20)) sleep 300 move $((FX + FW - 23)) $((FY + 20)) sleep 200 click 1
+    evwait "after(P, $t0, ev='delete') is not None" "the frame's close button to send its delete (second click)" || :
   fi
   put "$s" close.button "$(q "(after(P, $t0, ev='delete')['time'], any(e['ev'] == 'ping' and e['t'] >= $t0 and e['serial'] == after(P, $t0, ev='delete')['time'] for e in P))")"
   finish
@@ -416,16 +561,22 @@ row close.button "the frame's close button: (delete time, a ping with that time)
 # (6) SIGSTOP, then Return on the dialog is Force Quit: only the probe's process dies
 c_force() {
   local s=$1; start "$s" force
+  [ "$TITLE" = none ] && { notready force; return 1; }
   input move 40 40 sleep 300 move "$CX" "$CY" sleep 150 click 1 sleep 400
+  evwait "any(e['ev'] == 'release' for e in P)" "the click's release to reach the client" || :
   kill -STOP "$PPID_"
   input move $((CX + 10)) "$CY" sleep 100
-  wait_shell "len(SHOW) >= 1" 5; sleep 0.4
+  evwait "len(SHOW) >= 1" "the dialog 1500 ms after the move's ping" || :
+  evwait "state('keys')" "the dialog to take the keyboard before Return" || :
   input key Return sleep 300
-  local i; for i in $(seq 40); do kill -0 "$PPID_" 2>/dev/null || break; sleep 0.05; done
+  # the hung client: until its process is gone
+  local end=$((SECONDS + 30)); while kill -0 "$PPID_" 2>/dev/null && [ $SECONDS -lt $end ]; do sleep 0.1; done
+  kill -0 "$PPID_" 2>/dev/null && echo "run_not_responding.sh: waited 30s for Force Quit to end the hung client (pid $PPID_)" >&2
   put "$s" force.probe_dead "$(kill -0 "$PPID_" 2>/dev/null && echo alive || echo dead)"
   put "$s" force.watcher_alive "$(kill -0 "$WPID_" 2>/dev/null && echo alive || echo dead)"
   put "$s" force.bridge_alive "$( [ "$s" = B ] && { kill -0 "$BPID" 2>/dev/null && echo alive || echo dead; } || echo alive)"
-  wait_shell "first(S, ev='unmanaged') is not None" 3
+  # the window: until the shell let go of the window Force Quit killed
+  evwait "first(S, ev='unmanaged') is not None" "the window to go after Force Quit" || :
   put "$s" force.unmanaged "$(q "first(S, ev='unmanaged') is not None")"
   finish
 }
@@ -437,13 +588,20 @@ row force.unmanaged "Force Quit: the window went" eq True
 # (7) a client without _NET_WM_PING is never pinged; an answering client never gets a dialog under 30 s of motion
 c_noping() {
   local s=$1; start "$s" noping --no-ping
+  [ "$TITLE" = none ] && { notready noping; return 1; }
+  # (the session ends with the case's own 2000 ms stretch: no ping may come in it. The case is real once the click
+  # reached the client)
   input move 40 40 sleep 300 move "$CX" "$CY" sleep 100 move $((CX + 5)) "$CY" sleep 100 click 1 sleep 300 \
     move $((CX + 10)) "$CY" sleep 2000
+  evwait "any(e['ev'] == 'release' for e in P)" "the click's release to reach the client" || :
   put "$s" noping.pings "$(q "len([e for e in P if e['ev'] == 'ping'])")"
   finish
   start "$s" answering
+  [ "$TITLE" = none ] && { notready answering; return 1; }
   { echo "move 40 40 sleep 300"; for i in $(seq 1 600); do echo "move $((CX - 50 + (i % 100))) $CY sleep 50"; done; } |
     env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" >/dev/null 2>>"$OUT/ct.err"
+  # (kept: the dialog, had the client's last ping gone unanswered for the check-alive-timeout (1500 ms), would come
+  # inside 2 s of the last move; its absence over that stretch is what the row measures)
   sleep 2
   put "$s" answering.dialog "$(q "len(SHOW) > 0")"
   put "$s" answering.pinged "$(q "len([e for e in P if e['ev'] == 'ping']) > 50")"
@@ -457,19 +615,28 @@ row answering.pinged "an answering client under 30 s of motion: pinged (more tha
 # motion pings it, the cursor is the desktop's default; after the pong it is entered again with its own cursor
 c_input() {
   local s=$1; setto 8000; start "$s" input
+  [ "$TITLE" = none ] && { notready input; return 1; }
   input move 40 40 sleep 300 move "$CX" "$CY" sleep 150 click 1 sleep 600
-  cmd dump "$OUT/input.$s.alive.png"; sleep 0.3
-  mode ignore
+  evwait "any(e['ev'] == 'release' for e in P)" "the click's release to reach the client" || :
+  rm -f "$OUT/input.$s.alive.png.json"
+  cmd dump "$OUT/input.$s.alive.png"; waitfile "$OUT/input.$s.alive.png.json" "the shell's dump of the cursor over the alive window" || :
+  change_mode ignore "after the click" || :
   input move $((CX + 10)) "$CY" sleep 100
-  wait_shell "len(SHOW) >= 1" 11; sleep 0.4
+  evwait "len(SHOW) >= 1" "the dialog 8000 ms after the move's ping" || :
+  evwait "state('keys')" "the dialog to take the keyboard before Escape" || :
   input key Escape sleep 300
-  local t0; t0=$(python3 -c 'import time; print(time.monotonic())')
+  evwait "len(HIDE) >= 1" "the dialog to hide after Escape" || :
+  local t0 t1; t0=$(mono)
+  # (the 300 ms are the cursor sprite following the pointer: the dump below reads it, and no event says it has)
   input move $((CX + 20)) $((CY + 5)) sleep 300
-  cmd dump "$OUT/input.$s.dead.png"; sleep 0.2
+  rm -f "$OUT/input.$s.dead.png.json"
+  cmd dump "$OUT/input.$s.dead.png"; waitfile "$OUT/input.$s.dead.png.json" "the shell's dump of the cursor over the not-alive window" || :
   input move $((CX + 30)) $((CY + 5)) sleep 100 click 1 sleep 100 key a sleep 100 \
     drag $((FX + 60)) $((FY + 15)) $((FX + 160)) $((FY + 65)) sleep 300 \
     move $((FX + FW - 22)) $((FY + 20)) sleep 100 click 1 sleep 200
-  local t1; t1=$(python3 -c 'import time; print(time.monotonic())')
+  # (the motion over the window pings it: the steps end once that ping has reached the client)
+  evwait "any(e['ev'] == 'ping' and e['t'] >= $t0 for e in P)" "the ping from the motion over the not-alive window" || :
+  t1=$(mono)
   read -r NX NY _ <<<"$(st "' '.join(str(w[k]) for w in s['wins'] if w['title'] == '$TITLE' for k in ('x', 'y', 'w'))")"
   put "$s" input.still_hidden "$(q "len(SHOW) == 1 and len(HIDE) == 1")"
   put "$s" input.dead_pointer "$(q "len([e for e in P if $t0 <= e['t'] <= $t1 and e['ev'] in ('motion', 'press', 'release')])")"
@@ -478,10 +645,12 @@ c_input() {
   put "$s" input.dead_drag_moved "$( [ "$NX,$NY" = "$FX,$FY" ] && echo no || echo "yes ($FX,$FY -> $NX,$NY)")"
   put "$s" input.dead_close "$(q "len([e for e in P if $t0 <= e['t'] <= $t1 and e['ev'] == 'delete'])")"
   put "$s" input.dead_crossing "$(q "[e['ev'] for e in W if first(P, ev='mode', mode='ignore')['t'] <= e['t'] <= $t1 and e['ev'] in ('enter', 'leave', 'focusin', 'focusout')]")"
-  mode late
-  sleep 0.3
+  # (the pong resumes the window: until the client logged it, then the motion that must reach it again)
+  change_mode late "after Wait" || :
   input move $((CX + 25)) $((CY + 10)) sleep 300 move $((CX + 26)) $((CY + 10)) sleep 300
-  cmd dump "$OUT/input.$s.back.png"; sleep 0.3
+  evwait "any(e['ev'] == 'motion' and e['t'] > first(P, ev='late-pong')['t'] for e in P)" "the motion after the pong to reach the client" || :
+  rm -f "$OUT/input.$s.back.png.json"
+  cmd dump "$OUT/input.$s.back.png"; waitfile "$OUT/input.$s.back.png.json" "the shell's dump of the cursor after the pong" || :
   put "$s" input.alive_again "$(q "any(e['ev'] == 'motion' and e['t'] > first(P, ev='late-pong')['t'] for e in P)")"
   put "$s" input.back_crossing "$(q "[e['ev'] for e in W if e['t'] >= first(P, ev='late-pong')['t'] and e['ev'] in ('enter', 'leave', 'focusin', 'focusout')]")"
   finish; setto 1500
@@ -504,25 +673,38 @@ row input.cursor_back "cursor after the pong" eq
 
 # (9) a press without motion pings with the press's time; (10) _NET_ACTIVE_WINDOW pings with its time
 c_press() {
-  local s=$1; start "$s" press
-  local t0; t0=$(python3 -c 'import time; print(time.monotonic())')
+  local s=$1 t0 t1 T T2; start "$s" press
+  [ "$TITLE" = none ] && { notready press; return 1; }
   # (one session: a session's first event is a motion, and the press comes 800 ms after the motion's ping)
-  input move 40 40 sleep 300 move "$CX" "$CY" sleep 800 click 1 sleep 400
-  local t1; t1=$(python3 -c 'import time; print(time.monotonic())')
+  t0=$(mono)
+  input move 40 40 sleep 300 move "$CX" "$CY" sleep 800 click 1
+  evwait "any(e['ev'] == 'release' for e in P)" "the click's release to reach the client" || :
+  evwait "len([e for e in P if e['t'] >= $t0 and e['ev'] == 'ping']) >= 2" "the press's ping (the move's came before it)" || :
+  t1=$(mono)
   # (the press's X event may come later than mutter's ping on R: Xwayland delivered one 1 s late once; the ping's
   # serial is the press's own time, 800 ms after the move's)
   put "$s" press.pings "$(q "len([e for e in P if $t0 <= e['t'] <= $t1 and e['ev'] == 'ping']) - 1")"
   put "$s" press.serial_is_time "$(q "(lambda p: abs(p[1]['serial'] - p[0]['serial'] - 800) <= 100)([e for e in P if $t0 <= e['t'] <= $t1 and e['ev'] == 'ping'])")"
-  sleep 0.5
-  t0=$(python3 -c 'import time; print(time.monotonic())')
-  local T; T=$(xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" fresh); sleep 0.6
+  # _NET_ACTIVE_WINDOW with a fresh server time T: a ping with T
+  t0=$(mono)
+  T=$(xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" fresh)
+  evwait "any(e['ev'] == 'ping' and e['t'] >= $t0 and e['serial'] == $T for e in P)" "the ping that carries the message's time" || :
   put "$s" activate.T "$(q "[e['serial'] == $T for e in P if e['t'] >= $t0 and e['ev'] == 'ping']")"
-  t0=$(python3 -c 'import time; print(time.monotonic())')
-  xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" 0 >/dev/null; sleep 0.6
+  # with 0: a ping (with a nonzero time)
+  t0=$(mono)
+  xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" 0 >/dev/null
+  evwait "any(e['ev'] == 'ping' and e['t'] >= $t0 for e in P)" "the ping of the message with time 0" || :
   put "$s" activate.zero "$(q "[e['serial'] != 0 for e in P if e['t'] >= $t0 and e['ev'] == 'ping']")"
-  t0=$(python3 -c 'import time; print(time.monotonic())')
-  xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" 1 >/dev/null; sleep 0.6
-  put "$s" activate.stale "$(q "len([e for e in P if e['t'] >= $t0 and e['ev'] == 'ping'])")"
+  # with T=1 (older than the last user time): no ping. (The server's clock is the host's, in ms, and mutter and the
+  # bridge compare times in the 32-bit wrap: 1 is older than a clock under 2^31 ms (24.8 days of uptime) and newer
+  # than one above it, so 'stale' is a time an hour before a fresh one, and 1 where the clock is younger.) An
+  # absence is shown by what comes after it: a message with a fresh time T2 sent behind the stale one is handled
+  # behind it, and its ping ends the wait; the row counts the pings that are not T2's
+  t0=$(mono)
+  xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" stale >/dev/null
+  T2=$(xrun "$s" python3 "$HERE/ping_probe.py" send activate "$WID" fresh)
+  evwait "any(e['ev'] == 'ping' and e['t'] >= $t0 and e['serial'] == $T2 for e in P)" "the ping of the message behind the stale one" || :
+  put "$s" activate.stale "$(q "len([e for e in P if e['t'] >= $t0 and e['ev'] == 'ping' and e['serial'] != $T2])")"
   finish
 }
 row press.pings "a press without motion: pings (after the move's)" eq 1
@@ -534,8 +716,16 @@ row activate.stale "_NET_ACTIVE_WINDOW with T=1 (older than the last user time):
 # (11) an override-redirect window that lists _NET_WM_PING is never pinged
 c_override() {
   local s=$1; start "$s" override --override
-  # (no frame: the window's own rectangle, from start)
+  [ "$TITLE" = none ] && { notready override; return 1; }
+  # (no frame: the window's own rectangle, from start. The session ends with a 500 ms stretch in which no ping may
+  # come; the case is real once the click reached the window, and the input is sent once more, with a report, when
+  # it has not within 8 s: the window may not have been where the shell takes pointer input at the first try)
   input move 40 40 sleep 300 move $((FX + FW / 2)) $((FY + FH / 2)) sleep 100 move $((FX + FW / 2 + 5)) $((FY + FH / 2)) sleep 100 click 1 sleep 500
+  if ! evwait "any(e['ev'] == 'release' for e in P)" "the click to reach the override-redirect window" 8 quiet; then
+    echo "run_not_responding.sh: $s: no click reached the override-redirect window within 8 s: sending the input again" >&2
+    input move 40 40 sleep 300 move $((FX + FW / 2)) $((FY + FH / 2)) sleep 100 move $((FX + FW / 2 + 5)) $((FY + FH / 2)) sleep 100 click 1 sleep 500
+    evwait "any(e['ev'] == 'release' for e in P)" "the click to reach the override-redirect window (second try)" || :
+  fi
   put "$s" override.pings "$(q "len([e for e in P if e['ev'] == 'ping'])")"
   put "$s" override.got_input "$(q "any(e['ev'] in ('motion', 'press') for e in P)")"
   finish
@@ -543,12 +733,13 @@ c_override() {
 row override.pings "override-redirect with _NET_WM_PING: pings after motion and a click" eq 0
 row override.got_input "override-redirect: the pointer reached it (the case is real)" eq True
 
+T0=$(date +%s.%N)
 CASES="motion timeout motions400 resume wait close force noping input press override"
 for c in $CASES; do
   picked "$c" || continue
   for s in $SIDES; do
     [ "$s" = R ] && [ -z "$RX" ] && { echo "no R display: skipping R"; continue; }
-    echo "--- $c on $s"; "c_$c" "$s"
+    echo "--- $c on $s"; STEP="$c/$s"; w "--- $c on $s"; "c_$c" "$s"
   done
 done
 cat "$OUT/geometry" 2>/dev/null
@@ -582,5 +773,11 @@ if [ -e "$OUT/input.R.dead.png" ] && [ -e "$OUT/input.B.dead.png" ]; then
   done
 fi
 [ -n "$BPID" ] && { kill -0 "$BPID" 2>/dev/null && echo "bridge still running" || { FAIL=$((FAIL+1)); echo "FAIL the bridge is gone"; }; }
+# a case whose client never came up (its start's timeout above): its rows are missing, and that is the FAIL
+for k in "$OUT"/res.*.notready.*; do
+  [ -e "$k" ] || continue
+  set -- $(basename "$k" | tr . ' ' | cut -d' ' -f2,4 | tr ' ' ,); FAIL=$((FAIL+1))
+  echo "FAIL the client did not come up (${1%%,*}, case ${1#*,}): $(cat "$k")"
+done
 echo "pass $PASS fail $FAIL"
 [ "$FAIL" = 0 ] && [ "$PASS" -gt 0 ]

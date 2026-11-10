@@ -2,10 +2,11 @@
 """ping_probe.py: an X client for run_not_responding.sh (P2: mutter's _NET_WM_PING and the "not responding" dialog).
 
   ping_probe.py client LOG STOP TITLE [--no-ping] [--override] [--mode FILE] [--cursor GLYPH] [--size WxH]
+                                        [--unmapped]
   ping_probe.py watch LOG STOP WID      a second X connection: crossing, focus, releases, keys and motion on WID
   ping_probe.py send close|activate WID TIME    _NET_CLOSE_WINDOW (data[0]) or _NET_ACTIVE_WINDOW (data[1] = TIME,
                                                 source 1) to the root; TIME 'fresh' is a server time from a
-                                                zero-length property append
+                                                zero-length property append, 'stale' one an hour before it (1 at least)
   ping_probe.py time                    prints a fresh server time
 
 client maps a 400x300 window (or SIZE) titled TITLE, WM_CLASS pingprobe, filled with grey 0x808080, whose
@@ -18,7 +19,12 @@ time.monotonic() (the clock of GLib.get_monotonic_time() and of the X server's t
 SubstructureNotify|SubstructureRedirect. The mode FILE (re-read on each ping) holds 'echo' (or is absent), 'ignore'
 (no answer), or 'late' (answer the last ignored ping at once, when the file changes to it, then echo: the pending
 ping makes the window alive again, a ping mutter already dropped is a late pong). SIGSTOP stops it like a hung app.
-Stops when STOP exists. SPDX-License-Identifier: MIT
+Stops when STOP exists.
+
+For the harness (run_not_responding.sh): the client logs its 'ready' JSON event once the window is mapped and synced
+and prints 'ready WIN' in the same breath (with --unmapped it never prints it: a deliberately broken client for the
+harness's own readiness wait); the watcher prints 'watch ready WIN' once its selection is made.
+Every log is truncated when opened, and its last line is the JSON event 'end'. SPDX-License-Identifier: MIT
 """
 import json
 import os
@@ -35,23 +41,47 @@ def emit(log, obj):
     log.flush()
 
 
-def fresh_time(d):
+def say(log, text):
+    """A harness line: 'ready ...', a note, never JSON (the log's readers skip what is not JSON)"""
+    log.write(text + '\n')
+    log.flush()
+
+
+def on_missing_window(err, request):
+    # the window went before its watcher selected on it: watch nothing and do not die (a probe's press or focus
+    # hand-off that has no listener marks the display as reporting a pointer grab status, and blocks the probe)
+    print(f'ping_probe.py: watch: {err}', file=sys.stderr)
+
+
+def fresh_time():
+    # (on a display of its own: this connection's queue stops at any event it is not waiting for, and the compositor
+    # writes to the root all the time)
+    d = display.Display()
     root = d.screen().root
     root.change_attributes(event_mask=X.PropertyChangeMask)
     atom = d.intern_atom('_PING_PROBE_TIME')
     root.change_property(atom, d.intern_atom('STRING'), 8, b'', mode=X.PropModeAppend)
     d.flush()
-    while True:
-        e = d.next_event()
-        if e.type == X.PropertyNotify and e.window.id == root.id and e.atom == atom:
-            return e.time
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        while d.pending_events():
+            e = d.next_event()
+            if e.type == X.PropertyNotify and e.window.id == root.id and e.atom == atom:
+                return e.time
+        time.sleep(0.001)
+    sys.exit('ping_probe.py: no PropertyNotify from the server within 10 s: it does not answer')
 
 
 def send(argv):
     what, wid, when = argv[0], int(argv[1], 0), argv[2]
+    if when == 'fresh':
+        t = fresh_time()
+    elif when == 'stale':
+        t = max(1, fresh_time() - 3600000)   # an hour older than the server's now (not below 1)
+    else:
+        t = int(when)
     d = display.Display()
     root = d.screen().root
-    t = fresh_time(d) if when == 'fresh' else int(when)
     if what == 'close':
         name, data = '_NET_CLOSE_WINDOW', [t, 2, 0, 0, 0]
     else:
@@ -76,11 +106,14 @@ def client(argv):
     opts = argv[3:]
     ping = '--no-ping' not in opts
     override = '--override' in opts
+    # (a deliberately broken client, for the harness's readiness wait: it maps and serves its events but never says
+    # ready; the harness must fail on its timeout, not hang)
+    broken = '--unmapped' in opts
     mode_file = opts[opts.index('--mode') + 1] if '--mode' in opts else ''
     glyph = int(opts[opts.index('--cursor') + 1]) if '--cursor' in opts else 152
     size = opts[opts.index('--size') + 1] if '--size' in opts else '400x300'
     width, height = (int(v) for v in size.split('x'))
-    log = open(log_path, 'a')
+    log = open(log_path, 'w')
     d = display.Display()
     s = d.screen()
     root = s.root
@@ -104,6 +137,11 @@ def client(argv):
     emit(log, {'ev': 'ready', 'win': w.id, 'pid': os.getpid(), 'ping': ping, 'override': override})
     last_ignored = None
     names = {}
+    if broken:
+        say(log, 'unmapped: this client never prints ready (a deliberately broken client)')
+    else:
+        # (the harness's line, in the same breath as the event: mapped, synced, and about to read its events)
+        say(log, f'ready {hex(w.id)}')
 
     def name(atom):
         if atom not in names:
@@ -176,14 +214,15 @@ def client(argv):
 
 def watch(argv):
     log_path, stop, wid = argv[0], argv[1], int(argv[2], 0)
-    log = open(log_path, 'a')
+    log = open(log_path, 'w')
     d = display.Display()
     w = d.create_resource_object('window', wid)
     # (ButtonPress is the probe's: only one client may select it on a window)
     w.change_attributes(event_mask=X.EnterWindowMask | X.LeaveWindowMask | X.FocusChangeMask | X.ButtonReleaseMask |
-                        X.KeyPressMask | X.PointerMotionMask | X.StructureNotifyMask)
+                        X.KeyPressMask | X.PointerMotionMask | X.StructureNotifyMask, onerror=on_missing_window)
     d.sync()
     emit(log, {'ev': 'watching', 'win': wid, 'pid': os.getpid()})
+    say(log, f'watch ready {hex(wid)}')
     fd = d.fileno()
     while not os.path.exists(stop):
         if not d.pending_events():
@@ -217,7 +256,7 @@ def main():
     if verb == 'send':
         return send(rest)
     if verb == 'time':
-        print(fresh_time(display.Display()))
+        print(fresh_time())
         return 0
     sys.exit('ping_probe.py: unknown verb ' + verb)
 
