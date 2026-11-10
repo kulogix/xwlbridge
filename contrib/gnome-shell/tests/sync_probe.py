@@ -44,14 +44,25 @@ Options:
   --log-input         also log the window's ButtonPress/Release (press/release: button, root x y,
                       event x y), Enter/LeaveNotify (enter/leave: root x y, mode, detail),
                       FocusIn/Out (focus_in/focus_out: mode, detail) and KeyPress (key: keycode)
+  --menu-at MS        MS after the map, this client (the same connection: a popup's parent must be a window
+                      of its own client) maps an override-redirect 173x97 menu (_NET_WM_WINDOW_TYPE_POPUP_MENU,
+                      TITLE-menu) 30 px inside the window, which the bridge shows as an xdg_popup, paints
+                      e8a317 at each Expose, destroys it --menu-hold ms (300) later and does it again
+                      --menu-gap ms (601.4) after the previous map, --menu-count times (1) (v_popupframe).
+                      The gap is no multiple of a 60 Hz refresh (16.67 ms; 600 ms would be 36 of them
+                      exactly, and every map would land at one phase of the compositor's frame clock): the
+                      maps walk through the whole refresh, 1.4 ms further each, 12 of them in all
+  --ortop-at MS       the same with a 161x89 menu (TITLE-ortop) clear of the window, which the bridge shows as
+                      an override-redirect toplevel (v_popupframe)
 
 The script ends a run by creating DONE. LOG is JSON: title, mode, counters, mono_t0_us (this
 process's CLOCK_MONOTONIC origin, in us, as GLib.get_monotonic_time() in gnome-shell) and
 events: [ms, kind, ...] rows with kind map, unmap, configure (w, h), draw (w, h), counter
 (value), request (data, the counter's value then), cm (type name, data) for any other
 ClientMessage, frame_drawn (serial, t), frame_timings (serial, data[2] as int32, data[3],
-data[4]) and allow_commits (window, value) for _XWAYLAND_ALLOW_COMMITS on the window or its
-parent (mutter's freeze of Xwayland commits). Needs python3-xlib. SPDX-License-Identifier: MIT
+data[4]), allow_commits (window, value) for _XWAYLAND_ALLOW_COMMITS on the window or its
+parent (mutter's freeze of Xwayland commits) and, with --menu-at or --ortop-at, menu_map
+(window id, x, y, w, h) and menu_draw. Needs python3-xlib. SPDX-License-Identifier: MIT
 """
 import json
 import os
@@ -91,6 +102,11 @@ restore_after = opt('--restore-after')
 run_ms = float(opt('--run-ms', 4000))
 resize_inc = opt('--resize-inc')
 dialog_at = opt('--dialog-at')
+menu_at = opt('--menu-at')
+ortop_at = opt('--ortop-at')
+menu_count = int(opt('--menu-count', 1))
+menu_gap = float(opt('--menu-gap', 601.4))
+menu_hold = float(opt('--menu-hold', 300))
 fill_rgb = opt('--fill-rgb')
 dialog_modal = flag('--dialog-modal')
 log_input = flag('--log-input')
@@ -316,6 +332,34 @@ def dialog_events():
             note('dlg_mapnotify')
 
 
+menu_kind = 'menu' if menu_at is not None else 'ortop' if ortop_at is not None else None
+menu_win = menu_gc = menu_hide_at = None
+menu_n = 0
+menu_size = (173, 97) if menu_kind == 'menu' else (161, 89)
+
+
+def map_menu():
+    """An override-redirect menu of this client: inside the window (a popup of it on the bridge) or clear of it
+    (an override-redirect toplevel there)."""
+    global menu_win, menu_gc, menu_hide_at
+    o = root.translate_coords(w, 0, 0)
+    x, y = (o.x + 30, o.y + 30) if menu_kind == 'menu' else (o.x + 400 + 80, o.y)
+    menu_win = root.create_window(x, y, menu_size[0], menu_size[1], 0, screen.root_depth, X.InputOutput,
+                                  X.CopyFromParent, background_pixmap=0, override_redirect=1,
+                                  event_mask=X.StructureNotifyMask | X.ExposureMask)
+    name = title + '-' + menu_kind
+    menu_win.set_wm_name(name)
+    menu_win.change_property(atom('_NET_WM_NAME'), atom('UTF8_STRING'), 8, name.encode())
+    menu_win.set_wm_class(name, name)
+    menu_win.change_property(atom('_NET_WM_WINDOW_TYPE'), atom('ATOM'), 32, [atom('_NET_WM_WINDOW_TYPE_POPUP_MENU')])
+    menu_gc = menu_win.create_gc(foreground=0xe8a317)
+    d.flush()
+    note('menu_map', menu_win.id, x, y, *menu_size)
+    menu_win.map()
+    d.flush()
+    menu_hide_at = time.monotonic() + menu_hold / 1000
+
+
 map_window()
 watch_allow(w)
 while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
@@ -328,6 +372,14 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
         map_dialog()
     if dlg_d is not None:
         dialog_events()
+    if menu_kind and menu_win is None and menu_n < menu_count \
+            and since_map >= float(menu_at if menu_at is not None else ortop_at) + menu_n * menu_gap:
+        map_menu()
+    elif menu_win is not None and time.monotonic() >= menu_hide_at:
+        menu_win.destroy()
+        d.flush()
+        menu_win = None
+        menu_n += 1
     if write_after is not None and not write_after_done and first_request_at is not None \
             and (now - first_request_at) * 1000 >= float(write_after):
         write_after_done = True
@@ -410,6 +462,11 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
                 watch_allow(parent)
         elif e.type == X.PropertyNotify and e.atom == ALLOW:
             watch_allow(e.window)
+        elif menu_win is not None and e.type == X.Expose and e.window.id == menu_win.id:
+            if e.count == 0:
+                menu_win.fill_rectangle(menu_gc, 0, 0, *menu_size)
+                d.flush()
+                note('menu_draw')
         elif e.type == X.Expose and e.count == 0 and draw_at is None:
             draw_at = time.monotonic() + draw_ms / 1000
     time.sleep(0.0005)

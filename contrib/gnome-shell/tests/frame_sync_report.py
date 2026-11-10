@@ -6,12 +6,12 @@ gtk3_anim_probe.py's JSON logs, the probe extension's desk.json (and trace.jsonl
   frame_sync_report.py frame DESK TITLE X11          the window's frame "x y w h" (nothing while it is not there)
   frame_sync_report.py supported XPROP_OUTPUT        the sync atoms of _NET_SUPPORTED, as one JSON line
   frame_sync_report.py case LOG DESK X11 KIND [BLOG] one case's metrics as one JSON line (KIND: drag, anim, frames,
-                                                     map, none, odd, never, gtk3, spaced, gtk3anim, gtk3spaced, dlg,
-                                                     dlgclick (dlg plus the parent's input notes and ct_input's marks
-                                                     of oddclick); any other kind is an error; BLOG: B's -verbose
-                                                     log, for gtk3's first commit; the stage trace of spaced, gtk3anim
-                                                     and gtk3spaced is trace.jsonl in LOG's directory, and their
-                                                     trace rows are null when it has none)
+                                                     map, none, odd, never, gtk3, menu, spaced, gtk3anim,
+                                                     gtk3spaced, dlg, dlgclick (dlg plus the parent's input notes
+                                                     and ct_input's marks of oddclick); any other kind is an error;
+                                                     BLOG: B's -verbose log, for gtk3's first commit; the stage trace
+                                                     of spaced, gtk3anim and gtk3spaced is trace.jsonl in LOG's
+                                                     directory, and their trace rows are null when it has none)
   frame_sync_report.py table OUT TARGET...           the R/B table of OUT/metrics.TARGET.jsonl
   frame_sync_report.py blog BRIDGE_LOG               exit 1 when a sync window's content was committed between one
                                                      of its requests and its answer (other than at the timeout)
@@ -164,6 +164,34 @@ def map_metrics(j, ev, desk_log, title, x11):
         m['dialog buffer at the desktop after its map ms'] = rnd((size - t_dlg) / 1000) if size else None
         m['dialog first-frame after its map ms'] = rnd((ff - t_dlg) / 1000) if ff else None
     return m
+
+
+def menu_metrics(j, ev, desk_log, x11):
+    """--menu-at / --ortop-at (v_popupframe): each menu's first frame and first buffer at the desktop after its map.
+    The desktop's windows are told apart by their frame size (a popup has no title on B), among the events of this
+    target after the map and before the next one."""
+    opts = j.get('opts') or []
+    size = [173, 97] if '--menu-at' in opts else [161, 89]
+    maps = [e[0] for e in ev if e[1] == 'menu_map']
+    ffs, bufs, types = [], [], []
+    for i, m in enumerate(maps):
+        t0 = j['mono_t0_us'] + m * 1000
+        t1 = j['mono_t0_us'] + maps[i + 1] * 1000 if i + 1 < len(maps) else float('inf')
+        mine = [e for e in desk_log if e['x11'] == x11 and [e.get('w'), e.get('h')] == size and t0 <= e['t'] < t1]
+        ff = next((e for e in mine if e['ev'] == 'first-frame'), None)
+        sz = next((e for e in mine if e['ev'] == 'size'), None)
+        ffs.append(rnd((ff['t'] - t0) / 1000) if ff else None)
+        bufs.append(rnd((sz['t'] - t0) / 1000) if sz else None)
+        if ff:
+            types.append(ff.get('type'))
+    got = [v for v in ffs if v is not None]
+    return {'menus mapped': len(maps), 'menu first-frame after its map ms (each)': ffs,
+            'menu first-frame after its map ms (median)': median(got),
+            'menu first-frame after its map ms (mean, max)': [rnd(sum(got) / len(got)) if got else None,
+                                                              rnd(max(got)) if got else None],
+            'menu buffer at the desktop after its map ms (each)': bufs,
+            'menu first frame never seen': len(ffs) - len(got),
+            'menu desktop window type': sorted(set(types))}
 
 
 def first_frame_ms(j, ev, desk_log, title, x11):
@@ -615,8 +643,8 @@ def gtk3spaced_metrics(j, paints, dmg, title):
             'draw -> frame on the stage ms (median, p90)': [median(lat), pct(lat, 0.9)]}
 
 
-KINDS = ('drag', 'frames', 'anim', 'map', 'none', 'odd', 'never', 'gtk3', 'spaced', 'gtk3anim', 'gtk3spaced', 'dlg',
-         'dlgclick')
+KINDS = ('drag', 'frames', 'anim', 'map', 'none', 'odd', 'never', 'gtk3', 'menu', 'spaced', 'gtk3anim', 'gtk3spaced',
+         'dlg', 'dlgclick')
 
 
 def cmd_case(log, desk, x11, kind, blog=None):
@@ -644,6 +672,8 @@ def cmd_case(log, desk, x11, kind, blog=None):
         m = map_metrics(j, ev, dl, title, x11)
     elif kind == 'odd':
         m = odd_metrics(j, ev, dl, title, x11)
+    elif kind == 'menu':
+        m = menu_metrics(j, ev, dl, x11)
     elif kind == 'never':
         m = never_metrics(ev)
     elif kind in ('dlg', 'dlgclick'):
@@ -659,7 +689,7 @@ def cmd_case(log, desk, x11, kind, blog=None):
         m = (gtk3anim_metrics if kind == 'gtk3anim' else gtk3spaced_metrics)(j, paints, dmg, title)
     else:
         raise SystemExit(f'frame_sync_report.py: unknown case kind {kind}')
-    if kind in ('drag', 'anim', 'never', 'map', 'frames', 'none'):
+    if kind in ('drag', 'anim', 'never', 'map', 'frames', 'none', 'menu'):
         ff, _ = first_frame_ms(j, ev, dl, title, x11)
         m['first-frame after map ms'] = ff
     print(json.dumps({'case': case, **m}))

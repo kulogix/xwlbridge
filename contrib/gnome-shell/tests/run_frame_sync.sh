@@ -27,6 +27,10 @@
 #     (_NET_WM_STATE_MODAL, attached: `oddmodal`, and its control without the odd counter, `evenmodal`: the
 #     dialog's place relative to its parent); and clicks on the frozen parent's client area and title band and a key
 #     during the freeze, and the same client-area click after the even write (`oddclick`: which X window gets them);
+#   - an override-redirect menu of a window with no counter (v_popupframe), 12 times (map, 300 ms later destroy, 300 ms
+#     later the next, each 1.4 ms later in the compositor's 60 Hz refresh than the one before): `menu` inside the
+#     window (the bridge's xdg_popup) and `ortop` clear of it (its override-redirect toplevel): each first frame after
+#     its map, their median, mean and maximum;
 #   - a drag whose requests are never answered: when the next resize comes after the first request, the requests
 #     until a counter write 1300 ms after it, and the first request after that write;
 #   - with python3-gi's Gtk 3.0: a GTK 3 window's counter values (an alarm on each of its counters) around its map
@@ -123,7 +127,8 @@ export default class Probe extends Extension {
                     parent: p ? p.get_title() : null, focus: global.display.focus_window === w};
             });
             actor.connect('first-frame', () => { const r = mw.get_frame_rect(); this._log.push({t: GLib.get_monotonic_time(), ev: 'first-frame',
-                title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], all: all()}); });
+                title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], w: r.width, h: r.height,
+                type: mw.get_window_type(), all: all()}); });
             mw.connect('shown', () => { const r = mw.get_frame_rect(); this._log.push({t: GLib.get_monotonic_time(), ev: 'shown',
                 title: mw.get_title(), x11: x11(mw), frame: [r.x, r.y, r.width, r.height], all: all()}); });
             this._log.push({t: GLib.get_monotonic_time(), ev: 'actor', title: mw.get_title(), x11: x11(mw)});
@@ -134,10 +139,12 @@ export default class Probe extends Extension {
             }
             mw.connect('size-changed', () => { const r = mw.get_frame_rect();
                 this._log.push({t: GLib.get_monotonic_time(), ev: 'size', title: mw.get_title(), x11: x11(mw),
-                    w: r.width, h: r.height}); });
+                    w: r.width, h: r.height, type: mw.get_window_type()}); });
         };
         global.get_window_actors().forEach(hook);
         this._added = global.window_group.connect('child-added', (g, a) => hook(a));
+        // an override-redirect X window's actor is in the top window group (mutter's compositor.c)
+        this._added_top = global.top_window_group.connect('child-added', (g, a) => hook(a));
         this._started = !Main.layoutManager._startingUp;
         if (!this._started)
             Main.layoutManager.connectObject('startup-complete', () => (this._started = true), this);
@@ -206,6 +213,7 @@ export default class Probe extends Extension {
     disable() {
         GLib.source_remove(this._id);
         global.window_group.disconnect(this._added);
+        global.top_window_group.disconnect(this._added_top);
         Main.layoutManager.disconnectObject(this);
         if (this._paintId) global.stage.disconnect(this._paintId);
         if (this._presId) global.stage.disconnect(this._presId);
@@ -448,6 +456,17 @@ for T in $TARGETS; do
     sleep 1.2; shot "$OUT/$title-shown.png"; sleep 0.5
     finish "$title"; summary "$T" evenmodal dlg
     [ -s "$OUT/$title.json" ] || echo "FAIL $title wrote no log: $(tail -3 "$OUT/$title.log" 2>/dev/null)"
+  fi
+  if picked menu; then
+    # an override-redirect menu inside the window, 12 times (a popup of it on B): the menu's first frame after
+    # its map. The window is shown and painted long before the first one (400 ms)
+    probe "$T" menu none --menu-at 400 --menu-count 12 --run-ms 9000; sleep 7.7
+    finish "menu-$T"; summary "$T" menu menu
+  fi
+  if picked ortop; then
+    # the same clear of the window (an override-redirect toplevel on B: show_or_toplevel)
+    probe "$T" ortop none --ortop-at 400 --menu-count 12 --run-ms 9000; sleep 7.7
+    finish "ortop-$T"; summary "$T" ortop menu
   fi
   if picked never; then
     probe "$T" never extended --never-answer --write-after 1300 --run-ms 9000; sleep 0.5
