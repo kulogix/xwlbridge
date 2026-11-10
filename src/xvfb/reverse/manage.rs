@@ -60,9 +60,22 @@ pub(super) struct MapProps {
     pub motif: Vec<u32>,
     /// `WM_HINTS` (its urgency is told with the attention at map).
     pub wm_hints: Vec<u32>,
+    /// `WM_NORMAL_HINTS` as 32-bit values (empty: none), which decide whether
+    /// mutter's construction writes `_NET_WM_ALLOWED_ACTIONS`
+    /// (`wmstate::construction_recalc`).
+    pub normal_hints: Vec<u32>,
 }
 
 impl MapProps {
+    /// Whether the client wrote a `_NET_WM_STATE` that mutter loads (type ATOM,
+    /// format 32), even an empty one: its reload recalculates the window's
+    /// features whatever it holds.
+    pub fn state_present(&self) -> bool {
+        self.net_wm_state
+            .as_ref()
+            .is_some_and(|p| p.type_ == u32::from(AtomEnum::ATOM) && p.format == 32)
+    }
+
     /// The pre-map `_NET_WM_STATE` atoms, as `net_wm_state` read them: a
     /// property of type ATOM and format 32, else none.
     pub fn state_atoms(&self) -> Vec<u32> {
@@ -88,6 +101,7 @@ pub(super) struct MapPropsCookies<'c> {
     transient_for: Cookie<'c, RustConnection, GetPropertyReply>,
     motif: Cookie<'c, RustConnection, GetPropertyReply>,
     wm_hints: Cookie<'c, RustConnection, GetPropertyReply>,
+    normal_hints: Cookie<'c, RustConnection, GetPropertyReply>,
 }
 
 fn values32(r: Option<GetPropertyReply>) -> Vec<u32> {
@@ -122,6 +136,7 @@ impl MapPropsCookies<'_> {
                 .filter(|&p| p != 0),
             motif: values32(self.motif.reply().ok()),
             wm_hints: values32(self.wm_hints.reply().ok()),
+            normal_hints: values32(self.normal_hints.reply().ok()),
         }
     }
 }
@@ -204,6 +219,16 @@ impl State {
                 .ok()?,
             wm_hints: x
                 .get_property(false, w, AtomEnum::WM_HINTS, AtomEnum::WM_HINTS, 0, 9)
+                .ok()?,
+            normal_hints: x
+                .get_property(
+                    false,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    0,
+                    18,
+                )
                 .ok()?,
         })
     }

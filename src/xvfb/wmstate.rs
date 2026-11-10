@@ -242,11 +242,12 @@ pub fn features(
         f.maximize = false;
     }
     // mutter's type rules (window.c:recalc_features), as measured on GNOME
-    // 50.1's own Xwayland: DESKTOP, DOCK and TOOLBAR take every function;
-    // UTILITY, DIALOG, MODAL_DIALOG and MENU keep close, move and resize;
-    // SPLASHSCREEN keeps everything, as a NORMAL window
+    // 50.1's own Xwayland: DESKTOP, DOCK, TOOLBAR and SPLASH (no frame:
+    // `meta_window_get_frame_type` is META_FRAME_TYPE_LAST) take every
+    // function; UTILITY, DIALOG, MODAL_DIALOG and MENU keep close, move and
+    // resize
     match kind {
-        Type::Desktop | Type::Dock | Type::Toolbar => {
+        Type::Desktop | Type::Dock | Type::Toolbar | Type::Splashscreen => {
             f.close = false;
             f.minimize = false;
             f.maximize = false;
@@ -259,7 +260,7 @@ pub fn features(
             f.maximize = false;
             f.fullscreen = false;
         }
-        Type::Splashscreen | Type::Normal => {}
+        Type::Normal => {}
     }
     // a fullscreen window may only leave fullscreen: measured, it keeps
     // fullscreen, minimise and close but loses move, resize and maximise
@@ -904,24 +905,235 @@ impl Property {
         self.written.push(v.clone());
         Some(v)
     }
+}
 
-    /// A property taken as already written with `v`: the first `write` of
-    /// the same value writes nothing. mutter writes `_NET_WM_ALLOWED_ACTIONS`
-    /// only when the actions differ from its cached default (every action),
-    /// so a plain window has no such property on GNOME's own Xwayland
-    /// (measured, S4).
-    // (the update fills `written`, which test builds have)
-    #[allow(clippy::needless_update)]
-    pub fn assumed(v: Vec<u32>) -> Property {
-        Property {
-            last: Some(v),
-            ..Property::default()
+/// What mutter does with `WM_NORMAL_HINTS` at manage: `meta_window_set_normal_hints`
+/// (core/window.c) settles the client's hints, and the initial load
+/// recalculates the window's features only when `hints_have_changed`
+/// (x11/window-props.c) finds them different from the defaults the window was
+/// constructed with (`meta_window_set_normal_hints (window, NULL)`: no
+/// position or size flags, minimum 1x1, no maximum, increments 1, base size
+/// 0x0, aspect 1/MAXINT to MAXINT/1, gravity NorthWest). `v` is the property
+/// as 32-bit values (ICCCM's 18); a value shorter than the old 15 is no hint
+/// (mutter ignores it), and the base size and the gravity count only from 18
+/// on. The sizes are the client's (mutter divides them by the monitor scale
+/// for an Xwayland that scales its clients: not modelled, scale 1 is exact).
+pub fn normal_hints_recalc(v: &[u32]) -> bool {
+    const US_POSITION: u32 = 1 << 0;
+    const US_SIZE: u32 = 1 << 1;
+    const P_POSITION: u32 = 1 << 2;
+    const P_SIZE: u32 = 1 << 3;
+    const P_MIN: u32 = 1 << 4;
+    const P_MAX: u32 = 1 << 5;
+    const P_INC: u32 = 1 << 6;
+    const P_ASPECT: u32 = 1 << 7;
+    const P_BASE: u32 = 1 << 8;
+    const P_GRAVITY: u32 = 1 << 9;
+    if v.len() < 15 {
+        return false;
+    }
+    let mut flags =
+        v[0] & (US_POSITION | US_SIZE | P_POSITION | P_SIZE | P_MIN | P_MAX | P_INC | P_ASPECT);
+    if v.len() >= 18 {
+        flags |= v[0] & (P_BASE | P_GRAVITY);
+    }
+    // (an int in mutter: a CARD32 above INT_MAX wraps)
+    let at = |n: usize| i64::from(v.get(n).copied().unwrap_or(0) as i32);
+    let max = i64::from(i32::MAX);
+    // base, then minimum (which defaults to the base), maximum, increments,
+    // aspect and gravity, each as `meta_window_set_normal_hints` fills in
+    let (basew, baseh) = if flags & P_BASE != 0 {
+        (at(15), at(16))
+    } else if flags & P_MIN != 0 {
+        (at(5), at(6))
+    } else {
+        (0, 0)
+    };
+    let (mut minw, mut minh) = if flags & P_MIN != 0 {
+        (at(5), at(6))
+    } else {
+        (basew, baseh)
+    };
+    let (mut maxw, mut maxh) = if flags & P_MAX != 0 {
+        (at(7), at(8))
+    } else {
+        (max, max)
+    };
+    let (mut winc, mut hinc) = if flags & P_INC != 0 {
+        (at(9), at(10))
+    } else {
+        (1, 1)
+    };
+    let mut aspect = if flags & P_ASPECT != 0 {
+        [at(11), at(12), at(13), at(14)]
+    } else {
+        [1, max, max, 1]
+    };
+    let gravity = if flags & P_GRAVITY != 0 { at(17) } else { 1 };
+    // the sanity checks
+    for n in [
+        &mut minw, &mut minh, &mut maxw, &mut maxh, &mut winc, &mut hinc,
+    ] {
+        *n = (*n).max(1);
+    }
+    aspect[1] = aspect[1].max(1);
+    aspect[3] = aspect[3].max(1);
+    // minimum and maximum agree with the base and the increment (an int again)
+    let int = |n: i64| i64::from(n as i32);
+    if (minw - basew) % winc != 0 {
+        minw = int(basew + ((minw - basew) / winc + 1) * winc);
+    }
+    if maxw != max && (maxw - basew) % winc != 0 {
+        maxw = int(basew + ((maxw - basew) / winc) * winc);
+    }
+    if (minh - baseh) % hinc != 0 {
+        minh = int(baseh + ((minh - baseh) / hinc + 1) * hinc);
+    }
+    if maxh != max && (maxh - baseh) % hinc != 0 {
+        maxh = int(baseh + ((maxh - baseh) / hinc) * hinc);
+    }
+    // the minimum wins over the maximum
+    maxw = maxw.max(minw);
+    maxh = maxh.max(minh);
+    // an aspect range that is empty or that the sizes cannot reach is dropped
+    let minr = aspect[0] as f64 / aspect[1] as f64;
+    let maxr = aspect[2] as f64 / aspect[3] as f64;
+    if minr > maxr {
+        aspect = [1, max, max, 1];
+    } else {
+        if minh > 0 && minr > maxw as f64 / minh as f64 {
+            aspect[0] = 1;
+            aspect[1] = max;
+        }
+        if maxr < minw as f64 / maxh as f64 {
+            aspect[2] = max;
+            aspect[3] = 1;
+        }
+    }
+    // `hints_have_changed` against the defaults: a position or size flag the
+    // construction did not have, or any settled value that is not the default
+    // (basew and baseh come last: the minimum took the base)
+    flags & (US_POSITION | US_SIZE | P_POSITION | P_SIZE) != 0
+        || (minw, minh) != (1, 1)
+        || (maxw, maxh) != (max, max)
+        || (winc, hinc) != (1, 1)
+        || aspect != [1, max, max, 1]
+        || (basew, baseh) != (0, 0)
+        || gravity != 1
+}
+
+/// Whether mutter's `meta_window_recalc_features` runs while it constructs an
+/// X window, which is when it writes `_NET_WM_ALLOWED_ACTIONS` whatever the
+/// features are (core/window.c: `window->constructing`). The initial load of
+/// the window's properties (`meta_window_load_initial_properties`) runs it for
+/// `WM_NORMAL_HINTS` that differ from the defaults ([`normal_hints_recalc`]),
+/// for a `_NET_WM_STATE` and a `_MOTIF_WM_HINTS` that are present (their
+/// reloads recalculate unconditionally), and for a window type other than
+/// NORMAL (the construction starts with NORMAL, and a type that changes
+/// recalculates). A window none of these touch is written no hint until one
+/// of its functions changes.
+pub fn construction_recalc(
+    normal_hints: &[u32],
+    motif_present: bool,
+    net_wm_state_present: bool,
+    kind: Type,
+) -> bool {
+    normal_hints_recalc(normal_hints)
+        || motif_present
+        || net_wm_state_present
+        || kind != Type::Normal
+}
+
+/// The window features mutter compares between two runs of
+/// `meta_window_recalc_features` to decide whether to write
+/// `_NET_WM_ALLOWED_ACTIONS` again: close, minimise, move, resize and
+/// always-sticky (core/window.c). A change of maximise or fullscreen alone
+/// writes nothing, so the hint can name an action the window has lost.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Recalc {
+    close: bool,
+    minimize: bool,
+    move_: bool,
+    resize: bool,
+    sticky: bool,
+}
+
+impl Recalc {
+    /// What a window holds before its first recalculation: every function
+    /// (`meta_window_constructed`), not sticky.
+    const START: Recalc = Recalc {
+        close: true,
+        minimize: true,
+        move_: true,
+        resize: true,
+        sticky: false,
+    };
+
+    fn of(f: Features, kind: Type) -> Recalc {
+        Recalc {
+            close: f.close,
+            minimize: f.minimize,
+            move_: f.move_,
+            resize: f.resize,
+            // DESKTOP and DOCK windows are always sticky
+            sticky: matches!(kind, Type::Desktop | Type::Dock),
+        }
+    }
+}
+
+/// `_NET_WM_ALLOWED_ACTIONS` on one window: when mutter writes it and what it
+/// holds. mutter writes it at the end of a run of `recalc_features`, while
+/// the window is constructed and afterwards only when close, minimise, move,
+/// resize or always-sticky differs from the previous run
+/// (core/window.c:6057-6067): a window with every action and no property that
+/// recalculates it at manage has no hint at all, and a change of maximise or
+/// fullscreen alone leaves the hint as it was.
+#[derive(Clone, Debug, Default)]
+pub struct AllowedHint {
+    /// The list as last written (what the property holds).
+    list: Property,
+    /// The window's features at mutter's last run.
+    last: Option<Recalc>,
+    /// Whether the window is still being constructed: its first run writes.
+    constructing: bool,
+    /// The features of the run that wrote the hint last: the hint names these
+    /// actions until mutter writes it again. `None`: never written.
+    written: Option<Features>,
+}
+
+impl AllowedHint {
+    /// A window being constructed; `constructing` is
+    /// [`construction_recalc`].
+    pub fn new(constructing: bool) -> AllowedHint {
+        AllowedHint {
+            constructing,
+            ..AllowedHint::default()
         }
     }
 
-    /// Whether nothing was written (or assumed) yet.
-    pub fn is_unwritten(&self) -> bool {
-        self.last.is_none()
+    /// A run of mutter's `recalc_features` on the window, now with features
+    /// `f` and type `kind`: records it, and whether mutter writes the hint
+    /// with `f`'s actions.
+    pub fn recalc(&mut self, f: Features, kind: Type) -> bool {
+        let now = Recalc::of(f, kind);
+        let write =
+            std::mem::take(&mut self.constructing) || now != self.last.unwrap_or(Recalc::START);
+        self.last = Some(now);
+        if write {
+            self.written = Some(f);
+        }
+        write
+    }
+
+    /// The features the hint names, `None` while mutter has written none.
+    pub fn features(&self) -> Option<Features> {
+        self.written
+    }
+
+    /// The list `v` as the property takes it: what to write, if anything
+    /// (nothing when the property already holds it).
+    pub fn write(&mut self, v: Vec<u32>) -> Option<Vec<u32>> {
+        self.list.write(v)
     }
 }
 
@@ -1948,8 +2160,11 @@ mod tests {
         // of those features. The measurement corrected the round-1 rules:
         // Motif's resize bit changes nothing, one fixed axis changes nothing,
         // a fixed size in both axes also loses fullscreen, TOOLBAR loses every
-        // function, SPLASHSCREEN keeps them all, MENU loses maximise and
-        // fullscreen, and a fullscreen window loses move, resize and maximise.
+        // function, MENU loses maximise and fullscreen, and a fullscreen
+        // window loses move, resize and maximise. (A SPLASH window loses
+        // every function too, measured by v_allowedactions on 2026-11-10 with
+        // the real _NET_WM_WINDOW_TYPE_SPLASH: round 2 of S4 measured a
+        // SPLASHSCREEN atom mutter does not know, a plain NORMAL window.)
         // CHANGE_DESKTOP also comes before CLOSE in mutter's order.
         let area = (1280, 720);
         let none = (0, 0);
@@ -2212,7 +2427,7 @@ mod tests {
                 no_functions,
             ),
             (
-                "SPLASHSCREEN keeps every function",
+                "SPLASH takes every function, as TOOLBAR does",
                 vec![],
                 none,
                 none,
@@ -2220,7 +2435,7 @@ mod tests {
                 Type::Splashscreen,
                 false,
                 false,
-                all,
+                no_functions,
             ),
             (
                 "DIALOG",
@@ -2948,17 +3163,322 @@ mod tests {
         assert_eq!(wm_state(Icccm::Withdrawn), [0, 0]);
     }
 
+    /// WM_NORMAL_HINTS as the 18 values a client writes: flags, position,
+    /// size, minimum, maximum, increments, aspect (min x/y, max x/y), base,
+    /// gravity.
+    fn hints18(
+        flags: u32,
+        pos_size: [u32; 4],
+        min: [u32; 2],
+        max: [u32; 2],
+        inc: [u32; 2],
+        base: [u32; 2],
+        gravity: u32,
+    ) -> Vec<u32> {
+        let mut v = vec![flags];
+        v.extend(pos_size);
+        v.extend(min);
+        v.extend(max);
+        v.extend(inc);
+        v.extend([0, 0, 0, 0]);
+        v.extend(base);
+        v.push(gravity);
+        v
+    }
+
     #[test]
-    fn an_assumed_property_writes_only_a_change() {
-        let mut p = Property::assumed(vec![1, 2, 3]);
-        assert!(!p.is_unwritten());
-        assert_eq!(p.write(vec![1, 2, 3]), None, "the default is not written");
-        assert_eq!(p.write(vec![1, 2]), Some(vec![1, 2]), "a change is");
-        assert_eq!(
-            p.write(vec![1, 2, 3]),
-            Some(vec![1, 2, 3]),
-            "and back again"
+    fn mutter_recalculates_at_manage_only_for_normal_hints_that_differ_from_its_defaults() {
+        // `hints_have_changed` (x11/window-props.c) between the hints a window
+        // is constructed with and the client's, as `meta_window_set_normal_hints`
+        // settles them; every row's R behaviour is in run_actions.sh's probes
+        const P_SIZE: u32 = 1 << 3;
+        const P_MIN: u32 = 1 << 4;
+        const P_MAX: u32 = 1 << 5;
+        const P_INC: u32 = 1 << 6;
+        const P_ASPECT: u32 = 1 << 7;
+        const P_BASE: u32 = 1 << 8;
+        const P_GRAVITY: u32 = 1 << 9;
+        let z2 = [0, 0];
+        let z4 = [0, 0, 0, 0];
+        let h =
+            |flags, min, max, inc, base, gravity| hints18(flags, z4, min, max, inc, base, gravity);
+        let maxint = 0x7fff_ffff;
+        let cases: Vec<(&str, Vec<u32>, bool)> = vec![
+            ("no property", vec![], false),
+            ("fewer than the 15 old values", vec![P_MIN; 14], false),
+            ("no flag", h(0, z2, z2, z2, z2, 0), false),
+            // (the base follows a minimum that has none, so the base moves)
+            (
+                "a minimum of 1x1 alone",
+                h(P_MIN, [1, 1], z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "a minimum of 1x1 and a base of 0x0",
+                h(P_MIN | P_BASE, [1, 1], z2, z2, [0, 0], 0),
+                false,
+            ),
+            (
+                "a minimum of 0x0 (settled to 1x1)",
+                h(P_MIN, z2, z2, z2, z2, 0),
+                false,
+            ),
+            (
+                "a minimum of 200x100",
+                h(P_MIN, [200, 100], z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "a minimum of 220x0 (the width differs)",
+                h(P_MIN, [220, 0], z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "a base of 0x0 and NorthWest",
+                h(P_BASE | P_GRAVITY, z2, z2, z2, z2, 1),
+                false,
+            ),
+            (
+                "a base of 10x10 (and so a minimum)",
+                h(P_BASE, z2, z2, z2, [10, 10], 0),
+                true,
+            ),
+            ("StaticGravity", h(P_GRAVITY, z2, z2, z2, z2, 10), true),
+            (
+                "gravity 0 (ForgetGravity, not NorthWest)",
+                h(P_GRAVITY, z2, z2, z2, z2, 0),
+                true,
+            ),
+            ("increments of 1x1", h(P_INC, z2, z2, [1, 1], z2, 0), false),
+            (
+                "increments of 0x0 (settled to 1x1)",
+                h(P_INC, z2, z2, z2, z2, 0),
+                false,
+            ),
+            ("increments of 8x8", h(P_INC, z2, z2, [8, 8], z2, 0), true),
+            (
+                "a maximum of INT_MAX",
+                h(P_MAX, z2, [maxint, maxint], z2, z2, 0),
+                false,
+            ),
+            (
+                "a maximum of 800x600",
+                h(P_MAX, z2, [800, 600], z2, z2, 0),
+                true,
+            ),
+            (
+                "min = max: a fixed size",
+                h(P_MIN | P_MAX, [240, 120], [240, 120], z2, z2, 0),
+                true,
+            ),
+            (
+                "increments with a minimum",
+                h(P_MIN | P_INC, [10, 10], z2, [8, 8], z2, 0),
+                true,
+            ),
+            (
+                "PSize alone",
+                hints18(P_SIZE, [0, 0, 240, 120], z2, z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "USPosition alone",
+                hints18(1, [40, 40, 0, 0], z2, z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "USSize alone",
+                hints18(2, [0, 0, 240, 120], z2, z2, z2, z2, 0),
+                true,
+            ),
+            (
+                "PPosition alone",
+                hints18(4, [40, 40, 0, 0], z2, z2, z2, z2, 0),
+                true,
+            ),
+        ];
+        for (name, v, want) in cases {
+            assert_eq!(normal_hints_recalc(&v), want, "{name}: {v:?}");
+        }
+        // base size and gravity are read only from the 18 values on: the same
+        // flags on 15 values change nothing
+        let mut short = h(P_BASE | P_GRAVITY, z2, z2, z2, [10, 10], 10);
+        short.truncate(15);
+        assert!(
+            !normal_hints_recalc(&short),
+            "base and gravity of a short value"
         );
-        assert!(Property::default().is_unwritten());
+        // an aspect range
+        let mut aspect = h(P_ASPECT, z2, z2, z2, z2, 0);
+        aspect[11..15].copy_from_slice(&[4, 3, 4, 3]);
+        assert!(normal_hints_recalc(&aspect), "aspect 4/3");
+        aspect[11..15].copy_from_slice(&[1, maxint, maxint, 1]);
+        assert!(!normal_hints_recalc(&aspect), "mutter's own aspect default");
+        aspect[11..15].copy_from_slice(&[2, 1, 1, 1]);
+        assert!(
+            !normal_hints_recalc(&aspect),
+            "a min above the max is dropped"
+        );
+    }
+
+    #[test]
+    fn the_construction_writes_the_hint_for_what_recalculates_the_features() {
+        let plain = hints18(0, [0; 4], [0; 2], [0; 2], [0; 2], [0; 2], 0);
+        let big_min = hints18(1 << 4, [0; 4], [200, 100], [0; 2], [0; 2], [0; 2], 0);
+        for (name, hints, motif, state, kind, want) in [
+            ("a plain window", &[][..], false, false, Type::Normal, false),
+            (
+                "hints that are mutter's defaults",
+                &plain[..],
+                false,
+                false,
+                Type::Normal,
+                false,
+            ),
+            (
+                "hints that are not",
+                &big_min[..],
+                false,
+                false,
+                Type::Normal,
+                true,
+            ),
+            (
+                "a Motif property, whatever it says",
+                &[][..],
+                true,
+                false,
+                Type::Normal,
+                true,
+            ),
+            (
+                "a _NET_WM_STATE, even an empty one",
+                &[][..],
+                false,
+                true,
+                Type::Normal,
+                true,
+            ),
+            ("a DIALOG", &[][..], false, false, Type::Dialog, true),
+            ("a SPLASH", &[][..], false, false, Type::Splashscreen, true),
+            ("a UTILITY", &[][..], false, false, Type::Utility, true),
+            ("a DOCK", &[][..], false, false, Type::Dock, true),
+        ] {
+            assert_eq!(
+                construction_recalc(hints, motif, state, kind),
+                want,
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_hint_is_written_when_the_window_is_constructed_and_when_four_functions_change() {
+        let all = Features::default();
+        let list = |h: &AllowedHint| h.features().map(|f| allowed_actions(f, true, true));
+        // (1) nothing recalculates it at manage: no hint, and a change of
+        // maximise or fullscreen alone writes none
+        let mut plain = AllowedHint::new(false);
+        assert!(!plain.recalc(all, Type::Normal), "the first run, no input");
+        assert!(!plain.recalc(
+            Features {
+                maximize: false,
+                ..all
+            },
+            Type::Normal
+        ));
+        assert!(!plain.recalc(
+            Features {
+                fullscreen: false,
+                ..all
+            },
+            Type::Normal
+        ));
+        assert_eq!(plain.features(), None);
+        // close, minimise, move or resize changing writes it, with what the
+        // run found: maximise too
+        let no_close = Features {
+            close: false,
+            maximize: false,
+            ..all
+        };
+        assert!(plain.recalc(no_close, Type::Normal), "close changed");
+        assert_eq!(plain.features(), Some(no_close));
+        assert!(
+            !plain.recalc(no_close, Type::Normal),
+            "nothing changed since"
+        );
+        assert!(
+            plain.recalc(all, Type::Normal),
+            "close is back: the full list again"
+        );
+        assert_eq!(list(&plain), Some(allowed_actions(all, true, true)));
+        for (name, f) in [
+            (
+                "minimise",
+                Features {
+                    minimize: false,
+                    ..all
+                },
+            ),
+            (
+                "move",
+                Features {
+                    move_: false,
+                    ..all
+                },
+            ),
+            (
+                "resize",
+                Features {
+                    resize: false,
+                    ..all
+                },
+            ),
+        ] {
+            let mut w = AllowedHint::new(false);
+            assert!(w.recalc(f, Type::Normal), "{name}");
+        }
+        // sticky is the fifth input: a DOCK or DESKTOP is always sticky
+        let mut dock = AllowedHint::new(false);
+        assert!(dock.recalc(all, Type::Dock));
+        // (2) constructed with a recalculating property: the first run writes
+        // even when every action is allowed, and then only changes do
+        let mut hinted = AllowedHint::new(true);
+        assert!(hinted.recalc(all, Type::Normal), "construction");
+        assert_eq!(list(&hinted), Some(allowed_actions(all, true, true)));
+        assert!(!hinted.recalc(all, Type::Normal));
+        // (3) a hint that was written keeps naming maximise after the window
+        // lost it, until close, minimise, move or resize changes
+        let no_max = Features {
+            maximize: false,
+            ..all
+        };
+        assert!(!hinted.recalc(no_max, Type::Normal), "maximise alone");
+        assert_eq!(
+            hinted.features(),
+            Some(all),
+            "the hint still names maximise"
+        );
+        assert!(hinted.recalc(
+            Features {
+                minimize: false,
+                ..no_max
+            },
+            Type::Normal
+        ));
+        assert_eq!(
+            hinted.features(),
+            Some(Features {
+                minimize: false,
+                ..no_max
+            }),
+            "and now it does not"
+        );
+        // the property takes a list once
+        let mut h = AllowedHint::new(true);
+        assert!(h.write(vec![1, 2]).is_some());
+        assert_eq!(h.write(vec![1, 2]), None);
+        assert_eq!(h.write(vec![1]), Some(vec![1]));
     }
 }

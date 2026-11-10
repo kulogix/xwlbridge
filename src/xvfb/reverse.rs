@@ -2720,8 +2720,9 @@ struct Shown {
     desktop_hides: Option<bool>,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
-    /// `_NET_WM_ALLOWED_ACTIONS` as last written (`publish_allowed_actions`).
-    allowed: wmstate::Property,
+    /// `_NET_WM_ALLOWED_ACTIONS`: when mutter writes it and what it holds
+    /// (`publish_allowed_actions`).
+    allowed: wmstate::AllowedHint,
     /// What was asked of the compositor at map (`wmstate::at_map`) and is
     /// still to be answered, each request by its own configure
     /// (`wmstate::configured`).
@@ -5318,7 +5319,7 @@ impl State {
 
     /// mutter's features for `w` (`wmstate::features`), from what it declares
     /// and the type and skip-taskbar the bridge keeps for it.
-    fn features_for(
+    fn mutter_features_for(
         &self,
         w: Window,
         kind: wmstate::Type,
@@ -5327,7 +5328,7 @@ impl State {
     ) -> wmstate::Features {
         let motif = self.motif_hints(w);
         let ((minw, minh), (maxw, maxh)) = size_limits(&self.normal_hints(w));
-        let mut f = wmstate::features(
+        wmstate::features(
             &motif,
             (minw, minh),
             (maxw, maxh),
@@ -5335,16 +5336,32 @@ impl State {
             kind,
             skip_taskbar,
             fullscreen,
-        );
-        // xdg-shell v5: the compositor says which actions it carries out. A
-        // request it does not support is ignored, so its button and allowed
-        // action are not shown either.
+        )
+    }
+
+    /// What the compositor carries out of features `f` for `w`: xdg-shell v5
+    /// says which actions it does (`wm_capabilities`). A request it does not
+    /// support is ignored, so its button and allowed action are not shown
+    /// either.
+    fn carried_features(&self, w: Window, mut f: wmstate::Features) -> wmstate::Features {
         if let Some(c) = self.windows.get(&w).and_then(|s| s.capabilities) {
             f.maximize &= c.maximize;
             f.fullscreen &= c.fullscreen;
             f.minimize &= c.minimize;
         }
         f
+    }
+
+    /// mutter's features for `w` as far as the compositor carries them out.
+    fn features_for(
+        &self,
+        w: Window,
+        kind: wmstate::Type,
+        skip_taskbar: bool,
+        fullscreen: bool,
+    ) -> wmstate::Features {
+        let f = self.mutter_features_for(w, kind, skip_taskbar, fullscreen);
+        self.carried_features(w, f)
     }
 
     /// mutter's features for shown toplevel `w`.
@@ -5407,10 +5424,17 @@ impl State {
         self.publish_allowed_actions(w);
     }
 
-    /// Writes `_NET_WM_ALLOWED_ACTIONS` for shown toplevel `w` from its
-    /// features, as mutter's `set_allowed_actions_hint` does, when it differs
-    /// from what was written last. BELOW and CHANGE_DESKTOP are left out when
-    /// the window extension lacks the feature that carries them out.
+    /// A run of mutter's `meta_window_recalc_features` on shown toplevel `w`
+    /// (its construction, or a change of what its features come from), and
+    /// the `_NET_WM_ALLOWED_ACTIONS` write that follows it when mutter makes
+    /// one: while the window is constructed whenever a property it reads at
+    /// manage recalculated its features, and afterwards only when close,
+    /// minimise, move or resize changed (`wmstate::AllowedHint`;
+    /// core/window.c:6057-6067). A window with every action and no such
+    /// property has no hint (measured, S4: a plain probe has none; GTK 3's own
+    /// windows write `WM_NORMAL_HINTS` that are mutter's defaults). The
+    /// hint names the actions of the run that wrote it, so a later change of
+    /// maximise alone leaves it as it was.
     fn publish_allowed_actions(&mut self, w: Window) {
         if !self.wm_announced {
             return;
@@ -5421,8 +5445,35 @@ impl State {
         if !matches!(s.role, Role::Toplevel(_)) {
             return;
         }
+        let kind = s.kind;
         let features =
-            self.features_for(w, s.kind, s.skip_taskbar, s.fullscreen || s.wm.fullscreen);
+            self.mutter_features_for(w, kind, s.skip_taskbar, s.fullscreen || s.wm.fullscreen);
+        if let Some(s) = self.windows.get_mut(&w) {
+            s.allowed.recalc(features, kind);
+        }
+        self.write_allowed_actions(w);
+    }
+
+    /// Writes `_NET_WM_ALLOWED_ACTIONS` for shown toplevel `w` with the
+    /// actions mutter last wrote (none: it wrote none), when that differs from
+    /// what was written last. What only the bridge decides changes it at no
+    /// run of mutter's: BELOW and CHANGE_DESKTOP are left out when the window
+    /// extension lacks the feature that carries them out, and an action the
+    /// compositor does not carry out is left out.
+    fn write_allowed_actions(&mut self, w: Window) {
+        if !self.wm_announced {
+            return;
+        }
+        let Some(s) = self.windows.get(&w) else {
+            return;
+        };
+        if !matches!(s.role, Role::Toplevel(_)) {
+            return;
+        }
+        let Some(features) = s.allowed.features() else {
+            return;
+        };
+        let features = self.carried_features(w, features);
         let (below, workspace) = self.sync.as_ref().map_or((false, false), |sync| {
             (
                 self.reach().state && sync.has("below"),
@@ -5432,27 +5483,10 @@ impl State {
         let names = wmstate::allowed_actions(features, below, workspace);
         let atoms: Vec<u32> = names.iter().map(|name| self.atoms.action(name)).collect();
         let vlog = names.join(" ");
-        // mutter writes the hint whenever recalc_features runs while it
-        // constructs the window, and the initial load of WM_NORMAL_HINTS runs
-        // it when the client set any (core/window.c recalc_features,
-        // x11/window-props.c reload_normal_hints); afterwards when the
-        // actions change. A window without WM_NORMAL_HINTS and with every
-        // action allowed therefore carries no hint (measured, S4: the plain
-        // probe has none, xlogo and a one-axis-fixed window carry the full list)
-        let default: Vec<u32> = wmstate::allowed_actions(wmstate::Features::default(), true, true)
-            .iter()
-            .map(|name| self.atoms.action(name))
-            .collect();
-        let has_normal_hints = !self.normal_hints(w).is_empty();
-        let key = atoms.clone();
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
-        if s.allowed.is_unwritten() && !has_normal_hints {
-            s.allowed = wmstate::Property::assumed(default);
-        }
-        if s.allowed.write(key).is_some() {
-            let v = atoms;
+        if let Some(v) = s.allowed.write(atoms) {
             crate::vlog!("-showwindows: {w:#x}'s _NET_WM_ALLOWED_ACTIONS: [{vlog}]");
             let _ = self.x.change_property32(
                 PropMode::REPLACE,
@@ -6795,7 +6829,14 @@ impl State {
                 .get_mut(&w)
                 .map(|m| std::mem::take(&mut m.property))
                 .unwrap_or_default(),
-            allowed: wmstate::Property::default(),
+            // mutter writes the hint while it constructs the window when a
+            // property it reads at manage made it recalculate the features
+            allowed: wmstate::AllowedHint::new(wmstate::construction_recalc(
+                &props.normal_hints,
+                !props.motif.is_empty(),
+                props.state_present(),
+                kind,
+            )),
             answers: wmstate::Answers::new(asks),
             asked: (asks.maximize, asks.fullscreen),
             fullscreen_due: Vec::new(),
@@ -7680,7 +7721,7 @@ impl State {
                 skip_pager: false,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
-                allowed: wmstate::Property::default(),
+                allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
                 fullscreen_due: Vec::new(),
@@ -7937,7 +7978,7 @@ impl State {
                 skip_pager: true,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
-                allowed: wmstate::Property::default(),
+                allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
                 fullscreen_due: Vec::new(),
@@ -14410,7 +14451,7 @@ impl State {
             // too): normally nothing to rewrite
             for w in tops {
                 self.publish_state(w);
-                self.publish_allowed_actions(w);
+                self.write_allowed_actions(w);
             }
             crate::vlog!("-showwindows: window state no longer follows the desktop");
             return;
@@ -14447,7 +14488,7 @@ impl State {
         // a new extension may lack a feature the old one had
         for w in tops {
             self.publish_state(w);
-            self.publish_allowed_actions(w);
+            self.write_allowed_actions(w);
         }
         crate::vlog!(
             "-showwindows: window state follows the desktop (keep-above, attention, activation)"
@@ -15593,7 +15634,7 @@ impl State {
                 skip_pager: false,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
-                allowed: wmstate::Property::default(),
+                allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
                 fullscreen_due: Vec::new(),

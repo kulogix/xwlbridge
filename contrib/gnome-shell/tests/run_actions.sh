@@ -6,8 +6,15 @@
 # on B, atom for atom and in mutter's order. Probe windows: a plain NORMAL
 # window; a fixed size in both axes and in one; a minimum larger than the work
 # area; Motif functions ALL minus MAXIMIZE; Motif functions only CLOSE|MOVE;
-# UTILITY, TOOLBAR, DIALOG, DIALOG with WM_TRANSIENT_FOR, MENU, SPLASHSCREEN,
+# UTILITY, TOOLBAR, DIALOG, DIALOG with WM_TRANSIENT_FOR, MENU, SPLASH,
 # DOCK and DESKTOP type; skip-taskbar; fullscreen; and the real xlogo client.
+# It also checks WHEN the hint is written, as the values the probe sees it
+# written with on each display: mutter writes it while it constructs the window
+# when one of the properties it reads at manage made it recalculate the
+# window's features (WM_NORMAL_HINTS only when they differ from its defaults,
+# _MOTIF_WM_HINTS and _NET_WM_STATE whenever present, a type other than NORMAL),
+# and afterwards only when close, minimise, move or resize changes (the late-*
+# probes change maximise or close after the map); and the windows GTK 3 maps.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_actions.sh /xwlbridge
@@ -98,50 +105,97 @@ wait_allowed() { # $1 display, $2 id, $3 auth (optional)
   done
   return 1
 }
-case_() { # $1 mode
-  local mode=$1 cls=ap-$1 stop=$OUT/stop.$1
-  [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$mode,"* ]] || return 0
-  DISPLAY=:20 python3 "$HERE/actions_probe.py" --mode "$mode" --class "$cls" --stop "$stop" >"$OUT/probe.$mode.b" 2>&1 &
+# whether the window manager manages the window: it has WM_STATE
+managed() { # $1 display, $2 id, $3 auth (optional)
+  local i out
+  for i in $(seq 100); do
+    if [ -n "${3:-}" ]; then out=$(DISPLAY=$1 XAUTHORITY=$3 xprop -id "$2" WM_STATE 2>/dev/null)
+    else out=$(DISPLAY=$1 xprop -id "$2" WM_STATE 2>/dev/null); fi
+    grep -q 'window state' <<<"$out" && return 0
+    sleep 0.1
+  done
+  return 1
+}
+# WM_NORMAL_HINTS as the 18 values the client wrote (none: "none")
+rawhints() { # $1 display, $2 id, $3 auth (optional)
+  local py='import sys
+from Xlib import display, Xatom
+d = display.Display()
+p = d.create_resource_object("window", int(sys.argv[1], 16)).get_full_property(Xatom.WM_NORMAL_HINTS, Xatom.WM_SIZE_HINTS)
+print("none" if p is None else " ".join(str(x) for x in p.value))'
+  if [ -n "${3:-}" ]; then DISPLAY=$1 XAUTHORITY=$3 python3 -c "$py" "$2" 2>/dev/null
+  else DISPLAY=$1 python3 -c "$py" "$2" 2>/dev/null; fi
+}
+# the distinct consecutive values of the hint the probe saw written on its window
+writes() { grep '^allowed ' "$1" 2>/dev/null | uniq | sed 's/^allowed //' | tr '\n' '|' | sed 's/|$//'; }
+# case_ NAME PROBE MODE: the probe script MODE on B and on R; for a late-* mode
+# the late change is made on both once both are managed. What the hint holds at
+# the end, and the values the probe saw it written with, must be the same on both
+# (mutter writes the hint when its features were recalculated while it
+# constructed the window, and afterwards only when close, minimise, move or
+# resize changed: x11/window-x11.c, core/window.c).
+case_() {
+  local name=$1 probe=$2 mode=$3 cls=ap-$1 stop=$OUT/stop.$1 go=$OUT/go.$1
+  [ -z "${ONLY:-}" ] || [[ ",$ONLY," == *",$name,"* ]] || return 0
+  local envb="" ; [ "$probe" = gtk3_actions_probe.py ] && envb="GDK_BACKEND=x11"
+  env DISPLAY=:20 $envb python3 "$HERE/$probe" --mode "$mode" --class "$cls" --stop "$stop" --go "$go" >"$OUT/probe.$name.b" 2>&1 &
   local pb=$!
-  DISPLAY=$RX XAUTHORITY=$RXAUTH python3 "$HERE/actions_probe.py" --mode "$mode" --class "$cls" --stop "$stop" >"$OUT/probe.$mode.r" 2>&1 &
+  env DISPLAY=$RX XAUTHORITY=$RXAUTH $envb python3 "$HERE/$probe" --mode "$mode" --class "$cls" --stop "$stop" --go "$go" >"$OUT/probe.$name.r" 2>&1 &
   local pr=$!
-  local idb idr rb rr
-  idb=$(wait_id "$OUT/probe.$mode.b") || idb=""
-  idr=$(wait_id "$OUT/probe.$mode.r") || idr=""
+  local idb idr rb rr i
+  idb=$(wait_id "$OUT/probe.$name.b") || idb=""
+  idr=$(wait_id "$OUT/probe.$name.r") || idr=""
   if [ -z "$idb" ] || [ -z "$idr" ]; then
-    FAIL=$((FAIL+1)); echo "FAIL $mode: the probe did not map (B [$idb] R [$idr])"
+    FAIL=$((FAIL+1)); echo "FAIL $name: the probe did not map (B [$idb] R [$idr]): $(tail -1 "$OUT/probe.$name.b") / $(tail -1 "$OUT/probe.$name.r")"
+  elif ! managed :20 "$idb" || ! managed "$RX" "$idr" "$RXAUTH"; then
+    FAIL=$((FAIL+1)); echo "FAIL $name: a window was not managed (WM_STATE: B [$(DISPLAY=:20 xprop -id "$idb" WM_STATE 2>/dev/null | tr '\n' ' ')] R [$(DISPLAY=$RX XAUTHORITY=$RXAUTH xprop -id "$idr" WM_STATE 2>/dev/null | tr '\n' ' ')])"
   else
-    wait_allowed :20 "$idb"
-    if [ "$mode" != normal ] && [ "$mode" != splashscreen ] \
-       && ! wait_allowed "$RX" "$idr" "$RXAUTH"; then
-      FAIL=$((FAIL+1))
-      echo "FAIL $mode: R has no _NET_WM_ALLOWED_ACTIONS (WM_STATE: $(DISPLAY=$RX XAUTHORITY=$RXAUTH xprop -id "$idr" WM_STATE 2>/dev/null | tr '\n' ' '))"
-      touch "$stop"; wait $pb $pr 2>/dev/null; return 0
-    fi
+    # the hint is written before WM_STATE on mutter and after it on the bridge
+    sleep 1.5
+    case "$mode" in late-*)
+      touch "$go"
+      for i in $(seq 100); do
+        grep -q '^late-done' "$OUT/probe.$name.b" && grep -q '^late-done' "$OUT/probe.$name.r" && break
+        sleep 0.1
+      done
+      sleep 1.5 ;;
+    esac
     rb=$(allowed :20 "$idb")
     rr=$(allowed "$RX" "$idr" "$RXAUTH")
-    # mutter leaves the hint absent while every action is allowed and none of
-    # its inputs changed after manage (a plain NORMAL or SPLASHSCREEN window);
-    # the actions it computes are then the full set.
-    local rnote=""
+    local wb wr note=""
+    wb=$(writes "$OUT/probe.$name.b"); wr=$(writes "$OUT/probe.$name.r")
+    [ -z "$rr" ] && [ -z "$rb" ] && note=" (no hint on either display)"
     # (compared raw: B must leave it absent too, as mutter does)
-    if [ -z "$rr" ] && [ -z "$rb" ]; then
-      rnote=" (no hint on either display: mutter writes none while every action is allowed)"
-    fi
-    if [ "$rb" = "$rr" ]; then
-      PASS=$((PASS+1)); echo "ok   $mode$rnote: $(tr '\n' ' ' <<<"$rb")"
+    if [ "$rb" = "$rr" ] && [ "$wb" = "$wr" ]; then
+      PASS=$((PASS+1)); echo "ok   $name$note: $(tr '\n' ' ' <<<"$rb")${wr:+ [written: $wr]}"
     else
       FAIL=$((FAIL+1)); printf '%s\n---\n%s\n' "$rb" "$rr" >"$OUT/fail.$FAIL"
-      echo "FAIL $mode: B [$(tr '\n' ' ' <<<"$rb")] R [$(tr '\n' ' ' <<<"$rr")] (both in fail.$FAIL)"
+      echo "FAIL $name: B [$(tr '\n' ' ' <<<"$rb")] R [$(tr '\n' ' ' <<<"$rr")] written B [$wb] R [$wr] (both in fail.$FAIL)"
     fi
+    echo "     $name WM_NORMAL_HINTS (R): $(rawhints "$RX" "$idr" "$RXAUTH") (B): $(rawhints :20 "$idb")"
   fi
   touch "$stop"; wait $pb $pr 2>/dev/null
 }
+# what the hint says
 for mode in normal fixed fixed-one-axis min-large motif-remove-max motif-only-close-move \
             utility toolbar dialog dialog-transient menu splashscreen dock desktop \
             skip-taskbar fullscreen; do
-  case_ "$mode"
+  case_ "$mode" actions_probe.py "$mode"
 done
+# when mutter writes it
+for mode in hints-psize hints-uspos hints-min1 hints-min1-base0 hints-min-big hints-base0-nw hints-gravity-static \
+            hints-inc1 hints-inc8 hints-max-maxint motif-all state-above \
+            late-motif-nomax late-motif-nomax-hinted late-motif-noclose; do
+  case_ "$mode" actions_probe.py "$mode"
+done
+# the windows GTK 3 itself maps
+if python3 -c 'import gi; gi.require_version("Gtk", "3.0"); gi.require_version("GdkX11", "3.0")' 2>/dev/null; then
+  for mode in ssd empty area csd fixed maximize; do
+    case_ "gtk3-$mode" gtk3_actions_probe.py "$mode"
+  done
+else
+  echo "skip gtk3-* (python3-gi with GTK 3 is not installed here)"
+fi
 # A real client as well as the synthetic probes: xlogo on both displays.
 if command -v xlogo >/dev/null && command -v xdotool >/dev/null; then
   DISPLAY=:20 xlogo -geometry 200x100 >"$OUT/xlogo.b.log" 2>&1 & pb=$!

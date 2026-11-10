@@ -5794,18 +5794,42 @@ pub(super) mod tests {
             .unwrap_or_default()
     }
 
-    /// Sets `WM_NORMAL_HINTS`' minimum and maximum size (`0`: none).
+    /// Sets `WM_NORMAL_HINTS`' minimum and maximum size (`0`: none), as the 18
+    /// values Xlib writes (mutter ignores a property shorter than 15).
     fn set_size_hints(bed: &Bed, w: Window, min: (u32, u32), max: (u32, u32)) {
         let flags = (1 << 4) | (1 << 5);
+        set_raw_normal_hints(
+            bed,
+            w,
+            &[
+                flags, 0, 0, 0, 0, min.0, min.1, max.0, max.1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            ],
+        );
+    }
+
+    /// Sets `WM_NORMAL_HINTS` to the values `v` (flags first).
+    fn set_raw_normal_hints(bed: &Bed, w: Window, v: &[u32]) {
         bed.client
             .change_property32(
                 PropMode::REPLACE,
                 w,
                 AtomEnum::WM_NORMAL_HINTS,
                 AtomEnum::WM_SIZE_HINTS,
-                &[flags, 0, 0, 0, 0, min.0, min.1, max.0, max.1],
+                v,
             )
             .unwrap();
+    }
+
+    /// Maps a window with `WM_NORMAL_HINTS` `hints` (none when empty), and
+    /// returns its `_NET_WM_ALLOWED_ACTIONS` once the bridge shows it.
+    fn allowed_after_map_with_hints(bed: &mut Bed, hints: &[u32]) -> Vec<u32> {
+        let w = unmapped_window(bed, (20, 20, 220, 140));
+        if !hints.is_empty() {
+            set_raw_normal_hints(bed, w, hints);
+        }
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        allowed_action_atoms(bed, w)
     }
 
     /// Sets `_MOTIF_WM_HINTS.functions` (flags 1, the given function bits).
@@ -5873,8 +5897,10 @@ pub(super) mod tests {
     #[test]
     fn motif_no_maximize_removes_the_button_and_the_atoms() {
         // S4/W10: Motif's MWM_FUNC_ALL removes the listed functions; the
-        // header and _NET_WM_ALLOWED_ACTIONS follow the same features, also
-        // when the hint changes after the map
+        // header follows the features at once, and _NET_WM_ALLOWED_ACTIONS
+        // follows them when mutter writes it: a window with no hint gets one
+        // when close, minimise, move or resize changes (not for maximise
+        // alone), also when the hint changes after the map
         let mut bed = bed!(true, []);
         bed.state.announce_wm().unwrap();
         let w = bed.window((20, 20, 220, 140), false, &[]);
@@ -5883,15 +5909,28 @@ pub(super) mod tests {
             bed.atom(b"_NET_WM_ACTION_MAXIMIZE_VERT"),
             bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ"),
         );
-        assert!(allowed_action_atoms(&bed, w).contains(&horz));
+        assert_eq!(allowed_action_atoms(&bed, w), Vec::<u32>::new(), "no hint");
         assert!(bed.state.windows[&w].decision.maximize);
         let all = 1;
         let maximize = 1 << 4;
+        let minimize = 1 << 3;
         set_motif_functions(&bed, w, all | maximize);
         bed.settle();
         let d = bed.state.windows[&w].decision;
         assert!(!d.maximize, "no maximise button: {d:?}");
         assert!(d.close && d.minimize && d.resize && d.move_, "{d:?}");
+        assert_eq!(
+            allowed_action_atoms(&bed, w),
+            Vec::<u32>::new(),
+            "maximise alone writes no hint"
+        );
+        set_motif_functions(&bed, w, all | maximize | minimize);
+        bed.settle();
+        let d = bed.state.windows[&w].decision;
+        assert!(
+            !d.maximize && !d.minimize,
+            "no maximise and minimise buttons: {d:?}"
+        );
         let allowed = allowed_action_atoms(&bed, w);
         assert!(
             !allowed.contains(&horz) && !allowed.contains(&vert),
@@ -5899,11 +5938,14 @@ pub(super) mod tests {
         );
         for atom in [
             b"_NET_WM_ACTION_CLOSE".as_slice(),
-            b"_NET_WM_ACTION_MINIMIZE".as_slice(),
             b"_NET_WM_ACTION_RESIZE".as_slice(),
         ] {
             assert!(allowed.contains(&bed.atom(atom)), "{allowed:?}");
         }
+        assert!(
+            !allowed.contains(&bed.atom(b"_NET_WM_ACTION_MINIMIZE")),
+            "{allowed:?}"
+        );
     }
 
     #[test]
@@ -6024,10 +6066,12 @@ pub(super) mod tests {
     #[cfg(feature = "gnome")]
     #[test]
     fn a_plain_window_has_no_allowed_actions_hint_as_on_mutter() {
-        // S4: mutter writes _NET_WM_ALLOWED_ACTIONS only when the actions
-        // differ from its cached default (every action): a plain window has
-        // none on GNOME's own Xwayland (measured); a restriction writes it,
-        // and lifting it again writes the full list
+        // S4: mutter writes _NET_WM_ALLOWED_ACTIONS while it constructs a
+        // window only when a property it reads at manage recalculated the
+        // window's features, and afterwards when close, minimise, move or
+        // resize changes: a plain window has none on GNOME's own Xwayland
+        // (measured); a change of maximise alone writes none, a restriction
+        // of close does, and lifting it again writes the full list
         let mut bed = bed!(true, []);
         set_sync_scale(&mut bed, 1);
         sync_features(&mut bed, &["below", "workspace", "initial-state"]);
@@ -6037,16 +6081,24 @@ pub(super) mod tests {
         assert_eq!(allowed_action_atoms(&bed, w), Vec::<u32>::new(), "no hint");
         set_motif_functions(&bed, w, 1 | (1 << 4));
         bed.settle();
+        assert_eq!(
+            allowed_action_atoms(&bed, w),
+            Vec::<u32>::new(),
+            "maximise alone: still none"
+        );
+        set_motif_functions(&bed, w, 1 | (1 << 5));
+        bed.settle();
         let horz = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ");
+        let close = bed.atom(b"_NET_WM_ACTION_CLOSE");
         let restricted = allowed_action_atoms(&bed, w);
         assert!(
-            !restricted.is_empty() && !restricted.contains(&horz),
+            !restricted.is_empty() && !restricted.contains(&close) && restricted.contains(&horz),
             "{restricted:?}"
         );
         set_motif_functions(&bed, w, 1);
         bed.settle();
         assert!(
-            allowed_action_atoms(&bed, w).contains(&horz),
+            allowed_action_atoms(&bed, w).contains(&close),
             "the full list again"
         );
         // a client that set WM_NORMAL_HINTS (every Xt/GTK/Qt app) gets the
@@ -6062,6 +6114,194 @@ pub(super) mod tests {
         );
     }
 
+    /// `WM_NORMAL_HINTS` of a GTK 3 window that asks for no size (3.24, as
+    /// GNOME 50.1's own Xwayland read them in run_actions.sh's gtk3-empty and
+    /// gtk3-area probes): PMinSize, PBaseSize and PWinGravity, with a minimum
+    /// of 0x0, a base of 0x0 and NorthWest. After `meta_window_set_normal_hints`
+    /// they are mutter's defaults, so its initial load does not recalculate
+    /// the window and writes no hint (R: none; the bridge wrote one).
+    const GTK3_HINTS: [u32; 18] = [784, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    #[test]
+    fn a_window_whose_normal_hints_are_mutters_defaults_has_no_allowed_actions_hint() {
+        // v_allowedactions: mutter writes the hint while it constructs the
+        // window only when something recalculated the window's features, and
+        // the initial WM_NORMAL_HINTS do only when they differ from mutter's
+        // defaults (`hints_have_changed`); the bridge wrote it for any
+        // WM_NORMAL_HINTS, so it wrote one on a GTK 3 window where GNOME's
+        // own Xwayland wrote none
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let horz = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ");
+        let same_as_defaults = |flags: u32, min: [u32; 2], base: [u32; 2], gravity: u32| {
+            let mut v = vec![flags, 0, 0, 0, 0, min[0], min[1], 0, 0, 0, 0, 0, 0, 0, 0];
+            v.extend([base[0], base[1], gravity]);
+            v
+        };
+        // GTK 3's own hints, and a client that sets the defaults by hand:
+        // no hint
+        for (name, hints) in [
+            ("GTK 3's", GTK3_HINTS.to_vec()),
+            (
+                "a minimum of 1x1 and a base of 0x0",
+                same_as_defaults((1 << 4) | (1 << 8), [1, 1], [0, 0], 0),
+            ),
+            (
+                "a minimum of 0x0",
+                same_as_defaults(1 << 4, [0, 0], [0, 0], 0),
+            ),
+            (
+                "a base of 0x0 and NorthWest",
+                same_as_defaults((1 << 8) | (1 << 9), [0, 0], [0, 0], 1),
+            ),
+            (
+                "flags and nothing in them",
+                same_as_defaults(0, [0, 0], [0, 0], 0),
+            ),
+        ] {
+            assert_eq!(
+                allowed_after_map_with_hints(&mut bed, &hints),
+                Vec::<u32>::new(),
+                "{name}: no hint"
+            );
+        }
+        // hints that differ from the defaults recalculate the features: the
+        // hint is written with every action (the size is no limit), as for
+        // xlogo and a one-axis-fixed window (measured)
+        for (name, hints) in [
+            (
+                "a minimum of 200x100",
+                same_as_defaults(1 << 4, [200, 100], [0, 0], 0),
+            ),
+            ("PSize", same_as_defaults(1 << 3, [0, 0], [0, 0], 0)),
+            ("USPosition", same_as_defaults(1, [0, 0], [0, 0], 0)),
+            (
+                "StaticGravity",
+                same_as_defaults(1 << 9, [0, 0], [0, 0], 10),
+            ),
+        ] {
+            let written = allowed_after_map_with_hints(&mut bed, &hints);
+            assert!(
+                written.contains(&horz),
+                "{name}: written, with maximise: {written:?}"
+            );
+        }
+        // too short to be WM_SIZE_HINTS for mutter (15 values at least): it
+        // reads none, so it recalculates nothing
+        let short = vec![1 << 4, 0, 0, 0, 0, 200, 100, 0, 0];
+        assert_eq!(
+            allowed_after_map_with_hints(&mut bed, &short),
+            Vec::<u32>::new(),
+            "a short property is ignored"
+        );
+    }
+
+    #[test]
+    fn a_motif_or_state_property_at_the_map_writes_the_hint_with_every_action() {
+        // v_allowedactions: mutter's reloads of _MOTIF_WM_HINTS and
+        // _NET_WM_STATE recalculate the features whatever the properties say,
+        // so a window that has one when it is managed has the hint, with
+        // every action when they take none away
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let horz = bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ");
+        let motif = bed.atom(b"_MOTIF_WM_HINTS");
+        let a = unmapped_window(&bed, (20, 20, 220, 140));
+        // Motif hints that set no function
+        bed.client
+            .change_property32(PropMode::REPLACE, a, motif, motif, &[0, 0, 0, 0, 0])
+            .unwrap();
+        bed.client.map_window(a).unwrap();
+        // an ABOVE the client asked for before the map
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let b = bed.window((300, 20, 220, 140), false, &[above]);
+        bed.settle();
+        for (name, w) in [("a Motif property", a), ("a _NET_WM_STATE", b)] {
+            let written = allowed_action_atoms(&bed, w);
+            assert!(
+                written.contains(&horz),
+                "{name}: written, with maximise: {written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_change_of_maximise_alone_does_not_rewrite_the_hint_as_on_mutter() {
+        // v_allowedactions: after the window is constructed mutter writes the
+        // hint again only when close, minimise, move or resize changed
+        // (window.c:6057-6067); a change of maximise alone writes none, so a
+        // window with no hint stays without one, and a hint keeps naming
+        // maximise until another function changes (measured: run_actions.sh's
+        // late-motif-* probes). The header's buttons follow the features at
+        // once.
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let (horz, vert, close) = (
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_HORZ"),
+            bed.atom(b"_NET_WM_ACTION_MAXIMIZE_VERT"),
+            bed.atom(b"_NET_WM_ACTION_CLOSE"),
+        );
+        let (all, no_maximize, no_close, no_minimize) = (1, 1 << 4, 1 << 5, 1 << 3);
+        // a window with no hint: maximise alone writes none, close writes it
+        let plain = bed.window((20, 20, 220, 140), false, &[]);
+        bed.settle();
+        assert_eq!(allowed_action_atoms(&bed, plain), Vec::<u32>::new());
+        set_motif_functions(&bed, plain, all | no_maximize);
+        bed.settle();
+        assert!(
+            !bed.state.windows[&plain].decision.maximize,
+            "the button is gone"
+        );
+        assert_eq!(
+            allowed_action_atoms(&bed, plain),
+            Vec::<u32>::new(),
+            "maximise alone: still no hint"
+        );
+        set_motif_functions(&bed, plain, all | no_maximize | no_close);
+        bed.settle();
+        let written = allowed_action_atoms(&bed, plain);
+        assert!(
+            !written.contains(&close) && !written.contains(&horz) && !written.contains(&vert),
+            "close changed: written, with what the run found: {written:?}"
+        );
+        // lifting them takes the hint back to every action (written again)
+        set_motif_functions(&bed, plain, all);
+        bed.settle();
+        assert!(
+            allowed_action_atoms(&bed, plain).contains(&horz),
+            "the full list"
+        );
+        // a window whose fixed axis wrote the hint at manage: maximise
+        // alone leaves it naming maximise; minimise too rewrites it
+        let hinted = unmapped_window(&bed, (300, 20, 240, 120));
+        set_size_hints(&bed, hinted, (240, 120), (240, 720));
+        bed.client.map_window(hinted).unwrap();
+        bed.settle();
+        assert!(
+            allowed_action_atoms(&bed, hinted).contains(&horz),
+            "written at manage"
+        );
+        set_motif_functions(&bed, hinted, all | no_maximize);
+        bed.settle();
+        assert!(
+            !bed.state.windows[&hinted].decision.maximize,
+            "the button is gone"
+        );
+        let kept = allowed_action_atoms(&bed, hinted);
+        assert!(
+            kept.contains(&horz) && kept.contains(&vert),
+            "maximise alone: the hint is as it was: {kept:?}"
+        );
+        set_motif_functions(&bed, hinted, all | no_maximize | no_minimize);
+        bed.settle();
+        let rewritten = allowed_action_atoms(&bed, hinted);
+        assert!(
+            !rewritten.contains(&horz)
+                && !rewritten.contains(&bed.atom(b"_NET_WM_ACTION_MINIMIZE")),
+            "minimise changed: rewritten without both: {rewritten:?}"
+        );
+    }
+
     /// Sets `_NET_WM_WINDOW_TYPE` (before the map) to the atoms `names`.
     #[cfg(feature = "gnome")]
     fn set_window_type(bed: &Bed, w: Window, names: &[&[u8]]) {
@@ -6070,6 +6310,97 @@ pub(super) mod tests {
         bed.client
             .change_property32(PropMode::REPLACE, w, prop, AtomEnum::ATOM, &atoms)
             .unwrap();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_written_hint_leaves_out_below_and_change_desktop_while_the_extension_is_away() {
+        // what only the bridge decides (the window extension carries out
+        // BELOW and CHANGE_DESKTOP) changes the hint at no run of mutter's
+        // recalc_features: the actions mutter wrote last, less those two
+        // while the extension is away, and back with it
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["below", "workspace", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let w = unmapped_window(&bed, (20, 20, 240, 120));
+        set_size_hints(&bed, w, (240, 120), (240, 720));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let (below, desktop, resize) = (
+            bed.atom(b"_NET_WM_ACTION_BELOW"),
+            bed.atom(b"_NET_WM_ACTION_CHANGE_DESKTOP"),
+            bed.atom(b"_NET_WM_ACTION_RESIZE"),
+        );
+        let with = allowed_action_atoms(&bed, w);
+        assert!(with.contains(&below) && with.contains(&desktop), "{with:?}");
+        bed.state.sync_available(false);
+        bed.settle();
+        let away = allowed_action_atoms(&bed, w);
+        assert!(
+            !away.contains(&below) && !away.contains(&desktop) && away.contains(&resize),
+            "{away:?}"
+        );
+        bed.state.sync_available(true);
+        bed.settle();
+        assert_eq!(
+            allowed_action_atoms(&bed, w),
+            with,
+            "back with the extension"
+        );
+        // a window with no hint stays without one through it
+        let plain = bed.window((300, 20, 220, 140), false, &[]);
+        bed.settle();
+        bed.state.sync_available(false);
+        bed.settle();
+        bed.state.sync_available(true);
+        bed.settle();
+        assert_eq!(allowed_action_atoms(&bed, plain), Vec::<u32>::new());
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_splash_window_has_the_functions_of_a_toolbar_not_a_normal_window() {
+        // v_allowedactions: a SPLASH window (_NET_WM_WINDOW_TYPE_SPLASH, the
+        // atom mutter knows) has no frame in mutter, so recalc_features takes
+        // close, move and resize away, and its type takes minimise, maximise
+        // and fullscreen away: GNOME's own Xwayland wrote CHANGE_DESKTOP,
+        // ABOVE and BELOW for it, as for a TOOLBAR (run_actions.sh's
+        // splashscreen row; S4's row mapped a SPLASHSCREEN atom mutter does not
+        // know, a plain window). The requests those functions guard are refused.
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["below", "workspace", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let splash = unmapped_window(&bed, (20, 20, 300, 200));
+        set_window_type(&bed, splash, &[b"_NET_WM_WINDOW_TYPE_SPLASH"]);
+        bed.client.map_window(splash).unwrap();
+        let toolbar = unmapped_window(&bed, (400, 20, 300, 200));
+        set_window_type(&bed, toolbar, &[b"_NET_WM_WINDOW_TYPE_TOOLBAR"]);
+        bed.client.map_window(toolbar).unwrap();
+        bed.settle();
+        let allowed = allowed_action_atoms(&bed, splash);
+        assert_eq!(
+            allowed,
+            [
+                bed.atom(b"_NET_WM_ACTION_CHANGE_DESKTOP"),
+                bed.atom(b"_NET_WM_ACTION_ABOVE"),
+                bed.atom(b"_NET_WM_ACTION_BELOW"),
+            ],
+            "the splash"
+        );
+        assert_eq!(
+            allowed,
+            allowed_action_atoms(&bed, toolbar),
+            "as the toolbar"
+        );
+        let (vert, horz) = (
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+        );
+        bed.ask_state(splash, 1, vert, horz);
+        bed.settle();
+        assert!(!bed.state.windows[&splash].maximized, "not maximised");
     }
 
     #[cfg(feature = "gnome")]
