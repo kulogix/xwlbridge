@@ -310,7 +310,10 @@ impl State {
     /// `pending_entry_bound` after its show (a window that never draws). The
     /// write (the entry and its icon, each synced) is 2-3 ms, more on a slow
     /// disk; GNOME loads a new entry about 5 s after it appears, so the
-    /// first frame need not wait for it. The loop calls this first in its
+    /// first frame need not wait for it, and the reverse thread does not
+    /// either: what the live window gives is read here, the I/O is a job of
+    /// the writer thread (`entryio`), whose answer is worked at the top of a
+    /// later turn (`entry_writes_done`). The loop calls this first in its
     /// turn, after the previous turn's flush. The entry of a window that is
     /// gone (hidden or destroyed before its first frame) goes to another shown
     /// window of its app, which show() gave none (one pending entry per app),
@@ -334,7 +337,7 @@ impl State {
             if frames >= 1 || now.saturating_duration_since(shown_at) >= self.pending_entry_bound {
                 #[cfg(test)]
                 self.entry_written_at_frames.push(frames);
-                self.ensure_generated_desktop(w, &app_id, &class);
+                self.queue_generated_desktop(w, &app_id, &class);
             } else {
                 self.pending_entries.push((w, app_id, class, shown_at));
             }

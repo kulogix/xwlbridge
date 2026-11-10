@@ -2140,8 +2140,10 @@ impl Bed {
 
     /// One pass of the reverse thread's loop (`run`): the X events, the compositor's, and what they leave to do.
     pub(super) fn turn(&mut self) {
-        // (first, as the loop: the generated entries due)
-        self.state.pending_entries_due();
+        // (first, as the loop: the entries the writer finished, then the generated entries due; the disk is
+        // fast unless a test holds the writer: what is queued lands within the turn)
+        self.state.generated_entries_turn();
+        self.state.entry_writes_land_for_test();
         // (the core crossings' fixer as the loop runs it: off unless a test puts one on)
         self.state.crossing.refresh(&self.state.x);
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
@@ -2171,6 +2173,8 @@ impl Bed {
         self.state.crossing.flush(&self.state.x);
         self.state.x.flush().unwrap();
         self.wl.flush().unwrap();
+        // (the writes this turn's events queued: a property change's refresh)
+        self.state.entry_writes_land_for_test();
     }
 
     /// The X events the bridge has read, worked as `turn` works them, and nothing else (no Wayland dispatch, no
@@ -25269,6 +25273,303 @@ pub(super) mod tests {
             entry.contains(" run ") && entry.contains(&name),
             "the Exec line runs the client's argv0 {argv0}: {entry}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ---- v_entryio: the generated entry's file I/O is off the reverse thread ----
+
+    /// An unmatched app's window of the client, mapped and drawn once: its first frame, which makes its pending
+    /// entry due. The bed's writer thread is held first when `slow` (a slow disk).
+    fn eio_first_frame(bed: &mut Bed, class: &[u8]) -> Window {
+        let w = ff_classed(bed, class);
+        bed.client.map_window(w).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        redirect(bed, w);
+        ff_draw(bed, w);
+        bed.settle();
+        assert!(bed.state.windows[&w].frames >= 1, "the first frame");
+        w
+    }
+
+    /// v_entryio: the turn that finds an entry due prepares it and goes on; the write is the writer thread's.
+    /// With the writer held (a slow disk) the turns go by, the window has its first frame, and nothing is on disk
+    /// and nothing sent; when the disk answers, the loop's poll wakes, and the app id's resends are armed only when
+    /// the answer is worked, which is after the file landed (the desktop is told after the entry exists).
+    #[test]
+    fn the_entry_of_a_first_map_is_written_off_the_turn_and_the_desktop_is_told_after_it_lands() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "eio-slow");
+        bed.state.entry_io.hold();
+        let w = eio_first_frame(&mut bed, b"eioslow\0EioSlow\0");
+        let path = apps.join("xwlbridge-EioSlow.desktop");
+        for turn in 0..4 {
+            if turn > 0 {
+                bed.turn();
+            }
+            assert!(
+                bed.state.pending_entries.is_empty(),
+                "the entry is queued, not pending"
+            );
+            assert_eq!(
+                bed.state.entry_io.in_flight(),
+                1,
+                "turn {turn}: its write is in flight"
+            );
+            assert!(
+                !path.exists(),
+                "turn {turn}: the turn did not write the entry"
+            );
+            assert_eq!(bed.state.generated_writes, 0);
+            assert!(
+                bed.state.desktop_resends.is_empty(),
+                "turn {turn}: the desktop is not told before the file landed"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+
+        // the disk answers: the poll wakes (the writer's eventfd), the file is on disk, and the answer is
+        // still to be worked
+        bed.state.entry_io.release();
+        let mut p = libc::pollfd {
+            fd: bed.state.entry_io.fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert_eq!(
+            unsafe { libc::poll(&mut p, 1, 5000) },
+            1,
+            "the writer's wake"
+        );
+        assert!(path.exists(), "the file landed before the wake");
+        assert!(
+            bed.state.desktop_resends.is_empty(),
+            "nothing is sent until the reverse thread works the answer"
+        );
+        bed.state.generated_entries_turn();
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(entry.contains("StartupWMClass=EioSlow"), "{entry}");
+        assert!(crate::xvfb::identity::is_generated(&entry));
+        assert_eq!(bed.state.generated_writes, 1);
+        assert_eq!(bed.state.entry_io.in_flight(), 0);
+        assert_eq!(
+            bed.state.desktop_resends.len(),
+            3,
+            "the resends follow the file"
+        );
+        assert!(
+            bed.state
+                .desktop_resends
+                .iter()
+                .all(|(rw, id, _)| *rw == w && id == "EioSlow"),
+            "{:?}",
+            bed.state.desktop_resends
+        );
+        p.revents = 0;
+        assert_eq!(
+            unsafe { libc::poll(&mut p, 1, 0) },
+            0,
+            "the answer taken: the wake is lowered"
+        );
+        assert_eq!(
+            sent_app_ids(&bed, w),
+            ["EioSlow"],
+            "the app id went at the show, as before"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v_entryio: a write in flight is the app's entry for show()'s one-entry-per-app rule: the index does not
+    /// list the file yet, so a second window of the app shown meanwhile would otherwise queue a second write of
+    /// the same entry.
+    #[test]
+    fn a_window_of_the_app_shown_while_its_entry_is_being_written_adds_no_write() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "eio-twice");
+        bed.state.entry_io.hold();
+        let _first = eio_first_frame(&mut bed, b"eiotwice\0EioTwice\0");
+        assert_eq!(bed.state.entry_io.in_flight(), 1);
+        let second = ff_classed(&bed, b"eiotwice\0EioTwice\0");
+        bed.client.map_window(second).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(
+            bed.state.windows.contains_key(&second),
+            "the second window is shown"
+        );
+        assert!(
+            bed.state.pending_entries.is_empty(),
+            "no second pending entry while the first write is in flight: {:?}",
+            bed.state.pending_entries
+        );
+        redirect(&bed, second);
+        ff_draw(&bed, second);
+        bed.settle();
+        assert_eq!(bed.state.entry_io.in_flight(), 1, "still the one write");
+        bed.state.entry_io.release();
+        bed.settle();
+        assert!(apps.join("xwlbridge-EioTwice.desktop").exists());
+        assert_eq!(bed.state.generated_writes, 1);
+        assert_eq!(
+            bed.state.entry_written_at_frames.len(),
+            1,
+            "one write for the app: {:?}",
+            bed.state.entry_written_at_frames
+        );
+        assert_eq!(bed.state.desktop_resends.len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v_entryio: a `_NET_WM_ICON` that arrives while the entry is being written (a Chromium or Electron window
+    /// sets it right after its first frame) is not lost: the entry has no icon when it lands, and the picture is
+    /// read again then (the refresh that finds no entry yet would otherwise drop it).
+    #[test]
+    fn an_icon_set_while_the_entry_is_being_written_is_added_once_it_landed() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "eio-icon");
+        bed.state.entry_io.hold();
+        let w = eio_first_frame(&mut bed, b"eioicon\0EioIcon\0");
+        assert_eq!(bed.state.entry_io.in_flight(), 1);
+        early_icon(&bed, w, 0xffff_0000);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.entry_io.in_flight(),
+            1,
+            "the refresh waits for the entry: one write"
+        );
+        assert!(
+            bed.state.entry_refresh.contains_key("EioIcon"),
+            "and is remembered"
+        );
+        bed.state.entry_io.release();
+        bed.settle();
+        let path = apps.join("xwlbridge-EioIcon.desktop");
+        let entry = std::fs::read_to_string(&path).unwrap();
+        let png = entry_icon(&entry);
+        assert!(
+            png.is_file(),
+            "the icon the window set meanwhile: {}",
+            png.display()
+        );
+        assert!(bed.state.entry_refresh.is_empty());
+        assert_eq!(
+            bed.state.generated_writes, 2,
+            "created, then rewritten with the icon"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v_entryio: the other two callers of the writer. A shown window's `WM_CLASS` change to an app no entry
+    /// matches queues that app's entry (the write is not in the turn that saw the property), and a changed
+    /// `_NET_WM_ICON` of an app whose entry exists queues the rewrite; each lands when the disk answers.
+    #[test]
+    fn a_class_change_and_an_icon_change_queue_their_entry_writes() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "eio-callers");
+        std::fs::write(
+            apps.join("installed.desktop"),
+            "[Desktop Entry]\nType=Application\nName=X\n",
+        )
+        .unwrap();
+        bed.state.desktop_index = None;
+        bed.state.desktop_index_checked = None;
+        let w = ff_classed(&bed, b"installed\0Installed\0");
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        assert!(
+            bed.state.pending_entries.is_empty(),
+            "an installed app: no entry of ours"
+        );
+        // the class changes to an app no entry matches, with the writer held
+        bed.state.entry_io.hold();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"eioswitch\0EioSwitch\0",
+            )
+            .unwrap();
+        bed.settle();
+        let path = apps.join("xwlbridge-EioSwitch.desktop");
+        assert_eq!(
+            bed.state.entry_io.in_flight(),
+            1,
+            "the class change queued its entry"
+        );
+        assert!(!path.exists(), "and the turn did not write it");
+        assert!(bed.state.desktop_resends.is_empty());
+        bed.state.entry_io.release();
+        bed.settle();
+        let entry = std::fs::read_to_string(&path).expect("the entry landed");
+        assert!(!entry.contains("Icon="), "no icon yet: {entry}");
+        assert_eq!(bed.state.generated_writes, 1);
+        assert_eq!(bed.state.desktop_resends.len(), 3);
+        // the window sets an icon with the writer held again: the rewrite is queued, the file is as it was
+        bed.state.entry_io.hold();
+        early_icon(&bed, w, 0xff00_ff00);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.entry_io.in_flight(),
+            1,
+            "the icon change queued the rewrite"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            entry,
+            "the turn did not rewrite the entry"
+        );
+        bed.state.entry_io.release();
+        bed.settle();
+        let rewritten = std::fs::read_to_string(&path).unwrap();
+        assert!(entry_icon(&rewritten).is_file(), "{rewritten}");
+        assert_eq!(bed.state.generated_writes, 2);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v_entryio: the V36 early write keeps its inline write, and first lets a write in flight land: a window of
+    /// the app shown and drawn has its entry queued (the writer held), and a prepared window of the same app
+    /// reaches its early deadline. The early write sees the entry the queued job wrote, finds the contents the
+    /// same, and records no provisional entry for a file a shown window already uses; run ahead of the job it
+    /// would create the file itself and keep it as its own provisional entry.
+    #[test]
+    fn an_early_write_waits_for_the_write_in_flight_of_its_app() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "eio-early");
+        bed.state.entry_io.hold();
+        let _shown = eio_first_frame(&mut bed, b"eioearly\0EioEarly\0");
+        assert_eq!(bed.state.entry_io.in_flight(), 1);
+        let prepared = unmapped(&bed, b"eioearly\0EioEarly\0", true);
+        bed.settle();
+        assert!(bed.state.early_windows.contains_key(&prepared));
+        // the disk answers 150 ms from now, while the early write is waiting for it
+        let release = bed.state.entry_io.releaser();
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            release();
+        });
+        expire_early(&mut bed);
+        t.join().unwrap();
+        let path = apps.join("xwlbridge-EioEarly.desktop");
+        assert!(path.exists());
+        assert_eq!(bed.state.entry_io.in_flight(), 0);
+        assert!(
+            bed.state.provisional.lock().unwrap().entries.is_empty(),
+            "the early write came after the queued one, which made the file: {:?}",
+            bed.state.provisional.lock().unwrap().entries
+        );
+        assert_eq!(bed.state.generated_writes, 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

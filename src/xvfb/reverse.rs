@@ -134,6 +134,8 @@ mod framesync;
 mod cursorimg;
 // a generated .desktop entry written before its window maps (V36),
 mod early;
+// the file I/O of the generated entries, on a writer thread (v_entryio),
+mod entryio;
 // what clients ask of the window manager (RECORD's facts),
 mod facts;
 // an X client's confining pointer grab on the desktop's pointer,
@@ -3866,6 +3868,14 @@ struct State {
     /// How long a pending entry waits for its window's first frame (a test
     /// may change it).
     pending_entry_bound: Duration,
+    /// The thread that writes the generated entries and their icons
+    /// (`entryio`): a pending entry's write is its job, and its effects
+    /// follow the file (`entry_landed`).
+    entry_io: entryio::Writer,
+    /// The apps whose `_NET_WM_ICON` changed while their entry was being
+    /// written, with the window it changed on: refreshed once the entry
+    /// landed (`refresh_generated_icon`).
+    entry_refresh: HashMap<String, Window>,
     /// The windows whose initial commit show() queued and that are not
     /// flushed yet (`flush_initial_commits`).
     initial_commits_queued: Vec<Window>,
@@ -4610,6 +4620,8 @@ fn new_state(
         desktop_resends: Vec::new(),
         pending_entries: Vec::new(),
         pending_entry_bound: early::PENDING_ENTRY_BOUND,
+        entry_io: entryio::Writer::new(),
+        entry_refresh: HashMap::new(),
         initial_commits_queued: Vec::new(),
         chrome_due: Vec::new(),
         blank_buffer: None,
@@ -5054,10 +5066,12 @@ fn run(
     state.facts_subscribed = true;
     let mut facts_due = true;
     loop {
-        // the generated entries due: first, so every commit made so far went
-        // out with the previous turn's flush (a first commit made from a
-        // DamageNotify in the X events below must not wait for the write)
-        state.pending_entries_due();
+        // the entries the writer thread finished (the index and the app id's
+        // resends follow the file), then the generated entries due: first, so
+        // every commit made so far went out with the previous turn's flush (a
+        // first commit made from a DamageNotify in the X events below must
+        // not wait for the write)
+        state.generated_entries_turn();
         // the core pointer's sprite as the agent last saw it
         state.crossing.refresh(&state.x);
         // (with their full sequence numbers: the window sync tells our own
@@ -5156,6 +5170,12 @@ fn run(
             // (its events are read at the top of the loop)
             libc::pollfd {
                 fd: state.core_route.fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            // (the writer thread's answers are worked at the top of the loop)
+            libc::pollfd {
+                fd: state.entry_io.fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -6442,18 +6462,21 @@ impl State {
             send_app_id(&toplevel, &app_id);
             // An app no entry matches gets its generated entry once the
             // window's first frame is committed (`pending_entries_due`: the
-            // write and its fsyncs are off the path to that frame). A matched
+            // write and its fsyncs are off the path to that frame, and off the
+            // reverse thread: `entryio`). A matched
             // generated entry is left alone (an earlier run's, or one apps of
             // one class share: a rewrite would make the shell's app stale and
             // swap its shown windows), except this client's own early entry,
             // refreshed for what changed since (rewritten only if it differs).
             // One write per app: a window of an app whose entry is still to be
-            // written (another of its windows shown less than the bound ago)
-            // adds none, as it matched the entry written at that show before
-            // the write waited for the first frame (two clients of one class
-            // would rewrite it: the stale app above).
+            // written (another of its windows shown less than the bound ago,
+            // or its write still in flight on the writer thread) adds none, as
+            // it matched the entry written at that show before the write
+            // waited for the first frame (two clients of one class would
+            // rewrite it: the stale app above).
             if (!matched || self.own_provisional(&app_id, self.client_of(w)))
                 && !self.pending_entries.iter().any(|(_, a, ..)| *a == app_id)
+                && !self.entry_io.busy_with(&app_id)
             {
                 self.pending_entries
                     .push((w, app_id.clone(), class.clone(), Instant::now()));
@@ -10061,55 +10084,39 @@ impl State {
         identity::pick_net_wm_icon(&icons).cloned()
     }
 
-    /// The entry's icon PNG for the window's current `_NET_WM_ICON`, writing
-    /// it when needed. An icon is read at most once a minute per entry; a
-    /// changed picture is a new file and the old one goes.
-    fn generated_icon(&mut self, w: Window, name: &str) -> Option<PathBuf> {
+    /// What the entry's icon is to be for the window's current `_NET_WM_ICON`:
+    /// the file it has (an icon is read at most once a minute per entry), or a
+    /// PNG for the writer to write (a changed picture is a new file and the old
+    /// one goes: `entryio::Job::run`). The window's property is read here, the
+    /// file is written there.
+    fn generated_icon_plan(&mut self, w: Window, name: &str) -> entryio::IconPlan {
         let now = Instant::now();
         if let Some(state) = self.desktop_icons.get(name)
             && state.hash.is_some()
             && now.saturating_duration_since(state.checked) < GENERATED_ICON_RECHECK
         {
-            return state.path.clone();
+            return entryio::IconPlan::Keep(state.path.clone());
         }
-        let Some(data_home) = self.generated_data_home() else {
-            return self.desktop_icons.get(name).and_then(|s| s.path.clone());
-        };
         let old = self.desktop_icons.get(name).and_then(|s| s.path.clone());
-        let (hash, path) = match self.window_icon(w) {
-            Some(icon) => {
-                let hash = icon.hash();
-                if let Some(state) = self.desktop_icons.get(name)
-                    && state.hash == Some(hash)
-                {
-                    let path = state.path.clone();
-                    self.desktop_icons.get_mut(name).unwrap().checked = now;
-                    return path;
-                }
-                match identity::write_icon(&data_home, name, &icon) {
-                    Ok(path) => (Some(hash), Some(path)),
-                    Err(e) => {
-                        crate::warning!("-showwindows: can't write the icon for {name}: {e}");
-                        return old;
-                    }
-                }
-            }
-            None => (None, None),
+        let Some(data_home) = self.generated_data_home() else {
+            return entryio::IconPlan::Keep(old);
         };
-        let previous = self.desktop_icons.insert(
-            name.to_owned(),
-            DesktopIcon {
-                hash,
-                path: path.clone(),
-                checked: now,
-            },
-        );
-        if let Some(previous) = previous.and_then(|s| s.path)
-            && Some(&previous) != path.as_ref()
+        let icon = self.window_icon(w).map(|icon| {
+            let hash = icon.hash();
+            (icon, hash)
+        });
+        if let Some((_, hash)) = &icon
+            && let Some(state) = self.desktop_icons.get_mut(name)
+            && state.hash == Some(*hash)
         {
-            identity::remove_icon(&previous);
+            state.checked = now;
+            return entryio::IconPlan::Keep(state.path.clone());
         }
-        path
+        entryio::IconPlan::Write(entryio::IconWrite {
+            data_home,
+            icon,
+            old,
+        })
     }
 
     /// `_NET_WM_ICON` changed on `w`: refresh the generated entry of the app
@@ -10130,6 +10137,12 @@ impl State {
         let Some(path) = identity::generated_path(&dir, &app_id) else {
             return;
         };
+        // its entry is being written: the picture is read again once it has
+        // landed (`entry_writes_done`), not lost
+        if self.entry_io.busy_with(&app_id) {
+            self.entry_refresh.insert(app_id, w);
+            return;
+        }
         // only an app the bridge already wrote an entry for: an installed
         // entry's app needs no generated icon
         let generated = std::fs::read(&path)
@@ -10137,7 +10150,7 @@ impl State {
         if !generated {
             return;
         }
-        self.ensure_generated_desktop(w, &app_id, &class);
+        self.queue_generated_desktop(w, &app_id, &class);
     }
 
     /// The first `/proc/<pid>/cmdline` field of `w`'s X client, through
@@ -10153,20 +10166,12 @@ impl State {
         (!first.is_empty()).then(|| String::from_utf8_lossy(first).into_owned())
     }
 
-    /// Writes (or refreshes) the hidden `.desktop` entry that makes an X app
-    /// no installed entry matches its own app in GNOME Shell. A file without
-    /// the generated marker is never changed; after a write the index is
-    /// rebuilt and the app id is sent again after 1 s and 3 s, when the shell
-    /// has rescanned its application directories. Without the window
-    /// extension's `apps-changed` feature it is sent once more after 8 s
-    /// (the measured ~5 s reload plus margin). Returns what was done to the
-    /// file (none when nothing was tried).
-    fn ensure_generated_desktop(
-        &mut self,
-        w: Window,
-        app_id: &str,
-        class: &str,
-    ) -> Option<GeneratedWrite> {
+    /// What writing (or refreshing) the hidden `.desktop` entry of `app_id`
+    /// takes from the live window `w`: the entry's path and its text's parts,
+    /// the app's argv0 (X-Resource) and its icon (`generated_icon_plan`).
+    /// None when nothing is to be tried (no entries for this bridge or
+    /// screen, no app id, no data directory).
+    fn generated_job(&mut self, w: Window, app_id: &str, class: &str) -> Option<entryio::Job> {
         if !self.desktop_files || self.screen_mode() || w == self.root || app_id.is_empty() {
             return None;
         }
@@ -10184,16 +10189,74 @@ impl State {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| "xwlbridge".to_owned());
         let argv0 = self.client_argv0(w);
-        let shown_name = if class.is_empty() { app_id } else { class };
-        let icon = self.generated_icon(w, &name);
-        let contents = identity::generated_entry(
-            app_id,
+        let shown_name = if class.is_empty() { app_id } else { class }.to_owned();
+        let icon = self.generated_icon_plan(w, &name);
+        Some(entryio::Job {
+            window: w,
+            app_id: app_id.to_owned(),
+            name,
+            path,
             shown_name,
-            &exec_bin,
-            argv0.as_deref(),
-            icon.as_deref(),
-        );
-        let outcome = identity::write_generated(&path, &contents);
+            exec_bin,
+            argv0,
+            icon,
+        })
+    }
+
+    /// Writes (or refreshes) the hidden `.desktop` entry that makes an X app
+    /// no installed entry matches its own app in GNOME Shell: the job goes to
+    /// the writer thread (`entryio`), which writes the icon and the entry
+    /// while the reverse thread goes on; what follows the file is done when
+    /// its answer is worked (`entry_landed`). A file without the generated
+    /// marker is never changed.
+    fn queue_generated_desktop(&mut self, w: Window, app_id: &str, class: &str) {
+        if let Some(job) = self.generated_job(w, app_id, class) {
+            self.entry_io.submit(job);
+        }
+    }
+
+    /// [`State::queue_generated_desktop`] for a caller that needs what was
+    /// done to the file at once (the V36 early write, whose provisional entry
+    /// records it): the write is inline, after the writes in flight landed
+    /// (the same file, in order). Returns what was done to the file (none when
+    /// nothing was tried).
+    fn ensure_generated_desktop(
+        &mut self,
+        w: Window,
+        app_id: &str,
+        class: &str,
+    ) -> Option<GeneratedWrite> {
+        let job = self.generated_job(w, app_id, class)?;
+        self.entry_writes_settle();
+        self.entry_landed(job.run())
+    }
+
+    /// What follows a generated entry's write, when the file is on disk: the
+    /// icon's state, and after a write the index is rebuilt and the app id is
+    /// sent again after 1 s and 3 s, when the shell has rescanned its
+    /// application directories. Without the window extension's `apps-changed`
+    /// feature it is sent once more after 8 s (the measured ~5 s reload plus
+    /// margin). Returns what was done to the file.
+    fn entry_landed(&mut self, done: entryio::Done) -> Option<GeneratedWrite> {
+        let entryio::Done {
+            window: w,
+            app_id,
+            name,
+            path,
+            contents,
+            outcome,
+            icon,
+        } = done;
+        if let Some(icon) = icon {
+            self.desktop_icons.insert(
+                name,
+                DesktopIcon {
+                    hash: icon.hash,
+                    path: icon.path,
+                    checked: Instant::now(),
+                },
+            );
+        }
         match &outcome {
             Ok(identity::WriteOutcome::Created | identity::WriteOutcome::Rewritten) => {
                 self.generated_writes += 1;
@@ -10206,12 +10269,12 @@ impl State {
                 self.desktop_index_checked = None;
                 let now = Instant::now();
                 self.desktop_resends
-                    .push((w, app_id.to_owned(), now + Duration::from_secs(1)));
+                    .push((w, app_id.clone(), now + Duration::from_secs(1)));
                 self.desktop_resends
-                    .push((w, app_id.to_owned(), now + Duration::from_secs(3)));
+                    .push((w, app_id.clone(), now + Duration::from_secs(3)));
                 if !self.sync.as_ref().is_some_and(|s| s.has("apps-changed")) {
                     self.desktop_resends
-                        .push((w, app_id.to_owned(), now + Duration::from_secs(8)));
+                        .push((w, app_id.clone(), now + Duration::from_secs(8)));
                 }
             }
             Ok(identity::WriteOutcome::Unchanged) => {}

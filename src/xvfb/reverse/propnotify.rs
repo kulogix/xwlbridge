@@ -127,7 +127,7 @@ impl State {
                         s.app_id = app_id.clone();
                     }
                     if !matched {
-                        self.ensure_generated_desktop(e.window, &app_id, &class);
+                        self.queue_generated_desktop(e.window, &app_id, &class);
                     }
                     // a shown window has the app id: an early entry is in use
                     self.confirm_provisional(&app_id);
