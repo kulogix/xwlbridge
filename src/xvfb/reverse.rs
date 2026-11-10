@@ -1208,6 +1208,7 @@ fn size_limits(v: &[u32]) -> ((i32, i32), (i32, i32)) {
 
 /// WM_SIZE_HINTS flags (ICCCM 4.1.2).
 const P_MIN_SIZE: u32 = 1 << 4;
+const P_MAX_SIZE: u32 = 1 << 5;
 const P_RESIZE_INC: u32 = 1 << 6;
 const P_ASPECT: u32 = 1 << 7;
 const P_BASE_SIZE: u32 = 1 << 8;
@@ -1266,6 +1267,51 @@ fn snap_resize(v: &[u32], w: i32, h: i32) -> (i32, i32) {
         h = step(h, base_h, inc_h);
     }
     (w.max(1), h.max(1))
+}
+
+/// The X content height (border excluded, X pixels) a window whose title
+/// bar changed gets for a wanted height `h`, as mutter constrains the client
+/// size under its frame (constraints.c, in its order): snapped down to
+/// `base + n * increment` (raised by whole increments when that falls below
+/// the minimum), then clamped to the minimum and maximum height. A window
+/// maximised vertically (`vertical`: tiled side by side, VERT, maximised)
+/// gets neither the increments (`constrain_size_increments` returns for a
+/// maximised or side-by-side tiled window and zeroes `extra_height` for a
+/// vertically maximised one, constraints.c:1507-1526) nor the maximum
+/// (`max_size.height = MAX (max, current)`, constraints.c:1600-1604); its
+/// minimum still applies. WM_NORMAL_HINTS defaults as mutter reads them:
+/// the base is PBaseSize's, else PMinSize's, else 0; the minimum
+/// PMinSize's, else the base, at least 1; no maximum without PMaxSize.
+fn constrain_height(v: &[u32], h: i32, vertical: bool) -> i32 {
+    let flags = v.first().copied().unwrap_or(0);
+    let min_h = (flags & P_MIN_SIZE != 0 && v.len() >= 7).then(|| hint(v, 6));
+    let base_h = if flags & P_BASE_SIZE != 0 && v.len() >= 17 {
+        hint(v, 16)
+    } else {
+        min_h.unwrap_or(0)
+    };
+    let min_h = min_h.unwrap_or(base_h).max(1);
+    let max_h = (flags & P_MAX_SIZE != 0 && v.len() >= 9)
+        .then(|| hint(v, 8))
+        .filter(|m| *m > 0)
+        .unwrap_or(i32::MAX)
+        .max(min_h);
+    let inc = if flags & P_RESIZE_INC != 0 && v.len() >= 11 {
+        hint(v, 10).max(1)
+    } else {
+        1
+    };
+    if vertical {
+        return h.max(min_h).max(1);
+    }
+    let mut h = h;
+    if inc > 1 {
+        h -= (h - base_h) % inc;
+        if h < min_h {
+            h += ((min_h - h) / inc + 1) * inc;
+        }
+    }
+    h.clamp(min_h, max_h).max(1)
 }
 
 /// What an xdg_toplevel configure says about the window's state.
@@ -2805,6 +2851,16 @@ struct Shown {
     present: Option<Present>,
     /// The frame around the content (`NONE` = as 0.2.0).
     frame: decor::FrameGeom,
+    /// The window geometry size (logical) a title bar height change
+    /// re-derives the content from (`reheader`): the last size that came
+    /// from the desktop or from the client's own resize, never one a
+    /// reheader made (`reheaded`), so a font change and its undo give the
+    /// window its size back (GNOME's own Xwayland remembers it the same
+    /// way). None until the first reheader.
+    frame_target: Option<(i32, i32)>,
+    /// The window geometry size the last reheader gave the window: a
+    /// committed geometry of this size is the reheader's, not a new target.
+    reheaded: Option<(i32, i32)>,
     /// What the frame may do (the section 5.1 decision), for the header and
     /// `_NET_FRAME_EXTENTS`.
     decision: decor::Decision,
@@ -4214,14 +4270,26 @@ struct State {
     button_layout: decor::Layout,
     /// Dark colour scheme (GNOME's live color-scheme).
     dark: bool,
+    /// The session's gtk-theme is Yaru (`decor::yaru_theme`): the frame's
+    /// Yaru palette, else the upstream one (GNOME's live gtk-theme).
+    yaru: bool,
     /// `-windowbuttons`: overrides GNOME's button-layout.
     windowbuttons: Option<String>,
     /// The titlebar click actions in force (GNOME's settings).
     double_action: decor::TitlebarAction,
     middle_action: decor::TitlebarAction,
     right_action: decor::TitlebarAction,
-    /// `titlebar-font` when it overrides the system font.
-    title_font: Option<String>,
+    /// The title's font description: GNOME's system font (`font-name`),
+    /// drawn at weight 700 (GNOME's own X11 frame ignores `titlebar-font`).
+    title_desc: String,
+    /// GNOME's `text-scaling-factor`: the title is laid out at 96 x this dpi.
+    text_scale: f64,
+    /// The title bar height of an empty title (`header_height_for("")`, what
+    /// `show` decides a new frame with) and the font settings it was measured
+    /// under (font-name, text-scaling-factor): measured again in
+    /// `apply_settings` when either changes, so a map lays out no title line
+    /// for its frame decision (`blank_header_height`).
+    blank_header: Option<(String, f64, i32)>,
     /// GNOME's accent colour name (doctor/table; Adwaita headerbars do not
     /// paint it).
     accent: String,
@@ -4763,11 +4831,16 @@ fn new_state(
         decor_error: None,
         button_layout: decor::Layout::parse("appmenu:minimize,maximize,close"),
         dark: std::env::var_os("XWLBRIDGE_DECOR_DARK").is_some_and(|v| !v.is_empty()),
+        yaru: decor::yaru_theme(decor::default_gtk_theme(
+            std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+        )),
         windowbuttons,
         double_action: decor::TitlebarAction::ToggleMaximize,
         middle_action: decor::TitlebarAction::Lower,
         right_action: decor::TitlebarAction::Menu,
-        title_font: None,
+        title_desc: decor::DEFAULT_FONT.into(),
+        text_scale: 1.0,
+        blank_header: None,
         accent: "blue".into(),
         settings_origin: None,
         #[cfg(feature = "gnome")]
@@ -4998,7 +5071,7 @@ fn run(
                 "-showwindows: the compositor has no wl_subcompositor: no decorations (frames need their own header surface)"
             );
         } else {
-            match decor::Painter::load(state.dark) {
+            match decor::Painter::load(state.yaru, state.dark) {
                 Ok(p) => {
                     let (cairo, pango) = p.versions();
                     crate::log!(
@@ -5009,6 +5082,8 @@ fn run(
                         state.button_layout.right
                     );
                     state.decor = Some(p);
+                    // (the empty title's height, off any map's path)
+                    state.blank_header_height();
                 }
                 Err(e) => {
                     crate::warning!(
@@ -5323,7 +5398,8 @@ impl State {
         let kind = self.window_type(w);
         let motif = self.motif_hints(w);
         let gtk = self.gtk_frame_extents(w);
-        decor::decide(Some(kind.as_str()), &motif, gtk, no_input)
+        let hints = self.normal_hints(w);
+        decor::decide(Some(kind.as_str()), &motif, gtk, no_input, &hints)
     }
 
     /// The work area in X pixels, or the X screen while the desktop's layout
@@ -5418,8 +5494,9 @@ impl State {
         let gtk = self.gtk_frame_extents(w);
         let no_input = self.takes_no_input(w);
         let features = self.features_for(w, kind, skip_taskbar, fullscreen);
+        let hints = self.normal_hints(w);
         let decision =
-            decor::decide(Some(type_name(kind)), &motif, gtk, no_input).actions(&features);
+            decor::decide(Some(type_name(kind)), &motif, gtk, no_input, &hints).actions(&features);
         let layout = self.button_layout.clone();
         let mut changed = false;
         if let Some(s) = self.windows.get_mut(&w) {
@@ -5428,9 +5505,12 @@ impl State {
                 changed = true;
             }
             if let Some(c) = s.chrome.as_mut() {
-                let allowed = layout.allowed(&s.decision);
-                if c.state.layout != allowed {
-                    c.state.layout = allowed;
+                // the controls GNOME's own X11 frame draws (its frames
+                // client's rule, re-run on every _MOTIF_WM_HINTS and
+                // WM_NORMAL_HINTS change)
+                let shown = layout.shown(&s.decision);
+                if c.state.layout != shown {
+                    c.state.layout = shown;
                     c.drop_buffers();
                     c.dirty = true;
                     c.shadow_dirty = true;
@@ -5518,61 +5598,72 @@ impl State {
         }
     }
 
-    /// Publishes `_NET_FRAME_EXTENTS` on a framed client (and removes it when
-    /// the window is maximised/fullscreen or not framed), as mutter does.
+    /// Publishes `_NET_FRAME_EXTENTS` on a framed client as mutter does: its
+    /// title bar on top (X pixels), maximised too (mutter keeps an X11
+    /// window's title bar there), and 0,0,0,0 *written* while it is
+    /// fullscreen (meta-frame.c / window-x11.c write the property whenever
+    /// the borders change, never delete it).  mutter writes it only for
+    /// windows with a frame (window-x11.c:1355-1375): an unframed window
+    /// keeps whatever it was told (a pre-map request's answer).
     fn publish_frame_extents(&self, w: Window) {
         let Some(s) = self.windows.get(&w) else {
             return;
         };
-        if s.frame.is_framed() && !s.maximized && !s.fullscreen {
+        let extents = if s.chrome.is_some() && s.fullscreen {
+            [0, 0, 0, 0]
+        } else if s.frame.is_framed() {
             // EWMH frame extents are X pixels (the client's coordinate space)
-            let extents = [0, 0, self.frame_x(s.frame).header as u32, 0];
-            let _ = self.x.change_property32(
-                PropMode::REPLACE,
-                w,
-                self.atoms.net_frame_extents,
-                x11rb::protocol::xproto::AtomEnum::CARDINAL,
-                &extents,
-            );
+            [0, 0, self.frame_x(s.frame).header as u32, 0]
         } else {
-            let _ = self.x.delete_property(w, self.atoms.net_frame_extents);
-        }
+            return;
+        };
+        let _ = self.x.change_property32(
+            PropMode::REPLACE,
+            w,
+            self.atoms.net_frame_extents,
+            x11rb::protocol::xproto::AtomEnum::CARDINAL,
+            &extents,
+        );
     }
 
-    /// Answers `_NET_REQUEST_FRAME_EXTENTS` for `w` before it maps: Java, Qt
-    /// and GTK read the extents to size their own saved geometry.
+    /// Answers `_NET_REQUEST_FRAME_EXTENTS` for `w` before it maps (Java, Qt
+    /// and GTK read the extents to size their own saved geometry) as mutter
+    /// 50.1 does: 0,0,0,0 for any window, framed or not
+    /// (x11/events.c:991-1006, measured on GNOME 50.1's own Xwayland); the
+    /// real extents are written once the window is framed
+    /// (`publish_frame_extents`).
     fn answer_frame_extents(&self, w: Window) {
         if !self.decorations || self.subcompositor.is_none() {
             return;
         }
-        let decision = self.frame_decision(w, self.takes_no_input(w));
-        if decision.framed {
-            let h = self.frame_x(decor::FrameGeom::ADWAITA).header as u32;
-            let _ = self.x.change_property32(
-                PropMode::REPLACE,
-                w,
-                self.atoms.net_frame_extents,
-                x11rb::protocol::xproto::AtomEnum::CARDINAL,
-                &[0, 0, h, 0],
-            );
-            crate::vlog!(
-                "-showwindows: {w:#x} asked for its frame extents before mapping: 0,0,{h},0"
-            );
-        }
+        let _ = self.x.change_property32(
+            PropMode::REPLACE,
+            w,
+            self.atoms.net_frame_extents,
+            x11rb::protocol::xproto::AtomEnum::CARDINAL,
+            &[0, 0, 0, 0],
+        );
+        crate::vlog!("-showwindows: {w:#x} asked for its frame extents before mapping: 0,0,0,0");
     }
 
-    /// The Adwaita metrics in force (the painter's, or the design's before
+    /// The frame's metrics in force (the painter's, or the theme's before
     /// cairo/pango loaded).
     fn decor_metrics(&self) -> decor::Metrics {
-        self.decor
-            .as_ref()
-            .map_or_else(|| decor::Metrics::adwaita(50, self.dark), |p| p.metrics())
+        self.decor.as_ref().map_or_else(
+            || decor::Metrics::theme(self.yaru, self.dark),
+            |p| p.metrics(),
+        )
     }
 
     /// Applies a GNOME settings snapshot: layout, actions, font, scheme and
     /// accent, then repaints the headers once (not per client frame).
     fn apply_settings(&mut self, s: &decor_settings::Settings) {
         self.dark = s.dark;
+        self.yaru = decor::yaru_theme(&s.gtk_theme);
+        let (yaru, dark) = (self.yaru, self.dark);
+        if let Some(p) = self.decor.as_mut() {
+            p.set_theme(yaru, dark);
+        }
         self.button_layout = self.windowbuttons.as_deref().map_or_else(
             || decor::Layout::parse(&s.button_layout),
             decor::Layout::parse,
@@ -5580,20 +5671,25 @@ impl State {
         self.double_action = s.double_click;
         self.middle_action = s.middle_click;
         self.right_action = s.right_click;
-        let font_before = self.title_font.clone();
-        self.title_font = s.title_font();
+        let font_before = (self.title_desc.clone(), self.text_scale);
+        self.title_desc = s.font_name.clone();
+        self.text_scale = s.text_scale;
+        let font_changed = font_before != (self.title_desc.clone(), self.text_scale);
         self.accent = s.accent.clone();
         // the first header painted with a new title font loads its face:
         // done now, off any map's path (v_firstframe A4b)
-        if self.title_font != font_before
-            && let Some(p) = self.decor.as_ref()
-        {
-            p.warm(self.title_font.as_deref());
+        if font_changed && let Some(p) = self.decor.as_ref() {
+            p.warm(Some(&self.title_desc), self.text_scale);
+        }
+        // and the empty title's height a new frame is decided with
+        if font_changed {
+            self.blank_header = None;
+            self.blank_header_height();
         }
         if self.settings_origin != Some(s.origin) {
             self.settings_origin = Some(s.origin);
             crate::log!(
-                "-showwindows: decorations follow GNOME's settings ({}): button-layout {:?}/{:?}{}, actions {}/{}/{}, font {}, color-scheme {}, accent {}",
+                "-showwindows: decorations follow GNOME's settings ({}): button-layout {:?}/{:?}{}, actions {}/{}/{}, font {}, text-scaling-factor {}, gtk-theme {} ({} palette), color-scheme {}, accent {}",
                 s.origin,
                 self.button_layout.left,
                 self.button_layout.right,
@@ -5605,32 +5701,91 @@ impl State {
                 self.double_action.as_str(),
                 self.middle_action.as_str(),
                 self.right_action.as_str(),
-                self.title_font.as_deref().unwrap_or("system"),
+                self.title_desc,
+                self.text_scale,
+                s.gtk_theme,
+                if self.yaru { "Yaru" } else { "Adwaita" },
                 if self.dark { "prefer-dark" } else { "default" },
                 self.accent,
             );
         }
         crate::vlog!(
-            "-showwindows: decor settings applied: dark {}, layout {:?}/{:?}, font {:?}",
+            "-showwindows: decor settings applied: dark {}, yaru {}, layout {:?}/{:?}, font {:?} x {}",
             self.dark,
+            self.yaru,
             self.button_layout.left,
             self.button_layout.right,
-            self.title_font
+            self.title_desc,
+            self.text_scale
         );
         let layout = self.button_layout.clone();
-        let font = self.title_font.clone();
-        let dark = self.dark;
+        let font = Some(self.title_desc.clone());
+        let text_scale = self.text_scale;
         for (_, sh) in self.windows.iter_mut() {
             if let Some(c) = sh.chrome.as_mut() {
-                let allowed = layout.allowed(&sh.decision);
-                if c.state.layout != allowed || c.state.font != font || c.state.dark != dark {
-                    c.state.layout = allowed;
+                let shown = layout.shown(&sh.decision);
+                if c.state.layout != shown
+                    || c.state.font != font
+                    || c.state.text_scale != text_scale
+                    || c.state.dark != dark
+                    || c.state.yaru != yaru
+                {
+                    c.state.layout = shown;
                     c.state.font = font.clone();
+                    c.state.text_scale = text_scale;
                     c.state.dark = dark;
+                    c.state.yaru = yaru;
                     c.drop_buffers();
                     c.dirty = true;
                     c.shadow_dirty = true;
                 }
+            }
+        }
+        // the title line's height follows the font: every framed window's
+        // header takes its new height (`reheader`), as GNOME's own X11
+        // frames follow font-name and text-scaling-factor live
+        if font_changed {
+            let framed: Vec<Window> = self
+                .windows
+                .iter()
+                .filter(|(_, s)| s.chrome.is_some())
+                .map(|(w, _)| *w)
+                .collect();
+            for w in framed {
+                self.reheader(w);
+            }
+        }
+    }
+
+    /// The title bar's height (logical px) for a window titled `title` under
+    /// the font settings in force: GNOME's own X11 frame's
+    /// `max(37, max(30, L) + 7)` for the title line L (`Painter::title_line`);
+    /// [`decor::HEADER_HEIGHT`] without cairo/pango.
+    fn header_height_for(&self, title: &str) -> i32 {
+        self.decor.as_ref().map_or(decor::HEADER_HEIGHT, |p| {
+            decor::header_height(p.title_line(&self.title_desc, 96.0 * self.text_scale, title))
+        })
+    }
+
+    /// [`header_height_for`](Self::header_height_for) of an empty title, the
+    /// height `show` decides a new frame with: measured once per font
+    /// settings (`blank_header`; `apply_settings` measures it when they
+    /// change), so the map path lays out no title line for it.
+    fn blank_header_height(&mut self) -> i32 {
+        match &self.blank_header {
+            Some((desc, scale, h))
+                if *desc == self.title_desc
+                    && *scale == self.text_scale
+                    && self.decor.is_some() =>
+            {
+                *h
+            }
+            _ => {
+                let h = self.header_height_for("");
+                if self.decor.is_some() {
+                    self.blank_header = Some((self.title_desc.clone(), self.text_scale, h));
+                }
+                h
             }
         }
     }
@@ -5739,7 +5894,13 @@ impl State {
             return None;
         }
         let layout = s.chrome.as_ref().map(|c| &c.state.layout)?;
-        decor::hit_button(&self.decor_metrics(), f64::from(content.0), layout, hp)
+        decor::hit_button(
+            &self.decor_metrics(),
+            f64::from(content.0),
+            s.frame.header,
+            layout,
+            hp,
+        )
     }
 
     /// The header action of a press at content-local `p`: true when the
@@ -5764,33 +5925,37 @@ impl State {
             if button != 1 {
                 return true;
             }
+            // A drawn control does what mutter lets it do: mutter refuses a
+            // minimise without the window's minimise function
+            // (core/window.c:2737) and a maximise without its maximise
+            // function (x11/window-x11.c:3341); an unmaximise always works,
+            // and close is the frames client's own WM_DELETE_WINDOW (drawn
+            // only when the window's Motif functions allow it).
             match b {
-                decor::Button::Close if decision.close => {
+                decor::Button::Close => {
                     crate::log!("-showwindows: {w:#x} header: close button");
                     // as mutter's frames client: WM_DELETE_WINDOW with time
                     // 0 (`frames/meta-frame.c`), so no close ping
                     self.close.push((w, Some(0)));
                 }
+                decor::Button::Maximize if maximized => {
+                    crate::log!("-showwindows: {w:#x} header: maximize button (restore)");
+                    t.unset_maximized();
+                }
                 decor::Button::Maximize if decision.maximize => {
-                    crate::log!(
-                        "-showwindows: {w:#x} header: maximize button ({})",
-                        if maximized { "restore" } else { "maximize" }
-                    );
-                    if maximized {
-                        t.unset_maximized();
-                    } else {
-                        t.set_maximized();
-                    }
+                    crate::log!("-showwindows: {w:#x} header: maximize button (maximize)");
+                    t.set_maximized();
                 }
                 decor::Button::Minimize if decision.minimize => {
                     crate::log!("-showwindows: {w:#x} header: minimize button");
                     t.set_minimized();
                 }
-                decor::Button::Menu => {
-                    crate::log!("-showwindows: {w:#x} header: window menu button");
-                    self.show_window_menu(w, &t, serial, p);
+                decor::Button::Maximize | decor::Button::Minimize => {
+                    crate::log!(
+                        "-showwindows: {w:#x} header: {b:?} button: the window has no such function, nothing done (as mutter refuses it)"
+                    );
                 }
-                _ => {}
+                decor::Button::Spacer => {}
             }
             return true;
         }
@@ -5902,13 +6067,14 @@ impl State {
         decision: decor::Decision,
     ) {
         match action {
-            decor::TitlebarAction::ToggleMaximize if decision.maximize => {
-                if maximized {
-                    t.unset_maximized();
-                } else {
-                    t.set_maximized();
-                }
-            }
+            // an unmaximise always works (the v_ssdheader spec's F6, as the
+            // maximise control's restore in `header_press`): a maximised
+            // window whose maximise function went away (its features,
+            // Motif functions or size hints changed while it was maximised)
+            // is never left without its way back; a maximise only with the
+            // function
+            decor::TitlebarAction::ToggleMaximize if maximized => t.unset_maximized(),
+            decor::TitlebarAction::ToggleMaximize if decision.maximize => t.set_maximized(),
             decor::TitlebarAction::Maximize if decision.maximize => t.set_maximized(),
             decor::TitlebarAction::Minimize if decision.minimize => t.set_minimized(),
             decor::TitlebarAction::Menu => self.show_window_menu(w, t, serial, p),
@@ -6390,8 +6556,11 @@ impl State {
         // has no minimise function, "to prevent users from losing windows")
         let features = self.features_for(w, kind, skip_taskbar, managed_wm.fullscreen);
         let decision = self.frame_decision(w, no_input).actions(&features);
+        // the title bar's height is measured before the title is set, as
+        // GNOME's own frame is (a title that needs another height reheaders
+        // at the end of the show)
         let mut frame = if self.decorations && decision.framed && self.subcompositor.is_some() {
-            decor::FrameGeom::ADWAITA
+            decor::FrameGeom::framed(self.blank_header_height(), 0)
         } else {
             decor::FrameGeom::NONE
         };
@@ -6669,9 +6838,20 @@ impl State {
         if no_focus_told && let Some(sync) = self.sync.as_mut() {
             sync.tell(Request::SetNoFocus { xid: w, on: true });
         }
-        // the header, its own subsurface of the content surface
+        // the header, its own subsurface of the content surface; a window
+        // that opens maximised keeps it, square with the restore glyph and
+        // without a shadow (its first configure tiles every edge), as GNOME's
+        // own Xwayland keeps a maximised X11 window's title bar
         let chrome = if frame.is_framed() {
             self.make_chrome(w, &surface, qh, frame, decision, (width, height))
+                .map(|mut c| {
+                    if asks.maximize {
+                        c.state.tiles = decor::TILE_ALL;
+                        c.state.maximized = true;
+                        c.shadow_dirty = false;
+                    }
+                    c
+                })
         } else {
             None
         };
@@ -6891,6 +7071,8 @@ impl State {
             p2_moves: 0,
             present: None,
             frame,
+            frame_target: None,
+            reheaded: None,
             decision,
             csd,
             press_serial: 0,
@@ -6977,11 +7159,18 @@ impl State {
         // A framed window's header and shadow are painted right after its
         // initial commit went (`flush_initial_commits`), so the paint (1-2
         // ms, more at S=2) overlaps mutter's answer, the first configure,
-        // instead of coming before the request for it. Not when the show
-        // asked for a maximise or fullscreen, which has no header; a first
-        // configure that says so anyway detaches it (`update_header`).
-        if frame.is_framed() && !asks.maximize && !asks.fullscreen {
+        // instead of coming before the request for it; a window that asked
+        // for a maximise gets its square header (its first configure tiles
+        // every edge). Not when the show asked for fullscreen, which has no
+        // header; a first configure that says so anyway detaches it
+        // (`update_header`).
+        if frame.is_framed() && !asks.fullscreen {
             self.chrome_due.push(w);
+        }
+        // a title whose line needs another title bar height than the empty
+        // one's (a script with a very tall line, a large font)
+        if frame.is_framed() {
+            self.reheader(w);
         }
         Ok(())
     }
@@ -7763,15 +7952,9 @@ impl State {
                 p2_moves: 0,
                 present: None,
                 frame: decor::FrameGeom::NONE,
-                decision: decor::Decision {
-                    framed: false,
-                    why: decor::Why::WindowType,
-                    move_: false,
-                    resize: false,
-                    close: false,
-                    minimize: false,
-                    maximize: false,
-                },
+                frame_target: None,
+                reheaded: None,
+                decision: decor::Decision::NONE,
                 csd: None,
                 press_serial: 0,
                 chrome: None,
@@ -8020,6 +8203,8 @@ impl State {
                 p2_moves: 0,
                 present: None,
                 frame,
+                frame_target: None,
+                reheaded: None,
                 decision,
                 csd: None,
                 press_serial: 0,
@@ -8129,7 +8314,7 @@ impl State {
         }
         let hh = frame_x(s.frame, self.scale()).header;
         if hh <= 0 {
-            return; // not framed (or maximised/fullscreen: no header)
+            return; // not framed, or fullscreen (a maximised window keeps its header)
         }
         // where the bridge last had the X window: its own last configure
         // (the sync's) or the last ConfigureNotify
@@ -8917,14 +9102,18 @@ impl State {
         // after the last drain of X events: a window that moved or grew off
         // the X screen goes back on it (P2)
         self.keep_on_screen();
-        // headers repaint on focus changes, never per client frame
-        let focus = self.keyboard_on;
+        // headers repaint on focus changes, never per client frame. A
+        // header is active while the window appears focused: the
+        // compositor's `activated` (`s.wm.focused`, set from every
+        // configure), which is mutter's `meta_window_appears_focused`, what
+        // its own Xwayland writes as `_NET_WM_STATE_FOCUSED` on the frame
+        // (with or without a keyboard)
         let headers: Vec<Window> = self
             .windows
             .iter_mut()
             .filter_map(|(w, s)| {
                 let c = s.chrome.as_mut()?;
-                let active = focus == Some(*w);
+                let active = s.wm.focused;
                 if c.state.active != active {
                     c.state.active = active;
                     c.dirty = true;
@@ -9093,16 +9282,17 @@ impl State {
         }
         let synced = self.synced_toplevel(w);
         let s = self.windows.get(&w)?;
-        // the configure is a window-geometry size; a normally framed
-        // window's geometry is the visible frame (content + header), a
-        // maximised one's is the content (the header is detached)
+        // the configure is a window-geometry size; a framed window's
+        // geometry is the visible frame (content + header), maximised too
+        // (the header stays, as on GNOME's own Xwayland); a fullscreen one's
+        // is the content (the header is detached)
         //
-        // The restore configure of an unmaximised toplevel carries the
-        // *surface* size (the pre-maximise window geometry), not the content
-        // size, even though `s.frame` is NONE while maximised. A configure
-        // smaller than the screen while the window still says maximised is
-        // that restore; add the chrome's frame back (without this the
-        // content came back 12x52 too large).
+        // The restore configure of a window leaving fullscreen carries the
+        // window geometry of its frame, not the content size, even though
+        // `s.frame` is NONE while fullscreen. A configure smaller than the
+        // screen while the window still says fullscreen is that restore;
+        // take the chrome's header off (only the header is subtracted,
+        // `configure_content`, so its margins do not matter).
         let chrome_frame = s
             .chrome
             .as_ref()
@@ -9110,11 +9300,12 @@ impl State {
             .unwrap_or(decor::FrameGeom::NONE);
         let restoring = (s.maximized || s.fullscreen)
             && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
-        let use_frame = if !max && !full {
+        let use_frame = if !full {
             // a restore configure arrives while `s.frame` is still NONE (the
-            // window's state is still the maximised one): the chrome's
-            // frame is the one to subtract
-            if restoring || !s.frame.is_framed() {
+            // window's state is still the fullscreen one), and a maximised
+            // configure may change the frame's tiles: the chrome's frame is
+            // the one to subtract (its header is the window's)
+            if restoring || max || !s.frame.is_framed() {
                 chrome_frame
             } else {
                 s.frame
@@ -9301,9 +9492,18 @@ impl State {
             }
         }
         // every configure carries the desktop's focus afresh:
-        // _NET_WM_STATE_FOCUSED follows it (winstate audit W14)
+        // _NET_WM_STATE_FOCUSED follows it (winstate audit W14), and so does
+        // the header's active state: it is staged with the content commit
+        // that acks this configure (the header is a synchronized subsurface)
         if let Some(s) = self.windows.get_mut(&w) {
             s.wm.focused = activated;
+            if let Some(c) = s.chrome.as_mut()
+                && c.state.active != activated
+            {
+                c.state.active = activated;
+                c.dirty = true;
+                c.shadow_dirty = true;
+            }
         }
         // E10: the configure that carries a pre-map one-axis maximise's axis
         // ends its first frame's wait, whether or not X was resized for it
@@ -9333,33 +9533,43 @@ impl State {
             }
             return;
         }
-        // While maximised/fullscreen the header is detached and the surface
-        // must be the content itself: the X client fills the work area, so
-        // its surface origin is the work-area origin.  Keeping the 6 px
-        // margin + 46 px header inside the surface shifted the content by
-        // (6,46) on the desktop (measured: LibreOffice maximised, X [6,78]
-        // instead of [0,25]).  Remember the chrome's frame and go back to it
-        // on restore.
+        // While fullscreen the header is detached and the surface must be
+        // the content itself: the X client fills the monitor, so its surface
+        // origin is the monitor's origin.  A maximised window keeps its
+        // header, as GNOME's own Xwayland keeps an X11 window's title bar
+        // (measured on GNOME 50.1: frame = the work area, the client the
+        // frame less the title bar): every edge is tiled, so no margin is
+        // left in the surface and every corner is square.  Remember the
+        // chrome's frame and go back to it on restore.
         let chrome_frame = self
             .windows
             .get(&w)
             .and_then(|s| s.chrome.as_ref().map(|c| c.frame))
             .unwrap_or(decor::FrameGeom::NONE);
-        let want_frame = if maximized || fullscreen {
+        let want_frame = if fullscreen {
             decor::FrameGeom::NONE
         } else if chrome_frame.is_framed() {
             // the tiled states drop the margin on the tiled edges and square
-            // the corners that touch them (a native tiled window's frame)
-            decor::FrameGeom::framed(tiles)
+            // the corners that touch them (a native tiled window's frame); a
+            // maximised window is tiled on every edge
+            decor::FrameGeom::framed(
+                chrome_frame.header,
+                if maximized {
+                    tiles | decor::TILE_ALL
+                } else {
+                    tiles
+                },
+            )
         } else {
             chrome_frame
         };
         // The sync keeps the desktop's rectangle in content coordinates.
-        // Detaching or re-attaching the header changes that conversion while
-        // the desktop surface stays the same: re-express the rectangle in
-        // the new frame, or the first `Changed` after a restore (still the
-        // maximised surface, now read as content) looks like a move and
-        // re-sends the maximised rectangle.
+        // A frame change (the header detached for fullscreen or re-attached
+        // when it ends, the margins of the edges a maximise or a tile
+        // squares) changes that conversion while the desktop surface stays
+        // the same: re-express the rectangle in the new frame, or the first
+        // `Changed` after a restore (still the old surface, now read through
+        // the new frame) looks like a move and re-sends the old rectangle.
         let old_frame = self
             .windows
             .get(&w)
@@ -12204,7 +12414,7 @@ impl State {
             return false;
         }
         p.set_scale(want);
-        p.warm(self.title_font.as_deref());
+        p.warm(Some(&self.title_desc), self.text_scale);
         true
     }
 
@@ -15716,15 +15926,9 @@ impl State {
                 p2_moves: 0,
                 present: None,
                 frame: decor::FrameGeom::NONE,
-                decision: decor::Decision {
-                    framed: false,
-                    why: decor::Why::WindowType,
-                    move_: false,
-                    resize: false,
-                    close: false,
-                    minimize: false,
-                    maximize: false,
-                },
+                frame_target: None,
+                reheaded: None,
+                decision: decor::Decision::NONE,
                 csd: None,
                 press_serial: 0,
                 chrome: None,
@@ -19835,7 +20039,7 @@ mod tests {
     }
     #[test]
     fn header_hit_testing_uses_logical_content_at_1x_and_2x() {
-        let m = decor::Metrics::adwaita(50, false);
+        let m = decor::Metrics::theme(true, false);
         let frame = decor::FrameGeom::ADWAITA;
         // the 2x repro's xterm: 378x318 X content is 189x159 logical, so the
         // header is 189 logical wide (the content's width) and the surface
@@ -19846,7 +20050,7 @@ mod tests {
             assert_eq!(content, (189, 159), "S = {scale}");
             assert_eq!(
                 frame.surface_size(content),
-                (213, 12 + 46 + 159 + 12),
+                (213, 12 + decor::HEADER_HEIGHT as u16 + 159 + 12),
                 "S = {scale}"
             );
             // V5m: the window geometry (the visible frame) starts at the left
@@ -19854,7 +20058,7 @@ mod tests {
             let x = (189 * s as u16, 159 * s as u16);
             assert_eq!(
                 frame_geometry(frame, x, true, scale),
-                (12, 12, 189, 205),
+                (12, 12, 189, 159 + decor::HEADER_HEIGHT),
                 "S = {scale}"
             );
             let header_w = f64::from(content.0);
@@ -19867,11 +20071,14 @@ mod tests {
                 decor::Layout::parse(":minimize,maximize,close"),
                 decor::Layout::parse("minimize,maximize,close:"),
             ] {
-                let rects = decor::button_rects(&m, header_w, &layout);
+                let rects = decor::button_rects(&m, header_w, frame.header, &layout);
                 assert_eq!(rects.len(), 3);
                 for &(b, x, y, w, h) in &rects {
                     let p = (x + w / 2.0, y + h / 2.0);
-                    assert_eq!(decor::hit_button(&m, header_w, &layout, p), Some(b));
+                    assert_eq!(
+                        decor::hit_button(&m, header_w, frame.header, &layout, p),
+                        Some(b)
+                    );
                     let sp = (p.0 + f64::from(hx), p.1 + f64::from(hy));
                     assert!(
                         matches!(frame.hit(sp, content), decor::Hit::Title),
@@ -19885,7 +20092,10 @@ mod tests {
                 } else {
                     (header_w - 10.0, hh / 2.0)
                 };
-                assert_eq!(decor::hit_button(&m, header_w, &layout, p), None);
+                assert_eq!(
+                    decor::hit_button(&m, header_w, frame.header, &layout, p),
+                    None
+                );
                 let sp = (p.0 + f64::from(hx), p.1 + f64::from(hy));
                 assert!(matches!(frame.hit(sp, content), decor::Hit::Title));
                 // and the rows above the header are the north zone (V5m)
@@ -19901,20 +20111,24 @@ mod tests {
         let title = (178.5, 23.0);
         let right = decor::Layout::parse(":minimize,maximize,close");
         assert_eq!(
-            decor::hit_button(&m, 201.0, &right, title),
+            decor::hit_button(&m, 201.0, frame.header, &right, title),
             Some(decor::Button::Close)
         );
-        assert_eq!(decor::hit_button(&m, 390.0, &right, title), None);
+        assert_eq!(
+            decor::hit_button(&m, 390.0, frame.header, &right, title),
+            None
+        );
     }
 
     #[test]
     fn frame_geometry_and_configure_sizes_convert_once_at_1x_and_2x() {
         let frame = decor::FrameGeom::ADWAITA;
         // a client 300x200 content: its window geometry (configure size) is
-        // 300x246 (content + header), S = 1 -> 300x246 X, S = 2 -> 600x492 X
+        // 300x237 (content + the 37 px header), S = 1 -> 300x237 X, S = 2 ->
+        // 600x474 X
         for (scale, content_x, window_x_px, logical) in [
-            (1u32, (300u16, 200u16), (300u16, 246u16), (300, 246)),
-            (2, (600, 400), (600, 492), (300, 246)),
+            (1u32, (300u16, 200u16), (300u16, 237u16), (300, 237)),
+            (2, (600, 400), (600, 474), (300, 237)),
         ] {
             // the visible frame the xdg window geometry / configure carries
             assert_eq!(frame_x(frame, scale).window_size(content_x), window_x_px);
@@ -20534,8 +20748,9 @@ mod tests {
     #[test]
     fn the_geometry_follows_every_buffer_through_maximise_restore_resize_and_2x() {
         let frame = decor::FrameGeom::ADWAITA;
-        // (X content, S, framed): xlogo 212x192 framed; maximised (the frame
-        // detached: the content at its old size, then the work area);
+        // (X content, S, framed): xlogo 212x192 framed; unframed (the frame
+        // detached, as for fullscreen: the content at its old size, then the
+        // work area);
         // restored (the visible frame of the work area, then of the old
         // size); the client grows; at S = 2 a framed 424x384, an odd 425x385
         // and the monitor of an emulated mode; a 1x1 window
@@ -20677,13 +20892,13 @@ mod tests {
         }
         assert_eq!(
             frame.content_origin(),
-            (12, 12 + 46),
+            (12, 12 + decor::HEADER_HEIGHT),
             "the content origin: the margins and the header"
         );
         let geometry = frame_geometry(frame, content, false, 1);
         assert_eq!(
             (geometry.0, geometry.1, geometry.2, geometry.3),
-            (12, 12, 300, 246),
+            (12, 12, 300, 200 + decor::HEADER_HEIGHT),
             "geometry is the visible frame; the margins are outside it"
         );
         // with a client bounding shape, the band (margins and header) still
@@ -20698,7 +20913,8 @@ mod tests {
             (150, 30),
             (5, 100),
             (318, 100),
-            (150, 265),
+            // the bottom margin: 12 + 37 + 200 = 249 to 261
+            (150, 255),
         ] {
             assert!(region.contains(p.0, p.1), "{p:?}: the frame's band");
         }

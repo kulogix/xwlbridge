@@ -25,8 +25,10 @@
 #      raise-on-click;
 #   f. decorated (D against R, which mutter decorates): pre-map VERT and HORZ
 #      and a runtime ADD HORZ keep the client's own size on the free axis and
-#      the work area's on the maximised one (title bar heights differ, 46 px
-#      against 39 px, so whole rectangles are printed, not compared).
+#      the work area's on the maximised one; the shell runs as a GNOME session
+#      (XDG_CURRENT_DESKTOP=GNOME: mutter's frames load libadwaita, a 37 px
+#      title bar, the one the bridge draws), so D's frame rectangles and X
+#      sizes are compared with R's exactly.
 # The probe reports the desktop's frame, maximized_horizontally/vertically and
 # the stacking order.
 #
@@ -158,7 +160,8 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
 rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
 ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
-gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
+# a GNOME session's shell: mutter's X11 frames load libadwaita (src/frames/main.c), as on the user's desktop
+XDG_CURRENT_DESKTOP=GNOME gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
@@ -499,6 +502,11 @@ check "decorated pre-map HORZ: _NET_WM_STATE" "$(prop :21 "" "$DH")" "$(prop "$R
 check "decorated pre-map HORZ: the X content is the client's height" "$(xsize :21 "" "$DH" | cut -dx -f2)" "$(xsize "$RX" "$RXAUTH" "$RH" | cut -dx -f2)"
 check "decorated pre-map HORZ: the frame is the work area's width" "$(deskwh dhd | cut -dx -f1) $(desk dhd | cut -d' ' -f1)" "$(deskwh dhr | cut -dx -f1) $(desk dhr | cut -d' ' -f1)"
 check "decorated pre-map HORZ: the property's timeline" "$(timeline "$OUT/dhd.id")" "$(timeline "$OUT/dhr.id")"
+# the same title bar on both (a GNOME session's 37 px): whole rectangles and sizes
+check "decorated pre-map VERT: the frame rectangle is R's" "$(desk dvd)" "$(desk dvr)"
+check "decorated pre-map VERT: the X size is R's" "$(xsize :21 "" "$DV")" "$(xsize "$RX" "$RXAUTH" "$RV")"
+check "decorated pre-map HORZ: the frame rectangle is R's" "$(desk dhd)" "$(desk dhr)"
+check "decorated pre-map HORZ: the X size is R's" "$(xsize :21 "" "$DH")" "$(xsize "$RX" "$RXAUTH" "$RH")"
 DN=$(sid "$OUT/dnd.id") RN=$(sid "$OUT/dnr.id")
 nb=$(nstate "$OUT/dnd.id"); nr=$(nstate "$OUT/dnr.id")
 X :21 "" state "$DN" 1 _NET_WM_STATE_MAXIMIZED_HORZ; X "$RX" "$RXAUTH" state "$RN" 1 _NET_WM_STATE_MAXIMIZED_HORZ
@@ -507,6 +515,7 @@ echo "decorated runtime ADD HORZ: D X $(geo :21 "" "$DN") frame $(desk dnd); R X
 check "decorated runtime ADD HORZ: _NET_WM_STATE" "$(prop :21 "" "$DN")" "$(prop "$RX" "$RXAUTH" "$RN")"
 check "decorated runtime ADD HORZ: the X content" "$(xsize :21 "" "$DN")" "$(xsize "$RX" "$RXAUTH" "$RN")"
 check "decorated runtime ADD HORZ: the property's timeline" "$(timeline "$OUT/dnd.id" "$nb")" "$(timeline "$OUT/dnr.id" "$nr")"
+check "decorated runtime ADD HORZ: the frame rectangle is R's" "$(desk dnd)" "$(desk dnr)"
 fi
 echo "run_max_axes.sh: $PASS passed, $FAIL failed (logs in $OUT)"
 [ "$FAIL" = 0 ]

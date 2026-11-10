@@ -285,6 +285,10 @@ echo "the visible frame around the content: side margin $FM, header $FH"
 fr() { echo "$(( $1 - FM )),$(( $2 - FH ))"; }
 ct() { echo "$(( $1 + FM )),$(( $2 + FH ))"; }
 fsize() { echo "$(( $1 + 2 * FM )),$(( $2 + FH + FM ))"; }
+# A maximised framed window keeps its header, as on GNOME's own Xwayland (mutter-x11-frames; v_ssdheader): its X window is the
+# desktop's rectangle less the header on top. xless4 X,Y,W,H -> X,Y+FH,W,H-FH; xless2 W,H -> WxH-FH (FH is 0 without a frame).
+xless4() { local x y w h; IFS=, read -r x y w h <<<"$1"; echo "$x,$((y + FH)),$w,$((h - FH))"; }
+xless2() { local w h; IFS=, read -r w h <<<"$1"; echo "${w}x$((h - FH))"; }
 dct() { ct $(desk $1 x y | tr , ' '); }   # the content position the desktop's frame of title $1 means
 # every _NET_WM_STATE the bridge wrote on window ID (its -verbose log, one line per write, in order), up to the
 # first log line that has UNTIL (all of them without), and those after that line
@@ -311,8 +315,8 @@ unmaxnow() {
 # pre-map FULLSCREEN and MAXIMIZED_* (gtk_window_maximize() and gtk_window_fullscreen() before show, Qt's
 # Maximized|FullScreen): it opens fullscreen and maximised, as mutter keeps both; the desktop answers each request
 # with its own configure, so FULLSCREEN is in every value the bridge writes until the client leaves fullscreen;
-# then it is maximised at the work area's size (that of premap's first frame, maximised before: mutter's answer
-# to leaving fullscreen is a maximised 0x0), and the desktop's restore gives the client's own size
+# then it is maximised at the work area's size less the header (that of premap's first frame, maximised before:
+# mutter's answer to leaving fullscreen is a maximised 0x0), and the desktop's restore gives the client's own size
 fullmax() {
   X premap fullmax _NET_WM_STATE_FULLSCREEN $MAX2 >"$OUT/fullmax.id" 2>&1 & PIDS="$PIDS $!"
   sleep 3; local FX; FX=$(head -1 "$OUT/fullmax.id")
@@ -325,8 +329,8 @@ fullmax() {
   check "$1... FULLSCREEN and both MAXIMIZED_* in every _NET_WM_STATE written until it leaves fullscreen ($n)" \
     "$bad $([ "$n" -ge 1 ] && echo written)" "0 written"
   check "$1... and nothing asked at map was taken as not carried out" "$(grep -c "$FX asked before its map" "$OUT/bridge.log")" 0
-  check "$1the client leaves fullscreen: maximised, the X window at the work area's size" \
-    "$(desk fullmax full max) $(X geom $FX | cut -d, -f3)" "False,True $(first premap w h | tr , x)"
+  check "$1the client leaves fullscreen: maximised, the X window at the work area's size less the header" \
+    "$(desk fullmax full max) $(X geom $FX | cut -d, -f3)" "False,True $(xless2 "$(first premap w h)")"
   cmd unmax fullmax; sleep 1
   check "$1the desktop restores it: the client's own size" "$(desk fullmax max) $(X geom $FX | cut -d, -f3)" "False 220x140"
 }
@@ -353,8 +357,8 @@ fullsoon() {
     "$(writes_after $MT "$MT asks for fullscreen true" | grep -vc FULLSCREEN) $(writes_after $MT "$MT asks for fullscreen true" | grep -c . | awk '{print ($1 > 0) ? "written" : "none"}')" "0 written"
   check "$1... and nothing asked at map was taken as not carried out" "$(grep -c "$MT asked before its map" "$OUT/bridge.log")" 0
   X state $MT 0 _NET_WM_STATE_FULLSCREEN; sleep 1.5
-  check "$1... the client leaves fullscreen: maximised, the X window at the desktop's size" \
-    "$(desk mtf full max) $(X geom $MT | cut -d, -f3)" "False,True $(desk mtf w h | tr , x)"
+  check "$1... the client leaves fullscreen: maximised, the X window at the desktop's size less the header" \
+    "$(desk mtf full max) $(X geom $MT | cut -d, -f3)" "False,True $(xless2 "$(desk mtf w h)")"
   X premap rtmf >"$OUT/rtmf.id" 2>&1 & PIDS="$PIDS $!"
   sleep 2; RT=$(head -1 "$OUT/rtmf.id")
   X requests $RT 1:${UNMAX2#0:} 1:_NET_WM_STATE_FULLSCREEN; sleep 2
@@ -420,8 +424,8 @@ if [ "$MODE" = sync ] || [ "$MODE" = sync-nodecorations ]; then
     kill $RP 2>/dev/null; wait $RP 2>/dev/null
   done
   cmd max xlogo
-  for i in $(seq 20); do [ "$(X geom $L | tr x ,)" = "$(desk xlogo x y w h)" ] && break; sleep 0.1; done
-  check "the desktop maximises xlogo: X is the desktop's rectangle" "$(X geom $L | tr x ,)" "$(desk xlogo x y w h)"
+  for i in $(seq 20); do [ "$(X geom $L | tr x ,)" = "$(xless4 "$(desk xlogo x y w h)")" ] && break; sleep 0.1; done
+  check "the desktop maximises xlogo: X is the desktop's rectangle less the header on top" "$(X geom $L | tr x ,)" "$(xless4 "$(desk xlogo x y w h)")"
   cmd unmax xlogo; sleep 0.5
   # a bordered window keeps its exact size over repeated maximise/restore cycles
   XSIZE=$(X geom $L | cut -d, -f3)
@@ -637,7 +641,7 @@ elif [ "$MODE" = state ]; then
   check "pre-map MAXIMIZED_*: the property says what the desktop shows" \
     "$(has_state $P _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $P _NET_WM_STATE_MAXIMIZED_HORZ)" \
     "$(desk01 premap max)$(desk01 premap max)"
-  check "... maximised: the X window is the desktop's rectangle" "$(X geom $P | tr x ,)" "$(desk premap x y w h)"
+  check "... maximised: the X window is the desktop's rectangle less the header on top" "$(X geom $P | tr x ,)" "$(xless4 "$(desk premap x y w h)")"
   check "pre-map SHADED and STAYS_ON_TOP: dropped, as mutter drops them" \
     "$(has_state $P _NET_WM_STATE_SHADED)$(has_state $P _NET_WM_STATE_STAYS_ON_TOP)" "00"
   # ICCCM WM_STATE: the window manager's, Normal while the window is managed

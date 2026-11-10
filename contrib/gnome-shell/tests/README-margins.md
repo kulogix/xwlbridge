@@ -10,7 +10,9 @@ every point where B does not do what R does.
   mutter (mutter-x11-frames: a GTK 4 window with a header bar). Its frame rect (`get_frame_rect`, the
   visible frame) is 320x259: **its header is 39 px**; its `_NET_FRAME_EXTENTS` are 0,0,39,0; its buffer rect
   adds GTK's invisible borders, 14 left, 12 top, 14 right, 17 bottom.
-- **B**: the same X client shown by the bridge (`-showwindows -engine xvnc`); frame 320x266 (its header is 46).
+- **B**: the same X client shown by the bridge (`-showwindows -engine xvnc`); frame 320x257 since v_ssdheader (its
+  header is 37, the GNOME session's frame; the tables below were measured with its earlier 46 px header: the zones
+  are relative to the frame's edges and did not move, the header's interior rows did).
 - **GTK 4**: a native GTK 4 window beside them (header bar, and in `--full` the default `plain` title bar).
 
 Every window is measured alone over the empty desktop. A point is relative to the window's frame rect: `L+d`
@@ -37,7 +39,7 @@ only the edge that is not against the screen resizes, and not near the corners. 
 
 ## The tables (the final `--full` run, 2026-11-02, the fixed bridge: `tests/out/v5m/full-new3` in the project workspace; 697 checks, 0 failed)
 
-HB points are rows above the header's bottom row of the measured window (R 39, B 46; for GTK 4 the same rows as R's). A point where only GTK 4 differs from R is a note of the run, not a failure.
+HB points are rows above the header's bottom row of the measured window (R 39, B 37; for GTK 4 the same rows as R's). A point where only GTK 4 differs from R is a note of the run, not a failure.
 
 ### f. Mid-edge, pixel centres (d px outside; 0 = the frame's outermost pixel, < 0 inside)
 
@@ -518,10 +520,15 @@ GTK 4 plain, top right:
 
 ### Where B's header is not R's
 
-B draws a libadwaita-like 46 px header (buttons at libadwaita's metrics, 7.5 px from the header's edges); R's
-frame header is GTK 4's 39 px `default-decoration` header bar. The zones above are relative to the frame's
-edges and the header's own edges and agree; the header's interior layout does not (its height, and its buttons:
-a press on one of B's is that button), so the full sweep leaves out the corner maps' pixels on B's buttons.
+B draws the frame of a GNOME session's own Xwayland: mutter-x11-frames under libadwaita (a 37 px
+`default-decoration` title bar, 30 px controls 3 px in from the header's right edge and 3 px down, minimise and
+maximise unless the window is fixed-size, close unless its Motif hints remove it, no window-menu control). The
+tables above were measured on R without libadwaita (this harness's shell runs without GNOME in
+XDG_CURRENT_DESKTOP: GTK 4's own 39 px `default-decoration` header bar) until v_realr measures them on the
+session frame. The zones are relative to the frame's edges and the header's own edges and agree; the header's
+interior does not (its height, and its controls: a press on one of B's is that control), so the sweeps leave out
+the points on B's controls (the right header band from 3 px in, the right corner map's pixels from 3 px in and
+3 px down).
 
 ### Raw probes, GTK 4, Super+Left
 

@@ -1,9 +1,10 @@
 //! The selftest's crafted cells: the evidence a session writes (scenario.txt, shots, window lists, click logs, the
 //! shell's and the bridge's logs), drawn instead of shot. The geometry is the sessions' (uxsession.sh) and the frame
-//! is drawn as the bridge and libadwaita draw it (src/xvfb/decor.rs): the visible window is the content plus a 46 px
-//! header, its four corners rounded (15 px) and antialiased, a 1 px ring and a soft shadow outside it, everything in
-//! logical px times S. In a clean cell the bridged and the native window are the same drawing; a defect changes the
-//! bridged window's (or its logs) the way the defect it stands for did.
+//! is drawn as the bridge and libadwaita draw it (src/xvfb/decor.rs): the visible window is the content plus a header
+//! (`checks::HEADER`, GNOME's own X11 title bar), its four corners rounded (15 px) and antialiased, a 1 px ring and a
+//! soft shadow outside it, everything in logical px times S; the maximised window keeps its header above the client,
+//! as GNOME's own Xwayland does. In a clean cell the bridged, the native and R's window are the same drawing; a defect
+//! changes the bridged window's (or its logs) the way the defect it stands for did.
 //! SPDX-License-Identifier: MIT
 use crate::checks::{click_points, HEADER, RADIUS};
 use crate::img::{mix, save_png, Img};
@@ -37,6 +38,7 @@ pub enum Defect {
     TransparentHeader,
     BackdropHeader,
     HeaderOverMax,
+    NoHeaderMax,
     NoMaxShot,
     // shadow
     ShadowGap,
@@ -57,7 +59,7 @@ pub enum Defect {
     BadGeometry,
 }
 
-pub const DEFECTS: [(Defect, &str, &str); 27] = [
+pub const DEFECTS: [(Defect, &str, &str); 28] = [
     (Defect::None, "-", "the clean cell"),
     (
         Defect::PinkCorner,
@@ -82,7 +84,7 @@ pub const DEFECTS: [(Defect, &str, &str); 27] = [
     (
         Defect::OriginOffset,
         "origin",
-        "V2: the content drawn at 6, 46 X px instead of 12, 92 (S=2)",
+        "V2: the content drawn at 6, H X px instead of 6 S, H S (S=2)",
     ),
     (
         Defect::NoClient,
@@ -112,7 +114,12 @@ pub const DEFECTS: [(Defect, &str, &str); 27] = [
     (
         Defect::HeaderOverMax,
         "header",
-        "V3 (U3): the header back over the maximised window",
+        "V3 (U3): the header over the maximised client's own top rows",
+    ),
+    (
+        Defect::NoHeaderMax,
+        "header",
+        "the maximised window without its header (the client at the frame's top)",
     ),
     (Defect::NoMaxShot, "header", "no maximised shot"),
     (
@@ -139,7 +146,7 @@ pub const DEFECTS: [(Defect, &str, &str); 27] = [
     (
         Defect::OffsetClicks,
         "click",
-        "V2: input 6, 46 X px off what the content shows",
+        "V2: input 6, H X px off what the content shows",
     ),
     (
         Defect::ScrambledClicks,
@@ -306,7 +313,7 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
     // V2: the content at 6, 46 X px of the surface (whose left edge is 6 logical px left of the visible window)
     // instead of 6 S, 46 S
     let (ox, oy) = if d == Defect::OriginOffset {
-        (6 - 6 * s, 46 - hd)
+        (6 - 6 * s, HEADER - hd)
     } else {
         (0, 0)
     };
@@ -385,38 +392,6 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
     img
 }
 
-/// uxpattern on GNOME's own Xwayland in mutter's frame (a plain titlebar, square corners): only its content matters.
-fn reference(
-    cfg: &Cfg,
-    rect: (i64, i64, i64, i64),
-    frame: (i64, i64, i64, i64),
-    title: i64,
-) -> Img {
-    let s = cfg.s;
-    let mut img = Img::new((rect.2 * s) as usize, (rect.3 * s) as usize, [0, 255, 0]);
-    let (vx, vy) = ((frame.0 - rect.0) * s, (frame.1 - rect.1) * s);
-    let client = pattern(W * s, H * s, 0);
-    for y in 0..title {
-        for x in 0..frame.2 * s {
-            img.set(
-                vx + x,
-                vy + y,
-                if cfg.dark {
-                    [0x30, 0x30, 0x30]
-                } else {
-                    [0xe8, 0xe8, 0xe7]
-                },
-            );
-        }
-    }
-    for y in 0..H * s {
-        for x in 0..W * s {
-            img.set(vx + x, vy + title + y, client.get(x, y));
-        }
-    }
-    img
-}
-
 fn desk(wins: &[(&str, (i64, i64, i64, i64), bool, bool)], s: i64) -> String {
     let list: Vec<String> = wins
         .iter()
@@ -453,10 +428,11 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
     let s = cfg.s;
     let d = cfg.defect;
     fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-    let title_px = if s == 1 { 39 } else { 20 * s };
+    // R's frame is a GNOME session's (libadwaita): the bridge's own drawing in a clean cell
+    let title_px = HEADER * s;
     let fb = (BX, Y0, W, H + HEADER);
     let fnat = (NX, Y0, W, H + HEADER);
-    let fr = (BX, RY, W, H + title_px / s);
+    let fr = (BX, RY, W, H + HEADER);
     let (mw, mh) = (MON.0 / s, MON.1 / s - PANEL);
     let fmax = (0, PANEL, mw, mh);
     let (rb, rn, rr) = (shot_rect(fb), shot_rect(fnat), shot_rect(fr));
@@ -467,19 +443,23 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
         save_png(&framed(cfg, rn, fnat, true), &format!("{dir}/nat.png"))?;
         let _ = write!(shots, ";nat=nat.png@{},{},{},{}", rn.0, rn.1, rn.2, rn.3);
     }
-    save_png(&reference(cfg, rr, fr, title_px), &format!("{dir}/ref.png"))?;
+    save_png(&framed(cfg, rr, fr, true), &format!("{dir}/ref.png"))?;
     let _ = write!(shots, ";ref=ref.png@{},{},{},{}", rr.0, rr.1, rr.2, rr.3);
-    // the maximised client at frame 10 (after the clicks), its top 80 logical px
+    // the maximised window at frame 10 (after the clicks), its top 80 logical px: the header, the client below it
+    // (the frame less the header); HeaderOverMax draws the header over the client's own top rows, NoHeaderMax the
+    // client from the frame's top
     let max_frame = 10;
+    let mch = mh - HEADER;
     if d != Defect::NoMaxShot {
-        let full = pattern(mw * s, mh * s, max_frame);
+        let full = pattern(mw * s, mch * s, max_frame);
         let mut top = Img::new((mw * s) as usize, (80 * s) as usize, [0, 0, 0]);
         for y in 0..80 * s {
             for x in 0..mw * s {
-                let c = if d == Defect::HeaderOverMax && y < HEADER * s {
-                    header_colour(cfg.dark)
-                } else {
-                    full.get(x, y)
+                let c = match d {
+                    Defect::NoHeaderMax => full.get(x, y),
+                    _ if y < HEADER * s => header_colour(cfg.dark),
+                    Defect::HeaderOverMax => full.get(x, y),
+                    _ => full.get(x, y - HEADER * s),
                 };
                 top.set(x, y, c);
             }
@@ -555,7 +535,7 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
             match d {
                 Defect::OffsetClicks => list
                     .iter_mut()
-                    .for_each(|p| *p = (p.0 - 6 * s, p.1 - 46 * s)),
+                    .for_each(|p| *p = (p.0 - 6 * s, p.1 - HEADER * s)),
                 Defect::ScrambledClicks => list[1..].reverse(),
                 Defect::LostClicks => list.truncate(6),
                 Defect::LostEntryPress => {
@@ -599,7 +579,13 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
     } else {
         W * s
     };
-    let mut bl = String::new();
+    let mut bl = format!(
+        "xwlbridge: -showwindows: showing 0x400001 \"uxpat-bri\" (class \"uxpattern\") {}x{}+100+100 depth 24, framed (header {HEADER} logical px, margin 12+12 logical px; {}x{} X)\n",
+        W * s,
+        H * s,
+        HEADER * s,
+        24 * s
+    );
     for l in [
         "-> wl_compositor@4.create_surface(wl_surface@10)".to_string(),
         "-> xdg_wm_base@8.get_xdg_surface(xdg_surface@11, wl_surface@10)".into(),
@@ -645,7 +631,7 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
         dir.trim_end_matches('/').rsplit('/').next().unwrap_or(dir),
         if cfg.dark { "dark" } else { "light" },
         mw * s,
-        mh * s,
+        mch * s,
         if d == Defect::BridgeDied { 0 } else { 1 }
     );
     write(format!("{dir}/scenario.txt"), scenario)?;

@@ -630,21 +630,22 @@ def full_spec():
             if d in (-5, -4, -2) and side != 'T':
                 continue
             spec.append(('side', side, d, 0.5))
-    # the header's own sides, at the header's middle row: is its edge band title bar too?
-    # (k <= 6: the bridge's header buttons begin 7 px in, and a press-drag on one is its click)
-    for side in 'LR':
-        for k in (0, 1, 2, 3, 4, 5, 6):
-            spec.append(('hdr', side, k, 0.5))
-    # the header's bottom rows and the rounding of its top corners (9x9 at each; from row 6 down only the
-    # columns outside the bridge's buttons, which begin 7.5 px in: a press there is its button, and its
-    # header's layout is not R's, README-margins.md)
+    # the header's own sides, at a row inside the header: is its edge band title bar too?
+    # (on the right k <= 2: the bridge's controls are GNOME's session frame's, the rightmost one 3 px in from
+    # the right edge and 3 px down, and a press-drag on one is its click: close would end the window)
+    for k in (0, 1, 2, 3, 4, 5, 6):
+        spec.append(('hdr', 'L', k, 0.5))
+    for k in (0, 1, 2):
+        spec.append(('hdr', 'R', k, 0.5))
+    # the header's bottom rows and the rounding of its top corners (9x9 at each; on the right only the
+    # pixels outside the bridge's controls, which begin 3 px in and 3 px down: a press there is its control)
     for k in range(0, 7):
         spec.append(('hb', 160, k, 0.5))
     for dy in range(0, 9):
         for dx in range(0, 9):
-            if dy >= 6 and dx >= 7:
-                continue
             spec.append(('at', dx, dy, 0.5))
+            if dy >= 3 and dx >= 3:
+                continue
             spec.append(('at', 319 - dx, dy, 0.5))
     for c in ('NW', 'SE'):
         for e in (c[0].replace('N', 'T').replace('S', 'B'), c[1].replace('W', 'L').replace('E', 'R')):
@@ -699,7 +700,8 @@ def default_spec():
     # the header: its dead bands (left, bottom) and the rounding of its top corners
     for k in (0, 3, 4, 6):
         spec.append(('hdr', 'L', k, 0.5))
-    for k in (0, 3, 6):
+    # (on the right the bridge's close control begins 3 px in: a press-drag there would close the window)
+    for k in (0, 2):
         spec.append(('hdr', 'R', k, 0.5))
     for dx, dy in ((0, 0), (0, 7), (1, 4), (2, 2), (3, 2), (4, 1), (5, 1), (7, 0), (8, 0), (0, 8),
                    (319, 0), (319, 4), (319, 5), (318, 2), (317, 2), (316, 1), (315, 1), (313, 0), (312, 0)):
@@ -720,7 +722,7 @@ def depth_of(res):
     return depth
 
 
-HEADER_ROW = 20   # a row inside both R's (39 px) and B's (46 px) header
+HEADER_ROW = 20   # a row inside both R's (39 px: GTK's own theme here, v_realr) and B's (37 px) header
 HEADER = [39]     # the measured window's header height (its frame minus its X content), for 'hb' points
 
 

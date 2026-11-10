@@ -1087,22 +1087,45 @@ cmd_doctor() {
   if [ "${CFG[decorations]}" = off ]; then
     report info decor.config "decorations off: shown X windows have no frame (as in 0.2.0)" "Turn them on: $PROG config set decorations on"
   else
-    local bl td tm tr tf cs ac cairo pango
+    local bl td tm tr fn ts gt cs ac cairo pango palette spid senv xcd mfp rframes
     bl=${CFG[windowbuttons]:-$(t5 gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null)}
     bl=${bl#\'} ; bl=${bl%\'}
     td=$(t5 gsettings get org.gnome.desktop.wm.preferences action-double-click-titlebar 2>/dev/null); td=${td#\'} ; td=${td%\'}
     tm=$(t5 gsettings get org.gnome.desktop.wm.preferences action-middle-click-titlebar 2>/dev/null); tm=${tm#\'} ; tm=${tm%\'}
     tr=$(t5 gsettings get org.gnome.desktop.wm.preferences action-right-click-titlebar 2>/dev/null); tr=${tr#\'} ; tr=${tr%\'}
-    tf=$(t5 gsettings get org.gnome.desktop.wm.preferences titlebar-font 2>/dev/null); tf=${tf#\'} ; tf=${tf%\'}
+    # GNOME's own X11 frame titles with the system font (bold) at its text scaling; it never reads titlebar-font
+    fn=$(t5 gsettings get org.gnome.desktop.interface font-name 2>/dev/null); fn=${fn#\'} ; fn=${fn%\'}
+    ts=$(t5 gsettings get org.gnome.desktop.interface text-scaling-factor 2>/dev/null)
+    gt=$(t5 gsettings get org.gnome.desktop.interface gtk-theme 2>/dev/null); gt=${gt#\'} ; gt=${gt%\'}
     cs=$(t5 gsettings get org.gnome.desktop.interface color-scheme 2>/dev/null); cs=${cs#\'} ; cs=${cs%\'}
     ac=$(t5 gsettings get org.gnome.desktop.interface accent-color 2>/dev/null); ac=${ac#\'} ; ac=${ac%\'}
+    case $gt in Yaru*) palette=Yaru;; *) palette=Adwaita;; esac
+    [ "$cs" = prefer-dark ] && palette="$palette dark" || palette="$palette light"
+    # What GNOME's own Xwayland frames an X11 window with: mutter-x11-frames loads libadwaita (a 37 px title bar)
+    # when MUTTER_FRAMES_PLATFORM_LIBRARY is adwaita, or is not none and XDG_CURRENT_DESKTOP lists GNOME (mutter
+    # src/frames/main.c); otherwise it is GTK's own theme (39 px, grey). The frames client inherits gnome-shell's
+    # environment, not the bridge's or this command's: read the two names from gnome-shell's own (the owner of
+    # org.gnome.Shell, same user), nothing else of it, and say unknown when it cannot be read.
+    rframes=unknown
+    spid=$(t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.gnome.Shell 2>/dev/null | sed -n 's/^u //p')
+    if [ -n "$spid" ] && senv=$(tr '\0' '\n' <"/proc/$spid/environ" 2>/dev/null) && [ -n "$senv" ]; then
+      xcd=$(sed -n 's/^XDG_CURRENT_DESKTOP=//p' <<<"$senv" | head -1)
+      mfp=$(sed -n 's/^MUTTER_FRAMES_PLATFORM_LIBRARY=//p' <<<"$senv" | head -1)
+      senv=""
+      case $mfp in
+        none) rframes="GTK's own theme (39 px, grey)" ;;
+        adwaita) rframes="libadwaita (37 px)" ;;
+        *) if [[ ":$xcd:" == *":GNOME:"* ]]; then rframes="libadwaita (37 px)"; else rframes="GTK's own theme (39 px, grey)"; fi ;;
+      esac
+    fi
     if ldconfig -p 2>/dev/null | grep -q 'libcairo\.so\.2' && ldconfig -p 2>/dev/null | grep -q 'libpangocairo-1\.0\.so\.0'; then
       report ok decor.libs "cairo and pango present: titles and buttons are drawn"
     else
       report warn decor.libs "cairo or pango not found: frames without titles (geometry, resize and input still work)"
     fi
-    report ok decor.settings "decorations on: button-layout ${CFG[windowbuttons]:-${bl:-GNOME default}}${CFG[windowbuttons]:+ (-windowbuttons)}, titlebar actions ${td:-toggle-maximize}/${tm:-lower}/${tr:-menu}, font ${tf:-system}, color-scheme ${cs:-default}, accent ${ac:-blue}" \
+    report ok decor.settings "decorations on: button-layout ${CFG[windowbuttons]:-${bl:-GNOME default}}${CFG[windowbuttons]:+ (-windowbuttons)}, titlebar actions ${td:-toggle-maximize}/${tm:-lower}/${tr:-menu}, font-name ${fn:-Adwaita Sans 11}, text-scaling-factor ${ts:-1.0}, gtk-theme ${gt:-unknown} (the $palette palette), color-scheme ${cs:-default}, accent ${ac:-blue}" \
       "The bridge follows GNOME's live settings through the settings portal (dconf fallback)."
+    report info decor.frames "GNOME's own X11 frames (mutter-x11-frames): $rframes; the bridge draws the GNOME session's frame (libadwaita, 37 px, taller at large fonts)"
   fi
 
   # capture=monitor: the bridge itself refuses RecordMonitor before mutter 51 (disabling a recorded monitor crashes

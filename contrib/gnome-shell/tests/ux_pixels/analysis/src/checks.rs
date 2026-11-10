@@ -1,11 +1,13 @@
 //! The checks of one cell: every check is a number measured the same way on the bridged window (B) and on its
-//! reference (R: the native libadwaita window for the frame, uxpattern on GNOME's own Xwayland for input, the client's
-//! own pixels for the content), and a threshold. A check that cannot be computed (a shot, a window or a log missing)
+//! reference (R: the native libadwaita window for the corners and the shadow, uxpattern framed by GNOME's own Xwayland
+//! for the header and for input, the client's own pixels for the content), and a threshold. A check that cannot be computed (a shot, a window or a log missing)
 //! is a FAIL with the reason, never a quiet pass.
 //!
 //! Geometry (logical px, the bridge's frame contract, src/xvfb/decor.rs): the window's frame rect in the shell's
-//! window list is the visible window, the content plus the 46 px header on top; the content (W x H logical, W*S x H*S
-//! X px) starts 46 px below the frame's top; the corners are rounded (15 px), the drop shadow lies outside the frame.
+//! window list is the visible window, the content plus the header on top (H logical px, the bridge log's "framed
+//! (header H logical px": GNOME's own X11 title bar, 37 at the default font), kept while the window is maximised; the
+//! content (W x H logical, W*S x H*S X px) starts H px below the frame's top; the corners are rounded (15 px), the drop
+//! shadow lies outside the frame.
 //! A shot of the logical rect (x0, y0, w, h) has w*S x h*S px; a logical point (x, y) is shot px ((x-x0)*S, (y-y0)*S).
 //! SPDX-License-Identifier: MIT
 use crate::evidence::{Evidence, Shot};
@@ -14,7 +16,8 @@ use crate::locate::{self, Found};
 use crate::pattern::{self, target_centres, C, CODE_BITS, CODE_CELL, CODE_X, CODE_Y, CORNERS};
 use crate::proto;
 
-pub const HEADER: i64 = 46;
+/// The header's height when the bridge's log does not say it (GNOME's own X11 title bar at the default font).
+pub const HEADER: i64 = 37;
 pub const RADIUS: i64 = 15;
 pub const BRI: &str = "uxpat-bri";
 pub const NAT: &str = "uxnat";
@@ -107,10 +110,10 @@ pub const METRICS: [(&str, &[(&str, &str)]); 6] = [
         &[
             ("header height (px)", "B == R"),
             ("header width - content width (px)", "B == 0"),
-            ("header crop MAE vs native (0..255)", "B <= 8"),
-            ("title ink contrast vs native (0..255)", "|B-R| <= 24"),
-            ("header rows over the maximised window", "B == 0"),
-            ("maximised top band px != the client's", "B == 0"),
+            ("header crop MAE vs R's frame (0..255)", "B <= 8"),
+            ("title ink contrast vs R's frame (0..255)", "|B-R| <= 24"),
+            ("client px in the maximised header band", "B == 0"),
+            ("maximised client rows below the header != the client's", "B == 0"),
         ],
     ),
     (
@@ -424,10 +427,20 @@ fn view<'a>(e: &'a Evidence, shot: &str, state: &str, title: &str) -> Result<Vie
     })
 }
 
+/// The bridged window's header height (logical px): its log's `framed (header H logical px`, else [`HEADER`].
+pub fn header_h(e: &Evidence) -> i64 {
+    e.bridge_log
+        .as_deref()
+        .and_then(|l| l.split("framed (header ").nth(1))
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(HEADER)
+}
+
 /// The bridged window's view, its content's expected origin (shot px) and the client found in it.
 fn bridged(e: &Evidence) -> Result<(View<'_>, (i64, i64), Found), String> {
     let b = view(e, "bri", "bri", BRI)?;
-    let want = (b.v.x, b.v.y + HEADER * e.s);
+    let want = (b.v.x, b.v.y + header_h(e) * e.s);
     let f = locate::locate(b.img, e.content.0 * e.s, e.content.1 * e.s, 1);
     Ok((b, want, f))
 }
@@ -437,6 +450,14 @@ fn native(e: &Evidence) -> Result<(View<'_>, (i64, i64)), String> {
     let n = view(e, "nat", "nat", NAT)?;
     let hdr = n.v.h - e.content.1 * e.s;
     Ok((View { img: n.img, v: n.v }, (n.v.x, n.v.y + hdr)))
+}
+
+/// R's frame: the same client framed by GNOME's own Xwayland (the header's reference), its view and its content's
+/// origin (its title bar above it: its frame's h - H).
+fn reference(e: &Evidence) -> Result<(View<'_>, (i64, i64)), String> {
+    let r = view(e, "ref", "ref", REF)?;
+    let hdr = r.v.h - e.content.1 * e.s;
+    Ok((View { img: r.img, v: r.v }, (r.v.x, r.v.y + hdr)))
 }
 
 // ---- corner -------------------------------------------------------------------------------------------------------
@@ -535,7 +556,7 @@ fn origin_class(e: &Evidence) -> Result<Vec<M>, String> {
             .iter()
             .map(|dx| {
                 let mut k = 0;
-                while k < HEADER * s && is_outside(img.get(x0 + dx, top - 1 - k)) {
+                while k < header_h(e) * s && is_outside(img.get(x0 + dx, top - 1 - k)) {
                     k += 1;
                 }
                 k
@@ -550,7 +571,7 @@ fn origin_class(e: &Evidence) -> Result<Vec<M>, String> {
     // the content's foot: its last 52 x S rows and the 12 x S rows under it (the base's band below the content), at
     // its middle column, are never the bare wallpaper
     let foot = |img: &Img, x0: i64, y0: i64| {
-        (y0 + ch - (HEADER + 6) * s..y0 + ch + GAP_BAND * s)
+        (y0 + ch - (header_h(e) + 6) * s..y0 + ch + GAP_BAND * s)
             .filter(|&y| wall_at(img.get(x0 + cw / 2, y), y - (y0 + ch) + 1, s))
             .count()
     };
@@ -599,7 +620,7 @@ fn origin_class(e: &Evidence) -> Result<Vec<M>, String> {
             foot_b == 0,
             format!(
                 "V2: no unwritten (transparent) rows in the content's last {} px and the {} px below it",
-                (HEADER + 6) * s,
+                (header_h(e) + 6) * s,
                 GAP_BAND * s
             ),
         ),
@@ -609,21 +630,24 @@ fn origin_class(e: &Evidence) -> Result<Vec<M>, String> {
 // ---- header -------------------------------------------------------------------------------------------------------
 fn header_class(e: &Evidence) -> Result<Vec<M>, String> {
     let s = e.s;
+    let hh = header_h(e);
     let cw = e.content.0 * s;
     let (b, want, _) = bridged(e)?;
-    let (n, nwant) = native(e)?;
+    // R's frame (the same client on GNOME's own Xwayland, a GNOME session's libadwaita frame) is the header's
+    // reference; the corners and the shadow keep the native window's until v_realr
+    let (n, nwant) = reference(e)?;
     // height: window px rows above the content's first row, at a quarter of the width (clear of title and buttons)
     let (h_b, h_r) = (
         rows_above(b.img, want.0 + cw / 4, want.1),
         rows_above(n.img, nwant.0 + cw / 4, nwant.1),
     );
     // width: the window px run through the header's middle row
-    let mid = |y: i64| y - HEADER * s / 2;
+    let mid = |y: i64| y - hh * s / 2;
     let (a_b, z_b) = run_x(b.img, want.0 + cw / 4, mid(want.1));
     let (a_r, z_r) = run_x(n.img, nwant.0 + cw / 4, mid(nwant.1));
     let (w_b, w_r) = (z_b - a_b + 1 - cw, z_r - a_r + 1 - cw);
     // the header band left of the title (x 40..120 logical px of the content), its full height
-    let (bx, bw, bh) = (40 * s, 80 * s, HEADER * s);
+    let (bx, bw, bh) = (40 * s, 80 * s, hh * s);
     let crop = mae_rect(
         b.img,
         want.0 + bx,
@@ -652,8 +676,8 @@ fn header_class(e: &Evidence) -> Result<Vec<M>, String> {
             h_b as f64,
             h_b == h_r,
             format!(
-                "window px rows above the content's first row (expected {} = 46 x S)",
-                HEADER * s
+                "window px rows above the content's first row (expected {} = H x S, as R's)",
+                hh * s
             ),
         ),
         m(
@@ -678,22 +702,23 @@ fn header_class(e: &Evidence) -> Result<Vec<M>, String> {
             ),
         ),
     ];
-    // the maximised window: its top rows are the client's own (V3: no header over it)
+    // the maximised window keeps its header (GNOME's own Xwayland keeps the title bar): its top H x S rows are the
+    // header, the client's first row is right below them (V3, U3: no header over the client's own rows)
     match maximised(e) {
-        Ok((rows, bad, total)) => {
+        Ok((client, bad, total)) => {
             out.push(m(
                 0.0,
-                rows as f64,
-                rows == 0,
-                "V3 (U3): rows of the header's colour over the maximised client",
+                client as f64,
+                client == 0,
+                format!("client-coloured px in the top {} rows (the header)", hh * s),
             ));
             out.push(m(
                 0.0,
                 bad as f64,
                 bad == 0,
                 format!(
-                    "{bad} of {total} px of the top {} rows differ from the client's frame",
-                    (HEADER + 6) * s
+                    "V3 (U3): {bad} of {total} px of the {} rows below the header differ from the client's frame",
+                    6 * s
                 ),
             ));
         }
@@ -706,9 +731,12 @@ fn header_class(e: &Evidence) -> Result<Vec<M>, String> {
     Ok(out)
 }
 
-/// The maximised shot against the client's own frame: (header-coloured rows, px differing, px compared).
+/// The maximised shot against the client's own frame: (px of the top H x S rows that are not the header's colour,
+/// px of the 6 x S rows below them that differ from the client's frame, px compared there). The maximised window keeps
+/// its header, as GNOME's own Xwayland keeps an X11 window's title bar: the client is the frame less the header.
 fn maximised(e: &Evidence) -> Result<(usize, usize, usize), String> {
     let s = e.s;
+    let hh = header_h(e);
     let sh = e.shot("max")?;
     let f = e.frame("max", BRI)?;
     let st = e
@@ -722,36 +750,42 @@ fn maximised(e: &Evidence) -> Result<(usize, usize, usize), String> {
     let (mw, mh) = e
         .max_client
         .ok_or("no max_client= (the maximised client's size)")?;
-    if (mw, mh) != (f.2 * s, f.3 * s) {
+    if (mw, mh) != (f.2 * s, (f.3 - hh) * s) {
         return Err(format!(
-            "the client is {mw}x{mh} X px, its maximised frame {}x{} logical",
+            "the client is {mw}x{mh} X px, its maximised frame {}x{} logical less the {hh} px header",
             f.2, f.3
         ));
     }
     let n = e.max_frame.ok_or("no max_frame=")?;
     let v = vis(sh, s, f);
-    let rows = ((HEADER + 6) * s).min(sh.img.h as i64 - v.y);
     let model = pattern::pattern(mw, mh, n);
     let (b, _, _) = bridged(e)?;
-    let hc = mode(b.img, b.v.x + 40 * s, b.v.y, 80 * s, HEADER * s);
-    let (mut head, mut bad, mut total) = (0, 0, 0);
-    for y in 0..rows {
-        let (mut hc_shot, mut hc_model) = (0, 0);
+    let hc = mode(b.img, b.v.x + 40 * s, b.v.y, 80 * s, hh * s);
+    let head = (hh * s).min(sh.img.h as i64 - v.y);
+    let mut client = 0;
+    for y in 0..head {
         for x in 0..v.w {
             let p = sh.img.get(v.x + x, v.y + y);
-            let q = model.get(x, y);
-            total += 1;
-            if diff(p, q) > 2 {
-                bad += 1;
+            // a header px: its colour, or its title's and controls' ink, never a colour of the client's frame
+            if !near(p, hc, 6) && diff(p, model.get(x, y)) <= 2 {
+                client += 1;
             }
-            hc_shot += near(p, hc, 6) as i64;
-            hc_model += near(q, hc, 6) as i64;
-        }
-        if hc_shot * 2 >= v.w && hc_model * 2 < v.w {
-            head += 1;
         }
     }
-    Ok((head, bad, total))
+    let rows = (6 * s).min(sh.img.h as i64 - v.y - head);
+    let (mut bad, mut total) = (0, 0);
+    for y in 0..rows.max(0) {
+        for x in 0..v.w {
+            total += 1;
+            if diff(sh.img.get(v.x + x, v.y + head + y), model.get(x, y)) > 2 {
+                bad += 1;
+            }
+        }
+    }
+    if total == 0 {
+        return Err("the maximised shot ends at the header".into());
+    }
+    Ok((client, bad, total))
 }
 
 // ---- shadow -------------------------------------------------------------------------------------------------------

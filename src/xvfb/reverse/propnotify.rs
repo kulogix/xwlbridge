@@ -157,6 +157,7 @@ impl State {
                     && self.windows.contains_key(&e.window) =>
             {
                 let title = self.title(e.window);
+                let mut changed = false;
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     if let Role::Toplevel(t) = &s.role {
                         super::send_title(t, &title);
@@ -168,8 +169,14 @@ impl State {
                     {
                         c.state.title = title;
                         c.dirty = true;
+                        changed = true;
                         self.title_changed_at = Some(Instant::now());
                     }
+                }
+                // a title whose line needs another title bar height (a
+                // rewrite of the same title lays out nothing)
+                if changed {
+                    self.reheader(e.window);
                 }
                 self.paint_header(e.window);
             }

@@ -2123,7 +2123,10 @@ impl Bed {
     pub(super) fn framed(mutter: bool) -> Option<Bed> {
         let mut bed = Bed::new(mutter, [])?;
         bed.state.decorations = true;
-        bed.state.decor = crate::xvfb::decor::Painter::load(false).ok();
+        // the user's session (gtk-theme Yaru, light), whatever this process's XDG_CURRENT_DESKTOP says
+        bed.state.yaru = true;
+        bed.state.dark = false;
+        bed.state.decor = crate::xvfb::decor::Painter::load(true, false).ok();
         bed.state.announce_wm().unwrap();
         Some(bed)
     }
@@ -4302,7 +4305,7 @@ pub(super) mod tests {
         // and content); the axis it does not size is the client's own size
         // as geometry, so the X content keeps its height (HORZ: 140, not
         // 140 minus the header), and the tiled height holds the header (VERT:
-        // 688 geometry, 642 content)
+        // 688 geometry, 651 content: R's 688 - 37)
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -4312,7 +4315,7 @@ pub(super) mod tests {
         let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
         for (asked, tiled, states, content) in [
             (horz, (1280, 0), [6, 5], (1280, 140)),
-            (vert, (0, 720), [7, 8], (220, 642)),
+            (vert, (0, 720), [7, 8], (220, 651)),
         ] {
             let w = bed.window((20, 80, 220, 140), false, &[asked]);
             bed.settle();
@@ -5995,17 +5998,18 @@ pub(super) mod tests {
     #[test]
     fn configure_bounds_counts_the_header_in_x_pixels_at_hidpi() {
         // S9b: the window geometry cut to the bounds is in X pixels, so the
-        // header adds its X size (46 logical -> 92 X at S=2), not its logical
+        // header adds its X size (37 logical -> 74 X at S=2), not its logical
         // size. Bounds 500x300 logical are 1000x600 X: this window's geometry
-        // is 500x612, so only the header is cut (content 500x508).
+        // is 500x614, so only the header is cut (content 500x526; with the
+        // logical header it would be 563).
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
         set_sync_scale(&mut bed, 2);
         bed.mutter.books().bounds = Some((500, 300));
-        let w = bed.window((20, 20, 500, 520), false, &[]);
+        let w = bed.window((20, 20, 500, 540), false, &[]);
         bed.settle();
-        assert_eq!(x_size(&bed, w), (500, 508));
+        assert_eq!(x_size(&bed, w), (500, 526));
     }
 
     #[test]
@@ -12340,7 +12344,7 @@ pub(super) mod tests {
         if std::env::var_os("XWLBRIDGE_TEST_NO_DECOR").is_some() {
             return false;
         }
-        crate::xvfb::decor::Painter::load(false).is_ok()
+        crate::xvfb::decor::Painter::load(true, false).is_ok()
     }
 
     /// [`Bed::framed`], or None with the reason logged: no Xvfb, or no
@@ -12500,39 +12504,104 @@ pub(super) mod tests {
         (g.width, g.height)
     }
 
+    /// v_ssdheader T1: GNOME's own Xwayland keeps a maximised X11 window's
+    /// title bar (measured on GNOME 50.1: the frame is the work area, the
+    /// client the frame less the 37 px title bar, `_NET_FRAME_EXTENTS`
+    /// 0,0,37,0, square corners, no shadow). A maximised configure of the
+    /// work area (1280x688 window geometry) gives X the work area less the
+    /// header, keeps the header attached (one paint, square) above it with
+    /// every edge tiled (no margin) and no shadow, commits the work area as
+    /// the window geometry with a whole-content opaque region, and keeps the
+    /// extents. At S = 1, 2 and 2 on a 125 % monitor. Mutations: M1 (the
+    /// maximised frame NONE again), M2 (`configure_size` subtracts nothing
+    /// for a maximise), M3 (`s.maximized` back in paint_chrome's guard), M4
+    /// (`!s.maximized` back in publish_frame_extents).
+    #[cfg(feature = "gnome")]
     #[test]
-    fn a_maximised_window_gets_no_header_attach_after_its_configure() {
-        // U3: maximise detaches the header; the X resize's ConfigureNotify then must not re-attach it
+    fn a_maximised_window_keeps_its_header_above_its_content() {
+        for (scale, fractional) in [(1u32, None), (2, None), (2, Some(1.25))] {
+            maximised_header_case(scale, fractional);
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    fn maximised_header_case(scale: u32, fractional: Option<f64>) {
+        use crate::xvfb::decor::{FrameGeom, HEADER_HEIGHT, TILE_ALL};
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
-        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
-        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
-        let w = shown_framed(&mut bed);
+        set_sync_scale(&mut bed, scale);
+        if let Some(f) = fractional {
+            set_monitor_scale(&mut bed, f);
+        }
+        let case = format!("S {scale} {fractional:?}");
+        let w = shown_depth(&mut bed, 24, 220, 140);
+        bed.client.sync().unwrap();
+        bed.settle();
         let (_, lines) = crate::logcap::capture(|| {
-            bed.ask_state(w, 1, vert, horz);
+            // xdg_toplevel_state 1 MAXIMIZED, 4 ACTIVATED, 5-8 TILED_*
+            configure_states(&mut bed, w, (1280, 688), &[1, 4, 5, 6, 7, 8]);
+            bed.damaged(w);
             bed.settle();
         });
-        assert!(bed.state.windows[&w].maximized, "the window is maximised");
-        // the bridge resized X for the state, and X's ConfigureNotify for it was worked by the same settle
+        let sc = scale as u16;
+        let header = HEADER_HEIGHT as u16;
         assert_eq!(
             x_size(&bed, w),
-            (1280, 688),
-            "X was resized to the work area"
+            (1280 * sc, (688 - header) * sc),
+            "{case}: X is the work area less the header"
+        );
+        let s = &bed.state.windows[&w];
+        assert!(s.maximized, "{case}: maximised");
+        assert_eq!(
+            s.frame,
+            FrameGeom::framed(HEADER_HEIGHT, TILE_ALL),
+            "{case}: the header, no margin"
+        );
+        let c = s.chrome.as_ref().expect("the window's chrome");
+        assert!(c.shown, "{case}: the header stays attached");
+        assert_eq!(c.state.tiles, TILE_ALL, "{case}: square corners");
+        assert!(c.state.maximized, "{case}: the restore glyph");
+        assert!(c.shadow_buffers.is_none(), "{case}: no shadow");
+        assert_eq!(
+            paints(&lines, w),
+            (1, 0),
+            "{case}: one header paint, no shadow: {lines:?}"
+        );
+        // the header's own top-left pixel is opaque: square corners
+        let hc = buffer_commit(&bed, c.surface.id().protocol_id());
+        let b = c.buffers.as_ref().expect("header buffers");
+        let id = hc.buffer_id.expect("a header buffer");
+        let i = (0..2)
+            .find(|&i| b.buffers[i].id().protocol_id() == id)
+            .expect("the attached header buffer's index");
+        // SAFETY: `map` is the mmap of the header pool; `i < 2`
+        let px = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), b.capacity) };
+        assert_eq!(px[3], 0xff, "{case}: the header's corner pixel is opaque");
+        let commit = buffer_commit(&bed, s.surface.id().protocol_id());
+        assert_eq!(
+            commit.geometry,
+            Some((0, 0, 1280, 688)),
+            "{case}: the window geometry is the work area"
         );
         assert_eq!(
-            paints(&lines, w).0,
-            0,
-            "no header paint while maximised: {lines:?}"
+            commit.opaque,
+            Some(vec![(0, HEADER_HEIGHT, 1280, 688 - HEADER_HEIGHT)]),
+            "{case}: the whole content is opaque (square bottom corners)"
         );
-        assert!(
-            !lines
-                .iter()
-                .any(|(_, l)| l.contains(&format!("{w:#x} header painted"))),
-            "no header attach while maximised: {lines:?}"
+        let atom = bed.atom(b"_NET_FRAME_EXTENTS");
+        let r = bed
+            .client
+            .get_property(false, w, atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let extents: Vec<u32> = r.value32().map(|v| v.collect()).unwrap_or_default();
+        assert_eq!(
+            extents,
+            vec![0, 0, u32::from(header * sc), 0],
+            "{case}: the extents keep the title bar"
         );
-        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
-        assert!(!c.shown, "the header stays detached while maximised");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
@@ -12565,23 +12634,1427 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// The (r, g, b) of logical pixel (x, y) of `w`'s attached header buffer
+    /// (S = 1).
+    fn header_pixel(bed: &Bed, w: Window, (x, y): (usize, usize)) -> (u8, u8, u8) {
+        let c = bed.state.windows[&w].chrome.as_ref().expect("a chrome");
+        let commit = buffer_commit(bed, c.surface.id().protocol_id());
+        let b = c.buffers.as_ref().expect("header buffers");
+        let id = commit.buffer_id.expect("a header buffer");
+        let i = (0..2)
+            .find(|&i| b.buffers[i].id().protocol_id() == id)
+            .expect("the attached header buffer's index");
+        // SAFETY: `map` is the mmap of the header pool; `i < 2`
+        let px = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(i)), b.capacity) };
+        let p = &px[y * usize::from(b.width) * 4 + x * 4..][..4];
+        (p[2], p[1], p[0])
+    }
+
+    /// The compositor released `w`'s header buffers (the fake sends no
+    /// `wl_buffer.release`, and a header has no cache to keep: a test that
+    /// repaints a header more than twice says when mutter would have released
+    /// them). The shadow's buffers stay as they are: its cache re-attaches a
+    /// held buffer.
+    fn release_header(bed: &mut Bed, w: Window) {
+        let c = bed
+            .state
+            .windows
+            .get_mut(&w)
+            .unwrap()
+            .chrome
+            .as_mut()
+            .unwrap();
+        if let Some(b) = c.buffers.as_mut() {
+            b.busy = [false; 2];
+        }
+    }
+
+    /// v_ssdheader T10: the header is active while the compositor says the
+    /// window is activated (mutter's `meta_window_appears_focused`, which its
+    /// own Xwayland writes as `_NET_WM_STATE_FOCUSED` on the frame), with no
+    /// keyboard on the window at all; backdrop otherwise. Mutation M12: the
+    /// keyboard's focus (`keyboard_on`) again.
+    #[cfg(feature = "gnome")]
     #[test]
-    fn a_configure_of_a_window_whose_state_says_maximised_or_fullscreen_attaches_no_header() {
-        // U3, the guard itself: paint_header must not paint while the window is maximised or fullscreen even when its
-        // frame is still framed (the state flag set, the frame not yet NONE). `configure_states` sets the two
-        // together, so the flow never has that; this test sets the flag alone, then delivers the X resize's
-        // ConfigureNotify (which marks the chrome dirty), so that only paint_header's own check keeps the header off.
+    fn the_header_is_active_while_the_window_is_activated() {
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
-        for state in ["maximised", "fullscreen"] {
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        assert_ne!(bed.state.keyboard_on, Some(w), "no keyboard enter");
+        let g = content_commits(&bed, w, 0)
+            .pop()
+            .and_then(|c| c.geometry)
+            .expect("a committed window geometry");
+        let m = bed.state.decor_metrics();
+        let to8 = |c: [f64; 4]| {
+            let v = |f: f64| (f * 255.0).round() as u8;
+            (v(c[0]), v(c[1]), v(c[2]))
+        };
+        for activated in [true, false, true] {
+            release_header(&mut bed, w);
+            // xdg_toplevel_state 4 ACTIVATED
+            let states: &[u32] = if activated { &[4] } else { &[] };
+            configure_states(&mut bed, w, (g.2, g.3), states);
+            bed.settle();
+            let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+            assert_eq!(c.state.active, activated, "activated {activated}");
+            assert!(!c.dirty, "repainted");
+            let want = to8(if activated {
+                m.bg_active
+            } else {
+                m.bg_backdrop
+            });
+            assert_eq!(
+                header_pixel(&bed, w, (20, 2)),
+                want,
+                "activated {activated}: the header's background"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// Presses `w`'s header control `b` (its centre) with button 1: whether
+    /// the header took the press.
+    fn press_control(bed: &mut Bed, w: Window, b: crate::xvfb::decor::Button, serial: u32) -> bool {
+        let s = &bed.state.windows[&w];
+        let c = s.chrome.as_ref().unwrap();
+        let m = bed.state.decor_metrics();
+        let (x, y, cw, ch) = crate::xvfb::decor::button_rects(
+            &m,
+            f64::from(s.width),
+            s.frame.header,
+            &c.state.layout,
+        )
+        .into_iter()
+        .find(|r| r.0 == b)
+        .map(|r| (r.1, r.2, r.3, r.4))
+        .unwrap_or_else(|| panic!("{b:?} is drawn"));
+        // content-local: the header is above the content
+        let p = (x + cw / 2.0, y + ch / 2.0 - f64::from(s.frame.header));
+        bed.state.header_press(w, 1, serial, p)
+    }
+
+    /// v_ssdheader T13 (the window side): every window kind GNOME's own
+    /// Xwayland was measured with draws the controls its frames client draws
+    /// (minimise always, maximise unless fixed-size, close unless Motif
+    /// removes it): plain, DIALOG, UTILITY, transient, modal DIALOG,
+    /// skip-taskbar, the Motif variants, fixed size, a fixed DIALOG and one
+    /// fixed axis. A click on a drawn control that mutter refuses does
+    /// nothing (a dialog's minimise and maximise: no request goes); a restore
+    /// and a close work. Mutation M19: the old `Layout::allowed` (mutter's
+    /// features) for drawing.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_controls_follow_the_frames_client_rule_on_shown_windows() {
+        use crate::xvfb::decor::Button::{Close, Maximize, Minimize};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let type_atom = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        let state_atom = bed.atom(b"_NET_WM_STATE");
+        let motif = bed.atom(b"_MOTIF_WM_HINTS");
+        let dialog = bed.atom(b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let utility = bed.atom(b"_NET_WM_WINDOW_TYPE_UTILITY");
+        let skip = bed.atom(b"_NET_WM_STATE_SKIP_TASKBAR");
+        let modal = bed.atom(b"_NET_WM_STATE_MODAL");
+        let parent = shown_framed(&mut bed);
+        let all3 = vec![Minimize, Maximize, Close];
+        #[derive(Default)]
+        struct Props {
+            kind: Option<u32>,
+            state: Vec<u32>,
+            transient: bool,
+            motif: Option<u32>,
+            size: Option<((u32, u32), (u32, u32))>,
+        }
+        let rows = [
+            ("plain", Props::default(), all3.clone()),
+            (
+                "DIALOG",
+                Props {
+                    kind: Some(dialog),
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "UTILITY",
+                Props {
+                    kind: Some(utility),
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "transient",
+                Props {
+                    transient: true,
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "modal DIALOG",
+                Props {
+                    kind: Some(dialog),
+                    transient: true,
+                    state: vec![modal],
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "skip-taskbar",
+                Props {
+                    state: vec![skip],
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "Motif without minimise",
+                Props {
+                    motif: Some(4 | 2 | 16 | 32),
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "Motif without close",
+                Props {
+                    motif: Some(1 | 32),
+                    ..Default::default()
+                },
+                vec![Minimize, Maximize],
+            ),
+            (
+                "Motif with only CLOSE",
+                Props {
+                    motif: Some(32),
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+            (
+                "fixed size",
+                Props {
+                    size: Some(((220, 140), (220, 140))),
+                    ..Default::default()
+                },
+                vec![Minimize, Close],
+            ),
+            (
+                "fixed DIALOG",
+                Props {
+                    kind: Some(dialog),
+                    size: Some(((220, 140), (220, 140))),
+                    ..Default::default()
+                },
+                vec![Minimize, Close],
+            ),
+            (
+                "one fixed axis",
+                Props {
+                    size: Some(((220, 100), (220, 900))),
+                    ..Default::default()
+                },
+                all3.clone(),
+            ),
+        ];
+        let mut dialog_window = None;
+        for (what, props, want) in rows {
+            let w = unmapped_window(&bed, (40, 40, 220, 140));
+            if let Some(k) = props.kind {
+                bed.client
+                    .change_property32(PropMode::REPLACE, w, type_atom, AtomEnum::ATOM, &[k])
+                    .unwrap();
+            }
+            if !props.state.is_empty() {
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        state_atom,
+                        AtomEnum::ATOM,
+                        &props.state,
+                    )
+                    .unwrap();
+            }
+            if props.transient {
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        AtomEnum::WM_TRANSIENT_FOR,
+                        AtomEnum::WINDOW,
+                        &[parent],
+                    )
+                    .unwrap();
+            }
+            if let Some(f) = props.motif {
+                bed.client
+                    .change_property32(PropMode::REPLACE, w, motif, motif, &[1, f, 0, 0, 0])
+                    .unwrap();
+            }
+            if let Some((min, max)) = props.size {
+                // Xlib's whole WM_SIZE_HINTS (18 values): XGetWMNormalHints,
+                // which the frames client reads, ignores one shorter than 15
+                let mut hints = [0u32; 18];
+                hints[0] = (1 << 4) | (1 << 5);
+                (hints[5], hints[6], hints[7], hints[8]) = (min.0, min.1, max.0, max.1);
+                bed.client
+                    .change_property32(
+                        PropMode::REPLACE,
+                        w,
+                        AtomEnum::WM_NORMAL_HINTS,
+                        AtomEnum::WM_SIZE_HINTS,
+                        &hints,
+                    )
+                    .unwrap();
+            }
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            let c = bed.state.windows[&w]
+                .chrome
+                .as_ref()
+                .unwrap_or_else(|| panic!("{what}: framed"));
+            assert_eq!(c.state.layout.right, want, "{what}");
+            assert!(
+                c.state.layout.left.is_empty(),
+                "{what}: appmenu draws nothing"
+            );
+            if what == "DIALOG" {
+                dialog_window = Some(w);
+            }
+        }
+        // a dialog's minimise and maximise are drawn and refused by mutter:
+        // the press is the header's and no request goes
+        let w = dialog_window.expect("the dialog");
+        let toplevel = toplevel_of(&bed, w);
+        let d = bed.state.windows[&w].decision;
+        assert!(
+            !d.minimize && !d.maximize,
+            "mutter's dialog features: {d:?}"
+        );
+        assert!(
+            press_control(&mut bed, w, Minimize, 21),
+            "the minimise press is the header's"
+        );
+        assert!(
+            press_control(&mut bed, w, Maximize, 22),
+            "the maximise press is the header's"
+        );
+        bed.settle();
+        {
+            let books = bed.mutter.books();
+            assert!(!books.minimizes.contains(&toplevel), "no set_minimized");
+            assert!(
+                !books.state_requests.iter().any(|r| r.0 == toplevel),
+                "no maximise request: {:?}",
+                books.state_requests
+            );
+        }
+        // a maximised window's restore works, and a close
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
+        bed.ask_state(parent, 1, vert, horz);
+        bed.settle();
+        assert!(bed.state.windows[&parent].maximized, "maximised");
+        let toplevel = toplevel_of(&bed, parent);
+        assert!(press_control(&mut bed, parent, Maximize, 23));
+        bed.settle();
+        assert!(
+            bed.mutter
+                .books()
+                .state_requests
+                .iter()
+                .any(|r| (r.0, r.1) == (toplevel, 10)),
+            "unset_maximized: {:?}",
+            bed.mutter.books().state_requests
+        );
+        let (_, lines) = crate::logcap::capture(|| {
+            assert!(press_control(&mut bed, w, Close, 24));
+        });
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.contains("header: close button")),
+            "the dialog's close works: {lines:?}"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// Whether fontconfig gives DejaVu Sans for "DejaVu Sans" here (the
+    /// fonts GNOME's own Xwayland was measured with: 37 at 11 pt, 45 at 24).
+    fn dejavu_here() -> bool {
+        match std::process::Command::new("fc-match")
+            .args(["-f", "%{family}", "DejaVu Sans:bold"])
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains("DejaVu Sans"),
+            Err(_) => std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+                .exists(),
+        }
+    }
+
+    /// GNOME's `font-name` becomes `font` (a settings snapshot of the
+    /// defaults otherwise), as the settings portal tells it live.
+    #[cfg(feature = "gnome")]
+    fn set_font(bed: &mut Bed, font: &str) {
+        let settings = crate::xvfb::decor_settings::Settings {
+            font_name: font.into(),
+            gtk_theme: "Yaru".into(),
+            ..Default::default()
+        };
+        bed.state.apply_settings(&settings);
+        bed.settle();
+        // the client draws at its new size: the frame commits (commit-hold)
+        let ws: Vec<Window> = bed.state.windows.keys().copied().collect();
+        for w in ws {
+            bed.damaged(w);
+        }
+        bed.settle();
+    }
+
+    /// A framed window `size` big at (60, 100) with WM_NORMAL_HINTS `hints`
+    /// (18 values; None: none), shown and painted.
+    fn shown_framed_sized(bed: &mut Bed, size: (u16, u16), hints: Option<[u32; 18]>) -> Window {
+        let w = unmapped_window(bed, (60, 100, size.0, size.1));
+        if let Some(h) = hints {
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &h,
+                )
+                .unwrap();
+        }
+        bed.client.map_window(w).unwrap();
+        redirect(bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.damaged(w);
+        bed.settle();
+        assert!(
+            bed.state.windows[&w].chrome.as_ref().unwrap().shown,
+            "the header is attached"
+        );
+        w
+    }
+
+    /// The window geometry size of `w`'s newest content commit (logical).
+    fn committed_size(bed: &Bed, w: Window) -> (i32, i32) {
+        let g = buffer_commit(bed, bed.state.windows[&w].surface.id().protocol_id())
+            .geometry
+            .expect("a committed window geometry");
+        (g.2, g.3)
+    }
+
+    /// The X window's (y, width, height) on the X server.
+    fn x_geometry(bed: &Bed, w: Window) -> (i16, u16, u16) {
+        let g = bed.state.x.get_geometry(w).unwrap().reply().unwrap();
+        (g.y, g.width, g.height)
+    }
+
+    /// v_ssdheader T6a/e/f: a title bar height change of a free window (font
+    /// 11 pt -> 24 pt -> 11 pt; GNOME's own Xwayland: 37 -> 45 -> 37): the
+    /// visible frame (window geometry) stays, the X content loses (gains) the
+    /// difference d and moves down (up) by it, the extents follow, and the
+    /// desktop's content rectangle is re-expressed (y + d); the reheader's
+    /// own ConfigureNotify is no move of the client's (nothing pending,
+    /// nothing sent). After it the header's input region is its new height,
+    /// and the toplevel's size limits carry the new header. At S = 1 and 2.
+    /// Mutations M9 (no reheader from apply_settings) and M15 (the input
+    /// region follows the width only).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_keeps_a_free_windows_frame() {
+        use crate::xvfb::winsync::Rect;
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            sync_features(&mut bed, &[]);
+            let sc = scale as i32;
+            let h11 = bed.state.header_height_for("");
+            set_font(&mut bed, "DejaVu Sans 24");
+            let h24 = bed.state.header_height_for("");
+            set_font(&mut bed, "DejaVu Sans 11");
+            let d = h24 - h11;
+            if d <= 0 {
+                eprintln!("skipped: no taller title line at 24 pt here");
+                return;
+            }
+            if dejavu_here() {
+                assert_eq!((h11, h24), (37, 45), "GNOME's own Xwayland's heights");
+            }
+            let w = shown_framed_sized(&mut bed, (400 * scale as u16, 300 * scale as u16), None);
+            let toplevel = toplevel_of(&bed, w);
+            let (y0, xw, xh) = x_geometry(&bed, w);
+            let frame0 = committed_size(&bed, w);
+            // the desktop has the window where X is
+            let at = bed.state.windows[&w].at;
+            let content = Rect::new(
+                i32::from(at.0) / sc,
+                i32::from(at.1) / sc,
+                i32::from(xw) / sc,
+                i32::from(xh) / sc,
+            );
+            // (at S = 1, where the desktop's logical position is X's)
+            if scale == 1 {
+                bed.state.desktop_geometry(
+                    w,
+                    Rect::new(content.x, content.y - h11, content.w, content.h + h11),
+                    0,
+                    1,
+                );
+            }
+            bed.settle();
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            set_font(&mut bed, "DejaVu Sans 24");
+            let case = format!("S {scale}");
+            assert_eq!(
+                bed.state.windows[&w].frame.header, h24,
+                "{case}: the new header"
+            );
+            assert_eq!(
+                x_geometry(&bed, w),
+                (y0 + (d * sc) as i16, xw, xh - (d * sc) as u16),
+                "{case}: the content loses d rows and moves down by d"
+            );
+            assert_eq!(
+                committed_size(&bed, w),
+                frame0,
+                "{case}: the visible frame stays"
+            );
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(vec![0, 0, (h24 * sc) as u32, 0]),
+                "{case}: the extents"
+            );
+            // (with the desktop's report, at S = 1)
+            if scale == 1 {
+                let sync = bed.state.sync.as_ref().unwrap();
+                assert_eq!(
+                    sync.geo.desk(w),
+                    Some(Rect::new(
+                        content.x,
+                        content.y + d,
+                        content.w,
+                        content.h - d
+                    )),
+                    "{case}: the desktop's content rectangle re-expressed"
+                );
+                assert!(
+                    !sync.geo.pending(w),
+                    "{case}: the reheader's own resize is no client move"
+                );
+                assert!(
+                    sync.sent.is_empty(),
+                    "{case}: nothing sent: {:?}",
+                    sync.sent
+                );
+            }
+            // (f) the header's input region is the new header high; the size
+            // limits carry it
+            let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+            assert_eq!(c.input_size.1, h24, "{case}: the header's input region");
+            let input = buffer_commit(&bed, c.surface.id().protocol_id())
+                .input
+                .expect("a header input region");
+            assert!(
+                input
+                    .iter()
+                    .any(|&(x, y, w, h)| x <= 10 && y < h24 && x + w > 10 && y + h >= h24),
+                "{case}: the header's last row takes input: {input:?}"
+            );
+            let books = bed.mutter.books();
+            assert!(
+                books.min_sizes.iter().rev().any(|m| m.0 == toplevel),
+                "{case}: the size limits went again"
+            );
+            drop(books);
+            // and back
+            set_font(&mut bed, "DejaVu Sans 11");
+            assert_eq!(x_geometry(&bed, w), (y0, xw, xh), "{case}: back");
+            assert_eq!(committed_size(&bed, w), frame0, "{case}: the frame stays");
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(vec![0, 0, (h11 * sc) as u32, 0]),
+                "{case}: the extents back"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// WM_NORMAL_HINTS with PMinSize `min`, PMaxSize `max` (0: none),
+    /// PBaseSize `base` and PResizeInc `inc` (None: none).
+    fn hints18(
+        min: Option<(u32, u32)>,
+        max: Option<(u32, u32)>,
+        base_inc: Option<((u32, u32), (u32, u32))>,
+    ) -> [u32; 18] {
+        let mut h = [0u32; 18];
+        if let Some(m) = min {
+            h[0] |= 1 << 4;
+            (h[5], h[6]) = m;
+        }
+        if let Some(m) = max {
+            h[0] |= 1 << 5;
+            (h[7], h[8]) = m;
+        }
+        if let Some((base, inc)) = base_inc {
+            h[0] |= (1 << 6) | (1 << 8);
+            (h[9], h[10]) = inc;
+            (h[15], h[16]) = base;
+        }
+        h
+    }
+
+    /// v_ssdheader T6b-d: a window whose size hints pin its content follows
+    /// GNOME's own Xwayland (measured, 11 pt -> 24 pt -> 11 pt): a fixed-size
+    /// window (min = max 400x240) keeps its content and its visible frame
+    /// grows by d (277 -> 285 -> 277), the content moving down by d; one at
+    /// its minimum height (268) keeps 268 and its frame grows (305 -> 313 ->
+    /// 305); a resize-increment window (base 10, increment 17) snaps its
+    /// content down (265 -> 248) under a frame of 293 and gets 265 / 302 back
+    /// (the frame it should have is remembered, not re-derived from 293).
+    /// The toplevel's limits carry the new header. Mutations M14 (the hints
+    /// ignored) and M16 (the target taken from the current frame).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_of_a_pinned_window_follows_its_hints() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        if !dejavu_here() {
+            eprintln!(
+                "skipped: fontconfig has no DejaVu Sans here (the measured heights are DejaVu's)"
+            );
+            return;
+        }
+        set_font(&mut bed, "DejaVu Sans 11");
+        assert_eq!(bed.state.header_height_for(""), 37);
+        let fixed = shown_framed_sized(
+            &mut bed,
+            (400, 240),
+            Some(hints18(Some((400, 240)), Some((400, 240)), None)),
+        );
+        let at_min = shown_framed_sized(
+            &mut bed,
+            (400, 268),
+            Some(hints18(Some((1, 268)), None, None)),
+        );
+        let incr = shown_framed_sized(
+            &mut bed,
+            (400, 265),
+            Some(hints18(None, None, Some(((10, 10), (1, 17))))),
+        );
+        let ys: Vec<i16> = [fixed, at_min, incr]
+            .iter()
+            .map(|&w| x_geometry(&bed, w).0)
+            .collect();
+        // (name, window, frame and content at 11 pt, at 24 pt)
+        let rows = [
+            ("fixed", fixed, (277, 240), (285, 240)),
+            ("at its minimum", at_min, (305, 268), (313, 268)),
+            ("increments", incr, (302, 265), (293, 248)),
+        ];
+        for (name, w, (f11, c11), _) in rows {
+            assert_eq!(committed_size(&bed, w).1, f11, "{name}: 11 pt frame");
+            assert_eq!(x_geometry(&bed, w).2, c11, "{name}: 11 pt content");
+        }
+        set_font(&mut bed, "DejaVu Sans 24");
+        for (i, (name, w, _, (f24, c24))) in rows.into_iter().enumerate() {
+            assert_eq!(bed.state.windows[&w].frame.header, 45, "{name}");
+            assert_eq!(committed_size(&bed, w).1, f24, "{name}: 24 pt frame");
+            assert_eq!(x_geometry(&bed, w).2, c24, "{name}: 24 pt content");
+            assert_eq!(
+                x_geometry(&bed, w).0,
+                ys[i] + 8,
+                "{name}: the content moves down by d"
+            );
+        }
+        let toplevel = toplevel_of(&bed, fixed);
+        assert_eq!(
+            bed.mutter
+                .books()
+                .min_sizes
+                .iter()
+                .rev()
+                .find(|m| m.0 == toplevel),
+            Some(&(toplevel, 400, 240 + 45)),
+            "the fixed window's limits carry the new header"
+        );
+        set_font(&mut bed, "DejaVu Sans 11");
+        for (i, (name, w, (f11, c11), _)) in rows.into_iter().enumerate() {
+            assert_eq!(
+                committed_size(&bed, w).1,
+                f11,
+                "{name}: back at 11 pt, frame"
+            );
+            assert_eq!(x_geometry(&bed, w).2, c11, "{name}: back at 11 pt, content");
+            assert_eq!(x_geometry(&bed, w).0, ys[i], "{name}: back up");
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_ssdheader T6g: a maximised window's frame is the work area whatever
+    /// the header: a title bar height change gives X the work area less the
+    /// new header (688 - 45 = 643 here; GNOME's own Xwayland: 650 - 45 = 605
+    /// with its taller panel at 24 pt), the window geometry stays the work
+    /// area, and the restore glyph's square header stays.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_of_a_maximised_window_keeps_the_work_area() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        set_font(&mut bed, "DejaVu Sans 11");
+        let w = shown_framed_sized(&mut bed, (400, 300), None);
+        configure_states(&mut bed, w, (1280, 688), &[1, 4, 5, 6, 7, 8]);
+        bed.damaged(w);
+        bed.settle();
+        let h11 = bed.state.windows[&w].frame.header;
+        assert_eq!(
+            x_geometry(&bed, w).2,
+            (688 - h11) as u16,
+            "maximised under the header"
+        );
+        set_font(&mut bed, "DejaVu Sans 24");
+        let h24 = bed.state.windows[&w].frame.header;
+        if h24 == h11 {
+            eprintln!("skipped: no taller title line at 24 pt here");
+            return;
+        }
+        assert_eq!(
+            x_geometry(&bed, w).2,
+            (688 - h24) as u16,
+            "the work area less the new header"
+        );
+        assert_eq!(
+            committed_size(&bed, w),
+            (1280, 688),
+            "the frame is the work area"
+        );
+        let s = &bed.state.windows[&w];
+        assert!(
+            s.maximized && s.frame.tiles == crate::xvfb::decor::TILE_ALL,
+            "still maximised"
+        );
+        // the font change resizes the top bar too: the compositor's configure for the new work area can come before
+        // the window's commit, and the reheader then follows that newest maximised size, not the committed one
+        // (measured on GNOME 50.1: 24 pt frame (0,70,1280,650), back at 11 pt (0,32,1280,688), client 651)
+        let toplevel = toplevel_of(&bed, w);
+        let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 650, &[1, 4, 5, 6, 7, 8]);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            x_geometry(&bed, w).2,
+            (650 - h24) as u16,
+            "a smaller work area"
+        );
+        let settings = crate::xvfb::decor_settings::Settings {
+            font_name: "DejaVu Sans 11".into(),
+            gtk_theme: "Yaru".into(),
+            ..Default::default()
+        };
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 1280, 688, &[1, 4, 5, 6, 7, 8]);
+        // the configure is worked (X resized, its commit held for the client's draw), then the font changes
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        bed.turn();
+        assert_eq!(committed_size(&bed, w), (1280, 650), "not committed yet");
+        bed.state.apply_settings(&settings);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            x_geometry(&bed, w).2,
+            (688 - h11) as u16,
+            "the newest work area less the header"
+        );
+        assert_eq!(
+            committed_size(&bed, w),
+            (1280, 688),
+            "the frame is the newest work area"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_ssdheader T6h: a font change resizes the top bar too, so the compositor's configure for a maximised
+    /// window's new work area can be worked before the X server answered the reheader's resize (measured on GNOME
+    /// 50.1's own Xwayland: 11 pt frame (0,32,1280,688), 24 pt (0,70,1280,650)): the configure's resize is registered
+    /// at the position the reheader gave X, so neither ConfigureNotify reads as the client moving itself (nothing goes
+    /// to the desktop) and X ends at the newest work area less the new header. Mutation M21: the reheader leaves the
+    /// X position the bridge keeps (`Shown::at`) stale.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_work_area_configure_after_a_reheader_is_no_client_move() {
+        use crate::xvfb::winsync::Rect;
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &[]);
+        set_font(&mut bed, "DejaVu Sans 11");
+        let w = shown_framed_sized(&mut bed, (400, 300), None);
+        configure_states(&mut bed, w, (1280, 688), &[1, 4, 5, 6, 7, 8]);
+        bed.damaged(w);
+        bed.settle();
+        let h11 = bed.state.windows[&w].frame.header;
+        let at = bed.state.windows[&w].at;
+        // the desktop has the maximised frame at the work area's origin, X under its header
+        bed.state.desktop_geometry(
+            w,
+            Rect::new(i32::from(at.0), i32::from(at.1) - h11, 1280, 688),
+            0,
+            1,
+        );
+        bed.settle();
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        let settings = crate::xvfb::decor_settings::Settings {
+            font_name: "DejaVu Sans 24".into(),
+            gtk_theme: "Yaru".into(),
+            ..Default::default()
+        };
+        bed.state.apply_settings(&settings);
+        let h24 = bed.state.windows[&w].frame.header;
+        if h24 == h11 {
+            eprintln!("skipped: no taller title line at 24 pt here");
+            return;
+        }
+        // the top bar grew: the compositor's maximised configure for the smaller work area, worked before X's answer
+        let states = TopStates {
+            maximized: true,
+            activated: true,
+            tiles: crate::xvfb::decor::TILE_ALL,
+            ..TopStates::default()
+        };
+        let c = Configured {
+            window: w,
+            size: (1280, 650),
+            states,
+            before: false,
+            asks: true,
+        };
+        bed.state.configure_size(&c, true);
+        bed.state.configure_states(w, states, false, &bed.qh);
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            x_geometry(&bed, w).2,
+            (650 - h24) as u16,
+            "the newest work area less the new header"
+        );
+        let sync = bed.state.sync.as_ref().unwrap();
+        assert!(
+            !sync
+                .sent
+                .iter()
+                .any(|r| matches!(r, crate::xvfb::winsync::Request::MoveResize { .. })),
+            "neither resize is the client's: {:?}",
+            sync.sent
+        );
+        assert!(!sync.geo.pending(w), "nothing pending");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// A settings snapshot of GNOME's defaults with `font-name` `font` (Yaru).
+    #[cfg(feature = "gnome")]
+    fn font_settings(font: &str) -> crate::xvfb::decor_settings::Settings {
+        crate::xvfb::decor_settings::Settings {
+            font_name: font.into(),
+            gtk_theme: "Yaru".into(),
+            ..Default::default()
+        }
+    }
+
+    /// The compositor configures `w` to `size` with `states` and the bridge
+    /// works it (X resized) without the client's draw, so its commit is still
+    /// held; then the font changes to `font` (as GNOME's top bar and title bar
+    /// change in the same instant); then the client draws.
+    #[cfg(feature = "gnome")]
+    fn configure_in_flight_then_font(
+        bed: &mut Bed,
+        w: Window,
+        size: (i32, i32),
+        states: &[u32],
+        font: &str,
+    ) {
+        let toplevel = toplevel_of(bed, w);
+        let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+        let before = committed_size(bed, w);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, size.0, size.1, states);
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        bed.turn();
+        let header = bed.state.windows[&w].frame.header;
+        assert_eq!(
+            i32::from(x_geometry(bed, w).2),
+            size.1 - header,
+            "the configure {size:?} was worked: X resized"
+        );
+        assert_eq!(committed_size(bed, w), before, "its commit is held");
+        bed.state.apply_settings(&font_settings(font));
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+    }
+
+    /// v_ssdheader round 2, B1: a title bar height change re-derives the
+    /// frame from the size the bridge last gave X (`x_size`), which includes
+    /// a configure of the compositor's that was worked but not committed yet
+    /// (its commit held for the client's draw), not from the geometry last
+    /// committed. A font change that changes the title bar changes GNOME's
+    /// top bar too (32 -> 70 px at 24 pt), so mutter re-sizes every tiled
+    /// window in the same instant; whichever comes first, X ends at the newest
+    /// configured geometry less the new title bar and the commit is that
+    /// geometry: a window tiled left (TILED_LEFT + TOP + BOTTOM, 640x688 ->
+    /// 640x650 at 24 pt and back), a VERT-only one (TILED_TOP + BOTTOM), and a
+    /// free window during an interactive resize (`resizing`; no size hints, so
+    /// the resize is not snapped). Mutation: "now" from the committed
+    /// geometry again.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_follows_a_configure_in_flight() {
+        // (case, the first configure and its states, then the two in-flight configures: at 24 pt, back at 11)
+        type Case = (
+            &'static str,
+            (i32, i32),
+            &'static [u32],
+            (i32, i32),
+            (i32, i32),
+        );
+        let cases: [Case; 3] = [
+            (
+                "tiled left",
+                (640, 688),
+                &[4, 5, 7, 8],
+                (640, 650),
+                (640, 688),
+            ),
+            ("VERT", (400, 688), &[4, 7, 8], (400, 650), (400, 688)),
+            (
+                "interactive resize",
+                (500, 420),
+                &[3, 4],
+                (520, 440),
+                (480, 400),
+            ),
+        ];
+        for (case, first, states, at24, back11) in cases {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, 1);
+            set_font(&mut bed, "DejaVu Sans 11");
+            let h11 = bed.state.header_height_for("");
+            let w = shown_framed_sized(&mut bed, (400, 300), None);
+            configure_states(&mut bed, w, first, states);
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(
+                (i32::from(x_geometry(&bed, w).2), committed_size(&bed, w)),
+                (first.1 - h11, first),
+                "{case}: configured at 11 pt"
+            );
+            configure_in_flight_then_font(&mut bed, w, at24, states, "DejaVu Sans 24");
+            let h24 = bed.state.windows[&w].frame.header;
+            if h24 == h11 {
+                eprintln!("skipped: no taller title line at 24 pt here");
+                return;
+            }
+            assert_eq!(
+                i32::from(x_geometry(&bed, w).2),
+                at24.1 - h24,
+                "{case}: 24 pt: X is the newest configured geometry less the new title bar"
+            );
+            assert_eq!(
+                committed_size(&bed, w),
+                at24,
+                "{case}: 24 pt: the commit is the newest configured geometry"
+            );
+            configure_in_flight_then_font(&mut bed, w, back11, states, "DejaVu Sans 11");
+            assert_eq!(bed.state.windows[&w].frame.header, h11, "{case}");
+            assert_eq!(
+                i32::from(x_geometry(&bed, w).2),
+                back11.1 - h11,
+                "{case}: back at 11 pt: X"
+            );
+            assert_eq!(
+                committed_size(&bed, w),
+                back11,
+                "{case}: back at 11 pt: the commit"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new(), "{case}");
+        }
+    }
+
+    /// v_ssdheader round 2, B2 / M1 / M2: mutter constrains the client under
+    /// its frame without height increments and without a maximum height when
+    /// the window is maximised vertically (constraints.c:1507-1526,
+    /// 1600-1604): a terminal-like window (base 10, height increment 17)
+    /// VERT-maximised (TILED_TOP + TILED_BOTTOM) or tiled left keeps frame =
+    /// work area through 11 -> 24 -> 11 pt (X = 688 - H', never snapped to
+    /// 639); a VERT window whose PMaxSize height is below the work area is
+    /// not clamped to it. A HORZ-only window (TILED_LEFT + TILED_RIGHT) is
+    /// not tiled side by side: its height snaps as a free window's (frame 302
+    /// -> 293 -> 302, content 265 -> 248 -> 265). Mutations: the vertical
+    /// check removed (B2), the old LEFT|RIGHT predicate (M1), the maximum
+    /// applied while vertically maximised (M2).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_of_a_vertically_maximised_window_skips_its_increments() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        if !dejavu_here() {
+            eprintln!(
+                "skipped: fontconfig has no DejaVu Sans here (the measured heights are DejaVu's)"
+            );
+            return;
+        }
+        set_font(&mut bed, "DejaVu Sans 11");
+        assert_eq!(bed.state.header_height_for(""), 37);
+        let inc = hints18(None, None, Some(((10, 10), (1, 17))));
+        let vert = shown_framed_sized(&mut bed, (400, 265), Some(inc));
+        let tiled = shown_framed_sized(&mut bed, (400, 265), Some(inc));
+        let horz = shown_framed_sized(&mut bed, (400, 265), Some(inc));
+        let capped = shown_framed_sized(
+            &mut bed,
+            (400, 265),
+            Some(hints18(None, Some((2000, 400)), None)),
+        );
+        configure_states(&mut bed, vert, (400, 688), &[4, 7, 8]);
+        configure_states(&mut bed, tiled, (640, 688), &[4, 5, 7, 8]);
+        configure_states(&mut bed, horz, (1280, 302), &[4, 5, 6]);
+        configure_states(&mut bed, capped, (400, 688), &[4, 7, 8]);
+        for w in [vert, tiled, horz, capped] {
+            bed.damaged(w);
+        }
+        bed.settle();
+        // (name, window, (frame height, X height) at 11 pt and at 24 pt)
+        let rows = [
+            ("VERT increments", vert, (688, 651), (688, 643)),
+            ("tiled left increments", tiled, (688, 651), (688, 643)),
+            ("HORZ increments", horz, (302, 265), (293, 248)),
+            (
+                "VERT under its maximum height",
+                capped,
+                (688, 651),
+                (688, 643),
+            ),
+        ];
+        // (a row: name, window, (frame height, X height) at 11 pt and at 24 pt)
+        type Row = (&'static str, Window, (i32, i32), (i32, i32));
+        let check = |bed: &Bed, at: &str, pick: fn(&Row) -> (i32, i32)| {
+            for row in &rows {
+                let (name, w) = (row.0, row.1);
+                let (frame, x) = pick(row);
+                assert_eq!(committed_size(bed, w).1, frame, "{name}: {at}: the frame");
+                assert_eq!(i32::from(x_geometry(bed, w).2), x, "{name}: {at}: X");
+            }
+        };
+        check(&bed, "11 pt", |r| r.2);
+        set_font(&mut bed, "DejaVu Sans 24");
+        check(&bed, "24 pt", |r| r.3);
+        set_font(&mut bed, "DejaVu Sans 11");
+        check(&bed, "back at 11 pt", |r| r.2);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_ssdheader round 2, R3: a maximised window keeps its header, so its
+    /// title takes the title bar's clicks: a press on it moves the window
+    /// (xdg_toplevel.move: the compositor's drag of a maximised window
+    /// unmaximises it), and a second press within the double-click time
+    /// toggles the maximise, which restores it (unset_maximized) whatever its
+    /// maximise function says (the spec's F6: an unmaximise always works),
+    /// here a DIALOG's, whose maximise function is off. A dialog that is not
+    /// maximised is still not maximised by a double click. Mutation: the
+    /// restore gated on the maximise function again.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_maximised_headers_title_moves_and_a_double_click_restores_it() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let type_atom = bed.atom(b"_NET_WM_WINDOW_TYPE");
+        let dialog_type = bed.atom(b"_NET_WM_WINDOW_TYPE_DIALOG");
+        let plain = shown_framed_sized(&mut bed, (400, 300), None);
+        let dialog = unmapped_window(&bed, (80, 120, 300, 200));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                dialog,
+                type_atom,
+                AtomEnum::ATOM,
+                &[dialog_type],
+            )
+            .unwrap();
+        bed.client.map_window(dialog).unwrap();
+        redirect(&bed, dialog);
+        bed.settle();
+        bed.painted(dialog);
+        bed.damaged(dialog);
+        bed.settle();
+        assert!(
+            !bed.state.windows[&dialog].decision.maximize,
+            "a dialog has no maximise function"
+        );
+        // a not-maximised dialog: a double click does nothing
+        let dialog_top = toplevel_of(&bed, dialog);
+        let h = f64::from(bed.state.windows[&dialog].frame.header);
+        let title = (60.0, -h / 2.0);
+        assert!(bed.state.header_press(dialog, 1, 31, title));
+        assert!(bed.state.header_press(dialog, 1, 32, title));
+        bed.settle();
+        assert!(
+            !bed.mutter
+                .books()
+                .state_requests
+                .iter()
+                .any(|r| r.0 == dialog_top),
+            "no maximise of a dialog: {:?}",
+            bed.mutter.books().state_requests
+        );
+        let mut serial = 40;
+        for (name, w) in [("plain", plain), ("DIALOG", dialog)] {
+            configure_states(&mut bed, w, (1280, 688), &[1, 4, 5, 6, 7, 8]);
+            bed.damaged(w);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            assert!(
+                s.maximized && s.frame.is_framed(),
+                "{name}: maximised, header kept"
+            );
+            let h = f64::from(s.frame.header);
+            let toplevel = toplevel_of(&bed, w);
+            let title = (60.0, -h / 2.0);
+            let moves = bed.mutter.books().moves.len();
+            // one press: a move
+            assert!(bed.state.header_press(w, 1, serial, title), "{name}");
+            bed.settle();
+            {
+                let books = bed.mutter.books();
+                assert_eq!(
+                    &books.moves[moves..],
+                    &[toplevel],
+                    "{name}: the press moves the maximised window"
+                );
+                assert!(
+                    !books.state_requests.iter().any(|r| r.0 == toplevel),
+                    "{name}: one press is no toggle"
+                );
+            }
+            // the second press within the double-click time: the restore
+            assert!(bed.state.header_press(w, 1, serial + 1, title), "{name}");
+            bed.settle();
+            assert!(
+                bed.mutter
+                    .books()
+                    .state_requests
+                    .iter()
+                    .any(|r| (r.0, r.1) == (toplevel, 10)),
+                "{name}: the double click restores (unset_maximized): {:?}",
+                bed.mutter.books().state_requests
+            );
+            serial += 2;
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_ssdheader round 2, N3: a map decides its frame with the empty
+    /// title's height measured once per font settings (`blank_header`, measured
+    /// again by `apply_settings` when font-name or text-scaling-factor
+    /// changes), so the only title line it lays out is its own title's
+    /// (`reheader` at the end of `show`); a title PropertyNotify that rewrites
+    /// the same title lays out none. The warm cost of that one layout is
+    /// printed at S = 1 and 2 (`--nocapture`). Mutations: the frame decision
+    /// measured in `show` again; no measure in `apply_settings`; a reheader on
+    /// every title PropertyNotify.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_map_lays_out_only_its_own_title_line() {
+        use crate::xvfb::decor::TITLE_LINES;
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            set_font(&mut bed, "DejaVu Sans 11");
+            set_font(&mut bed, "DejaVu Sans 24");
+            let h24 = bed.state.header_height_for("");
+            let case = format!("S {scale}");
+            let name = bed.atom(b"_NET_WM_NAME");
+            let utf8 = bed.atom(b"UTF8_STRING");
+            let w = unmapped_window(&bed, (60, 100, 400, 300));
+            bed.client
+                .change_property8(PropMode::REPLACE, w, name, utf8, b"xterm")
+                .unwrap();
+            bed.client.sync().unwrap();
+            TITLE_LINES.with(|n| n.set(0));
+            bed.client.map_window(w).unwrap();
+            redirect(&bed, w);
+            bed.settle();
+            assert!(bed.state.windows.contains_key(&w), "{case}: shown");
+            assert_eq!(
+                TITLE_LINES.with(|n| n.get()),
+                1,
+                "{case}: the map laid out its own title's line only"
+            );
+            assert_eq!(
+                bed.state.windows[&w].frame.header,
+                bed.state.header_height_for("xterm"),
+                "{case}: its title bar"
+            );
+            assert!(
+                bed.state.windows[&w].frame.header >= h24,
+                "{case}: the 24 pt title bar"
+            );
+            // the same title written again: nothing to lay out
+            bed.painted(w);
+            bed.settle();
+            TITLE_LINES.with(|n| n.set(0));
+            bed.client
+                .change_property8(PropMode::REPLACE, w, name, utf8, b"xterm")
+                .unwrap();
+            bed.settle();
+            assert_eq!(
+                TITLE_LINES.with(|n| n.get()),
+                0,
+                "{case}: the same title again lays out no title line"
+            );
+            // the warm cost of the one layout the map path keeps
+            let mut us: Vec<u128> = (0..200)
+                .map(|_| {
+                    let t0 = std::time::Instant::now();
+                    std::hint::black_box(bed.state.header_height_for("xterm - a terminal"));
+                    t0.elapsed().as_micros()
+                })
+                .collect();
+            us.sort_unstable();
+            eprintln!(
+                "{case}: the show path's title line, warm: median {} us, p90 {} us, max {} us (200 layouts)",
+                us[100], us[180], us[199]
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_ssdheader T7: the header's height follows the title too: at 24 pt
+    /// an ASCII title's line is 38 px (H 45), a title of characters no font
+    /// here has (hex boxes, as GNOME's own Xwayland measured a CJK title
+    /// without a CJK font: 37) another; a title change reheaders. Mutation
+    /// M10: no reheader on a title change.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_title_change_that_changes_the_header_height_reheaders() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        set_font(&mut bed, "DejaVu Sans 24");
+        let boxes = "\u{E000}\u{E001}";
+        let (ascii, other) = (
+            bed.state.header_height_for("xterm"),
+            bed.state.header_height_for(boxes),
+        );
+        if ascii == other {
+            eprintln!("skipped: the hex-box title has the ASCII title's line here");
+            return;
+        }
+        let w = shown_framed_sized(&mut bed, (400, 300), None);
+        let name = bed.atom(b"_NET_WM_NAME");
+        let utf8 = bed.atom(b"UTF8_STRING");
+        for (title, want) in [("xterm", ascii), (boxes, other), ("xterm", ascii)] {
+            bed.client
+                .change_property8(PropMode::REPLACE, w, name, utf8, title.as_bytes())
+                .unwrap();
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(bed.state.windows[&w].frame.header, want, "{title:?}");
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(vec![0, 0, want as u32, 0]),
+                "{title:?}: the extents"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// `_NET_FRAME_EXTENTS` of `w` as its client reads it (None: no property).
+    fn frame_extents_of(bed: &Bed, w: Window) -> Option<Vec<u32>> {
+        let atom = bed.atom(b"_NET_FRAME_EXTENTS");
+        let r = bed
+            .client
+            .get_property(false, w, atom, AtomEnum::CARDINAL, 0, 4)
+            .unwrap()
+            .reply()
+            .unwrap();
+        if r.type_ == 0 {
+            return None;
+        }
+        Some(r.value32().unwrap().collect())
+    }
+
+    /// v_ssdheader T2: a fullscreen X11 window has no title bar on GNOME's own
+    /// Xwayland and mutter WRITES `_NET_FRAME_EXTENTS` 0,0,0,0 (it never
+    /// deletes it); leaving fullscreen brings the header and 0,0,37 x S,0
+    /// back. At S = 1 and 2. Mutation M5: delete instead of writing zeros.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_fullscreen_window_has_no_header_and_zero_frame_extents() {
+        use crate::xvfb::decor::{FrameGeom, HEADER_HEIGHT};
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+            let w = shown_framed(&mut bed);
+            let framed = vec![0, 0, HEADER_HEIGHT as u32 * scale, 0];
+            assert_eq!(frame_extents_of(&bed, w), Some(framed.clone()), "S {scale}");
+            bed.ask_state(w, 1, full, 0);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            assert!(s.fullscreen, "S {scale}: fullscreen");
+            assert_eq!(s.frame, FrameGeom::NONE, "S {scale}: no frame");
+            assert!(
+                !s.chrome.as_ref().unwrap().shown,
+                "S {scale}: the header is detached"
+            );
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(vec![0, 0, 0, 0]),
+                "S {scale}: the extents are written zero"
+            );
+            bed.ask_state(w, 0, full, 0);
+            bed.settle();
+            bed.damaged(w);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            assert!(!s.fullscreen, "S {scale}: restored");
+            assert!(
+                s.chrome.as_ref().unwrap().shown,
+                "S {scale}: the header is back"
+            );
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(framed),
+                "S {scale}: the title bar's extents again"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_ssdheader T3: mutter answers `_NET_REQUEST_FRAME_EXTENTS` with
+    /// 0,0,0,0 for any window before it maps (x11/events.c:991-1006,
+    /// measured on GNOME 50.1's own Xwayland), framed or not; an unframed
+    /// window keeps that answer once mapped (mutter writes the property only
+    /// for framed windows), a framed one gets its title bar's; with
+    /// `-nodecorations` the bridge answers nothing. Mutation M6: the old
+    /// 0,0,H,0 answer.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_frame_extents_request_before_map_is_answered_with_zeros() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        let framed = unmapped_window(&bed, (20, 20, 220, 140));
+        let unframed = unmapped_window(&bed, (20, 20, 220, 140));
+        // _MOTIF_WM_HINTS decorations 0: not framed
+        let motif = bed.atom(b"_MOTIF_WM_HINTS");
+        bed.client
+            .change_property32(PropMode::REPLACE, unframed, motif, motif, &[2, 0, 0, 0, 0])
+            .unwrap();
+        for w in [framed, unframed] {
+            send_client_message(&bed, w, b"_NET_REQUEST_FRAME_EXTENTS", [0; 5]);
+            bed.settle();
+            assert_eq!(
+                frame_extents_of(&bed, w),
+                Some(vec![0, 0, 0, 0]),
+                "{w:#x}: answered zero before its map"
+            );
+        }
+        for w in [framed, unframed] {
+            bed.client.map_window(w).unwrap();
+        }
+        bed.settle();
+        assert!(bed.state.windows[&framed].frame.is_framed(), "framed");
+        assert!(!bed.state.windows[&unframed].frame.is_framed(), "unframed");
+        assert_eq!(
+            frame_extents_of(&bed, framed),
+            Some(vec![0, 0, crate::xvfb::decor::HEADER_HEIGHT as u32, 0]),
+            "the framed window's title bar"
+        );
+        assert_eq!(
+            frame_extents_of(&bed, unframed),
+            Some(vec![0, 0, 0, 0]),
+            "the unframed window keeps the answer"
+        );
+        // -nodecorations answers nothing
+        bed.state.decorations = false;
+        let plain = unmapped_window(&bed, (20, 20, 220, 140));
+        send_client_message(&bed, plain, b"_NET_REQUEST_FRAME_EXTENTS", [0; 5]);
+        bed.settle();
+        assert_eq!(frame_extents_of(&bed, plain), None, "-nodecorations");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_configure_of_a_window_whose_state_says_maximised_or_fullscreen_attaches_no_header() {
+        // U3, the guard itself: paint_header must not paint while the window is fullscreen even when its frame is
+        // still framed (the state flag set, the frame not yet NONE). `configure_states` sets the two together, so
+        // the flow never has that; this test sets the flag alone, then delivers the X resize's ConfigureNotify
+        // (which marks the chrome dirty), so that only paint_header's own check keeps the header off.
+        // v_ssdheader: a maximised window keeps its header (as GNOME's own Xwayland keeps the title bar), so the
+        // same sequence with the maximised flag paints it
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        {
+            let w = shown_framed(&mut bed);
+            bed.state.windows.get_mut(&w).unwrap().maximized = true;
+            let (_, lines) = crate::logcap::capture(|| {
+                bed.state.update_header(w);
+                bed.client
+                    .configure_window(w, &ConfigureWindowAux::new().width(1280).height(651))
+                    .unwrap();
+                bed.settle();
+                bed.damaged(w);
+                bed.settle();
+            });
+            assert!(
+                paints(&lines, w).0 >= 1,
+                "the maximised window's header is painted: {lines:?}"
+            );
+            let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+            assert!(c.shown, "the header stays attached while maximised");
+            assert!(c.state.maximized, "the restore glyph");
+            bed.client.unmap_window(w).unwrap();
+            bed.settle();
+        }
+        {
+            let state = "fullscreen";
             let w = shown_framed(&mut bed);
             {
                 let s = bed.state.windows.get_mut(&w).unwrap();
-                match state {
-                    "maximised" => s.maximized = true,
-                    _ => s.fullscreen = true,
-                }
+                s.fullscreen = true;
                 assert!(s.frame.is_framed(), "the frame is still framed");
             }
             // the header is detached as the state's update does it (`update_header` with the flag set)
@@ -12611,7 +14084,8 @@ pub(super) mod tests {
 
     #[test]
     fn restoring_a_maximised_window_attaches_its_header_once() {
-        // U3: the header comes back when the state ends, exactly once
+        // U3, v_ssdheader: the header stays attached across a maximise and its restore (GNOME's own Xwayland keeps
+        // the title bar); the restore repaints it once, with rounded corners, and re-attaches the shadow once
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -12630,11 +14104,15 @@ pub(super) mod tests {
         });
         assert!(!bed.state.windows[&w].maximized, "the window is restored");
         assert_eq!(
-            paints(&lines, w).0,
-            1,
-            "exactly one header attach on restore: {lines:?}"
+            paints(&lines, w),
+            (1, 1),
+            "exactly one header paint and one shadow paint on restore: {lines:?}"
         );
-        assert!(bed.state.windows[&w].chrome.as_ref().unwrap().shown);
+        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+        assert!(c.shown);
+        assert_eq!(c.state.tiles, 0, "rounded corners again");
+        assert!(!c.state.maximized, "the maximise glyph again");
+        assert!(c.shadow_buffers.is_some(), "the shadow is back");
     }
 
     #[test]
@@ -12665,7 +14143,7 @@ pub(super) mod tests {
         let size = b.capacity;
         // the bytes of the attached buffer (1) are the header of the second paint
         let attached = unsafe { std::slice::from_raw_parts(b.map.add(b.slot(1)), size) };
-        let p = crate::xvfb::decor::Painter::load(false).unwrap();
+        let p = crate::xvfb::decor::Painter::load(true, false).unwrap();
         let mut want = vec![0u8; size];
         p.paint(&mut want, b.width, b.height, b.stride, &c.state);
         assert!(
@@ -12752,6 +14230,9 @@ pub(super) mod tests {
             for i in 0..10 {
                 let focus = if i % 2 == 0 { a } else { b };
                 for w in [a, b] {
+                    // (v_ssdheader: the header follows `activated`, so each change repaints it; mutter
+                    // releases the buffers between)
+                    release_header(&mut bed, w);
                     bed.state
                         .configure_states(w, state(w, w == focus), false, &bed.qh);
                 }
@@ -12763,11 +14244,12 @@ pub(super) mod tests {
             shadows <= 2,
             "at most 2 shadow paints for 10 focus changes, got {shadows}"
         );
-        // 10 moves of the desktop's window: the same configure, no focus change
+        // 10 moves of the desktop's window: the same configure, no focus change (the loop left `a` not
+        // activated; v_ssdheader: the header follows `activated`, so the moves must keep it)
         let (_, lines) = crate::logcap::capture(|| {
             for _ in 0..10 {
                 bed.state
-                    .configure_states(a, state(a, true), false, &bed.qh);
+                    .configure_states(a, state(a, false), false, &bed.qh);
                 bed.state.after_dispatch(&bed.qh);
             }
         });
@@ -12780,10 +14262,12 @@ pub(super) mod tests {
         );
         // a focus change after the moves: at most one shadow paint (the cached buffer is re-attached)
         let (_, lines) = crate::logcap::capture(|| {
+            release_header(&mut bed, a);
+            release_header(&mut bed, b);
             bed.state
-                .configure_states(a, state(a, false), false, &bed.qh);
+                .configure_states(a, state(a, true), false, &bed.qh);
             bed.state
-                .configure_states(b, state(b, true), false, &bed.qh);
+                .configure_states(b, state(b, false), false, &bed.qh);
             bed.state.after_dispatch(&bed.qh);
         });
         let shadows = paints(&lines, a).1 + paints(&lines, b).1;
@@ -12825,8 +14309,8 @@ pub(super) mod tests {
             "the header buffer is the header high"
         );
         assert_eq!(
-            c.input_width,
-            i32::from(s.width),
+            c.input_size,
+            (i32::from(s.width), crate::xvfb::decor::HEADER_HEIGHT),
             "the header's input region is the content wide: the margins stay with the parent"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
@@ -12855,8 +14339,8 @@ pub(super) mod tests {
             "S = 2: the header is painted at the buffer scale"
         );
         assert_eq!(
-            c.input_width,
-            i32::from(s.width) / 2,
+            c.input_size,
+            (i32::from(s.width) / 2, crate::xvfb::decor::HEADER_HEIGHT),
             "S = 2: the input region is the content's logical width"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
@@ -12897,7 +14381,7 @@ pub(super) mod tests {
             let s = &bed.state.windows[&w];
             assert_eq!(
                 s.frame,
-                crate::xvfb::decor::FrameGeom::framed(tiles),
+                crate::xvfb::decor::FrameGeom::framed(crate::xvfb::decor::HEADER_HEIGHT, tiles),
                 "the frame follows the tiled state"
             );
             let (tl, tr, bl, br) = s.frame.corner_radii(r);
@@ -13203,15 +14687,25 @@ pub(super) mod tests {
         }
         configure(&mut bed, true, 0);
         let s = &bed.state.windows[&w];
+        // v_ssdheader: the maximised window keeps its header, every edge
+        // tiled (no margin), as GNOME's own Xwayland keeps the title bar
         assert_eq!(
             s.frame,
-            crate::xvfb::decor::FrameGeom::NONE,
-            "maximised: no frame"
+            crate::xvfb::decor::FrameGeom::framed(
+                crate::xvfb::decor::HEADER_HEIGHT,
+                crate::xvfb::decor::TILE_ALL
+            ),
+            "maximised: the header, no margin"
         );
         let g = buffer_commit(&bed, s.surface.id().protocol_id())
             .geometry
             .expect("a geometry");
         assert_eq!((g.0, g.1), (0, 0), "maximised: the geometry is the surface");
+        assert_eq!(
+            chrome_positions(&bed, w).0,
+            Some((0, 0)),
+            "maximised: the header at the surface origin"
+        );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
@@ -13268,7 +14762,10 @@ pub(super) mod tests {
         bed.settle();
         bed.painted(w);
         bed.settle();
-        assert_eq!(bed.state.windows[&w].x_size(), (400, 300 - 46));
+        assert_eq!(
+            bed.state.windows[&w].x_size(),
+            (400, 300 - crate::xvfb::decor::HEADER_HEIGHT as u16)
+        );
         covers(&bed, w);
         // Super+Left: tiled on the left, top and bottom, 640 x 688
         bed.state.configure_states(
@@ -13628,9 +15125,11 @@ pub(super) mod tests {
         set_sync_scale(&mut bed, 1);
         let header = i16::try_from(crate::xvfb::decor::HEADER_HEIGHT).expect("header fits i16");
         for (gravity, content_y) in [
-            (1u32, 100 + header),  // NorthWest: the client's point is the frame's top-left
-            (10, 100),             // Static: the client's point is the content's top-left
-            (5, 100 + header / 2), // Center: the frame's middle is at the client's point
+            (1u32, 100 + header), // NorthWest: the client's point is the frame's top-left
+            (10, 100),            // Static: the client's point is the content's top-left
+            // Center: the frame's middle is at the client's point (mutter moves
+            // the frame up by half the header, rounded down: 18 of 37)
+            (5, 100 + header - header / 2),
         ] {
             let w = unmapped_window(&bed, (50, 100, 220, 140));
             let mut hints = [0u32; 18];
@@ -13711,7 +15210,7 @@ pub(super) mod tests {
         let close_x = (0..usize::from(s.width))
             .map(|x| x as f64)
             .find(|&x| {
-                crate::xvfb::decor::hit_button(&m, content_w, &layout, (x, 23.0))
+                crate::xvfb::decor::hit_button(&m, content_w, s.frame.header, &layout, (x, 23.0))
                     == Some(crate::xvfb::decor::Button::Close)
             })
             .expect("the close button is on the header");
@@ -13800,15 +15299,29 @@ pub(super) mod tests {
             !matches!(hit, crate::xvfb::decor::Hit::Edge(_)),
             "no resize band on the tiled edge, as the frame's extents say: {hit:?}"
         );
-        // maximising removes the frame: no extents
+        // maximising keeps the title bar, so the extents stay (GNOME's own
+        // Xwayland writes 0,0,37,0 on a maximised window)
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
         let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
         bed.ask_state(w, 1, vert, horz);
         bed.settle();
+        assert!(bed.state.windows[&w].maximized, "maximised");
         assert_eq!(
             extents(&bed, w),
-            None,
-            "a maximised window has no frame extents"
+            Some(want.to_vec()),
+            "a maximised window keeps its frame extents"
+        );
+        bed.ask_state(w, 0, vert, horz);
+        bed.settle();
+        // fullscreen: no title bar, the extents are written 0,0,0,0
+        let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+        bed.ask_state(w, 1, full, 0);
+        bed.settle();
+        assert!(bed.state.windows[&w].fullscreen, "fullscreen");
+        assert_eq!(
+            extents(&bed, w),
+            Some(vec![0, 0, 0, 0]),
+            "a fullscreen window's extents are written zero"
         );
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
@@ -15201,7 +16714,7 @@ pub(super) mod tests {
             let s = &bed.state.windows[&w];
             assert_eq!(
                 s.frame,
-                crate::xvfb::decor::FrameGeom::framed(right),
+                crate::xvfb::decor::FrameGeom::framed(crate::xvfb::decor::HEADER_HEIGHT, right),
                 "S {scale} pending {pending}: frame follows the tiled state"
             );
         }
@@ -15379,7 +16892,11 @@ pub(super) mod tests {
             // margin is on the untiled side
             let s = &bed.state.windows[&w];
             assert_eq!(s.x_size(), x_size, "S {scale} {step}: X was resized");
-            assert_eq!(s.frame, FrameGeom::framed(tiles), "S {scale} {step}");
+            assert_eq!(
+                s.frame,
+                FrameGeom::framed(crate::xvfb::decor::HEADER_HEIGHT, tiles),
+                "S {scale} {step}"
+            );
             assert!(!s.commit_hold.holding(), "S {scale} {step}: a hold is left");
             let g = after[0].geometry.expect("the commit's window geometry");
             assert_eq!((g.2, g.3), size, "S {scale} {step}: the geometry size");
@@ -15395,16 +16912,19 @@ pub(super) mod tests {
             // The fractional pass's own checks (the integer lines above are
             // v_retile's, untouched).  Every expected value follows from the
             // product's rules: the step's frame `framed(tiles)` in X pixels
-            // (`frame_x`: 12 and 46 logical px times S), the surface box
+            // (`frame_x`: 12 and 37 logical px times S), the surface box
             // around the 220x140 content (`surface_size`: 220 + 0 + 24 by
-            // 140 + 0 + 92 + 0 = 244x232; the side margin is 24 X px on the
+            // 140 + 0 + 74 + 0 = 244x214; the side margin is 24 X px on the
             // untiled side and 0 on the tiled one, top and bottom are
             // tiled), that padded to a whole S by `buffer_x` and divided by S
             // by `logical_x`; and the geometry of `frame_geometry`: the
             // visible frame (content + header) at logical size, its origin
             // the left and top margins rounded up.
             if let Some(f) = fractional {
-                let fx = frame_x(FrameGeom::framed(tiles), scale);
+                let fx = frame_x(
+                    FrameGeom::framed(crate::xvfb::decor::HEADER_HEIGHT, tiles),
+                    scale,
+                );
                 let (sx, sy) = fx.surface_size(x_size);
                 let buf = buffer_x(true, i32::from(sx), i32::from(sy), scale);
                 assert_eq!(
@@ -15447,7 +16967,7 @@ pub(super) mod tests {
         }
         // The fractional desktop scale's own mark is the seam row:
         // `header_overlap(1.25)` is 1 (0 at whole scales), so the header's
-        // buffer and destination carry one logical row more than its 46
+        // buffer and destination carry one logical row more than its 37
         // (`header_buffer_size`) while the parent's box above stays the plain
         // S x logical conversion.
         if let Some(f) = fractional {
@@ -15548,10 +17068,12 @@ pub(super) mod tests {
     /// v_retile, a configure that asks for the size X has already (not the
     /// echo of a committed geometry that a retile is): a maximise of a window
     /// whose X size is the maximised content size (`configure_size` finds the
-    /// asked size equal to X's) and the restore to its framed geometry (its
-    /// content is X's size: "X has that size already") each commit once in
-    /// the configure's own turn, acking it, with the header detached and
-    /// re-attached in that commit; X keeps its size. mutter moves an X11
+    /// asked size, the window geometry less the header, equal to X's) and
+    /// the restore to its framed geometry (its content is X's size: "X has
+    /// that size already") each commit once in the configure's own turn,
+    /// acking it, with the header kept (v_ssdheader: square, every edge
+    /// tiled, while maximised, as GNOME's own Xwayland keeps the title bar)
+    /// and the margins back on restore; X keeps its size. mutter moves an X11
     /// window at once on its own Xwayland for a state that resizes nothing
     /// (window-x11.c:1390-1417). At S=1 and S=2. Mutation M1 (drop
     /// `&& !keeps_size`): the maximise commits nothing.
@@ -15565,7 +17087,7 @@ pub(super) mod tests {
 
     #[cfg(feature = "gnome")]
     fn same_size_maximise_case(scale: u32) {
-        use crate::xvfb::decor::FrameGeom;
+        use crate::xvfb::decor::{FrameGeom, HEADER_HEIGHT, TILE_ALL};
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -15581,12 +17103,16 @@ pub(super) mod tests {
             .and_then(|c| c.geometry)
             .expect("a committed window geometry");
         let framed = (framed.2, framed.3);
-        // the maximised content is the X window itself, in logical pixels
+        // the maximised window geometry is the X window and the header above
+        // it, in logical pixels
         let sc = scale as i32;
-        let content = (i32::from(x_size.0) / sc, i32::from(x_size.1) / sc);
-        for (step, size, header) in [("maximise", content, false), ("restore", framed, true)] {
+        let maximised = (
+            i32::from(x_size.0) / sc,
+            i32::from(x_size.1) / sc + HEADER_HEIGHT,
+        );
+        for (step, size, max) in [("maximise", maximised, true), ("restore", framed, false)] {
             // xdg_toplevel_state 1 MAXIMIZED, 4 ACTIVATED
-            let states: &[u32] = if header { &[4] } else { &[1, 4] };
+            let states: &[u32] = if max { &[1, 4] } else { &[4] };
             let before = content_count(&bed, w);
             let serial = configure_states(&mut bed, w, size, states);
             let after = content_commits(&bed, w, before);
@@ -15595,12 +17121,10 @@ pub(super) mod tests {
             let s = &bed.state.windows[&w];
             assert_eq!(s.x_size(), x_size, "S {scale} {step}: X was resized");
             assert!(!s.commit_hold.holding(), "S {scale} {step}: a hold is left");
-            assert_eq!(s.frame.is_framed(), header, "S {scale} {step}: the frame");
-            if !header {
-                assert_eq!(s.frame, FrameGeom::NONE, "S {scale} {step}");
-            }
+            let want = FrameGeom::framed(HEADER_HEIGHT, if max { TILE_ALL } else { 0 });
+            assert_eq!(s.frame, want, "S {scale} {step}: the frame");
             let c = s.chrome.as_ref().expect("the window's chrome");
-            assert_eq!(c.shown, header, "S {scale} {step}: the header");
+            assert!(c.shown, "S {scale} {step}: the header stays shown");
             let g = after[0].geometry.expect("the commit's window geometry");
             assert_eq!((g.2, g.3), size, "S {scale} {step}: the geometry size");
         }
@@ -16420,12 +17944,15 @@ pub(super) mod tests {
             .unwrap_or(0)
     }
 
-    /// S3 (Fix 2 c): maximised, a framed depth-24 window's buffer is
-    /// XRGB8888 and its opaque region is cleared (one NULL); restored, it
-    /// gets the framed region back (one more set).
+    /// S3 (Fix 2 c), v_ssdheader: maximised, a framed depth-24 window keeps
+    /// its header (GNOME's own Xwayland keeps the title bar), so its buffer
+    /// stays ARGB8888 (the header band is the header subsurface's) and its
+    /// opaque region is the whole content under the header, square at the
+    /// bottom (one set); restored, it gets the framed region with its
+    /// rounded bottom corners back (one more set).
     #[cfg(feature = "gnome")]
     #[test]
-    fn a_maximised_xrgb_window_clears_its_opaque_region_and_gets_it_back() {
+    fn a_maximised_window_declares_its_whole_content_opaque_and_gets_the_framed_region_back() {
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -16461,13 +17988,26 @@ pub(super) mod tests {
         configure(&mut bed, (1280, 688), true);
         let surface = bed.state.windows[&w].surface.id().protocol_id();
         let last = buffer_commit(&bed, surface);
-        assert_eq!(last.buffer, Some((1280, 688)), "the maximised content");
+        assert_eq!(
+            last.buffer,
+            Some((1280, 688)),
+            "the maximised surface: the header and the content"
+        );
+        assert_eq!(
+            x_size(&bed, w),
+            (1280, 688 - header as u16),
+            "the content under the header"
+        );
         assert_eq!(
             bed.state.windows[&w].buffers.as_ref().unwrap().format,
-            wayland_client::protocol::wl_shm::Format::Xrgb8888
+            wayland_client::protocol::wl_shm::Format::Argb8888
         );
-        assert_eq!(last.opaque, None, "an XRGB8888 buffer declares none");
-        assert_eq!(opaque_sets(&bed, w), c0 + 1, "one set_opaque_region(NULL)");
+        assert_eq!(
+            last.opaque,
+            Some(vec![(0, header, 1280, 688 - header)]),
+            "the whole content under the header, square at the bottom"
+        );
+        assert_eq!(opaque_sets(&bed, w), c0 + 1, "one set_opaque_region");
         // a framed window's configure size is its window geometry: the
         // header and the content (S = 1)
         configure(
@@ -24278,7 +25818,7 @@ pub(super) mod tests {
         let close_x = (0..usize::from(s.width))
             .map(|x| x as f64)
             .find(|&x| {
-                crate::xvfb::decor::hit_button(&m, content_w, &layout, (x, 23.0))
+                crate::xvfb::decor::hit_button(&m, content_w, s.frame.header, &layout, (x, 23.0))
                     == Some(crate::xvfb::decor::Button::Close)
             })
             .expect("the close button is on the header");
@@ -25027,10 +26567,11 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_staged_header_is_not_in_a_maximised_first_frame() {
-        // step 4: a first configure that says maximised (the compositor's choice; the window asked for nothing)
-        // detaches the pre-painted header as any maximise does (`update_header`'s shown branch), so the first
-        // frame is the maximised one without a header or shadow
+    fn a_maximised_first_frame_carries_the_square_header_and_no_shadow() {
+        // step 4, v_ssdheader: a first configure that says maximised (the compositor's choice; the window asked for
+        // nothing) keeps the pre-painted header, repainted square (every edge tiled), and detaches the shadow as any
+        // maximise does (`update_header`), so the first frame is the maximised one with its square header and no
+        // shadow, as GNOME's own Xwayland keeps a maximised X11 window's title bar
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -25058,64 +26599,86 @@ pub(super) mod tests {
             .iter()
             .find(|c| c.surface == parent && c.attached && c.buffer_id.is_some())
             .expect("the first content commit");
-        for (what, surface) in [("header", header), ("shadow", shadow)] {
-            if let Some(i) = commit_at(&books, surface, first.batch) {
-                assert_eq!(
-                    books.commits[i].buffer_id, None,
-                    "the {what} has a buffer in the maximised first frame"
-                );
-            }
+        let i = commit_at(&books, header, first.batch).expect("a staged header");
+        assert!(
+            books.commits[i].buffer_id.is_some(),
+            "the header has a buffer in the maximised first frame"
+        );
+        if let Some(i) = commit_at(&books, shadow, first.batch) {
+            assert_eq!(
+                books.commits[i].buffer_id, None,
+                "the shadow has a buffer in the maximised first frame"
+            );
         }
         assert_eq!(books.errors, Vec::<String>::new());
+        drop(books);
+        let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+        assert_eq!(c.state.tiles, crate::xvfb::decor::TILE_ALL, "square");
+        assert!(c.state.maximized, "the restore glyph");
+        assert!(c.shown && !c.dirty, "painted");
+        assert!(c.shadow_buffers.is_none(), "no shadow while maximised");
     }
 
     #[test]
-    fn no_header_is_pre_painted_for_a_pre_map_maximised_window() {
-        // step 4: a show that asks for a maximise (or fullscreen) has no header, so none is painted for it
+    fn a_pre_map_maximised_window_gets_its_header_pre_painted_square() {
+        // step 4, v_ssdheader T11: a show that asks for a maximise keeps its header (GNOME's own Xwayland keeps a
+        // maximised X11 window's title bar), so it is pre-painted once, square (every edge tiled) with the restore
+        // glyph and no shadow; a show that asks for fullscreen has no header, so none is painted for it
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
-        let (vert, horz) = (
+        let (vert, horz, full) = (
             bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
             bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            bed.atom(b"_NET_WM_STATE_FULLSCREEN"),
         );
-        let w = ff_window(
-            &bed,
-            (20, 20, 220, 140),
-            false,
-            &[vert, horz],
-            EventMask::NO_EVENT,
-        );
-        let before = bed.state.decor.as_ref().unwrap().paints();
-        bed.client.map_window(w).unwrap();
-        bed.client.sync().unwrap();
-        bed.state.x.sync().unwrap();
-        bed.x_events_only();
-        assert!(bed.state.windows.contains_key(&w), "shown");
-        // (where the initial commit goes, and the chrome is painted for a show that asks no maximise)
-        bed.state.flush_initial_commits();
-        assert!(
-            !bed.state.windows[&w].configured,
-            "before the first configure"
-        );
-        assert_eq!(
-            bed.state.decor.as_ref().unwrap().paints(),
-            before,
-            "a header painted for a window that opens maximised"
-        );
+        for (asked, paints) in [(vec![vert, horz], 1), (vec![full], 0)] {
+            let w = ff_window(&bed, (20, 20, 220, 140), false, &asked, EventMask::NO_EVENT);
+            let before = bed.state.decor.as_ref().unwrap().paints();
+            bed.client.map_window(w).unwrap();
+            bed.client.sync().unwrap();
+            bed.state.x.sync().unwrap();
+            bed.x_events_only();
+            assert!(bed.state.windows.contains_key(&w), "shown");
+            // (where the initial commit goes, and the chrome is painted for a show that asks no fullscreen)
+            bed.state.flush_initial_commits();
+            assert!(
+                !bed.state.windows[&w].configured,
+                "before the first configure"
+            );
+            assert_eq!(
+                bed.state.decor.as_ref().unwrap().paints(),
+                before + paints,
+                "the header pre-paints for {asked:?}"
+            );
+            let c = bed.state.windows[&w].chrome.as_ref().unwrap();
+            if paints == 1 {
+                assert_eq!(c.state.tiles, crate::xvfb::decor::TILE_ALL, "square");
+                assert!(c.state.maximized, "the restore glyph");
+                assert!(!c.dirty, "painted");
+                assert!(
+                    c.shadow_buffers.is_none(),
+                    "no shadow for a maximised window"
+                );
+            } else {
+                assert!(c.dirty, "not painted");
+            }
+            bed.client.unmap_window(w).unwrap();
+            bed.settle();
+        }
     }
 
     #[cfg(feature = "gnome")]
     #[test]
     fn a_new_title_font_is_warmed_when_it_arrives() {
-        // step 5b (review C13): the headers use GNOME's titlebar font, which arrives from the settings thread
-        // after start; its face is loaded by one scratch header when it arrives, not at the first map
+        // step 5b (review C13): the headers use GNOME's system font (`font-name`, bold: GNOME's own X11 frame
+        // ignores titlebar-font), which arrives from the settings thread after start; its face is loaded by one
+        // scratch header when it arrives, not at the first map
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
         let settings = crate::xvfb::decor_settings::Settings {
-            titlebar_uses_system_font: false,
-            titlebar_font: Some("Sans 13".into()),
+            font_name: "Sans 13".into(),
             ..Default::default()
         };
         let paints = |bed: &Bed| bed.state.decor.as_ref().unwrap().paints();
@@ -25585,9 +27148,16 @@ pub(super) mod tests {
     #[test]
     fn a_window_opening_maximised_or_fullscreen_at_its_own_size_shows_its_first_draw_at_once() {
         for framed in [false, true] {
+            // v_ssdheader: a framed maximised window keeps its header, so its
+            // own size is the work area less the header (688 - 37)
+            let max_h = if framed {
+                688 - crate::xvfb::decor::HEADER_HEIGHT as u16
+            } else {
+                688
+            };
             for (name, rect, state) in [
                 ("normal", (100i16, 100i16, 640u16, 400u16), ""),
-                ("maximised", (0, 32, 1280, 688), "max"),
+                ("maximised", (0, 32, 1280, max_h), "max"),
                 ("fullscreen", (0, 0, 1280, 720), "full"),
             ] {
                 let mut bed = if framed {
@@ -25633,7 +27203,13 @@ pub(super) mod tests {
                     "{case}: the first frame goes with the configure, no time passed: {buffers:?}"
                 );
                 if !state.is_empty() {
-                    let size = (i32::from(rect.2), i32::from(rect.3));
+                    // (a framed maximised surface is the header and X)
+                    let header = if framed && state == "max" {
+                        crate::xvfb::decor::HEADER_HEIGHT
+                    } else {
+                        0
+                    };
+                    let size = (i32::from(rect.2), i32::from(rect.3) + header);
                     assert_eq!(buffers[0], size, "{case}: the buffer is X's size");
                 }
                 assert!(!s.commit_hold.holding(), "{case}: no hold left");

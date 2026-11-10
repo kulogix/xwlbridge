@@ -128,6 +128,10 @@ gsettings set org.gnome.desktop.background picture-options 'stretched'
 gsettings set org.gnome.desktop.background primary-color '#00ff00'
 gsettings set org.gnome.desktop.background color-shading-type 'solid'
 gsettings set org.gnome.desktop.interface color-scheme "$([ "$SCHEME" = dark ] && echo prefer-dark || echo default)"
+# the user's session: Ubuntu's Yaru theme with the orange accent (the header palette of the bridge and of GNOME's
+# own X11 frames follows gtk-theme)
+gsettings set org.gnome.desktop.interface gtk-theme 'Yaru'
+gsettings set org.gnome.desktop.interface accent-color 'orange' 2>/dev/null
 gsettings set org.gnome.desktop.interface enable-animations false
 # no banner over the windows (a headless shell without GDM announces that it cannot lock the screen)
 gsettings set org.gnome.desktop.notifications show-banners false
@@ -136,7 +140,8 @@ gsettings set org.gnome.desktop.lockdown disable-lock-screen true
 # the settings portal every GNOME desktop runs (xdg-desktop-portal-gnome), which the bridge's decorations and
 # libadwaita read the colour scheme from
 python3 -B "$HERE/uxportal.py" >"$OUT/portal.out" 2>&1 & PIDS="$PIDS $!"
-gnome-shell --headless --wayland --virtual-monitor "$MON" >"$OUT/shell.log" 2>&1 & SP=$!; PIDS="$PIDS $SP"
+# a GNOME session's shell: mutter's X11 frames load libadwaita (mutter src/frames/main.c), as on the user's desktop
+XDG_CURRENT_DESKTOP=GNOME gnome-shell --headless --wayland --virtual-monitor "$MON" >"$OUT/shell.log" 2>&1 & SP=$!; PIDS="$PIDS $SP"
 for _ in $(seq 150); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 waitfor 300 desk ready || die "the shell did not start (no probe or still starting)"
@@ -161,6 +166,12 @@ for _ in $(seq 100); do
 done
 [ -n "$GD" ] || die "GNOME's Xwayland did not start"
 XSW=$(env -u WAYLAND_DISPLAY DISPLAY="$GD" XAUTHORITY="$GA" python3 -B -c 'from Xlib import display; print(display.Display().screen().width_in_pixels)')
+# the session's XSETTINGS on GNOME's own Xwayland, as gnome-settings-daemon gives a session (the frames client's
+# fonts and theme), when the image has it
+if [ -x /usr/libexec/gsd-xsettings ]; then
+  env -u WAYLAND_DISPLAY DISPLAY="$GD" XAUTHORITY="$GA" /usr/libexec/gsd-xsettings >"$OUT/gsd-xsettings.log" 2>&1 & PIDS="$PIDS $!"
+  sleep 1
+fi
 read -r _ _ MW _ <<<"$(desk mon)"
 XS=$(( (XSW + MW / 2) / MW )); [ "$XS" -ge 1 ] || XS=1
 log "GNOME's Xwayland $GD: X screen $XSW px wide over $MW logical: xs = $XS"
@@ -196,7 +207,9 @@ done
 sleep 1
 # the places (logical px): the bridged and the native window side by side, R under the bridged one, 90-110 px apart
 # (room for the shadows and the shots' 40 px border; it all fits the 1280 x 800 logical px of 2560 x 1600 at S=2)
-BX=50; NX=$((BX + W + 110)); RX=$BX; Y0=80; RY=$((Y0 + H + 46 + 90))
+# (the bridge's header height, from its log: GNOME's own X11 title bar, 37 at the default font)
+HDR=$(grep -o 'framed (header [0-9]* logical px' "$OUT/bridge.log" | head -1 | grep -o '[0-9][0-9]*'); HDR=${HDR:-37}
+BX=50; NX=$((BX + W + 110)); RX=$BX; Y0=80; RY=$((Y0 + H + HDR + 90))
 place() {  # place TITLE X Y
   local id; for _ in $(seq 20); do
     read -r id _ <<<"$(win "$1")"; cmd move "$id" "$2" "$3" >/dev/null; sleep 0.3
@@ -249,9 +262,10 @@ cmd activate "$BID" >/dev/null
 log "maximise uxpat-bri: $(cmd max "$BID")"
 waitfor 100 eval "[ \"\$(win uxpat-bri | cut -d' ' -f6)\" = 1 ] && echo yes" || log "uxpat-bri did not maximise"
 read -r _ _ _ mw mh _ <<<"$(win uxpat-bri)"
-# the client has painted at its maximised size (then the bridge has a frame of it to show)
+# the client has painted at its maximised size, the frame less the header (GNOME's own Xwayland keeps a maximised
+# X11 window's title bar): then the bridge has a frame of it to show
 painted() { py -c 'import json,sys; p=[json.loads(l) for l in open(sys.argv[1]) if "\"paint\"" in l]; print("yes" if p and (p[-1]["w"], p[-1]["h"]) == (int(sys.argv[2]), int(sys.argv[3])) else "no")' "$OUT/bri-uxpat.log" "$@"; }
-waitfor 100 painted $((mw * S)) $((mh * S)) || log "uxpat-bri did not paint at its maximised size $((mw * S))x$((mh * S))"
+waitfor 100 painted $((mw * S)) $(((mh - HDR) * S)) || log "uxpat-bri did not paint at its maximised size $((mw * S))x$(((mh - HDR) * S))"
 sleep 1.5
 state max
 read -r _ mx my mw mh _ <<<"$(win uxpat-bri)"

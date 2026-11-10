@@ -27,10 +27,17 @@ pub struct Settings {
     pub double_click: TitlebarAction,
     pub middle_click: TitlebarAction,
     pub right_click: TitlebarAction,
-    pub titlebar_font: Option<String>,
-    pub titlebar_uses_system_font: bool,
-    /// `org.gnome.desktop.interface font-name` (the system font).
+    /// `org.gnome.desktop.interface font-name` (the system font): GNOME's own
+    /// X11 frame titles with it in bold. `titlebar-font` and
+    /// `titlebar-uses-system-font` are not read: neither mutter 50.1 nor
+    /// gnome-shell 50.1 reads them, and its frame ignores them (measured).
     pub font_name: String,
+    /// `org.gnome.desktop.interface text-scaling-factor` (0.5 to 3.0): the
+    /// title is laid out at 96 x this dpi.
+    pub text_scale: f64,
+    /// `org.gnome.desktop.interface gtk-theme`: Yaru* gets Ubuntu's Yaru
+    /// palette of the frame, anything else the upstream one.
+    pub gtk_theme: String,
     pub dark: bool,
     pub accent: String,
     /// Where the values came from: "settings portal", "dconf" or "defaults".
@@ -44,9 +51,13 @@ impl Default for Settings {
             double_click: TitlebarAction::ToggleMaximize,
             middle_click: TitlebarAction::Lower,
             right_click: TitlebarAction::Menu,
-            titlebar_font: None,
-            titlebar_uses_system_font: true,
-            font_name: "Cantarell 11".into(),
+            // GNOME 50's schema default
+            font_name: "Adwaita Sans 11".into(),
+            text_scale: 1.0,
+            gtk_theme: super::decor::default_gtk_theme(
+                std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+            )
+            .into(),
             dark: false,
             accent: "blue".into(),
             origin: "defaults",
@@ -54,18 +65,18 @@ impl Default for Settings {
     }
 }
 
-impl Settings {
-    /// The font description for the title (None: the system font at the
-    /// header's size).
-    pub fn title_font(&self) -> Option<String> {
-        let font = if self.titlebar_uses_system_font {
-            self.font_name.clone()
-        } else {
-            self.titlebar_font.clone()?
-        };
-        Some(bold(font))
-    }
-}
+/// The keys read, in the order `read_all` asks for them.
+const KEYS: [(&str, &str); 9] = [
+    (WM, "button-layout"),
+    (WM, "action-double-click-titlebar"),
+    (WM, "action-middle-click-titlebar"),
+    (WM, "action-right-click-titlebar"),
+    (IFACE, "font-name"),
+    (IFACE, "text-scaling-factor"),
+    (IFACE, "gtk-theme"),
+    (IFACE, "color-scheme"),
+    (IFACE, "accent-color"),
+];
 
 const WM: &str = "org.gnome.desktop.wm.preferences";
 const IFACE: &str = "org.gnome.desktop.interface";
@@ -112,17 +123,7 @@ fn read_all(conn: &Connection) -> Settings {
     let mut s = Settings::default();
     let mut portal = 0;
     let mut dconf = 0;
-    for (ns, key) in [
-        (WM, "button-layout"),
-        (WM, "action-double-click-titlebar"),
-        (WM, "action-middle-click-titlebar"),
-        (WM, "action-right-click-titlebar"),
-        (WM, "titlebar-font"),
-        (WM, "titlebar-uses-system-font"),
-        (IFACE, "font-name"),
-        (IFACE, "color-scheme"),
-        (IFACE, "accent-color"),
-    ] {
+    for (ns, key) in KEYS {
         if let Some(v) = portal_read(conn, ns, key) {
             portal += 1;
             set(&mut s, key, &v);
@@ -131,7 +132,7 @@ fn read_all(conn: &Connection) -> Settings {
             set(&mut s, key, &v);
         }
     }
-    s.origin = if portal == 9 {
+    s.origin = if portal == KEYS.len() {
         "settings portal"
     } else if portal > 0 {
         "settings portal + dconf"
@@ -189,23 +190,24 @@ fn set(s: &mut Settings, key: &str, value: &Value) -> bool {
             }
             s.right_click = v;
         }
-        "titlebar-font" => {
+        "text-scaling-factor" => {
+            let Some(v) = as_f64(value).filter(|v| v.is_finite()) else {
+                return false;
+            };
+            let v = v.clamp(0.5, 3.0);
+            if s.text_scale == v {
+                return false;
+            }
+            s.text_scale = v;
+        }
+        "gtk-theme" => {
             let Some(v) = as_string(value) else {
                 return false;
             };
-            if s.titlebar_font.as_deref() == Some(v.as_str()) {
+            if s.gtk_theme == v {
                 return false;
             }
-            s.titlebar_font = Some(v);
-        }
-        "titlebar-uses-system-font" => {
-            let Some(v) = as_bool(value) else {
-                return false;
-            };
-            if s.titlebar_uses_system_font == v {
-                return false;
-            }
-            s.titlebar_uses_system_font = v;
+            s.gtk_theme = v;
         }
         "font-name" => {
             let Some(v) = as_string(value) else {
@@ -248,10 +250,10 @@ fn as_string(v: &Value) -> Option<String> {
     }
 }
 
-fn as_bool(v: &Value) -> Option<bool> {
+fn as_f64(v: &Value) -> Option<f64> {
     match v {
-        Value::Bool(b) => Some(*b),
-        Value::Value(inner) => as_bool(inner),
+        Value::F64(f) => Some(*f),
+        Value::Value(inner) => as_f64(inner),
         _ => None,
     }
 }
@@ -284,10 +286,11 @@ fn dconf_read(conn: &Connection, ns: &str, key: &str) -> Option<OwnedValue> {
     let reply = proxy.call_method("Read", &(path,)).ok()?;
     let (bytes,): (Vec<u8>,) = reply.body().deserialize().ok()?;
     // dconf returns the GVariant serialisation of the value: a string is
-    // UTF-8 bytes without a length prefix, a boolean is one byte.
+    // UTF-8 bytes without a length prefix, a double 8 little-endian bytes.
     match key {
-        "titlebar-uses-system-font" => {
-            OwnedValue::try_from(Value::Bool(bytes.first().copied()? != 0)).ok()
+        "text-scaling-factor" => {
+            let b: [u8; 8] = bytes.get(..8)?.try_into().ok()?;
+            OwnedValue::try_from(Value::F64(f64::from_le_bytes(b))).ok()
         }
         _ => {
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
@@ -297,22 +300,4 @@ fn dconf_read(conn: &Connection, ns: &str, key: &str) -> Option<OwnedValue> {
             .ok()
         }
     }
-}
-
-/// Makes a pango font description bold by putting `Bold` before its size
-/// (`Ubuntu 11` -> `Ubuntu Bold 11`); an already bold description is kept.
-fn bold(font: String) -> String {
-    let mut parts: Vec<&str> = font.split_whitespace().collect();
-    if parts.iter().any(|p| p.eq_ignore_ascii_case("bold")) {
-        return font;
-    }
-    if let Some(last) = parts.last()
-        && last.chars().next().is_some_and(|c| c.is_ascii_digit())
-    {
-        let size = parts.pop().unwrap_or_default();
-        parts.push("Bold");
-        parts.push(size);
-        return parts.join(" ");
-    }
-    format!("{font} Bold")
 }

@@ -483,7 +483,7 @@ impl State {
         let _ = self.x.flush();
         for w in due {
             // (`paint_chrome` paints nothing for a window gone or hidden
-            // since, nor for one maximised or fullscreen by now)
+            // since, nor for one fullscreen by now)
             self.paint_chrome(w);
         }
         let _ = self.wl.flush();

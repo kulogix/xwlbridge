@@ -26,10 +26,27 @@ use std::ffi::{CString, c_char, c_int, c_void};
 
 use super::shape;
 
-/// Adwaita header height in logical pixels (the GNOME 50 metric is measured
-/// in M3; this is the design's value until then; R's frame header is 39,
-/// README-margins.md).
-pub const HEADER_HEIGHT: i32 = 46;
+/// The title bar of a GNOME session's X11 frame, logical pixels: GNOME's own
+/// Xwayland (R) frames an X11 window with mutter-x11-frames, a GTK 4 window
+/// that loads libadwaita when the session is GNOME (mutter
+/// src/frames/main.c), whose `headerbar.default-decoration { min-height:
+/// 37px }` makes it 37 at the normal font sizes (measured on GNOME 50.1; more
+/// when the system font's title line needs it, [`header_height`]).  39 only
+/// under GTK's own theme (a gnome-shell started without GNOME in
+/// XDG_CURRENT_DESKTOP, which is not what a session draws).
+pub const HEADER_HEIGHT: i32 = 37;
+/// The title's content box: GtkWindowControls' 30 px controls
+/// (`headerbar.default-decoration { min-height: 37px }`, box padding 3 4 4 4).
+pub const HEADER_CONTENT_MIN: i32 = 30;
+/// The header's vertical padding around its content box (3 + 4).
+pub const HEADER_PAD: i32 = 7;
+
+/// The title bar's height for a title line `line` px high (logical): GNOME's
+/// own X11 frame is `max(37, max(30, L) + 7)` (measured on GNOME 50.1: 37
+/// for every font up to about 19 pt at 96 dpi, 45 at 24 pt).
+pub fn header_height(line: i32) -> i32 {
+    HEADER_HEIGHT.max(line.max(HEADER_CONTENT_MIN) + HEADER_PAD)
+}
 /// The invisible resize margin outside the visible frame, logical pixels, on
 /// every side the window is not tiled against.  R's zone depth: GNOME's own
 /// Xwayland frames an X window with mutter-x11-frames, a GTK 4 window whose
@@ -86,6 +103,8 @@ pub const TILE_RIGHT: u8 = 2;
 pub const TILE_TOP: u8 = 4;
 /// `xdg_toplevel_state` 8 (TILED_BOTTOM).
 pub const TILE_BOTTOM: u8 = 8;
+/// Every edge: a maximised window's frame (no margin, square corners).
+pub const TILE_ALL: u8 = TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM;
 
 impl FrameGeom {
     pub const NONE: FrameGeom = FrameGeom {
@@ -96,6 +115,11 @@ impl FrameGeom {
         bottom: 0,
         tiles: 0,
     };
+    /// The frame of a window at the default font: [`HEADER_HEIGHT`] and the
+    /// resize margins (a shown window's is `framed(header_height_for(""),
+    /// 0)`, which is this at the normal font sizes; the tests build windows
+    /// with it).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub const ADWAITA: FrameGeom = FrameGeom {
         header: HEADER_HEIGHT,
         left: RESIZE_MARGIN,
@@ -105,14 +129,15 @@ impl FrameGeom {
         tiles: 0,
     };
 
-    /// The Adwaita frame of a window tiled on `tiles`: the margin drops on
-    /// the tiled edges (the content reaches the screen edge there) and the
-    /// corners touching them are square; the header and the other margins
-    /// stay.
-    pub fn framed(tiles: u8) -> FrameGeom {
+    /// The frame of a window with a `header` px title bar tiled on `tiles`:
+    /// the margin drops on the tiled edges (the content reaches the screen
+    /// edge there) and the corners touching them are square; the header and
+    /// the other margins stay.  A maximised window is tiled on every edge
+    /// ([`TILE_ALL`]) and keeps its header, as on GNOME's own Xwayland.
+    pub fn framed(header: i32, tiles: u8) -> FrameGeom {
         let m = |edge: u8| if tiles & edge != 0 { 0 } else { RESIZE_MARGIN };
         FrameGeom {
-            header: HEADER_HEIGHT,
+            header,
             left: m(TILE_LEFT),
             right: m(TILE_RIGHT),
             top: m(TILE_TOP),
@@ -344,7 +369,11 @@ impl Edge {
 pub fn frame_type_ok(kind: Option<&str>) -> bool {
     match kind {
         None => true,
-        Some("normal" | "dialog" | "utility" | "toolbar" | "untyped" | "unknown") => true,
+        // ("modal_dialog": a DIALOG mutter made modal, `refresh_actions`'s
+        // recalculated type; GNOME's own Xwayland frames it as any dialog)
+        Some(
+            "normal" | "dialog" | "modal_dialog" | "utility" | "toolbar" | "untyped" | "unknown",
+        ) => true,
         Some(_) => false,
     }
 }
@@ -369,20 +398,35 @@ impl Why {
     }
 }
 
-/// What the frame may do, from `_MOTIF_WM_HINTS.functions` (absent = all).
+/// What the frame may do, from `_MOTIF_WM_HINTS.functions` (absent = all),
+/// and which controls it draws.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Decision {
     pub framed: bool,
     pub why: Why,
+    /// What a press may do (mutter's features once [`Decision::actions`]
+    /// ran): mutter refuses a minimise or a maximise the window has no
+    /// function for, so a drawn control that is refused does nothing.
     pub move_: bool,
     pub resize: bool,
     pub close: bool,
     pub minimize: bool,
     pub maximize: bool,
+    /// The controls GNOME's own X11 frame draws: mutter-x11-frames decides
+    /// them from two properties and nothing else (meta-frame.c:354-439,
+    /// re-read on every change): close unless `_MOTIF_WM_HINTS` functions
+    /// remove it, maximise unless WM_NORMAL_HINTS fix the size (PMinSize and
+    /// PMaxSize with min == max on both axes), minimise always.  The window
+    /// type, transiency, modality and the Motif minimise/maximise bits change
+    /// nothing (measured on GNOME 50.1).
+    pub show_close: bool,
+    pub show_minimize: bool,
+    pub show_maximize: bool,
 }
 
 impl Decision {
-    const NONE: Decision = Decision {
+    /// Not framed, no controls.
+    pub const NONE: Decision = Decision {
         framed: false,
         why: Why::WindowType,
         move_: false,
@@ -390,12 +434,17 @@ impl Decision {
         close: false,
         minimize: false,
         maximize: false,
+        show_close: false,
+        show_minimize: false,
+        show_maximize: false,
     };
 
-    /// Takes the buttons and drag handles from the window's features
-    /// (`wmstate::features`, mutter's `recalc_features`), not from Motif
-    /// alone: a fixed-size or minimise-less window loses the buttons its
-    /// `_NET_WM_ALLOWED_ACTIONS` does not name, as GNOME's own frame does.
+    /// Takes what a press may do (the drag handles and what a drawn
+    /// control's click does) from the window's features
+    /// (`wmstate::features`, mutter's `recalc_features`): mutter refuses a
+    /// minimise without `has_minimize_func` (core/window.c:2737) and a
+    /// maximise without `has_maximize_func` (x11/window-x11.c:3341). Which
+    /// controls are drawn is the frames client's rule (`show_*`), not this.
     /// A window that is not framed keeps no buttons.
     pub fn actions(mut self, features: &super::wmstate::Features) -> Decision {
         if self.framed {
@@ -417,15 +466,34 @@ const MWM_FUNC_MOVE: u32 = 1 << 2;
 const MWM_FUNC_MINIMIZE: u32 = 1 << 3;
 const MWM_FUNC_MAXIMIZE: u32 = 1 << 4;
 const MWM_FUNC_CLOSE: u32 = 1 << 5;
+/// WM_NORMAL_HINTS flags: PMinSize, PMaxSize.
+const P_MIN_SIZE: u32 = 1 << 4;
+const P_MAX_SIZE: u32 = 1 << 5;
+
+/// Whether `WM_NORMAL_HINTS` (32-bit values) make the window not resizable
+/// for mutter's frames client (meta-frame.c `frame_sync_wm_normal_hints`):
+/// PMinSize and PMaxSize both set and min == max on both axes. A property
+/// shorter than Xlib's oldest layout (15 values) is no hints.
+pub fn fixed_size(normal_hints: &[u32]) -> bool {
+    let flags = normal_hints.first().copied().unwrap_or(0);
+    normal_hints.len() >= 15
+        && flags & P_MIN_SIZE != 0
+        && flags & P_MAX_SIZE != 0
+        && normal_hints[5] == normal_hints[7]
+        && normal_hints[6] == normal_hints[8]
+}
 
 /// The section 5.1 decision table. `motif` is `_MOTIF_WM_HINTS` as 32-bit
-/// values (empty: none), `gtk_extents` a present `_GTK_FRAME_EXTENTS`, and
-/// `no_input` WM_HINTS `input == False` without `WM_TAKE_FOCUS`.
+/// values (empty: none), `gtk_extents` a present `_GTK_FRAME_EXTENTS`,
+/// `no_input` WM_HINTS `input == False` without `WM_TAKE_FOCUS`, and
+/// `normal_hints` WM_NORMAL_HINTS (empty: none; only for which controls are
+/// drawn).
 pub fn decide(
     kind: Option<&str>,
     motif: &[u32],
     gtk_extents: Option<[i32; 4]>,
     no_input: bool,
+    normal_hints: &[u32],
 ) -> Decision {
     // WM_HINTS `input == False` alone does not mean "no frame": an X window
     // manager frames xclock and display-only tools too (the toolkit matrix
@@ -450,13 +518,15 @@ pub fn decide(
             ..Decision::NONE
         };
     }
-    let funcs = if flags & MWM_HINTS_FUNCTIONS != 0 && motif.len() >= 2 {
-        motif[1]
-    } else {
-        u32::MAX
+    // _MOTIF_WM_HINTS functions: with MWM_FUNC_ALL the listed bits remove
+    // functions, without it only the listed bits are allowed (mutter's rule,
+    // `wmstate::features`, and the frames client's for close)
+    let funcs = (flags & MWM_HINTS_FUNCTIONS != 0 && motif.len() >= 2).then(|| motif[1]);
+    let may = |bit: u32| match funcs {
+        None => true,
+        Some(f) if f & MWM_FUNC_ALL != 0 => f & bit == 0,
+        Some(f) => f & bit != 0,
     };
-    let all = funcs == u32::MAX || funcs & MWM_FUNC_ALL != 0;
-    let may = |bit: u32| all || funcs & bit != 0;
     Decision {
         framed: true,
         why: Why::Normal,
@@ -465,6 +535,9 @@ pub fn decide(
         close: may(MWM_FUNC_CLOSE),
         minimize: may(MWM_FUNC_MINIMIZE),
         maximize: may(MWM_FUNC_MAXIMIZE),
+        show_close: may(MWM_FUNC_CLOSE),
+        show_minimize: true,
+        show_maximize: !fixed_size(normal_hints),
     }
 }
 
@@ -505,14 +578,15 @@ impl TitlebarAction {
     }
 }
 
-/// A header button. `Menu` is GNOME's window menu (`appmenu`/`menu` in
-/// `button-layout`); `Spacer` takes room but draws nothing.
+/// A header control. `Spacer` takes room but draws nothing; GNOME's X11
+/// frame draws no window-menu control (`appmenu`, `menu` and `icon` in
+/// `button-layout` draw nothing and take no room: measured for `menu` on
+/// GNOME 50.1).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Button {
     Close,
     Minimize,
     Maximize,
-    Menu,
     Spacer,
 }
 
@@ -542,7 +616,6 @@ impl Layout {
                     "close" => Some(Button::Close),
                     "minimize" | "minimise" => Some(Button::Minimize),
                     "maximize" | "maximise" => Some(Button::Maximize),
-                    "appmenu" | "menu" | "icon" => Some(Button::Menu),
                     "spacer" => Some(Button::Spacer),
                     _ => None,
                 })
@@ -554,13 +627,14 @@ impl Layout {
         }
     }
 
-    /// The buttons the frame's hints allow, in layout order.
-    pub fn allowed(&self, d: &Decision) -> Layout {
+    /// The controls GNOME's own X11 frame draws for the window, in layout
+    /// order (`Decision::show_*`, the frames client's rule).
+    pub fn shown(&self, d: &Decision) -> Layout {
         let keep = |b: Button| match b {
-            Button::Close => d.close,
-            Button::Minimize => d.minimize,
-            Button::Maximize => d.maximize,
-            Button::Menu | Button::Spacer => true,
+            Button::Close => d.show_close,
+            Button::Minimize => d.show_minimize,
+            Button::Maximize => d.show_maximize,
+            Button::Spacer => true,
         };
         Layout {
             left: self.left.iter().copied().filter(|b| keep(*b)).collect(),
@@ -569,30 +643,40 @@ impl Layout {
     }
 }
 
-/// The Adwaita header metrics of one GNOME version and colour scheme. The
-/// GNOME 50 row is measured in M3 (design section 10 decision 4); these are
-/// the design's starting values.
+/// The look of GNOME's own X11 frame (mutter-x11-frames under libadwaita,
+/// the `headerbar.default-decoration` of an `ssd-frame` window) in one theme
+/// and colour scheme: its geometry and its palette, as measured on GNOME
+/// 50.1's own Xwayland (R).
 #[derive(Clone, Copy, Debug)]
 pub struct Metrics {
-    pub height: i32,
     /// The frame's invisible resize margin (settings/look, M3).
     #[allow(dead_code)]
     pub margin: i32,
     pub radius: f64,
-    /// The visible window-control circle (Adwaita `> image`, 24 px).
+    /// The visible window-control circle (`windowcontrols > button {
+    /// min-width: 22px }`).
     pub button: f64,
-    /// The clickable control around it (24 px + 2*5 px padding, 34 px).
+    /// The control around it (22 px + 2 x 4 px padding = 30).
     pub control: f64,
+    /// The symbolic icon box, at the control's origin + 7 (`> image {
+    /// padding: 3px }`).
     pub icon: f64,
+    /// The controls' inset from the header's left and right edges (measured:
+    /// the rightmost control ends 3 px in) and from its top.
     pub pad: f64,
+    pub top: f64,
+    /// Between two controls (pitch = control + spacing = 33).
     pub spacing: f64,
-    pub title_pt: f64,
-    pub title_weight: f64,
     pub bg_active: [f64; 4],
     pub bg_backdrop: [f64; 4],
-    pub fg_active: [f64; 4],
-    pub fg_backdrop: [f64; 4],
-    pub border: [f64; 4],
+    /// The header's foreground, with its alpha (0.80 in Adwaita light).
+    pub fg: [f64; 4],
+    /// The window's 1 px outline on the header's top row and side columns
+    /// (dark only: white at 6.6 %), in the active and the backdrop state.
+    pub edge: Option<[f64; 4]>,
+    /// The header's bottom row (`box-shadow: inset 0 -1px
+    /// headerbar-shade-color`).
+    pub shade: [f64; 4],
     pub close_hover: [f64; 4],
     /// GNOME's accent colour (M3); kept in the table for the measured look.
     #[allow(dead_code)]
@@ -603,57 +687,100 @@ const fn rgba(r: u8, g: u8, b: u8, a: f64) -> [f64; 4] {
     [r as f64 / 255.0, g as f64 / 255.0, b as f64 / 255.0, a]
 }
 
+/// The windowhandle's opacity in the backdrop state (`headerbar:backdrop >
+/// windowhandle { filter: opacity(.5) }`): the controls and the title are
+/// drawn as one group at this opacity, which gives every measured backdrop
+/// pixel (title, circle and glyph) of the four palettes.
+pub const BACKDROP_OPACITY: f64 = 0.5;
+/// A control's circle is the foreground at this share of its alpha
+/// (`currentColor 10%`; 15 % on hover and 30 % when pressed): 0.10 x 0.80 in
+/// Adwaita light, measured 235 over white.
+pub const CIRCLE_ALPHA: f64 = 0.10;
+
+/// Whether the session's gtk-theme is drawn with Ubuntu's Yaru stylesheets
+/// of libadwaita (`gtk-theme` starts with "Yaru"); any other name gets the
+/// upstream palette.
+pub fn yaru_theme(gtk_theme: &str) -> bool {
+    gtk_theme.starts_with("Yaru")
+}
+
+/// The gtk-theme to assume before GNOME's settings arrive (and without
+/// them): Yaru on an Ubuntu session (`XDG_CURRENT_DESKTOP` names it), else
+/// GNOME's own Adwaita.
+pub fn default_gtk_theme(current_desktop: Option<&str>) -> &'static str {
+    if current_desktop.is_some_and(|d| d.to_ascii_lowercase().contains("ubuntu")) {
+        "Yaru"
+    } else {
+        "Adwaita"
+    }
+}
+
 impl Metrics {
-    pub fn adwaita(_gnome_major: u32, dark: bool) -> Metrics {
-        // Yaru's libadwaita 1.9.1 override (the theme of the GNOME 50.1
-        // test session), `default-light.css`/`default-dark.css`:
-        // light headerbar #fafafa active and backdrop, fg #3d3d3d;
-        // dark active #393939, backdrop #2c2c2c, fg #f7f7f7.  Backdrop is
-        // `headerbar:backdrop > windowhandle { filter: opacity(.5) }`, i.e.
-        // the 50 % foreground below, not a second hand-picked colour.
-        let (bg_active, bg_backdrop, fg, fg_back) = if dark {
-            (
-                rgba(0x2c, 0x2c, 0x2c, 1.0),
-                rgba(0x2c, 0x2c, 0x2c, 1.0),
-                rgba(0xf7, 0xf7, 0xf7, 1.0),
-                rgba(0xf7, 0xf7, 0xf7, 0.50),
-            )
-        } else {
-            (
+    /// The frame of a GNOME session in gtk-theme family `yaru` (Ubuntu's
+    /// libadwaita Yaru stylesheets) or upstream Adwaita, light or `dark`.
+    /// Measured on GNOME 50.1's own Xwayland (libadwaita 1.9.1-0ubuntu0.2),
+    /// header band at S = 1:
+    ///
+    /// |                 | Yaru light | Yaru dark | Adwaita light    | Adwaita dark |
+    /// |-----------------|------------|-----------|------------------|--------------|
+    /// | active bg       | 250        | 57        | 255              | 46,46,50     |
+    /// | backdrop bg     | 250        | 44        | 250,250,251      | 34,34,38     |
+    /// | fg              | 61         | 247       | rgba(0,0,6,0.80) | 255          |
+    /// | 1 px edge       | none       | white 6.6 %                  || white 6.6 % |
+    ///
+    /// The shade row is rgb(0,0,6) at 12 % (light) / 36 % (dark).
+    pub fn theme(yaru: bool, dark: bool) -> Metrics {
+        let white_edge = Some(rgba(0xff, 0xff, 0xff, 0.066));
+        let (bg_active, bg_backdrop, fg, edge) = match (yaru, dark) {
+            // Yaru `default-light.css`: --headerbar-bg-color #FAFAFA (also
+            // in the backdrop), fg #3d3d3d
+            (true, false) => (
                 rgba(0xfa, 0xfa, 0xfa, 1.0),
                 rgba(0xfa, 0xfa, 0xfa, 1.0),
                 rgba(0x3d, 0x3d, 0x3d, 1.0),
-                rgba(0x3d, 0x3d, 0x3d, 0.50),
-            )
+                None,
+            ),
+            // Yaru `default-dark.css`: #393939 active, #2c2c2c backdrop,
+            // fg #f7f7f7
+            (true, true) => (
+                rgba(0x39, 0x39, 0x39, 1.0),
+                rgba(0x2c, 0x2c, 0x2c, 1.0),
+                rgba(0xf7, 0xf7, 0xf7, 1.0),
+                white_edge,
+            ),
+            // libadwaita: headerbar #ffffff, backdrop the window's #fafafb,
+            // fg rgb(0 0 6 / 80%)
+            (false, false) => (
+                rgba(0xff, 0xff, 0xff, 1.0),
+                rgba(0xfa, 0xfa, 0xfb, 1.0),
+                rgba(0x00, 0x00, 0x06, 0.80),
+                None,
+            ),
+            // libadwaita dark: #2e2e32, backdrop #222226, fg white
+            (false, true) => (
+                rgba(0x2e, 0x2e, 0x32, 1.0),
+                rgba(0x22, 0x22, 0x26, 1.0),
+                rgba(0xff, 0xff, 0xff, 1.0),
+                white_edge,
+            ),
         };
         Metrics {
-            height: HEADER_HEIGHT,
             margin: RESIZE_MARGIN,
-            // libadwaita 1.9.1 `headerbar { min-height: 46px }`,
-            // `windowcontrols > button { min-width: 24px; padding: 5px }`,
-            // `windowcontrols { border-spacing: 3px }`,
-            // `headerbar > windowhandle > box { padding: 6px 7px 7px 7px }`,
-            // measured from the native Adw window's top row on GNOME 50.1:
-            // the first opaque pixel is 14 px in at y=0, i.e. the CSS
-            // `--window-radius: 15px` (the earlier "10" came from a crop
-            // that was 14 px off); `.title { font-weight: bold }`
+            // `--window-radius: 15px` (the top corner profile is v_realr's)
             radius: 15.0,
-            button: 24.0,
-            control: 34.0,
+            button: 22.0,
+            control: 30.0,
             icon: 16.0,
-            pad: 7.0,
+            pad: 3.0,
+            top: 3.0,
             spacing: 3.0,
-            title_pt: 11.0,
-            title_weight: 700.0,
             bg_active,
             bg_backdrop,
-            fg_active: fg,
-            fg_backdrop: fg_back,
-            border: if dark {
-                rgba(0xff, 0xff, 0xff, 0.10)
-            } else {
-                rgba(0x00, 0x00, 0x00, 0.08)
-            },
+            fg,
+            edge,
+            shade: rgba(0x00, 0x00, 0x06, if dark { 0.36 } else { 0.12 }),
+            // hover, pressed, close-hover and the accent are not measured on
+            // R (no pointer there yet): v_realr
             close_hover: rgba(0xc0, 0x1c, 0x28, 1.0),
             accent: rgba(0x35, 0x84, 0xe4, 1.0),
         }
@@ -664,20 +791,33 @@ impl Metrics {
 #[derive(Clone, Debug)]
 pub struct HeaderState {
     pub title: String,
-    /// The window has the desktop's keyboard focus.
+    /// The window appears focused (xdg_toplevel's `activated`: mutter's
+    /// `meta_window_appears_focused`, which its own Xwayland writes as
+    /// `_NET_WM_STATE_FOCUSED` on the frame): the active colours, else the
+    /// backdrop ones.
     pub active: bool,
     pub dark: bool,
+    /// The session's gtk-theme is Yaru ([`yaru_theme`]).
+    pub yaru: bool,
     pub layout: Layout,
     /// The pointer is over this button (null when not on a button).
     pub hover: Option<Button>,
     /// This button is held down.
     pub pressed: Option<Button>,
-    /// The titlebar font description from GNOME (`titlebar-font`), when the
-    /// user's setting overrides the system font.
+    /// The title's font description (GNOME's system font, `font-name`; the
+    /// title is drawn at weight 700): [`DEFAULT_FONT`] when None.
     pub font: Option<String>,
+    /// GNOME's `text-scaling-factor`: the title is laid out at 96 x this dpi.
+    pub text_scale: f64,
     /// The window's tiled states (`TILE_*`): a top corner touching a tiled
     /// edge is drawn square.
     pub tiles: u8,
+    /// The window is maximised: the maximise control draws the restore
+    /// glyph.
+    pub maximized: bool,
+    /// The header's height H in logical pixels (the controls are centred in
+    /// it; the buffer may carry an overlap row below it).
+    pub height: i32,
 }
 
 impl Default for HeaderState {
@@ -686,48 +826,80 @@ impl Default for HeaderState {
             title: String::new(),
             active: true,
             dark: false,
+            yaru: false,
             layout: Layout::default(),
             hover: None,
             pressed: None,
             font: None,
+            text_scale: 1.0,
             tiles: 0,
+            maximized: false,
+            height: HEADER_HEIGHT,
         }
     }
 }
 
-/// The rectangle of each drawn button in surface coordinates, left to right
-/// order: (button, x, y, w, h).
+/// The rectangle of each drawn control in header coordinates (logical), left
+/// to right: (button, x, y, w, h). R's frame: 30 px controls at y = 3 + (H -
+/// 37) / 2 (integer division, so they stay centred in a taller header), the
+/// right group ending 3 px in from the right edge, the left one starting 3 px
+/// in, 33 px apart; a spacer takes a control's room and draws nothing.
 pub fn button_rects(
     m: &Metrics,
     surface_w: f64,
+    header_h: i32,
     layout: &Layout,
 ) -> Vec<(Button, f64, f64, f64, f64)> {
     let mut out = Vec::with_capacity(layout.left.len() + layout.right.len());
-    // `windowcontrols > button { min-width: 24px; padding: 5px }` makes the
-    // clickable control 34 px and the visible circle 24 px; `border-spacing:
-    // 3px` then gives the native 37 px pitch.  GTK snaps the circle to
-    // half-pixels (native columns 685..708 at width 720), hence the +0.5.
-    let y = ((f64::from(m.height) - m.control) / 2.0).round();
-    let mut x = m.pad + 0.5;
+    let y = m.top + f64::from((header_h - HEADER_HEIGHT).max(0) / 2);
+    let pitch = m.control + m.spacing;
+    let mut x = m.pad;
     for &b in &layout.left {
-        out.push((b, x, y, m.control, m.control));
-        x += m.control + m.spacing;
+        if b != Button::Spacer {
+            out.push((b, x, y, m.control, m.control));
+        }
+        x += pitch;
     }
-    let mut x = surface_w - m.pad - m.control + 0.5;
+    let mut x = surface_w - m.pad - m.control;
     for &b in layout.right.iter().rev() {
-        out.push((b, x, y, m.control, m.control));
-        x -= m.control + m.spacing;
+        if b != Button::Spacer {
+            out.push((b, x, y, m.control, m.control));
+        }
+        x -= pitch;
     }
     out.sort_by(|a, b| a.1.total_cmp(&b.1));
     out
 }
 
-/// The button under a surface point, if any.
-pub fn hit_button(m: &Metrics, surface_w: f64, layout: &Layout, p: (f64, f64)) -> Option<Button> {
-    button_rects(m, surface_w, layout)
+/// The control under a header point, if any (`header_h`: the header's
+/// height H).
+pub fn hit_button(
+    m: &Metrics,
+    surface_w: f64,
+    header_h: i32,
+    layout: &Layout,
+    p: (f64, f64),
+) -> Option<Button> {
+    button_rects(m, surface_w, header_h, layout)
         .into_iter()
         .find(|&(_, x, y, w, h)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
         .map(|(b, ..)| b)
+}
+
+/// The title's left edge in a header `w` wide (logical px) for a title `tw`
+/// wide between the control groups' band `[left_end, right_start]`:
+/// centred in the header when it fits there, else moved aside into the band
+/// (GtkHeaderBar's centre layout).
+pub fn title_x(w: f64, tw: f64, left_end: f64, right_start: f64) -> f64 {
+    let centred = (w - tw) / 2.0;
+    centred.min(right_start - tw).max(left_end)
+}
+
+/// The title's top in the header (logical px) for a title line `line` px
+/// high: GtkLabel in the 30 px content box below the 3 px top padding,
+/// centred (`3 + (max(30, L) - L) / 2`, integer division; 9 for L = 18).
+pub fn title_y(line: i32) -> i32 {
+    3 + (line.max(30) - line) / 2
 }
 
 // ---------------------------------------------------------------- painting
@@ -753,6 +925,25 @@ const CAIRO_FILL_RULE_EVEN_ODD: c_int = 1;
 const PANGO_ELLIPSIZE_END: c_int = 3;
 const PANGO_ALIGN_CENTER: c_int = 1;
 const PANGO_SCALE: c_int = 1024;
+/// `cairo_hint_metrics_t` CAIRO_HINT_METRICS_OFF (DEFAULT 0, OFF 1, ON 2).
+const CAIRO_HINT_METRICS_OFF: c_int = 1;
+/// `cairo_hint_style_t` CAIRO_HINT_STYLE_SLIGHT.
+const CAIRO_HINT_STYLE_SLIGHT: c_int = 2;
+/// `cairo_antialias_t` CAIRO_ANTIALIAS_GRAY: GTK 4 draws text with
+/// greyscale antialiasing.
+const CAIRO_ANTIALIAS_GRAY: c_int = 2;
+/// The title's weight (`.title { font-weight: bold }`).
+const TITLE_WEIGHT: c_int = 700;
+/// The title's font description before GNOME's settings arrive: GNOME 50's
+/// `font-name` default.
+pub const DEFAULT_FONT: &str = "Adwaita Sans 11";
+
+#[cfg(test)]
+thread_local! {
+    /// How many title lines [`Painter::title_line`] laid out on this thread
+    /// (tests count the layouts a map or a title change makes).
+    pub static TITLE_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// cairo + pango + gobject, opened by `dlopen` at start. Every symbol is
 /// resolved once; a missing library or symbol is an error the caller logs and
@@ -760,6 +951,7 @@ const PANGO_SCALE: c_int = 1024;
 pub struct Painter {
     metrics: Metrics,
     dark: bool,
+    yaru: bool,
     /// Buffer scale: the buffer is `scale` times the logical header size
     /// (sharp at 2x); painting is done in logical pixels through a cairo
     /// transform.  1.0 = the 0.2.0 behaviour.
@@ -792,6 +984,9 @@ pub struct Painter {
     scale_ctx: unsafe extern "C" fn(Cairo, f64, f64),
     save: unsafe extern "C" fn(Cairo),
     restore: unsafe extern "C" fn(Cairo),
+    push_group: unsafe extern "C" fn(Cairo),
+    pop_group_to_source: unsafe extern "C" fn(Cairo),
+    paint_with_alpha: unsafe extern "C" fn(Cairo, f64),
     pango_create_layout: unsafe extern "C" fn(Cairo) -> PangoLayout,
     layout_set_text: unsafe extern "C" fn(PangoLayout, *const c_char, c_int),
     layout_set_font_description: unsafe extern "C" fn(PangoLayout, PangoFontDescription),
@@ -803,10 +998,26 @@ pub struct Painter {
     pango_show_layout: unsafe extern "C" fn(Cairo, PangoLayout),
     font_description_from_string: unsafe extern "C" fn(*const c_char) -> PangoFontDescription,
     font_description_free: unsafe extern "C" fn(PangoFontDescription),
+    font_description_set_weight: unsafe extern "C" fn(PangoFontDescription, c_int),
+    layout_set_single_paragraph_mode: unsafe extern "C" fn(PangoLayout, c_int),
+    layout_get_context: unsafe extern "C" fn(PangoLayout) -> *mut c_void,
+    layout_context_changed: unsafe extern "C" fn(PangoLayout),
+    context_set_font_options: unsafe extern "C" fn(*mut c_void, *const c_void),
+    context_set_resolution: unsafe extern "C" fn(*mut c_void, f64),
+    image_surface_create: unsafe extern "C" fn(c_int, c_int, c_int) -> CairoSurface,
+    font_options_create: unsafe extern "C" fn() -> *mut c_void,
+    font_options_destroy: unsafe extern "C" fn(*mut c_void),
+    font_options_set_hint_metrics: unsafe extern "C" fn(*mut c_void, c_int),
+    font_options_set_hint_style: unsafe extern "C" fn(*mut c_void, c_int),
+    font_options_set_antialias: unsafe extern "C" fn(*mut c_void, c_int),
     g_object_unref: unsafe extern "C" fn(*mut c_void),
     /// How many headers were painted (tests: the warm-up).
     #[cfg(test)]
     paints: std::cell::Cell<u32>,
+    /// How many cairo groups the paints pushed (tests: only a backdrop
+    /// header composites its windowhandle through one).
+    #[cfg(test)]
+    groups: std::cell::Cell<u32>,
 }
 
 unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, String> {
@@ -819,20 +1030,21 @@ unsafe fn symbol<T: Copy>(lib: &libloading::Library, name: &str) -> Result<T, St
 }
 
 impl Painter {
-    /// Loads cairo/pango and picks the Adwaita metrics.
-    pub fn load(dark: bool) -> Result<Painter, String> {
-        let painter = Self::open(dark)?;
+    /// Loads cairo/pango and picks the frame's metrics for the gtk-theme
+    /// family (`yaru`) and the colour scheme (`dark`).
+    pub fn load(yaru: bool, dark: bool) -> Result<Painter, String> {
+        let painter = Self::open(yaru, dark)?;
         // fontconfig, pango, cairo and the default title face load at the
         // first paint (5.7-7.4 ms measured at a run's first map): done now,
         // before any map (v_firstframe A4b)
-        painter.warm(None);
+        painter.warm(None, 1.0);
         Ok(painter)
     }
 
     /// Paints one header into a scratch buffer with the title font `font`
     /// (None: the default one), so the first header painted with it does not
     /// load it: 400 logical px wide at the painter's scale.
-    pub fn warm(&self, font: Option<&str>) {
+    pub fn warm(&self, font: Option<&str>, text_scale: f64) {
         let scale = self.scale.max(1.0);
         let width = (400.0 * scale).round() as u16;
         let height = (f64::from(HEADER_HEIGHT) * scale).round() as u16;
@@ -841,12 +1053,16 @@ impl Painter {
         let st = HeaderState {
             title: "xwlbridge".into(),
             font: font.map(str::to_owned),
+            text_scale,
             ..HeaderState::default()
         };
         self.paint(&mut scratch, width, height, stride, &st);
+        // the measuring context's font options are another cache entry of
+        // the face: a cold first show must not pay it either
+        let _ = self.title_line(font.unwrap_or(DEFAULT_FONT), 96.0 * text_scale, &st.title);
     }
 
-    fn open(dark: bool) -> Result<Painter, String> {
+    fn open(yaru: bool, dark: bool) -> Result<Painter, String> {
         // SAFETY: the libraries are opened with RTLD_NODELETE, so they stay
         // mapped for the life of the process: GLib, pango and fontconfig are
         // not safe to unload (they leave thread-exit destructors and caches
@@ -866,8 +1082,9 @@ impl Painter {
             let pango = open("libpangocairo-1.0.so.0")?;
             let gobject = open("libgobject-2.0.so.0")?;
             Ok(Painter {
-                metrics: Metrics::adwaita(50, dark),
+                metrics: Metrics::theme(yaru, dark),
                 dark,
+                yaru,
                 scale: 1.0,
                 image_surface_create_for_data: symbol(
                     &cairo,
@@ -896,6 +1113,9 @@ impl Painter {
                 scale_ctx: symbol(&cairo, "cairo_scale")?,
                 save: symbol(&cairo, "cairo_save")?,
                 restore: symbol(&cairo, "cairo_restore")?,
+                push_group: symbol(&cairo, "cairo_push_group")?,
+                pop_group_to_source: symbol(&cairo, "cairo_pop_group_to_source")?,
+                paint_with_alpha: symbol(&cairo, "cairo_paint_with_alpha")?,
                 pango_create_layout: symbol(&pango, "pango_cairo_create_layout")?,
                 layout_set_text: symbol(&pango, "pango_layout_set_text")?,
                 layout_set_font_description: symbol(&pango, "pango_layout_set_font_description")?,
@@ -906,12 +1126,32 @@ impl Painter {
                 pango_show_layout: symbol(&pango, "pango_cairo_show_layout")?,
                 font_description_from_string: symbol(&pango, "pango_font_description_from_string")?,
                 font_description_free: symbol(&pango, "pango_font_description_free")?,
+                font_description_set_weight: symbol(&pango, "pango_font_description_set_weight")?,
+                layout_set_single_paragraph_mode: symbol(
+                    &pango,
+                    "pango_layout_set_single_paragraph_mode",
+                )?,
+                layout_get_context: symbol(&pango, "pango_layout_get_context")?,
+                layout_context_changed: symbol(&pango, "pango_layout_context_changed")?,
+                context_set_font_options: symbol(&pango, "pango_cairo_context_set_font_options")?,
+                context_set_resolution: symbol(&pango, "pango_cairo_context_set_resolution")?,
+                image_surface_create: symbol(&cairo, "cairo_image_surface_create")?,
+                font_options_create: symbol(&cairo, "cairo_font_options_create")?,
+                font_options_destroy: symbol(&cairo, "cairo_font_options_destroy")?,
+                font_options_set_hint_metrics: symbol(
+                    &cairo,
+                    "cairo_font_options_set_hint_metrics",
+                )?,
+                font_options_set_hint_style: symbol(&cairo, "cairo_font_options_set_hint_style")?,
+                font_options_set_antialias: symbol(&cairo, "cairo_font_options_set_antialias")?,
                 g_object_unref: symbol(&gobject, "g_object_unref")?,
                 cairo,
                 pango,
                 gobject,
                 #[cfg(test)]
                 paints: std::cell::Cell::new(0),
+                #[cfg(test)]
+                groups: std::cell::Cell::new(0),
             })
         }
     }
@@ -935,9 +1175,13 @@ impl Painter {
         self.scale
     }
 
-    #[allow(dead_code)] // settings/look changes (M3)
-    pub fn set_metrics(&mut self, m: Metrics) {
-        self.metrics = m;
+    /// Follows the session's theme family and colour scheme: the metrics
+    /// a header of that look is painted with without a lookup.
+    pub fn set_theme(&mut self, yaru: bool, dark: bool) {
+        if (self.yaru, self.dark) != (yaru, dark) {
+            (self.yaru, self.dark) = (yaru, dark);
+            self.metrics = Metrics::theme(yaru, dark);
+        }
     }
 
     /// Paints a header of `width`x`height` into `pixels` (ARGB8888,
@@ -972,10 +1216,10 @@ impl Painter {
         // drift toward opaque repaint after repaint. Cleared, a repaint of
         // the same state paints byte-identical pixels.
         pixels[..stride * usize::from(height)].fill(0);
-        let m = if st.dark == self.dark {
+        let m = if (st.yaru, st.dark) == (self.yaru, self.dark) {
             self.metrics
         } else {
-            Metrics::adwaita(50, st.dark)
+            Metrics::theme(st.yaru, st.dark)
         };
         // SAFETY: all pointers are the cairo/pango entry points resolved in
         // `load`; `pixels` is the caller's mapped wl_shm buffer, at least
@@ -1001,8 +1245,9 @@ impl Painter {
             (self.set_antialias)(cr, 6); // CAIRO_ANTIALIAS_BEST
 
             // Rounded top corners — square where the window is tiled
-            // against an edge there — and a square bottom (the header joins
-            // the content); outside the radius is transparent.
+            // against an edge there (a maximised window on every edge) — and
+            // a square bottom (the header joins the content); outside the
+            // radius is transparent.
             let r = m.radius.min(h / 2.0).min(w / 2.0);
             let square = |edges: u8| (st.tiles & edges != 0).then_some(0.0);
             let (tl, tr) = (
@@ -1022,59 +1267,49 @@ impl Painter {
             (self.line_to)(cr, 0.0, tl);
             (self.curve_to)(cr, 0.0, tl - K * tl, tl - K * tl, 0.0, tl, 0.0);
             (self.close_path)(cr);
-            let (bg, fg) = if st.active {
-                (m.bg_active, m.fg_active)
+            let bg = if st.active {
+                m.bg_active
             } else {
-                (m.bg_backdrop, m.fg_backdrop)
+                m.bg_backdrop
             };
+            let fg = m.fg;
             (self.set_operator)(cr, CAIRO_OPERATOR_SOURCE);
             (self.set_source_rgba)(cr, bg[0], bg[1], bg[2], bg[3]);
             (self.fill)(cr);
-            // 1 px border while active
-            if st.active {
-                (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
-                (self.set_source_rgba)(cr, m.border[0], m.border[1], m.border[2], m.border[3]);
-                (self.set_line_width)(cr, 1.0);
-                (self.new_sub_path)(cr);
-                (self.move_to)(cr, tl, 0.5);
-                (self.line_to)(cr, w - tr, 0.5);
-                (self.curve_to)(cr, w - tr + K * tr, 0.5, w - 0.5, tr - K * tr, w - 0.5, tr);
-                (self.line_to)(cr, w - 0.5, h);
-                (self.line_to)(cr, 0.5, h);
-                (self.line_to)(cr, 0.5, tl);
-                (self.curve_to)(cr, 0.5, tl - K * tl, tl - K * tl, 0.5, tl, 0.5);
-                (self.stroke)(cr);
-            }
 
-            let layout = st.layout.allowed(&Decision {
-                framed: true,
-                why: Why::Normal,
-                move_: true,
-                resize: true,
-                close: true,
-                minimize: true,
-                maximize: true,
-            });
-            let rects = button_rects(&m, w, &layout);
+            // The windowhandle: the controls and the title, drawn as one
+            // group and composited at the backdrop opacity when the window
+            // is not active (`filter: opacity(.5)`), so a glyph over its
+            // circle fades as a whole, as GTK's filter does. An active
+            // header has no filter: drawn straight onto the background, no
+            // intermediate surface
+            (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
+            let backdrop = !st.active;
+            if backdrop {
+                #[cfg(test)]
+                self.groups.set(self.groups.get() + 1);
+                (self.push_group)(cr);
+            }
+            let rects = button_rects(&m, w, st.height, &st.layout);
             for &(b, bx, by, bw, bh) in &rects {
-                if matches!(b, Button::Spacer) {
-                    continue;
-                }
                 let hovered = st.hover == Some(b);
                 let pressed = st.pressed == Some(b);
-                // libadwaita's windowcontrols draw a 24 px circle always
-                // (`currentColor 10%`), 15% on hover and 30% when active;
-                // close turns red on hover
+                // libadwaita's windowcontrols draw a 22 px circle always
+                // (`currentColor 10%` of the foreground, whose own alpha
+                // counts: 15 % on hover and 30 % when pressed); close turns
+                // red on hover (not measured on R: v_realr)
+                let share = if pressed {
+                    0.30
+                } else if hovered {
+                    0.15
+                } else {
+                    CIRCLE_ALPHA
+                };
                 let color = if b == Button::Close && (hovered || pressed) {
                     m.close_hover
-                } else if pressed {
-                    [fg[0], fg[1], fg[2], 0.30]
-                } else if hovered {
-                    [fg[0], fg[1], fg[2], 0.15]
                 } else {
-                    [fg[0], fg[1], fg[2], 0.10]
+                    [fg[0], fg[1], fg[2], fg[3] * share]
                 };
-                (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
                 (self.set_source_rgba)(cr, color[0], color[1], color[2], color[3]);
                 let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
                 (self.new_sub_path)(cr);
@@ -1085,60 +1320,65 @@ impl Painter {
                 } else {
                     fg
                 };
-                self.glyph(cr, b, cx, cy, m.icon, glyph);
+                // the 16 px icon box at the control's origin + 7
+                let inset = (m.control - m.icon) / 2.0;
+                self.glyph(cr, b, (bx + inset, by + inset), st.maximized, glyph);
             }
-            // `headerbar { box-shadow: inset 0 -1px headerbar-shade }`
-            (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
-            let shade = if st.dark {
-                [0.0, 0.0, 0.0, 0.36]
-            } else {
-                [0.0, 0.0, 0.0, 0.12]
-            };
-            (self.set_source_rgba)(cr, shade[0], shade[1], shade[2], shade[3]);
-            (self.rectangle)(cr, 0.0, h - 1.0, w, 1.0);
-            (self.fill)(cr);
 
-            // Title: GtkHeaderBar centres it in the *window*, so the
-            // available band is between the left/right button groups (plus
-            // the CSS 6 px box margin and 12 px title padding) but the text
-            // is centred at `w / 2`, not at the band's centre (measured on
-            // the native header: 'xterm' ink 330..389 in a 720 px window).
-            let left_group = rects.iter().filter(|r| r.1 < w / 2.0).map(|r| r.1 + r.3);
-            let right_group = rects.iter().filter(|r| r.1 >= w / 2.0).map(|r| r.1);
-            let left_end = left_group.fold(0.0f64, f64::max) + 6.0 + 12.0;
-            let right_start = right_group.fold(w, f64::min) - 6.0 - 12.0;
-            let tw = (right_start - left_end).max(10.0);
-            // The titlebar font from GNOME (`titlebar-font` /
-            // `titlebar-uses-system-font` + `font-name`), already carrying
-            // Bold; the design's Cantarell only when no setting arrived.
-            let font = st.font.clone().unwrap_or_else(|| {
-                if m.title_weight >= 600.0 {
-                    format!("Cantarell Bold {}", m.title_pt)
-                } else {
-                    format!("Cantarell {}", m.title_pt)
-                }
-            });
-            let font = CString::new(font).unwrap_or_default();
-            let desc = (self.font_description_from_string)(font.as_ptr());
+            // Title: GtkHeaderBar centres it in the *window* when it fits
+            // there, else it moves it aside, into the band between the
+            // left/right control groups (plus the CSS 6 px box margin and 12
+            // px title padding), and ellipsizes it only when the band is too
+            // narrow (`title_x`; measured on GNOME 50.1's own Xwayland: a
+            // 240 px window's title ends 18 px before its controls).
+            // (the groups by their side of the layout, not by where they lie:
+            // in a narrow header the right group reaches past the middle)
+            let pitch = m.control + m.spacing;
+            let group = |n: usize| n as f64 * pitch - m.spacing;
+            let left_group = match st.layout.left.len() {
+                0 => 0.0,
+                n => m.pad + group(n) + 6.0,
+            };
+            let right_group = match st.layout.right.len() {
+                0 => w,
+                n => w - m.pad - group(n),
+            };
+            let left_end = left_group + 12.0;
+            let right_start = right_group - 6.0 - 12.0;
+            // The system font from GNOME (`font-name`) at weight 700, at 96
+            // x text-scaling-factor dpi, one line: the layout `title_line`
+            // measures, so what is painted is the height that was measured
+            let font = st.font.as_deref().unwrap_or(DEFAULT_FONT);
             let pl = (self.pango_create_layout)(cr);
+            let desc = if pl.is_null() {
+                std::ptr::null_mut()
+            } else {
+                self.title_layout(pl, font, 96.0 * st.text_scale, &st.title)
+            };
             if !desc.is_null() && !pl.is_null() {
-                (self.layout_set_font_description)(pl, desc);
-                (self.layout_set_text)(
-                    pl,
-                    st.title.as_ptr().cast::<c_char>(),
-                    st.title.len().min(i32::MAX as usize) as c_int,
-                );
+                let mut ink = PangoRectangle::default();
+                let mut logical = PangoRectangle::default();
+                // the title's natural width; one that does not fit the band
+                // takes all of it from the left control group (or the
+                // header's edge) on, ellipsized (R, a 150 px window: its
+                // title's first letter and the ellipsis at the left edge)
+                (self.layout_get_pixel_extents)(pl, &mut ink, &mut logical);
+                let natural = f64::from(logical.width);
+                let (tw, left_end) = if natural <= right_start - left_end {
+                    (natural.max(1.0), left_end)
+                } else {
+                    ((right_start - left_group).max(1.0), left_group)
+                };
                 (self.layout_set_ellipsize)(pl, PANGO_ELLIPSIZE_END);
                 (self.layout_set_width)(pl, (tw * PANGO_SCALE as f64) as c_int);
                 (self.layout_set_alignment)(pl, PANGO_ALIGN_CENTER);
-                let mut ink = PangoRectangle::default();
-                let mut logical = PangoRectangle::default();
                 (self.layout_get_pixel_extents)(pl, &mut ink, &mut logical);
                 let _ = ink;
-                let ty = (h - f64::from(logical.height)) / 2.0;
-                (self.set_operator)(cr, CAIRO_OPERATOR_OVER);
+                // GtkLabel in the 30 px content box below the 3 px top
+                // padding (`title_y`)
+                let ty = f64::from(title_y(logical.height));
                 (self.set_source_rgba)(cr, fg[0], fg[1], fg[2], fg[3]);
-                (self.move_to)(cr, (w - tw) / 2.0, ty);
+                (self.move_to)(cr, title_x(w, tw, left_end, right_start), ty);
                 (self.pango_show_layout)(cr, pl);
             }
             if !pl.is_null() {
@@ -1146,6 +1386,32 @@ impl Painter {
             }
             if !desc.is_null() {
                 (self.font_description_free)(desc);
+            }
+            if backdrop {
+                (self.pop_group_to_source)(cr);
+                (self.paint_with_alpha)(cr, BACKDROP_OPACITY);
+            }
+
+            // `headerbar { box-shadow: inset 0 -1px headerbar-shade }`
+            let shade = m.shade;
+            (self.set_source_rgba)(cr, shade[0], shade[1], shade[2], shade[3]);
+            (self.rectangle)(cr, 0.0, h - 1.0, w, 1.0);
+            (self.fill)(cr);
+            // The window's outline (`window.csd { outline: 1px solid
+            // rgb(255 255 255 / 7%); outline-offset: -1px }`, dark only),
+            // on the header's top row and side columns, active and backdrop
+            // alike; none on a tiled or maximised window (`outline: none`).
+            if let (Some(e), 0) = (m.edge, st.tiles) {
+                (self.set_source_rgba)(cr, e[0], e[1], e[2], e[3]);
+                (self.set_line_width)(cr, 1.0);
+                (self.new_sub_path)(cr);
+                (self.move_to)(cr, 0.5, h);
+                (self.line_to)(cr, 0.5, tl);
+                (self.curve_to)(cr, 0.5, tl - K * tl, tl - K * tl, 0.5, tl, 0.5);
+                (self.line_to)(cr, w - tr, 0.5);
+                (self.curve_to)(cr, w - tr + K * tr, 0.5, w - 0.5, tr - K * tr, w - 0.5, tr);
+                (self.line_to)(cr, w - 0.5, h);
+                (self.stroke)(cr);
             }
 
             (self.surface_flush)(surface);
@@ -1155,83 +1421,168 @@ impl Painter {
         }
     }
 
-    /// One symbolic glyph, centred at `(cx, cy)` and `size` px across.
-    ///
-    /// The shapes are the Yaru (Ubuntu's Adwaita) 16 px symbolic icons the
-    /// native header uses -- `window-close-symbolic` (a filled 10-point
-    /// outline), `window-minimize-symbolic` (a filled 8x1 bar) and
-    /// `window-maximize-symbolic` (an 8x8 outline, even-odd) -- mapped from
-    /// the icon's 16 px viewBox, not hand-tuned strokes.  That is why the
-    /// glyph ink now matches GTK's instead of being a thinner approximation.
-    unsafe fn glyph(&self, cr: Cairo, b: Button, cx: f64, cy: f64, size: f64, color: [f64; 4]) {
-        let s = size / 16.0;
-        let ox = cx - size / 2.0;
-        let oy = cy - size / 2.0;
-        let x = |v: f64| ox + v * s;
-        let y = |v: f64| oy + v * s;
+    /// Sets up `pl` as GNOME's own X11 frame lays its title out: GtkLabel in
+    /// single-line mode (a newline or a tab adds no line), the description
+    /// `desc` at weight 700 (its own weight word is replaced), at `dpi`
+    /// (96 x text-scaling-factor), unhinted metrics, greyscale antialiasing
+    /// and slight hinting (GTK 4's), the text `title`. Returns the font
+    /// description, which the caller frees after the layout is used (null
+    /// when `desc` is no description).
+    unsafe fn title_layout(
+        &self,
+        pl: PangoLayout,
+        desc: &str,
+        dpi: f64,
+        title: &str,
+    ) -> PangoFontDescription {
+        // SAFETY: `pl` is a live PangoLayout from pango_cairo_create_layout;
+        // the font options are copied by pango and destroyed here; every
+        // pointer is an entry point resolved in `open`
         unsafe {
+            let ctx = (self.layout_get_context)(pl);
+            let options = (self.font_options_create)();
+            if !ctx.is_null() && !options.is_null() {
+                (self.font_options_set_hint_metrics)(options, CAIRO_HINT_METRICS_OFF);
+                (self.font_options_set_hint_style)(options, CAIRO_HINT_STYLE_SLIGHT);
+                (self.font_options_set_antialias)(options, CAIRO_ANTIALIAS_GRAY);
+                (self.context_set_font_options)(ctx, options);
+                (self.context_set_resolution)(ctx, dpi.max(1.0));
+                (self.layout_context_changed)(pl);
+            }
+            if !options.is_null() {
+                (self.font_options_destroy)(options);
+            }
+            let desc = CString::new(desc).unwrap_or_default();
+            let fd = (self.font_description_from_string)(desc.as_ptr());
+            if fd.is_null() {
+                return fd;
+            }
+            (self.font_description_set_weight)(fd, TITLE_WEIGHT);
+            (self.layout_set_font_description)(pl, fd);
+            (self.layout_set_single_paragraph_mode)(pl, 1);
+            (self.layout_set_text)(
+                pl,
+                title.as_ptr().cast::<c_char>(),
+                title.len().min(i32::MAX as usize) as c_int,
+            );
+            fd
+        }
+    }
+
+    /// The height L of the title's line, logical pixels, as GNOME's own X11
+    /// frame lays it out (`title_layout`: the system font `desc` at weight
+    /// 700, at `dpi`, unhinted metrics, one line, `title` included): what
+    /// [`header_height`] needs. Measured in its own context (a 1x1 image
+    /// surface, identity matrix), never the S-scaled paint context, so the
+    /// metrics do not depend on S. [`HEADER_HEIGHT`]'s line when the layout
+    /// cannot be made.
+    pub fn title_line(&self, desc: &str, dpi: f64, title: &str) -> i32 {
+        #[cfg(test)]
+        TITLE_LINES.with(|n| n.set(n.get() + 1));
+        // SAFETY: every object created here is destroyed below; the entry
+        // points are the ones resolved in `open`
+        unsafe {
+            let surface = (self.image_surface_create)(CAIRO_FORMAT_ARGB32, 1, 1);
+            if surface.is_null() {
+                return HEADER_HEIGHT - HEADER_PAD;
+            }
+            let cr = (self.create)(surface);
+            let pl = if cr.is_null() {
+                std::ptr::null_mut()
+            } else {
+                (self.pango_create_layout)(cr)
+            };
+            let mut line = HEADER_HEIGHT - HEADER_PAD;
+            if !pl.is_null() {
+                let fd = self.title_layout(pl, desc, dpi, title);
+                if !fd.is_null() {
+                    let mut ink = PangoRectangle::default();
+                    let mut logical = PangoRectangle::default();
+                    (self.layout_get_pixel_extents)(pl, &mut ink, &mut logical);
+                    line = logical.height;
+                    (self.font_description_free)(fd);
+                }
+                (self.g_object_unref)(pl.cast::<c_void>());
+            }
+            if !cr.is_null() {
+                (self.destroy)(cr);
+            }
+            (self.surface_destroy)(surface);
+            line
+        }
+    }
+
+    /// One symbolic glyph in the 16 px icon box at `origin` (logical), as
+    /// GNOME's X11 frame draws it (measured on GNOME 50.1; Yaru and Adwaita
+    /// draw the same ones): minimise an 8x2 bar (rows 10-11, cols 4-11);
+    /// maximise an 8x8 outline 2 px thick (rows/cols 4-11); restore
+    /// (`maximized`) a 6x6 outline 2 px thick (rows/cols 5-10), whole
+    /// logical pixels, so exact at S = 1 and exactly twice as large at S = 2;
+    /// close an X filling rows/cols 4-11 whose arms are sqrt(2) px wide along
+    /// the box's edges, antialiased (its pixels within a few levels of R's at
+    /// S = 1, its mask R's at S = 2; at S = 1 its mask is the 8x8 bitmap
+    /// `##....##`, `###..###`, `.######.`, `..####..` and back).
+    unsafe fn glyph(
+        &self,
+        cr: Cairo,
+        b: Button,
+        origin: (f64, f64),
+        maximized: bool,
+        color: [f64; 4],
+    ) {
+        // the close X's outline (icon px): arms sqrt(2) wide along the box's
+        // edges, meeting at (8, 8)
+        const A: f64 = std::f64::consts::SQRT_2;
+        const CLOSE: [(f64, f64); 16] = [
+            (4.0, 4.0),
+            (4.0 + A, 4.0),
+            (8.0, 8.0 - A),
+            (12.0 - A, 4.0),
+            (12.0, 4.0),
+            (12.0, 4.0 + A),
+            (8.0 + A, 8.0),
+            (12.0, 12.0 - A),
+            (12.0, 12.0),
+            (12.0 - A, 12.0),
+            (8.0, 8.0 + A),
+            (4.0 + A, 12.0),
+            (4.0, 12.0),
+            (4.0, 12.0 - A),
+            (8.0 - A, 8.0),
+            (4.0, 4.0 + A),
+        ];
+        let (ox, oy) = origin;
+        unsafe {
+            let rect = |x: f64, y: f64, w: f64, h: f64| (self.rectangle)(cr, ox + x, oy + y, w, h);
             (self.set_source_rgba)(cr, color[0], color[1], color[2], color[3]);
+            (self.new_sub_path)(cr);
             match b {
                 Button::Close => {
-                    // Yaru `window-close-symbolic.svg` outline verbatim
-                    let pts = [
-                        (4.795, 3.912),
-                        (3.912, 4.795),
-                        (4.059, 4.941),
-                        (7.117, 8.0),
-                        (4.060, 11.059),
-                        (3.913, 11.205),
-                        (4.796, 12.088),
-                        (4.942, 11.941),
-                        (8.000, 8.883),
-                        (11.059, 11.941),
-                        (11.205, 12.088),
-                        (12.088, 11.205),
-                        (11.941, 11.059),
-                        (8.883, 8.0),
-                        (11.941, 4.941),
-                        (12.088, 4.795),
-                        (11.205, 3.912),
-                        (11.059, 4.059),
-                        (8.000, 7.117),
-                        (4.941, 4.059),
-                    ];
                     (self.set_fill_rule)(cr, 0); // CAIRO_FILL_RULE_WINDING
-                    (self.new_sub_path)(cr);
-                    (self.move_to)(cr, x(pts[0].0), y(pts[0].1));
-                    for (px, py) in &pts[1..] {
-                        (self.line_to)(cr, x(*px), y(*py));
+                    (self.move_to)(cr, ox + CLOSE[0].0, oy + CLOSE[0].1);
+                    for (x, y) in &CLOSE[1..] {
+                        (self.line_to)(cr, ox + x, oy + y);
                     }
                     (self.close_path)(cr);
-                    (self.fill)(cr);
                 }
                 Button::Minimize => {
-                    // Yaru `window-minimize-symbolic.svg`: `m4 10v1h8v-1z`,
-                    // an 8x1 bar (the old 2 px rectangle was visibly thick).
                     (self.set_fill_rule)(cr, 0);
-                    (self.new_sub_path)(cr);
-                    (self.rectangle)(cr, x(4.0), y(10.0), x(12.0) - x(4.0), y(11.0) - y(10.0));
-                    (self.fill)(cr);
+                    rect(4.0, 10.0, 8.0, 2.0);
+                }
+                Button::Maximize if maximized => {
+                    (self.set_fill_rule)(cr, CAIRO_FILL_RULE_EVEN_ODD);
+                    rect(5.0, 5.0, 6.0, 6.0);
+                    rect(7.0, 7.0, 2.0, 2.0);
                 }
                 Button::Maximize => {
                     (self.set_fill_rule)(cr, CAIRO_FILL_RULE_EVEN_ODD);
-                    (self.new_sub_path)(cr);
-                    (self.rectangle)(cr, x(4.0), y(4.0), x(12.0) - x(4.0), y(12.0) - y(4.0));
-                    (self.rectangle)(cr, x(5.0), y(5.0), x(11.0) - x(5.0), y(11.0) - y(5.0));
-                    (self.fill)(cr);
-                }
-                Button::Menu => {
-                    // `open-menu-symbolic`: three 1 px bars, 8 px wide
-                    (self.set_fill_rule)(cr, 0);
-                    for i in -1..=1 {
-                        let yy = 8.0 + f64::from(i) * 3.0;
-                        (self.new_sub_path)(cr);
-                        (self.rectangle)(cr, x(4.0), y(yy - 0.5), x(12.0) - x(4.0), s);
-                    }
-                    (self.fill)(cr);
+                    rect(4.0, 4.0, 8.0, 8.0);
+                    rect(6.0, 6.0, 4.0, 4.0);
                 }
                 Button::Spacer => {}
             }
+            (self.fill)(cr);
+            (self.set_fill_rule)(cr, 0);
         }
     }
 
@@ -1674,12 +2025,15 @@ mod tests {
             for g in [
                 FrameGeom::NONE,
                 FrameGeom::ADWAITA,
-                FrameGeom::framed(TILE_LEFT),
-                FrameGeom::framed(TILE_RIGHT),
-                FrameGeom::framed(TILE_TOP),
-                FrameGeom::framed(TILE_BOTTOM),
-                FrameGeom::framed(TILE_LEFT | TILE_TOP | TILE_BOTTOM),
-                FrameGeom::framed(TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM),
+                FrameGeom::framed(HEADER_HEIGHT, TILE_LEFT),
+                FrameGeom::framed(HEADER_HEIGHT, TILE_RIGHT),
+                FrameGeom::framed(HEADER_HEIGHT, TILE_TOP),
+                FrameGeom::framed(HEADER_HEIGHT, TILE_BOTTOM),
+                FrameGeom::framed(HEADER_HEIGHT, TILE_LEFT | TILE_TOP | TILE_BOTTOM),
+                FrameGeom::framed(
+                    HEADER_HEIGHT,
+                    TILE_LEFT | TILE_RIGHT | TILE_TOP | TILE_BOTTOM,
+                ),
             ] {
                 let (sw, sh) = g.surface_size((w, h));
                 let (ox, oy) = g.content_origin();
@@ -1719,8 +2073,8 @@ mod tests {
 
     #[test]
     fn tiling_drops_the_margin_and_squares_the_tiled_corners() {
-        let m = Metrics::adwaita(50, false).radius;
-        let g = FrameGeom::framed(TILE_LEFT | TILE_BOTTOM);
+        let m = Metrics::theme(true, false).radius;
+        let g = FrameGeom::framed(HEADER_HEIGHT, TILE_LEFT | TILE_BOTTOM);
         // the tiled edges have no margin, the others keep the Adwaita one
         assert_eq!(g.left, 0);
         assert_eq!(g.bottom, 0);
@@ -1762,7 +2116,7 @@ mod tests {
         );
         assert_eq!(g.hit((105.5, 5.5), (100, 100)), Hit::Edge(Edge::NorthEast));
         // tiled on top: no margin above the header, no north zone
-        let t = FrameGeom::framed(TILE_TOP);
+        let t = FrameGeom::framed(HEADER_HEIGHT, TILE_TOP);
         assert_eq!((t.top, t.frame_origin()), (0, (RESIZE_MARGIN, 0)));
         assert_eq!(t.content_origin(), (RESIZE_MARGIN, HEADER_HEIGHT));
         assert_eq!(
@@ -1838,9 +2192,10 @@ mod tests {
     /// table f: GNOME 50.1's own Xwayland frames the X window with
     /// mutter-x11-frames, a GTK 4 window), at every point of the table, at a
     /// pixel's corner (an exact integer) and at its centre (+0.5): the frame
-    /// is 320 wide and a 46 px header plus 220 tall here (R's header is 39;
-    /// the points are relative to the frame's edges, the header's points to
-    /// the header's top and left edge).
+    /// is 320 wide and a 37 px header (`HEADER_HEIGHT`, a GNOME session's
+    /// libadwaita frame) plus 220 tall here (table f's R had a 39 px header,
+    /// GTK's own theme; the points are relative to the frame's edges, the
+    /// header's points to the header's top and left edge).
     #[test]
     fn hit_is_rs_measured_zones() {
         use Edge::*;
@@ -2005,39 +2360,108 @@ mod tests {
 
     #[test]
     fn hit_button_layout() {
-        let m = Metrics::adwaita(50, false);
+        let m = Metrics::theme(true, false);
         let l = Layout::parse("appmenu:minimize,maximize,close");
-        let rects = button_rects(&m, 400.0, &l);
-        assert_eq!(rects.len(), 4);
+        let rects = button_rects(&m, 400.0, HEADER_HEIGHT, &l);
+        assert_eq!(rects.len(), 3);
         let close = rects.iter().find(|r| r.0 == Button::Close).unwrap();
         let p = (close.1 + 1.0, close.2 + 1.0);
-        assert_eq!(hit_button(&m, 400.0, &l, p), Some(Button::Close));
-        assert_eq!(hit_button(&m, 400.0, &l, (200.0, 10.0)), None);
+        assert_eq!(
+            hit_button(&m, 400.0, HEADER_HEIGHT, &l, p),
+            Some(Button::Close)
+        );
+        assert_eq!(
+            hit_button(&m, 400.0, HEADER_HEIGHT, &l, (200.0, 10.0)),
+            None
+        );
     }
 
+    /// v_ssdheader T8: the controls and the title of GNOME's own X11 frame
+    /// (mutter-x11-frames under libadwaita, measured on GNOME 50.1): 30 px
+    /// controls at y = 3 + (H - 37) / 2, the rightmost ending 3 px in from
+    /// the right edge, a left group starting 3 px in, 33 px apart; no
+    /// window-menu control; the title at 3 + (max(30, L) - L) / 2. Mutation
+    /// M11: the old metrics (34 px controls 7 px in, 37 px apart, +0.5).
     #[test]
-    fn buttons_match_libadwaita_geometry() {
-        // Native GNOME 50.1 at width 720: circles at x 685..708, 648..671,
-        // 611..634 (37 px pitch) -> centres 696.5/659.5/622.5, visible
-        // diameter 24, clickable control 34 (`min-width 24` + `padding 5`),
-        // right edge 720 - 7 (`headerbar` padding) = 713.
-        let m = Metrics::adwaita(50, false);
-        let l = Layout::parse(":minimize,maximize,close");
-        let rects = button_rects(&m, 720.0, &l);
-        let close = rects.iter().find(|r| r.0 == Button::Close).unwrap();
-        assert_eq!(close.1, 679.0 + 0.5);
-        assert_eq!(close.1 + close.3, 713.0 + 0.5);
-        assert_eq!(close.2 + close.3 / 2.0, 23.0); // circle centre row (11..34)
-        let max = rects.iter().find(|r| r.0 == Button::Maximize).unwrap();
-        let min = rects.iter().find(|r| r.0 == Button::Minimize).unwrap();
-        assert_eq!(max.1 - min.1, 37.0); // control 34 + border-spacing 3
-        // the visible circle is inset 5 px in the control
-        assert_eq!(min.1 + 5.0 + m.button, min.1 + m.control - 5.0);
-        // and the left side mirrors it
-        let left = button_rects(&m, 720.0, &Layout::parse("appmenu:minimize,close"));
-        let menu = left.iter().find(|r| r.0 == Button::Menu).unwrap();
-        assert_eq!(menu.1, 7.0 + 0.5);
-        assert_eq!(menu.1 + 5.0, 12.0 + 0.5);
+    fn the_frame_header_has_r_controls_and_title_place() {
+        let m = Metrics::theme(true, false);
+        let at = |rects: &[(Button, f64, f64, f64, f64)], b: Button| {
+            rects
+                .iter()
+                .find(|r| r.0 == b)
+                .map(|r| (r.1, r.2, r.3, r.4))
+        };
+        let l = Layout::parse("appmenu:minimize,maximize,close");
+        let shown = |d: &Decision| l.shown(d);
+        let free = decide(None, &[], None, false, &[]);
+        let rects = button_rects(&m, 640.0, 37, &shown(&free));
+        assert_eq!(rects.len(), 3, "no rectangle for appmenu: {rects:?}");
+        assert_eq!(at(&rects, Button::Close), Some((607.0, 3.0, 30.0, 30.0)));
+        assert_eq!(at(&rects, Button::Maximize), Some((574.0, 3.0, 30.0, 30.0)));
+        assert_eq!(at(&rects, Button::Minimize), Some((541.0, 3.0, 30.0, 30.0)));
+        // a fixed-size window (PMinSize | PMaxSize, min == max): no maximise
+        let fixed = [
+            (1 << 4) | (1 << 5),
+            0,
+            0,
+            0,
+            0,
+            400,
+            240,
+            400,
+            240,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ];
+        let d = decide(None, &[], None, false, &fixed);
+        let rects = button_rects(&m, 640.0, 37, &shown(&d));
+        assert_eq!(rects.len(), 2, "{rects:?}");
+        assert_eq!(at(&rects, Button::Minimize), Some((574.0, 3.0, 30.0, 30.0)));
+        assert_eq!(at(&rects, Button::Close), Some((607.0, 3.0, 30.0, 30.0)));
+        // a taller header (45 at 24 pt) centres them: y = 3 + 8 / 2
+        let rects = button_rects(&m, 640.0, 45, &shown(&free));
+        assert_eq!(at(&rects, Button::Close), Some((607.0, 7.0, 30.0, 30.0)));
+        assert_eq!(
+            button_rects(&m, 640.0, 38, &shown(&free))[0].2,
+            3.0,
+            "integer division"
+        );
+        // a left group starts 3 px in, 33 px apart; menu draws nothing
+        let left = Layout::parse("close,menu,minimize:");
+        let rects = button_rects(&m, 640.0, 37, &left.shown(&free));
+        assert_eq!(at(&rects, Button::Close), Some((3.0, 3.0, 30.0, 30.0)));
+        assert_eq!(at(&rects, Button::Minimize), Some((36.0, 3.0, 30.0, 30.0)));
+        // the hit test is the same rectangles: the first and last row and
+        // column of a control
+        for p in [(607.0, 3.0), (636.9, 32.9)] {
+            assert_eq!(
+                hit_button(&m, 640.0, 37, &shown(&free), p),
+                Some(Button::Close)
+            );
+        }
+        for p in [(606.9, 10.0), (637.0, 10.0), (620.0, 2.9), (620.0, 33.0)] {
+            assert_eq!(hit_button(&m, 640.0, 37, &shown(&free), p), None, "{p:?}");
+        }
+        // the title is centred in the header when it fits, else moved aside
+        // into the band before the controls (R, a 240 px window: its title
+        // 'ssdh3-R-a' ends 18 px before the minimise control at 141)
+        assert_eq!(title_x(480.0, 81.0, 18.0, 360.0), 199.5);
+        assert_eq!(title_x(240.0, 81.0, 18.0, 123.0), 42.0);
+        assert_eq!(
+            title_x(240.0, 200.0, 18.0, 123.0),
+            18.0,
+            "too wide: from the band's start"
+        );
+        // the title: 9 for an 18 px line (DejaVu Sans Bold 11 at 96 dpi), 3
+        // for a line taller than the 30 px box
+        assert_eq!(title_y(18), 9);
+        assert_eq!(title_y(19), 8);
+        assert_eq!(title_y(30), 3);
+        assert_eq!(title_y(38), 3);
     }
 
     #[test]
@@ -2059,7 +2483,7 @@ mod tests {
             (Some("combo"), false),
             (Some("dnd"), false),
         ] {
-            let d = decide(kind, &[], None, false);
+            let d = decide(kind, &[], None, false, &[]);
             assert_eq!(d.framed, framed, "{kind:?}");
             if framed {
                 assert!(d.close && d.minimize && d.maximize && d.move_ && d.resize);
@@ -2070,26 +2494,26 @@ mod tests {
     #[test]
     fn decision_motif_and_csd_and_input() {
         // decorations 0 (flags: functions|decorations, funcs all, decor 0)
-        let d = decide(Some("normal"), &[3, 1, 0, 0, 0], None, false);
+        let d = decide(Some("normal"), &[3, 1, 0, 0, 0], None, false, &[]);
         assert!(!d.framed);
         assert_eq!(d.why, Why::MotifNoDecorations);
         // decorations 1, functions without close/maximize
         let funcs = MWM_FUNC_MOVE | MWM_FUNC_RESIZE | MWM_FUNC_MINIMIZE;
-        let d = decide(Some("normal"), &[3, funcs, 1, 0, 0], None, false);
+        let d = decide(Some("normal"), &[3, funcs, 1, 0, 0], None, false, &[]);
         assert!(d.framed && d.move_ && d.resize && d.minimize);
         assert!(!d.close && !d.maximize);
         // functions absent: everything
-        let d = decide(Some("normal"), &[2, 0, 1, 0, 0], None, false);
+        let d = decide(Some("normal"), &[2, 0, 1, 0, 0], None, false, &[]);
         assert!(d.framed && d.close && d.maximize && d.move_);
         // client-side decorations win over the type
-        let d = decide(Some("normal"), &[], Some([0, 0, 40, 0]), false);
+        let d = decide(Some("normal"), &[], Some([0, 0, 40, 0]), false, &[]);
         assert!(!d.framed);
         assert_eq!(d.why, Why::ClientSideDecorations);
         // WM_HINTS input false alone still gets a frame (xclock), as an X WM
-        let d = decide(Some("normal"), &[], None, true);
+        let d = decide(Some("normal"), &[], None, true, &[]);
         assert!(d.framed);
         // a frameless dialog whose parent is frameless (GIMP docks) inherits
-        let d = decide(Some("dialog"), &[3, 1, 0, 0, 0], None, false);
+        let d = decide(Some("dialog"), &[3, 1, 0, 0, 0], None, false, &[]);
         assert!(!d.framed);
     }
 
@@ -2103,8 +2527,11 @@ mod tests {
         let l = Layout::parse(":minimize,close");
         assert!(l.left.is_empty());
         assert_eq!(l.right, vec![Button::Minimize, Button::Close]);
+        // GNOME's X11 frame draws no window-menu control: appmenu, menu and
+        // icon take no room
         let l = Layout::parse("appmenu:minimize,maximize,close");
-        assert_eq!(l.left, vec![Button::Menu]);
+        assert_eq!(l.left, Vec::new());
+        assert_eq!(Layout::parse("menu,icon,close:").left, vec![Button::Close]);
         assert_eq!(
             l.right,
             vec![Button::Minimize, Button::Maximize, Button::Close]
@@ -2122,14 +2549,33 @@ mod tests {
     #[test]
     fn button_allowed_by_functions() {
         let l = Layout::parse(":minimize,maximize,close");
+        // the frames client draws minimise and maximise whatever the Motif
+        // functions say (they only gate what a click does), and close by
+        // the Motif rule
         let d = decide(
             Some("normal"),
             &[3, MWM_FUNC_MOVE | MWM_FUNC_RESIZE | MWM_FUNC_CLOSE, 1, 0, 0],
             None,
             false,
+            &[],
         );
-        let a = l.allowed(&d);
-        assert_eq!(a.right, vec![Button::Close]);
+        let a = l.shown(&d);
+        assert_eq!(
+            a.right,
+            vec![Button::Minimize, Button::Maximize, Button::Close]
+        );
+        assert!(
+            !d.minimize && !d.maximize,
+            "but a click does nothing: {d:?}"
+        );
+        let d = decide(
+            Some("normal"),
+            &[1, MWM_FUNC_ALL | MWM_FUNC_CLOSE, 0, 0, 0],
+            None,
+            false,
+            &[],
+        );
+        assert_eq!(l.shown(&d).right, vec![Button::Minimize, Button::Maximize]);
     }
 
     #[test]
@@ -2183,7 +2629,7 @@ mod tests {
     /// shape does not cover at all is exactly nothing, all four bytes.
     #[test]
     fn arranged_content_is_premultiplied_at_every_depth_and_scale() {
-        let radius = Metrics::adwaita(50, false).radius;
+        let radius = Metrics::theme(true, false).radius;
         let mut x = 0x9e37_79b9_7f4a_7c15u64;
         let mut next = move || {
             x ^= x << 13;
@@ -2461,7 +2907,7 @@ mod tests {
         // v_firstframe A4b: the first header of a bridge run paid for loading
         // fontconfig, pango, cairo and the face (5.7-7.4 ms at its map); a
         // painter paints one scratch header when it loads, before any window
-        let Ok(p) = Painter::load(false) else {
+        let Ok(p) = Painter::load(true, false) else {
             return; // no cairo/pango on this machine; the VM covers it
         };
         assert_eq!(p.paints(), 1, "one header painted at load");
@@ -2469,10 +2915,10 @@ mod tests {
 
     #[test]
     fn painted_header_is_opaque_to_the_right_edge() {
-        let Ok(p) = Painter::load(false) else {
+        let Ok(p) = Painter::load(true, false) else {
             return; // no cairo/pango on this machine; the VM covers it
         };
-        let (w, h, stride) = (720u16, 46u16, 720usize * 4);
+        let (w, h, stride) = (720u16, 37u16, 720usize * 4);
         let mut px = vec![0u8; stride * usize::from(h)];
         p.paint(&mut px, w, h, stride, &HeaderState::default());
         for x in [0usize, 1, 700, 709, 710, 715, 719] {
@@ -2490,11 +2936,11 @@ mod tests {
 
     #[test]
     fn scaled_header_is_painted_at_buffer_scale_and_centres_its_title() {
-        let Ok(mut p) = Painter::load(false) else {
+        let Ok(mut p) = Painter::load(true, false) else {
             return; // no cairo/pango on this machine; the VM covers it
         };
         p.set_scale(2.0);
-        let (w, h, stride) = (1440u16, 92u16, 1440usize * 4);
+        let (w, h, stride) = (1440u16, 74u16, 1440usize * 4);
         let mut px = vec![0u8; stride * usize::from(h)];
         let st = HeaderState {
             title: "xterm".into(),
@@ -2502,29 +2948,55 @@ mod tests {
         };
         p.paint(&mut px, w, h, stride, &st);
         // the physical buffer is filled to its right/bottom edge
-        assert_eq!(px[46 * stride + 1439 * 4 + 3], 0xff);
-        assert_eq!(px[91 * stride + 719 * 4 + 3], 0xff);
+        assert_eq!(px[37 * stride + 1439 * 4 + 3], 0xff);
+        assert_eq!(px[73 * stride + 719 * 4 + 3], 0xff);
         // the rounded top-right corner is in the physical buffer
         assert_eq!(px[1439 * 4 + 3], 0);
         // the title ink is in the centre band, as at 1x, not at the top
-        let dark: Vec<usize> = (0..92)
+        let dark: Vec<usize> = (0..74)
             .filter(|y| (600..840).any(|x| px[y * stride + x * 4] < 150))
             .collect();
         assert!(!dark.is_empty(), "no title ink");
         assert!(dark[0] > 15, "title starts at row {}", dark[0]);
         assert!(
-            *dark.last().unwrap() < 78,
+            *dark.last().unwrap() < 60,
             "title ends at row {}",
             dark.last().unwrap()
         );
     }
 
+    /// Only a backdrop header composites its windowhandle (controls and
+    /// title) through a cairo group at 0.5 (`filter: opacity(.5)`); an active
+    /// one has no filter and draws it straight onto its background, with no
+    /// intermediate surface (a paint on every focus change and map). The
+    /// pixels are the palette test's (T12, both states).
     #[test]
-    fn header_repaints_are_byte_identical() {
-        let Ok(p) = Painter::load(false) else {
+    fn only_a_backdrop_header_paints_through_a_group() {
+        let Ok(mut p) = Painter::load(true, false) else {
             return; // no cairo/pango on this machine; the VM covers it
         };
-        let (w, h, stride) = (720u16, 46u16, 720usize * 4);
+        for active in [true, false, true] {
+            let st = HeaderState {
+                title: "xterm".into(),
+                active,
+                ..HeaderState::default()
+            };
+            let before = p.groups.get();
+            paint_header(&mut p, 1, 400, &st);
+            assert_eq!(
+                p.groups.get() - before,
+                u32::from(!active),
+                "active {active}: groups pushed"
+            );
+        }
+    }
+
+    #[test]
+    fn header_repaints_are_byte_identical() {
+        let Ok(p) = Painter::load(true, false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        let (w, h, stride) = (720u16, 37u16, 720usize * 4);
         let mut px = vec![0u8; stride * usize::from(h)];
         let st = HeaderState {
             title: "xterm".into(),
@@ -2539,6 +3011,595 @@ mod tests {
         for n in 1..10 {
             p.paint(&mut px, w, h, stride, &st);
             assert_eq!(px, first, "repaint {n} differs from the first paint");
+        }
+    }
+
+    /// The (r, g, b) of an opaque premultiplied ARGB32 pixel.
+    fn rgb(px: &[u8], stride: usize, x: usize, y: usize) -> (u8, u8, u8) {
+        let p = &px[y * stride + x * 4..][..4];
+        (p[2], p[1], p[0])
+    }
+
+    /// Paints a `w` x 37 logical header at `scale` (S) with `st`.
+    fn paint_header(p: &mut Painter, scale: u32, w: usize, st: &HeaderState) -> (Vec<u8>, usize) {
+        p.set_scale(f64::from(scale));
+        let s = scale as usize;
+        let (pw, ph) = (w * s, usize::try_from(st.height).unwrap() * s);
+        let stride = pw * 4;
+        let mut px = vec![0u8; stride * ph];
+        p.paint(&mut px, pw as u16, ph as u16, stride, st);
+        (px, stride)
+    }
+
+    /// The F5 bitmap of a glyph in its 16 px icon box, rows of '#'/'.'.
+    fn f5_mask(b: Button, maximized: bool) -> Vec<String> {
+        let on = |r: usize, c: usize| match (b, maximized) {
+            (Button::Minimize, _) => (10..=11).contains(&r) && (4..=11).contains(&c),
+            (Button::Maximize, false) => {
+                (4..=11).contains(&r)
+                    && (4..=11).contains(&c)
+                    && !((6..=9).contains(&r) && (6..=9).contains(&c))
+            }
+            (Button::Maximize, true) => {
+                (5..=10).contains(&r)
+                    && (5..=10).contains(&c)
+                    && !((7..=8).contains(&r) && (7..=8).contains(&c))
+            }
+            (Button::Close, _) => {
+                const X: [&str; 8] = [
+                    "##....##", "###..###", ".######.", "..####..", "..####..", ".######.",
+                    "###..###", "##....##",
+                ];
+                (4..=11).contains(&r) && (4..=11).contains(&c) && X[r - 4].as_bytes()[c - 4] == b'#'
+            }
+            _ => false,
+        };
+        (0..16)
+            .map(|r| (0..16).map(|c| if on(r, c) { '#' } else { '.' }).collect())
+            .collect()
+    }
+
+    /// R's close glyph mask at S = 2 (its 32 px icon box, px under 146 of the
+    /// Yaru light active header): measured on GNOME 50.1's own Xwayland.
+    fn close_mask_s2() -> Vec<String> {
+        const MID: [&str; 20] = [
+            "....................",
+            "....................",
+            "..###..........###..",
+            "..####........####..",
+            "..#####......#####..",
+            "...#####....#####...",
+            "....#####..#####....",
+            ".....##########.....",
+            "......########......",
+            ".......######.......",
+            ".......######.......",
+            "......########......",
+            ".....##########.....",
+            "....#####..#####....",
+            "...#####....#####...",
+            "..#####......#####..",
+            "..####........####..",
+            "..###..........###..",
+            "....................",
+            "....................",
+        ];
+        (0..32)
+            .map(|r| {
+                if (6..26).contains(&r) {
+                    format!("......{}......", MID[r - 6])
+                } else {
+                    ".".repeat(32)
+                }
+            })
+            .collect()
+    }
+
+    /// v_ssdheader T9: a maximised header (every edge tiled) is square: its
+    /// corner pixel is the opaque background; and the controls' glyphs are
+    /// the masks of GNOME's own X11 frame (F5, measured on GNOME 50.1) at
+    /// S = 1, exactly twice as large at S = 2 for minimise, maximise and
+    /// restore (the restore glyph while maximised) and R's own S = 2 mask
+    /// for close (R draws its X at twice the resolution: measured). Mutation
+    /// M23: the close glyph as the S = 1 bitmap's pixels.
+    #[test]
+    fn a_maximised_header_draws_square_corners_and_the_restore_glyph() {
+        let Ok(mut p) = Painter::load(true, false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        let m = Metrics::theme(true, false);
+        let layout = Layout::parse(":minimize,maximize,close");
+        for maximized in [false, true] {
+            let st = HeaderState {
+                yaru: true,
+                layout: layout.clone(),
+                tiles: if maximized { TILE_ALL } else { 0 },
+                maximized,
+                ..HeaderState::default()
+            };
+            for scale in [1u32, 2] {
+                let (px, stride) = paint_header(&mut p, scale, 640, &st);
+                let s = scale as usize;
+                if maximized {
+                    assert_eq!(px[3], 0xff, "S {scale}: the square corner is opaque");
+                    assert_eq!(rgb(&px, stride, 0, 0), (250, 250, 250), "S {scale}");
+                    assert_eq!(px[(640 * s - 1) * 4 + 3], 0xff, "S {scale}: top right");
+                } else {
+                    assert_eq!(px[3], 0, "S {scale}: the rounded corner");
+                }
+                for &(b, bx, by, ..) in &button_rects(&m, 640.0, HEADER_HEIGHT, &layout) {
+                    let (ox, oy) = ((bx as usize + 7) * s, (by as usize + 7) * s);
+                    // glyph (61) or circle (231)/background (250): split at 146
+                    let mask: Vec<String> = (0..16 * s)
+                        .map(|r| {
+                            (0..16 * s)
+                                .map(|c| {
+                                    if rgb(&px, stride, ox + c, oy + r).0 < 146 {
+                                        '#'
+                                    } else {
+                                        '.'
+                                    }
+                                })
+                                .collect()
+                        })
+                        .collect();
+                    let want: Vec<String> = if b == Button::Close && scale == 2 {
+                        // R's own at S = 2 (shot l4_look_yaru_s2): the X drawn
+                        // at twice the resolution, not the S = 1 bitmap doubled
+                        close_mask_s2()
+                    } else {
+                        f5_mask(b, maximized)
+                            .iter()
+                            .flat_map(|row| {
+                                let wide: String = row
+                                    .chars()
+                                    .flat_map(|ch| std::iter::repeat_n(ch, s))
+                                    .collect();
+                                std::iter::repeat_n(wide, s)
+                            })
+                            .collect()
+                    };
+                    assert_eq!(mask, want, "S {scale} {b:?} maximised {maximized}");
+                }
+            }
+        }
+    }
+
+    /// v_ssdheader: a title that does not fit centred in a narrow header is
+    /// moved aside into the band before the controls, as GtkHeaderBar does
+    /// (measured on GNOME 50.1's own Xwayland at S = 2: a 240 px window's
+    /// title ends 18 px before its minimise control), and one that does not
+    /// fit the band either is ellipsized from the header's left edge on
+    /// (a 150 px window's, whose right control group reaches past the
+    /// middle); never over the controls: every control shows exactly its
+    /// glyph. At S = 1 and 2. Mutation M22: the title always centred in the
+    /// header.
+    #[test]
+    fn a_narrow_headers_title_moves_aside_of_its_controls() {
+        let Ok(mut p) = Painter::load(true, false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        let m = Metrics::theme(true, false);
+        let layout = Layout::parse(":minimize,maximize,close");
+        for (w, title) in [(240usize, "ssdh3-B-a"), (150, "ssdh3-B-focus")] {
+            let st = HeaderState {
+                title: title.into(),
+                yaru: true,
+                layout: layout.clone(),
+                ..HeaderState::default()
+            };
+            let rects = button_rects(&m, w as f64, HEADER_HEIGHT, &layout);
+            let first = rects.iter().map(|r| r.1).fold(f64::MAX, f64::min);
+            for scale in [1u32, 2] {
+                let case = format!("{w} px, S {scale}");
+                let (px, stride) = paint_header(&mut p, scale, w, &st);
+                let s = scale as usize;
+                // (an opaque dark px: the rounded corners are transparent)
+                let dark = |x: usize, y: usize| {
+                    px[y * stride + x * 4 + 3] == 0xff && rgb(&px, stride, x, y).0 < 146
+                };
+                // the title's ink, left of the controls, ends 15 px or more
+                // before them
+                let ink: Vec<usize> = (9 * s..28 * s)
+                    .flat_map(|y| (0..(first as usize) * s).map(move |x| (x, y)))
+                    .filter(|&(x, y)| dark(x, y))
+                    .map(|(x, _)| x)
+                    .collect();
+                assert!(!ink.is_empty(), "{case}: a title");
+                let right = *ink.iter().max().unwrap() as f64 / s as f64;
+                assert!(
+                    right <= first - 15.0,
+                    "{case}: the title ends at {right}, the controls begin at {first}"
+                );
+                // each control: its glyph's mask and nothing else dark
+                for &(b, bx, by, bw, bh) in &rects {
+                    let (bx, by, bw, bh) = (bx as usize, by as usize, bw as usize, bh as usize);
+                    let mask: Vec<String> = if b == Button::Close && scale == 2 {
+                        close_mask_s2()
+                    } else {
+                        f5_mask(b, false)
+                            .iter()
+                            .flat_map(|row| {
+                                let wide: String = row
+                                    .chars()
+                                    .flat_map(|ch| std::iter::repeat_n(ch, s))
+                                    .collect();
+                                std::iter::repeat_n(wide, s)
+                            })
+                            .collect()
+                    };
+                    for y in by * s..(by + bh) * s {
+                        for x in bx * s..(bx + bw) * s {
+                            let (ix, iy) = (
+                                x as i64 - ((bx + 7) * s) as i64,
+                                y as i64 - ((by + 7) * s) as i64,
+                            );
+                            let want = (0..16 * s as i64).contains(&ix)
+                                && (0..16 * s as i64).contains(&iy)
+                                && mask[iy as usize].as_bytes()[ix as usize] == b'#';
+                            assert_eq!(dark(x, y), want, "{case}: {b:?} px ({x}, {y})");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// v_ssdheader T12: the palette is the session's gtk-theme (Yaru*: Ubuntu's
+    /// Yaru stylesheets; anything else upstream libadwaita) and colour
+    /// scheme. Every pixel of the measured table (GNOME 50.1's own Xwayland,
+    /// S = 1) within one level: background, title, a control's circle and
+    /// glyph, the shade row and the 1 px edge, active and backdrop; the
+    /// backdrop is the windowhandle at 50 % (a circle at 0.05 x fg).
+    /// Mutations M17 (one palette for every theme) and M18 (the circle's
+    /// alpha without the fg's).
+    #[test]
+    fn the_header_palette_follows_the_theme_and_scheme() {
+        assert!(yaru_theme("Yaru") && yaru_theme("Yaru-dark"));
+        assert!(!yaru_theme("Adwaita") && !yaru_theme("HighContrast"));
+        assert_eq!(default_gtk_theme(Some("ubuntu:GNOME")), "Yaru");
+        assert_eq!(default_gtk_theme(Some("GNOME")), "Adwaita");
+        assert_eq!(default_gtk_theme(None), "Adwaita");
+        let Ok(mut p) = Painter::load(true, false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        type Rgb = (u8, u8, u8);
+        // (yaru, dark, active): bg, title, circle, glyph, shade, edge (top
+        // row and left column), as measured
+        let table: [(bool, bool, bool, [Rgb; 6]); 8] = [
+            (
+                true,
+                false,
+                true,
+                [
+                    (250, 250, 250),
+                    (61, 61, 61),
+                    (231, 231, 231),
+                    (61, 61, 61),
+                    (221, 221, 221),
+                    (250, 250, 250),
+                ],
+            ),
+            (
+                true,
+                false,
+                false,
+                [
+                    (250, 250, 250),
+                    (156, 156, 156),
+                    (240, 240, 240),
+                    (156, 156, 156),
+                    (221, 221, 221),
+                    (250, 250, 250),
+                ],
+            ),
+            (
+                true,
+                true,
+                true,
+                [
+                    (57, 57, 57),
+                    (247, 247, 247),
+                    (75, 75, 75),
+                    (247, 247, 247),
+                    (36, 36, 38),
+                    (70, 70, 70),
+                ],
+            ),
+            (
+                true,
+                true,
+                false,
+                [
+                    (44, 44, 44),
+                    (146, 146, 146),
+                    (54, 54, 54),
+                    (146, 146, 146),
+                    (28, 28, 30),
+                    (58, 58, 58),
+                ],
+            ),
+            (
+                false,
+                false,
+                true,
+                [
+                    (255, 255, 255),
+                    (51, 51, 55),
+                    (235, 235, 235),
+                    (47, 47, 51),
+                    (225, 225, 225),
+                    (255, 255, 255),
+                ],
+            ),
+            (
+                false,
+                false,
+                false,
+                [
+                    (250, 250, 251),
+                    // (blue: the fg rule, rgb(0 0 6) at 0.40 over 250,250,251; R, G measured 150)
+                    (150, 150, 153),
+                    (240, 240, 241),
+                    (148, 148, 151),
+                    (221, 221, 221),
+                    (250, 250, 251),
+                ],
+            ),
+            (
+                false,
+                true,
+                true,
+                [
+                    (46, 46, 50),
+                    (255, 255, 255),
+                    (66, 66, 70),
+                    (255, 255, 255),
+                    (29, 29, 34),
+                    (60, 60, 64),
+                ],
+            ),
+            (
+                false,
+                true,
+                false,
+                [
+                    (34, 34, 38),
+                    (145, 145, 147),
+                    (45, 45, 49),
+                    (145, 145, 147),
+                    (22, 22, 26),
+                    (49, 49, 52),
+                ],
+            ),
+        ];
+        let near = |a: Rgb, b: Rgb| {
+            let d = |x: u8, y: u8| (i32::from(x) - i32::from(y)).abs();
+            d(a.0, b.0) <= 1 && d(a.1, b.1) <= 1 && d(a.2, b.2) <= 1
+        };
+        let m = Metrics::theme(true, false);
+        let layout = Layout::parse(":minimize,maximize,close");
+        let close = button_rects(&m, 640.0, HEADER_HEIGHT, &layout)
+            .into_iter()
+            .find(|r| r.0 == Button::Close)
+            .unwrap();
+        let (cx, cy) = (close.1 as usize, close.2 as usize);
+        for (yaru, dark, active, want) in table {
+            let case = format!("yaru {yaru} dark {dark} active {active}");
+            let st = HeaderState {
+                title: "HHHHHHHH".into(),
+                active,
+                dark,
+                yaru,
+                layout: layout.clone(),
+                ..HeaderState::default()
+            };
+            let (px, stride) = paint_header(&mut p, 1, 640, &st);
+            let at = |x: usize, y: usize| rgb(&px, stride, x, y);
+            // the title's fully covered pixel: the one furthest from the
+            // background in the title's band
+            let bg = at(200, 2);
+            let lum = |c: Rgb| i32::from(c.0) + i32::from(c.1) + i32::from(c.2);
+            let title = (250..390)
+                .flat_map(|x| (4..33).map(move |y| (x, y)))
+                .map(|(x, y)| at(x, y))
+                .max_by_key(|&c| (lum(c) - lum(bg)).abs())
+                .unwrap();
+            let got = [
+                bg,
+                title,
+                // inside the circle, outside the icon box
+                at(cx + 5, cy + 15),
+                // the close glyph's first painted pixel (icon row 4, col 4)
+                at(cx + 7 + 4, cy + 7 + 4),
+                at(200, 36),
+                at(200, 0),
+            ];
+            for (i, what) in ["bg", "title", "circle", "glyph", "shade", "edge"]
+                .iter()
+                .enumerate()
+            {
+                assert!(
+                    near(got[i], want[i]),
+                    "{case}: {what} {:?}, measured {:?}",
+                    got[i],
+                    want[i]
+                );
+            }
+            // the edge's side column too (dark only; light has none)
+            assert!(
+                near(at(0, 20), want[5]),
+                "{case}: left edge {:?}",
+                at(0, 20)
+            );
+        }
+    }
+
+    /// v_ssdheader T13 (the drawing side): the controls are the frames
+    /// client's rule for every measured row (GNOME 50.1's own Xwayland):
+    /// window type, transiency and the Motif minimise/maximise bits change
+    /// nothing; the Motif functions remove close; a fixed size (min == max on
+    /// both axes) removes maximise; minimise always. Mutation M19: the old
+    /// `Layout::allowed` (mutter's features) for drawing.
+    #[test]
+    fn the_controls_follow_the_frames_client_rule() {
+        use Button::{Close, Maximize, Minimize};
+        let l = Layout::parse("appmenu:minimize,maximize,close");
+        let hints = |min: (u32, u32), max: (u32, u32)| {
+            vec![
+                (1 << 4) | (1 << 5),
+                0,
+                0,
+                0,
+                0,
+                min.0,
+                min.1,
+                max.0,
+                max.1,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ]
+        };
+        let fixed = hints((400, 240), (400, 240));
+        let one_axis = hints((400, 100), (400, 900));
+        let functions = |f: u32| vec![1, f, 0, 0, 0];
+        let all3 = vec![Minimize, Maximize, Close];
+        for (what, kind, motif, normal, want) in [
+            ("plain", None, vec![], vec![], all3.clone()),
+            ("DIALOG", Some("dialog"), vec![], vec![], all3.clone()),
+            ("UTILITY", Some("utility"), vec![], vec![], all3.clone()),
+            (
+                "Motif without minimise",
+                None,
+                functions(MWM_FUNC_MOVE | MWM_FUNC_RESIZE | MWM_FUNC_MAXIMIZE | MWM_FUNC_CLOSE),
+                vec![],
+                all3.clone(),
+            ),
+            (
+                "Motif without maximise",
+                None,
+                functions(MWM_FUNC_ALL | MWM_FUNC_MAXIMIZE),
+                vec![],
+                all3.clone(),
+            ),
+            (
+                "Motif without close",
+                None,
+                functions(MWM_FUNC_ALL | MWM_FUNC_CLOSE),
+                vec![],
+                vec![Minimize, Maximize],
+            ),
+            (
+                "Motif with only CLOSE",
+                None,
+                functions(MWM_FUNC_CLOSE),
+                vec![],
+                all3.clone(),
+            ),
+            (
+                "fixed size",
+                None,
+                vec![],
+                fixed.clone(),
+                vec![Minimize, Close],
+            ),
+            (
+                "fixed DIALOG",
+                Some("dialog"),
+                vec![],
+                fixed.clone(),
+                vec![Minimize, Close],
+            ),
+            (
+                "one fixed axis",
+                None,
+                vec![],
+                one_axis.clone(),
+                all3.clone(),
+            ),
+        ] {
+            let d = decide(kind, &motif, None, false, &normal);
+            assert_eq!(l.shown(&d).right, want, "{what}: {d:?}");
+            assert!(l.shown(&d).left.is_empty(), "{what}: appmenu draws nothing");
+        }
+    }
+
+    /// Whether fontconfig gives DejaVu Sans for "DejaVu Sans" here (the
+    /// fonts the header heights below were measured with on GNOME 50.1).
+    fn dejavu_here() -> bool {
+        match std::process::Command::new("fc-match")
+            .args(["-f", "%{family}", "DejaVu Sans:bold"])
+            .output()
+        {
+            Ok(o) => String::from_utf8_lossy(&o.stdout).contains("DejaVu Sans"),
+            Err(_) => std::path::Path::new("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+                .exists(),
+        }
+    }
+
+    /// v_ssdheader T5: the title bar is `max(37, max(30, L) + 7)` for the
+    /// title line L of the system font at weight 700, 96 x text-scaling dpi,
+    /// unhinted metrics, one line (GtkLabel's single-line mode): DejaVu Sans
+    /// Bold L = 18/32/35/38/47 at 11/20/22/24/30 pt and 22/26/35 at
+    /// 120/144/192 dpi for 11 pt, so H = 37/39/42/45/54 and 37/37/42 (R: 37
+    /// at 11 pt, 45 at 24 pt for ASCII, newline, tab and long titles, 42 at
+    /// 192 dpi). Mutations M7 (hint metrics left at cairo's default: 30 pt
+    /// gives 48), M8 (dpi fixed at 96: 192 dpi gives 37) and M13 (no
+    /// single-paragraph mode: the newline title is two lines).
+    #[test]
+    fn the_header_height_follows_the_title_line_height() {
+        assert_eq!(header_height(18), 37);
+        assert_eq!(header_height(29), 37);
+        assert_eq!(header_height(31), 38);
+        assert_eq!(header_height(38), 45);
+        let Ok(p) = Painter::load(true, false) else {
+            return; // no cairo/pango on this machine; the VM covers it
+        };
+        if !dejavu_here() {
+            eprintln!("skipped: fontconfig has no DejaVu Sans here");
+            return;
+        }
+        for (pt, line, h) in [
+            (11, 18, 37),
+            (20, 32, 39),
+            (22, 35, 42),
+            (24, 38, 45),
+            (30, 47, 54),
+        ] {
+            let desc = format!("DejaVu Sans {pt}");
+            assert_eq!(p.title_line(&desc, 96.0, "xlogo"), line, "{pt} pt");
+            assert_eq!(
+                header_height(p.title_line(&desc, 96.0, "xlogo")),
+                h,
+                "{pt} pt"
+            );
+        }
+        for (dpi, line, h) in [(120.0, 22, 37), (144.0, 26, 37), (192.0, 35, 42)] {
+            let l = p.title_line("DejaVu Sans 11", dpi, "xlogo");
+            assert_eq!(l, line, "{dpi} dpi");
+            assert_eq!(header_height(l), h, "{dpi} dpi");
+        }
+        // the weight word of the description is replaced by 700
+        assert_eq!(p.title_line("DejaVu Sans Light 24", 96.0, "xlogo"), 38);
+        assert_eq!(
+            p.title_line("DejaVu Sans 11", 96.0, ""),
+            18,
+            "an empty title"
+        );
+        let long = "x".repeat(440);
+        for title in ["first\nsecond", "a\tb", long.as_str()] {
+            assert_eq!(
+                p.title_line("DejaVu Sans 24", 96.0, title),
+                38,
+                "{title:?}: one line"
+            );
         }
     }
 

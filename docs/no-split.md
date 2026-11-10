@@ -187,14 +187,16 @@ the bridge on GNOME:
   covering the margins and an edge press still reaches the bridge's resize
   path. winsync converts every rectangle at its boundary, so the client area
   still lands exactly where it would without a frame plus the header.
-  Maximised or fullscreen the geometry becomes the content (the header is
+  Maximised the frame is tiled on every edge (no margin, square corners) and
+  keeps its header; fullscreen the geometry becomes the content (the header is
   detached); tiled windows keep their frame and drop the margin on the tiled
   edges (tiled on top: no margin above the header). The geometry goes with the
   commit of the buffer it describes, never on a commit without one (mutter
   would cut it to nothing and warn "invalid window geometry"), as GTK and
-  libdecor send it. `_NET_FRAME_EXTENTS` = `0,0,header,0` (GNOME's own
-  Xwayland: `0,0,39,0`, its header being 39 px) and
-  `_NET_REQUEST_FRAME_EXTENTS` are published as EWMH asks;
+  libdecor send it. `_NET_FRAME_EXTENTS` = `0,0,header,0`, maximised too, and
+  `0,0,0,0` while fullscreen, as GNOME's own Xwayland writes them; a
+  `_NET_REQUEST_FRAME_EXTENTS` before map is answered `0,0,0,0` for any window,
+  as GNOME's own Xwayland answers it;
 - the client-side drop shadow GTK draws around a CSD window, outside the
   window geometry and hugging the visible frame on all four sides: its own
   synchronized `wl_subsurface` *below* the parent, 26 px larger than the
@@ -228,9 +230,10 @@ the bridge on GNOME:
   being reused first, so a partially updated buffer never shows a stale tile;
 - GNOME's live settings are followed through `org.freedesktop.portal.Settings`
   (`Read` and `SettingChanged`) with dconf as the fallback: `button-layout`,
-  `action-double/middle/right-click-titlebar`, `titlebar-font`,
-  `color-scheme` and `accent-color`; `-windowbuttons=LAYOUT` overrides the
-  button layout;
+  `action-double/middle/right-click-titlebar`, `font-name`,
+  `text-scaling-factor`, `gtk-theme`, `color-scheme` and `accent-color`
+  (`titlebar-font` is not used: GNOME's own Xwayland ignores it);
+  `-windowbuttons=LAYOUT` overrides the button layout;
 - a transient that had the keyboard and goes away gives it back to its
   `xdg_toplevel` parent, as an X window manager does. GNOME alone leaves the
   keyboard on the desktop when a shown transient (a Wine tooltip or menu)
@@ -244,13 +247,24 @@ the bridge on GNOME:
   off, restoring 0.2.0 bit for bit (no `_NET_FRAME_EXTENTS`, cairo/pango never
   loaded).
 
-The header is removed while a window is maximised or fullscreen, as GNOME's
-own windows are, and comes back on restore (the X resize's ConfigureNotify does
-not re-attach it while the state lasts). While it is removed the surface is
-the content itself (so the client fills the work area, not the work area minus
-a phantom header), and the restore configure is converted with the frame it is
-coming back to. The doctor prints the setting and the values in force;
-`-verbose` logs the reason for every window's frame decision.
+While a window is maximised the header stays, as on GNOME's own Xwayland,
+where mutter keeps an X11 window's title bar: the frame then has square
+corners and no resize margin or shadow, and the content is the work area less
+the header. A fullscreen window has no header (`_NET_FRAME_EXTENTS` 0,0,0,0, as
+GNOME's own Xwayland writes it), and the header comes back when it leaves
+fullscreen. The header is the height of GNOME's own X11 title bar on a GNOME
+session, 37 logical px, and taller when the system font's title line needs it
+(`font-name` and `text-scaling-factor`, followed live; a window's visible
+frame keeps its size and its content shrinks or grows, unless its size hints
+pin the content, as on GNOME's own Xwayland; a maximised or tiled window keeps
+its tile, its content the tile less the header, with no height increments when
+it is maximised vertically). `titlebar-font` is not used:
+GNOME's own Xwayland ignores it. The header's colours follow the session's
+theme (Yaru on Ubuntu, the upstream palette otherwise) and its controls are
+the ones GNOME's frame draws: minimise always, maximise unless the window is
+fixed-size, close unless the window removes it. The doctor prints the setting
+and the values in force; `-verbose` logs the reason for every window's frame
+decision.
 
 After a configure that resizes the X window, the content commit waits until
 the X window has the size the configure asked for and the client has drawn

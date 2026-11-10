@@ -11,8 +11,11 @@
 # xdg_surface#N (...). Working around." when the one a commit sets covers nothing of the surface (a geometry on a
 # commit without a buffer); the shell's log must hold none, and window_geometry_check.py must find every geometry the
 # bridge sent, and every one in force, within the surface of its commit. The visible frame (the xdg window geometry)
-# is the X content plus its 46 px header (logical); the resize margins, 12 px on every side, are outside it and stay
-# in the surface's input region. Where a window opens, maximises and restores is checked too. Screenshots of the
+# is the X content plus its header (logical): GNOME's own X11 title bar, 37 px at the default font, kept while the
+# window is maximised (the content is then the work area less the header) and gone while it is fullscreen
+# (_NET_FRAME_EXTENTS 0,0,0,0, as GNOME's own Xwayland writes it); the resize margins, 12 px on every side, are
+# outside it and stay in the surface's input region. A frame extents request before map is answered 0,0,0,0, as
+# GNOME's own Xwayland answers it. Where a window opens, maximises and restores is checked too. Screenshots of the
 # frame (shot.*.png) are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo,
 # xeyes, xdotool and python3-xlib and python3-dbus, never inside your own desktop session (it refuses to run where a
 # gnome-shell already owns org.gnome.Shell):
@@ -157,7 +160,38 @@ shot() { local x y w h f=$OUT/shot.$2.png; IFS=, read -r x y w h <<<"$(desk "$1"
   rm -f "$f" "$f.done"
   if [ -n "${3:-}" ]; then cmd shot "$f" $x $y $w $3; else cmd shot "$f" $((x - 26)) $((y - 26)) $((w + 52)) $((h + 52)); fi
   for i in $(seq 50); do [ -e "$f.done" ] && break; sleep 0.1; done; }
-FM=0 FH=46 S=1
+# _NET_FRAME_EXTENTS of the X window $1 as its client reads it ("l,r,t,b", or none)
+extents() { env -u WAYLAND_DISPLAY python3 -c '
+import sys
+from Xlib import display, X
+d = display.Display()
+w = d.create_resource_object("window", int(sys.argv[1], 0))
+p = w.get_full_property(d.intern_atom("_NET_FRAME_EXTENTS"), X.AnyPropertyType)
+print(",".join(str(v) for v in p.value) if p else "none")' "$1"; }
+# the answer to a _NET_REQUEST_FRAME_EXTENTS of a new unmapped window ("l,r,t,b", or none within 5 s)
+premap_extents() { env -u WAYLAND_DISPLAY python3 -c '
+import time
+from Xlib import display, X
+from Xlib.protocol import event
+d = display.Display()
+r = d.screen().root
+w = r.create_window(10, 10, 100, 80, 0, X.CopyFromParent)
+ev = event.ClientMessage(window=w, client_type=d.intern_atom("_NET_REQUEST_FRAME_EXTENTS"), data=(32, [0] * 5))
+r.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+d.flush()
+got = "none"
+for i in range(50):
+    p = w.get_full_property(d.intern_atom("_NET_FRAME_EXTENTS"), X.AnyPropertyType)
+    if p:
+        got = ",".join(str(v) for v in p.value)
+        break
+    time.sleep(0.1)
+print(got)
+w.destroy()
+d.flush()'; }
+# the header the bridge draws (logical px), from its log's "framed (header N logical px"
+header_of_log() { blog "$OUT/bridge.log" | grep -o 'framed (header [0-9]* logical px' | head -1 | grep -o '[0-9][0-9]*'; }
+FM=0 FH=37 S=1
 check "the shell's startup is over (no cover pane, no overview)" "$(st "s['started'] and not s['overview']")" True
 check "the bridge found the extension" "$(blog "$OUT/bridge.log" | grep -c 'window sync with the desktop: extension version')" 1
 # --- desktop scale 1
@@ -165,7 +199,11 @@ env -u WAYLAND_DISPLAY xlogo -geometry 210x190+50+100 >/dev/null 2>&1 & PIDS="$P
 env -u WAYLAND_DISPLAY xeyes -geometry 150x100+700+400 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown xlogo; shown xeyes; sleep 2
 L=$(xid xlogo); E=$(xid xeyes)
+FH=$(header_of_log)
+check "1x map: the header is GNOME's own X11 title bar (37 logical px)" "$FH" 37
 check "1x map: xlogo is decorated (no side margin, header $FH)" "$(frame_of xlogo $L)" "$FM,$FH"
+check "1x map: xlogo's _NET_FRAME_EXTENTS is the title bar" "$(extents $L)" "0,0,$FH,0"
+check "1x: a frame extents request before map is answered 0,0,0,0 (as GNOME's own Xwayland)" "$(premap_extents)" "0,0,0,0"
 check "1x map: xeyes is decorated" "$(frame_of xeyes $E)" "$FM,$FH"
 check "1x map: xlogo's win_gravity frame opens at 50,100" "$(xlog $L | cut -d, -f1,2) $(desk xlogo x y)" \
   "50,$((100 + FH)) 50,100"
@@ -178,7 +216,9 @@ check "1x, the desktop resizes xlogo's visible frame: X follows" "$(xlog $L)" "$
 check "1x resize: no invalid window geometry" "$(warnings)" 0
 cmd max xlogo
 check "1x, the desktop maximises xlogo" "$(desk xlogo max)" True
-check "1x maximised: X is the desktop's rectangle (no frame)" "$(xlog $L)" "$(desk xlogo x y w h)"
+IFS=, read -r dx dy dw dh <<<"$(desk xlogo x y w h)"
+check "1x maximised: X is the desktop's rectangle less the header on top" "$(xlog $L)" "$dx,$((dy + FH)),$dw,$((dh - FH))"
+check "1x maximised: the extents keep the title bar" "$(extents $L)" "0,0,$FH,0"
 shot xlogo max1x 100
 cmd unmax xlogo
 check "1x, restored: the frame is back where it was" "$(desk xlogo x y w h)" "100,120,400,352"
@@ -189,6 +229,12 @@ env -u WAYLAND_DISPLAY xdotool windowunmap --sync $L; sleep 1; env -u WAYLAND_DI
 sleep 1; shown xlogo; sleep 1.5
 check "1x, unmapped and mapped again: decorated again" "$(frame_of xlogo $L)" "$FM,$FH"
 check "1x map again: no invalid window geometry" "$(warnings)" 0
+X fullscreen $L; sleep 2
+check "1x fullscreen: X is the monitor" "$(xlog $L)" "0,0,$(desk xlogo w h)"
+check "1x fullscreen: _NET_FRAME_EXTENTS is written 0,0,0,0 (no title bar)" "$(extents $L)" "0,0,0,0"
+X unfullscreen $L; sleep 2
+check "1x unfullscreen: decorated again" "$(frame_of xlogo $L)" "$FM,$FH"
+check "1x unfullscreen: the title bar's extents again" "$(extents $L)" "0,0,$FH,0"
 # an override-redirect popup menu of a client's window: an xdg_popup on it, with its own window geometry; mapped over
 # its window (where the desktop placed it: mutter dismisses a popup outside its parent), unmapped and mapped again,
 # then resized by its client while shown
@@ -229,7 +275,9 @@ X resize $L2 600 500; sleep 1.5
 check "2x, xlogo2 resizes itself: the frame follows" "$(desk xlogo2 w h)" "$(fsize $L2)"
 cmd max xlogo2
 check "2x, the desktop maximises xlogo2" "$(desk xlogo2 max)" True
-check "2x maximised: X is the desktop's rectangle (no frame)" "$(xlog $L2)" "$(desk xlogo2 x y w h)"
+IFS=, read -r dx dy dw dh <<<"$(desk xlogo2 x y w h)"
+check "2x maximised: X is the desktop's rectangle less the header on top" "$(xlog $L2)" "$dx,$((dy + FH)),$dw,$((dh - FH))"
+check "2x maximised: the extents keep the title bar (X px)" "$(extents $L2)" "0,0,$((FH * 2)),0"
 cmd unmax xlogo2
 check "2x, restored: the visible frame is back" "$(desk xlogo2 w h)" "$(fsize $L2)"
 check "2x, restored: decorated again" "$(frame_of xlogo2 $L2)" "$FM,$FH"
@@ -240,6 +288,7 @@ check "2x resize, maximise/restore: no invalid window geometry" "$(warnings)" 0
 if [ "$ENGINE" = xvnc ]; then
   X fullscreen $L2; sleep 2
   check "2x, xlogo2 fullscreen: X is the monitor" "$(xlog $L2)" "0,0,$(desk xlogo2 w h)"
+  check "2x, xlogo2 fullscreen: _NET_FRAME_EXTENTS 0,0,0,0" "$(extents $L2)" "0,0,0,0"
   OUTPUT=$(env -u WAYLAND_DISPLAY xrandr | awk '/ connected/{print $1; exit}')
   MODE0=$(env -u WAYLAND_DISPLAY xrandr | awk '/^ .*\*/{print $1; exit}')
   env -u WAYLAND_DISPLAY xrandr --output "$OUTPUT" --mode 1024x768; sleep 2

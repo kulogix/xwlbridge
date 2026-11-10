@@ -531,10 +531,11 @@ impl Geometry {
         self.wins.get(&xid)?.desk
     }
 
-    /// The bridge changed the window's frame (the header detached on
-    /// maximise/fullscreen or came back on restore): `desk` is still the same
-    /// desktop surface, but its content rectangle is now `content` (reverse
-    /// converted it through the old and the new frame). Nothing moves.
+    /// The bridge changed the window's frame (the header detached for
+    /// fullscreen or back when it ends, the margins of tiled edges, or a
+    /// title bar height change, `reheader`): `desk` is still the same desktop
+    /// surface, but its content rectangle is now `content` (reverse converted
+    /// it through the old and the new frame). Nothing moves.
     pub fn reframe_desk(&mut self, xid: Xid, content: Rect) {
         if let Some(w) = self.wins.get_mut(&xid) {
             w.desk = Some(content);
@@ -3861,12 +3862,13 @@ mod tests {
         assert_eq!(g.changed(XID, a, 0, 13, t), Some(a), "X follows it back");
     }
 
-    /// The restore configure of a maximised window: the first desktop report
-    /// still carries the maximised surface while the bridge has already
-    /// detached the header (frame NONE -> chrome), so the same surface is a
-    /// different *content* rectangle. It is not a move: X keeps the restore
-    /// size instead of re-sending the maximised rectangle (rc_fix4 item 1,
-    /// section 10.1 of rc_0.3.0_vm2.md).
+    /// The restore configure of a fullscreen (or, before v_ssdheader, a
+    /// maximised) window: the first desktop report still carries the
+    /// fullscreen surface while the bridge has already re-attached the header
+    /// (frame NONE -> chrome), so the same surface is a different *content*
+    /// rectangle. It is not a move: X keeps the restore size instead of
+    /// re-sending the full-screen rectangle (rc_fix4 item 1, section 10.1 of
+    /// rc_0.3.0_vm2.md).
     #[test]
     fn a_restore_echo_does_not_resend_the_maximised_rectangle() {
         let t = t0();
