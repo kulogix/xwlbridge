@@ -7,7 +7,7 @@ use crate::util::{ArgEnum, Geometry};
 
 define_config! {
     pub struct Config {
-        /// display number
+        /// display number (default: a free one); refused while another X server has it
         display: Option<u32> = value("number"),
         /// write the display number to this fd once the server is ready
         displayfd: Option<u32> = value("fd"),

@@ -50,6 +50,10 @@ xlogo, xeyes, xdotool, python3-xlib and, for `state`, python3-gi with GTK 3 and 
 libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX11 is missing). Besides the window extension's
 (see [extension.md](./extension.md#tested)):
 
+- `run_display_in_use.sh BRIDGE [builtin|xvfb|xvnc|xwayland ...]`: `-display N` while another X server has display N
+  (with a lock file and both sockets; without the abstract socket; without a lock; with the abstract socket alone; a lock
+  alone): the bridge must exit non-zero, say who has it, and leave that server's files and clients alone. It must start
+  on N after a server there, or the bridge itself, was killed. It needs no desktop, but runs in a container only.
 - `run_ct_input.sh`: real pointer and keyboard input in the headless shell: libei through RemoteDesktop's
   `ConnectToEIS` drives the absolute pointer and buttons, and keys go through `NotifyKeyboardKeysym` because mutter's
   EIS device has no keyboard capability; clicks must land at the right window-local position, a title-bar drag must

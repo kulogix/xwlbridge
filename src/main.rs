@@ -74,6 +74,7 @@ mod config;
 #[cfg(test)]
 mod logcap;
 mod uidisplay;
+mod xdisplay;
 #[cfg(feature = "xvfb")]
 mod xvfb;
 
@@ -534,6 +535,14 @@ fn main() {
     });
     #[cfg_attr(not(feature = "xvfb"), allow(unused_mut))]
     let (mut display, listeners) = if xvfb_engine {
+        // a number asked for must be free: with -displayfd the X server takes
+        // no notice of another one's lock (see xdisplay.rs)
+        if let Some(n) = config.display
+            && let Err(e) = xdisplay::check_free(n)
+        {
+            crate::warning!("display :{n} is unavailable: {e}");
+            process::exit(1);
+        }
         (0, Vec::new())
     } else {
         match bind_display(config.display) {
@@ -1325,7 +1334,7 @@ fn bind_display(forced: Option<u32>) -> io::Result<(u32, Vec<UnixListener>)> {
     };
     for n in candidates {
         let path = format!("/tmp/.X11-unix/X{n}");
-        match bind_sockets(&path) {
+        match xdisplay::check_free(n).and_then(|()| bind_sockets(&path)) {
             Ok(listeners) => {
                 crate::log!("serving X display :{n}");
                 return Ok((n, listeners));
