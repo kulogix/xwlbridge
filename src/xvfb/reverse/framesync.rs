@@ -372,6 +372,12 @@ impl FrameSync {
         Some(TIMEOUT.saturating_sub(now.saturating_duration_since(t)))
     }
 
+    /// Since when an odd extended value freezes the window (the client is in
+    /// the middle of a frame), or None.
+    pub(super) fn odd_since(&self) -> Option<Instant> {
+        self.odd_since
+    }
+
     /// An odd value has frozen the window for longer than [`TIMEOUT`] (or
     /// since `show`), not logged yet: the caller logs it once.
     pub(super) fn odd_freeze_to_log(&mut self, now: Instant, show: bool) -> bool {

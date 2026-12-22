@@ -31,6 +31,17 @@
 #     later the next, each 1.4 ms later in the compositor's 60 Hz refresh than the one before): `menu` inside the
 #     window (the bridge's xdg_popup) and `ortop` clear of it (its override-redirect toplevel): each first frame after
 #     its map, their median, mean and maximum;
+#   - v_frozenmap (KBD=1 only): what the desktop and the client see of a window that maps over another one and shows
+#     nothing for a while: odd at map and even 2000 ms later (`fz`, undecorated `fzn`, maximised `fzmax`, fullscreen
+#     `fzfull`), even after 20 ms (`fzq`) or 40 ms (`fz40`), without a counter and drawn after 1000 ms (`sl`,
+#     undecorated `sln`) or at once (`nm`, `nmn`), a GTK 3 window whose first draw takes 1000 ms (`g3`, with GTK's
+#     title bar `g3c`), 100 ms (`g3m`) or nothing (`g3q`); during the freeze a click on the frozen window's place
+#     (`fzclick`, `fznclick`) or on the other window (`fzback`), the overview (`fzover`), or the window's own request
+#     to be fullscreen (`fzlate`; `fzlclick` with a click on the other window; `fzlend`, which leaves it again before
+#     the thaw): focus, FocusIn/FocusOut, _NET_ACTIVE_WINDOW, stacking, alt-tab, dash, the map effect, who gets the
+#     keys and clicks, FRAME_DRAWN, the content on the stage, and a screenshot during the freeze and after it
+#     (frame_sync_report.py's fmap). The run exits non-zero when mutter painted its black fullscreen background behind
+#     one of B's windows;
 #   - a drag whose requests are never answered: when the next resize comes after the first request, the requests
 #     until a counter write 1300 ms after it, and the first request after that write;
 #   - with python3-gi's Gtk 3.0: a GTK 3 window's counter values (an alarm on each of its counters) around its map
@@ -40,16 +51,21 @@
 #   - a real GTK 3 animation (a tick callback that redraws every frame; gtk3_anim_probe.py), as a counter and on the
 #     stage (`gtk3anim`), and the same with a redraw every 150-167 ms (`gtk3spaced`).
 # A probe extension trace of the stage (Gio, OUT/trace.jsonl: one [us, 'paint'] line per stage paint, one
-# [us, 'damaged', title, x11] line per content commit the desktop applies, and [us, 'presented'] per presented
-# frame) and of each window's state (desk.json's `state` rows: mapped, the window actor's visible and opacity, focus,
-# frame rect, transient parent and the actor's children) is what the `frame on the stage` rows read; TRACE=0 runs
-# without the trace handlers (trace.jsonl is not written and the trace rows are null).
+# [us, 'damaged', title, x11] line per content commit the desktop applies, [us, 'drawn', title, x11, width, black]
+# after a paint that had another buffer width or black fullscreen background of a window than the one before, and
+# [us, 'presented'] per presented frame) and of each window's state (desk.json's `state` rows: mapped, the window
+# actor's visible and opacity, focus, frame rect, transient parent and the actor's children) is what the `frame on
+# the stage` rows read; TRACE=0 runs without the trace handlers (trace.jsonl is not written and the trace rows are
+# null).
 # B's -verbose log is checked as well: no content commit of a sync window ("committed a sync frame") between one of
 # its requests and its answer, except at the 1 s timeout; the run exits non-zero on such a commit. TARGETS="R" runs R
 # alone (no bridge needed: give any path as $1), TARGETS="B" the bridge alone; ONLY=case,... runs those cases;
 # KBD=1 puts a keyboard (and pointer) on the desktop's seat before any probe maps (ct_input.py --serve: otherwise the
-# seat has none until the first ct_input.py gesture, so no window gets the keyboard at its map). Run it
-# in a container or VM with gnome-shell, the engine, python3-xlib and libei, never inside your own desktop session (it
+# seat has none until the first ct_input.py gesture, so no window gets the keyboard at its map); ANIM=1 turns the
+# shell's animations on, which it leaves off without a GPU (the map effect). Give the container a tmpfs for OUT (the
+# default is under /tmp: --tmpfs /tmp:rw,exec,size=2g,mode=1777): the probe extension replaces OUT/desk.json every
+# 20 ms on the shell's main loop, each with an fsync, and a busy disk then stops the whole desktop for up to seconds.
+# Run it in a container or VM with gnome-shell, the engine, python3-xlib and libei, never inside your own desktop session (it
 # refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
@@ -68,11 +84,12 @@
 # OUT=dir keeps the logs (each probe's JSON, desk.json, trace.jsonl, bridge.log). fsdrag.sh LOG reads the drag rows of
 # the table a run printed, and fs_vs_base.sh BASE_LOG FIX_LOG applies the tasks' rule ("no more drag cases over 5 ms
 # than the same-session base") to two runs.
-# Exit status: 0 when every case ran and B's log has no commit inside a request. SPDX-License-Identifier: MIT
+# Exit status: 0 when every case ran, B's log has no commit inside a request, and mutter painted no black fullscreen
+# background behind a window of B in the v_frozenmap cases. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 BRIDGE=${1:?usage: run_frame_sync.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
-TARGETS=${TARGETS:-R B}; VMODE=${VMODE:-1280x720}; SCALE=${SCALE:-1}; TRACE=${TRACE:-1}
+TARGETS=${TARGETS:-R B}; VMODE=${VMODE:-1280x720}; SCALE=${SCALE:-1}; TRACE=${TRACE:-1}; ANIM=${ANIM:-0}
 case $SCALE in ''|*[!0-9.]*|0|0.|.) echo "run_frame_sync.sh: SCALE must be a positive number, not $SCALE" >&2; exit 2 ;; esac
 case $VMODE in *[!0-9x@.]*|''|x*|*x) echo "run_frame_sync.sh: VMODE must be WxH[@HZ], not $VMODE" >&2; exit 2 ;; esac
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_frame_sync.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
@@ -100,19 +117,68 @@ import Gio from 'gi://Gio';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
+import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 const TRACE = $([[ "$TRACE" = 0 ]] && echo false || echo true);
+const ANIM = $([[ "$ANIM" = 0 ]] && echo false || echo true);
+const bufferWidth = actor => actor.get_texture()?.get_texture()?.get_width() ?? null;
 export default class Probe extends Extension {
     enable() {
         this._log = [];
+        if (ANIM) {
+            // the shell turns its animations off without a GPU, and while a remote desktop session (ct_input.py) is
+            // open: the map effect of a real desktop needs both overruled
+            global.force_animations = true;
+            const st = St.Settings.get();
+            for (let i = 0; i < 3 && !st.enable_animations; i++) st.uninhibit_animations();
+        }
+        // v_frozenmap: what the desktop shows of its windows (focus, stacking from the bottom, alt-tab's list, the
+        // running apps of the dash, the overview's windows while it is open), logged as it changes
+        this._world = () => {
+            const name = w => w ? (w.get_title() ?? '') + (x11(w) ? '/R' : '/B') : null;
+            const ws = global.get_window_actors().map(a => a.meta_window).filter(w => w);
+            const v = {focus: name(global.display.focus_window),
+                stack: global.display.sort_windows_by_stacking(ws).map(name),
+                tab: global.display.get_tab_list(Meta.TabList.NORMAL_ALL, null).map(name),
+                apps: Shell.AppSystem.get_default().get_running().map(a => a.get_windows().map(name)).flat()};
+            if (this._keepOverview) {
+                try {
+                    v.overview = Main.overview._overview.controls._workspacesDisplay._workspacesViews
+                        .flatMap(x => x._workspaces ?? []).flatMap(x => x._windows ?? []).map(p => name(p.metaWindow));
+                } catch (e) { v.overview = String(e); }
+            }
+            const s = JSON.stringify(v);
+            if (s !== this._worldSeen) {
+                this._worldSeen = s;
+                this._log.push({t: GLib.get_monotonic_time(), ev: 'world', title: null, x11: null, ...v});
+            }
+        };
+        global.display.connectObject('notify::focus-window', () => { try { this._world(); } catch (e) {} }, this);
         // the stage trace: one line per stage paint, per content commit the desktop applies ('damaged') and per
         // presented frame, appended to trace.jsonl (not desk.json, which is rewritten every 20 ms: the trace grows)
         this._trace = [];
         if (TRACE) {
             this._traceOut = Gio.File.new_for_path('$OUT/trace.jsonl').append_to(Gio.FileCreateFlags.NONE, null);
             this._paintId = global.stage.connect('after-paint', () => { try {
-                this._trace.push([GLib.get_monotonic_time(), 'paint']); } catch (e) {} });
+                this._trace.push([GLib.get_monotonic_time(), 'paint']);
+                // what this paint had of each window, when it changed: the width of its own buffer (1 is the
+                // bridge's invisible first commit, null none) and mutter's black background behind a fullscreen
+                // Wayland window with no opaque content (a second child of its actor)
+                this._drawn = this._drawn || new Map();
+                global.get_window_actors().forEach(a => { const w = a.meta_window; if (!w) return;
+                    const v = [bufferWidth(a), a.visible && !x11(w) && a.get_n_children() > 1];
+                    if (this._drawn.get(a) !== v.join()) { this._drawn.set(a, v.join());
+                        this._trace.push([GLib.get_monotonic_time(), 'drawn', w.get_title(), x11(w), ...v]); } });
+                if (ANIM) {
+                    // the map effect: each painted scale and opacity of a window's actor
+                    this._fx = this._fx || new Map();
+                    global.get_window_actors().forEach(a => { const w = a.meta_window; if (!w || !a.visible) return;
+                        const v = [+a.scale_x.toFixed(3), +a.scale_y.toFixed(3), a.opacity];
+                        const k = v.join();
+                        if (this._fx.get(a) !== k) { this._fx.set(a, k);
+                            this._trace.push([GLib.get_monotonic_time(), 'fx', w.get_title(), x11(w), ...v]); } });
+                } } catch (e) {} });
             this._presId = global.stage.connect('presented', () => { try {
                 this._trace.push([GLib.get_monotonic_time(), 'presented']); } catch (e) {} });
         }
@@ -149,8 +215,9 @@ export default class Probe extends Extension {
         if (!this._started)
             Main.layoutManager.connectObject('startup-complete', () => (this._started = true), this);
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 20, () => {
-            if (this._started && Main.overview.visible && !Main.overview.animationInProgress)
+            if (this._started && Main.overview.visible && !Main.overview.animationInProgress && !this._keepOverview)
                 Main.overview.hide();
+            try { this._world(); } catch (e) { log('probe: world ' + e); }
             const wins = global.get_window_actors().map(a => a.meta_window).map(w => {
                 const r = w.get_frame_rect();
                 return {title: w.get_title(), x11: x11(w), frame: [r.x, r.y, r.width, r.height]};
@@ -162,7 +229,7 @@ export default class Probe extends Extension {
                 const r = w.get_frame_rect();
                 const st = JSON.stringify([w.mapped, a.visible, a.opacity, global.display.focus_window === w,
                     [r.x, r.y, r.width, r.height], w.get_transient_for() ? w.get_transient_for().get_title() : null,
-                    a.get_children().map(c => [c.constructor.name, Math.round(c.x), Math.round(c.y), Math.round(c.width), Math.round(c.height), c.reactive])]);
+                    a.get_children().map(c => [c.constructor.name, Math.round(c.x), Math.round(c.y), Math.round(c.width), Math.round(c.height), c.reactive]), w.demands_attention]);
                 if (this._seen.get(a) !== st) { this._seen.set(a, st);
                     this._log.push({t: GLib.get_monotonic_time(), ev: 'state', title: w.get_title(), x11: x11(w),
                         state: JSON.parse(st)}); } });
@@ -185,6 +252,10 @@ export default class Probe extends Extension {
                     if (w && verb === 'max') w.maximize();
                     if (w && verb === 'unmax') w.unmaximize();
                     if (w && verb === 'raise') w.activate(global.get_current_time());
+                    if (verb === 'overview') {  // overview on|off x: open it (and keep it open), or let it close
+                        this._keepOverview = title === 'on';
+                        if (this._keepOverview) Main.overview.show();
+                    }
                     if (verb === 'shot') {  // the whole stage, TITLE = FILE (v_frozendialog step 9's shot verb):
                         // Shell.Screenshot writes FILE and FILE.done says 'ok' or the error. The area is the stage's
                         // own size, the framebuffer: the whole desktop at any SCALE (the design's 100000x100000
@@ -215,6 +286,7 @@ export default class Probe extends Extension {
         global.window_group.disconnect(this._added);
         global.top_window_group.disconnect(this._added_top);
         Main.layoutManager.disconnectObject(this);
+        global.display.disconnectObject(this);
         if (this._paintId) global.stage.disconnect(this._paintId);
         if (this._presId) global.stage.disconnect(this._presId);
     }
@@ -297,6 +369,7 @@ if [ -n "${KBD:-}" ]; then
   exec 7>"$OUT/kbd.fifo"; sleep 2
 fi
 DISP=$(cat "$XDG_RUNTIME_DIR/display.json" 2>/dev/null || echo '(the monitor was not read back)')
+[ "$ANIM" = 0 ] || DISP="$DISP; animations on"
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; monitor $VMODE scale $SCALE $DISP; trace $TRACE"
 [[ " $TARGETS " == *" R "* ]] && [ -z "$RX" ] && { echo "run_frame_sync.sh: GNOME's own Xwayland did not appear" >&2; exit 2; }
 REPORT="python3 $HERE/frame_sync_report.py"
@@ -340,10 +413,13 @@ summary() {
   $REPORT case "$OUT/$2-$1.json" "$OUT/desk.json" "$(x11of "$1")" "$3" ${4:+"$4"} >>"$OUT/metrics.$1.jsonl" \
     || echo "{\"case\": \"$2\", \"error\": \"no data\"}" >>"$OUT/metrics.$1.jsonl"
 }
+# tell "VERB TITLE X11": a command for the probe extension, renamed into place: it polls the file every 20 ms and
+# removes it, so one read between a plain write's truncation and its data was lost (an fzover run had no overview)
+tell() { echo "$1" >"$OUT/cmd.new" && mv "$OUT/cmd.new" "$OUT/cmd"; }
 # shot FILE: the whole stage (Shell.Screenshot in the probe extension, over the stage's own size, so it is the
 # whole desktop at any SCALE), saved as FILE; the extension writes FILE and FILE.done ('ok' or the error)
 shot() {
-  rm -f "$1" "$1.done"; echo "shot $1 x" >"$OUT/cmd"
+  rm -f "$1" "$1.done"; tell "shot $1 x"
   for i in $(seq 250); do [ -e "$1.done" ] && break; sleep 0.02; done
   local r; r=$(cat "$1.done" 2>/dev/null)
   if [ "$r" = ok ] && [ -s "$1" ]; then
@@ -385,8 +461,8 @@ for T in $TARGETS; do
   fi
   if picked max; then
     probe "$T" max extended --run-ms 6000; sleep 0.8
-    echo "max max-$T $(x11of "$T")" >"$OUT/cmd"; sleep 1.2
-    echo "unmax max-$T $(x11of "$T")" >"$OUT/cmd"; sleep 1.2; finish "max-$T"; summary "$T" max drag
+    tell "max max-$T $(x11of "$T")"; sleep 1.2
+    tell "unmax max-$T $(x11of "$T")"; sleep 1.2; finish "max-$T"; summary "$T" max drag
   fi
   if picked frames; then
     probe "$T" frames extended --gtk-like --frames 10 --frames-at 800 --run-ms 6000; sleep 2.5
@@ -468,6 +544,76 @@ for T in $TARGETS; do
     probe "$T" ortop none --ortop-at 400 --menu-count 12 --run-ms 9000; sleep 7.7
     finish "ortop-$T"; summary "$T" ortop menu
   fi
+  # v_frozenmap: a window (3366cc) frozen at its map, or slow to draw, over a big one that has the keyboard and paints
+  # 888888 (under-CASE, with its input logged). fz: its counter odd at map, even 2000 ms later; fzn: the same without
+  # decorations; sl and sln: no counter, nothing drawn for 1000 ms; nm and nmn: the controls, drawn at once; fzq: odd
+  # for 20 ms only; fz40: for 40 ms, just past the 33 ms after which B places a frozen window; g3 and g3c: a real GTK 3
+  # window (g3c with GTK's own title bar) whose first draw takes 1000 ms; g3q: the same drawn at once; g3m: in 100 ms;
+  # fzfull and fzmax: fz, fullscreen or maximised before its map (B leaves a fullscreen one alone until its first
+  # frame: mutter would paint the monitor black behind it). A key 300 ms after the map (during the freeze) and one
+  # after the window drew, and a screenshot at each time. fzclick and fznclick: a click at the window's centre 700 ms
+  # after the map instead of the first key. fzback: a click on the other window's visible part 700 ms after the map, a
+  # key 200 ms later, and a key after the thaw. fzover: the overview opened during the freeze. fzlate: the window asks
+  # for fullscreen 300 ms after its map, long after B placed it, with the key 700 ms after the map; fzlclick: the same
+  # with fzback's click and keys; fzlend: it leaves fullscreen again at 700 ms, with the key at 1000 ms. They need
+  # KBD=1 (the keyboard on the seat; without it they are skipped); ANIM=1 shows the map effect too
+  for c in "fz extended 2000 --odd-at-map --even-after 2000" "fzn extended 2000 --no-decor --odd-at-map --even-after 2000" \
+           "sl none 1000 --first-draw-ms 1000" "sln none 1000 --no-decor --first-draw-ms 1000" \
+           "nm none 0" "nmn none 0 --no-decor" "fzq extended 20 --odd-at-map --even-after 20" \
+           "g3 gtk 1000" "g3c gtk 1000 csd" "g3q gtk 0" "g3m gtk 100" "fzfull extended 2000 --fullscreen --odd-at-map --even-after 2000" \
+           "fzmax extended 2000 --maximized --odd-at-map --even-after 2000" \
+           "fzclick extended 2000 --odd-at-map --even-after 2000" "fznclick extended 2000 --no-decor --odd-at-map --even-after 2000" \
+           "fzback extended 2500 --odd-at-map --even-after 2500" "fzover extended 3000 --odd-at-map --even-after 3000" \
+           "fz40 extended 40 --odd-at-map --even-after 40" \
+           "fzlate extended 2000 --odd-at-map --even-after 2000 --fullscreen-after 300" \
+           "fzlclick extended 2500 --odd-at-map --even-after 2500 --fullscreen-after 300" \
+           "fzlend extended 2500 --odd-at-map --even-after 2500 --fullscreen-after 300 --unfullscreen-after 700"; do
+    read -r name mode late args <<<"$c"; picked "$name" || continue
+    if [ -z "${KBD:-}" ]; then
+      [ -z "${ONLY:-}" ] && { echo "  ($name skipped: it needs KBD=1)"; continue; }
+      echo "run_frame_sync.sh: $name needs KBD=1" >&2; exit 2
+    fi
+    [ "$mode" = gtk ] && [ -z "$GTK3" ] && continue
+    under=under-$name-$T; title=$name-$T
+    rm -f "$OUT/done.$under" "$OUT/$under.json" "$OUT/done.$title" "$OUT/$title.json"
+    # (the pointer of a new session is not under its first absolute motion yet: moved twice, clear of both windows)
+    echo "move 1210 700 sleep 60 move 1212 702" >&7
+    env $(xenv "$T") python3 "$HERE/sync_probe.py" "$under" none "$OUT/$under.json" "$OUT/done.$under" \
+      --size 1000x560 --fill-rgb 888888 --log-input --watch-root --run-ms 14000 >"$OUT/$under.log" 2>&1 & UNDER=$!
+    waitframe "$T" "$under" >/dev/null || echo "  ($under did not appear on the desktop)"
+    sleep 0.8
+    if [ "$mode" = gtk ]; then
+      env $(xenv "$T") GDK_BACKEND=x11 python3 "$HERE/gtk3_slow_probe.py" "$title" "$OUT/$title.json" "$OUT/done.$title" \
+        "$late" $args >"$OUT/$title.log" 2>&1 & PROBE=$!
+    else
+      env $(xenv "$T") python3 "$HERE/sync_probe.py" "$title" "$mode" "$OUT/$title.json" "$OUT/done.$title" $args \
+        --fill-rgb 3366cc --log-input --watch-root --run-ms 10000 >"$OUT/$title.log" 2>&1 & PROBE=$!
+    fi
+    for i in $(seq 400); do grep -q '^mapped' "$OUT/$title.log" && break; sleep 0.01; done
+    case $name in
+      fzclick|fznclick)
+        sleep 0.7; at=$(frame "$T" "$title"); read -r fx fy fw fh <<<"$at"
+        # a window with no place yet (B before its first commit) is clicked where R put it
+        if [ "${fw:-0}" -gt 0 ]; then [ "$T" = R ] && echo "$at" >"$OUT/$name.at"
+        else read -r fx fy fw fh <<<"$(cat "$OUT/$name.at" 2>/dev/null || echo 440 207 400 339)"; fi
+        echo "mark click1-$title move $((fx + fw / 2)) $((fy + fh / 2)) sleep 60 click 1" >&7; sleep 0.3 ;;
+      fzback|fzlclick) sleep 0.7; echo "mark click1-$title move 200 600 sleep 60 click 1 sleep 200 mark key1-$title key a" >&7; sleep 0.6 ;;
+      fzover) sleep 0.5; tell "overview on x"; sleep 1.2 ;;
+      fzlate) sleep 0.7; echo "mark key1-$title key a" >&7; sleep 0.4 ;;
+      fzlend) sleep 1; echo "mark key1-$title key a" >&7; sleep 0.4 ;;
+      *) sleep 0.3; echo "mark key1-$title key a" >&7; sleep 0.4 ;;
+    esac
+    shot "$OUT/$title-freeze.png"
+    [ "$name" = fzover ] && { tell "overview off x"; sleep 0.6; }
+    # the thaw (or the first draw), and what follows it
+    for i in $(seq 100); do grep -q '^ready' "$OUT/$title.log" && break; sleep 0.05; done; sleep 0.4
+    echo "mark key2-$title key b" >&7; sleep 0.4; shot "$OUT/$title-thawed.png"; sleep 0.1
+    finish "$title"; touch "$OUT/done.$under"; wait "$UNDER" 2>/dev/null
+    summary "$T" "$name" fmap "$([ "$T" = B ] && echo "$OUT/bridge.log")"
+    [ -s "$OUT/$title.json" ] || echo "FAIL $title wrote no log: $(tail -3 "$OUT/$title.log" 2>/dev/null)"
+    # the next case's window placement starts from an empty desktop
+    for i in $(seq 40); do [ -z "$(frame "$T" "$under")$(frame "$T" "$title")" ] && break; sleep 0.05; done; sleep 0.3
+  done
   if picked never; then
     probe "$T" never extended --never-answer --write-after 1300 --run-ms 9000; sleep 0.5
     drag "$T" "never-$T" 150 16; sleep 2.5; finish "never-$T"; summary "$T" never never
@@ -492,6 +638,8 @@ for T in $TARGETS; do
 done
 $REPORT table "$OUT" $TARGETS
 rc=0
+# (v_frozenmap's cases, when they ran)
+$REPORT black "$OUT" || rc=1
 if [[ " $TARGETS " == *" B "* ]]; then
   echo "--- B's -verbose log: content commits of sync windows inside a request"
   $REPORT blog "$OUT/bridge.log" || rc=1

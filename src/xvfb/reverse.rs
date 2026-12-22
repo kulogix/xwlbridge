@@ -3012,10 +3012,11 @@ struct Shown {
     /// request) at the frame callback of the commit carrying the answered
     /// frame, or at the 1 s timeout (`framesync_frame_done`, `framesync_tick`).
     deferred_resize: Option<Configured>,
-    /// The invisible first commit that shows this toplevel on the desktop
-    /// while its sync counter froze it before its first frame, so its
-    /// transient can be centred on it and shown during the freeze
-    /// (`commit_blank`): the window's real first frame replaces it.
+    /// The invisible first commit that places, shows and focuses this
+    /// toplevel on the desktop while its sync counter freezes it before its
+    /// first frame, as mutter does at map, so its transient can be centred on
+    /// it and shown during the freeze (`commit_blank`): the window's real
+    /// first frame replaces it.
     blank: Option<frame::Blank>,
 }
 
@@ -13561,7 +13562,11 @@ impl State {
     /// the bridge does not show (`unshown`), which has nothing else, and the
     /// 50 ms bound of an invisible first commit whose frame callback has not
     /// come (`frame::Blank::deadline`, v_frozendialog): the transient that
-    /// waits for it goes then.
+    /// waits for it goes then. So does the time a window an odd value froze
+    /// before its first frame is to be placed with an invisible first commit
+    /// (`frame::place_due`, v_frozenmap), while it is to come: a window that
+    /// cannot be placed at that time (no configure yet, X being resized, its
+    /// parent not shown) is by the event that ends its wait.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let until = |d: Instant| d.saturating_duration_since(now);
@@ -13585,10 +13590,18 @@ impl State {
             .values()
             .filter_map(|s| s.blank.as_ref())
             .filter_map(|b| b.deadline(now));
+        // the windows still frozen without a frame to be placed
+        let placed = self
+            .windows
+            .values()
+            .filter_map(frame::place_due)
+            .filter(|due| *due > now)
+            .map(until);
         let us = holds
             .chain(frame_sync)
             .chain(unshown)
             .chain(blanks)
+            .chain(placed)
             .min()?
             .as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)

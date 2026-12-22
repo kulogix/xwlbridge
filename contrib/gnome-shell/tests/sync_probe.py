@@ -34,6 +34,7 @@ Options:
                       never starts while the frame clock waits for FRAME_DRAWN
   --reshow-at MS      unmap MS after the map, map again 400 ms later (the counter keeps its value)
   --maximize-after MS, --restore-after MS   _NET_WM_STATE requests (both maximised axes)
+  --fullscreen-after MS, --unfullscreen-after MS   _NET_WM_STATE requests (_NET_WM_STATE_FULLSCREEN), MS after the map
   --run-ms MS         how long the window stays mapped at most (default 4000)
   --fill-rgb RRGGBB   paint the window this TrueColor pixel instead of black/white
   --dialog-at MS      MS after the map, another X client maps a 300x150 dialog TITLE-dlg
@@ -44,6 +45,14 @@ Options:
   --log-input         also log the window's ButtonPress/Release (press/release: button, root x y,
                       event x y), Enter/LeaveNotify (enter/leave: root x y, mode, detail),
                       FocusIn/Out (focus_in/focus_out: mode, detail) and KeyPress (key: keycode)
+  --no-decor          _MOTIF_WM_HINTS without decorations (a client that draws its own frame, or none)
+  --fullscreen, --maximized   _NET_WM_STATE_FULLSCREEN, or both maximised axes, before the map
+  --size WxH          the window's size (default 400x300)
+  --first-draw-ms MS  draw nothing before MS after the map (a client whose first frame is slow; v_frozenmap)
+  --watch-root        also log what the window manager tells a client about the desktop: `active` (the root's
+                      _NET_ACTIVE_WINDOW: "self", or the window id), `stacking` (this window's place from the top of
+                      _NET_CLIENT_LIST_STACKING, and its length), `wm_state` (the window's _NET_WM_STATE atoms) and
+                      `origin` (its position on the root window, at each ConfigureNotify)
   --menu-at MS        MS after the map, this client (the same connection: a popup's parent must be a window
                       of its own client) maps an override-redirect 173x97 menu (_NET_WM_WINDOW_TYPE_POPUP_MENU,
                       TITLE-menu) 30 px inside the window, which the bridge shows as an xdg_popup, paints
@@ -99,6 +108,8 @@ next_frame_at = 0.0
 reshow_at = opt('--reshow-at')
 maximize_after = opt('--maximize-after')
 restore_after = opt('--restore-after')
+fullscreen_after = opt('--fullscreen-after')
+unfullscreen_after = opt('--unfullscreen-after')
 run_ms = float(opt('--run-ms', 4000))
 resize_inc = opt('--resize-inc')
 dialog_at = opt('--dialog-at')
@@ -108,6 +119,11 @@ menu_count = int(opt('--menu-count', 1))
 menu_gap = float(opt('--menu-gap', 601.4))
 menu_hold = float(opt('--menu-hold', 300))
 fill_rgb = opt('--fill-rgb')
+no_decor = flag('--no-decor')
+size = tuple(int(v) for v in opt('--size', '400x300').lower().split('x'))
+fullscreen = flag('--fullscreen')
+first_draw_ms = float(opt('--first-draw-ms', 0))
+watch_root = flag('--watch-root')
 dialog_modal = flag('--dialog-modal')
 log_input = flag('--log-input')
 
@@ -172,8 +188,9 @@ ALLOW = atom('_XWAYLAND_ALLOW_COMMITS')
 STATE = atom('_NET_WM_STATE')
 VERT = atom('_NET_WM_STATE_MAXIMIZED_VERT')
 HORZ = atom('_NET_WM_STATE_MAXIMIZED_HORZ')
+FULL = atom('_NET_WM_STATE_FULLSCREEN')
 
-w = root.create_window(100, 100, 400, 300, 0, screen.root_depth, X.InputOutput, X.CopyFromParent,
+w = root.create_window(100, 100, size[0], size[1], 0, screen.root_depth, X.InputOutput, X.CopyFromParent,
                        background_pixmap=0,
                        event_mask=X.StructureNotifyMask | X.ExposureMask | X.PropertyChangeMask)
 if log_input:  # v_frozendialog review: pointer and focus events of the parent
@@ -189,6 +206,10 @@ if resize_inc:
     hints[0] = 1 << 6  # PResizeInc
     hints[9], hints[10] = inc_w, inc_h
     w.change_property(atom('WM_NORMAL_HINTS'), atom('WM_SIZE_HINTS'), 32, hints)
+if no_decor:
+    w.change_property(atom('_MOTIF_WM_HINTS'), atom('_MOTIF_WM_HINTS'), 32, [2, 0, 0, 0, 0])  # MWM_HINTS_DECORATIONS
+if fullscreen or flag('--maximized'):
+    w.change_property(STATE, atom('ATOM'), 32, [FULL] if fullscreen else [VERT, HORZ])
 w.change_property(WM_PROTOCOLS, atom('ATOM'), 32,
                   [atom('WM_DELETE_WINDOW')] + ([SYNC_REQ] if mode != 'none' else []))
 
@@ -224,11 +245,11 @@ def write(v):
     SyncSetCounter(display=d.display, opcode=opcode, counter=counters[-1], value_hi=hi, value_lo=lo)
     d.flush()
     note('counter', v)
+    if v % 2 == 0 and odd_at_map:
+        print('ready', flush=True)
 
 
 gcs = [w.create_gc(foreground=screen.black_pixel), w.create_gc(foreground=screen.white_pixel)]
-size = (400, 300)
-
 
 if fill_rgb:
     gcs = [w.create_gc(foreground=int(fill_rgb, 16))] * 2
@@ -238,6 +259,8 @@ def paint():
     w.fill_rectangle(gcs[(size[0] * 7 + size[1] * 13) & 1], 0, 0, size[0], size[1])
     d.flush()
     note('draw', *size)
+    if not odd_at_map:
+        print('ready', flush=True)
 
 
 if odd_at_map:
@@ -283,6 +306,15 @@ def map_window():
     d.flush()
     mapped_at = time.monotonic()
     note('map')
+    print('mapped', flush=True)
+
+
+def ask_fullscreen(on):
+    """The client's own request to be, or to be no more, fullscreen (gtk_window_fullscreen after the map)."""
+    root.send_event(protocol.event.ClientMessage(window=w, client_type=STATE, data=(32, [int(on), FULL, 0, 1, 0])),
+                    event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
+    d.flush()
+    note('ask', 'fullscreen' if on else 'unfullscreen')
 
 
 def watch_allow(win):
@@ -294,6 +326,32 @@ def watch_allow(win):
         pass
 
 
+ACTIVE = atom('_NET_ACTIVE_WINDOW')
+STACKING = atom('_NET_CLIENT_LIST_STACKING')
+root_seen = {}
+
+
+def note_new(kind, *v):
+    """note(kind, *v) when v is not what was noted for kind last."""
+    if root_seen.get(kind) != v:
+        root_seen[kind] = v
+        note(kind, *v)
+
+
+def read_root(a):
+    if a == ACTIVE:
+        p = root.get_full_property(ACTIVE, X.AnyPropertyType)
+        v = p.value[0] if p is not None and len(p.value) else 0
+        note_new('active', 'self' if v == w.id else int(v))
+    elif a == STACKING:
+        p = root.get_full_property(STACKING, X.AnyPropertyType)
+        ids = list(p.value) if p is not None else []
+        note_new('stacking', len(ids) - 1 - ids.index(w.id) if w.id in ids else None, len(ids))
+
+
+if watch_root:
+    root.change_attributes(event_mask=X.PropertyChangeMask)
+    read_root(ACTIVE)
 dlg_d = dlg = dlg_gc = None
 
 
@@ -398,6 +456,12 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
                         event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
         d.flush()
         note('ask', 'restore')
+    if fullscreen_after is not None and since_map >= float(fullscreen_after):
+        fullscreen_after = None
+        ask_fullscreen(True)
+    if unfullscreen_after is not None and since_map >= float(unfullscreen_after):
+        unfullscreen_after = None
+        ask_fullscreen(False)
     if reshow_at is not None and reshow_state == 0 and since_map >= float(reshow_at):
         reshow_state = 1
         w.unmap()
@@ -410,7 +474,7 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
     if waiting_drawn is not None and now - waiting_since >= 1.0:
         note('frame_drawn_late', waiting_drawn)
         waiting_drawn = None
-    if draw_at is not None and now >= draw_at and waiting_drawn is None:
+    if draw_at is not None and now >= draw_at and waiting_drawn is None and since_map >= first_draw_ms:
         draw_at = None
         frame()
     elif frames_left > 0 and since_map >= frames_at and waiting_drawn is None and draw_at is None \
@@ -451,6 +515,9 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
             if (e.width, e.height) != size:
                 size = (e.width, e.height)
             note('configure', e.width, e.height)
+            if watch_root:
+                o = root.translate_coords(w, 0, 0)
+                note_new('origin', o.x, o.y)
             if pending_wait is not None:
                 configure_wait, pending_wait = pending_wait, None
             draw_at = time.monotonic() + draw_ms / 1000
@@ -462,6 +529,11 @@ while time.monotonic() - t0 < run_ms / 1000 and not os.path.exists(done):
                 watch_allow(parent)
         elif e.type == X.PropertyNotify and e.atom == ALLOW:
             watch_allow(e.window)
+        elif watch_root and e.type == X.PropertyNotify and e.window.id == root.id and e.atom in (ACTIVE, STACKING):
+            read_root(e.atom)
+        elif watch_root and e.type == X.PropertyNotify and e.window.id == w.id and e.atom == STATE:
+            p = w.get_full_property(STATE, X.AnyPropertyType)
+            note_new('wm_state', [d.get_atom_name(a) for a in p.value] if p is not None else None)
         elif menu_win is not None and e.type == X.Expose and e.window.id == menu_win.id:
             if e.count == 0:
                 menu_win.fill_rectangle(menu_gc, 0, 0, *menu_size)

@@ -8147,7 +8147,11 @@ pub(super) mod tests {
             bed.settle();
         }
         assert_eq!(bed.state.windows[&w].frames, 0, "nothing shown while odd");
-        assert_eq!(content_count(&bed, w), 0);
+        // (mutter places it at map; the bridge, with one commit that shows
+        // nothing: v_frozenmap)
+        assert_eq!(frame_commits(&bed, w).len(), 0, "no pixel of it");
+        assert_eq!(content_count(&bed, w), 1, "only the invisible commit");
+        assert_eq!(blanks_of(&bed, w).len(), 1, "only the invisible commit");
         let ev = client_events(&bed, w);
         assert!(
             frame_msgs(&bed, &ev, false).is_empty(),
@@ -8156,10 +8160,11 @@ pub(super) mod tests {
         set_counter(&bed, c, 2);
         bed.settle();
         assert_eq!(
-            content_count(&bed, w),
+            frame_commits(&bed, w).len(),
             1,
             "the first frame right after the write"
         );
+        assert_eq!(content_count(&bed, w), 2, "and nothing else");
         assert!(frame_msgs(&bed, &client_events(&bed, w), false).is_empty());
         bed.mutter.release_frames();
         bed.settle();
@@ -8226,7 +8231,11 @@ pub(super) mod tests {
         // frame goes at once (its bound passed while frozen)
         set_counter(&bed, c, 2);
         bed.settle();
-        assert_eq!(content_count(&bed, w), 1, "the first frame at the write");
+        assert_eq!(
+            frame_commits(&bed, w).len(),
+            1,
+            "the first frame at the write"
+        );
         assert_eq!(bed.state.commit_timeout_ms(), None, "the hold is over");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
@@ -8613,6 +8622,431 @@ pub(super) mod tests {
         );
         let turns = loop_turns_over_a_second(&mut bed);
         assert!(turns < 100, "{turns} turns over a second");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// `w`'s content commits that are frames (not the invisible first
+    /// commit's shared 1x1 buffer), in order.
+    fn frame_commits(bed: &Bed, w: Window) -> Vec<Commit> {
+        content_commits(bed, w, 0)
+            .into_iter()
+            .filter(|c| c.buffer != Some((1, 1)))
+            .collect()
+    }
+
+    #[test]
+    fn a_window_an_odd_counter_freezes_at_map_is_placed_with_an_invisible_commit_after_two_refreshes()
+     {
+        // v_frozenmap: R (mutter 50.1) places, shows and focuses an X window
+        // at its map while its odd counter freezes its commits; the bridge
+        // places it with the invisible first commit once the freeze has
+        // lasted two refreshes, with no transient needed. It stays one
+        // commit, is no frame (no frame message), and the even write's first
+        // frame goes at once in its place: it waits neither for the invisible
+        // commit's frame callback nor for a new draw.
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        draw_all(&bed, w);
+        bed.mutter.books().hold_frames = true;
+        bed.settle();
+        advance(32);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "within the two refreshes");
+        advance(1);
+        bed.settle();
+        let blank = blanks_of(&bed, w);
+        assert_eq!(blank.len(), 1, "placed at 33 ms: {blank:?}");
+        assert_eq!(blank[0].input, Some(Vec::new()), "no input");
+        assert!(blank[0].acked.is_some(), "it acks the first configure");
+        for _ in 0..5 {
+            advance(200);
+            bed.settle();
+        }
+        assert_eq!(content_count(&bed, w), 1, "and nothing else while odd");
+        assert_eq!(bed.state.windows[&w].frames, 0, "it is no frame");
+        assert!(
+            frame_msgs(&bed, &client_events(&bed, w), false).is_empty(),
+            "no frame message for it"
+        );
+        assert!(
+            !bed.state.windows[&w].blank.as_ref().unwrap().shown,
+            "its callback is still out"
+        );
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let frames = frame_commits(&bed, w);
+        assert_eq!(frames.len(), 1, "the first frame at the even write");
+        assert_eq!(frames[0].destination, blank[0].destination, "in its place");
+        assert_eq!(frames[0].geometry, blank[0].geometry, "in its place");
+        assert!(
+            frames[0].input.as_ref().is_some_and(|r| !r.is_empty()),
+            "with its input region"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_that_thaws_within_two_refreshes_of_its_map_goes_with_its_first_frame_only() {
+        // v_frozenmap: a client that draws at once (GTK 3: odd, draw, even
+        // within a refresh or two of its map) is not touched: its first
+        // frame is its only commit, at its even write
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        draw_all(&bed, w);
+        bed.settle();
+        for _ in 0..4 {
+            advance(8);
+            bed.settle();
+        }
+        assert_eq!(content_count(&bed, w), 0, "32 ms: nothing yet");
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert!(blanks_of(&bed, w).is_empty(), "no invisible commit");
+        assert_eq!(content_count(&bed, w), 1, "one commit, its first frame");
+        assert_eq!(bed.state.windows[&w].frames, 1);
+        advance(100);
+        bed.settle();
+        assert!(blanks_of(&bed, w).is_empty(), "nor later");
+        // the next freezes are of a window with a frame: nothing to place
+        set_counter(&bed, c, 3);
+        bed.settle();
+        advance(100);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "a shown window is kept");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_that_thaws_right_after_it_was_placed_shows_its_first_frame_at_once() {
+        // the worst case for the latency: the client's even write comes 1 ms
+        // after the invisible commit, whose frame callback is out for a
+        // refresh, with mutter's configure that activates the window worked
+        // between them. The first frame waits for neither (nor for a draw
+        // after that configure): only a transient waits for the callback.
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        draw_all(&bed, w);
+        bed.mutter.books().hold_frames = true;
+        bed.settle();
+        advance(33);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "placed");
+        // xdg_toplevel's activated state (4), no size asked
+        let serial = configure_states(&mut bed, w, (0, 0), &[4]);
+        let b = blanks_of(&bed, w);
+        assert_eq!(b.last().unwrap().acked, Some(serial), "acked by another");
+        assert_eq!(b.len(), 2, "{b:?}");
+        advance(1);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert!(
+            !bed.state.windows[&w]
+                .blank
+                .as_ref()
+                .is_some_and(|b| b.shown),
+            "no callback came"
+        );
+        assert_eq!(frame_commits(&bed, w).len(), 1, "the first frame, at once");
+        assert_eq!(blanks_of(&bed, w).len(), 2, "after the last invisible one");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_main_loop_wakes_to_place_a_frozen_window_and_then_sleeps() {
+        // nothing else wakes the loop during a freeze: the time the window is
+        // to be placed is a poll deadline, and is none once it passed,
+        // whether or not the window could be placed then (here not yet
+        // configured: the configure places it)
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = frozen_at_map(&mut bed);
+        advance(13);
+        assert_eq!(
+            bed.state.commit_timeout_ms(),
+            Some(20),
+            "33 ms after the odd"
+        );
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns <= 4, "{turns} turns over a second");
+        assert_eq!(blanks_of(&bed, w).len(), 1, "placed");
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = frozen_at_map(&mut bed);
+        bed.state.windows.get_mut(&w).unwrap().configured = false;
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns <= 4, "not configured: {turns} turns over a second");
+        assert!(blanks_of(&bed, w).is_empty(), "not before its configure");
+        bed.state.windows.get_mut(&w).unwrap().configured = true;
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "with its configure");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_two_refreshes_of_a_freeze_count_from_the_odd_write() {
+        // a client that starts its first frame late (even at its map, nothing
+        // drawn, odd 100 ms later) gets the same two refreshes for it
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = unmapped_sync_window(&bed, false, true, 0);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.turn();
+        redirect(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        advance(100);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "undrawn: its first-frame hold");
+        set_counter(&bed, c, 1);
+        bed.settle();
+        advance(32);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "32 ms after the odd write");
+        advance(1);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "33 ms after it");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_that_is_slow_to_draw_without_an_odd_counter_gets_no_invisible_commit() {
+        // v_frozenmap's decision: on R such a window is on screen at once,
+        // its frame or a black box, and its map effect is seen; the bridge
+        // shows it with its first draw, or as it is after 250 ms. An invisible
+        // commit before that would spend the map effect on nothing.
+        for counter in [false, true] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            let w = if counter {
+                let (w, _) = unmapped_sync_window(&bed, false, true, 0);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.turn();
+                redirect(&bed, w);
+                bed.client.map_window(w).unwrap();
+                w
+            } else {
+                undrawn_window(&mut bed, (20, 20, 220, 140))
+            };
+            bed.settle();
+            for _ in 0..24 {
+                advance(10);
+                bed.settle();
+            }
+            assert_eq!(content_count(&bed, w), 0, "240 ms, counter {counter}");
+            advance(10);
+            bed.settle();
+            assert!(blanks_of(&bed, w).is_empty(), "counter {counter}");
+            assert_eq!(content_count(&bed, w), 1, "as it is, counter {counter}");
+            assert_eq!(bed.state.windows[&w].frames, 1);
+        }
+    }
+
+    #[test]
+    fn a_frozen_override_redirect_toplevel_is_not_placed_before_its_first_frame() {
+        // mutter does not manage an override-redirect window: it places and
+        // focuses nothing at its map, so there is nothing to do early
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        bed.state.windows.get_mut(&w).unwrap().or_toplevel = true;
+        draw_all(&bed, w);
+        advance(300);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "nothing while odd");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "nothing is due");
+        set_counter(&bed, c, 2);
+        bed.settle();
+        assert!(blanks_of(&bed, w).is_empty(), "no invisible commit");
+        assert_eq!(content_count(&bed, w), 1, "its first frame");
+    }
+
+    #[test]
+    fn a_frozen_fullscreen_window_waits_for_its_first_frame() {
+        // mutter paints black behind a fullscreen Wayland window whose
+        // surface is not opaque: an invisible commit would black out the
+        // monitor for the freeze (measured), where R leaves the desktop on
+        // it. The configured state and the client's own request each keep it
+        // from being placed; a maximised window is placed (no black there).
+        for (what, states) in [("fullscreen", vec![2]), ("maximised", vec![1])] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            let (w, c) = frozen_at_map(&mut bed);
+            configure_states(&mut bed, w, (640, 480), &states);
+            draw_all(&bed, w);
+            bed.settle();
+            advance(300);
+            bed.settle();
+            let placed = usize::from(what == "maximised");
+            assert_eq!(blanks_of(&bed, w).len(), placed, "{what}");
+            assert_eq!(bed.state.windows[&w].frames, 0, "{what}: odd");
+            set_counter(&bed, c, 2);
+            bed.settle();
+            assert_eq!(frame_commits(&bed, w).len(), 1, "{what}: at the write");
+            assert_eq!(blanks_of(&bed, w).len(), placed, "{what}: nor at it");
+        }
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = frozen_at_map(&mut bed);
+        bed.state.windows.get_mut(&w).unwrap().asked = (false, true);
+        advance(300);
+        bed.settle();
+        assert!(blanks_of(&bed, w).is_empty(), "asked, not configured yet");
+        assert_eq!(bed.state.commit_timeout_ms(), None, "nothing is due");
+    }
+
+    /// The serials `w`'s commits acked, with a buffer or without, in order.
+    fn acks_of(bed: &Bed, w: Window) -> Vec<u32> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        let commits = books.commits.iter().filter(|c| c.surface == surface);
+        commits.filter_map(|c| c.acked).collect()
+    }
+
+    #[test]
+    fn a_window_that_goes_fullscreen_after_it_was_placed_while_frozen_acks_it_with_its_first_frame()
+    {
+        // the other order: a client that shows its window and asks for
+        // fullscreen later, still before its first frame. Mutter paints the
+        // black background once the fullscreen configure is ACKED
+        // (meta_window_wayland_is_acked_fullscreen), so the invisible commit
+        // is not made again for it: the client is told its new size, the
+        // desktop stays visible, and the first frame acks it. The same for
+        // a window that was placed for its dialog.
+        for dialog in [false, true] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            let (w, c) = frozen_at_map(&mut bed);
+            if dialog {
+                let d = map_transient_of(&mut bed, w, (60, 60, 120, 80));
+                draw_all(&bed, d);
+                bed.settle();
+                assert_eq!(content_count(&bed, d), 1, "the dialog is shown");
+            } else {
+                advance(33);
+                bed.settle();
+            }
+            assert_eq!(blanks_of(&bed, w).len(), 1, "placed, dialog {dialog}");
+            let full = configure_states(&mut bed, w, (640, 480), &[2, 4]);
+            assert!(bed.state.windows[&w].fullscreen);
+            let g = bed.client.get_geometry(w).unwrap().reply().unwrap();
+            assert_eq!((g.width, g.height), (640, 480), "the client's new size");
+            draw_all(&bed, w);
+            let turns = loop_turns_over_a_second(&mut bed);
+            assert!(turns <= 4, "{turns} turns over a second");
+            assert_eq!(content_count(&bed, w), 1, "not again, dialog {dialog}");
+            assert!(!acks_of(&bed, w).contains(&full), "not acked while odd");
+            set_counter(&bed, c, 2);
+            bed.settle();
+            let frames = frame_commits(&bed, w);
+            assert_eq!(frames.len(), 1, "the first frame at the even write");
+            assert_eq!(frames[0].acked, Some(full), "which acks it");
+            assert_eq!(frames[0].destination, Some((640, 480)), "at its size");
+            assert_eq!(blanks_of(&bed, w).len(), 1, "dialog {dialog}");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+        // the even write in the same turn as the configure: no frame acks it
+        // before X has the size
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        draw_all(&bed, w);
+        advance(33);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "placed");
+        set_counter(&bed, c, 2);
+        let full = configure_states(&mut bed, w, (640, 480), &[2, 4]);
+        draw_all(&bed, w);
+        bed.settle();
+        let acking: Vec<_> = content_commits(&bed, w, 0)
+            .into_iter()
+            .filter(|c| c.acked == Some(full))
+            .collect();
+        assert_eq!(acking.len(), 1, "acked once: {acking:?}");
+        assert_eq!(acking[0].destination, Some((640, 480)), "at its size");
+        assert_eq!(blanks_of(&bed, w).len(), 1, "by a frame");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_fullscreen_state_that_ends_while_the_window_is_frozen_is_acked_by_an_invisible_commit() {
+        // fullscreen asked and left again before the first frame: the
+        // configure that ends it is acked during the freeze as any other is
+        // (it covers the fullscreen one's), at the window's own size
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, c) = frozen_at_map(&mut bed);
+        advance(33);
+        bed.settle();
+        let placed = blanks_of(&bed, w);
+        assert_eq!(placed.len(), 1, "placed");
+        let full = configure_states(&mut bed, w, (640, 480), &[2, 4]);
+        advance(200);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "fullscreen: not again");
+        let (_, _, gw, gh) = placed[0].geometry.expect("its window geometry");
+        let ended = configure_states(&mut bed, w, (gw, gh), &[4]);
+        let b = blanks_of(&bed, w);
+        assert_eq!(b.len(), 2, "again: {b:?}");
+        assert_eq!(b[1].acked, Some(ended), "it acks the end of it");
+        assert_eq!(b[1].geometry, placed[0].geometry, "at its own size");
+        assert!(!acks_of(&bed, w).contains(&full), "never fullscreen");
+        draw_all(&bed, w);
+        set_counter(&bed, c, 2);
+        bed.settle();
+        let frames = frame_commits(&bed, w);
+        assert_eq!(frames.len(), 1, "the first frame at the even write");
+        assert_eq!(frames[0].geometry, placed[0].geometry, "in its place");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_window_already_fullscreen_is_still_placed_for_its_dialog() {
+        // v_frozendialog's: without it the dialog would wait for the thaw. It
+        // is the one invisible commit that acks a fullscreen configure
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        let full = configure_states(&mut bed, p, (640, 480), &[2, 4]);
+        advance(100);
+        bed.settle();
+        assert_eq!(content_count(&bed, p), 0, "not placed for itself");
+        let d = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, d);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "placed for its dialog");
+        assert!(acks_of(&bed, p).contains(&full));
+        assert_eq!(content_count(&bed, d), 1, "which is shown");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_dialog_of_a_window_already_placed_while_frozen_does_not_wait() {
+        // v_frozendialog's criterion 4: the dialog of a frozen window waited
+        // for its parent's invisible commit to be on screen, one stage update
+        // more than R. Placed at its own time, the parent is on screen
+        // long before: the dialog's first frame goes in the turn it drew,
+        // and the parent is not committed again
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        advance(33);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "placed");
+        advance(117);
+        bed.settle();
+        bed.mutter.books().hold_frames = true;
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the dialog goes at once");
+        assert_eq!(content_count(&bed, p), 1, "one invisible commit");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 

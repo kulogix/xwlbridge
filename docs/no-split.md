@@ -324,7 +324,19 @@ replaced answers an outstanding request at once, rather than at the 1 s
 timeout. A maximise, tile, fullscreen or restore sends no request. An
 extended counter's odd value (a frame being drawn) freezes the
 window with no time limit, as on R; the bridge logs that once per freeze (at
-show, or after 1 s). Every even value gets one `_NET_WM_FRAME_DRAWN` at the
+show, or after 1 s). A window it freezes for 33 ms before its first frame is
+placed on the desktop with an invisible first commit (a transparent buffer
+with the window geometry of its first frame and no input region), so it takes
+the focus, the keyboard and its place in the stack while it draws, as on R,
+where mutter manages an X window at its map whether or not it drew; its first
+frame then replaces that in place, as soon as the counter is even. A window
+that draws within the 33 ms gets no such commit, nor does one that is slow to
+draw without an odd counter (the bounded damage wait shows it within 250 ms).
+Neither does a fullscreen one, unless a dialog of it is to be shown, and a
+window that goes fullscreen after that commit answers the desktop only with
+its first frame: mutter paints the whole monitor black behind a window that
+answered a fullscreen configure with no opaque content. Every
+even value gets one `_NET_WM_FRAME_DRAWN` at the
 frame callback of the commit carrying it (a value with nothing new to copy
 still gets a commit) and one `_NET_WM_FRAME_TIMINGS` from that commit's
 wp_presentation feedback (no presentation time or a discarded one: 0, 0).

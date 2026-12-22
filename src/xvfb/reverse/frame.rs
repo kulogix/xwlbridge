@@ -219,11 +219,22 @@ pub(super) type DamageRect = (i32, i32, i32, i32);
 /// the commit, so the bound is 50 ms (not a prototype's 33).
 pub(super) const BLANK_SHOW_BOUND: Duration = Duration::from_millis(50);
 
+/// How long an odd sync counter freezes a toplevel before its first frame
+/// until it is placed on the desktop with an invisible first commit
+/// (v_frozenmap). Mutter places, shows and focuses an X window at its map,
+/// frozen or not; the bridge waits two refreshes (60 Hz), counted from the odd
+/// value, because the first frame of a client that draws at once (GTK 3 writes
+/// odd, draws, writes even) comes within them and brings the window with it:
+/// that window goes with its one commit, as before, and its map effect shows
+/// its content.
+pub(super) const FROZEN_PLACE_AFTER: Duration = Duration::from_millis(33);
+
 /// An invisible first commit on the surface of a toplevel frozen by its sync
 /// counter before its first frame ("the blank"): it makes mutter place,
-/// stack, show and focus the window as at map, so its transient can be
-/// centred on it and shown during the freeze (as on R). It is not a frame:
-/// `frames` stays 0, and the parent's real first frame replaces it.
+/// stack, show and focus the window as at map, so the user's keys reach it and
+/// its transient can be centred on it and shown during the freeze (as on R).
+/// It is not a frame: `frames` stays 0, and the window's real first frame
+/// replaces it, without waiting for anything of the blank's.
 pub(super) struct Blank {
     /// When the first blank commit went.
     pub(super) at: Instant,
@@ -1029,6 +1040,32 @@ pub(super) fn ensure_copy_dst(
     }
 }
 
+/// When `s`, a managed toplevel its odd sync counter froze before its first
+/// frame, is to be placed on the desktop with an invisible first commit
+/// (`FROZEN_PLACE_AFTER` from the odd value); None for a window that is not
+/// frozen, has a frame or a blank already, or that mutter would not manage (an
+/// override-redirect toplevel: its client places it, and it takes no focus).
+/// None too for a fullscreen one, or one that asked for it: mutter paints a
+/// black background behind a fullscreen Wayland window whose surface is not
+/// opaque (meta-window-actor-wayland.c:538-600), so the invisible commit would
+/// black out the whole monitor for the freeze, where R leaves the desktop on
+/// it; it waits for its first frame. (Its transient still gets it placed: the
+/// dialog must show.) One that goes fullscreen after it was placed is not
+/// committed again until then (`commit_blank`, which also has the other
+/// conditions: configured, not iconic, ...).
+pub(super) fn place_due(s: &super::Shown) -> Option<Instant> {
+    if s.frames > 0
+        || s.blank.is_some()
+        || s.or_toplevel
+        || s.fullscreen
+        || s.asked.1
+        || !matches!(s.role, Role::Toplevel(_))
+    {
+        return None;
+    }
+    s.frame_sync.odd_since().map(|t| t + FROZEN_PLACE_AFTER)
+}
+
 /// Whether a transient's first frame waits for its parent `p` (try_paint's
 /// review-F4 gate): `p` has no frame yet, and no invisible first commit
 /// (`Blank`) that mutter showed or whose bound passed. The gate and the
@@ -1093,12 +1130,13 @@ impl State {
     }
 
     /// The invisible first commit ("blank") of `p`, a toplevel its sync
-    /// counter froze before its first frame, for its transient `child`:
-    /// mutter places, stacks, shows and focuses it as at map (what it does
-    /// with an X window on R, whether or not it drew), so the child's first
-    /// frame, which waits for it (`f4_waits`), is centred on it and shown in
-    /// a later pass than it, and then takes the focus, as on R. Returns
-    /// whether `p` has a blank after the call.
+    /// counter froze before its first frame: mutter places, stacks, shows and
+    /// focuses it as at map (what it does with an X window on R, whether or
+    /// not it drew). It goes once the freeze lasts (`place_due`, v_frozenmap),
+    /// or at once for its transient `child` (v_frozendialog): the child's
+    /// first frame, which waits for it (`f4_waits`), is centred on it and
+    /// shown in a later pass than it, and then takes the focus, as on R.
+    /// Returns whether `p` has a blank after the call.
     ///
     /// Only for a toplevel that is configured, has no frame, is frozen, does
     /// not wait for its first size or a pre-map maximise's axes, has no ack
@@ -1115,8 +1153,9 @@ impl State {
     /// An existing blank is committed again only for a configure waiting
     /// for its ack (mutter resized the frozen window), or a new attach size
     /// or S (the X resize that answered it, a new S, the client's own resize:
-    /// on R the frozen window takes them at once, window-x11.c:2957-2981);
-    /// `at` and `shown` stay the first commit's.
+    /// on R the frozen window takes them at once, window-x11.c:2957-2981),
+    /// and not while the window is fullscreen; `at` and `shown` stay the
+    /// first commit's.
     pub(super) fn commit_blank(&mut self, p: Window, child: Option<Window>, depth: usize) -> bool {
         if depth > self.windows.len() {
             return false;
@@ -1127,6 +1166,15 @@ impl State {
             return false;
         };
         let had = s.blank.is_some();
+        // Fullscreen since it was placed: the configure stays unacked until
+        // the first frame, which acks it. Mutter paints a black background
+        // over the whole monitor behind a window whose ACKED configuration is
+        // fullscreen while its surface is not opaque (`place_due`), and R
+        // leaves the desktop visible. A configure that ends the fullscreen
+        // state is acked below, as any other.
+        if had && s.fullscreen {
+            return true;
+        }
         if !(matches!(s.role, Role::Toplevel(_))
             && s.configured
             && s.frames == 0
@@ -1269,9 +1317,9 @@ impl State {
                 size.1
             );
         } else {
-            let child = child.map_or_else(String::new, |c| format!(" {c:#x}"));
+            let child = child.map_or_else(String::new, |c| format!(" for its transient {c:#x}"));
             crate::log!(
-                "-showwindows: {p:#x} is frozen by its sync counter before its first frame: placed on the desktop with an invisible first commit for its transient{child}, as mutter places, stacks and focuses it at map"
+                "-showwindows: {p:#x} is frozen by its sync counter before its first frame: placed on the desktop with an invisible first commit{child}, as mutter places, stacks and focuses it at map"
             );
         }
         true
@@ -1997,16 +2045,17 @@ impl State {
         }
         // its sync counter freezes it (`framesync`): an odd extended value
         // (a frame being drawn, with no time limit) or a request not answered
-        // yet (bounded at 1 s). One frozen before its first frame whose
-        // invisible first commit placed it (v_frozendialog) commits that
-        // again when what it shows changed: a configure to ack, a resize of
-        // X, a new S (`commit_blank` decides)
-        if self.windows.get(&w).is_some_and(|s| s.frame_sync.frozen()) {
-            if self
-                .windows
-                .get(&w)
-                .is_some_and(|s| s.frames == 0 && s.blank.is_some())
-            {
+        // yet (bounded at 1 s). One an odd value froze before its first frame
+        // is placed on the desktop with an invisible first commit once that
+        // lasts (`place_due`: a window that thaws before is not touched), as
+        // mutter places it at map; one placed so (or for its transient,
+        // v_frozendialog) commits that again when what it shows changed: a
+        // configure to ack, a resize of X, a new S (`commit_blank` decides)
+        if let Some(s) = self.windows.get(&w)
+            && s.frame_sync.frozen()
+        {
+            let placed = s.frames == 0 && s.blank.is_some();
+            if placed || place_due(s).is_some_and(|due| (self.commit_clock)() >= due) {
                 self.commit_blank(w, None, 0);
             }
             return Ok(());
