@@ -13260,16 +13260,26 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
-    /// Presses `w`'s header control `b` (its centre) with button 1: whether
-    /// the header took the press.
+    /// Clicks at the content-local point `p` of `w`'s header, as the pointer
+    /// there does (button 1, down and up): whether the header took the press.
+    fn click_header(bed: &mut Bed, w: Window, serial: u32, p: (f64, f64)) -> bool {
+        bed.state.pointer_on = Some(w);
+        bed.state.pointer_s = Some(p);
+        let took = bed.state.header_press(w, 1, serial, p);
+        bed.state.control_released(1);
+        took
+    }
+
+    /// The centre of `w`'s header control `b`, content-local (the header is
+    /// above the content).
     #[cfg(feature = "gnome")]
-    fn press_control(bed: &mut Bed, w: Window, b: crate::xvfb::decor::Button, serial: u32) -> bool {
+    fn control_at(bed: &Bed, w: Window, b: crate::xvfb::decor::Button) -> (f64, f64) {
         let s = &bed.state.windows[&w];
         let c = s.chrome.as_ref().unwrap();
         let m = bed.state.decor_metrics();
         let (x, y, cw, ch) = crate::xvfb::decor::button_rects(
             &m,
-            f64::from(s.width),
+            f64::from(s.width) / f64::from(bed.state.scale()),
             s.frame.header,
             &c.state.layout,
         )
@@ -13277,9 +13287,14 @@ pub(super) mod tests {
         .find(|r| r.0 == b)
         .map(|r| (r.1, r.2, r.3, r.4))
         .unwrap_or_else(|| panic!("{b:?} is drawn"));
-        // content-local: the header is above the content
-        let p = (x + cw / 2.0, y + ch / 2.0 - f64::from(s.frame.header));
-        bed.state.header_press(w, 1, serial, p)
+        (x + cw / 2.0, y + ch / 2.0 - f64::from(s.frame.header))
+    }
+
+    /// Clicks `w`'s header control `b`: whether the header took the press.
+    #[cfg(feature = "gnome")]
+    fn click_control(bed: &mut Bed, w: Window, b: crate::xvfb::decor::Button, serial: u32) -> bool {
+        let p = control_at(bed, w, b);
+        click_header(bed, w, serial, p)
     }
 
     /// v_ssdheader T13 (the window side): every window kind GNOME's own
@@ -13485,11 +13500,11 @@ pub(super) mod tests {
             "mutter's dialog features: {d:?}"
         );
         assert!(
-            press_control(&mut bed, w, Minimize, 21),
+            click_control(&mut bed, w, Minimize, 21),
             "the minimise press is the header's"
         );
         assert!(
-            press_control(&mut bed, w, Maximize, 22),
+            click_control(&mut bed, w, Maximize, 22),
             "the maximise press is the header's"
         );
         bed.settle();
@@ -13509,7 +13524,7 @@ pub(super) mod tests {
         bed.settle();
         assert!(bed.state.windows[&parent].maximized, "maximised");
         let toplevel = toplevel_of(&bed, parent);
-        assert!(press_control(&mut bed, parent, Maximize, 23));
+        assert!(click_control(&mut bed, parent, Maximize, 23));
         bed.settle();
         assert!(
             bed.mutter
@@ -13521,7 +13536,7 @@ pub(super) mod tests {
             bed.mutter.books().state_requests
         );
         let (_, lines) = crate::logcap::capture(|| {
-            assert!(press_control(&mut bed, w, Close, 24));
+            assert!(click_control(&mut bed, w, Close, 24));
         });
         assert!(
             lines
@@ -16309,6 +16324,541 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    // ---- header-release: the header's controls, press to release, as R's (run_buttons.sh, header_buttons.py)
+
+    /// `wl_pointer.button` BTN_* `code`.
+    #[cfg(feature = "gnome")]
+    fn wl_code(bed: &mut Bed, serial: u32, code: u32, pressed: bool) {
+        let mut a = serial.to_ne_bytes().to_vec();
+        a.extend_from_slice(&serial.to_ne_bytes());
+        a.extend_from_slice(&code.to_ne_bytes());
+        a.extend_from_slice(&u32::from(pressed).to_ne_bytes());
+        bed.mutter.send_event(wl_pointer_id(bed), 3, &a);
+        bed.settle();
+    }
+
+    /// The desktop's pointer at content-local `p` of framed window `w`:
+    /// `wl_pointer` events on its content surface, whose origin is the
+    /// frame's.
+    #[cfg(feature = "gnome")]
+    struct Hand {
+        w: Window,
+        origin: (f64, f64),
+        serial: u32,
+    }
+
+    #[cfg(feature = "gnome")]
+    impl Hand {
+        fn on(bed: &mut Bed, w: Window, p: (f64, f64)) -> Hand {
+            let (ox, oy) = bed.state.windows[&w].frame.content_origin();
+            let h = Hand {
+                w,
+                origin: (f64::from(ox), f64::from(oy)),
+                serial: 900,
+            };
+            wl_enter(bed, w, 900, (p.0 + h.origin.0, p.1 + h.origin.1));
+            h.to(bed, p);
+            h
+        }
+
+        fn to(&self, bed: &mut Bed, p: (f64, f64)) {
+            wl_motion(bed, 1000, (p.0 + self.origin.0, p.1 + self.origin.1));
+        }
+
+        fn press(&mut self, bed: &mut Bed, code: u32) {
+            self.serial += 1;
+            wl_code(bed, self.serial, code, true);
+        }
+
+        fn release(&mut self, bed: &mut Bed, code: u32) {
+            self.serial += 1;
+            wl_code(bed, self.serial, code, false);
+        }
+
+        /// (hovered, pressed) as the header is drawn.
+        fn look(
+            &self,
+            bed: &Bed,
+        ) -> (
+            Option<crate::xvfb::decor::Button>,
+            Option<crate::xvfb::decor::Button>,
+        ) {
+            let c = &bed.state.windows[&self.w].chrome.as_ref().unwrap().state;
+            (c.hover, c.pressed)
+        }
+    }
+
+    /// What the header asked of the desktop and the client since: the
+    /// toplevel's state requests (9 maximise, 10 restore, 13 minimise), its
+    /// moves and window menus, and the client's WM_DELETE_WINDOWs.
+    #[cfg(feature = "gnome")]
+    fn header_did(bed: &mut Bed, w: Window) -> (Vec<u16>, usize, usize, usize) {
+        bed.settle();
+        let t = toplevel_of(bed, w);
+        let mut deletes = 0;
+        while next_client_message(bed, 30).is_some() {
+            deletes += 1;
+        }
+        let mut b = bed.mutter.books();
+        let asked = b.state_requests.iter().filter(|r| r.0 == t).map(|r| r.1);
+        let minimised = b.minimizes.iter().filter(|m| **m == t).map(|_| 13);
+        let did = (
+            asked.chain(minimised).collect(),
+            b.moves.len(),
+            b.show_window_menus.len(),
+            deletes,
+        );
+        b.state_requests.clear();
+        b.minimizes.clear();
+        b.moves.clear();
+        b.show_window_menus.clear();
+        did
+    }
+
+    #[cfg(feature = "gnome")]
+    const LEFT: u32 = 0x110;
+    #[cfg(feature = "gnome")]
+    const RIGHT: u32 = 0x111;
+    #[cfg(feature = "gnome")]
+    const MIDDLE: u32 = 0x112;
+    #[cfg(feature = "gnome")]
+    const NOTHING: (Vec<u16>, usize, usize, usize) = (Vec::new(), 0, 0, 0);
+
+    /// A framed window whose client takes WM_DELETE_WINDOW.
+    #[cfg(feature = "gnome")]
+    fn header_bed() -> Option<(Bed, Window)> {
+        let mut bed = framed_bed(true)?;
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed(&mut bed);
+        set_protocols(&bed, w, false);
+        bed.settle();
+        header_did(&mut bed, w);
+        Some((bed, w))
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_control_acts_on_its_release_over_it() {
+        use crate::xvfb::decor::Button::{Close, Maximize, Minimize};
+        for (b, want) in [
+            (Close, (vec![], 0, 0, 1)),
+            (Maximize, (vec![9], 0, 0, 0)),
+            (Minimize, (vec![13], 0, 0, 0)),
+        ] {
+            let Some((mut bed, w)) = header_bed() else {
+                return;
+            };
+            let at = control_at(&bed, w, b);
+            let mut hand = Hand::on(&mut bed, w, at);
+            assert_eq!(hand.look(&bed), (Some(b), None), "{b:?}");
+            hand.press(&mut bed, LEFT);
+            assert_eq!(hand.look(&bed), (None, Some(b)), "{b:?}: drawn pressed");
+            assert_eq!(header_did(&mut bed, w), NOTHING, "{b:?}: at the press");
+            // a hand that trembles is a click: 8 px on either axis
+            hand.to(&mut bed, (at.0 + 8.0, at.1 - 8.0));
+            assert_eq!(header_did(&mut bed, w), NOTHING, "{b:?}: 8 px");
+            hand.release(&mut bed, LEFT);
+            assert_eq!(hand.look(&bed), (Some(b), None), "{b:?}: let go");
+            assert_eq!(header_did(&mut bed, w), want, "{b:?}: at the release");
+        }
+    }
+
+    /// Where Close takes the pointer: R's 31 X pixels each way (measured at S
+    /// = 1: a pixel past the drawn 30), the whole of the last one.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_control_takes_the_pixel_past_its_right_and_lower_edge() {
+        use crate::xvfb::decor::Button::Close;
+        for scale in [1u32, 2] {
+            let Some((mut bed, w)) = header_bed() else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let (c, half) = (control_at(&bed, w, Close), 15.0);
+            let px = 1.0 / f64::from(scale);
+            let close = |dx: f64, dy: f64| {
+                bed.state.header_button_at(w, (c.0 + dx, c.1 + dy)) == Some(Close)
+            };
+            for (edge, want) in [
+                (-half - 0.01, false),
+                (-half, true),
+                (half, true),
+                (half + px - 0.01, true),
+                (half + px, false),
+            ] {
+                assert_eq!(close(edge, 0.0), want, "S {scale}, x {edge}");
+                assert_eq!(close(0.0, edge), want, "S {scale}, y {edge}");
+            }
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_press_that_slides_off_a_header_control_does_nothing_unless_it_comes_back() {
+        // the control stays drawn pressed while the button is down, as R's,
+        // and the one the pointer slides onto shows nothing until then
+        use crate::xvfb::decor::Button::{Close, Maximize};
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        let c = control_at(&bed, w, Close);
+        // 1 px inside Close's left edge, and 4 px to the left: Maximise's last pixel
+        let (edge, off) = ((c.0 - 14.0, c.1), (c.0 - 18.0, c.1));
+        assert_eq!(bed.state.header_button_at(w, off), Some(Maximize));
+        let mut hand = Hand::on(&mut bed, w, edge);
+        hand.press(&mut bed, LEFT);
+        hand.to(&mut bed, off);
+        assert_eq!(hand.look(&bed), (None, Some(Close)), "off it");
+        hand.release(&mut bed, LEFT);
+        assert_eq!(hand.look(&bed), (Some(Maximize), None), "let go");
+        assert_eq!(header_did(&mut bed, w), NOTHING, "neither of the two");
+        hand.to(&mut bed, edge);
+        hand.press(&mut bed, LEFT);
+        hand.to(&mut bed, off);
+        hand.to(&mut bed, edge);
+        hand.release(&mut bed, LEFT);
+        assert_eq!(header_did(&mut bed, w), (vec![], 0, 0, 1), "and back");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_drag_from_a_header_control_moves_the_window() {
+        use crate::xvfb::decor::Button::Close;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        let c = control_at(&bed, w, Close);
+        let mut hand = Hand::on(&mut bed, w, c);
+        hand.press(&mut bed, LEFT);
+        let press = hand.serial;
+        let ((), lines) = crate::logcap::capture(|| hand.to(&mut bed, (c.0 - 9.0, c.1)));
+        assert!(
+            lines
+                .iter()
+                .any(|(_, l)| l.contains(&format!("(serial {press})"))),
+            "the move has the press's serial: {lines:?}"
+        );
+        assert_eq!(header_did(&mut bed, w), (vec![], 1, 0, 0), "one move");
+        hand.to(&mut bed, (c.0 - 30.0, c.1));
+        // the desktop has the pointer now, and the release with it
+        wl_leave(&mut bed, w, 990);
+        assert_eq!(hand.look(&bed), (None, None));
+        Hand::on(&mut bed, w, c).release(&mut bed, LEFT);
+        assert_eq!(header_did(&mut bed, w), NOTHING, "no close, no second move");
+        // another button's drag moves nothing
+        let mut hand = Hand::on(&mut bed, w, c);
+        hand.press(&mut bed, MIDDLE);
+        hand.to(&mut bed, (c.0 - 30.0, c.1));
+        assert_eq!(hand.look(&bed), (None, Some(Close)));
+        hand.release(&mut bed, MIDDLE);
+        assert_eq!(header_did(&mut bed, w), NOTHING, "the middle button");
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn another_button_during_a_header_controls_click_cancels_it() {
+        use crate::xvfb::decor::Button::Close;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        bed.state.right_action = crate::xvfb::decor::TitlebarAction::Menu;
+        let c = control_at(&bed, w, Close);
+        let mut hand = Hand::on(&mut bed, w, c);
+        for other in [RIGHT, MIDDLE] {
+            hand.press(&mut bed, LEFT);
+            hand.press(&mut bed, other);
+            hand.release(&mut bed, other);
+            assert_eq!(hand.look(&bed), (None, Some(Close)), "still held");
+            hand.release(&mut bed, LEFT);
+            assert_eq!(hand.look(&bed), (Some(Close), None));
+            assert_eq!(header_did(&mut bed, w), NOTHING, "{other:#x}, no menu");
+        }
+        // the other way round the left button's click is one
+        hand.press(&mut bed, MIDDLE);
+        hand.press(&mut bed, LEFT);
+        hand.release(&mut bed, LEFT);
+        assert_eq!(header_did(&mut bed, w), (vec![], 0, 0, 1));
+        assert_eq!(hand.look(&bed), (None, Some(Close)), "the middle one's");
+        hand.release(&mut bed, MIDDLE);
+        assert_eq!(hand.look(&bed), (Some(Close), None));
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_window_menu_opens_on_a_header_control_too() {
+        use crate::xvfb::decor::Button::Maximize;
+        use crate::xvfb::decor::TitlebarAction;
+        // the control stays drawn pressed under the menu, which takes the
+        // pointer, and is let go when it closes: the pointer comes back, or
+        // the keyboard does with the pointer elsewhere, or another window
+        // has the focus then
+        for closed in ["pointer", "keyboard", "focus"] {
+            let Some((mut bed, w)) = header_bed() else {
+                return;
+            };
+            bed.state.right_action = TitlebarAction::Menu;
+            let c = control_at(&bed, w, Maximize);
+            let mut hand = Hand::on(&mut bed, w, c);
+            hand.press(&mut bed, RIGHT);
+            assert_eq!(header_did(&mut bed, w), (vec![], 0, 1, 0), "at the press");
+            wl_leave(&mut bed, w, 990);
+            assert_eq!(hand.look(&bed), (None, Some(Maximize)), "under the menu");
+            let hover = match closed {
+                "pointer" => {
+                    hand = Hand::on(&mut bed, w, c);
+                    Some(Maximize)
+                }
+                "keyboard" => {
+                    keyboard_enter(&mut bed, 991, w, &[]);
+                    None
+                }
+                _ => {
+                    configure_states(&mut bed, w, (220, 177), &[]);
+                    None
+                }
+            };
+            assert_eq!(hand.look(&bed), (hover, None), "closed: {closed}");
+            assert_eq!(header_did(&mut bed, w), NOTHING);
+        }
+        // the middle button does the title's middle action, at the press
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        bed.state.middle_action = TitlebarAction::Minimize;
+        let c = control_at(&bed, w, Maximize);
+        Hand::on(&mut bed, w, c).press(&mut bed, MIDDLE);
+        assert_eq!(header_did(&mut bed, w), (vec![13], 0, 0, 0));
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_title_click_and_one_beside_it_on_a_control_are_the_titles_double_click() {
+        use crate::xvfb::decor::Button::Minimize;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        bed.state.double_action = crate::xvfb::decor::TitlebarAction::ToggleMaximize;
+        let c = control_at(&bed, w, Minimize);
+        let (inside, title) = ((c.0 - 14.0, c.1), (c.0 - 17.0, c.1));
+        assert_eq!(bed.state.header_button_at(w, inside), Some(Minimize));
+        assert_eq!(bed.state.header_button_at(w, title), None);
+        assert!(bed.state.header_press(w, 1, 50, title));
+        bed.state.pointer_on = Some(w);
+        bed.state.pointer_s = Some(inside);
+        assert!(bed.state.header_press(w, 1, 51, inside));
+        bed.state.control_released(1);
+        assert_eq!(header_did(&mut bed, w), (vec![9], 1, 0, 0), "maximised");
+        // the other order is a press on each: no double click
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        bed.state.pointer_on = Some(w);
+        bed.state.pointer_s = Some(inside);
+        assert!(bed.state.header_press(w, 1, 52, inside));
+        bed.state.pointer_s = Some(title);
+        bed.state.control_released(1);
+        assert!(bed.state.header_press(w, 1, 53, title));
+        assert_eq!(header_did(&mut bed, w), (vec![], 1, 0, 0), "a move");
+    }
+
+    /// mutter moving the pointer's focus from `w`'s content surface to its
+    /// header (`back`: to the content again) with a button down: the leave
+    /// and the enter in one dispatch, each with its frame, then a motion, at
+    /// content-local `p`.
+    #[cfg(feature = "gnome")]
+    fn cross_surfaces(bed: &mut Bed, w: Window, back: bool, p: (f64, f64)) {
+        let s = &bed.state.windows[&w];
+        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+        let content = s.surface.id().protocol_id();
+        let (ox, oy) = s.frame.content_origin();
+        let (from, to, at) = if back {
+            let at = (p.0 + f64::from(ox), p.1 + f64::from(oy));
+            (header, content, at)
+        } else {
+            (content, header, (p.0, p.1 + f64::from(s.frame.header)))
+        };
+        let pointer = wl_pointer_id(bed);
+        let mut a = 950u32.to_ne_bytes().to_vec();
+        a.extend_from_slice(&from.to_ne_bytes());
+        let mut out = message(pointer, 1, &a);
+        out.extend(message(pointer, 5, &[]));
+        let mut a = 951u32.to_ne_bytes().to_vec();
+        a.extend_from_slice(&to.to_ne_bytes());
+        a.extend_from_slice(&fixed(at.0));
+        a.extend_from_slice(&fixed(at.1));
+        out.extend(message(pointer, 0, &a));
+        out.extend(message(pointer, 5, &[]));
+        let mut a = 952u32.to_ne_bytes().to_vec();
+        a.extend_from_slice(&fixed(at.0));
+        a.extend_from_slice(&fixed(at.1));
+        out.extend(message(pointer, 2, &a));
+        out.extend(message(pointer, 5, &[]));
+        bed.mutter.send(&out);
+        bed.settle();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_held_button_stays_down_from_the_content_to_the_title_bar_and_back() {
+        // a selection dragged over the window's own title bar: the client
+        // keeps the button until the user lets it go, as on R
+        use crate::xvfb::decor::Button::Close;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new().event_mask(
+                    EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE | EventMask::POINTER_MOTION,
+                ),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let seen = |bed: &mut Bed| -> Vec<(&'static str, i16)> {
+            bed.settle();
+            bed.state.x.sync().unwrap();
+            bed.client.sync().unwrap();
+            let mut out = Vec::new();
+            while let Some(ev) = bed.client.poll_for_event().unwrap() {
+                match ev {
+                    x11rb::protocol::Event::ButtonPress(e) => out.push(("press", e.event_y)),
+                    x11rb::protocol::Event::ButtonRelease(e) => out.push(("release", e.event_y)),
+                    x11rb::protocol::Event::MotionNotify(e) => out.push(("motion", e.event_y)),
+                    _ => {}
+                }
+            }
+            out
+        };
+        let mut hand = Hand::on(&mut bed, w, (100.0, 60.0));
+        seen(&mut bed);
+        hand.press(&mut bed, LEFT);
+        assert_eq!(seen(&mut bed), [("press", 60)]);
+        let c = control_at(&bed, w, Close);
+        cross_surfaces(&mut bed, w, false, (c.0, -20.0));
+        assert_eq!(seen(&mut bed), [("motion", -20)], "over the title bar");
+        assert_eq!(hand.look(&bed), (None, None), "the client has the button");
+        cross_surfaces(&mut bed, w, true, (100.0, 30.0));
+        assert_eq!(seen(&mut bed), [("motion", 30)], "back in the content");
+        hand.release(&mut bed, LEFT);
+        assert_eq!(seen(&mut bed), [("release", 30)]);
+        // a real leave with the button down (the desktop took the pointer)
+        // releases it in the same dispatch, as before
+        hand.press(&mut bed, LEFT);
+        seen(&mut bed);
+        wl_leave(&mut bed, w, 990);
+        assert_eq!(seen(&mut bed), [("release", 30)]);
+        assert_eq!(bed.state.pointer_on, None);
+        // a control held from the title bar down over the content stays held,
+        // and the frame has every button pressed until it is let go
+        let mut hand = Hand::on(&mut bed, w, c);
+        hand.press(&mut bed, MIDDLE);
+        cross_surfaces(&mut bed, w, true, (100.0, 30.0));
+        assert_eq!(hand.look(&bed), (None, Some(Close)));
+        hand.press(&mut bed, RIGHT);
+        hand.release(&mut bed, RIGHT);
+        hand.release(&mut bed, MIDDLE);
+        assert_eq!(hand.look(&bed), (None, None));
+        let clicks = |v: Vec<(&'static str, i16)>| v.iter().filter(|e| e.0 != "motion").count();
+        assert_eq!(clicks(seen(&mut bed)), 0, "not the client's");
+        // and the client has every button pressed while it has one down, over
+        // the title bar too: no window menu
+        header_did(&mut bed, w);
+        hand.press(&mut bed, LEFT);
+        cross_surfaces(&mut bed, w, false, (c.0, -20.0));
+        hand.press(&mut bed, RIGHT);
+        hand.release(&mut bed, RIGHT);
+        hand.release(&mut bed, LEFT);
+        assert_eq!(clicks(seen(&mut bed)), 4, "two presses, two releases");
+        assert_eq!(header_did(&mut bed, w), NOTHING);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn no_header_control_lights_up_without_the_pointer_or_under_a_clients_button() {
+        use crate::xvfb::decor::Button::Close;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        let c = control_at(&bed, w, Close);
+        let mut hand = Hand::on(&mut bed, w, c);
+        assert_eq!(hand.look(&bed), (Some(Close), None));
+        wl_leave(&mut bed, w, 990);
+        assert_eq!(hand.look(&bed), (None, None), "the pointer left");
+        // a press in the content, dragged over the header: the client's
+        hand = Hand::on(&mut bed, w, (100.0, 60.0));
+        hand.press(&mut bed, LEFT);
+        hand.to(&mut bed, c);
+        assert_eq!(hand.look(&bed), (None, None), "the client has the button");
+        hand.release(&mut bed, LEFT);
+        assert_eq!(hand.look(&bed), (Some(Close), None), "let go");
+        assert_eq!(header_did(&mut bed, w), NOTHING);
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_press_ends_when_the_seat_loses_its_pointer() {
+        // a remote-desktop session that ends in the middle of a press, on a
+        // host with no other pointer: mutter makes the wl_pointer inert
+        // before it takes its focus away (meta_wayland_pointer_disable), so
+        // neither a leave nor the release comes. The next pointer's first
+        // click in the content is the client's
+        use crate::xvfb::decor::Button::Close;
+        use wayland_client::protocol::wl_seat;
+        use wayland_client::{Dispatch, WEnum};
+        let Some((mut bed, w)) = header_bed() else {
+            return;
+        };
+        let caps = |bed: &mut Bed, c: wl_seat::Capability| {
+            let seat = bed.state.seat.clone().expect("the desktop's seat");
+            Dispatch::<wl_seat::WlSeat, ()>::event(
+                &mut bed.state,
+                &seat,
+                wl_seat::Event::Capabilities {
+                    capabilities: WEnum::Value(c),
+                },
+                &(),
+                &bed.wl,
+                &bed.qh,
+            );
+            bed.settle();
+        };
+        let c = control_at(&bed, w, Close);
+        let mut hand = Hand::on(&mut bed, w, c);
+        hand.press(&mut bed, LEFT);
+        assert_eq!(hand.look(&bed), (None, Some(Close)));
+        caps(&mut bed, wl_seat::Capability::Keyboard);
+        assert!(bed.state.pointer.is_none());
+        assert_eq!(hand.look(&bed), (None, None), "let go");
+        caps(
+            &mut bed,
+            wl_seat::Capability::Keyboard | wl_seat::Capability::Pointer,
+        );
+        bed.client
+            .change_window_attributes(
+                w,
+                &ChangeWindowAttributesAux::new()
+                    .event_mask(EventMask::BUTTON_PRESS | EventMask::BUTTON_RELEASE),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let mut hand = Hand::on(&mut bed, w, (100.0, 60.0));
+        hand.press(&mut bed, LEFT);
+        hand.release(&mut bed, LEFT);
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut clicks = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            match ev {
+                x11rb::protocol::Event::ButtonPress(e) => clicks.push(("press", e.event_y)),
+                x11rb::protocol::Event::ButtonRelease(e) => clicks.push(("release", e.event_y)),
+                _ => {}
+            }
+        }
+        assert_eq!(clicks, [("press", 60), ("release", 60)], "the client's");
+        assert_eq!(header_did(&mut bed, w), NOTHING, "and no close");
+    }
+
     #[test]
     fn a_press_four_pixels_inside_the_header_moves_it() {
         // U1's mapping: the header sits at the left margin and its buttons
@@ -16355,7 +16905,7 @@ pub(super) mod tests {
             .expect("the close button is on the header");
         let (_, lines) = crate::logcap::capture(|| {
             assert!(
-                bed.state.header_press(w, 1, 8, (close_x, -23.0)),
+                click_header(&mut bed, w, 8, (close_x, -23.0)),
                 "the close button takes the press"
             );
         });
@@ -27125,7 +27675,7 @@ pub(super) mod tests {
                     == Some(crate::xvfb::decor::Button::Close)
             })
             .expect("the close button is on the header");
-        assert!(bed.state.header_press(w, 1, 8, (close_x, -23.0)));
+        assert!(click_header(&mut bed, w, 8, (close_x, -23.0)));
         bed.settle();
         let del = next_client_message(&bed, 1000).expect("the delete");
         assert_eq!(

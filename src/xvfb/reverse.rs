@@ -144,6 +144,8 @@ mod facts;
 mod confine;
 // a framed window's header and drop shadow, their buffers and their paints,
 mod frame;
+// the header's controls, press to release,
+mod headerpress;
 // keyboard grabs by mutter's policy (the rules, _XWAYLAND_MAY_GRAB_KEYBOARD),
 mod grabs;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap and
@@ -4347,8 +4349,14 @@ struct State {
     relative: Vec<RelMotion>,
     /// Serial of the last button press on a shown window (for an interactive move).
     press_serial: u32,
-    /// A button the header consumed (no XTest press/release reaches X).
-    header_button: Option<u32>,
+    /// The buttons down that the frame took (BTN_* codes): no press or
+    /// release of theirs reaches X.
+    frame_buttons: Vec<u32>,
+    /// The header control that mouse buttons hold.
+    control_held: Option<headerpress::Held>,
+    /// A `wl_pointer.leave` came with a button down and is not carried out
+    /// yet (`leave_now`).
+    leave_due: bool,
     /// The last left click on a title bar: (window, when, content x, y), for
     /// the double-click titlebar action.
     last_title_click: Option<(Window, Instant, f64, f64)>,
@@ -5013,7 +5021,9 @@ fn new_state(
         lock_events: Vec::new(),
         relative: Vec::new(),
         press_serial: 0,
-        header_button: None,
+        frame_buttons: Vec::new(),
+        control_held: None,
+        leave_due: false,
         last_title_click: None,
         cursor_shape_manager: None,
         cursor_shape: None,
@@ -6179,7 +6189,9 @@ impl State {
             return None;
         }
         let hh = f64::from(s.frame.header.max(0));
-        let hp = (p.0, p.1 + hh);
+        // (the X pixel the pointer is in, as R's frame gets it)
+        let px = f64::from(self.scale());
+        let hp = ((p.0 * px).floor() / px, ((p.1 + hh) * px).floor() / px);
         let content = content_logical(i32::from(s.width), i32::from(s.height), self.scale());
         if !(hp.1 >= 0.0 && hp.1 < hh && hp.0 >= 0.0 && hp.0 < f64::from(content.0)) {
             return None;
@@ -6192,6 +6204,16 @@ impl State {
             layout,
             hp,
         )
+    }
+
+    /// A press at `p` is the second of a double click on `w`'s title bar.
+    fn title_clicked_again(&self, w: Window, p: (f64, f64)) -> bool {
+        self.last_title_click.is_some_and(|(lw, t0, x0, y0)| {
+            lw == w
+                && t0.elapsed().as_millis() < 400
+                && (p.0 - x0).abs() < 5.0
+                && (p.1 - y0).abs() < 5.0
+        })
     }
 
     /// The header action of a press at content-local `p`: true when the
@@ -6213,54 +6235,32 @@ impl State {
         let maximized = s.maximized;
         // a button first (the whole header band)
         if let Some(b) = self.header_button_at(w, p) {
-            if button != 1 {
+            let double = button == 1 && self.title_clicked_again(w, p);
+            // GTK's title bar takes a click on it and a second one beside
+            // it, on a control, as its double click, and the other buttons
+            // on a control as on the title
+            let action = match (button, self.control_held.is_none()) {
+                (1, _) if double => Some(self.double_action),
+                (2, true) => Some(self.middle_action),
+                (3, true) => Some(self.right_action),
+                _ => None,
+            };
+            if !double {
+                let menu = action == Some(decor::TitlebarAction::Menu);
+                self.control_pressed(w, b, button, serial, p, menu);
+            }
+            let Some(action) = action else {
                 return true;
-            }
-            // A drawn control does what mutter lets it do: mutter refuses a
-            // minimise without the window's minimise function
-            // (core/window.c:2737) and a maximise without its maximise
-            // function (x11/window-x11.c:3341); an unmaximise always works,
-            // and close is the frames client's own WM_DELETE_WINDOW (drawn
-            // only when the window's Motif functions allow it).
-            match b {
-                decor::Button::Close => {
-                    crate::log!("-showwindows: {w:#x} header: close button");
-                    // as mutter's frames client: WM_DELETE_WINDOW with time
-                    // 0 (`frames/meta-frame.c`), so no close ping
-                    self.close.push((w, Some(0)));
-                }
-                decor::Button::Maximize if maximized => {
-                    crate::log!("-showwindows: {w:#x} header: maximize button (restore)");
-                    t.unset_maximized();
-                }
-                decor::Button::Maximize if decision.maximize => {
-                    crate::log!("-showwindows: {w:#x} header: maximize button (maximize)");
-                    t.set_maximized();
-                }
-                decor::Button::Minimize if decision.minimize => {
-                    crate::log!("-showwindows: {w:#x} header: minimize button");
-                    t.set_minimized();
-                }
-                decor::Button::Maximize | decor::Button::Minimize => {
-                    crate::log!(
-                        "-showwindows: {w:#x} header: {b:?} button: the window has no such function, nothing done (as mutter refuses it)"
-                    );
-                }
-                decor::Button::Spacer => {}
-            }
+            };
+            self.last_title_click = None;
+            self.titlebar_action(w, &t, action, serial, p, maximized, decision);
             return true;
         }
         match self.frame_hit(w, p) {
             decor::Hit::Title => {
                 let (action, double) = if button == 1 {
-                    let now = Instant::now();
-                    let double = self.last_title_click.is_some_and(|(lw, t0, x0, y0)| {
-                        lw == w
-                            && now.duration_since(t0).as_millis() < 400
-                            && (p.0 - x0).abs() < 5.0
-                            && (p.1 - y0).abs() < 5.0
-                    });
-                    self.last_title_click = Some((w, now, p.0, p.1));
+                    let double = self.title_clicked_again(w, p);
+                    self.last_title_click = Some((w, Instant::now(), p.0, p.1));
                     if double {
                         self.last_title_click = None;
                         (self.double_action, true)
@@ -6372,36 +6372,6 @@ impl State {
                 crate::vlog!("-showwindows: titlebar lower: mutter owns stacking; nothing to send")
             }
             _ => {}
-        }
-    }
-
-    /// Repaints the header when the pointer enters/leaves a button.
-    fn update_hover(&mut self) {
-        let on = self.pointer_on;
-        let p = self.pointer_s.unwrap_or((0.0, 0.0));
-        let hovered = on.and_then(|w| self.header_button_at(w, p));
-        for (w, s) in self.windows.iter_mut() {
-            let Some(c) = s.chrome.as_mut() else {
-                continue;
-            };
-            let hover = if Some(*w) == on { hovered } else { None };
-            if c.state.hover != hover {
-                c.state.hover = hover;
-                c.dirty = true;
-            }
-        }
-    }
-
-    /// Clears the pressed button on every header (the pointer left or the
-    /// button came up).
-    fn clear_header_pressed(&mut self) {
-        for s in self.windows.values_mut() {
-            if let Some(c) = s.chrome.as_mut()
-                && c.state.pressed.is_some()
-            {
-                c.state.pressed = None;
-                c.dirty = true;
-            }
         }
     }
 
@@ -9274,6 +9244,7 @@ impl State {
         if self.dispatch_tagged.replace(false) {
             crate::vlog!("-showwindows: dispatch {} end", self.dispatch_count);
         }
+        self.leave_now();
         // the X commands of a cancel wait for the dispatch's end, where a
         // cancelling Escape (the keyboard enter at the drag's end) can go
         // before the X buttons are released
@@ -9850,6 +9821,9 @@ impl State {
         // _NET_WM_STATE_FOCUSED follows it (winstate audit W14), and so does
         // the header's active state: it is staged with the content commit
         // that acks this configure (the header is a synchronized subsurface)
+        if !activated {
+            self.control_menu_closed(Some(w));
+        }
         if let Some(s) = self.windows.get_mut(&w) {
             s.wm.focused = activated;
             if let Some(c) = s.chrome.as_mut()
@@ -16688,6 +16662,10 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
                 state.pointer_on = None;
                 state.pointer_entered = false;
                 state.pointer_target = None;
+                // (mutter sends no leave then: the title bar's own presses
+                // end here, their releases do not come)
+                state.frame_buttons.clear();
+                state.control_left();
                 scroll_forgets(
                     &mut state.axis_rest,
                     &mut state.axis_source,
@@ -18410,6 +18388,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        state.leave_now();
         match event {
             wl_data_device::Event::DataOffer { id } => {
                 let offer = super::dnd::OfferId(id.id().protocol_id());
@@ -18502,6 +18481,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        state.leave_now();
         let Some(id) = state.dnd_source_id(source) else {
             crate::vlog!(
                 "dnd: event {:?} of an unknown wl_data_source {}",
@@ -18595,6 +18575,7 @@ impl Dispatch<wl_touch::WlTouch, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        state.leave_now();
         match event {
             wl_touch::Event::Down {
                 surface,
@@ -18731,6 +18712,7 @@ impl Dispatch<zwp_tablet_tool_v2::ZwpTabletToolV2, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        state.leave_now();
         match event {
             zwp_tablet_tool_v2::Event::ProximityIn { surface, .. } => {
                 let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {

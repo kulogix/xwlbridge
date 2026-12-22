@@ -160,7 +160,14 @@ the bridge on GNOME:
   owns the drag, so there is no bridge-side move loop and no extra latency;
   double click toggles maximise, right click opens GNOME's window menu at the
   pointer, and the close/minimise/maximise buttons follow `_MOTIF_WM_HINTS`
-  functions; a GTK 3 client-side-decorated window's own title-bar right click
+  functions. Those buttons act on the release, as the ones of GNOME's own X11
+  frame do (measured on GNOME 50.1 with a mouse: `run_buttons.sh`): a press
+  holds the button, drawn pressed until the mouse button is up; letting go
+  over it carries it out, letting go off it does nothing, and another mouse
+  button pressed meanwhile cancels it. More than 8 px from the press the
+  window moves with the pointer, as from the title. Right and middle click on
+  them do what they do on the title. Touch does not reach the header yet: a
+  tap on Close does nothing, where GNOME's closes. A GTK 3 client-side-decorated window's own title-bar right click
   (`_GTK_SHOW_WINDOW_MENU`, advertised in `_NET_SUPPORTED`) opens that same
   menu at the pointer, with the press's input serial, as on GNOME's Xwayland;
 - resize zones outside the visible frame on all four sides, exactly where

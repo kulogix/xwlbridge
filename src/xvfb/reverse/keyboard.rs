@@ -17,6 +17,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        state.leave_now();
         // -engine xwayland: a key (or the focus, the modifiers' state) goes
         // through XTest and XKB after what the pointer sent the seat, and the
         // seat's next input after it (`seatroute`)
@@ -48,6 +49,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 );
                 state.keyboard_enter_serial = serial;
                 state.keyboard_away = false;
+                state.control_menu_closed(None);
                 // the enter that ends one of the bridge's own drags (the
                 // leave at its start was deferred): keys let go during the
                 // drag go up, the injected modifiers reconcile

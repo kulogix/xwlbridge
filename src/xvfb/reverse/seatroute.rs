@@ -3234,6 +3234,9 @@ mod bed_tests {
             },
         );
         frame(&mut bed);
+        // (with a button down the leave is carried out at the end of the
+        // dispatch, unless an enter on the same window comes: `after_dispatch`)
+        bed.state.leave_now();
         bed.state.x.flush().unwrap();
         let order = |events: &[Event]| -> Vec<&'static str> {
             events

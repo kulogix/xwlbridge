@@ -8,6 +8,9 @@ are injected through the session's NotifyKeyboardKeysym, which takes a keysym an
 translation.
 
   ct_input.py move X Y                 absolute pointer motion on the desktop
+  ct_input.py rmove X Y                the same as one relative motion from the last point of this
+                                       session (NotifyPointerMotionRelative): what a mouse sends,
+                                       where move is a tablet's or a remote desktop's pointer
   ct_input.py click [BUTTON]           button 1 (left) by default
   ct_input.py drag X1 Y1 X2 Y2 [BUTTON]
   ct_input.py key KEYSYM               press and release a keysym name ('a', 'Return', ...) or a number
@@ -143,6 +146,8 @@ class Input:
         self.devices = {}
         self.absdev = None
         self.regions = {}
+        self.last = None        # the desktop point the last move or rmove went to
+        self.last_abs = 0.0     # when the last absolute one was sent
         self.deadline = time.monotonic() + 10
 
     def dispatch(self, seconds):
@@ -236,9 +241,22 @@ class Input:
         LI.ei_device_frame(self.absdev, now_us())
 
     def move(self, x, y):
+        self.last, self.last_abs = (x, y), time.monotonic()
         x, y = self.point(x, y)
         LI.ei_device_pointer_motion_absolute(self.absdev, x, y)
         self.frame()
+
+    def rmove(self, x, y):
+        if self.last is None:
+            sys.exit('ct_input.py: rmove needs a move before it in the session')
+        # the absolute motions go over EIS, this one over D-Bus: mutter reads the former first
+        wait = self.last_abs + 0.05 - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        args = GLib.Variant('(dd)', (x - self.last[0], y - self.last[1]))
+        self.last = (x, y)
+        self.bus.call_sync(RD, self.path, RDS, 'NotifyPointerMotionRelative', args, None,
+                           Gio.DBusCallFlags.NONE, -1, None)
 
     def button(self, number, pressed):
         LI.ei_device_button_button(self.absdev, BUTTONS.get(number, number), pressed)
@@ -286,8 +304,8 @@ def commands(argv):
     while i < len(words):
         verb = words[i]
         i += 1
-        if verb == 'move':
-            out.append(('move', coord(), coord()))
+        if verb in ('move', 'rmove'):
+            out.append((verb, coord(), coord()))
         elif verb == 'click':
             out.append(('click', button()))
         elif verb == 'drag':
@@ -321,6 +339,8 @@ def run(inp, cmds):
     for cmd in cmds:
         if cmd[0] == 'move':
             inp.move(cmd[1], cmd[2])
+        elif cmd[0] == 'rmove':
+            inp.rmove(cmd[1], cmd[2])
         elif cmd[0] == 'click':
             inp.button(cmd[1], True)
             time.sleep(0.03)

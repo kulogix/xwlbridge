@@ -17,6 +17,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
         _: &WlConnection,
         _: &QueueHandle<Self>,
     ) {
+        // (a leave has a frame of its own)
+        if !matches!(
+            event,
+            wl_pointer::Event::Enter { .. } | wl_pointer::Event::Frame
+        ) {
+            state.leave_now();
+        }
         // the drag-and-drop measurement's event order, per dispatch
         // (`-verbose`; `dispatch_tag` is the number of dispatches done)
         match &event {
@@ -72,8 +79,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_x,
                 surface_y,
             } => {
-                let Some((w, (sx, sy))) = state.surface_point(&surface, surface_x, surface_y)
-                else {
+                let at = state.surface_point(&surface, surface_x, surface_y);
+                if at.is_none_or(|(w, _)| state.pointer_on != Some(w)) {
+                    state.leave_now();
+                }
+                let Some((w, (sx, sy))) = at else {
                     return;
                 };
                 if w == 0 {
@@ -102,9 +112,25 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     state.hang_cursor(serial);
                     return;
                 }
+                if std::mem::take(&mut state.leave_due) {
+                    // from one surface of `w` to another: its motion follows
+                    state.pointer_s = Some((sx, sy));
+                    state.pointer_target = target;
+                    state.enter_serial = serial;
+                    state.edge_cursor = None;
+                    state.apply_cursor();
+                    state.update_edge_cursor();
+                    return;
+                }
                 state.pointer_enter_effects(w, sx, sy, serial, target);
             }
-            wl_pointer::Event::Leave { .. } => state.pointer_leave_effects(),
+            wl_pointer::Event::Leave { .. } => {
+                if state.buttons_down.is_empty() && state.frame_buttons.is_empty() {
+                    state.pointer_leave_effects();
+                } else {
+                    state.leave_due = true;
+                }
+            }
             wl_pointer::Event::Motion {
                 time,
                 surface_x,
@@ -165,6 +191,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 } else if state.pointer_on.is_some() {
                     state.motion(w, sx, sy, Some(time));
                 }
+                state.control_dragged();
                 state.update_hover();
                 state.update_edge_cursor();
             }
@@ -195,32 +222,29 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     // wl_pointer gives Linux BTN_* codes; the header's
                     // actions are X buttons (1/2/3), as `button()` maps them
                     let xb = x_button(button).map_or(button, u32::from);
-                    let consumed = state.pointer_on.is_some_and(|w| {
-                        state.header_press(w, xb, serial, p) || state.csd_press(w, xb, serial, p)
-                    });
+                    // (a button already down has the pointer, as an X grab
+                    // does: the client's, or the frame's)
+                    let consumed = state.buttons_down.is_empty()
+                        && (state.pointer_on.is_some_and(|w| {
+                            state.header_press(w, xb, serial, p)
+                                || state.csd_press(w, xb, serial, p)
+                        }) || !state.frame_buttons.is_empty());
                     if consumed {
-                        // the header took it: no XTest press reaches the client
-                        state.header_button = Some(button);
-                        if let Some(w) = state.pointer_on
-                            && let Some(c) =
-                                state.windows.get_mut(&w).and_then(|s| s.chrome.as_mut())
-                            && c.state.hover.is_some()
-                        {
-                            c.state.pressed = c.state.hover;
-                            c.dirty = true;
-                        }
+                        // the frame took it: no XTest press reaches the client
+                        state.frame_buttons.push(button);
                     } else {
                         state.button(button, true);
                     }
-                } else if state.header_button == Some(button) {
-                    state.header_button = None;
-                    state.clear_header_pressed();
+                } else if state.frame_buttons.contains(&button) {
+                    state.frame_buttons.retain(|b| *b != button);
+                    state.control_released(x_button(button).map_or(button, u32::from));
                 } else {
                     let (forward, cmds) = state.dnd.button_released();
                     state.dnd_apply(cmds);
                     if forward {
                         state.button(button, false);
                     }
+                    state.update_hover();
                 }
             }
             wl_pointer::Event::AxisSource {
@@ -380,10 +404,24 @@ impl State {
         // since the seat's last motion (the tray's XTest, a client's warp)
         self.seat_forget_motion();
         self.motion(w, sx, sy, None);
+        self.control_menu_closed(None);
         self.update_hover();
         self.update_edge_cursor();
         self.update_confine();
         self.apply_cursor();
+    }
+
+    /// Carries out a `wl_pointer.leave` that came with a button down and was
+    /// not followed by an enter on the same window. Mutter keeps the focus of
+    /// a held button from other windows only
+    /// (`meta_wayland_pointer_get_implicit_grab_surface`): between the
+    /// surfaces of one, the content and the title bar, it sends a leave and an
+    /// enter, and nothing left then (on GNOME's own Xwayland the X client's
+    /// grab goes on).
+    pub(super) fn leave_now(&mut self) {
+        if std::mem::take(&mut self.leave_due) {
+            self.pointer_leave_effects();
+        }
     }
 
     /// `wl_pointer.leave`, or the same when the window under the pointer
@@ -402,12 +440,14 @@ impl State {
                 self.release_buttons();
             }
         }
-        // a header press owns its release even if a compositor grab
-        // (move/resize) moves the pointer off our surfaces first
-        self.clear_header_pressed();
         self.pointer_on = None;
         self.pointer_entered = false;
         self.pointer_target = None;
+        // the frame's own presses end here (a compositor grab, a move or a
+        // resize, takes the pointer and their release), and nothing of a
+        // header is under the pointer any more
+        self.frame_buttons.clear();
+        self.control_left();
         self.edge_cursor = None;
         self.update_confine();
         scroll_forgets(

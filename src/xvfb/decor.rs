@@ -739,7 +739,6 @@ pub struct Metrics {
     /// The header's bottom row (`box-shadow: inset 0 -1px
     /// headerbar-shade-color`).
     pub shade: [f64; 4],
-    pub close_hover: [f64; 4],
     /// GNOME's accent colour (M3); kept in the table for the measured look.
     #[allow(dead_code)]
     pub accent: [f64; 4],
@@ -841,9 +840,7 @@ impl Metrics {
             fg,
             edge,
             shade: rgba(0x00, 0x00, 0x06, if dark { 0.36 } else { 0.12 }),
-            // hover, pressed, close-hover and the accent are not measured on
-            // R (no pointer there yet): v_realr
-            close_hover: rgba(0xc0, 0x1c, 0x28, 1.0),
+            // (not measured on R: v_realr)
             accent: rgba(0x35, 0x84, 0xe4, 1.0),
         }
     }
@@ -934,7 +931,9 @@ pub fn button_rects(
 }
 
 /// The control under a header point, if any (`header_h`: the header's
-/// height H).
+/// height H). R's takes one pixel more on its right and below than it is
+/// drawn (GTK's point test includes the far edge, and X's points are whole
+/// pixels; measured on GNOME 50.1), so `p` is the pixel's top left corner.
 pub fn hit_button(
     m: &Metrics,
     surface_w: f64,
@@ -944,7 +943,7 @@ pub fn hit_button(
 ) -> Option<Button> {
     button_rects(m, surface_w, header_h, layout)
         .into_iter()
-        .find(|&(_, x, y, w, h)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h)
+        .find(|&(_, x, y, w, h)| p.0 >= x && p.0 <= x + w && p.1 >= y && p.1 <= y + h)
         .map(|(b, ..)| b)
 }
 
@@ -1360,8 +1359,8 @@ impl Painter {
                 let pressed = st.pressed == Some(b);
                 // libadwaita's windowcontrols draw a 22 px circle always
                 // (`currentColor 10%` of the foreground, whose own alpha
-                // counts: 15 % on hover and 30 % when pressed); close turns
-                // red on hover (not measured on R: v_realr)
+                // counts: 15 % on hover and 30 % when pressed), close as the
+                // others (measured on R, header_buttons.py)
                 let share = if pressed {
                     0.30
                 } else if hovered {
@@ -1369,24 +1368,15 @@ impl Painter {
                 } else {
                     CIRCLE_ALPHA
                 };
-                let color = if b == Button::Close && (hovered || pressed) {
-                    m.close_hover
-                } else {
-                    [fg[0], fg[1], fg[2], fg[3] * share]
-                };
+                let color = [fg[0], fg[1], fg[2], fg[3] * share];
                 (self.set_source_rgba)(cr, color[0], color[1], color[2], color[3]);
                 let (cx, cy) = (bx + bw / 2.0, by + bh / 2.0);
                 (self.new_sub_path)(cr);
                 (self.arc)(cr, cx, cy, m.button / 2.0, 0.0, 2.0 * std::f64::consts::PI);
                 (self.fill)(cr);
-                let glyph = if b == Button::Close && (hovered || pressed) {
-                    [1.0, 1.0, 1.0, 1.0]
-                } else {
-                    fg
-                };
                 // the 16 px icon box at the control's origin + 7
                 let inset = (m.control - m.icon) / 2.0;
-                self.glyph(cr, b, (bx + inset, by + inset), st.maximized, glyph);
+                self.glyph(cr, b, (bx + inset, by + inset), st.maximized, fg);
             }
 
             // Title: GtkHeaderBar centres it in the *window* when it fits
@@ -2627,15 +2617,15 @@ mod tests {
         let rects = button_rects(&m, 640.0, 37, &left.shown(&free));
         assert_eq!(at(&rects, Button::Close), Some((3.0, 3.0, 30.0, 30.0)));
         assert_eq!(at(&rects, Button::Minimize), Some((36.0, 3.0, 30.0, 30.0)));
-        // the hit test is the same rectangles: the first and last row and
-        // column of a control
-        for p in [(607.0, 3.0), (636.9, 32.9)] {
+        // the hit test: the first row and column of a control and, one past
+        // its last ones, R's far edges (measured: 31 px each way)
+        for p in [(607.0, 3.0), (637.0, 33.0)] {
             assert_eq!(
                 hit_button(&m, 640.0, 37, &shown(&free), p),
                 Some(Button::Close)
             );
         }
-        for p in [(606.9, 10.0), (637.0, 10.0), (620.0, 2.9), (620.0, 33.0)] {
+        for p in [(606.0, 10.0), (638.0, 10.0), (620.0, 2.0), (620.0, 34.0)] {
             assert_eq!(hit_button(&m, 640.0, 37, &shown(&free), p), None, "{p:?}");
         }
         // the title is centred in the header when it fits, else moved aside
@@ -3508,6 +3498,50 @@ mod tests {
                             assert_eq!(dark(x, y), want, "{case}: {b:?} px ({x}, {y})");
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// The circle of a control under the pointer and of a pressed one, as
+    /// measured on GNOME 50.1's own X11 frame (header_buttons.py), Close like
+    /// the other two.
+    #[test]
+    fn every_control_is_lit_and_pressed_in_the_same_grey() {
+        type Rgb = (u8, u8, u8);
+        let table: [(bool, bool, Rgb, Rgb); 3] = [
+            (false, false, (225, 225, 225), (194, 194, 195)),
+            (true, false, (222, 222, 222), (193, 193, 193)),
+            (true, true, (86, 86, 86), (114, 114, 114)),
+        ];
+        for (yaru, dark, lit, held) in table {
+            let Ok(mut p) = Painter::load(yaru, dark) else {
+                return; // no cairo/pango on this machine; the VM covers it
+            };
+            let m = Metrics::theme(yaru, dark);
+            let layout = Layout::parse(":minimize,maximize,close");
+            for b in [Button::Minimize, Button::Maximize, Button::Close] {
+                for (hover, pressed, want) in [(Some(b), None, lit), (None, Some(b), held)] {
+                    let st = HeaderState {
+                        yaru,
+                        dark,
+                        layout: layout.clone(),
+                        hover,
+                        pressed,
+                        ..HeaderState::default()
+                    };
+                    let (px, stride) = paint_header(&mut p, 1, 640, &st);
+                    let &(_, x, y, w, h) = button_rects(&m, 640.0, HEADER_HEIGHT, &layout)
+                        .iter()
+                        .find(|r| r.0 == b)
+                        .unwrap();
+                    // 8 px below the centre: in the circle, clear of the glyph
+                    let at = ((x + w / 2.0) as usize, (y + h / 2.0) as usize + 8);
+                    assert_eq!(
+                        rgb(&px, stride, at.0, at.1),
+                        want,
+                        "{b:?} yaru {yaru} dark {dark} hover {hover:?} pressed {pressed:?}"
+                    );
                 }
             }
         }
