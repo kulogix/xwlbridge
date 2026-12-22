@@ -126,6 +126,7 @@ On GNOME 49 and 50, log out and in once after the upgrade. The window extension 
 - `-showwindows`: GNOME Shell no longer logs `Client provided invalid window geometry for xdg_surface#N (...). Working around.` for every window with the bridge's title bar, and closing a shown X window no longer logs an X error (`DamageBadDamage`, with `-verbose`).
 - `install.sh --port realvnc` (also chosen by itself when RealVNC's own settings set `RfbPort`) no longer stops halfway when that port is held by another user's process, such as RealVNC's system service `vncserver-x11-serviced` on 5900. It ended with exit status 1 and no message before it wrote the install manifest, so `uninstall.sh` could not remove the programs and units. It now warns that the port is in use, names the holder, and finishes the install.
 - `xwlbridge-ctl run` and `doctor` describe a RealVNC control-socket listener whose process this user cannot inspect as such also when they run in a directory that holds a file with a one-letter name; they printed `pid <name>`.
+- `xwlbridge-ctl config unset decorations` works. It ended with "'' is not on or off" and left the setting as it was.
 - `xwlbridge-ctl config` makes a new settings file from its own installation's template before a system-wide one (an older package's).
 
 ## 0.3.0 (2026-10-25)

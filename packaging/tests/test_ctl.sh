@@ -320,6 +320,30 @@ PATH="$T/empty:$SYS" "$C" config unset rfb_port 2>/dev/null
 check "config unset -> default" test "$(PATH="$T/empty:$SYS" "$C" config get rfb_port)" = 5900
 check "config file mode 0600" test "$(stat -c %a "$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf")" = 600
 
+# ---- every setting: set to another value, unset, and it is at its default again
+declare -A OTHER=(
+  [engine]=xvfb [capture]=monitor [uidisplay]=none [server]=/opt/vncserver-x11 [rfb_port]=5905 [server_log]=10
+  [server_args]=-Encryption=AlwaysOn [log]=quiet [bridge_args]=-nodamage [xvnc]=/opt/Xvnc [xvfb]=/opt/Xvfb [backend]=wlr
+  [bridge]=/opt/xwlbridge [display]=20 [extension]=off [tray]=off [decorations]=off [desktopfiles]=off
+  [windowbuttons]=:close [hidpi]=off [sessionscripts]=all
+)
+UCONF=$XDG_CONFIG_HOME/xwlbridge/xwlbridge.conf
+defaults=$(XWLBRIDGE_CONFIG=$T/no-such-file "$C" config show 2>/dev/null | grep -v '^#')
+check "config show without a settings file lists the defaults" grep -q '^engine=auto$' <<<"$defaults"
+while IFS='=' read -r key def; do
+  if [[ ! -v OTHER[$key] ]]; then bad "setting $key: no other value to try (add one to OTHER)"; continue; fi
+  "$C" config set "$key" "${OTHER[$key]}" 2>"$T/err"; rc=$?
+  check "config set $key ${OTHER[$key]}" test "$rc $("$C" config get "$key" 2>&1)" = "0 ${OTHER[$key]}"
+  "$C" config unset "$key" 2>"$T/err"; rc=$?
+  check "config unset $key -> '$def'" test "$rc $("$C" config get "$key" 2>&1)" = "0 $def"
+  check "  ...said, and no line for it left" bash -c 'grep -qF "$1: back to the default ($2)" "$3" && ! grep -q "^$1=" "$4"' _ "$key" "$def" "$T/err" "$UCONF"
+done <<<"$defaults"
+check "every setting unset: the defaults" test "$("$C" config show 2>/dev/null | grep -v '^#')" = "$defaults"
+# the settings file that comes with the package says the same
+while IFS='=' read -r key val; do
+  check "xwlbridge.conf: $key=$val is the default" grep -qxF -- "$key=$val" <<<"$defaults"
+done < <(grep -E '^[a-z_]+=' "$HERE/../xwlbridge.conf")
+
 # ---- the bridge display alone (xwlbridge.service: --display), engine=xwayland
 conf "engine=builtin" "display=20" "server=/nonexistent/vncserver-x11" 'bridge_args=-fps 30'
 out=$(PATH="$T/empty:$SYS" "$C" --display command 2>"$T/err"); rc=$?

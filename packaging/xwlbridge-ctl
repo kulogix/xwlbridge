@@ -50,11 +50,14 @@ die() { local rc=$1; shift; say "$*"; exit "$rc"; }
 # ---------------------------------------------------------------- configuration
 
 CONFIG_KEYS=(engine capture uidisplay server rfb_port server_log server_args log bridge_args xvnc xvfb backend bridge display extension tray decorations desktopfiles windowbuttons hidpi sessionscripts)
-declare -A CFG=(
+# every setting's default (config unset, default_of); CFG starts as a copy
+declare -A CFG_DEFAULTS=(
   [engine]=auto [capture]=area [uidisplay]=auto [server]=vncserver-x11 [rfb_port]=5900
   [server_log]=30 [server_args]="" [log]=normal [bridge_args]="" [xvnc]=auto [xvfb]=auto
   [backend]=gnome [bridge]=auto [display]=auto [extension]=auto [tray]=on [decorations]=on [desktopfiles]=on [windowbuttons]="" [hidpi]=on [sessionscripts]=default
 )
+declare -A CFG=()
+for key in "${CONFIG_KEYS[@]}"; do CFG[$key]=${CFG_DEFAULTS[$key]}; done; unset key
 # the GNOME Shell extension for -showwindows' window integration (install.sh installs it; setting `extension`)
 WINDOWS_EXT=xwlbridge-windows@xwlbridge
 WINDOWS_EXT_VERSION=0.4.0   # the one that comes with this release: its version-name (see VERSION_NAME in extension.js)
@@ -763,12 +766,7 @@ ensure_config_file() {
   ( umask 077; if t=$(config_template); then cp -- "$t" "$f"; else : >"$f"; fi )
 }
 
-default_of() {
-  case $1 in
-    engine|xvnc|xvfb|uidisplay|bridge|display|extension) echo auto;; capture) echo area;; server) echo vncserver-x11;; hidpi|tray|desktopfiles) echo on;; sessionscripts) echo default;;
-    rfb_port) echo 5900;; server_log) echo 30;; log) echo normal;; backend) echo gnome;; *) echo "";;
-  esac
-}
+default_of() { printf '%s\n' "${CFG_DEFAULTS[$1]}"; }
 
 # ---------------------------------------------------------------- doctor
 
