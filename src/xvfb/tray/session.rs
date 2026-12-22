@@ -33,7 +33,7 @@ use super::clicks::Command;
 use super::item::{self, Shared};
 use super::manager::Event;
 use super::menu::Menu;
-use super::notify;
+use super::notify::Notifier;
 use crate::xvfb::tray::Look;
 
 pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -137,12 +137,15 @@ struct Bus {
     registered: Option<String>,
     commands: Sender<Command>,
     reported: bool,
+    /// Sends the balloons as notifications.
+    notifier: Arc<Notifier>,
 }
 
 impl Bus {
     fn new(conn: Connection, address: Option<String>, commands: Sender<Command>) -> Bus {
         Bus {
             conn,
+            notifier: Notifier::of(address.clone()),
             address,
             items: HashMap::new(),
             registered: None,
@@ -291,7 +294,7 @@ impl Bus {
 
     fn notify(&mut self, container: u32, title: &str, text: &str, timeout: i32) {
         let _ = container;
-        if let Err(e) = notify::send(title, title, text, timeout) {
+        if let Err(e) = self.notifier.send(title, title, text, timeout) {
             crate::vlog!("-showwindows: tray: no notification ({e}): {title}: {text}");
         }
     }
