@@ -3100,20 +3100,19 @@ mod backend_tests {
     }
 
     /// The extension still owning its name (with `session-mode`) 500 ms
-    /// after `Closed` is the user's Stop at once.
+    /// after `Closed` is the user's Stop at once, not when the 3 s poll ends.
+    /// (That poll's time is the limit: a loaded host took over 600 ms.)
     #[test]
-    fn a_declared_stop_with_the_extension_alive_is_stopped_within_600_ms() {
+    fn a_declared_stop_with_the_extension_alive_is_stopped_before_the_3_s_poll() {
         let Some(bus) = bus() else { return };
         let _shell = fake_extension(&bus);
         let mut b = backend(&bus, &[]);
         b.closed_by_shell();
-        let t0 = Instant::now();
         let took = classify(&mut b);
-        assert!(took < ms(600), "not stopped within 600 ms: {took:?}");
+        assert!(took < CLOSE_CLASSIFY, "not stopped at once: {took:?}");
         assert!(b.closed_pending.is_none());
         assert!(b.stopped_by_user);
         assert!(b.placeholder == Some(Kind::Stopped));
-        assert!(t0.elapsed() < ms(600));
         assert!(
             b.timer_stopped_at.is_none(),
             "taken by the timer, not the fact"

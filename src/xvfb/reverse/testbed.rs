@@ -24153,8 +24153,9 @@ pub(super) mod tests {
         assert!(bed.state.dnd.holds_buttons());
         assert_ne!(x_buttons(&bed) & 0x100, 0, "button 1 is down in X");
         bed.client.unmap_window(w).unwrap();
-        bed.client.flush().unwrap();
-        // wait for the X server to read it, still without a Wayland dispatch
+        // wait for the X server to do it (a flush does not: the server may answer the bridge first), and for the
+        // bridge to have its events, still without a Wayland dispatch
+        bed.client.sync().unwrap();
         bed.state.x.sync().unwrap();
         // one X pass only: no Wayland dispatch, no after_dispatch
         while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
@@ -27772,8 +27773,10 @@ pub(super) mod tests {
             events: libc::POLLIN,
             revents: 0,
         };
+        // (a hang's limit, not the disk's: an entry is two files with an fsync and a rename each, and one of those took
+        // over 5 s on a loaded host)
         assert_eq!(
-            unsafe { libc::poll(&mut p, 1, 5000) },
+            unsafe { libc::poll(&mut p, 1, 120_000) },
             1,
             "the writer's wake"
         );

@@ -1290,6 +1290,21 @@ mod tests {
         }
     }
 
+    /// Whether the pipe whose write end is `fd` has no reader any more,
+    /// within 30 s: as in [`hung_up`], a test thread that has just forked
+    /// holds a copy of the read end until its child execs, so the engine's
+    /// close is not the last one for a moment.
+    fn unread(fd: RawFd) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while poll_revents(fd, libc::POLLOUT) & libc::POLLERR == 0 {
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     #[test]
     fn a_destroyed_requestor_stops_an_incr_write() {
         let Some(xvfb) = TestXvfb::start() else {
@@ -1388,10 +1403,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         }
         assert!(engine.fds().is_empty());
-        assert!(
-            poll_revents(raw_write, libc::POLLOUT) & libc::POLLERR != 0,
-            "the engine did not close its fd"
-        );
+        assert!(unread(raw_write), "the engine did not close its fd");
         drop(write_end);
     }
 

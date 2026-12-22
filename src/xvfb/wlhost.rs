@@ -429,6 +429,9 @@ struct Ctl {
     stats: Stats,
     /// The wl_seat global's registry name, once `CreateSeat` made it.
     seat_name: Mutex<Option<u32>>,
+    /// Tests: the compositor's thread (0: not running yet).
+    #[cfg(test)]
+    tid: std::sync::atomic::AtomicI32,
 }
 
 impl Ctl {
@@ -536,6 +539,12 @@ impl Seat {
     #[cfg(test)]
     pub fn stall(&self, d: Duration) {
         self.send(InputCmd::Stall(d));
+    }
+
+    /// Tests only: the id of the compositor's thread.
+    #[cfg(test)]
+    pub fn thread_id(&self) -> i32 {
+        self.ctl.tid.load(Ordering::Acquire)
     }
 
     /// Waits (2 s at most) until the compositor has handled every command
@@ -718,6 +727,8 @@ impl Host {
             wake: unsafe { OwnedFd::from_raw_fd(raw) },
             stats: Stats::default(),
             seat_name: Mutex::new(None),
+            #[cfg(test)]
+            tid: Default::default(),
         });
         let mut backend: Backend<State> =
             Backend::new().map_err(|e| io::Error::other(format!("wayland server: {e:?}")))?;
@@ -748,6 +759,11 @@ impl Host {
         let thread = std::thread::Builder::new()
             .name("xwayland-host".into())
             .spawn(move || {
+                #[cfg(test)]
+                // SAFETY: no arguments, only this thread's id
+                thread_ctl
+                    .tid
+                    .store(unsafe { libc::gettid() }, Ordering::Release);
                 if let Err(e) = run(&mut backend, &mut state, &thread_ctl) {
                     crate::warning!("xwayland: compositor stopped: {e}");
                 }

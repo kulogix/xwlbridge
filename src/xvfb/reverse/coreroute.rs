@@ -1333,37 +1333,55 @@ mod tests {
             // request's grab AlreadyGrabbed
             let a = t.bed.connect();
             let root = t.bed.root;
+            // (after each batch the client waits for two probes more: with nothing to wait for, all its grabs were
+            // over after 2 probes on a host that gave the probing thread no CPU; and with no end to them the
+            // route would never have read the last of their focus events)
+            use std::sync::atomic::{AtomicU32, Ordering};
+            const BATCHES: u32 = 100;
+            let probes = std::sync::Arc::new(AtomicU32::new(0));
+            let made = probes.clone();
             let flood = std::thread::spawn(move || {
-                let mut cookies = Vec::new();
-                for _ in 0..3000 {
-                    cookies.push(
-                        a.grab_keyboard(
-                            false,
-                            root,
-                            x11rb::CURRENT_TIME,
-                            GrabMode::ASYNC,
-                            GrabMode::ASYNC,
-                        )
-                        .unwrap(),
-                    );
-                    a.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+                let mut failed = 0;
+                for _ in 0..BATCHES {
+                    let before = made.load(Ordering::Acquire);
+                    let cookies: Vec<_> = (0..30)
+                        .map(|_| {
+                            let c = a
+                                .grab_keyboard(
+                                    false,
+                                    root,
+                                    x11rb::CURRENT_TIME,
+                                    GrabMode::ASYNC,
+                                    GrabMode::ASYNC,
+                                )
+                                .unwrap();
+                            a.ungrab_keyboard(x11rb::CURRENT_TIME).unwrap();
+                            c
+                        })
+                        .collect();
+                    a.flush().unwrap();
+                    while made.load(Ordering::Acquire) < before + 2 {
+                        std::thread::yield_now();
+                    }
+                    failed += cookies
+                        .into_iter()
+                        .map(|c| c.reply().unwrap().status)
+                        .filter(|s| *s != GrabStatus::SUCCESS)
+                        .count();
                 }
-                cookies
-                    .into_iter()
-                    .map(|c| c.reply().unwrap().status)
-                    .filter(|s| *s != GrabStatus::SUCCESS)
-                    .count()
+                failed
             });
-            let mut probes = 0;
-            while !flood.is_finished() && probes < 2000 {
+            while !flood.is_finished() {
                 t.bed.state.core_route.probe();
-                probes += 1;
+                probes.fetch_add(1, Ordering::AcqRel);
             }
             let failed = flood.join().unwrap();
-            assert!(probes >= 10, "only {probes} probes ran beside the client");
+            let probes = probes.load(Ordering::Acquire);
             assert_eq!(
-                failed, 0,
-                "{failed} of the client's 3000 grabs met one of {probes} probes"
+                failed,
+                0,
+                "{failed} of the client's {} grabs met one of {probes} probes",
+                30 * BATCHES
             );
         }
 

@@ -739,6 +739,10 @@ mod tests {
         }
     }
 
+    /// How long a wake that must come is waited for (ms): a hang's limit, not
+    /// the disk's, whose fsync or rename can take over 5 s on a loaded host.
+    const WAKE: i32 = 120_000;
+
     /// Waits up to `ms` for `fd` to be readable, as the reverse loop's poll does.
     fn readable(fd: RawFd, ms: i32) -> bool {
         let mut p = libc::pollfd {
@@ -766,7 +770,7 @@ mod tests {
         assert!(writer.take_done().is_empty());
         assert!(!readable(writer.fd(), 50), "no wake before the write");
         writer.release();
-        assert!(readable(writer.fd(), 5000), "the write's wake");
+        assert!(readable(writer.fd(), WAKE), "the write's wake");
         assert!(path.exists(), "the file is on disk when the wake comes");
         assert!(
             writer.busy_with("Answer"),
@@ -930,7 +934,7 @@ mod tests {
         );
         writer.release();
         assert!(
-            readable(writer.fd(), 5000),
+            readable(writer.fd(), WAKE),
             "{app_id:?}'s answer wakes the loop's poll, as any write's does"
         );
         let start = Instant::now();

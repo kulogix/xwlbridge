@@ -351,6 +351,10 @@ pub(super) struct SeatRoute {
     /// pointer's position and the step's sending, under the grab.
     #[cfg(test)]
     pub(super) before_look: Option<Box<dyn FnMut() + Send>>,
+    /// Tests: [`LOOK_WAIT`], or longer for a test whose Xwayland must have
+    /// read the step before the grab is let go however slow the host is.
+    #[cfg(test)]
+    pub(super) look_wait: Duration,
     /// Tests: how long each mouse-look step held its server grab.
     #[cfg(test)]
     pub(super) look_holds: std::cell::RefCell<Vec<Duration>>,
@@ -371,6 +375,8 @@ impl SeatRoute {
             round_trips: Cell::new(0),
             #[cfg(test)]
             before_look: None,
+            #[cfg(test)]
+            look_wait: LOOK_WAIT,
             #[cfg(test)]
             look_holds: std::cell::RefCell::new(Vec::new()),
         }
@@ -699,7 +705,11 @@ impl State {
         self.seat_forget_motion();
         self.seat_send(|f, out| f.look(out, Some((t, to.0, to.1)), utime, d, du));
         let read = self.seat_route.as_ref().is_some_and(|r| {
-            let read = r.seat.barrier(LOOK_WAIT);
+            #[cfg(not(test))]
+            let wait = LOOK_WAIT;
+            #[cfg(test)]
+            let wait = r.look_wait;
+            let read = r.seat.barrier(wait);
             r.seat_dirty.set(!read);
             read
         });
@@ -1086,6 +1096,7 @@ mod bed_tests {
     use x11rb::wrapper::ConnectionExt as _;
 
     use super::super::testbed::Bed;
+    use super::LOOK_WAIT;
 
     macro_rules! xwayland_bed {
         () => {
@@ -1894,6 +1905,58 @@ mod bed_tests {
         r.seat.forget_motion();
     }
 
+    /// The time so far that the threads a latency sample goes through (this
+    /// one, wlhost's and Xwayland's) were ready to run and had no CPU (ns,
+    /// the kernel's schedstat; 0 where it has none).
+    fn cpu_waits(bed: &Bed) -> u64 {
+        let wlhost = bed.state.seat_route.as_ref().unwrap().seat().thread_id();
+        [
+            "/proc/thread-self/schedstat".to_owned(),
+            format!("/proc/self/task/{wlhost}/schedstat"),
+            format!("/proc/{}/schedstat", bed.engine_pid()),
+        ]
+        .iter()
+        .filter_map(|p| {
+            std::fs::read_to_string(p)
+                .ok()?
+                .split(' ')
+                .nth(1)?
+                .parse::<u64>()
+                .ok()
+        })
+        .sum()
+    }
+
+    /// A latency sample during which those threads waited for a CPU for this
+    /// long (ns) measured the host's other processes, and is taken again.
+    const CPU_WAIT: u64 = 100_000;
+
+    /// Takes the sample `one(bed, i)` (its number `i`; milliseconds) until
+    /// each route has `n` that waited for no CPU ([`CPU_WAIT`]), the routes
+    /// taking turns two by two: XTest's and the seat's.
+    fn sample(bed: &mut Bed, n: usize, mut one: impl FnMut(&mut Bed, u32) -> f64) -> [Vec<f64>; 2] {
+        let hung = Instant::now() + Duration::from_secs(300);
+        let mut ms = [Vec::new(), Vec::new()];
+        let mut i = 0u32;
+        while ms.iter().any(|v| v.len() < n) {
+            assert!(
+                Instant::now() < hung,
+                "no {n} samples without a wait for a CPU in 300 s: {} and {} of {i}",
+                ms[0].len(),
+                ms[1].len()
+            );
+            let seat = (i / 2) % 2 == 1;
+            set_route(bed, seat);
+            let before = cpu_waits(bed);
+            let took = one(bed, i);
+            if cpu_waits(bed) - before < CPU_WAIT && ms[usize::from(seat)].len() < n {
+                ms[usize::from(seat)].push(took);
+            }
+            i += 1;
+        }
+        ms
+    }
+
     /// How a latency test samples: the two routes take turns, two samples
     /// each (so that both see a burst of load on the host alike), and an
     /// attempt whose seat p95 is over XTest's plus 1 ms is measured again,
@@ -1908,7 +1971,10 @@ mod bed_tests {
     /// and 200 wheel notches each (the seat's scroll is its smooth-scroll
     /// motion, XTest's the wheel click), the routes taking turns
     /// ([`ATTEMPTS`]), the seat's p95 within 1 ms of XTest's. (The desktop's
-    /// part, GNOME to the bridge, is the same for both.)
+    /// part, GNOME to the bridge, is the same for both.) The seat's way has
+    /// one thread more to wake (wlhost's), so on a loaded host more of its
+    /// samples wait for a CPU: those say nothing of the route and are taken
+    /// again ([`sample`]).
     #[test]
     fn the_seats_motion_latency_is_within_a_millisecond_of_xtests() {
         let mut bed = xwayland_bed!();
@@ -1919,33 +1985,28 @@ mod bed_tests {
         let mut serial = 100u32;
         let mut pass = false;
         for attempt in 1..=ATTEMPTS {
-            let mut ms = [Vec::new(), Vec::new()];
-            for i in 0..600u32 {
-                let seat = (i / 2) % 2 == 1;
-                set_route(&mut bed, seat);
+            let ms = sample(&mut bed, 300, |bed, i| {
                 // to and fro, so that every motion moves the pointer
                 let x = 20.0 + f64::from(i % 200);
                 serial += 1;
                 let t0 = Instant::now();
-                motion(&mut bed, serial, (x, 20.0), (1.0, 0.0));
+                motion(bed, serial, (x, 20.0), (1.0, 0.0));
                 bed.state.x.flush().unwrap();
                 assert!(motion_arrives(&bed.client, 50.0 + x), "motion {i} arrived");
-                ms[usize::from(seat)].push(t0.elapsed().as_secs_f64() * 1000.0);
-            }
-            let mut wheel = [Vec::new(), Vec::new()];
-            for i in 0..400u32 {
-                let seat = (i / 2) % 2 == 1;
-                set_route(&mut bed, seat);
+                t0.elapsed().as_secs_f64() * 1000.0
+            });
+            let wheel = sample(&mut bed, 200, |bed, i| {
                 serial += 1;
                 let t0 = Instant::now();
-                notch(&mut bed, serial);
+                notch(bed, serial);
                 bed.state.x.flush().unwrap();
                 assert!(scroll_arrives(&bed.client), "notch {i} arrived");
-                wheel[usize::from(seat)].push(t0.elapsed().as_secs_f64() * 1000.0);
+                let took = t0.elapsed().as_secs_f64() * 1000.0;
                 // the rest of it (the seat's emulated click)
                 std::thread::sleep(Duration::from_millis(1));
                 let _ = events_until(&bed.client, |_| true);
-            }
+                took
+            });
             let [(x50, x95), (s50, s95)] = ms.map(p50_p95);
             let [(xw50, xw95), (sw50, sw95)] = wheel.map(p50_p95);
             println!(
@@ -2489,11 +2550,19 @@ mod bed_tests {
     /// Xwayland applies the warp emulator's relative event to whatever
     /// position the pointer has. The warp is sent (from another connection)
     /// between the step's query and its sending ([`SeatRoute::before_look`]),
-    /// and the wlhost thread writes the step 5 ms later: without the grab the
+    /// and the wlhost thread writes the step 60 ms later: without the grab the
     /// X server does the warp first, and the step then moves the pointer to
-    /// the old position plus the step, the warp lost.
+    /// the old position plus the step, the warp lost. The grab is given up
+    /// after [`LOOK_WAIT`], and the warp is then lost by design: a loaded host
+    /// kept Xwayland from reading the step for longer, so here the grab waits
+    /// as long as it takes (the next test has the bound).
     #[test]
     fn a_clients_warp_during_a_mouse_look_step_is_not_undone() {
+        // (this test sets a longer bound: without this line no test would see the shipped one shrink)
+        assert!(
+            LOOK_WAIT >= Duration::from_millis(20),
+            "the shipped bound: {LOOK_WAIT:?}"
+        );
         let mut bed = xwayland_bed!();
         let (w, _c, _core) = shown(&mut bed);
         enter(&mut bed, w, (100.0, 80.0));
@@ -2525,7 +2594,9 @@ mod bed_tests {
             .unwrap();
             c.flush().unwrap();
         }));
-        stall(&bed, 5);
+        bed.state.seat_route.as_mut().unwrap().look_wait = Duration::from_secs(60);
+        // (longer than the bound: only the wait above keeps the grab)
+        stall(&bed, 60);
         bed.state.relative_motion_by(5.0, 3.0);
         bed.state.seat_route.as_mut().unwrap().before_look = None;
         warper.sync().unwrap();
@@ -2534,6 +2605,38 @@ mod bed_tests {
             centre,
             "the client's warp, after the step from {before:?}"
         );
+    }
+
+    /// The step's grab is bounded: with the wlhost thread stalled for far
+    /// longer than [`LOOK_WAIT`] as the step is sent, the X server is let go
+    /// before the step is read.
+    #[test]
+    fn a_mouse_look_step_that_is_not_read_lets_the_x_server_go() {
+        let mut bed = xwayland_bed!();
+        let (w, _c, _core) = shown(&mut bed);
+        enter(&mut bed, w, (100.0, 80.0));
+        locked(&mut bed, w);
+        // (the bridge's own barrier, in `x_pointer`, gives up after BARRIER_WAIT)
+        seat_read(&bed);
+        let start = x_pointer(&mut bed);
+        assert!(!bed.state.seat_route.as_ref().unwrap().look_failed.get());
+        // (the stall is after the seat's barrier: from the hook, as the step is sent)
+        let seat = bed.state.seat_route.as_ref().unwrap().seat().clone();
+        bed.state.seat_route.as_mut().unwrap().before_look = Some(Box::new(move || {
+            seat.stall(Duration::from_secs(2));
+        }));
+        bed.state.relative_motion_by(5.0, 3.0);
+        bed.state.seat_route.as_mut().unwrap().before_look = None;
+        assert!(
+            bed.state.seat_route.as_ref().unwrap().look_failed.get(),
+            "the step was not confirmed read"
+        );
+        // the step is done once it is read
+        let hung = Instant::now() + Duration::from_secs(60);
+        while x_pointer(&mut bed) != (start.0 + 5, start.1 + 3) {
+            assert!(Instant::now() < hung, "the step was never done");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// G7b item 1, the step's barrier: a step reads the X pointer's
