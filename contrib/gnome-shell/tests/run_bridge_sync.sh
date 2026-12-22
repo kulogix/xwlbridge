@@ -46,6 +46,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_bridge_sync.sh /path/to/xwlbridge [sync|sync-nodecorations|off|nofit|state|primary]}; MODE=${2:-sync}
 case $MODE in sync|off|nofit|state|primary) DECOR=() ;; sync-nodecorations) DECOR=(-nodecorations) ;;
   *) echo "run_bridge_sync.sh: unknown mode $MODE" >&2; exit 2 ;; esac
@@ -187,9 +188,7 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 # both at startup, the probe first: two quick EnableExtension calls race on this key, and disabling an
 # extension disables the ones enabled after it too
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
-# (a stale lock as well: one left the shell's Xwayland on :20, the bridge's display)
-rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+x_listening >"$OUT/x11.before"
 # shellcheck disable=SC2086 # MONITORS is a word list
 gnome-shell --headless --wayland $MONITORS >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
@@ -197,7 +196,7 @@ export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 # GNOME's own Xwayland (R) appears after the shell starts; state compares configure_bounds with it
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
@@ -221,7 +220,7 @@ fi
 # shellcheck disable=SC2086 # BRIDGE_ARGS is a word list
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows "${DECOR[@]}" -nowrap $BRIDGE_ARGS \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
 # nofit: the second monitor is plugged in; Xvfb's screen cannot grow to the new layout
 [ "$MODE" = nofit ] && { env -u WAYLAND_DISPLAY python3 "$HERE/monitors.py" 2 >>"$OUT/run_monitors.log" 2>&1; sleep 2; }
 export DISPLAY=:20

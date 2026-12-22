@@ -13,6 +13,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_inhibit_grant.sh /path/to/xwlbridge}
 for t in gnome-shell Xvnc python3 gsettings; do
   command -v $t >/dev/null || { echo "run_inhibit_grant.sh: $t is not installed here" >&2; exit 2; }
@@ -34,14 +35,13 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR LANG LC_ALL
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['xwlbridge-windows@xwlbridge']"
-rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+x_listening >"$OUT/x11.before"
 MUTTER_DEBUG=wayland gnome-shell --headless --wayland --unsafe-mode --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
@@ -56,7 +56,7 @@ for i in $(seq 100); do [ -e "$OUT/inject.ready" ] && break; sleep 0.1; done
 echo "key 42" >&7; echo "mark $OUT/inject.key" >&7
 for i in $(seq 100); do [ -e "$OUT/inject.key" ] && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine xvnc -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+for i in $(seq 150); do x_up 20 && break; sleep 0.1; done
 for i in $(seq 100); do grep -q "mutter's rules for X keyboard grabs" "$OUT/bridge.log" && break; sleep 0.1; done
 for i in $(seq 100); do grep -q "features .*shortcuts-inhibit" "$OUT/bridge.log" && break; sleep 0.1; done
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine xvnc; R=${RX:-none}"

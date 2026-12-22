@@ -88,6 +88,7 @@
 # background behind a window of B in the v_frozenmap cases. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_frame_sync.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 TARGETS=${TARGETS:-R B}; VMODE=${VMODE:-1280x720}; SCALE=${SCALE:-1}; TRACE=${TRACE:-1}; ANIM=${ANIM:-0}
 case $SCALE in ''|*[!0-9.]*|0|0.|.) echo "run_frame_sync.sh: SCALE must be a positive number, not $SCALE" >&2; exit 2 ;; esac
@@ -297,9 +298,8 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
-# GNOME's own Xwayland (R) is the X display that appears with the shell; stale sockets would hide it
-rm -f /tmp/.X11-unix/X* 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+# GNOME's own Xwayland (R) is the X display that appears with the shell
+x_listening >"$OUT/x11.before"
 # the desktop: a mutter virtual monitor of mode VMODE (its refresh rate is the virtual monitor's: 60 Hz unless @HZ)
 gnome-shell --headless --wayland --virtual-monitor "$VMODE" >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
@@ -310,7 +310,7 @@ export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 dbus-update-activation-environment WAYLAND_DISPLAY XDG_SESSION_TYPE
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
-for i in $(seq 50); do RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+for i in $(seq 50); do RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && break; sleep 0.1; done
 [ -n "$RX" ] && RX=:$RX
 RA=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
@@ -361,7 +361,7 @@ if [ $rc -ne 0 ] && { [ $rc -eq 3 ] || [ "$SCALE" != 1 ]; }; then
 fi
 if [[ " $TARGETS " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-  for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+  for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
 fi
 for i in $(seq 100); do [ -s "$OUT/desk.json" ] && break; sleep 0.1; done; sleep 1
 if [ -n "${KBD:-}" ]; then

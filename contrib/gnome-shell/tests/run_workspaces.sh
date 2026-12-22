@@ -16,6 +16,7 @@
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_workspaces.sh /path/to/xwlbridge}
 for t in gnome-shell Xvnc python3 xprop xdotool gsettings; do
   command -v $t >/dev/null || { echo "run_workspaces.sh: $t is not installed here" >&2; exit 2; }
@@ -73,8 +74,7 @@ gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['wsprobe@test', 'xwlbridge-windows@xwlbridge']"
 gsettings set org.gnome.mutter dynamic-workspaces true
 gsettings set org.gnome.desktop.wm.preferences workspace-names "[]"
-rm -f /tmp/.X11-unix/X* 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+x_listening >"$OUT/x11.before"
 gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
@@ -82,7 +82,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
@@ -92,7 +92,7 @@ BD=20
 while [ -e "/tmp/.X11-unix/X$BD" ]; do BD=$((BD+1)); done
 BD=:$BD
 "$BRIDGE" -verbose -engine xvnc -display "${BD#:}" -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S "/tmp/.X11-unix/X${BD#:}" ] && break; sleep 0.1; done; sleep 2
+for i in $(seq 150); do x_up "${BD#:}" && break; sleep 0.1; done; sleep 2
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); reference X display: ${RX:-none}"
 if [ -z "$RX" ]; then echo "run_workspaces.sh: GNOME's own Xwayland did not appear" >&2; exit 2; fi
 DISPLAY=$RX XAUTHORITY=$RXAUTH xlogo -geometry 200x100 >"$OUT/xlogo.r.log" 2>&1 & PIDS="$PIDS $!"

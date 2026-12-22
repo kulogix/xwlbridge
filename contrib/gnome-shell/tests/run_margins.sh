@@ -32,6 +32,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_margins.sh /path/to/xwlbridge [xvnc|xvfb] [--full]}; ENGINE=${2:-xvnc}
 FULL=0; [ "${3:-}" = --full ] && FULL=1
 SECTIONS=${SECTIONS:-probes gtk tile zones}; SECTIONS=${SECTIONS//,/ }
@@ -134,11 +135,6 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
-# stale X sockets (a server that is gone) would make GNOME's Xwayland or the bridge pick another display
-for s in /tmp/.X11-unix/X*; do
-  [ -e "$s" ] || continue; n=${s##*/X}; pid=$(cat "/tmp/.X$n-lock" 2>/dev/null | tr -d ' ')
-  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then rm -f "$s" "/tmp/.X$n-lock"; fi
-done
 gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & SP=$!; PIDS="$PIDS $SP"
 for i in $(seq 300); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
@@ -164,8 +160,8 @@ done
 echo "GNOME's Xwayland (R) is $RDISPLAY (auth $RXAUTH)"
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 200); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
-[ -S /tmp/.X11-unix/X20 ] || { echo "run_margins.sh: the bridge's display :20 did not start" >&2; tail -20 "$OUT/bridge.log" >&2; exit 2; }
+for i in $(seq 200); do x_up 20 && break; sleep 0.1; done; sleep 2
+x_up 20 || { echo "run_margins.sh: the bridge's display :20 did not start" >&2; tail -20 "$OUT/bridge.log" >&2; exit 2; }
 export RDISPLAY RXAUTH BDISPLAY=:20
 PASS=0 FAIL=0
 for s in $SECTIONS; do

@@ -29,6 +29,7 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_grabs.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;;
   *) echo "run_grabs.sh: ENGINE is xvnc, xvfb or xwayland" >&2; exit 2 ;; esac
@@ -52,22 +53,20 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['xwlbridge-windows@xwlbridge']"
-# stale sockets and their lock files (a stale :20 lock makes the shell's Xwayland take :20)
-rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+x_listening >"$OUT/x11.before"
 gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R=${RX:-none}"
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 input() { env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" "$@" >/dev/null 2>>"$OUT/ct.err"; }

@@ -19,6 +19,7 @@
 # came in one dispatch.  SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_dnd_actions.sh /path/to/xwlbridge [xvfb|xvnc|xwayland]}; ENGINE=${2:-xvfb}
 case $ENGINE in xvfb) ENGBIN=Xvfb ;; xvnc) ENGBIN=Xvnc ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_dnd_actions.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 [ -x "$BRIDGE" ] || { echo "run_dnd_actions.sh: $BRIDGE is not an executable (build it first)" >&2; exit 2; }
@@ -75,17 +76,14 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
-rm -f /tmp/.X11-unix/X* 2>/dev/null
-# a killed run leaves X server lock files behind; Xvfb then refuses to start
-rm -f /tmp/.X*-lock 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+x_listening >"$OUT/x11.before"
 gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
-# GNOME's own Xwayland (R).  The shell is NOT started with --no-x11, and stale sockets were removed above.
+# GNOME's own Xwayland (R).  The shell is NOT started with --no-x11.
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
@@ -93,7 +91,7 @@ RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
 # the suite's one input session; commands go to fd 7, marks come back in input.out
 mkfifo "$OUT/input.fifo"
 python3 "$HERE/ct_input.py" --serve <"$OUT/input.fifo" >"$OUT/input.out" 2>"$OUT/ct_input.log" & PIDS="$PIDS $!"

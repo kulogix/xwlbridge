@@ -28,6 +28,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_render_copy.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;;
   *) echo "run_render_copy.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
@@ -115,9 +116,8 @@ gsettings set org.gnome.desktop.background color-shading-type 'solid'
 # no notification banners over the windows being shot (the headless session's "Screen Lock disabled" sat on top
 # of the maximised windows)
 gsettings set org.gnome.desktop.notifications show-banners false
-# R is found as the X socket the shell adds (as run_titles.sh): stale sockets first go
-rm -f /tmp/.X11-unix/X* 2>/dev/null
-ls /tmp/.X11-unix 2>/dev/null | sort >"$OUT/x11.before"
+# R is found as the X socket the shell adds (as run_titles.sh)
+x_listening >"$OUT/x11.before"
 MONITORS=${MONITORS:---virtual-monitor 2560x1440}
 # shellcheck disable=SC2086 # MONITORS is a word list
 gnome-shell --headless --wayland $MONITORS >"$OUT/shell.log" 2>&1 & SHELL_PID=$!; PIDS="$PIDS $SHELL_PID"
@@ -125,7 +125,7 @@ for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1;
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 RX=""
 for i in $(seq 100); do
-  RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/dev/null | sort) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
+  RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
   [ -n "$RX" ] && { RX=:$RX; break; }
   sleep 0.1
 done
@@ -185,12 +185,12 @@ start_bridge() { # $1: extra env assignments, $2: log tag
   # shellcheck disable=SC2086
   env $1 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
     >"$OUT/bridge.$2.log" 2>&1 & BRIDGE_PID=$!; PIDS="$PIDS $BRIDGE_PID"; BRIDGE_LOG=$OUT/bridge.$2.log
-  for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+  for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
   grep -m1 -- '-showwindows: frame copy path' "$BRIDGE_LOG" | sed 's/^/  bridge: /'
 }
 stop_bridge() {
-  pkill -f "xwlbridge.*-display 20" 2>/dev/null
-  for i in $(seq 50); do [ ! -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+  [ -n "${BRIDGE_PID:-}" ] && kill "$BRIDGE_PID" 2>/dev/null
+  for i in $(seq 50); do ! x_up 20 && break; sleep 0.1; done
 }
 # probe SIDE TITLE X Y W H ARGS...: copy_probe.py on B's engine display (:20) or on R's; it waits for its go file
 # before the damage frames. Sets PROBE_PID, PROBE_OUT, PROBE_STOP, PROBE_GO.

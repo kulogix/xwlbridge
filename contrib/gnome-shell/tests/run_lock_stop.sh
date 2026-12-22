@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_lock_stop.sh /path/to/xwlbridge}; N=${CYCLES:-10}
 for t in gnome-shell Xvfb xwd gdbus python3 pipewire; do
   command -v $t >/dev/null || { echo "run_lock_stop.sh: $t is not installed here" >&2; exit 2; }
@@ -27,8 +28,6 @@ fi
 export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"
 OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; unset WAYLAND_DISPLAY DISPLAY
 PIDS=""; trap 'kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
-# a scratch session: Xwayland and Xvfb must not collide with sockets left by another run
-rm -f /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null
 EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 DBUS_SYSTEM_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address | head -1); export DBUS_SYSTEM_BUS_ADDRESS
@@ -70,8 +69,8 @@ pipewire >"$OUT/pipewire.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine xvfb -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
-[ -S /tmp/.X11-unix/X20 ] || { echo "run_lock_stop.sh: the bridge's Xvfb did not start" >&2; exit 2; }
+for i in $(seq 150); do x_up 20 && break; sleep 0.1; done
+x_up 20 || { echo "run_lock_stop.sh: the bridge's Xvfb did not start" >&2; exit 2; }
 export DISPLAY=:20; unset WAYLAND_DISPLAY
 sleep 2
 # One screen read is what starts a session (an app's launch does it too); keep it from stealing the display.
