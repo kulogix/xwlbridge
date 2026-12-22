@@ -298,7 +298,7 @@ The others:
   unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where Xwayland grants them (0); toolkit grabs from a
   client with a shown window match Xwayland. The probes report `ready` once their window is mapped and focused and
   their grab replies are read, the script waits for those lines (bounded) instead of fixed delays, and a click whose
-  press does not arrive within 2 s is retried once (54 checks).
+  press does not arrive within 2 s is retried once (318 checks on Xvnc, 317 on Xwayland).
 - `run_tray_balloons.sh BRIDGE [xvnc|xvfb|xwayland]`: the balloon messages of X tray icons as GNOME notifications, with
   and without a shown window: each one stays, is shown under its own app's name and icon, a click on it brings that app
   up, and the application's cancel closes the one it names (46 checks). It needs python3-xlib and python3-gi.
