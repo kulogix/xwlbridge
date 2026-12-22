@@ -886,10 +886,11 @@ def cmd_black(out):
 
 
 def cmd_blog(path):
+    """A request pending when its window goes away goes with it: the next window may get the same id."""
     outstanding, bad = {}, []
-    n = {'requests': 0, 'answers': 0, 'timeouts': 0, 'sync commits': 0}
+    n = {'requests': 0, 'answers': 0, 'timeouts': 0, 'gone with the window': 0, 'sync commits': 0}
     for i, line in enumerate(open(path, errors='replace'), 1):
-        m = re.search(r'-showwindows: (0x[0-9a-f]+) (sync request: wait|sync request answered|sync request timed out|committed a sync frame)', line)
+        m = re.search(r'-showwindows: (0x[0-9a-f]+) (sync request: wait|sync request answered|sync request timed out|committed a sync frame|went away after)', line)
         if not m:
             continue
         w, what = m.groups()
@@ -902,6 +903,8 @@ def cmd_blog(path):
         elif what == 'sync request timed out':
             n['timeouts'] += 1
             outstanding.pop(w, None)
+        elif what == 'went away after':
+            n['gone with the window'] += outstanding.pop(w, None) is not None
         else:
             n['sync commits'] += 1
             if w in outstanding:
