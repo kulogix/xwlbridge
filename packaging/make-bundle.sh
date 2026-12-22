@@ -23,7 +23,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ -x "$BIN" ] || { echo "make-bundle.sh: no binary at $BIN" >&2; exit 1; }
-"$BIN" -help 2>&1 | grep -q -- '-backend.*gnome' || { echo "make-bundle.sh: $BIN lacks the gnome feature" >&2; exit 1; }
+# (the whole text is read before it is searched: in a pipe, grep -q leaves at its match, what the binary has still to
+# write then fails, and pipefail takes that for a binary without the feature)
+HELP=$("$BIN" -help 2>&1) && grep -q -- '-backend.*gnome' <<<"$HELP" || { echo "make-bundle.sh: $BIN lacks the gnome feature" >&2; exit 1; }
 VERSION=$(sed -n 's/^version *= *"\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)
 if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
   VERSION="$VERSION+g$(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD -- . 2>/dev/null || echo .dirty)"

@@ -698,6 +698,17 @@ check "uninstall removes only the marked generated desktop entries in both place
 check "  ...and the records of their last use, so that nothing of ours is left there" test ! -e "$HDE/.local/share/xwlbridge"
 rm -rf "$HDE"
 
+# make-bundle.sh asks the binary for the gnome feature, and hears its -help out: one that has more to write after that
+# line is bundled (a pipe into grep -q would be gone by then), one without the feature is not
+MB=$T/mb; mkdir -p "$MB"
+printf '#!/bin/bash\necho " -backend auto|wlr|gnome"; sleep 0.3; echo " -engine builtin"\n' >"$MB/gnome"
+printf '#!/bin/bash\necho " -backend auto|wlr"\n' >"$MB/plain"; chmod 755 "$MB/gnome" "$MB/plain"
+out=$(bash "$HERE/../make-bundle.sh" --bin "$MB/gnome" --out "$MB/out" 2>&1); rc=$?
+check "make-bundle.sh: a binary with the gnome feature is bundled, however long its -help goes on" bash -c '[ $1 -eq 0 ] && [ -f "$2" ] && [ -f "$2.sha256" ]' _ $rc "$(tail -n 1 <<<"$out")"
+out=$(bash "$HERE/../make-bundle.sh" --bin "$MB/plain" --out "$MB/out2" 2>&1); rc=$?
+check "  ...one without it is refused" bash -c '[ $1 -eq 1 ] && [ "$2" = "make-bundle.sh: $3 lacks the gnome feature" ] && [ ! -e "$4" ]' _ $rc "$out" "$MB/plain" "$MB/out2"
+rm -rf "$MB"
+
 # a user whose RealVNC settings already choose the port: left to RealVNC
 H3=$T/home3; mkdir -p "$H3/.vnc/config.d" "$H3/.cache"
 printf '%s\n' 'RfbPort=5910' 'IpClientAddresses=+127.0.0.1,-' >"$H3/.vnc/config.d/vncserver-x11"

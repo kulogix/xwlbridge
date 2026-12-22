@@ -263,8 +263,9 @@ ext_enable() {  # enables the extension for the next login (and now, where the r
     EXT_NOTE="kept disabled: it was turned off since the last install (turn it on in Extensions, or: gnome-extensions enable $EXT_UUID)"
     return 0
   fi
-  # a running shell that already knows the extension enables it now (and updates the lists itself)
-  if timeout 5 gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1 && gs_list enabled-extensions | grep -qxF "$EXT_UUID"; then
+  # a running shell that already knows the extension enables it now (and updates the lists itself; read before it is
+  # searched: grep -q leaves a pipe at its match, and pipefail takes the failed write of the next item for a "no")
+  if timeout 5 gnome-extensions enable "$EXT_UUID" >/dev/null 2>&1 && grep -qxF "$EXT_UUID" <<<"$(gs_list enabled-extensions)"; then
     EXT_ENABLED=1; return 0
   fi
   if grep -qxF "$EXT_UUID" <<<"$dis"; then
