@@ -268,6 +268,14 @@ xorder() { X stack $L $E | sed "s/$L/xlogo/; s/$E/xeyes/"; }
 sends() { grep -c "moved itself: the desktop follows" "$OUT/bridge.log"; }
 supported() { X rootatoms _NET_SUPPORTED | tr ' ' '\n' | grep -cx "$@"; }
 has_state() { X netstate "$1" | tr ' ' '\n' | grep -cx "$2"; }
+# the three atoms of a window opened maximised and fullscreen, as the property holds them; their order is the window
+# manager's (mutter writes HORZ, VERT, FULLSCREEN: window-x11.c:2264-2300), so a row that compares B with R compares
+# both the set and the order
+full3() { tr ' ' '\n' | grep -oE '_NET_WM_STATE_(MAXIMIZED_HORZ|MAXIMIZED_VERT|FULLSCREEN)$' | paste -sd' '; }
+M3="_NET_WM_STATE_MAXIMIZED_HORZ _NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_FULLSCREEN"
+# the same client on GNOME's own Xwayland (R), which only the `state` mode has
+Rpremap() { env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/bridge_sync_x.py" premap "$@"; }
+Rnet() { env -u WAYLAND_DISPLAY DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/bridge_sync_x.py" netstate "$1"; }
 focused() { echo "$(has_state $L _NET_WM_STATE_FOCUSED) $(has_state $E _NET_WM_STATE_FOCUSED)"; }
 # 1 when the desktop reports TITLE's KEY True (what the X property must then say), else 0
 desk01() { [ "$(desk "$1" "$2")" = True ] && echo 1 || echo 0; }
@@ -291,9 +299,16 @@ xless4() { local x y w h; IFS=, read -r x y w h <<<"$1"; echo "$x,$((y + FH)),$w
 xless2() { local w h; IFS=, read -r w h <<<"$1"; echo "${w}x$((h - FH))"; }
 dct() { ct $(desk $1 x y | tr , ' '); }   # the content position the desktop's frame of title $1 means
 # every _NET_WM_STATE the bridge wrote on window ID (its -verbose log, one line per write, in order), up to the
-# first log line that has UNTIL (all of them without), and those after that line
-writes() { awk -v w="$1's _NET_WM_STATE: [" -v u="${2:-}" 'u != "" && index($0, u){exit} index($0, w){print}' "$OUT/bridge.log"; }
-writes_after() { awk -v w="$1's _NET_WM_STATE: [" -v m="$2" 'on && index($0, w){print} index($0, m){on=1}' "$OUT/bridge.log"; }
+# first log line that has UNTIL (all of them without), and those after that line. The bridge writes the property
+# from two places, each with its own log line: `manage_at_map` at the MapNotify (mutter's manage write,
+# core/window.c:1447-1448, "... is managed at its map: WM_STATE .., _NET_WM_STATE [..]") and `publish_state` for
+# every value after it ("ID's _NET_WM_STATE: [..]"). Both are writes, so both count: with the extension away the
+# map write is often the only one (nothing changes the state after it), and counting only the publish lines made
+# the "every write carries FULLSCREEN" checks vacuous (0 writes) in the `off` mode.
+writes() { awk -v p="$1's _NET_WM_STATE: [" -v m="$1 is managed at its map" -v u="${2:-}" \
+  'u != "" && index($0, u){exit} index($0, p) || index($0, m){print}' "$OUT/bridge.log"; }
+writes_after() { awk -v p="$1's _NET_WM_STATE: [" -v m="$1 is managed at its map" -v s="$2" \
+  'on && (index($0, p) || index($0, m)){print} index($0, s){on=1}' "$OUT/bridge.log"; }
 MAX2="_NET_WM_STATE_MAXIMIZED_VERT _NET_WM_STATE_MAXIMIZED_HORZ"
 UNMAX2="0:_NET_WM_STATE_MAXIMIZED_VERT:_NET_WM_STATE_MAXIMIZED_HORZ"
 # a window maximised before map whose client asks to be restored right after the map, in the same flush (Wine:
@@ -322,6 +337,22 @@ fullmax() {
   sleep 3; local FX; FX=$(head -1 "$OUT/fullmax.id")
   check "$1pre-map FULLSCREEN + MAXIMIZED_*: opens fullscreen (its first frame), maximised under it" \
     "$(first fullmax full) $(desk fullmax full max)" "True True,True"
+  # what the X server itself holds while the window is still fullscreen: the three atoms. The log timeline below
+  # counts the bridge's writes; this reads the property, so the check does not stand on the log alone
+  check "$1... and the property on the X server holds all three while it is fullscreen" \
+    "$(has_state $FX _NET_WM_STATE_FULLSCREEN)$(has_state $FX _NET_WM_STATE_MAXIMIZED_VERT)$(has_state $FX _NET_WM_STATE_MAXIMIZED_HORZ)" 111
+  # R, GNOME's own Xwayland, on the same client: mutter manages it with all three atoms, in its order
+  # (window-x11.c:2264-2300, called from meta_window_manage at core/window.c:1447-1448). The bridge owns B's
+  # property, so what B must hold here is what R holds: this is the row the `off` mode's expectation is measured
+  # against, and it is what the unit test the_map_writes_the_managed_state_when_the_extension_is_away pins.
+  # Only the `state` mode has R. The twin is killed at once: a fullscreen desktop window would move the keyboard.
+  if [ "$MODE" = state ]; then
+    Rpremap fullmaxR _NET_WM_STATE_FULLSCREEN $MAX2 >"$OUT/fullmaxR.id" 2>&1 & local RPID=$!
+    PIDS="$PIDS $RPID"; sleep 3; local FR; FR=$(head -1 "$OUT/fullmaxR.id")
+    local b3 r3; b3=$(X netstate $FX | full3); r3=$(Rnet $FR | full3)
+    kill $RPID 2>/dev/null; sleep 1
+    check "$1... the same three atoms, in the same order, as on R (B | R)" "$b3 | $r3" "$M3 | $M3"
+  fi
   X state $FX 0 _NET_WM_STATE_FULLSCREEN; sleep 1.5
   local n bad
   n=$(writes $FX "$FX asks for fullscreen false" | grep -c .)

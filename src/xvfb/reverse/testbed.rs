@@ -11411,6 +11411,37 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_map_writes_the_managed_state_when_the_extension_is_away() {
+        // ux/bsync_off: with the window sync off (`XWLBRIDGE_WINDOWS_EXTENSION=off`: no `Sync` at all) nothing
+        // reports a state change after the map, so `manage_at_map`'s write at the MapNotify is the only
+        // `_NET_WM_STATE` the bridge ever writes for a window that opens maximised and fullscreen (mutter writes
+        // it at manage too, core/window.c:1447-1448). It must therefore carry FULLSCREEN with both axes, in
+        // mutter's order: run_bridge_sync.sh's `off` mode counts exactly that line as the window's first write,
+        // and no other test reads the early write (dropping the fullscreen atom from it survives the suite).
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        assert!(bed.state.sync.is_none(), "the extension is away");
+        let (vert, horz, full) = (
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            bed.atom(b"_NET_WM_STATE_FULLSCREEN"),
+        );
+        let w = bed.window((20, 20, 220, 140), false, &[full, vert, horz]);
+        bed.settle();
+        assert_eq!(
+            writes(&bed, w).first(),
+            Some(&vec![horz, vert, full]),
+            "the write at the map carries FULLSCREEN with both axes, in mutter's order"
+        );
+        let held = window_state_atoms(&bed, w);
+        for a in [horz, vert, full] {
+            assert!(held.contains(&a), "the X property holds {a:?}: {held:?}");
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     #[test]
     fn a_new_windows_first_commit_waits_for_its_first_damage() {
         // ux/commit-hold: a new window used to commit its black, not yet
