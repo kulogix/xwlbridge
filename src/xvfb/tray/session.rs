@@ -260,8 +260,22 @@ impl Bus {
     }
 
     fn look(&mut self, container: u32, look: Look) {
-        if let Some(icon) = self.items.get_mut(&container) {
-            icon.shared.set_look(look);
+        let Some(icon) = self.items.get(&container) else {
+            return;
+        };
+        let changed = icon.shared.set_look(look);
+        if changed == item::Changed::default() {
+            return;
+        }
+        let told = icon
+            .conn
+            .object_server()
+            .interface::<_, item::Item>(ITEM_PATH)
+            .and_then(|item| zbus::block_on(item::Item::tell(item.signal_emitter(), changed)));
+        if let Err(e) = told {
+            crate::vlog!(
+                "-showwindows: tray: can't tell the desktop icon {container:#x} changed: {e}"
+            );
         }
     }
 
@@ -392,5 +406,54 @@ mod tests {
             "the icon's connection is still on the bus as {first_name}"
         );
         assert!(owner_of(&watcher_conn, &names[1]).is_some());
+    }
+
+    /// What a StatusNotifier host sees of an X icon that only draws itself again: `NewIcon`, and then the
+    /// new pixels (GNOME's AppIndicator extension reads `IconPixmap` again at that signal alone).
+    #[test]
+    fn the_desktop_is_told_when_an_icon_redraws_itself() {
+        use crate::xvfb::tests::TestXvfb;
+        use crate::xvfb::tray::manager::tests::{PATIENCE, TestIcon, Tray, solid};
+        use zbus::zvariant::OwnedValue;
+        let (Some(bus), Some(xvfb)) = (bus(), TestXvfb::start()) else {
+            return;
+        };
+        let host = connect(Some(&bus.address)).unwrap();
+        let mut tray = Tray::start(&xvfb);
+        let (tx, _commands) = std::sync::mpsc::channel();
+        let _session = start(tray.events.take(), Some(bus.address.clone()), tx);
+        let icon = TestIcon::dock(&xvfb);
+        let name = candidates(std::process::id()).next().unwrap();
+        let since = std::time::Instant::now();
+        while owner_of(&host, &name).is_none() {
+            assert!(since.elapsed() < PATIENCE, "the icon is not exported");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let item = |iface| {
+            zbus::blocking::Proxy::new(&host, name.clone(), ITEM_PATH, iface)
+                .expect("a proxy of the item")
+        };
+        let signals = item("org.kde.StatusNotifierItem")
+            .receive_signal("NewIcon")
+            .unwrap();
+        let (tx, new_icon) = std::sync::mpsc::channel();
+        std::thread::spawn(move || signals.for_each(|_| tx.send(()).unwrap_or(())));
+        let properties = item("org.freedesktop.DBus.Properties");
+        let pixmaps = || {
+            let args = ("org.kde.StatusNotifierItem", "IconPixmap");
+            let value: OwnedValue = properties.call("Get", &args).unwrap();
+            item::Pixmaps::try_from(value).unwrap()
+        };
+        for rgb in [0xff_0000, 0x00_00ff] {
+            icon.paint(rgb);
+            // the signal, then the property: a host reads nothing it is not told of
+            loop {
+                let told = new_icon.recv_timeout(PATIENCE);
+                told.unwrap_or_else(|e| panic!("no NewIcon for {rgb:06x}: {e}"));
+                if pixmaps() == [solid(rgb)] {
+                    break;
+                }
+            }
+        }
     }
 }

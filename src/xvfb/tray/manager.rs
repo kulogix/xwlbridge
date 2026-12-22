@@ -43,6 +43,13 @@ const RETRY: Duration = Duration::from_secs(2);
 /// How often an icon's name and pixels are checked without a DAMAGE (a rename sends none).
 const POLL: Duration = Duration::from_secs(1);
 
+/// The longest the tray sleeps with nothing on its X connection (the bus thread's commands and the stop
+/// flag do not wake it).
+const IDLE: Duration = Duration::from_millis(100);
+
+/// The shortest time between two reads of one icon's pixels (see [`MAX_ICON_UPDATES`]).
+const READ_INTERVAL: Duration = Duration::from_millis(1000 / MAX_ICON_UPDATES as u64);
+
 // `_NET_SYSTEM_TRAY_OPCODE`'s message types.
 const REQUEST_DOCK: u32 = 0;
 const BEGIN_MESSAGE: u32 = 1;
@@ -232,10 +239,14 @@ struct Manager {
     last_poll: Instant,
     /// When each icon's pixels last reached the desktop (see [`MAX_ICON_UPDATES`]).
     read: HashMap<u32, Instant>,
-    /// Icons whose DAMAGE came too soon for a read.
+    /// Icons whose DAMAGE came too soon for a read: read once [`READ_INTERVAL`] has passed since the last
+    /// one ([`Manager::sleep`]). Their DAMAGE is not emptied before, so they send no more events until then.
     pending: Vec<u32>,
     /// Events already read from the server that are not handled yet (see [`Manager::undock`]).
     waiting: Vec<XEvent>,
+    /// How many times the loop woke up (tests).
+    #[cfg(test)]
+    turns: usize,
     /// The 32-bit ARGB visual, and the screen's default one.
     argb: Option<u32>,
     default_visual: u32,
@@ -250,6 +261,20 @@ impl Manager {
     ) -> Result<Manager, AnyError> {
         let (conn, screen_num) = xvfb::connect(display, auth)?;
         super::set_connection_base(conn.setup().resource_id_base);
+        Manager::on(conn, screen_num, screen, pointer)
+    }
+
+    /// The tray on its connection `conn` (the tests' trays are not the process's one tray, whose connection
+    /// [`super::is_tray_client`] knows).
+    fn on(
+        conn: RustConnection,
+        screen_num: usize,
+        screen: u32,
+        pointer: Option<u16>,
+    ) -> Result<Manager, AnyError> {
+        // the server refuses every other DAMAGE request (BadRequest) of a client that has not asked for its
+        // version: without this no icon ever had a DAMAGE object
+        damage::query_version(&conn, 1, 1)?.reply()?;
         // Our XTest goes through the reverse master's XTest devices (as the reverse path's own does):
         // the core pointer is held by the agent's grab, and events injected on it from another client
         // reach no X window. With this connection's ClientPointer on the reverse master, the icons get
@@ -294,6 +319,8 @@ impl Manager {
             read: HashMap::new(),
             pending: Vec::new(),
             waiting: Vec::new(),
+            #[cfg(test)]
+            turns: 0,
             argb,
             default_visual,
         })
@@ -423,41 +450,67 @@ impl Manager {
                 crate::log!("-showwindows: tray: lost the X connection ({e})");
                 break;
             }
-            wait(fd, Duration::from_millis(100));
+            let sleep = manager.borrow().sleep(Instant::now());
+            wait(fd, sleep);
         }
         manager.borrow_mut().release();
     }
 
+    /// How long the loop may wait for the X connection: until the first icon held back by
+    /// [`READ_INTERVAL`] may be read, at most [`IDLE`].
+    fn sleep(&self, now: Instant) -> Duration {
+        self.pending
+            .iter()
+            .map(|w| {
+                self.read.get(w).map_or(Duration::ZERO, |t| {
+                    READ_INTERVAL.saturating_sub(now.saturating_duration_since(*t))
+                })
+            })
+            .fold(IDLE, Duration::min)
+    }
+
     /// Handles what is there, and the commands.
     fn pump(&mut self, commands: &Receiver<Command>) -> Result<(), AnyError> {
+        #[cfg(test)]
+        {
+            self.turns += 1;
+        }
         loop {
-            let event = match self.waiting.pop() {
-                Some(event) => Ok(Some(event)),
-                None => self.conn.poll_for_event(),
-            };
-            match event {
-                Ok(Some(event)) => {
-                    if let Err(e) = self.event(event) {
-                        crate::vlog!("-showwindows: tray: {e}");
+            loop {
+                let event = match self.waiting.pop() {
+                    Some(event) => Ok(Some(event)),
+                    None => self.conn.poll_for_event(),
+                };
+                match event {
+                    Ok(Some(event)) => {
+                        if let Err(e) = self.event(event) {
+                            crate::vlog!("-showwindows: tray: {e}");
+                        }
                     }
+                    Ok(None) => break,
+                    Err(e) => return Err(e.into()),
                 }
-                Ok(None) => break,
-                Err(e) => return Err(e.into()),
+            }
+            self.flush_pending();
+            if self.last_poll.elapsed() >= POLL {
+                self.last_poll = Instant::now();
+                if let Err(e) = self.poll() {
+                    crate::vlog!("-showwindows: tray: {e}");
+                }
+            }
+            while let Ok(command) = commands.try_recv() {
+                if let Err(e) = self.command(command) {
+                    crate::vlog!("-showwindows: tray: {e}");
+                }
+            }
+            self.conn.flush()?;
+            // the replies read since the events above pulled in the events queued around them: those wait in
+            // the connection's queue, where the caller's poll of the socket does not see them
+            match self.conn.poll_for_event()? {
+                Some(event) => self.waiting.push(event),
+                None => return Ok(()),
             }
         }
-        if self.last_poll.elapsed() >= POLL {
-            self.last_poll = Instant::now();
-            if let Err(e) = self.poll() {
-                crate::vlog!("-showwindows: tray: {e}");
-            }
-        }
-        while let Ok(command) = commands.try_recv() {
-            if let Err(e) = self.command(command) {
-                crate::vlog!("-showwindows: tray: {e}");
-            }
-        }
-        self.conn.flush()?;
-        Ok(())
     }
 
     // ------------------------------------------------------------------ events
@@ -504,7 +557,8 @@ impl Manager {
             {
                 self.xembed_changed(e.window)?
             }
-            XEvent::DamageNotify(e) => self.damaged(e.damage),
+            XEvent::DamageNotify(e) => self.damaged(e.drawable, e.damage),
+            XEvent::Error(e) => crate::vlog!("-showwindows: tray: X error {e:?}"),
             _ => {}
         }
         Ok(())
@@ -649,6 +703,8 @@ impl Manager {
         };
         self.balloons.cancel(w);
         self.open.remove(&w);
+        self.read.remove(&w);
+        self.pending.retain(|p| *p != w);
         // the icon's client may have destroyed it, and its Damage with it
         crate::xvfb::destroy_damage(&self.conn, icon.damage);
         self.conn.destroy_window(icon.container).ok();
@@ -794,7 +850,6 @@ impl Manager {
 
     /// The names and pixels change without a DAMAGE too: once a second.
     fn poll(&mut self) -> Result<(), AnyError> {
-        self.flush_pending();
         for w in self.icons.keys().copied().collect::<Vec<_>>() {
             let look = self.look(w);
             self.change(w, look);
@@ -802,26 +857,37 @@ impl Manager {
         Ok(())
     }
 
-    fn damaged(&mut self, w: u32) {
-        if !self.icons.contains_key(&w) {
+    /// The icon `w` drew (its DAMAGE object `damage` is not empty any more): read now, or when it is due.
+    fn damaged(&mut self, w: u32, damage: u32) {
+        // (an event of an earlier icon with this window's number names that icon's DAMAGE)
+        if self.icons.get(&w).is_none_or(|i| i.damage != damage) {
             return;
         }
-        let now = Instant::now();
-        if self.due(w, now) {
-            let look = self.look(w);
-            self.change(w, look);
+        if self.due(w, Instant::now()) {
+            self.redrawn(w, damage);
         } else if !self.pending.contains(&w) {
             self.pending.push(w);
         }
     }
 
+    /// Tells the desktop the pixels an icon drew. Its DAMAGE is emptied first: the server reports the next
+    /// drawing only from empty to not empty (`NonEmpty`), and what the icon draws after this is a new report,
+    /// so nothing drawn while the pixels are read is missed.
+    fn redrawn(&mut self, w: u32, damage: u32) {
+        if let Ok(cookie) = damage::subtract(&self.conn, damage, x11rb::NONE, x11rb::NONE) {
+            // (the icon's client may have destroyed it, and its Damage with it)
+            cookie.ignore_error();
+        }
+        let look = self.look(w);
+        self.change(w, look);
+    }
+
     /// Whether an icon may be read now; if so, its read is marked.
     fn due(&mut self, w: u32, now: Instant) -> bool {
-        const INTERVAL: Duration = Duration::from_millis(1000 / MAX_ICON_UPDATES as u64);
         if self
             .read
             .get(&w)
-            .is_some_and(|t| now.duration_since(*t) < INTERVAL)
+            .is_some_and(|t| now.saturating_duration_since(*t) < READ_INTERVAL)
         {
             return false;
         }
@@ -829,17 +895,15 @@ impl Manager {
         true
     }
 
-    /// The reads that came too soon: what the poll is for.
+    /// The reads that came too soon, once they are due.
     fn flush_pending(&mut self) {
         let now = Instant::now();
-        let pending = std::mem::take(&mut self.pending);
-        for w in pending {
-            if !self.icons.contains_key(&w) {
+        for w in std::mem::take(&mut self.pending) {
+            let Some(damage) = self.icons.get(&w).map(|i| i.damage) else {
                 continue;
-            }
+            };
             if self.due(w, now) {
-                let look = self.look(w);
-                self.change(w, look);
+                self.redrawn(w, damage);
             } else {
                 self.pending.push(w);
             }
@@ -1055,7 +1119,8 @@ impl Manager {
     }
 }
 
-/// Waits until `fd` is readable or `timeout` passes.
+/// Waits until `fd` is readable or `timeout` passes (in whole milliseconds, rounded up: rounded down, the
+/// last part of one would be spent polling).
 fn wait(fd: std::os::fd::RawFd, timeout: Duration) {
     let mut pfd = libc::pollfd {
         fd,
@@ -1063,7 +1128,7 @@ fn wait(fd: std::os::fd::RawFd, timeout: Duration) {
         revents: 0,
     };
     // SAFETY: one valid pollfd
-    unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as i32) };
+    unsafe { libc::poll(&mut pfd, 1, timeout.as_micros().div_ceil(1000) as i32) };
 }
 
 /// A short name of a command, for the log.
@@ -1071,5 +1136,231 @@ fn command_kind(command: &Command) -> String {
     match command {
         Command::Click { button, x, y, .. } => format!("button {button} at {x:?},{y:?}"),
         Command::Scroll { steps, x, y, .. } => format!("scroll {steps} at {x:?},{y:?}"),
+    }
+}
+
+/// The tray on a real X server (`TestXvfb`, skipped where there is none), with an X client's icon that
+/// draws itself.
+#[cfg(test)]
+pub(super) mod tests {
+    use super::*;
+    use crate::xvfb::tests::TestXvfb;
+    use x11rb::protocol::composite::{self, Redirect};
+    use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+
+    /// How long a test waits for what must come (a loaded machine is slow, a missing event never comes).
+    pub const PATIENCE: Duration = Duration::from_secs(20);
+
+    /// A tray that runs on `xvfb`'s display. Its once-a-second poll is off: what its icons draw reaches
+    /// [`Tray::events`] through their DAMAGE or not at all.
+    pub struct Tray {
+        pub events: Option<Receiver<Event>>,
+        stop: Arc<AtomicBool>,
+        thread: Option<std::thread::JoinHandle<usize>>,
+    }
+
+    impl Tray {
+        pub fn start(xvfb: &TestXvfb) -> Tray {
+            let display = xvfb.display.trim_start_matches(':').parse().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            let stopped = stop.clone();
+            let thread = std::thread::spawn(move || {
+                let mut m = connect(display);
+                m.take_selection().unwrap();
+                m.last_poll = Instant::now() + Duration::from_secs(3600);
+                tx.send(m.start_bus()).unwrap();
+                let (_commands, commands) = channel();
+                let m = Rc::new(RefCell::new(m));
+                Manager::run(m.clone(), &commands, &stopped);
+                m.borrow().turns
+            });
+            Tray {
+                events: rx.recv_timeout(PATIENCE).expect("the tray starts"),
+                stop,
+                thread: Some(thread),
+            }
+        }
+
+        /// Waits until the desktop is told of an icon that is all `rgb`: how many looks that took.
+        fn shows(&self, rgb: u32) -> usize {
+            let events = self.events.as_ref().unwrap();
+            for n in 1.. {
+                let look = match events.recv_timeout(PATIENCE) {
+                    Ok(Event::Docked { look, .. }) => look,
+                    Ok(Event::Look { look, .. }) => *look,
+                    other => panic!("the icon's {rgb:06x} never reached the desktop: {other:?}"),
+                };
+                if look.pixmaps() == [solid(rgb)] {
+                    return n;
+                }
+            }
+            unreachable!()
+        }
+
+        /// Ends the tray: how many times its loop woke up.
+        fn stop(mut self) -> usize {
+            self.stop.store(true, Ordering::SeqCst);
+            self.thread.take().unwrap().join().unwrap()
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn connect(display: u32) -> Manager {
+        let auth = Auth {
+            cookie: [0; 16],
+            file: std::path::PathBuf::new(),
+        };
+        let (conn, screen_num) = xvfb::connect(display, &auth).unwrap();
+        Manager::on(conn, screen_num, 0, None).unwrap()
+    }
+
+    /// The `IconPixmap` of an icon that is all `rgb`.
+    pub fn solid(rgb: u32) -> crate::xvfb::tray::pixels::Pixmap {
+        let side = usize::from(ICON_SIZE);
+        let argb = (0xff00_0000 | rgb).to_be_bytes();
+        (side as i32, side as i32, argb.repeat(side * side))
+    }
+
+    /// An X application with one tray icon.
+    pub struct TestIcon {
+        conn: RustConnection,
+        window: u32,
+        gc: u32,
+    }
+
+    impl TestIcon {
+        /// Docks an icon in the tray that runs on `xvfb`'s display.
+        pub fn dock(xvfb: &TestXvfb) -> TestIcon {
+            let conn = xvfb.connect();
+            let screen = &conn.setup().roots[0];
+            let (root, black) = (screen.root, screen.black_pixel);
+            // the reverse path redirects every top-level: a container parked off screen has its own pixels
+            composite::query_version(&conn, 0, 4)
+                .unwrap()
+                .reply()
+                .unwrap();
+            composite::redirect_subwindows(&conn, root, Redirect::MANUAL)
+                .unwrap()
+                .check()
+                .unwrap();
+            let (window, gc) = (conn.generate_id().unwrap(), conn.generate_id().unwrap());
+            conn.create_window(
+                x11rb::COPY_FROM_PARENT as u8,
+                window,
+                root,
+                0,
+                0,
+                ICON_SIZE,
+                ICON_SIZE,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                x11rb::COPY_FROM_PARENT,
+                &CreateWindowAux::new().background_pixel(black),
+            )
+            .unwrap();
+            conn.create_gc(gc, window, &CreateGCAux::new()).unwrap();
+            let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+            let selection = atom(selection_name(0).as_bytes());
+            let owner = conn.get_selection_owner(selection).unwrap();
+            let owner = owner.reply().unwrap().owner;
+            assert_ne!(owner, x11rb::NONE, "a tray runs");
+            let opcode = atom(b"_NET_SYSTEM_TRAY_OPCODE");
+            let data = [x11rb::CURRENT_TIME, REQUEST_DOCK, window, 0, 0];
+            let dock = ClientMessageEvent::new(32, owner, opcode, data);
+            conn.send_event(false, owner, EventMask::NO_EVENT, dock)
+                .unwrap();
+            conn.flush().unwrap();
+            TestIcon { conn, window, gc }
+        }
+
+        /// The application draws its icon again: all `rgb`. Nothing else changes (no property).
+        pub fn paint(&self, rgb: u32) {
+            let gc = x11rb::protocol::xproto::ChangeGCAux::new().foreground(rgb);
+            self.conn.change_gc(self.gc, &gc).unwrap();
+            let all = Rectangle {
+                x: 0,
+                y: 0,
+                width: ICON_SIZE,
+                height: ICON_SIZE,
+            };
+            self.conn
+                .poly_fill_rectangle(self.window, self.gc, &[all])
+                .unwrap();
+            self.conn.flush().unwrap();
+        }
+    }
+
+    #[test]
+    fn an_icon_that_redraws_itself_reaches_the_desktop_without_the_poll() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::dock(&xvfb);
+        tray.shows(0);
+        // each drawing is told before the next one: some come within READ_INTERVAL of the last read, some
+        // after it
+        for n in 1..=12 {
+            icon.paint(n * 0x10_1010);
+            tray.shows(n * 0x10_1010);
+            std::thread::sleep(Duration::from_millis(u64::from(n % 3) * 70));
+        }
+    }
+
+    #[test]
+    fn an_animated_icon_is_read_once_per_interval_and_its_last_drawing_is_shown() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let start = Instant::now();
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::dock(&xvfb);
+        tray.shows(0);
+        let animation = Instant::now();
+        let mut drawn = 0;
+        while animation.elapsed() < Duration::from_millis(1500) {
+            drawn += 1;
+            icon.paint(drawn);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let looks = tray.shows(drawn);
+        let intervals = |t: Duration| t.as_millis().div_ceil(READ_INTERVAL.as_millis()) as usize;
+        let most = intervals(animation.elapsed()) + 1;
+        assert!(
+            (3..=most).contains(&looks),
+            "{looks} looks of {drawn} drawings, at most {most}"
+        );
+        // the drawings in between wake nothing: a turn for a read, one for the drawing that came after it,
+        // and one per IDLE without either
+        let turns = tray.stop();
+        let most = 3 * intervals(start.elapsed()) + 20;
+        assert!(
+            turns <= most,
+            "{turns} turns for {drawn} drawings, at most {most}"
+        );
+    }
+
+    #[test]
+    fn the_tray_sleeps_until_the_next_icon_is_due() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let mut m = connect(xvfb.display.trim_start_matches(':').parse().unwrap());
+        let now = Instant::now() + Duration::from_secs(10);
+        let ms = Duration::from_millis;
+        assert_eq!(m.sleep(now), IDLE);
+        // two icons whose pixels were read 40 and 70 ms ago, and drew since
+        m.read.insert(1, now - ms(40));
+        m.read.insert(2, now - ms(70));
+        assert_eq!(m.sleep(now), IDLE, "nothing is held back");
+        m.pending = vec![1, 2];
+        assert_eq!(m.sleep(now), ms(30));
+        assert_eq!(m.sleep(now + ms(200)), Duration::ZERO);
     }
 }

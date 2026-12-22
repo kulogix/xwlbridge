@@ -8,6 +8,7 @@
 use std::sync::{Arc, Mutex, mpsc};
 
 use zbus::interface;
+use zbus::object_server::SignalEmitter;
 
 use super::clicks::Command;
 use super::tokens;
@@ -54,14 +55,18 @@ impl Shared {
         self.look.lock().map(|l| l.clone()).unwrap_or_default()
     }
 
-    /// Takes a new look; `true` if anything the desktop shows changed.
-    pub fn set_look(&self, look: Look) -> bool {
+    /// Takes a new look, and says what of it the desktop has to be told ([`Item::tell`]).
+    pub fn set_look(&self, look: Look) -> Changed {
         match self.look.lock() {
-            Ok(mut l) if *l != look => {
+            Ok(mut l) => {
+                let changed = Changed {
+                    icon: l.image != look.image,
+                    title: l.title != look.title,
+                };
                 *l = look;
-                true
+                changed
             }
-            _ => false,
+            Err(_) => Changed::default(),
         }
     }
 
@@ -86,6 +91,15 @@ impl Shared {
     }
 }
 
+/// What a new look changes of what the desktop shows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Changed {
+    /// The pixels.
+    pub icon: bool,
+    /// The name (the tooltip's text).
+    pub title: bool,
+}
+
 /// The item of one icon.
 pub struct Item {
     pub shared: Arc<Shared>,
@@ -104,6 +118,20 @@ impl Item {
 
     pub fn pixmaps(&self) -> Pixmaps {
         self.look().pixmaps()
+    }
+
+    /// Tells the desktop what changed. A StatusNotifierItem's properties send no `PropertiesChanged`: a host
+    /// (GNOME's AppIndicator extension) reads one again only at its `New...` signal, so without these it
+    /// keeps the look the icon had when it was registered.
+    pub async fn tell(emitter: &SignalEmitter<'_>, changed: Changed) -> zbus::Result<()> {
+        if changed.icon {
+            Item::new_icon(emitter).await?;
+        }
+        if changed.title {
+            Item::new_title(emitter).await?;
+            Item::new_tool_tip(emitter).await?;
+        }
+        Ok(())
     }
 }
 
@@ -155,6 +183,18 @@ impl Item {
             y: None,
         });
     }
+
+    /// The icon's pixels are new (`IconPixmap`).
+    #[zbus(signal)]
+    async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The icon's name is new (`Title`).
+    #[zbus(signal)]
+    async fn new_title(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
+
+    /// The tooltip's text is new (`ToolTip`).
+    #[zbus(signal)]
+    async fn new_tool_tip(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
 
     #[zbus(property, name = "Category")]
     fn category(&self) -> &str {
@@ -273,9 +313,19 @@ mod tests {
         let (tx, _rx) = mpsc::channel();
         let shared = Shared::new(1, Look::default(), tx);
         let mut look = Look::default();
-        assert!(!shared.set_look(look.clone()));
+        assert_eq!(shared.set_look(look.clone()), Changed::default());
         look.title = "Icon".into();
-        assert!(shared.set_look(look));
+        let (icon, title) = (false, true);
+        assert_eq!(shared.set_look(look.clone()), Changed { icon, title });
         assert_eq!(shared.look().title, "Icon");
+        look.image = Some(crate::xvfb::tray::pixels::Image {
+            width: 1,
+            height: 1,
+            depth: 24,
+            data: vec![1, 2, 3, 0],
+        });
+        let (icon, title) = (true, false);
+        assert_eq!(shared.set_look(look.clone()), Changed { icon, title });
+        assert_eq!(shared.set_look(look), Changed::default());
     }
 }
