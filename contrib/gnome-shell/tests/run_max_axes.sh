@@ -1,5 +1,5 @@
 #!/bin/bash
-# E10 (maximize-axes) end to end: a headless gnome-shell (GNOME 50) with
+# Maximising on one axis, end to end: a headless gnome-shell (GNOME 50) with
 # xwlbridge-windows@xwlbridge and a probe extension, GNOME's own Xwayland (R),
 # the bridge on an Xvnc engine without decorations (B, display :20) and a second
 # one with its decorations (D, :21), and the same X client (bridge_sync_x.py,
@@ -9,7 +9,7 @@
 #   a. each pre-map state (MAXIMIZED_VERT, MAXIMIZED_HORZ, both), with a user
 #      position and without position hints, its first frame (a 4 ms sampler:
 #      the first mapped frame must be the settled one) and an activation after
-#      it (LOOPS=N repeats this part N times: the 0,0 race of review 4);
+#      it (LOOPS=N repeats this part N times, for a window that opens at 0,0 only now and then);
 #      Then requests in the flush of the map (Wine, Java): REMOVE both of a pre-map maximise, ADD both, ADD one
 #      axis, REMOVE a pre-map axis, REMOVE one of two: B's first frame must be the settled one and R's;
 #   b. runtime ADD/REMOVE/TOGGLE MAXIMIZED_VERT/HORZ, also on two axes, and ADD and REMOVE back to back;

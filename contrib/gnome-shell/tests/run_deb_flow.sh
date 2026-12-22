@@ -5,9 +5,9 @@
 # private system bus). The bridge runs with -showwindows, so its log says whether it found the extension.
 # It installs and removes the package and adds users: run it as root in a disposable container, never elsewhere:
 #
-#   packaging/build-deb.sh                     # -> target/debian/xwlbridge_<version>_<arch>.deb
+#   packaging/build-deb.sh                     # -> target/debian/xwlbridge_<version>-1_<arch>.deb
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/debian":/deb:ro IMAGE \
-#     bash /src/contrib/gnome-shell/tests/run_deb_flow.sh /deb/xwlbridge_<version>_<arch>.deb [BUNDLE_DIR]
+#     bash /src/contrib/gnome-shell/tests/run_deb_flow.sh /deb/xwlbridge_<version>-1_<arch>.deb [BUNDLE_DIR]
 #
 # BUNDLE_DIR (an unpacked release bundle, packaging/make-bundle.sh) adds a user of install.sh beside the package.
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT

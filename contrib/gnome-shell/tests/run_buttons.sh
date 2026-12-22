@@ -16,7 +16,7 @@
 # (send_event=1), since their XTest pointer has 10 buttons. An XI2 client there
 # gets only 8-10, a known difference from R: 11/12 are core SendEvents, which
 # carry no XI2 event. On -engine xwayland the pointer goes through the
-# bridge's Wayland seat (D1-pointer), so it is R's: core and XI2 clients get
+# bridge's Wayland seat, so it is R's: core and XI2 clients get
 # 8-12, every core press a real event (send_event=0), every XI2 press from the
 # one slave xwayland-relative-pointer:N. Each probe run then injects 0x118,
 # which must deliver

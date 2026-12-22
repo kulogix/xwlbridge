@@ -1,5 +1,5 @@
 #!/bin/bash
-# V5m: the pointer zones around a window, on a real headless gnome-shell 50.x with REAL pointer input (libei
+# The pointer zones around a window, on a real headless gnome-shell 50.x with REAL pointer input (libei
 # through RemoteDesktop ConnectToEIS, keys through NotifyKeyboardKeysym: ct_input.py), measured and checked by
 # margins.py (its header has the method; README-margins.md the tables):
 #
@@ -16,7 +16,7 @@
 #                   maximises or does nothing.  Also the header double click, the window menu's position, the
 #                   cursors, a fixed-size window and Super+Left/Right.
 #
-# Mutter picks pointer input by the surface's box and input region, never by the xdg window geometry (V5m).  Run
+# Mutter picks pointer input by the surface's box and input region, never by the xdg window geometry.  Run
 # it in a container/VM with gnome-shell, Xvnc or Xvfb, python3-gi with GTK 4, libei.so.1, libX11, python3-xlib
 # and PIL, never inside your own session (it refuses to run where a gnome-shell already owns org.gnome.Shell):
 #

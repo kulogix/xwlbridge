@@ -1,8 +1,8 @@
 #!/bin/bash
 # Keyboard grabs that GNOME's own Xwayland (R) grants: does the bridge (B) also keep GNOME's "Allow inhibiting
 # shortcuts" dialog away, and does Super_L reach the grabbing X client? A headless GNOME Shell 50 session with
-# the extension, its own Xwayland (R) and the bridge on xvnc (B) are probed one display at a time, as
-# run_grab_policy.sh's B11 note says. For each case grab_probe.py holds an X keyboard grab and receives a real
+# the extension, its own Xwayland (R) and the bridge on xvnc (B) are probed one display at a time, for the reason
+# given at run_grab_policy.sh's probe(). For each case grab_probe.py holds an X keyboard grab and receives a real
 # Super_L (evdev 125) from a persistent seat keyboard; gnome-shell's Eval reports the modal dialog, the focus
 # window and the overview.
 #

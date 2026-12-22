@@ -1,5 +1,6 @@
 #!/bin/bash
-# V12 (ux/shm-render-copy), end to end: a headless gnome-shell (GNOME 49/50) with xwlbridge-windows@xwlbridge and a
+# How shown windows' pixels are copied (shared memory and RENDER, against the CPU), end to end: a headless
+# gnome-shell (GNOME 49/50) with xwlbridge-windows@xwlbridge and a
 # probe extension (desktop window rectangles, screenshots, the opaque-region debug tint), the bridge given as $1 with
 # -showwindows on the engine given as $2 (xvnc by default: xvnc, xvfb or xwayland), and copy_probe.py windows of
 # depth 24/32 with distinct corners and seeded damage at 60 fps that stop after FRAMES (300) damage frames. It checks:

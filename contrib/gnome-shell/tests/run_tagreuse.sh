@@ -1,7 +1,7 @@
 #!/bin/bash
 # A window shown again, or another client's window that got a just-freed window id, opens with its own initial
-# state and position (v_tagreuse), and a framed window withdrawn and mapped again in place stays where it was
-# (v_withdrawpos): a headless gnome-shell (GNOME 49/50) with the window extension and a probe extension that logs
+# state and position, and a framed window withdrawn and mapped again in place stays where it was:
+# a headless gnome-shell (GNOME 49/50) with the window extension and a probe extension that logs
 # every window's life to $OUT/desk.jsonl (created, title, tag, shown, the actor's first frame with the frame rect,
 # above, minimized, skip-taskbar, focus, position changes, unmanaged; GLib.get_monotonic_time()) and exports
 # org.test.TagReuseProbe.Stall(ms), a busy-wait on the shell's main thread (a long frame, a GC pause) that

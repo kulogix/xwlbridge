@@ -20,7 +20,7 @@
 # a hidden window whose X content keeps changing (xdg-shell v6 `suspended`: the damage is held, no frames go out, and
 # the first frame after the restore is current) and a shown menu popup moved by its client (xdg-shell v3
 # xdg_popup.reposition: moved in place, no new popup),
-# generated entries (A8b/A10: an unmatched app's own app and icon; V36: a prepared window's entry written before its
+# generated entries (an unmatched app's own app and icon; a prepared window's entry written before its
 # map, so it is in its app from its first frame once the shell loaded the entry, one write per app start, an
 # early entry of a never-mapped window removed with its client and at the bridge's clean exit, which is this mode's
 # last check), and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and

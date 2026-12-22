@@ -1,15 +1,16 @@
 #!/bin/bash
-# V16 (UX-08): how many capture sessions X apps that just start cost a headless gnome-shell. A headless gnome-shell
+# How many capture sessions X apps that just start cost the desktop. A headless gnome-shell
 # (GNOME 49/50) with the window extension, the bridge given as $1 under -showwindows on the engine given as $2 (xvnc by
 # default), and one D-Bus monitor on every session's own bus (the sender counts org.gnome.Mutter.ScreenCast.CreateSession
 # on the session bus, org.gnome.Mutter.RemoteDesktop.CreateSession on the system bus) from before the bridge starts.
 # Then APPS times (default 10): an X app starts (`APP`, xclock, with `APP_FLAG`, -title; apps that map a window), runs
-# HOLD seconds and stops; the whole run must cost no session (PHASE cold). Then a viewer connects for VIEWER_S seconds
-# (PHASE viewer): Xvnc's private RFB listener served as our RFB reader serves it (coldconnect.py viewer), and, until the
+# HOLD seconds and stops; all of them together must cost no session (phase cold). Then a viewer connects for VIEWER_S
+# seconds (phase viewer): Xvnc's private RFB listener served as our RFB reader serves it (coldconnect.py viewer), and, until the
 # bridge starts a session for it, a root GetImage every 50 ms (xwd; coldconnect.py viewer-x11) as a screen reader on the
-# engine display does. It must get its first frame within the numbers in the plan (V16). SKIP_VIEWER=1 leaves it out.
+# engine display does. When it got its first frame, or that it got none, is printed and not checked. SKIP_VIEWER=1
+# leaves it out.
 # OUT=dir keeps the logs and the result (result.json: sessions by sender and phase, the viewer's numbers). Exit status:
-# 0 when the cold phase started no session and the viewer got a first frame. LOG=1 keeps every bridge log in the run.
+# 0 when the cold phase started no session. KEEP_APPS=1 keeps what each X app printed.
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -100,7 +101,7 @@ sleep 1
 date +%s.%N >"$OUT/viewer.mark"
 
 # a viewer that connects now (through the engine's own RFB listener for xvnc: a plain TCP client that completes the
-# handshake is a viewer) must get a first frame within the measured numbers
+# handshake is a viewer): the time of its first frame is reported
 VIEWER_JSON='null'
 if [ "${SKIP_VIEWER:-0}" != 1 ]; then
   echo "viewer start $(date +%s.%N)" >>"$OUT/apps.log"

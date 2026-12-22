@@ -10,8 +10,8 @@
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_lock_stop.sh /xwlbridge
 #
-# OUT=dir keeps the logs there. Exit status: 0 when every supported check passed; 2 when the container cannot run
-# lock or Stop (nothing verified, the reason is printed); 1 when a supported cycle failed.
+# OUT=dir keeps the logs there. Exit status: 0 when lock and Stop were both cycled and passed; 1 when a cycle failed;
+# 2 when none failed but the session does not support lock or does not support Stop (the reason is printed).
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

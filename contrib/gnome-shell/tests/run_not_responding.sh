@@ -1,5 +1,5 @@
 #!/bin/bash
-# P2 "not responding": an X client that stops answering _NET_WM_PING gets GNOME's own "not responding" dialog, Force
+# "Not responding": an X client that stops answering _NET_WM_PING gets GNOME's own "not responding" dialog, Force
 # Quit kills only that client, and the close timestamps are mutter's. Every case runs on GNOME's own Xwayland (R) and
 # on the bridge (B: $1 with -showwindows on the engine $2, xvnc by default) in one headless GNOME Shell 50 session,
 # with real input from ct_input.py (mutter's EIS: Clutter events on R, wl_pointer/wl_keyboard events on B), and both
@@ -16,7 +16,7 @@
 # from the window extension's FEATURES in its scratch copy (B must then FAIL the dialog rows). OUT=dir keeps the logs.
 # Exit status: 0 when every check passed.
 #
-# Nothing waits on a fixed delay for something a log can show (a0a67af's shape for run_grabs.sh): a client says
+# Nothing waits on a fixed delay for something a log can show, as in run_grabs.sh: a client says
 # ready once its window is mapped and synced, its watcher once it is watching, and every step waits for the event it
 # stands for - gnome-shell's own state (the probe extension's state.json and shell.events) and the clients' logs -
 # for 30 s at most, saying what it waited for when it gives up. The delays that stay are: the pacing inside one

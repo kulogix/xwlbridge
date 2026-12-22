@@ -9,8 +9,8 @@
 # byte for byte, an announcement in some format or to some window (or none), then XGrabKeyboard. A case passes when
 # mutter's verdict (R) and the bridge's (B) are both the expected one, for mutter's system list, the user's
 # org.gnome.mutter.wayland xwayland-grab-access-rules (changed live, between cases, with gsettings), deny rules,
-# GPatternSpec wildcards and jokers on Latin-1, and the announcement's format and lifetime. The bridge acts on no
-# grab here: this checks the policy alone. Run it in a container or VM with gnome-shell, the engine, python3-xlib
+# GPatternSpec wildcards and jokers on Latin-1, and the announcement's format and lifetime. This checks the
+# verdicts alone; what a granted grab does on the desktop is run_inhibit_grant.sh's. Run it in a container or VM with gnome-shell, the engine, python3-xlib
 # and python3-dbus, never inside your own desktop session (it refuses to run where a gnome-shell already owns
 # org.gnome.Shell):
 #

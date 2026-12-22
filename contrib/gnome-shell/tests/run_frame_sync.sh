@@ -1,5 +1,5 @@
 #!/bin/bash
-# _NET_WM_SYNC_REQUEST frame sync (S8), end to end, on the bridge (B) and on GNOME's own Xwayland (R): a headless
+# _NET_WM_SYNC_REQUEST frame sync, end to end, on the bridge (B) and on GNOME's own Xwayland (R): a headless
 # gnome-shell (GNOME 49/50) with xwlbridge-windows@xwlbridge and a probe extension (it reports each window's frame,
 # its size changes and its actor's first-frame signal, with GLib.get_monotonic_time, and maximises or restores a
 # window on request), the bridge given as $1 running -showwindows -verbose on the engine given as $2 (xvnc by
@@ -21,17 +21,17 @@
 #   - an extended counter odd at map and even 400 ms later: the first-frame signal's time after the map;
 #   - a dialog (another client's, WM_TRANSIENT_FOR, no counter) of an extended window, 150 ms after the parent's map
 #     (`evendlg`): the dialog's first frame after its map;
-#   - v_frozendialog: the same dialog of a window odd at map and even 2000 ms later (`odddlg`): when and where the
+#   - the same dialog of a window odd at map and even 2000 ms later (`odddlg`): when and where the
 #     dialog is shown during the freeze (its offset from centred on the parent), the final focus, and a screenshot
 #     during the freeze (the parent paints 3366cc, the dialog cc6633) and after it; the same with a modal dialog
 #     (_NET_WM_STATE_MODAL, attached: `oddmodal`, and its control without the odd counter, `evenmodal`: the
 #     dialog's place relative to its parent); and clicks on the frozen parent's client area and title band and a key
 #     during the freeze, and the same client-area click after the even write (`oddclick`: which X window gets them);
-#   - an override-redirect menu of a window with no counter (v_popupframe), 12 times (map, 300 ms later destroy, 300 ms
+#   - an override-redirect menu of a window with no counter, 12 times (map, 300 ms later destroy, 300 ms
 #     later the next, each 1.4 ms later in the compositor's 60 Hz refresh than the one before): `menu` inside the
 #     window (the bridge's xdg_popup) and `ortop` clear of it (its override-redirect toplevel): each first frame after
 #     its map, their median, mean and maximum;
-#   - v_frozenmap (KBD=1 only): what the desktop and the client see of a window that maps over another one and shows
+#   - with KBD=1 only: what the desktop and the client see of a window that maps over another one and shows
 #     nothing for a while: odd at map and even 2000 ms later (`fz`, undecorated `fzn`, maximised `fzmax`, fullscreen
 #     `fzfull`), even after 20 ms (`fzq`) or 40 ms (`fz40`), without a counter and drawn after 1000 ms (`sl`,
 #     undecorated `sln`) or at once (`nm`, `nmn`), a GTK 3 window whose first draw takes 1000 ms (`g3`, with GTK's
@@ -76,16 +76,16 @@
 # FRAME_DRAWN waits for the compositor's next refresh-paced paint (one refresh interval): docs/no-split.md.
 # VMODE is the headless desktop's monitor mode, any mutter mode WxH[@HZ] (gnome-shell's --virtual-monitor; default
 # 1280x720, mutter's 60 Hz; 1280x720@30 is a 30 Hz monitor). SCALE is the desktop's scale (default 1): another SCALE
-# sets the monitor's scale through org.gnome.Mutter.DisplayConfig before the bridge starts (ApplyMonitorsConfig, as the retile suite does)
+# sets the monitor's scale through org.gnome.Mutter.DisplayConfig before the bridge starts (ApplyMonitorsConfig)
 # and aborts the run when the desktop does not report it back; with the default VMODE it is 2560x1440, so the desktop
 # keeps its 1280x720 logical size. The probes' sizes are X px, and each shot is the whole stage (its PNG is at the
 # monitor's scale); oddclick's click positions are laid out for scale 1.
 # TRACE (default 1) is the probe extension's stage trace (see above); TRACE=0 measures without it.
 # OUT=dir keeps the logs (each probe's JSON, desk.json, trace.jsonl, bridge.log). fsdrag.sh LOG reads the drag rows of
-# the table a run printed, and fs_vs_base.sh BASE_LOG FIX_LOG applies the tasks' rule ("no more drag cases over 5 ms
-# than the same-session base") to two runs.
+# the table a run printed, and fs_vs_base.sh BASE_LOG FIX_LOG compares two runs: the second may have no more drag cases
+# over 5 ms than the first.
 # Exit status: 0 when every case ran, B's log has no commit inside a request, and mutter painted no black fullscreen
-# background behind a window of B in the v_frozenmap cases. SPDX-License-Identifier: MIT
+# background behind a window of B in the cases that need KBD=1. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"

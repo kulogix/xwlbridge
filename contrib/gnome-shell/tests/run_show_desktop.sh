@@ -1,5 +1,5 @@
 #!/bin/bash
-# Show desktop end to end (E9/W13): a headless gnome-shell (GNOME 50.1) with GNOME's own Xwayland (R)
+# Show desktop end to end: a headless gnome-shell (GNOME 50.1) with GNOME's own Xwayland (R)
 # and the bridge on an Xvnc engine (B), and the same two X clients (xlogo) on both, on workspace 0 of two
 # (at most one of B's has the keyboard: the other sees no focus change when the desktop is shown).
 # GNOME's show-desktop state is one per workspace and covers every window on the desktop, so each
@@ -12,14 +12,14 @@
 # once. A watcher on both displays records every PropertyNotify of those properties: B must write the
 # root property as often as R (only when it changes), and the delay of each B change after R's is
 # printed. The probe extension also prints what mutter/gnome-shell expose for showing the desktop.
-# E9b: the same windows of every kind show desktop treats by kind (sd_clients.py: an app's main window and its
+# Also, the same windows of every kind show desktop treats by kind (sd_clients.py: an app's main window and its
 # transient dialog, palette, toolbar and menu, a splash screen, a skip-taskbar window and its dialog, a palette
 # of a client with no main window, a dock and its dialog, an override-redirect window) are on both, and after
 # each step each one's _NET_WM_STATE_HIDDEN, WM_STATE and visibility on the desktop must be on B what it is on R,
 # and R's what mutter's source says. Then windows are activated while the desktop is shown (an X client's
 # _NET_ACTIVE_WINDOW, and the shell's own activation, as a dash click), R's and then B's: each side's state
 # after its own activation must be the other's after its own (mutter leaves show-desktop mode for them).
-# E9b-M1: the extension also goes and comes back while the desktop is shown and every ordinary window on both
+# The extension also goes and comes back while the desktop is shown and every ordinary window on both
 # displays is minimised, so none tells it the flag; then, and after the next Super+D, B's windows must be R's.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
