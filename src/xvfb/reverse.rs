@@ -1314,6 +1314,103 @@ fn constrain_height(v: &[u32], h: i32, vertical: bool) -> i32 {
     h.clamp(min_h, max_h).max(1)
 }
 
+/// The width sibling of `constrain_height`: the X content width (border
+/// excluded, X pixels) snapped down to `base + n * increment` (raised by
+/// whole increments when that falls below the minimum), then clamped to the
+/// minimum and maximum width. mutter constrains both axes together
+/// (`constrain_size_increments` and `constrain_size_limits`).
+fn constrain_width(v: &[u32], w: i32) -> i32 {
+    let flags = v.first().copied().unwrap_or(0);
+    let min_w = (flags & P_MIN_SIZE != 0 && v.len() >= 7).then(|| hint(v, 5));
+    let base_w = if flags & P_BASE_SIZE != 0 && v.len() >= 17 {
+        hint(v, 15)
+    } else {
+        min_w.unwrap_or(0)
+    };
+    let min_w = min_w.unwrap_or(base_w).max(1);
+    let max_w = (flags & P_MAX_SIZE != 0 && v.len() >= 9)
+        .then(|| hint(v, 7))
+        .filter(|m| *m > 0)
+        .unwrap_or(i32::MAX)
+        .max(min_w);
+    let inc = if flags & P_RESIZE_INC != 0 && v.len() >= 11 {
+        hint(v, 9).max(1)
+    } else {
+        1
+    };
+    let mut w = w;
+    if inc > 1 {
+        w -= (w - base_w) % inc;
+        if w < min_w {
+            w += ((min_w - w) / inc + 1) * inc;
+        }
+    }
+    w.clamp(min_w, max_w).max(1)
+}
+
+/// The content size (`w`, `h` in X pixels) a free window of a title bar
+/// height change gets under its `WM_NORMAL_HINTS` aspect ratio, as mutter
+/// re-runs its constraints over it (`constrain_size_increments`,
+/// `constrain_size_limits` and `constrain_aspect_ratio`, constraints.c:
+/// 1494-1762, at a `meta_window_idle_move_resize` from the unconstrained
+/// rect): both axes get the increments and the limits first, the aspect
+/// ratio is checked on the size they leave and, when it does not hold,
+/// BOTH dimensions move to the point of the sizes it does allow that is
+/// closest to the wanted one (`meta_rectangle_find_linepoint_closest_to_point`
+/// of the non-side-gravity branch, constraints.c:1712-1743; a reheader is no
+/// drag, so the gravity is never a side one and the fudge is 1). The move
+/// can leave the grid or the limits, and mutter then drops the aspect ratio
+/// (it has the lowest priority, constraints.c:1639) and snaps both axes
+/// back: the same here. `sc` is the scale: mutter's pixels are logical, so
+/// its fudge and its cut to whole numbers are `sc` X pixels. `None`: the
+/// hints carry no usable `PAspect`, and the size is the plain
+/// `constrain_height` one, the width of the X window kept. Measured on GNOME
+/// 50.1's own Xwayland (S = 1): a 16/9 window of 400x225 under a 45 px title
+/// bar is 403x226 under a 37 px one, a 4/3..16/9 one of 400x300 is 403x302,
+/// and two 16/9 windows with a 10x10 grid are 390x220 and 400x220.
+fn constrain_aspect(v: &[u32], w: i32, h: i32, sc: i32) -> Option<(i32, i32)> {
+    let flags = v.first().copied().unwrap_or(0);
+    if flags & P_ASPECT == 0 || v.len() < 15 {
+        return None;
+    }
+    // WM_NORMAL_HINTS 11..14: min_num, min_den, max_num, max_den. Plain
+    // ints, not sizes: `hint` would cap them at MAX_SIDE, and GTK 3 writes
+    // 16/9 as 65536/36864. A denominator below 1 counts as 1
+    // (window.c:8266-8272), so a minimum of 0/0 is no lower bound
+    let at = |i: usize| f64::from(v[i] as i32);
+    let minr = (at(11) / at(12).max(1.0)).max(0.0);
+    let maxr = at(13) / at(14).max(1.0);
+    // an empty range is no constraint (constraints.c:1642-1649), nor is a
+    // maximum no size can reach (0/0, window.c:8394-8403)
+    if minr > maxr || maxr <= 0.0 {
+        return None;
+    }
+    let (mut w, mut h) = (constrain_width(v, w), constrain_height(v, h, false));
+    let (fw, fh, s) = (f64::from(w), f64::from(h), f64::from(sc));
+    // the fudge of a non-side gravity: one of mutter's pixels, which are
+    // logical (S X pixels)
+    if fw - fh * minr <= -minr * s || fw - fh * maxr >= maxr * s {
+        let alt_w = fw.clamp(fh * minr, fh * maxr);
+        let alt_h = fh.clamp(fw / maxr, fw / minr);
+        // the point of the line (alt_w, h)-(w, alt_h) nearest (w, h), in
+        // mutter's own terms and order (boxes.c:1010-1019): it is cut to
+        // int, and another form of the same formula lands a pixel off where
+        // the point is a whole number. `dx` is not 0: w is out of range
+        let (dx, dy) = (fw - alt_w, alt_h - fh);
+        let den = dx * dx + dy * dy;
+        let bw = (fh * dx * dy + fw * dx * dx + alt_h * alt_w * dy - fh * fw * dy) / den;
+        let bh = (fw * dx * dy + fh * dy * dy + fw * fh * dx - alt_w * alt_h * dx) / den;
+        // cut to a whole logical pixel, then the grid and the limits again
+        // with the ratio dropped (it has mutter's lowest priority)
+        let whole = |n: f64| (n as i32) / sc * sc;
+        (w, h) = (
+            constrain_width(v, whole(bw)),
+            constrain_height(v, whole(bh), false),
+        );
+    }
+    Some((w.max(1), h.max(1)))
+}
+
 /// What an xdg_toplevel configure says about the window's state.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct TopStates {
@@ -19240,6 +19337,63 @@ mod tests {
         // no hints: the configured size
         assert_eq!(snap_resize(&[], 333, 201), (333, 201));
         assert_eq!(snap_resize(&[0; 18], 333, 201), (333, 201));
+    }
+
+    #[test]
+    fn an_aspect_window_moves_both_dimensions_to_the_aspect_line() {
+        use super::constrain_aspect;
+        let hints = |min: (u32, u32), max: (u32, u32)| {
+            let mut v = [0u32; 18];
+            v[0] = 1 << 7;
+            (v[11], v[12], v[13], v[14]) = (min.0, min.1, max.0, max.1);
+            v
+        };
+        // measured on GNOME 50.1's own Xwayland, S = 1:
+        // 16/9, mapped 400x225 under a 45 px title bar: 403x226 under a
+        // 37 px one, both dimensions at the closest point of the ratio line
+        let v = hints((16, 9), (16, 9));
+        assert_eq!(constrain_aspect(&v, 400, 233, 1), Some((403, 226)));
+        // the same size already on the line: kept (R at 24 pt: 400x225)
+        assert_eq!(constrain_aspect(&v, 400, 225, 1), Some((400, 225)));
+        // 4/3 .. 16/9 at its 400x300 minimum edge: 400x308 wanted
+        let r = hints((4, 3), (16, 9));
+        assert_eq!(constrain_aspect(&r, 400, 308, 1), Some((403, 302)));
+        assert_eq!(constrain_aspect(&r, 400, 300, 1), Some((400, 300)));
+        // 16/9 and a 10x10 grid: the point on the line leaves the grid, and
+        // the grid snaps it back (R: 390x220 at 45 and at 37 px, from
+        // 390x228 and 400x228 wanted; 400x220 from 400x238 and 400x230)
+        let mut g = v;
+        g[0] |= (1 << 6) | (1 << 8);
+        (g[9], g[10], g[15], g[16]) = (10, 10, 0, 0);
+        assert_eq!(constrain_aspect(&g, 390, 228, 1), Some((390, 220)));
+        assert_eq!(constrain_aspect(&g, 400, 228, 1), Some((390, 220)));
+        assert_eq!(constrain_aspect(&g, 400, 238, 1), Some((400, 220)));
+        assert_eq!(constrain_aspect(&g, 400, 230, 1), Some((400, 220)));
+        // computed with mutter's arithmetic, not measured:
+        // GTK 3 writes a ratio over 65536: the same 16/9, not capped to 1/1
+        let v = hints((65536, 36864), (65536, 36864));
+        assert_eq!(constrain_aspect(&v, 400, 233, 1), Some((403, 226)));
+        // where the point is a whole number, mutter's own form of the
+        // formula says which side of it the cut falls
+        let v = hints((5, 4), (5, 4));
+        assert_eq!(constrain_aspect(&v, 216, 181, 1), Some((220, 175)));
+        let v = hints((21, 9), (21, 9));
+        assert_eq!(constrain_aspect(&v, 242, 112, 1), Some((244, 105)));
+        // a minimum of 0/0 is no lower bound, the maximum still holds
+        let v = hints((0, 0), (16, 9));
+        assert_eq!(constrain_aspect(&v, 500, 233, 1), Some((479, 269)));
+        // S = 2: whole logical pixels (403x226 logical)
+        let v = hints((1920, 1080), (1920, 1080));
+        assert_eq!(constrain_aspect(&v, 800, 466, 2), Some((806, 452)));
+        // no aspect ratio: the plain path, the width of the window kept
+        assert_eq!(constrain_aspect(&[0u32; 18], 400, 233, 1), None);
+        assert_eq!(constrain_aspect(&[], 400, 233, 1), None);
+        // both sides 0/0: no ratio
+        let n = hints((0, 0), (0, 0));
+        assert_eq!(constrain_aspect(&n, 400, 233, 1), None);
+        // and an inconsistent one (min > max)
+        let n = hints((2, 1), (1, 1));
+        assert_eq!(constrain_aspect(&n, 400, 233, 1), None);
     }
 
     #[test]

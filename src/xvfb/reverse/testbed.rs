@@ -13693,6 +13693,131 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// v_ssdheader M3 / v_ssdaspect: a free window whose `WM_NORMAL_HINTS`
+    /// carry an aspect ratio moves BOTH dimensions at a title bar height
+    /// change, as mutter's `constrain_aspect_ratio` does it and as GNOME
+    /// 50.1's own Xwayland was measured to: the 16/9 window mapped 400x225
+    /// at the 45 px bar is 403x226 content under the 37 px one and 400x225
+    /// again under the 45 px one (the frame it should have is remembered, so
+    /// the size it gets back is exact); the 4/3..16/9 window at its 400x300
+    /// minimum edge 403x302; the 16/9 window with a 10x10 grid snaps back to
+    /// the grid (390x220, the point on the line leaving it). The 16/9 window
+    /// with a 3 px X border has the same content sizes: ConfigureWindow
+    /// takes the size inside the border. A window with no ratio keeps its
+    /// width and only its content absorbs the difference; a left-tiled one
+    /// (side by side, which mutter skips) is left alone. Mutations: the
+    /// aspect call dropped from `reheader` (the width stays), the entry taken
+    /// from the current X size and not the target (the size never comes
+    /// back), the width sent with the border in it (409 for 403).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_header_height_change_of_an_aspect_window_moves_both_dimensions() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        if !dejavu_here() {
+            eprintln!(
+                "skipped: fontconfig has no DejaVu Sans here (the measured heights are DejaVu's)"
+            );
+            return;
+        }
+        // the measured session: 24 pt first, the players mapped under the 45 px
+        // bar, then 11 -> 24 -> 11 pt
+        set_font(&mut bed, "DejaVu Sans 24");
+        assert_eq!(bed.state.header_height_for(""), 45);
+        let aspect = |h: &mut [u32; 18], min: (u32, u32), max: (u32, u32)| {
+            h[0] |= 1 << 7;
+            (h[11], h[12], h[13], h[14]) = (min.0, min.1, max.0, max.1);
+        };
+        let mut fix = hints18(None, None, None);
+        aspect(&mut fix, (16, 9), (16, 9));
+        let player = shown_framed_sized(&mut bed, (400, 225), Some(fix));
+        let mut rng = hints18(None, None, None);
+        aspect(&mut rng, (4, 3), (16, 9));
+        let ranged = shown_framed_sized(&mut bed, (400, 300), Some(rng));
+        let mut grid = hints18(None, None, Some(((0, 0), (10, 10))));
+        aspect(&mut grid, (16, 9), (16, 9));
+        let gridded = shown_framed_sized(&mut bed, (400, 220), Some(grid));
+        let plain = shown_framed_sized(&mut bed, (400, 225), None);
+        // the same ratio on a left-tiled window: mutter skips the aspect
+        // ratio for a window tiled side by side (constraints.c:1651)
+        let mut tfix = hints18(None, None, None);
+        aspect(&mut tfix, (16, 9), (16, 9));
+        let tiled = shown_framed_sized(&mut bed, (640, 225), Some(tfix));
+        configure_states(&mut bed, tiled, (640, 688), &[4, 5]);
+        bed.damaged(tiled);
+        bed.settle();
+        // an X border is outside the size ConfigureWindow takes
+        let bordered = unmapped_window(&bed, (60, 100, 400, 225));
+        bed.client
+            .configure_window(
+                bordered,
+                &x11rb::protocol::xproto::ConfigureWindowAux::new().border_width(3),
+            )
+            .unwrap();
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                bordered,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &fix,
+            )
+            .unwrap();
+        bed.client.map_window(bordered).unwrap();
+        redirect(&bed, bordered);
+        bed.settle();
+        bed.painted(bordered);
+        bed.damaged(bordered);
+        bed.settle();
+        // (name, window, (content w, h) at 37 px, at 45 px)
+        let rows = [
+            ("16:9 player", player, (403, 226), (400, 225)),
+            ("4/3..16/9 player", ranged, (403, 302), (400, 300)),
+            // (mapped at 400x220: the grid's snap of the map request is the
+            // configure path's, not the reheader's; from the first font
+            // change on the width is the 390 GNOME's own Xwayland maps to)
+            ("16:9 and a 10 px grid", gridded, (390, 220), (390, 220)),
+            // no ratio: the width stays, the content absorbs d (T6a)
+            ("free, no ratio", plain, (400, 233), (400, 225)),
+        ];
+        type Row = (&'static str, Window, (u16, u16), (u16, u16));
+        let check = |bed: &Bed, at: &str, pick: fn(&Row) -> (u16, u16)| {
+            for row in &rows {
+                let (name, w) = (row.0, row.1);
+                let (cw, ch) = pick(row);
+                let (_, width, height) = x_geometry(bed, w);
+                assert_eq!((width, height), (cw, ch), "{name}: {at}: X content");
+                let (fw, fh) = committed_size(bed, w);
+                assert_eq!(fw as u16, cw, "{name}: {at}: the frame follows");
+                assert_eq!(
+                    fh,
+                    i32::from(ch) + bed.state.windows[&w].frame.header,
+                    "{name}: {at}: the frame carries the header"
+                );
+            }
+            // the border is not in the size X is told
+            let (_, width, height) = x_geometry(bed, bordered);
+            let want = pick(&("", bordered, (403, 226), (400, 225)));
+            assert_eq!((width, height), want, "a 3 px X border: {at}: X content");
+        };
+        set_font(&mut bed, "DejaVu Sans 11");
+        check(&bed, "11 pt", |r| r.2);
+        set_font(&mut bed, "DejaVu Sans 24");
+        check(&bed, "24 pt", |r| r.3);
+        set_font(&mut bed, "DejaVu Sans 11");
+        check(&bed, "back at 11 pt", |r| r.2);
+        // the left-tiled one: mutter skips a side-by-side tiled window, so
+        // the width is kept and the content only loses the difference
+        let (_, width, height) = x_geometry(&bed, tiled);
+        assert_eq!((width, height), (640, 688 - 37), "tiled: X at 11 pt");
+        set_font(&mut bed, "DejaVu Sans 24");
+        let (_, width, height) = x_geometry(&bed, tiled);
+        assert_eq!((width, height), (640, 688 - 45), "tiled: X at 24 pt");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
     /// v_ssdheader round 2, R3: a maximised window keeps its header, so its
     /// title takes the title bar's clicks: a press on it moves the window
     /// (xdg_toplevel.move: the compositor's drag of a maximised window
@@ -27584,6 +27709,11 @@ pub(super) mod tests {
     #[test]
     fn another_clients_window_with_a_freed_xid_names_a_new_show() {
         let mut bed = bed!(false, []);
+        // client B's base can equal the one another test publishes as the
+        // agent's (process-wide): take turns
+        let _turn = crate::xvfb::AGENT_BASE_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         set_sync_scale(&mut bed, 1);
         sync_features(&mut bed, &["initial-state", "window-type"]);
         bed.state.announce_wm().unwrap();

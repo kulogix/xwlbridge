@@ -1783,9 +1783,10 @@ impl State {
     /// included, never one a reheader made) less the new title bar,
     /// constrained by the client's size hints (`constrain_height`: no height
     /// increments and no maximum for a window maximised vertically, tiled
-    /// side by side or VERT; a maximised window by none: its frame is the
-    /// work area). A free window keeps its visible frame and its content gains or
-    /// loses the difference; a window the hints pin (fixed size, at its
+    /// side by side or VERT; `constrain_aspect`: both dimensions of a free
+    /// window with an aspect ratio; a maximised window by none: its frame is
+    /// the work area). A free window keeps its visible frame and its content
+    /// gains or loses the difference; a window the hints pin (fixed size, at its
     /// minimum, resize increments) keeps or snaps its content and the visible
     /// frame follows it, its top kept. Either way the content moves down by
     /// the difference. Called at the end of `show` (a title that needs
@@ -1898,35 +1899,58 @@ impl State {
         let want = (target.1 * sc - new * sc - 2 * border).max(1);
         let vertical = decor::TILE_TOP | decor::TILE_BOTTOM;
         let vertically_maximised = s.maximized || s.tiles & vertical == vertical;
-        let inner = if s.maximized {
-            want
+        // an aspect-ratio window moves its width too (v_ssdheader M3):
+        // mutter's `constrain_aspect_ratio` applies whenever the window is
+        // not fully maximised, not fullscreen and not tiled side by side,
+        // and the request is no move (constraints.c:1645-1654); a window
+        // maximised in one direction only is not handled here (mutter holds
+        // it to its ratio too: a follow-up). A reheader is no drag, so the
+        // gravity is never a side one. It takes both dimensions to the
+        // closest point of the aspect line and the grid snaps them again;
+        // the entry is the size the desktop or the client gave (the target,
+        // what mutter replays from its unconstrained rect), so the width
+        // follows the frame it should have, not the one it has
+        let sides = decor::TILE_LEFT | decor::TILE_RIGHT;
+        let aspect = if vertically_maximised || s.tiles & sides != 0 {
+            None
         } else {
-            super::constrain_height(&hints, want, vertically_maximised)
+            super::constrain_aspect(&hints, (target.0 * sc - 2 * border).max(1), want, sc)
+        };
+        let (inner_w, inner) = match aspect {
+            Some((aw, ah)) => (Some(aw), ah),
+            None if s.maximized => (None, want),
+            None => (
+                None,
+                super::constrain_height(&hints, want, vertically_maximised),
+            ),
         };
         let outer_h = u16::try_from(inner + 2 * border).unwrap_or(u16::MAX);
+        let outer_w = inner_w.map_or(xw, |iw| u16::try_from(iw + 2 * border).unwrap_or(u16::MAX));
         let new_y = i32::from(s.at.1) + d * sc;
-        let g = frame_geometry(new_frame, (xw, outer_h), viewport, scale);
+        let g = frame_geometry(new_frame, (outer_w, outer_h), viewport, scale);
         s.reheaded = Some((g.2, g.3));
         crate::vlog!(
-            "-showwindows: {w:#x} reheader: frame {}x{} logical, content {xw}x{xh} -> {xw}x{outer_h} X at y {new_y}",
+            "-showwindows: {w:#x} reheader: frame {}x{} logical, content {xw}x{xh} -> {outer_w}x{outer_h} X at y {new_y}",
             target.0,
             target.1
         );
         let at = s.at;
+        let mut aux = ConfigureWindowAux::new()
+            .y(new_y)
+            .height(u32::try_from(inner).unwrap_or(1));
+        // (inside the border, as the height)
+        if let Some(iw) = inner_w.filter(|_| outer_w != xw) {
+            aux = aux.width(u32::try_from(iw).unwrap_or(1));
+        }
         let seq = self
             .x
-            .configure_window(
-                w,
-                &ConfigureWindowAux::new()
-                    .y(new_y)
-                    .height(u32::try_from(inner).unwrap_or(1)),
-            )
+            .configure_window(w, &aux)
             .ok()
             .map(|cookie| cookie.sequence_number());
         let now = (self.commit_clock)();
         if let Some(s) = self.windows.get_mut(&w) {
             if let Some(seq) = seq {
-                s.resized = Some(((xw, outer_h), seq));
+                s.resized = Some(((outer_w, outer_h), seq));
                 // X has the new position from this request on: a configure
                 // of the compositor's worked before its ConfigureNotify (the
                 // top bar's own change of a font change, for a maximised
@@ -1939,9 +1963,9 @@ impl State {
             // a new X size waits for the client's draw at it; a window whose
             // content keeps its size only moves, which asks it for nothing
             // (v_retile's rule), so its commit goes at once
-            if outer_h != xh {
+            if outer_h != xh || outer_w != xw {
                 let first = s.frames == 0;
-                s.commit_hold.hold((xw, outer_h), now, first);
+                s.commit_hold.hold((outer_w, outer_h), now, first);
             }
             s.dirty = true;
         }
@@ -1955,7 +1979,7 @@ impl State {
             let r = super::winsync::Rect::new(
                 i32::from(at.0),
                 new_y,
-                i32::from(xw),
+                i32::from(outer_w),
                 i32::from(outer_h),
             );
             sync.geo.x_sent(w, r, seq);
