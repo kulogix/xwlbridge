@@ -66,9 +66,11 @@ pub enum Event {
     /// The icon is gone.
     Undocked { container: u32 },
     /// A balloon message (`SYSTEM_TRAY_BEGIN_MESSAGE`), whole. The icon may cancel it by its `id`.
+    /// `classes` says whose it is ([`Manager::classes`]).
     Notify {
         container: u32,
         id: u32,
+        classes: Vec<(String, String)>,
         title: String,
         text: String,
         timeout: i32,
@@ -190,6 +192,8 @@ struct Atoms {
     net_wm_name: u32,
     wm_name: u32,
     wm_class: u32,
+    net_client_list_stacking: u32,
+    net_active_window: u32,
     container: u32,
     /// findable by the tests (a tray that starts again must not depend on an earlier one's atoms)
     pid: u32,
@@ -212,6 +216,8 @@ impl Atoms {
             net_wm_name: atom(b"_NET_WM_NAME")?,
             wm_name: atom(b"WM_NAME")?,
             wm_class: atom(b"WM_CLASS")?,
+            net_client_list_stacking: atom(b"_NET_CLIENT_LIST_STACKING")?,
+            net_active_window: atom(b"_NET_ACTIVE_WINDOW")?,
             container: atom(CONTAINER.as_bytes())?,
             pid: atom(PID_ATOM.as_bytes())?,
         };
@@ -616,6 +622,7 @@ impl Manager {
             self.send(Event::Notify {
                 container,
                 id: header.id,
+                classes: self.classes(icon),
                 title,
                 text,
                 timeout: header.timeout,
@@ -763,7 +770,7 @@ impl Manager {
         let class = self.class(w);
         let image = self.read_pixels(w);
         Look {
-            client: w & !self.conn.setup().resource_id_mask,
+            client: self.client(w),
             title,
             class,
             image,
@@ -811,17 +818,61 @@ impl Manager {
             .ok()?
             .reply()
             .ok()?;
-        let mut parts = r
-            .value
-            .split(|&b| b == 0)
-            .map(|p| String::from_utf8_lossy(p).trim().to_string());
-        let instance = parts.next().unwrap_or_default();
-        let class = parts.next().unwrap_or_default();
+        let (instance, class) = wm_class(&r.value);
         match (class.is_empty(), instance.is_empty()) {
             (false, _) => Some(class),
             (true, false) => Some(instance),
             (true, true) => None,
         }
+    }
+
+    /// The windows of the icon `w`'s client that the desktop shows, the topmost first.
+    fn shown(&self, w: u32) -> Vec<u32> {
+        let list = self.atoms.net_client_list_stacking;
+        let reply = self
+            .conn
+            .get_property(false, self.root, list, AtomEnum::WINDOW, 0, 4096)
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let windows = reply.iter().filter_map(|r| r.value32()).flatten();
+        let mut shown: Vec<u32> = windows
+            .filter(|x| self.client(*x) == self.client(w))
+            .collect();
+        shown.reverse();
+        shown
+    }
+
+    /// The X client `w` belongs to (its resource base).
+    fn client(&self, w: u32) -> u32 {
+        w & !self.conn.setup().resource_id_mask
+    }
+
+    /// The `WM_CLASS`es (instance, class) that say which app the icon `w` is of: those of the windows of its
+    /// client that the desktop shows, of its other top-level windows (the main window of an app that is in
+    /// the tray only), and the icon's own, which can be a name that its toolkit gives every icon.
+    fn classes(&self, w: u32) -> Vec<(String, String)> {
+        let mut windows = self.shown(w);
+        let tree = self.conn.query_tree(self.root).ok();
+        if let Some(tree) = tree.and_then(|c| c.reply().ok()) {
+            let of_client = |x: &u32| self.client(*x) == self.client(w);
+            windows.extend(tree.children.into_iter().rev().filter(of_client));
+        }
+        windows.push(w);
+        // (all are asked for before the first answer is read)
+        let class = self.atoms.wm_class;
+        let asked: Vec<_> = windows
+            .into_iter()
+            .filter_map(|w| {
+                self.conn
+                    .get_property(false, w, class, AtomEnum::STRING, 0, 1024)
+                    .ok()
+            })
+            .collect();
+        asked
+            .into_iter()
+            .filter_map(|c| Some(wm_class(&c.reply().ok()?.value)))
+            .filter(|(instance, class)| !(instance.is_empty() && class.is_empty()))
+            .collect()
     }
 
     /// The icon's pixels, unless they are still those the desktop has.
@@ -930,6 +981,11 @@ impl Manager {
             return Ok(());
         };
         let (w, size) = (icon.window, icon.size);
+        if let Command::Open { .. } = command
+            && let Some(&window) = self.shown(w).first()
+        {
+            return self.activate(window);
+        }
         let target = clicks::target(size);
         // the click's root point for a container at `(ox, oy)`: the icon's click point inside it
         let inside = |ox: i32, oy: i32| {
@@ -984,7 +1040,11 @@ impl Manager {
                 ),
             },
             // no position in the call: the icon is in front of the pointer, where the desktop's pointer is
-            Command::Click { button, .. } => {
+            Command::Click { .. } | Command::Open { .. } => {
+                let button = match command {
+                    Command::Click { button, .. } => button,
+                    _ => 1,
+                };
                 let at = self.pointer();
                 let (px, py) = inside(at.0, at.1);
                 (clicks::click(px, py, button), at, None)
@@ -1064,6 +1124,17 @@ impl Manager {
             self.conn.flush()?;
         }
         result
+    }
+
+    /// Asks the window manager (the reverse path) to activate `window`, as a pager does. It uses the desktop's
+    /// activation token of the click ([`super::tokens`]).
+    fn activate(&self, window: u32) -> Result<(), AnyError> {
+        let data = [2, x11rb::CURRENT_TIME, 0, 0, 0];
+        let ask = ClientMessageEvent::new(32, window, self.atoms.net_active_window, data);
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        self.conn.send_event(false, self.root, mask, ask)?;
+        self.conn.flush()?;
+        Ok(())
     }
 
     /// Puts the X pointer at root `(x, y)`, under the top bar included: a 1x1 window over the point takes
@@ -1162,11 +1233,21 @@ fn wait(fd: std::os::fd::RawFd, timeout: Duration) {
     unsafe { libc::poll(&mut pfd, 1, timeout.as_micros().div_ceil(1000) as i32) };
 }
 
+/// The two strings of a `WM_CLASS`: the instance and the class.
+fn wm_class(value: &[u8]) -> (String, String) {
+    let mut parts = value
+        .split(|&b| b == 0)
+        .map(|p| String::from_utf8_lossy(p).trim().to_string());
+    let mut next = || parts.next().unwrap_or_default();
+    (next(), next())
+}
+
 /// A short name of a command, for the log.
 fn command_kind(command: &Command) -> String {
     match command {
         Command::Click { button, x, y, .. } => format!("button {button} at {x:?},{y:?}"),
         Command::Scroll { steps, x, y, .. } => format!("scroll {steps} at {x:?},{y:?}"),
+        Command::Open { .. } => "button 1 (a notification's click)".to_string(),
     }
 }
 
@@ -1186,6 +1267,7 @@ pub(super) mod tests {
     /// [`Tray::events`] through their DAMAGE or not at all.
     pub struct Tray {
         pub events: Option<Receiver<Event>>,
+        commands: Sender<Command>,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<usize>>,
     }
@@ -1195,19 +1277,20 @@ pub(super) mod tests {
             let display = xvfb.display.trim_start_matches(':').parse().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
+            let (commands, asked) = channel();
             let stopped = stop.clone();
             let thread = std::thread::spawn(move || {
                 let mut m = connect(display);
                 m.take_selection().unwrap();
                 m.last_poll = Instant::now() + Duration::from_secs(3600);
                 tx.send(m.start_bus()).unwrap();
-                let (_commands, commands) = channel();
                 let m = Rc::new(RefCell::new(m));
-                Manager::run(m.clone(), &commands, &stopped);
+                Manager::run(m.clone(), &asked, &stopped);
                 m.borrow().turns
             });
             Tray {
                 events: rx.recv_timeout(PATIENCE).expect("the tray starts"),
+                commands,
                 stop,
                 thread: Some(thread),
             }
@@ -1362,6 +1445,14 @@ pub(super) mod tests {
             }
         }
 
+        /// Gives the icon a `WM_CLASS`.
+        fn class(&self, class: &[u8]) {
+            let (name, string) = (AtomEnum::WM_CLASS, AtomEnum::STRING);
+            self.conn
+                .change_property8(PropMode::REPLACE, self.window, name, string, class)
+                .unwrap();
+        }
+
         fn cancel(&self, id: u32) {
             let data = [x11rb::CURRENT_TIME, 2, id, 0, 0];
             self.send("_NET_SYSTEM_TRAY_OPCODE", 32, data);
@@ -1430,6 +1521,97 @@ pub(super) mod tests {
         icon.text(TEXT, "after");
         assert_eq!(tray.balloon(), (3, None));
         assert_eq!(tray.balloon(), whole(4, "after"));
+    }
+
+    /// What the desktop shows of an app, as its window manager lists it.
+    const SHOWN: &str = "_NET_CLIENT_LIST_STACKING";
+
+    /// Whose balloon it is, and what a click on it does, without a shown window of its app and with one
+    /// (another app's windows are neither).
+    #[test]
+    fn a_balloon_is_of_its_clients_app_and_a_click_on_it_brings_that_app_up() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let (icon, other) = (TestIcon::dock(&xvfb), xvfb.connect());
+        let root = other.setup().roots[0].root;
+        let atom = |name: &str| {
+            let atom = other.intern_atom(false, name.as_bytes()).unwrap();
+            atom.reply().unwrap().atom
+        };
+        let window = |conn: &RustConnection, class: &[u8]| {
+            let (w, aux) = (conn.generate_id().unwrap(), CreateWindowAux::new());
+            let io = WindowClass::INPUT_OUTPUT;
+            conn.create_window(0, w, root, 0, 0, 9, 9, 0, io, 0, &aux)
+                .unwrap();
+            let string = AtomEnum::STRING;
+            conn.change_property8(PropMode::REPLACE, w, AtomEnum::WM_CLASS, string, class)
+                .unwrap();
+            conn.sync().unwrap();
+            w
+        };
+        let name = |s: &str| (s.to_string(), s.to_uppercase());
+        icon.class(b"icon\0ICON\0");
+        let events = tray.events.as_ref().unwrap();
+        let balloon = |id| {
+            icon.begin(id, 4);
+            icon.text(TEXT, "text");
+            loop {
+                let event = events.recv_timeout(PATIENCE).expect("the balloon");
+                if let Event::Notify {
+                    container, classes, ..
+                } = event
+                {
+                    return (container, classes);
+                }
+            }
+        };
+        assert_eq!(balloon(1).1, [name("icon")]);
+        let hidden = window(&icon.conn, b"hidden\0HIDDEN\0");
+        let shown = window(&icon.conn, b"shown\0SHOWN\0");
+        window(&icon.conn, b"above\0ABOVE\0");
+        let foreign = window(&other, b"other\0OTHER\0");
+        let all = ["above", "shown", "hidden", "icon"].map(name);
+        assert_eq!(balloon(2).1, all, "nothing is shown");
+
+        // a click without a window that is shown is one on the icon (which goes to the pointer for it), with
+        // one it activates the topmost of its own: which it was is seen from the root window
+        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new();
+        let aux = aux.event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+        other.change_window_attributes(root, &aux).unwrap();
+        let list = |windows: &[u32]| {
+            let window = AtomEnum::WINDOW;
+            other
+                .change_property32(PropMode::REPLACE, root, atom(SHOWN), window, windows)
+                .unwrap();
+            other.sync().unwrap();
+        };
+        let ask = atom("_NET_ACTIVE_WINDOW");
+        let click = |container| {
+            tray.commands.send(Command::Open { container }).unwrap();
+            let since = Instant::now();
+            loop {
+                assert!(since.elapsed() < PATIENCE, "nothing came of the click");
+                match other.poll_for_event().unwrap() {
+                    Some(XEvent::ConfigureNotify(e)) if e.window == container => return "the icon",
+                    Some(XEvent::ClientMessage(e)) if e.type_ == ask => {
+                        assert_eq!(e.window, shown);
+                        return "the window";
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        };
+        list(&[hidden, shown, foreign]);
+        let (container, classes) = balloon(3);
+        assert_eq!(classes[..2], ["shown", "hidden"].map(name));
+        assert_eq!(click(container), "the window");
+        // (had the icon been clicked as well, this would find it: it has not left its place before)
+        assert_eq!(click(container), "the window");
+        list(&[foreign]);
+        assert_eq!(click(container), "the icon");
     }
 
     #[test]

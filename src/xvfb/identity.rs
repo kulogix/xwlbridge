@@ -175,13 +175,23 @@ impl DesktopIndex {
         if self.startup.contains_key(class) {
             return Some(class.to_owned());
         }
-        if self.has_desktop(instance) {
+        if self.find_desktop(instance).is_some() {
             return Some(instance.to_owned());
         }
-        if self.has_desktop(class) {
+        if self.find_desktop(class).is_some() {
             return Some(class.to_owned());
         }
         None
+    }
+
+    /// The desktop id, without `.desktop`, of the app [`DesktopIndex::resolve`]
+    /// finds: a notification's `desktop-entry`.
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // (the tray's notifications)
+    pub fn desktop_id(&self, instance: &str, class: &str) -> Option<String> {
+        let half = self.resolve(instance, class)?;
+        let id = self.startup.get(&half).cloned();
+        let id = id.or_else(|| self.find_desktop(&half))?;
+        Some(id.strip_suffix(".desktop").unwrap_or(&id).to_owned())
     }
 
     /// Records `wm_class` for `id`, applying GNOME Shell's tie rules: a later
@@ -204,20 +214,18 @@ impl DesktopIndex {
     /// `lookup_desktop_wmclass`: the desktop id as given, else the
     /// canonicalised one (ASCII lowercase, spaces as '-'), each with the
     /// vendor prefixes.
-    fn has_desktop(&self, s: &str) -> bool {
-        if self.has_heuristic(&format!("{s}.desktop")) {
-            return true;
-        }
-        self.has_heuristic(&format!("{}.desktop", canonicalise(s)))
+    fn find_desktop(&self, s: &str) -> Option<String> {
+        self.find_heuristic(&format!("{s}.desktop"))
+            .or_else(|| self.find_heuristic(&format!("{}.desktop", canonicalise(s))))
     }
 
     /// `lookup_heuristic_basename`: the id, else the id with each vendor
     /// prefix prepended.
-    fn has_heuristic(&self, id: &str) -> bool {
-        self.apps.contains_key(id)
-            || VENDOR_PREFIXES
-                .iter()
-                .any(|p| self.apps.contains_key(&format!("{p}{id}")))
+    fn find_heuristic(&self, id: &str) -> Option<String> {
+        std::iter::once("")
+            .chain(VENDOR_PREFIXES)
+            .map(|p| format!("{p}{id}"))
+            .find(|id| self.apps.contains_key(id))
     }
 
     /// Whether the entry should be shown in GNOME's dash (`should_show`).
@@ -1486,6 +1494,21 @@ mod tests {
         let index = DesktopIndex::default();
         assert_eq!(super::app_id(&index, "inst", "Cls"), "Cls");
         assert_eq!(super::app_id(&index, "inst", ""), "inst");
+    }
+
+    #[test]
+    fn the_desktop_id_is_that_of_the_entry_the_class_finds() {
+        let temp = TempDir::new();
+        let apps = temp.applications("apps");
+        temp.write("apps", "org.example.Mail.desktop", "StartupWMClass=mail\n");
+        temp.write("apps", "debian-xterm.desktop", "");
+        temp.write("apps", "my-tool.desktop", "");
+        let index = DesktopIndex::new(vec![apps], vec![], vec![]);
+        let id = |instance, class| index.desktop_id(instance, class);
+        assert_eq!(id("mail", "Mail").as_deref(), Some("org.example.Mail"));
+        assert_eq!(id("x", "XTerm").as_deref(), Some("debian-xterm"));
+        assert_eq!(id("My Tool", "").as_deref(), Some("my-tool"));
+        assert_eq!(id("other", "Other"), None);
     }
 
     #[test]

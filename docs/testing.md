@@ -294,8 +294,8 @@ The others:
   their grab replies are read, the script waits for those lines (bounded) instead of fixed delays, and a click whose
   press does not arrive within 2 s is retried once (54 checks).
 - `run_tray_balloons.sh BRIDGE [xvnc|xvfb|xwayland]`: the balloon messages of X tray icons as GNOME notifications, with
-  and without a shown window: each one stays, and the application's cancel closes the one it names (17 checks). It needs
-  python3-xlib and python3-gi.
+  and without a shown window: each one stays, is shown under its own app's name and icon, a click on it brings that app
+  up, and the application's cancel closes the one it names (46 checks). It needs python3-xlib and python3-gi.
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

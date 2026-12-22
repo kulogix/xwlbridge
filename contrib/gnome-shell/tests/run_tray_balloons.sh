@@ -9,7 +9,12 @@
 #   - a cancel closes the notification of the balloon with its id and no other, also while the next is on its way;
 #   - a balloon cancelled before it is whole shows nothing, and the one after it is shown;
 #   - text sent with the opcode's message type is text;
-#   - a balloon stays when its application ends.
+#   - a balloon stays when its application ends;
+# and, with three such applications at once (one with an installed desktop entry and one without, each with a window,
+# and one in the tray only), that
+#   - each balloon is shown under its own app's name and icon, and has that app's place in the message list;
+#   - a click on it brings up that app's window, or is a click on the icon of the app without one, and nothing else;
+#   - the messages of known apps go with the bridge, and nothing of it is left on the session bus.
 # The top bar's icon itself is not looked at (GNOME needs the AppIndicator extension for it). Run it in a container or
 # VM with gnome-shell, the engine, python3-xlib and python3-gi, never inside your own desktop session (it refuses to
 # run where a gnome-shell already owns org.gnome.Shell):
@@ -41,6 +46,10 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR LANG LC_ALL DBUS_SYSTEM_
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['xwlbridge-windows@xwlbridge']"
+# the entry of one of the applications (the shell reads the directory as it starts)
+mkdir -p "$HOME/.local/share/applications"
+printf '%s\n' '[Desktop Entry]' Type=Application 'Name=Balloon Mail' Icon=mail-unread Exec=false StartupWMClass=balloonmail \
+  >"$HOME/.local/share/applications/org.example.BalloonMail.desktop"
 # (--unsafe-mode: tray_balloons.py reads the message tray through org.gnome.Shell.Eval)
 gnome-shell --headless --wayland --unsafe-mode --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
@@ -51,8 +60,11 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
 PIDS="$PIDS $BPID"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE"
-env -u WAYLAND_DISPLAY DISPLAY=:20 python3 -B "$HERE/tray_balloons.py" 2>&1 | tee "$OUT/checks.log"; rc=${PIPESTATUS[0]}
-kill -0 $BPID 2>/dev/null || { echo "FAIL the bridge is not running any more"; rc=1; }
+env -u WAYLAND_DISPLAY DISPLAY=:20 python3 -B "$HERE/tray_balloons.py" $BPID 2>&1 | tee "$OUT/checks.log"; rc=${PIPESTATUS[0]}
+# (tray_balloons.py has ended the bridge) nothing that ran for it may be left
+for i in $(seq 50); do [ -e /proc/$BPID/exe ] || break; sleep 0.1; done
+left=$(for p in /proc/[0-9]*; do [ "$(readlink "$p/exe")" = "$(realpath "$BRIDGE")" ] && echo "${p#/proc/}"; done 2>/dev/null)
+[ "$rc" -ne 0 ] || [ -z "$left" ] || { echo "FAIL the bridge has ended, but its processes $left run"; rc=1; }
 echo "run_tray_balloons.sh ($ENGINE): $(tail -1 "$OUT/checks.log")"
 [ "$rc" -eq 0 ] || { echo "--- bridge log (tray)"; grep -i 'tray\|panick' "$OUT/bridge.log" | cut -c1-300 | tail -30; }
 exit "$rc"

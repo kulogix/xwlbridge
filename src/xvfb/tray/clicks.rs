@@ -52,13 +52,19 @@ pub enum Command {
         x: Option<i32>,
         y: Option<i32>,
     },
+    /// A click on one of the icon's notifications: its app is brought up. The topmost of its windows that
+    /// the desktop shows is activated (a click on the icon could just as well hide it); without one it is a
+    /// left click on the icon, which has no position.
+    Open { container: u32 },
 }
 
 impl Command {
     /// The icon (its container) the command is for.
     pub fn container(&self) -> u32 {
         match self {
-            Command::Click { container, .. } | Command::Scroll { container, .. } => *container,
+            Command::Click { container, .. }
+            | Command::Scroll { container, .. }
+            | Command::Open { container } => *container,
         }
     }
 }

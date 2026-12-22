@@ -7,6 +7,8 @@
 # icon as its window. SYSTEM_TRAY_BEGIN_MESSAGE (1) has the timeout, the length and the message's id; the text
 # follows in _NET_SYSTEM_TRAY_MESSAGE_DATA messages of 20 bytes; SYSTEM_TRAY_CANCEL_MESSAGE (2) has the id alone.
 import json
+import os
+import signal
 import sys
 import time
 
@@ -48,12 +50,21 @@ class Shell:
             globalThis.balloonLog = [];
             const {GLib} = imports.gi;
             const log = (what, n, why) => balloonLog.push({at: GLib.get_monotonic_time() / 1000, what, body: n.body,
-                title: n.title, why, source: n.source?.title ?? null, app: n.source?.app?.get_id() ?? null});
+                title: n.title, why, source: n.source?.title ?? null, app: n.source?.app?.get_id() ?? null,
+                icon: n.source?.icon?.to_string() ?? null});
             Main.messageTray.connect('source-added', (_t, source) => source.connect('notification-added', (_s, n) => {
                 log('shown', n, 0);
                 n.connect('destroy', (_n, why) => log('gone', n, why));
             }));
             return true; })()''')
+        # (the shell starts in its overview, where no window has the focus)
+        until(20, lambda: self.eval('(() => { Main.overview.hide(); return !Main.overview.visible; })()'))
+        # the user's pointer. It moves down first: in the top left corner, where it starts, the hot corner's barrier
+        # holds its x at 0. (The shell also leaves a banner up until the user does something)
+        self.eval('''(() => { const {Clutter} = imports.gi; globalThis.balloonPointer = Clutter.get_default_backend()
+            .get_default_seat().create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE); return true; })()''')
+        for x in 0, 600:
+            self.pointer(f'notify_absolute_motion(now, {x}, 500)')
 
     def eval(self, code):
         ok, value = self.bus.call_sync('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell', 'Eval',
@@ -61,6 +72,12 @@ class Shell:
         if not ok:
             sys.exit(f'tray_balloons.py: gnome-shell: {value}')
         return json.loads(value) if value else None
+
+    def pointer(self, what):
+        """One event of the user's pointer."""
+        self.eval('(() => { const {Clutter, GLib} = imports.gi, now = GLib.get_monotonic_time(); '
+                  f'balloonPointer.{what}; return true; }})()')
+        time.sleep(0.2)
 
     def log(self):
         return self.eval('globalThis.balloonLog')
@@ -86,8 +103,53 @@ class Shell:
         gone = [e['at'] for e in log if e['what'] == 'gone' and e['body'] == text]
         return round(gone[0] - came, 1) if gone else None
 
-    def windows(self):
-        return self.eval('global.get_window_actors().map(a => a.meta_window.get_title())')
+    def app_of(self, window):
+        """The desktop entry of the app the shell takes the window with this title for."""
+        return self.eval('(() => { const w = global.get_window_actors().map(a => a.meta_window)'
+                         f'.find(w => w.get_title() === {json.dumps(window)}); return w ? imports.gi.Shell'
+                         '.WindowTracker.get_default().get_window_app(w)?.get_id() ?? null : null; })()')
+
+    def headings(self):
+        """The app's name above each message in the shell's message list, by the message's text."""
+        return self.eval('''(() => { const found = {}, walk = a => {
+            if (a.notification && a._header) found[a.notification.body] = a._header.get_children()
+                .flatMap(c => c.get_children()).find(c => c.style_class?.includes('message-source-title')).text;
+            else a.get_children().forEach(walk); };
+            walk(Main.panel.statusArea.dateMenu.menu.actor); return found; })()''')
+
+    def click(self, text):
+        """The user's click on the banner with this text; the name above it."""
+        banner = until(60, lambda: self.eval('''(() => { const tray = Main.messageTray, b = tray._banner;
+            if (tray._notificationState !== 2 || b?.notification?.body !== %s) return null;
+            const [x, y] = b.get_transformed_position(), [w, h] = b.get_transformed_size();
+            return [x + w / 2, y + h / 2, b._header.get_children().flatMap(c => c.get_children())
+                .find(c => c.style_class?.includes('message-source-title')).text]; })()''' % json.dumps(text)))
+        if not banner:
+            return self.eval('`no banner (state ${Main.messageTray._notificationState}, now "'
+                             '${Main.messageTray._banner?.notification?.body}")`')
+        x, y, name = banner
+        self.pointer(f'notify_absolute_motion(now, {x}, {y})')
+        self.pointer('notify_button(now, 1, Clutter.ButtonState.PRESSED)')
+        self.pointer('notify_button(now, 1, Clutter.ButtonState.RELEASED)')
+        return name
+
+    def focus(self):
+        return self.eval('global.display.focus_window?.get_title() ?? null')
+
+    def nobodys(self):
+        """The connections on the session bus whose process has ended."""
+        def ask(method, *args):
+            args = GLib.Variant('(s)', args) if args else None
+            return self.bus.call_sync('org.freedesktop.DBus', '/', 'org.freedesktop.DBus', method, args, None,
+                                      Gio.DBusCallFlags.NONE, 20000, None).unpack()[0]
+        found = []
+        for name in ask('ListNames'):
+            try:
+                if name.startswith(':') and not os.path.exists(f'/proc/{ask("GetConnectionUnixProcessID", name)}/exe'):
+                    found.append(name)
+            except GLib.Error:
+                pass            # it left between the two calls
+        return found
 
 
 class App:
@@ -98,8 +160,8 @@ class App:
         self.root = self.d.screen().root
         self.name = name
         self.icon = self.window(22, 22, name)
-        info = self.d.intern_atom('_XEMBED_INFO')
-        self.icon.change_property(info, info, 32, [0, 1])
+        self.icon.change_attributes(event_mask=X.ButtonPressMask)
+        # (without _XEMBED_INFO, whose flags say whether to show an icon: the tray then shows it as it docks)
         selection = self.d.intern_atom('_NET_SYSTEM_TRAY_S0')
         self.tray = until(30, lambda: self.d.get_selection_owner(selection))
         if not self.tray:
@@ -112,8 +174,22 @@ class App:
         s = self.d.screen()
         w = self.root.create_window(60, 60, width, height, 0, s.root_depth, background_pixel=s.white_pixel)
         w.set_wm_name(name)
-        w.set_wm_class(name, name)
+        w.set_wm_class(self.name, self.name)
         return w
+
+    def show(self, shell, entry):
+        """Shows a window; whether the shell takes it for one of the app with this desktop entry."""
+        window = self.window(300, 200, self.name + ' window')
+        window.map()
+        self.d.sync()
+        found = until(30, lambda: shell.app_of(self.name + ' window') == entry)
+        check(f'{self.name}: its window is shown, as one of {entry}', found, True)
+        return window
+
+    def clicks(self):
+        """The buttons pressed on the icon since the last call."""
+        return [e.detail for e in (self.d.next_event() for _ in range(self.d.pending_events()))
+                if e.type == X.ButtonPress]
 
     def send(self, atom, fmt, data, window=None):
         e = event.ClientMessage(window=window or self.icon, client_type=self.d.intern_atom(atom), data=(fmt, data))
@@ -160,14 +236,82 @@ def cancels(shell, app, first):
     check('...and that one is taken back too', shell.up(), [])
 
 
+def three_apps(shell, bridge):
+    """Three X apps with a tray icon each: whose name and icon the shell gives a balloon, what a click on it does, and
+    what is left when the bridge ends."""
+    # one whose desktop entry is installed, one the bridge writes an entry for, and one that is in the tray only
+    mail, tool, hidden = (App(name) for name in ('balloonmail', 'balloontool', 'balloonhidden'))
+    trio = ((mail, 'Balloon Mail', 'org.example.BalloonMail.desktop'),
+            (tool, 'balloontool', 'xwlbridge-balloontool.desktop'), (hidden, 'balloonhidden', None))
+    for app, _, entry in trio[:2]:
+        app.show(shell, entry)
+    until(10, lambda: shell.focus() == 'balloontool window')
+    time.sleep(1.5)             # (the tray looks at the icons' pixels once a second)
+    # (the first click is on the balloon of the app whose window is behind the other)
+    for app, name, entry in trio:
+        text, before = f'a click on {app.name}', shell.focus()
+        app.balloon(1, text)
+        e = shell.shown(text) or {}
+        check(f'{app.name}: its balloon is one of {name}, {entry or "which has no entry"}',
+              (e.get('source'), e.get('app')), (name, entry))
+        icon = e.get('icon') or ''
+        if app is mail:
+            check('...with its icon', icon, 'mail-unread')
+        elif app is hidden:
+            check(f'...with the picture of the tray icon ({icon})', os.path.exists(icon), True)
+        check('...under that name in the banner', shell.click(text), name)
+        if app is hidden:
+            check('a click, no window shown: a left click on the icon', until(10, app.clicks), [1])
+            check('...and the focus stays', shell.focus(), before)
+        else:
+            until(10, lambda: shell.focus() == app.name + ' window')
+            check(f'a click brings {app.name} up (before: {before})', shell.focus(), app.name + ' window')
+        until(5, lambda: not shell.up())
+        check('...and closes the message', shell.up(), [])
+    check('...and its picture is gone', until(5, lambda: not os.path.exists(icon)), True)
+    check('no icon was clicked besides', [app.clicks() for app, _, _ in trio], [[], [], []])
+
+    names = {}
+    for number in 2, 3:
+        for app, name, _ in trio:
+            text = f'message {number} of {app.name}'
+            names[text] = name
+            app.balloon(number, text)
+            shell.shown(text)
+    until(5, lambda: len(shell.headings()) >= 6)
+    check('the names above the messages in the message list', {t: n for t, n in shell.headings().items() if t in names},
+          names)
+    sources = shell.eval('Main.messageTray.getSources().map(s => s.notifications.map(n => n.body))')
+    check('each app has a place of its own there', sorted(s for s in sources if set(s) & set(names)),
+          sorted([f'message {n} of {app.name}' for n in (2, 3)] for app, _, _ in trio))
+    tool.cancel(2)
+    rest = [text for text in names if text != 'message 2 of balloontool']
+    until(5, lambda: len(shell.up()) <= 5)
+    check('a cancel closes the one of its own app (all three have that id)', shell.up(), rest)
+
+    # the end of the bridge, as of an app that ends: what it sent for an app the shell knows goes with it
+    check('one connection, of a process that has ended, sent them', len(shell.nobodys()), 1)
+    running = os.path.exists(f'/proc/{bridge}/exe')
+    check('the bridge still runs', running, True)
+    if running:
+        os.kill(bridge, signal.SIGTERM)
+    until(15, lambda: not shell.nobodys())
+    check('the bridge ends: its connection is gone', shell.nobodys(), [])
+    rest = [text for text in names if names[text] == 'balloonhidden']
+    until(5, lambda: shell.up() == rest)
+    check('...and so are the messages, but for those of the app without an entry', shell.up(), rest)
+
+
 def main():
     shell = Shell()
     app = App('balloonapp')
     stay = 4
 
     text = 'without a window: Grüße, längerer Text'
+    sent = time.monotonic()
     app.balloon(1, text)
     e = shell.shown(text)
+    print(f'     the first balloon is there after {e and round(e["at"] - 1000 * sent)} ms')
     check('no window shown: a balloon is a notification with the icon\'s name', e and e['title'], app.name)
     time.sleep(stay)
     check(f'...and still there {stay} s later (None; else the ms it was there)', e and shell.lived(text), None)
@@ -193,18 +337,13 @@ def main():
     app.cancel(12)
     until(5, lambda: not shell.up())
 
-    window = app.window(300, 200, 'balloonapp window')
-    window.map()
-    app.d.sync()
-    check('the app\'s window is shown', until(20, lambda: 'balloonapp window' in shell.windows()), True)
-    until(10, lambda: shell.eval('imports.gi.Shell.WindowTracker.get_default().get_app_from_pid('
-                                 'global.get_window_actors().map(a => a.meta_window)'
-                                 '.find(w => w.get_title() === "balloonapp window").get_pid()) !== null'))
+    window = app.show(shell, 'xwlbridge-balloonapp.desktop')
     text = 'with a window: a second long text of a balloon'
+    sent = time.monotonic()
     app.balloon(20, text)
     e = shell.shown(text)
-    print(f'     GNOME Shell shows it as one of {e and e["app"]} ({e and e["source"]})')
-    check('with a window shown: GNOME knows an app for the balloon', bool(e and e['app']), True)
+    print(f'     a later one is there after {e and round(e["at"] - 1000 * sent)} ms')
+    check('with a window shown: the balloon is one of the app', e and e['app'], 'xwlbridge-balloonapp.desktop')
     time.sleep(stay)
     check(f'...and it is still there {stay} s later (None; else the ms it was there)', e and shell.lived(text), None)
     app.cancel(20)
@@ -219,6 +358,9 @@ def main():
     app.d.close()
     time.sleep(2)
     check('the balloon stays when the app ends', shell.lived(text), None)
+    shell.eval('Main.messageTray.getSources().forEach(s => s.destroy())')
+    until(5, lambda: not shell.up())
+    three_apps(shell, int(sys.argv[1]))
     for e in shell.log():
         print('    ', json.dumps(e, ensure_ascii=False))
     print(f'{PASS} passed, {FAIL} failed')

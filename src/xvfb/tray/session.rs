@@ -33,7 +33,8 @@ use super::clicks::Command;
 use super::item::{self, Shared};
 use super::manager::Event;
 use super::menu::Menu;
-use super::notify::{Notifier, Shown};
+use super::notify::{App, Notifier, Shown};
+use crate::xvfb::identity::DesktopIndex;
 use crate::xvfb::tray::Look;
 
 pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -143,6 +144,8 @@ struct Bus {
     reported: bool,
     /// Sends the balloons as notifications.
     notifier: Arc<Notifier>,
+    /// The installed apps, read for the first balloon and again when they changed.
+    apps: Option<DesktopIndex>,
     /// The last balloons of each icon ([`REMEMBERED`]), by container: the id the icon cancels one by, and
     /// its notification.
     balloons: HashMap<u32, VecDeque<(u32, Shown)>>,
@@ -158,6 +161,7 @@ impl Bus {
             registered: None,
             commands,
             reported: false,
+            apps: None,
             balloons: HashMap::new(),
         }
     }
@@ -224,10 +228,11 @@ impl Bus {
             Event::Notify {
                 container,
                 id,
+                classes,
                 title,
                 text,
                 timeout,
-            } => self.notify(container, id, &title, &text, timeout),
+            } => self.notify(container, id, &classes, &title, &text, timeout),
             Event::Cancel { container, id } => self.cancel(container, id),
         }
     }
@@ -304,8 +309,33 @@ impl Bus {
         }
     }
 
-    fn notify(&mut self, container: u32, id: u32, title: &str, text: &str, timeout: i32) {
-        match self.notifier.send(title, title, text, timeout) {
+    fn notify(
+        &mut self,
+        container: u32,
+        id: u32,
+        classes: &[(String, String)],
+        title: &str,
+        text: &str,
+        timeout: i32,
+    ) {
+        let apps = match self.apps.take() {
+            Some(apps) if !apps.is_stale() => apps,
+            _ => DesktopIndex::from_env(),
+        };
+        let app = App::of(self.apps.insert(apps), classes, title);
+        let summary = if title.is_empty() { &app.name } else { title };
+        let icon = self.items.get(&container).map(|i| i.shared.clone());
+        let picture = icon.as_ref().and_then(|i| i.look().pixmaps().pop());
+        let clicked = move |token: &str| {
+            if let Some(icon) = &icon {
+                icon.provide_token(token);
+                icon.send(Command::Open { container });
+            }
+        };
+        let sent = self
+            .notifier
+            .send(&app, picture.as_ref(), summary, text, timeout, clicked);
+        match sent {
             Ok(shown) => {
                 let last = self.balloons.entry(container).or_default();
                 last.truncate(REMEMBERED - 1);
@@ -461,6 +491,7 @@ mod tests {
         let balloon = |container, id, text: &str| Event::Notify {
             container,
             id,
+            classes: Vec::new(),
             title: "Title".into(),
             text: text.into(),
             timeout: 0,
@@ -495,6 +526,49 @@ mod tests {
             tray.event(Event::Cancel { container, id: 2 });
         }
         assert_eq!(*calls.lock().unwrap(), [close(101), close(103)]);
+    }
+
+    /// A click on a balloon: the desktop's activation token is kept for the icon's client, and the tray is
+    /// asked to bring its app up. The balloon says which app that is, and has the icon's picture.
+    #[test]
+    fn a_click_on_a_balloon_opens_its_icons_app() {
+        use crate::xvfb::tray::notify::tests::{Call, serve_notifications, tell};
+        let Some(bus) = bus() else { return };
+        let (server, calls) = serve_notifications(&bus);
+        let (tx, asked) = std::sync::mpsc::channel();
+        let mut tray = Bus::new(
+            connect(Some(&bus.address)).unwrap(),
+            Some(bus.address.clone()),
+            tx,
+        );
+        // (a client number of its own: the store is the process's)
+        let client = 0x7abc_0000;
+        let look = Look {
+            client,
+            ..Look::default()
+        };
+        tray.dock(0x10, look);
+        tray.event(Event::Notify {
+            container: 0x10,
+            id: 1,
+            classes: vec![("a-balloon-app".into(), "A-balloon-app".into())],
+            title: String::new(),
+            text: "text".into(),
+            timeout: 0,
+        });
+        let Call::Notify {
+            sender, app, id, ..
+        } = calls.lock().unwrap()[0].clone()
+        else {
+            panic!("no notification");
+        };
+        assert_eq!(app, "A-balloon-app");
+        tell(&server, &sender, "ActivationToken", &(id, "a token"));
+        tell(&server, &sender, "ActionInvoked", &(id, "default"));
+        let open = asked.recv_timeout(Duration::from_secs(20));
+        assert_eq!(open, Ok(Command::Open { container: 0x10 }));
+        let token = crate::xvfb::tray::tokens::Store::global().take(client);
+        assert_eq!(token.as_deref(), Some("a token"));
     }
 
     /// What a StatusNotifier host sees of an X icon that only draws itself again: `NewIcon`, and then the
