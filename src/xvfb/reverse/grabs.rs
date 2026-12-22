@@ -2026,6 +2026,74 @@ mod tests {
 
     #[test]
     #[cfg(feature = "gnome")]
+    fn a_grant_answer_for_an_earlier_show_lets_no_waiting_grab_inhibit() {
+        use crate::xvfb::winsync::Event as SyncEvent;
+
+        // v_tagreuse T14 (verify 3.1, the grant's own effect): the window is withdrawn and mapped again (one
+        // client flush) and a keyboard grab of the window shown now waits for the answer of *its* call. The
+        // answer the closing desktop window of the earlier show gives confirms nothing: the grant of the
+        // window shown now stays unconfirmed, the grab keeps waiting and no inhibitor is asked of the
+        // compositor (the head took it, and inhibited with a desktop window that was closing). The same
+        // answer naming the show shown now confirms it and the grab inhibits at once.
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        super::super::testbed::tests::set_sync_scale(&mut bed, 1);
+        grant_features(&mut bed, &["move-resize", "shortcuts-inhibit"]);
+        bed.state.apply_grab_rules(grant_rules(&[]));
+        let w = window_with_class(&mut bed, b"remote-viewer\0Remote-viewer\0");
+        let client = bed.state.client_of(w);
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        assert_eq!(
+            grants(&bed),
+            vec![(w, true), (w, true)],
+            "the grant is told at each show"
+        );
+        // a grab of the window shown now waits for the answer of its own show
+        bed.state.keyboard_grab_fact(&grab_fact(client, 10, w, 0));
+        assert!(bed.state.windows[&w].shortcuts.is_none(), "it waits");
+        // the answer of the desktop window that was closing confirms nothing
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            show: s1,
+            granted: true,
+        });
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed, None,
+            "the earlier show's answer confirms the grant of nobody"
+        );
+        assert!(
+            bed.state.windows[&w].shortcuts.is_none(),
+            "and the grab of the window shown now still waits"
+        );
+        bed.settle();
+        assert!(
+            bed.mutter.books().inhibits.is_empty(),
+            "and no inhibitor is asked of the compositor"
+        );
+        // its own answer: confirmed, the grab inhibits at once
+        bed.state.sync_event_from(SyncEvent::ShortcutsGrant {
+            xid: w,
+            show: s2,
+            granted: true,
+        });
+        assert_eq!(bed.state.windows[&w].grant_confirmed, Some(true));
+        assert!(
+            bed.state.windows[&w].shortcuts.is_some(),
+            "its own answer lets the grab in"
+        );
+        bed.settle();
+        assert_eq!(bed.mutter.books().inhibits.len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "gnome")]
     fn a_popup_announcement_tells_no_grant() {
         let Some(mut bed) = Bed::new(true, []) else {
             eprintln!("skipped: no Xvfb here");

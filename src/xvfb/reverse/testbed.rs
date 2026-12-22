@@ -27830,6 +27830,315 @@ pub(super) mod tests {
         assert_eq!(line, None);
     }
 
+    /// v_tagreuse T10 (verify 3.1: the arms of the filter no test had reached): the desktop's reply to a
+    /// MoveResize of an *earlier* show of a window is not the answer to the request the window shown now has
+    /// in flight. Taken, it would settle that request (so the window's own answer, still to come, is later
+    /// taken for a late echo of ours) and move X back to where the closing desktop window had the window: the
+    /// reply is dropped, the request still waits and X stays where its client put it. The same reply naming
+    /// the show shown now does both.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_move_resize_reply_about_an_earlier_show_settles_nothing() {
+        use crate::xvfb::winsync::{Event, Rect, Request, mr};
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "state"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let s1 = show_of(&bed, w);
+        // the desktop has it where X has it, and it is withdrawn and mapped
+        // again in one client flush: a new show
+        bed.state
+            .desktop_geometry(w, Rect::new(20, 20, 200, 150), 0, 1);
+        bed.settle();
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        // its first report places the window shown now (nothing of ours goes
+        // before it), then its client moves it in X: one MoveResize goes out,
+        // with its own show, and waits for its answer
+        bed.state
+            .desktop_geometry(w, Rect::new(20, 20, 200, 150), 0, 2);
+        bed.settle();
+        clear_told(&mut bed);
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(300).y(60))
+            .unwrap();
+        bed.settle();
+        let asked = Rect::new(300, 60, 200, 150);
+        let in_flight = |bed: &Bed| bed.state.sync.as_ref().unwrap().geo.in_flight(w);
+        let desk = |bed: &Bed| bed.state.sync.as_ref().unwrap().geo.desk(w);
+        let moves: Vec<_> = told(&bed)
+            .into_iter()
+            .filter(|(r, _)| matches!(r, Request::MoveResize { .. }))
+            .collect();
+        assert_eq!(
+            moves,
+            [(
+                Request::MoveResize {
+                    xid: w,
+                    rect: asked,
+                    flags: mr::CLAMP
+                },
+                s2
+            )],
+            "the client's move goes out as one request of the show shown now"
+        );
+        assert!(in_flight(&bed), "and it is in flight");
+        let at = x_at(&bed, w);
+        assert_eq!(at, (300, 60), "X is where its client put it");
+        assert_eq!(
+            desk(&bed),
+            Some(Rect::new(20, 20, 200, 150)),
+            "the desktop has it where its own report put it"
+        );
+        // the reply the closing desktop window of the earlier show gives to the
+        // request of its own show: neither the request nor X moves
+        let reply = |show, wire| Event::Applied {
+            xid: w,
+            show,
+            requested: asked,
+            applied: Rect::new(300, 40, 200, 150),
+            wire,
+        };
+        bed.state.sync_event(reply(s1, 3));
+        assert!(
+            in_flight(&bed),
+            "the request of the window shown now still waits"
+        );
+        assert_eq!(
+            desk(&bed),
+            Some(Rect::new(20, 20, 200, 150)),
+            "the desktop's rectangle of the window shown now stands"
+        );
+        bed.state.x.sync().unwrap();
+        assert_eq!(
+            x_at(&bed, w),
+            at,
+            "no ConfigureWindow: X stays where its client put it"
+        );
+        // its own reply settles the request, and X follows the desktop's clamp
+        bed.state.sync_event(reply(s2, 4));
+        assert!(!in_flight(&bed), "the show's own reply is the answer to it");
+        assert_eq!(
+            desk(&bed),
+            Some(Rect::new(300, 40, 200, 150)),
+            "the desktop has it where it kept the window"
+        );
+        bed.state.x.sync().unwrap();
+        assert_eq!(
+            x_at(&bed, w),
+            (300, 40),
+            "X goes back to the desktop's place"
+        );
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_tagreuse T11 (verify 3.1): a `NoSuchWindow` failure the closing desktop window of an earlier show
+    /// reports for a state request of its own show tells the bridge nothing about the window shown now: what
+    /// that show was told stands (no retelling, and the window's one retelling of the burst is not spent on
+    /// it). The same failure naming the show shown now is the one that brings the telling back.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_failure_about_an_earlier_show_retells_nothing() {
+        use crate::xvfb::winsync::{Event, Request};
+        use crate::xvfb::wmstate::ADD;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["above", "demands-attention", "initial-state"]);
+        bed.state.announce_wm().unwrap();
+        let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        // the window shown now asks to stay above: told, with its own show
+        bed.ask_state(w, ADD, above, 0);
+        bed.settle();
+        assert_eq!(
+            told(&bed)
+                .into_iter()
+                .filter(|(r, _)| matches!(r, Request::SetAbove { .. }))
+                .collect::<Vec<_>>(),
+            [(Request::SetAbove { xid: w, on: true }, s2)],
+            "kept-above goes out with the show shown now"
+        );
+        clear_told(&mut bed);
+        let no_window = |show| Event::Failed {
+            xid: w,
+            show,
+            method: "SetAbove",
+            error: "org.xwlbridge.Windows1.Error.NoSuchWindow: no window".into(),
+            answered: true,
+        };
+        // the desktop window of the earlier show reports its own call found no
+        // window: the window shown now was told, and what it was told stands
+        bed.state.sync_event(no_window(s1));
+        assert_eq!(
+            told(&bed),
+            [],
+            "nothing is told again for a failure about the earlier show"
+        );
+        assert!(
+            !bed.state.sync.as_ref().unwrap().retried.contains(&w),
+            "and the window's one retelling of the burst is not spent"
+        );
+        // the same failure naming the show shown now: what it was told is not in
+        // force, so it goes once more, with its own show
+        bed.state.sync_event(no_window(s2));
+        assert_eq!(
+            told(&bed),
+            [(Request::SetAbove { xid: w, on: true }, s2)],
+            "its own failure retells the state once, with its own show"
+        );
+    }
+
+    /// v_tagreuse T12 (verify 3.1): the extension's answer to the `SetShortcutsInhibitGrant` of an earlier
+    /// show of a window is not about the window shown now: taken, it would confirm that show's grant (so a
+    /// keyboard grab of the window shown now inhibits on the word of a desktop window that is closing, and a
+    /// revoke would take the grant of the window shown now away). The same answer naming the show shown now is
+    /// taken both ways.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_grant_answer_about_an_earlier_show_confirms_nothing() {
+        use crate::xvfb::winsync::Event;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["shortcuts-inhibit", "move-resize"]);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(w);
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        bed.painted(w);
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        let grant = |show, granted| Event::ShortcutsGrant {
+            xid: w,
+            show,
+            granted,
+        };
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed, None,
+            "the window shown now waits for the answer of its own call"
+        );
+        // the answer of the desktop window that was closing confirms nothing
+        bed.state.sync_event(grant(s1, true));
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed, None,
+            "the earlier show's answer is not about the window shown now"
+        );
+        // its own answer is taken
+        bed.state.sync_event(grant(s2, true));
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed,
+            Some(true),
+            "its own answer confirms the grant"
+        );
+        // and a revoke of the earlier show takes it away from nobody
+        bed.state.sync_event(grant(s1, false));
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed,
+            Some(true),
+            "the earlier show's revoke leaves the grant of the window shown now in force"
+        );
+        bed.state.sync_event(grant(s2, false));
+        assert_eq!(
+            bed.state.windows[&w].grant_confirmed,
+            Some(false),
+            "its own revoke is taken"
+        );
+    }
+
+    /// v_tagreuse T13 (verify 3.1): the shell's "not responding" dialog answer the closing desktop window of
+    /// an earlier show gives is not about the window shown now: its FORCE_CLOSE neither hides the dialog the
+    /// bridge shows for the window shown now nor force-quits the client that has the XID, and its WAIT arms no
+    /// re-show of it. The same answers naming the show shown now are taken.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_dialog_answer_about_an_earlier_show_hides_nothing() {
+        use crate::xvfb::winsync::Event;
+        use std::sync::{Arc, Mutex};
+
+        let mut bed = bed!(false, []);
+        ping_bed(&mut bed, 1500);
+        let w = pinged_window(&mut bed);
+        bed.settle();
+        let s1 = show_of(&bed, w);
+        bed.client.unmap_window(w).unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        let s2 = show_of(&bed, w);
+        assert_ne!(s1, s2, "shown again: a new show");
+        // the window shown now hangs: the bridge shows the shell's dialog for it
+        hung_with_dialog(&mut bed, w, 1500);
+        let killed = Arc::new(Mutex::new(Vec::new()));
+        let record = killed.clone();
+        bed.state.killer = Box::new(move |pid| {
+            record.lock().unwrap().push(pid);
+            true
+        });
+        let answer = |show, response| Event::CloseDialogResponse {
+            xid: w,
+            show,
+            response,
+        };
+        // the answer of the desktop window that was closing: FORCE_CLOSE of the
+        // earlier show kills nobody and hides nothing of the window shown now
+        let (_, lines) = crate::logcap::capture(|| {
+            bed.state.sync_event(answer(s1, 1));
+        });
+        assert!(
+            killed.lock().unwrap().is_empty(),
+            "no kill: a stale FORCE_CLOSE cannot kill the client of the show now"
+        );
+        assert!(
+            bed.state.windows[&w].ping.dialog,
+            "the dialog of the window shown now stands"
+        );
+        assert!(
+            bed.client.get_input_focus().unwrap().reply().is_ok(),
+            "and its client is not disconnected"
+        );
+        assert!(
+            lines.iter().any(|(_, l)| l.contains("dropped")),
+            "the drop is logged: {lines:?}"
+        );
+        // its WAIT arms no re-show of the window shown now either
+        bed.state.sync_event(answer(s1, 0));
+        assert!(
+            bed.state.windows[&w].ping.dialog && bed.state.windows[&w].ping.reshow.is_none(),
+            "still shown, nothing re-armed"
+        );
+        // the answers naming the show shown now are taken
+        bed.state.sync_event(answer(s2, 0));
+        assert!(
+            !bed.state.windows[&w].ping.dialog,
+            "its own WAIT hides the dialog"
+        );
+        assert!(
+            bed.state.windows[&w].ping.reshow.is_some(),
+            "and arms its re-show"
+        );
+    }
+
     /// A framed toplevel of the client with USPosition at `pos` (NorthWest), mapped and painted; it selects
     /// StructureNotify, as toolkits do, to hear its ConfigureNotify events.
     fn shown_framed_at(bed: &mut Bed, pos: (i16, i16)) -> Window {
