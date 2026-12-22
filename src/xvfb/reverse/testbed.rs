@@ -8183,13 +8183,21 @@ pub(super) mod tests {
     /// then worked; a timeout of 0 spins without the clock moving. Capped at
     /// 1000 turns (a spin), so a failing run ends.
     fn loop_turns_over_a_second(bed: &mut Bed) -> u32 {
+        loop_turns_with_work(bed, 0)
+    }
+
+    /// The same with `work` ms of each turn between its pass over the dirty
+    /// windows and its poll timeout (other windows' copies, the extension's
+    /// reports), in which the testbed's clock would stand still.
+    fn loop_turns_with_work(bed: &mut Bed, work: u64) -> u32 {
         let (mut turns, mut virtual_ms) = (0u32, 0u64);
         while virtual_ms < 1000 && turns < 1000 {
             let timeout = bed.state.commit_timeout_ms().unwrap_or(1000);
             let ms = u64::try_from(timeout.max(0)).unwrap_or(1000);
             advance(ms);
             bed.settle();
-            virtual_ms += ms;
+            advance(work);
+            virtual_ms += ms + work;
             turns += 1;
         }
         turns
@@ -8784,6 +8792,60 @@ pub(super) mod tests {
         bed.state.windows.get_mut(&w).unwrap().configured = true;
         bed.settle();
         assert_eq!(blanks_of(&bed, w).len(), 1, "with its configure");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_time_that_passes_between_the_windows_try_and_the_poll_is_not_lost() {
+        // the turn tries a window 1 ms before its time and has other work for
+        // that ms: the time has passed when the poll's timeout is taken,
+        // nobody has acted on it and nothing else wakes the loop (the odd
+        // freeze's log at 1 s would). The next turn is at once, and its try
+        // ends it whether or not it could place the window: no spin.
+        // the time a frozen window is placed at
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = frozen_at_map(&mut bed);
+        advance(32);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "tried 1 ms early");
+        advance(1);
+        assert_eq!(bed.state.commit_timeout_ms(), Some(0), "due, not tried");
+        bed.settle();
+        assert_eq!(blanks_of(&bed, w).len(), 1, "placed in the next turn");
+        let turns = loop_turns_with_work(&mut bed, 1);
+        assert!(turns <= 4, "placed: {turns} turns over a second");
+        // the same for one that cannot be placed at its time
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (w, _) = frozen_at_map(&mut bed);
+        bed.state.windows.get_mut(&w).unwrap().configured = false;
+        advance(32);
+        bed.settle();
+        advance(1);
+        assert_eq!(bed.state.commit_timeout_ms(), Some(0), "due, not tried");
+        let turns = loop_turns_with_work(&mut bed, 1);
+        assert!(turns <= 4, "not configured: {turns} turns over a second");
+        assert!(blanks_of(&bed, w).is_empty(), "not before its configure");
+        // the 50 ms bound of an invisible commit whose callback does not
+        // come, for the dialog that waits for it
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        bed.mutter.books().hold_frames = true;
+        let w = map_transient_of(&mut bed, p, (60, 60, 120, 80));
+        draw_all(&bed, w);
+        bed.settle();
+        assert_eq!(blanks_of(&bed, p).len(), 1, "the parent's");
+        advance(49);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 0, "tried 1 ms early");
+        advance(1);
+        assert_eq!(bed.state.commit_timeout_ms(), Some(0), "due, not tried");
+        bed.settle();
+        assert_eq!(content_count(&bed, w), 1, "the dialog, in the next turn");
+        let turns = loop_turns_with_work(&mut bed, 1);
+        assert!(turns <= 4, "no callback: {turns} turns over a second");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 

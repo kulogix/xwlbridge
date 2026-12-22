@@ -255,14 +255,11 @@ impl Blank {
         self.shown || now >= self.at + BLANK_SHOW_BOUND
     }
 
-    /// The poll deadline of the bound, while it is still to come (never
-    /// `Some(0)` once it passed: `ready` is true then).
-    pub(super) fn deadline(&self, now: Instant) -> Option<Duration> {
-        if self.shown {
-            return None;
-        }
-        let end = self.at + BLANK_SHOW_BOUND;
-        (now < end).then(|| end - now)
+    /// When the bound passes, unless mutter has shown the parent: the poll's
+    /// deadline until a pass over the dirty windows has tried the transient
+    /// with `ready` true (`commit_timeout_ms`).
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        (!self.shown).then(|| self.at + BLANK_SHOW_BOUND)
     }
 }
 

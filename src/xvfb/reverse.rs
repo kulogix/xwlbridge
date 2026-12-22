@@ -4083,6 +4083,10 @@ struct State {
     x_errors: Vec<String>,
     /// The clock the commit holds read: real time, or a fake in tests.
     commit_clock: fn() -> Instant,
+    /// When the last pass over the dirty windows started (`after_dispatch`,
+    /// by `commit_clock`): what was due by then had its try
+    /// (`commit_timeout_ms`). None before the first.
+    dirty_pass: Option<Instant>,
     /// The engine display's SYNC extension opcode, when it has one (3.1).
     sync_ext: Option<u8>,
     /// The mapped X windows mutter would manage that the bridge does not
@@ -4812,6 +4816,7 @@ fn new_state(
         #[cfg(test)]
         x_errors: Vec::new(),
         commit_clock: Instant::now,
+        dirty_pass: None,
         sync_ext,
         unshown: HashMap::new(),
         managed_at_map: HashMap::new(),
@@ -9230,6 +9235,8 @@ impl State {
         for w in headers {
             self.paint_header(w);
         }
+        // (before the first of them is tried: `commit_timeout_ms`)
+        self.dirty_pass = Some((self.commit_clock)());
         let dirty: Vec<Window> = self
             .windows
             .iter()
@@ -13564,9 +13571,16 @@ impl State {
     /// come (`frame::Blank::deadline`, v_frozendialog): the transient that
     /// waits for it goes then. So does the time a window an odd value froze
     /// before its first frame is to be placed with an invisible first commit
-    /// (`frame::place_due`, v_frozenmap), while it is to come: a window that
-    /// cannot be placed at that time (no configure yet, X being resized, its
-    /// parent not shown) is by the event that ends its wait.
+    /// (`frame::place_due`, v_frozenmap).
+    ///
+    /// These last two count until a pass over the dirty windows started at or
+    /// after them (`dirty_pass`), not until the clock read here passed them:
+    /// the pass tries a window before the rest of the turn's work, and one
+    /// tried just before its time would then have nothing to wake the loop
+    /// for it. The next pass has tried it, so a passed one is a timeout of 0
+    /// for one turn at most: a window that could not be placed then (no
+    /// configure yet, X being resized, its parent not shown) is by the event
+    /// that ends its wait.
     fn commit_timeout_ms(&self) -> Option<i32> {
         let now = (self.commit_clock)();
         let until = |d: Instant| d.saturating_duration_since(now);
@@ -13584,24 +13598,22 @@ impl State {
         });
         // the frame-message timers of the windows the bridge does not show
         let unshown = self.unshown_deadline().map(until);
-        // the invisible first commits not on screen yet
+        // the invisible first commits not on screen yet, and the windows
+        // still frozen without a frame to be placed
         let blanks = self
             .windows
             .values()
             .filter_map(|s| s.blank.as_ref())
-            .filter_map(|b| b.deadline(now));
-        // the windows still frozen without a frame to be placed
-        let placed = self
-            .windows
-            .values()
-            .filter_map(frame::place_due)
-            .filter(|due| *due > now)
+            .filter_map(frame::Blank::deadline);
+        let placed = self.windows.values().filter_map(frame::place_due);
+        let untried = blanks
+            .chain(placed)
+            .filter(|due| self.dirty_pass.is_none_or(|pass| pass < *due))
             .map(until);
         let us = holds
             .chain(frame_sync)
             .chain(unshown)
-            .chain(blanks)
-            .chain(placed)
+            .chain(untried)
             .min()?
             .as_micros();
         Some(us.div_ceil(1000).min(1000) as i32)
