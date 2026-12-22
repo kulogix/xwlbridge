@@ -209,7 +209,9 @@ the bridge on GNOME:
   `window.csd` values (`0 3px 9px 1px rgba(0,0,0,.5)` + the 1 px ring, the
   backdrop variant with `0 2px 6px 2px rgba(0,0,0,.2)`); the *rendered* field
   was measured on GNOME 50.1 (symmetric, ~0.39 peak, Gaussian sigma 6) and is
-  matched to within 1-2 levels. No shadow while maximised, fullscreen or
+  matched to within 1-2 levels. Above S = 1 the field is the one of
+  libadwaita's own stylesheet, in logical px (`window.csd`'s `box-shadow`),
+  within one level of the shadow of GNOME's own X11 frame along its edges. No shadow while maximised, fullscreen or
   tiled. The content, header and shadow `wl_shm` pools carry 1.25x headroom and
   grow in place, so a resize inside the headroom only makes new buffers, and a
   slot the compositor still holds is never overwritten;

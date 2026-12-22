@@ -1868,6 +1868,62 @@ fn erfc(x: f64) -> f64 {
     if x >= 0.0 { y } else { 2.0 - y }
 }
 
+/// libadwaita's `box-shadow` layers of a frame window (`window.csd` and its
+/// `:backdrop`, libadwaita 1.9's gtk.css), none of which has an offset: blur
+/// radius and spread in logical px, and the black's opacity. Its last layer
+/// is the crisp ring, [`CSS_RING`].
+fn css_shadow(active: bool) -> &'static [(f64, f64, f64)] {
+    if active {
+        &[(14.0, 5.0, 0.15), (5.0, 2.0, 0.10)]
+    } else {
+        &[(10.0, 5.0, 0.08)]
+    }
+}
+
+/// `0 0 0 1px RGB(0 0 0/5%)`, focused or not.
+const CSS_RING: f64 = 0.05;
+
+/// The shadow's opacity (0..1) `d` buffer pixels outside the window shape,
+/// `s` buffer pixels to a logical one. At 1 it is [`shadow_spec`]'s fit. Above
+/// that it is the field of the stylesheet itself (a CSS blur radius is two
+/// sigmas), all of it in logical px: the ring, the blur and the spread are `s`
+/// times as wide, as on GNOME's own X11 frame at that scale, whose measured
+/// field it is within one level of 255 along the edges.
+fn shadow_opacity(active: bool, s: f64, d: f64) -> f64 {
+    // a crisp band one logical px wide just outside the shape (the CSS
+    // `0 0 0 1px` ring): full at its last pixel, gone by the next
+    let ring = (s + 0.5 - d).clamp(0.0, 1.0);
+    let clear = if s > 1.0 {
+        css_shadow(active)
+            .iter()
+            .map(|(blur, spread, alpha)| {
+                let sigma = blur / 2.0 * s;
+                1.0 - alpha * 0.5 * erfc((d - spread * s) / (sigma * std::f64::consts::SQRT_2))
+            })
+            .fold(1.0 - CSS_RING * ring, |clear, layer| clear * layer)
+    } else {
+        let spec = shadow_spec(active);
+        // the measured blurred field starts just outside that ring
+        let blur = if d >= 1.0 {
+            spec.alpha * 0.5 * erfc(d / (spec.sigma * std::f64::consts::SQRT_2))
+        } else {
+            0.0
+        };
+        (1.0 - spec.ring * ring) * (1.0 - blur)
+    };
+    1.0 - clear
+}
+
+/// How far (buffer pixels) outside the window shape the shadow is painted:
+/// what is left beyond it is no level of 255.
+fn shadow_reach(active: bool, s: f64) -> f64 {
+    if s > 1.0 {
+        f64::from(SHADOW_PAD) * s
+    } else {
+        4.0 * shadow_spec(active).sigma + 2.0
+    }
+}
+
 /// Signed distance to a `w`x`h` rounded rectangle of radius `r` whose top
 /// left is (0,0); negative inside.  Used for the window shape and its shadow.
 pub fn rounded_sdf(x: f64, y: f64, w: f64, h: f64, r: f64) -> f64 {
@@ -1908,14 +1964,13 @@ pub fn paint_shadow(
     geom: FrameGeom,
     radius: f64,
 ) {
-    let _ = paint_shadow_at(
-        pixels, width, height, stride, active, geom, radius, SHADOW_PAD,
-    );
+    let _ = paint_shadow_at(pixels, width, height, stride, active, geom, radius, 1);
 }
 
 /// Paints the drop shadow in X pixels at scale `S`: the buffer is the logical
 /// shadow box times S and `geom`/`radius` are in X pixels, so its ring is
-/// crisp under a logical viewport destination (no 1x stretch).
+/// crisp under a logical viewport destination (no 1x stretch), and the field
+/// is S times as many pixels wide ([`shadow_opacity`]).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_shadow_scaled(
     pixels: &mut [u8],
@@ -1927,18 +1982,10 @@ pub fn paint_shadow_scaled(
     radius: f64,
     scale: u32,
 ) {
-    let _ = paint_shadow_at(
-        pixels,
-        width,
-        height,
-        stride,
-        active,
-        geom,
-        radius,
-        SHADOW_PAD.saturating_mul(scale.max(1) as i32),
-    );
+    let _ = paint_shadow_at(pixels, width, height, stride, active, geom, radius, scale);
 }
 
+/// [`paint_shadow_scaled`]: how many pixels it worked the field out for.
 #[allow(clippy::too_many_arguments)]
 fn paint_shadow_at(
     pixels: &mut [u8],
@@ -1948,13 +1995,14 @@ fn paint_shadow_at(
     active: bool,
     geom: FrameGeom,
     radius: f64,
-    pad: i32,
+    scale: u32,
 ) -> usize {
     let (bw, bh) = (width as usize, height as usize);
     if bw == 0 || bh == 0 || stride < bw * 4 || pixels.len() < stride * bh {
         return 0;
     }
-    let pad = f64::from(pad);
+    let scale = f64::from(scale.max(1));
+    let pad = f64::from(SHADOW_PAD) * scale;
     let l = f64::from(geom.left.max(0));
     let t = f64::from(geom.top.max(0));
     let r = f64::from(geom.right.max(0));
@@ -1964,8 +2012,7 @@ fn paint_shadow_at(
         return 0;
     }
     let radii = geom.corner_radii(radius);
-    let spec = shadow_spec(active);
-    let cut = 4.0 * spec.sigma + 2.0;
+    let cut = shadow_reach(active, scale);
     pixels[..stride * bh].fill(0);
     // The shape's box in buffer pixels; the shadow only reaches `cut` past
     // it.  Rows above and below the box need the whole width (rounded
@@ -1979,43 +2026,43 @@ fn paint_shadow_at(
     let xe = ((x1 + cut).ceil() as usize).min(bw);
     let ys = (y0 - cut).floor().max(0.0) as usize;
     let ye = ((y1 + cut).ceil() as usize).min(bh);
-    let left_end = ((x0 + rmax).ceil() as usize).min(bw);
-    let right_start = ((x1 - rmax).floor().max(0.0) as usize).min(bw);
+    let left_end = ((x0 + rmax).ceil() as usize).min(xe);
+    let right_start = ((x1 - rmax).floor().max(0.0) as usize).clamp(left_end, xe);
+    // Between the corners an edge is straight and the distance to it is one
+    // value: per row above and below the box, and per column beside it, where
+    // every row is the first one again.
+    let sides = ((y0 + rmax).ceil() as usize)..((y1 - rmax).floor().max(0.0) as usize);
     let mut evaluated = 0;
+    // the parent covers the window; only the outside is ours
+    let mut opacity = |x: usize, y: usize| -> u8 {
+        evaluated += 1;
+        let (px, py) = (x as f64 + 0.5 - x0, y as f64 + 0.5 - y0);
+        let d = rounded_sdf_corners(px, py, ww, wh, radii);
+        if d <= 0.0 || d > cut {
+            return 0;
+        }
+        (shadow_opacity(active, scale, d) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     for y in ys..ye {
         let row = y * stride;
+        if y > sides.start && sides.contains(&y) {
+            let first = sides.start * stride;
+            for (start, end) in [(xs, left_end), (right_start, xe)] {
+                pixels.copy_within(first + start * 4..first + end * 4, row + start * 4);
+            }
+            continue;
+        }
+        // (black: the alpha is all there is to write)
+        for x in (xs..left_end).chain(right_start..xe) {
+            pixels[row + x * 4 + 3] = opacity(x, y);
+        }
         let py = y as f64 + 0.5 - y0;
-        let ranges = if py < 0.0 || py >= wh {
-            [(xs, xe), (0, 0)]
-        } else {
-            [(xs, left_end.min(xe)), (right_start.max(left_end), xe)]
-        };
-        for (start, end) in ranges {
-            for x in start..end {
-                let i = row + x * 4;
-                // the parent covers the window; only the outside is ours
-                let px = x as f64 + 0.5 - x0;
-                evaluated += 1;
-                let d = rounded_sdf_corners(px, py, ww, wh, radii);
-                if d <= 0.0 || d > cut {
-                    continue;
-                }
-                // a crisp 1 px band just outside the shape (the CSS
-                // `0 0 0 1px` ring): full at the first outside pixel, gone by
-                // the second
-                let ring = spec.ring * (1.5 - d).clamp(0.0, 1.0);
-                // the measured blurred field starts just outside that ring
-                let blur = if d >= 1.0 {
-                    spec.alpha * 0.5 * erfc(d / (spec.sigma * std::f64::consts::SQRT_2))
-                } else {
-                    0.0
-                };
-                let a = 1.0 - (1.0 - ring) * (1.0 - blur);
-                let byte = (a * 255.0).round().clamp(0.0, 255.0) as u8;
-                pixels[i] = 0;
-                pixels[i + 1] = 0;
-                pixels[i + 2] = 0;
-                pixels[i + 3] = byte;
+        if (py < 0.0 || py >= wh) && left_end < right_start {
+            let edge = [0, 0, 0, opacity(left_end, y)];
+            for px in pixels[row + left_end * 4..row + right_start * 4].chunks_exact_mut(4) {
+                px.copy_from_slice(&edge);
             }
         }
     }
@@ -2842,7 +2889,9 @@ mod tests {
     }
 
     /// The full, pre-V8 shadow loop: the reference the banded paint must
-    /// match within one level per channel.
+    /// match to the byte. At S = 1 its field is the one every
+    /// version had; above, `shadow_opacity`'s, which
+    /// `the_shadow_at_two_times_is_as_wide_as_rs_frames` pins.
     #[allow(clippy::too_many_arguments)]
     fn full_shadow(
         pixels: &mut [u8],
@@ -2852,10 +2901,10 @@ mod tests {
         active: bool,
         geom: FrameGeom,
         radius: f64,
-        pad: i32,
+        scale: u32,
     ) {
         let (bw, bh) = (width as usize, height as usize);
-        let pad = f64::from(pad);
+        let pad = f64::from(SHADOW_PAD * scale as i32);
         let l = f64::from(geom.left.max(0));
         let t = f64::from(geom.top.max(0));
         let r = f64::from(geom.right.max(0));
@@ -2863,7 +2912,10 @@ mod tests {
         let (ww, wh) = (bw as f64 - 2.0 * pad - l - r, bh as f64 - 2.0 * pad - t - b);
         let radii = geom.corner_radii(radius);
         let spec = shadow_spec(active);
-        let cut = 4.0 * spec.sigma + 2.0;
+        let cut = match scale {
+            1 => 4.0 * spec.sigma + 2.0,
+            _ => pad,
+        };
         pixels[..stride * bh].fill(0);
         for y in 0..bh {
             let row = y * stride;
@@ -2881,7 +2933,10 @@ mod tests {
                 } else {
                     0.0
                 };
-                let a = 1.0 - (1.0 - ring) * (1.0 - blur);
+                let a = match scale {
+                    1 => 1.0 - (1.0 - ring) * (1.0 - blur),
+                    _ => shadow_opacity(active, f64::from(scale), d),
+                };
                 let byte = (a * 255.0).round().clamp(0.0, 255.0) as u8;
                 pixels[i] = 0;
                 pixels[i + 1] = 0;
@@ -2903,7 +2958,6 @@ mod tests {
             ((640, 480), 2),
             ((1280, 800), 2),
         ] {
-            let pad = SHADOW_PAD * scale as i32;
             let (bw, bh) = shadow_size(surface);
             let width = bw.saturating_mul(scale as u16);
             let height = bh.saturating_mul(scale as u16);
@@ -2933,11 +2987,11 @@ mod tests {
                     scale,
                 );
             }
-            full_shadow(&mut full, width, height, stride, true, geom, radius, pad);
+            full_shadow(&mut full, width, height, stride, true, geom, radius, scale);
             for (i, (a, b)) in banded.iter().zip(&full).enumerate() {
-                assert!(
-                    (i16::from(*a) - i16::from(*b)).abs() <= 1,
-                    "surface {surface:?} at S {scale}: byte {i} is {a}, full paint has {b}"
+                assert_eq!(
+                    a, b,
+                    "surface {surface:?} at S {scale}: byte {i} and the full paint's"
                 );
             }
         }
@@ -2961,7 +3015,7 @@ mod tests {
             true,
             FrameGeom::ADWAITA,
             12.0,
-            SHADOW_PAD,
+            1,
         );
         // top and bottom bands (two cuts each) plus the two side bands in
         // between: (4*cut*width + 2*cut*height), rounded generously up
@@ -2976,6 +3030,75 @@ mod tests {
             width,
             height
         );
+    }
+
+    /// The shadow's opacity (0..255) per buffer pixel outward from the middle
+    /// of each side of a framed window at scale `s`: one profile, as the
+    /// field has no offset.
+    fn shadow_profile(active: bool, s: u32) -> Vec<u8> {
+        let (w, h) = shadow_size((300, 200));
+        let (width, height) = (w * s as u16, h * s as u16);
+        let stride = usize::from(width) * 4;
+        let mut px = vec![0u8; stride * usize::from(height)];
+        let geom = FrameGeom {
+            header: HEADER_HEIGHT * s as i32,
+            left: RESIZE_MARGIN * s as i32,
+            right: RESIZE_MARGIN * s as i32,
+            top: RESIZE_MARGIN * s as i32,
+            bottom: RESIZE_MARGIN * s as i32,
+            tiles: 0,
+        };
+        let radius = 15.0 * f64::from(s);
+        paint_shadow_scaled(&mut px, width, height, stride, active, geom, radius, s);
+        let inset = ((SHADOW_PAD + RESIZE_MARGIN) * s as i32) as usize;
+        let (w, h) = (usize::from(width), usize::from(height));
+        let at = |x: usize, y: usize| px[y * stride + x * 4 + 3];
+        let out = |f: &dyn Fn(usize) -> u8| (0..SHADOW_PAD as usize * s as usize).map(f).collect();
+        let left: Vec<u8> = out(&|d| at(inset - 1 - d, h / 2));
+        let right: Vec<u8> = out(&|d| at(w - inset + d, h / 2));
+        let top: Vec<u8> = out(&|d| at(w / 2, inset - 1 - d));
+        let bottom: Vec<u8> = out(&|d| at(w / 2, h - inset + d));
+        assert_eq!((&left, &left, &left), (&right, &top, &bottom));
+        left
+    }
+
+    #[test]
+    fn the_shadow_at_two_times_is_as_wide_as_rs_frames() {
+        // GNOME 50.1's own X11 frame at S = 2 (ux_pixels, S2-light `ref`: the
+        // same on its four sides): the field reaches 38 px out, 19 logical
+        // ones as at S = 1. The bridge painted S = 1's pixels (59, 40, 34,
+        // 28, ... none from the 16th on): half as wide
+        let r = [
+            56, 54, 41, 39, 35, 32, 29, 27, 25, 23, 20, 18, 17, 15, 14, 13, 12, 11, 10, 9, 8, 8, 7,
+            6, 5, 5, 4, 4, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1,
+        ];
+        let b = shadow_profile(true, 2);
+        for (d, a) in b.iter().enumerate() {
+            let r: u8 = r.get(d).copied().unwrap_or(0);
+            assert!(a.abs_diff(r) <= 1, "{d} px out: {a}, R has {r}: {b:?}");
+        }
+        // its unfocused one, read off a wallpaper that shows steps of 2
+        let r = [
+            28, 26, 17, 15, 13, 13, 13, 11, 11, 9, 9, 9, 8, 8, 6, 6, 6, 4, 4, 4, 4, 2, 2, 2, 2, 2,
+            2, 2,
+        ];
+        let b = shadow_profile(false, 2);
+        for (d, a) in b.iter().enumerate() {
+            let r: u8 = r.get(d).copied().unwrap_or(0);
+            assert!(a.abs_diff(r) <= 2, "{d} px out: {a}, R has {r}: {b:?}");
+        }
+    }
+
+    #[test]
+    fn the_shadow_at_one_times_is_the_one_it_was() {
+        let none = |v: &[u8], n: usize| assert!(v[n..].iter().all(|a| *a == 0), "{v:?}");
+        let b = shadow_profile(true, 1);
+        let was = [59, 40, 34, 28, 23, 18, 14, 11, 8, 6, 4, 3, 2, 1, 1];
+        assert_eq!(b[..15], was);
+        none(&b, 15);
+        let b = shadow_profile(false, 1);
+        assert_eq!(b[..11], [46, 21, 16, 12, 9, 6, 4, 3, 2, 1, 1]);
+        none(&b, 11);
     }
 
     #[test]
@@ -3688,6 +3811,11 @@ mod tests {
         assert!((b.blur - 6.0).abs() < f64::EPSILON);
         // the pad covers the rendered field (4 sigma + the 1 px ring)
         assert!(f64::from(SHADOW_PAD) >= 4.0 * a.sigma + 1.0);
+        // and the stylesheet's own, above S = 1: nothing is cut off at its end
+        for active in [true, false] {
+            let end = f64::from(SHADOW_PAD) * 2.0;
+            assert!(shadow_opacity(active, 2.0, end) * 255.0 < 0.5);
+        }
     }
 
     #[test]
