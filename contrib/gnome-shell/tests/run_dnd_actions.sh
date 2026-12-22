@@ -110,6 +110,7 @@ input() { local name=$1; shift
 peer() { local role=$1 out=$2; shift 2
   python3 "$HERE/dnd_peer.py" "$role" --out "$out" "$@" >>"$out.log" 2>&1 & echo $!; }
 wait_ready() { for i in $(seq 150); do grep -q '"event": "ready"' "$1" 2>/dev/null && return 0; sleep 0.1; done; return 1; }
+wait_event() { for i in $(seq 200); do grep -q "\"event\": \"$2\"" "$1" 2>/dev/null && return 0; sleep 0.05; done; return 1; }
 cmd() { printf '%s\n' "$*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"; sleep 0.3; }
 rect() { # title -> X Y W H from the probe's desk.jsonl
   python3 - "$OUT/desk.jsonl" "$1" <<'P'
@@ -327,7 +328,14 @@ run_side() { # name side srole trole keys prefer sargs
   c+=(mark "$name.$side.press" press "$sx" "$sy" sleep 200)
   local i
   for i in $(seq 1 12); do c+=(move $(( sx + (tx - sx) * i / 12 )) $(( sy + (ty - sy) * i / 12 )) sleep 25); done
-  c+=(move "$tx" "$ty" sleep 200)
+  c+=(move "$tx" "$ty")
+  input "$name.$side.over" "${c[@]}"
+  # the drag is over the target once the target has heard of it: on a loaded host its process can be several
+  # 100 ms late, and a key pressed before (Escape) meets a drag no target has answered yet, whose action is none
+  # (with Shift held, a source that only copies offers nothing: the target hears of no drag, on R as on B)
+  [ "$name" = x-x-shift-before-copyonly ] || wait_event "$dir/target" drag-motion ||
+    echo "run_dnd_actions.sh: $name.$side: the target heard of no drag in 10 s" >&2
+  c=(sleep 200)
   # shellcheck disable=SC2207
   c+=($(keys_mid "$keys"))
   c+=(move "$tx" "$ty" sleep 300 mark "$name.$side.release" release)
