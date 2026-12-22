@@ -1937,6 +1937,7 @@ impl Bed {
 
     /// [`Bed::new`] for a test that needs `wp_cursor_shape_manager_v1` (P2: the
     /// cursor over a window that is not alive); every bed's fake announces it.
+    #[cfg(feature = "gnome")]
     pub(super) fn with_cursor_shape() -> Option<Bed> {
         Self::with_wm_base_version(false, [], true, false, 6)
     }
@@ -2498,7 +2499,9 @@ pub(super) mod tests {
     /// P1 helper: a toplevel of the client, mapped as production maps one
     /// (`ShowWindows` redirects every toplevel's content, MANUAL) and shown.
     /// `kind`: its `_NET_WM_WINDOW_TYPE`, set before the map (as a toolkit
-    /// does), if any.
+    /// does), if any. Only the two `gnome` tests below ask for one, and
+    /// setting the type is the `gnome` half of this module: gated with them.
+    #[cfg(feature = "gnome")]
     fn shown_toplevel(
         bed: &mut Bed,
         (x, y, w, h): (i16, i16, u16, u16),
@@ -2517,6 +2520,7 @@ pub(super) mod tests {
     /// P1 helper: `w` is about to paint its first frame: it has painted
     /// nothing yet (the testbed's windows paint at their map) and nothing
     /// holds the frame.
+    #[cfg(feature = "gnome")]
     fn before_first_frame(bed: &mut Bed, w: Window) {
         let s = bed.state.windows.get_mut(&w).expect("shown");
         s.frames = 0;
@@ -2526,6 +2530,7 @@ pub(super) mod tests {
     /// P1 helper: the client draws the whole of `w` and the bridge paints it
     /// (`try_paint`; its first frame waits for a damage after its map, which
     /// this is).
+    #[cfg(feature = "gnome")]
     fn painted(bed: &mut Bed, w: Window) {
         let gc = bed.client.generate_id().unwrap();
         bed.client
@@ -8641,6 +8646,11 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// A frozen window's invisible commit goes again on a configure, a new
+    /// scale and the client's own resize. The scale it is framed at comes
+    /// from the window sync, whose testbed helpers need the extension's
+    /// D-Bus: a `gnome` test.
+    #[cfg(feature = "gnome")]
     #[test]
     fn a_frozen_parents_invisible_commit_follows_a_configure_a_new_scale_and_the_clients_resize() {
         // what the frozen window would show changes: the invisible first
@@ -12636,6 +12646,7 @@ pub(super) mod tests {
 
     /// The (r, g, b) of logical pixel (x, y) of `w`'s attached header buffer
     /// (S = 1).
+    #[cfg(feature = "gnome")]
     fn header_pixel(bed: &Bed, w: Window, (x, y): (usize, usize)) -> (u8, u8, u8) {
         let c = bed.state.windows[&w].chrome.as_ref().expect("a chrome");
         let commit = buffer_commit(bed, c.surface.id().protocol_id());
@@ -12717,6 +12728,7 @@ pub(super) mod tests {
 
     /// Presses `w`'s header control `b` (its centre) with button 1: whether
     /// the header took the press.
+    #[cfg(feature = "gnome")]
     fn press_control(bed: &mut Bed, w: Window, b: crate::xvfb::decor::Button, serial: u32) -> bool {
         let s = &bed.state.windows[&w];
         let c = s.chrome.as_ref().unwrap();
@@ -12988,6 +13000,7 @@ pub(super) mod tests {
 
     /// Whether fontconfig gives DejaVu Sans for "DejaVu Sans" here (the
     /// fonts GNOME's own Xwayland was measured with: 37 at 11 pt, 45 at 24).
+    #[cfg(feature = "gnome")]
     fn dejavu_here() -> bool {
         match std::process::Command::new("fc-match")
             .args(["-f", "%{family}", "DejaVu Sans:bold"])
@@ -13020,6 +13033,7 @@ pub(super) mod tests {
 
     /// A framed window `size` big at (60, 100) with WM_NORMAL_HINTS `hints`
     /// (18 values; None: none), shown and painted.
+    #[cfg(feature = "gnome")]
     fn shown_framed_sized(bed: &mut Bed, size: (u16, u16), hints: Option<[u32; 18]>) -> Window {
         let w = unmapped_window(bed, (60, 100, size.0, size.1));
         if let Some(h) = hints {
@@ -13047,6 +13061,7 @@ pub(super) mod tests {
     }
 
     /// The window geometry size of `w`'s newest content commit (logical).
+    #[cfg(feature = "gnome")]
     fn committed_size(bed: &Bed, w: Window) -> (i32, i32) {
         let g = buffer_commit(bed, bed.state.windows[&w].surface.id().protocol_id())
             .geometry
@@ -13055,6 +13070,7 @@ pub(super) mod tests {
     }
 
     /// The X window's (y, width, height) on the X server.
+    #[cfg(feature = "gnome")]
     fn x_geometry(bed: &Bed, w: Window) -> (i16, u16, u16) {
         let g = bed.state.x.get_geometry(w).unwrap().reply().unwrap();
         (g.y, g.width, g.height)
@@ -13194,6 +13210,7 @@ pub(super) mod tests {
 
     /// WM_NORMAL_HINTS with PMinSize `min`, PMaxSize `max` (0: none),
     /// PBaseSize `base` and PResizeInc `inc` (None: none).
+    #[cfg(feature = "gnome")]
     fn hints18(
         min: Option<(u32, u32)>,
         max: Option<(u32, u32)>,
@@ -13898,6 +13915,7 @@ pub(super) mod tests {
     }
 
     /// `_NET_FRAME_EXTENTS` of `w` as its client reads it (None: no property).
+    #[cfg(feature = "gnome")]
     fn frame_extents_of(bed: &Bed, w: Window) -> Option<Vec<u32>> {
         let atom = bed.atom(b"_NET_FRAME_EXTENTS");
         let r = bed
@@ -14465,6 +14483,10 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// A committed frame of a framed window reports the frame's own rect as
+    /// its geometry. It sets the frame's scale with `set_sync_scale`, whose
+    /// helper builds the window sync (the extension's D-Bus): a `gnome` test.
+    #[cfg(feature = "gnome")]
     #[test]
     fn a_framed_commit_sends_the_visible_frame_as_its_geometry() {
         let Some(mut bed) = framed_bed(true) else {
@@ -14533,9 +14555,11 @@ pub(super) mod tests {
     }
 
     /// A subsurface's last `set_position`, if any.
+    #[cfg(feature = "gnome")]
     type Position = Option<(i32, i32)>;
 
     /// The header subsurface's last position, and the shadow's.
+    #[cfg(feature = "gnome")]
     fn chrome_positions(bed: &Bed, w: Window) -> (Position, Position) {
         let c = bed.state.windows[&w].chrome.as_ref().expect("chrome");
         let (header, shadow) = (
@@ -14901,6 +14925,7 @@ pub(super) mod tests {
 
     /// A framed window shown with the WM_NORMAL_HINTS `hints` set before it
     /// maps (as [`shown_framed`] otherwise).
+    #[cfg(feature = "gnome")]
     fn shown_framed_hinted(bed: &mut Bed, hints: &[u32; 18]) -> Window {
         let w = bed.client.generate_id().unwrap();
         bed.client
@@ -15090,6 +15115,10 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// UX-27: a configure's W x H gives the X window W x (H - header), the
+    /// border counted once. The header's scale comes from the window sync
+    /// (the extension's D-Bus): a `gnome` test.
+    #[cfg(feature = "gnome")]
     #[test]
     fn configure_size_gives_the_x_window_w_by_h_minus_header_border_once() {
         let Some(mut bed) = framed_bed(true) else {
@@ -15117,6 +15146,11 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// mutter places a frame at map by the client's `win_gravity` (R:
+    /// `adjust_for_gravity()`, mutter 50.1 window-x11.c:398), which needs the
+    /// header the window sync gives it (the extension's D-Bus): a `gnome`
+    /// test.
+    #[cfg(feature = "gnome")]
     #[test]
     fn win_gravity_places_the_frame_at_map_as_mutter_would() {
         let Some(mut bed) = framed_bed(true) else {
@@ -16141,6 +16175,7 @@ pub(super) mod tests {
 
     /// A window of `depth` (24 via CopyFromParent, or 32 with a matching
     /// visual), shown and settled, with its buffers ready.
+    #[cfg(feature = "gnome")]
     fn shown_depth(bed: &mut Bed, depth: u8, width: u16, height: u16) -> Window {
         let id = bed.client.generate_id().unwrap();
         let root = bed.root;
@@ -17191,6 +17226,7 @@ pub(super) mod tests {
         }
     }
 
+    #[cfg(feature = "gnome")]
     fn last_opaque(bed: &Bed, w: Window) -> Option<Vec<(i32, i32, i32, i32)>> {
         let surface = bed.state.windows[&w].surface.id().protocol_id();
         buffer_commit(bed, surface).opaque
@@ -17934,6 +17970,7 @@ pub(super) mod tests {
     }
 
     /// How many `set_opaque_region` requests `w`'s surface got.
+    #[cfg(feature = "gnome")]
     fn opaque_sets(bed: &Bed, w: Window) -> u32 {
         let surface = bed.state.windows[&w].surface.id().protocol_id();
         bed.mutter

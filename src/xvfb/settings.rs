@@ -86,6 +86,8 @@ const SCHEMAS: &[&str] = &[
     "org.gnome.desktop.background",
 ];
 
+/// The namespaces `ReadAll` is asked for: only [`portal_load`] asks (D-Bus).
+#[cfg(feature = "gnome")]
 const PORTAL_NAMESPACES: &[&str] = SCHEMAS;
 
 impl GnomeSettings {

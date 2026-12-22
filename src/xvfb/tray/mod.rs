@@ -29,10 +29,49 @@ pub mod menu;
 #[cfg(feature = "gnome")]
 pub mod notify;
 pub mod pixels;
+#[cfg(feature = "gnome")]
 pub mod pointer;
 #[cfg(feature = "gnome")]
 pub mod session;
 pub mod tokens;
+
+// The tray's two session-bus halves are the `gnome` feature's (they need
+// `zbus`): the pointer of the desktop the extension shows, and the
+// StatusNotifierItems of the icons. Without it the tray never runs
+// (`Config::tray` is false), and the same APIs answer what an absent
+// extension would: no pointer, no bus thread.
+#[cfg(not(feature = "gnome"))]
+pub mod pointer {
+    use super::clicks::default_point;
+
+    /// Where a click without a position lands: the corner of a primary
+    /// monitor none is known of (the same answer [`default_point`] gives an
+    /// extension that reports no monitors).
+    pub fn point() -> (i32, i32) {
+        default_point(&[], None)
+    }
+}
+
+#[cfg(not(feature = "gnome"))]
+pub mod session {
+    use std::sync::mpsc::{Receiver, Sender};
+
+    use super::clicks::Command;
+    use super::manager::Event;
+
+    /// Nothing is exported, so there is nothing to stop.
+    pub struct Session;
+
+    /// The icons' events go nowhere: no session bus without the `gnome`
+    /// feature (the same `Option<Receiver>` the bus thread ends on).
+    pub fn start(
+        _events: Option<Receiver<Event>>,
+        _address: Option<String>,
+        _commands: Sender<Command>,
+    ) -> Session {
+        Session
+    }
+}
 
 use crate::xvfb::Auth;
 
@@ -179,5 +218,23 @@ mod tests {
         assert!(is_tray_client(0x200000));
         assert!(!is_tray_client(0x400000));
         set_connection_base(0);
+    }
+
+    /// A build without the `gnome` feature has no session bus, so the tray
+    /// answers what an absent extension does: no pointer, and a bus thread
+    /// that exports nothing. Only this test and `manager`'s call have these
+    /// two stubs as a user, and only a `--features xvfb` build without
+    /// `gnome` compiles them at all.
+    #[cfg(not(feature = "gnome"))]
+    #[test]
+    fn a_build_without_the_gnome_backend_exports_no_tray_session() {
+        // The pointer of no desktop: the corner a positionless click gets when
+        // no monitor is known (the top bar's status icons of a 1024x768 primary).
+        assert_eq!(pointer::point(), clicks::default_point(&[], None));
+        assert_eq!(pointer::point(), (960, 16));
+        // The bus thread of no bus: it takes the icons' events and the
+        // commands' sender, starts nothing, and has nothing to stop.
+        let (tx, _rx) = std::sync::mpsc::channel::<clicks::Command>();
+        let _session = session::start(None, None, tx);
     }
 }

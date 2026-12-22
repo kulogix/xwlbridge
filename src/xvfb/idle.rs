@@ -18,7 +18,9 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::mpsc::{self, Sender};
+#[cfg(feature = "gnome")]
+use std::sync::mpsc;
+use std::sync::mpsc::Sender;
 
 /// What a suspend is turned into on the session bus.
 pub trait Inhibitor {
@@ -43,6 +45,7 @@ pub struct Suspenders<I: Inhibitor> {
     clients: HashMap<u32, Client>,
 }
 
+#[cfg_attr(not(any(test, feature = "gnome")), allow(dead_code))] // the worker that calls these is the `gnome` feature's
 impl<I: Inhibitor> Suspenders<I> {
     pub fn new(inhibitor: I) -> Suspenders<I> {
         Suspenders {
@@ -154,7 +157,10 @@ impl Inhibitor for Dbus {
     }
 }
 
-/// What the -showwindows thread tells the inhibit worker.
+/// What the -showwindows thread tells the inhibit worker. Only the worker
+/// thread reads it, and that is the `gnome` feature's: without it a command
+/// is built, sent to no one (`worker()` is `None`) and dropped.
+#[cfg_attr(not(feature = "gnome"), allow(dead_code))]
 enum Command {
     Suspend { client: u32, app: String },
     Unsuspend(u32),

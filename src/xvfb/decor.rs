@@ -554,6 +554,10 @@ pub enum TitlebarAction {
 }
 
 impl TitlebarAction {
+    /// The name GNOME's `action-*-click-titlebar` value has. Asked for by
+    /// `decor_settings` alone (the `gnome` feature's watcher), so without it
+    /// nothing parses a name.
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
     pub fn parse(s: &str) -> Option<TitlebarAction> {
         Some(match s {
             "none" => TitlebarAction::None,
@@ -1176,7 +1180,9 @@ impl Painter {
     }
 
     /// Follows the session's theme family and colour scheme: the metrics
-    /// a header of that look is painted with without a lookup.
+    /// a header of that look is painted with without a lookup. Only the
+    /// settings the `gnome` build watches say a new theme (`apply_settings`).
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
     pub fn set_theme(&mut self, yaru: bool, dark: bool) {
         if (self.yaru, self.dark) != (yaru, dark) {
             (self.yaru, self.dark) = (yaru, dark);

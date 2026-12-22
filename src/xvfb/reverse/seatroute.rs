@@ -1967,6 +1967,7 @@ mod bed_tests {
 
     /// The desktop's relative motion with distinct accelerated and
     /// unaccelerated deltas, as mutter sends it in a motion's frame.
+    #[cfg(feature = "gnome")]
     fn relative_pair(bed: &mut Bed, (dx, dy): (f64, f64), (dxu, dyu): (f64, f64)) {
         let r = bed
             .state

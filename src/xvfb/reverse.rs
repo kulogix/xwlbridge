@@ -2675,8 +2675,9 @@ struct Shown {
     /// (`State::tag`; 0 for a popup and the -showscreen toplevel, which the
     /// window sync does not address). The sync keeps its own map of the
     /// current shows (`Sync::shows`); the testbed mirrors this into one it
-    /// makes after windows are shown (`set_sync_scale`).
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// makes after windows are shown (`set_sync_scale`, which is the `gnome`
+    /// tests' helper: only they read this back).
+    #[cfg_attr(not(all(test, feature = "gnome")), allow(dead_code))]
     tag_show: winsync::Show,
     /// The last never-focusable value the desktop was told (`SetNoFocus`, E14): a WM_HINTS or
     /// WM_PROTOCOLS change sends it again only when it changes (urgency toggles WM_HINTS too).
@@ -4291,9 +4292,12 @@ struct State {
     /// for its frame decision (`blank_header_height`).
     blank_header: Option<(String, f64, i32)>,
     /// GNOME's accent colour name (doctor/table; Adwaita headerbars do not
-    /// paint it).
+    /// paint it). Only `apply_settings` gives it a value, and the settings it
+    /// applies come from D-Bus (the `gnome` feature's).
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
     accent: String,
-    /// The live settings' origin, as last logged.
+    /// The live settings' origin, as last logged (as `accent`).
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
     settings_origin: Option<&'static str>,
     /// GNOME's live settings, when the gnome build can watch them.
     #[cfg(feature = "gnome")]
@@ -5656,7 +5660,10 @@ impl State {
     }
 
     /// Applies a GNOME settings snapshot: layout, actions, font, scheme and
-    /// accent, then repaints the headers once (not per client frame).
+    /// accent, then repaints the headers once (not per client frame). The
+    /// snapshots come from `decor_settings`'s watcher, which is the `gnome`
+    /// feature's (D-Bus): without it [`State::poll_settings`] has none.
+    #[cfg(feature = "gnome")]
     fn apply_settings(&mut self, s: &decor_settings::Settings) {
         self.dark = s.dark;
         self.yaru = decor::yaru_theme(&s.gtk_theme);

@@ -28,6 +28,9 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features gnome,xvfb -- -D warnings
+      # the Xvfb engine on its own: src/xvfb/ without the GNOME backend (and the `not(gnome)` stubs of the
+      # D-Bus halves) is compiled by no other step here: the default build has no Xvfb engine at all
+      - run: cargo clippy --all-targets --features xvfb -- -D warnings
       - run: cargo test
       - run: cargo test --features gnome,xvfb
       - run: cargo build --release --features gnome,xvfb
