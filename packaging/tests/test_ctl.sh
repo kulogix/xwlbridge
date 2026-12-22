@@ -181,7 +181,8 @@ unhostlike() { kill $HOSTLIKE 2>/dev/null; wait $HOSTLIKE 2>/dev/null; HOSTLIKE=
 # $FAKE_DIR/ext_write_delay: the edit lands 0.3 s after the answer; $FAKE_DIR/shell_own_settings: the shell's
 # settings are not the ones gsettings reaches, so its edit is not seen), gnome-shell --version, busctl (ShellVersion
 # $FAKE_SHELL_VERSION, default 50.1, while $FAKE_DIR/shell_running exists; the window extension's Version() while
-# $FAKE_DIR/ext_active exists)
+# $FAKE_DIR/ext_active exists: this release's, or the version $FAKE_DIR/ext_running names; with $FAKE_DIR/ext_old
+# the one of 0.3.0, which has no VersionName(); with $FAKE_DIR/ext_mute VersionName() gets no answer)
 mkdir -p "$T/fakegnome"
 cat >"$T/fakegnome/gsettings" <<'EOS'
 #!/bin/bash
@@ -242,7 +243,12 @@ cat >"$T/fakegnome/busctl" <<'EOS'
 case "$*" in
   *"get-property org.gnome.Shell /org/gnome/Shell org.gnome.Shell ShellVersion") [ -e "$FAKE_DIR/shell_running" ] && echo "s \"${FAKE_SHELL_VERSION:-50.1}\"";;
   *"org.xwlbridge.Windows1 Version") [ -e "$FAKE_DIR/ext_active" ] && echo "u 1";;
-  *"org.xwlbridge.Windows1 Features") [ -e "$FAKE_DIR/ext_active" ] && { [ -e "$FAKE_DIR/ext_notags" ] && echo "as 0" || echo 'as 2 "move-resize" "state"'; };;
+  *"org.xwlbridge.Windows1 Features") [ -e "$FAKE_DIR/ext_active" ] || exit 1
+    if [ -e "$FAKE_DIR/ext_notags" ]; then echo "as 0"; elif [ -e "$FAKE_DIR/ext_old" ]; then echo 'as 2 "move-resize" "state"'
+    else echo 'as 3 "move-resize" "state" "version-name"'; fi;;
+  *"org.xwlbridge.Windows1 VersionName") [ -e "$FAKE_DIR/ext_active" ] && [ ! -e "$FAKE_DIR/ext_mute" ] || exit 1
+    [ -e "$FAKE_DIR/ext_old" ] && { echo "Call failed: No such method “VersionName”" >&2; exit 1; }
+    echo "s \"$(cat "$FAKE_DIR/ext_running" 2>/dev/null || echo "$FAKE_EXT_VERSION")\"";;
   *"GetNameOwner s org.xwlbridge.Windows") [ -e "$FAKE_DIR/ext_active" ] && { [ -e "$FAKE_DIR/ext_squatter" ] && echo 's ":1.73"' || echo 's ":1.5"'; };;
   *"GetNameOwner s org.gnome.Shell") [ -e "$FAKE_DIR/shell_running" ] && echo 's ":1.5"';;
   *"GetConnectionUnixProcessID s "*) echo "u 4242";;
@@ -648,6 +654,9 @@ chmod 755 "$T/fakebin/rpm"
 printf '#!/bin/sh\nexit 0\n' >"$T/fakebin/vncserver-x11"; chmod 755 "$T/fakebin/vncserver-x11"
 cp "$HERE/../install.sh" "$HERE/../uninstall.sh" "$HERE/../xwlbridge-realvnc.service.in" "$HERE/../xwlbridge.service.in" "$HERE/../xwlbridge-status.desktop.in" "$HERE/../xwlbridge.conf" "$T/pkg/bin/"
 EXT_UUID=xwlbridge-windows@xwlbridge
+# the version name of the extension in this tree
+EXT_V=$(sed -n 's/.*"version-name": "\([^"]*\)".*/\1/p' "$HERE/../../contrib/gnome-shell/xwlbridge-windows@xwlbridge/metadata.json")
+export FAKE_EXT_VERSION=$EXT_V
 mkdir -p "$T/pkg/bin/gnome-shell"; cp -r "$HERE/../../contrib/gnome-shell/$EXT_UUID" "$T/pkg/bin/gnome-shell/"   # the bundle's layout
 before=$(cd "$H2" && find . | sort)
 out=$(HOME=$H2 XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$T/pkg/bin/install.sh" --bin "$T/pkg/bin/xwlbridge" 2>&1); rc=$?
@@ -876,12 +885,51 @@ if command -v python3 >/dev/null; then
   printf '%s\n' "['$EXT_UUID']" >"$FD/gsettings.d/enabled-extensions"; : >"$FD/shell_running"
   out=$(wdoc); check "doctor: enabled but not loaded by this session -> warn: log out and in" grep -q "^warn .*has not loaded it: log out and in once" <<<"$out"
   : >"$FD/ext_active"
-  out=$(wdoc); check "doctor: active -> ok with version and API" grep -q "^ok window extension $EXT_UUID 1.0 is active (API v1)" <<<"$out"
+  out=$(wdoc); check "doctor: active -> ok with version and API" grep -q "^ok window extension $EXT_UUID $EXT_V is active (API v1)" <<<"$out"
   : >"$FD/ext_squatter"
   out=$(wdoc); check "doctor: the name held by a process that is not gnome-shell -> warn, naming it" grep -q "^warn org.xwlbridge.Windows is held by :1.73 (pid 4242), which is not gnome-shell" <<<"$out"
   rm -f "$FD/ext_squatter"; : >"$FD/ext_notags"
   out=$(wdoc); check "doctor: a mutter without window tags (no move-resize) -> warn" grep -q "^warn .*can't move windows here" <<<"$out"
-  rm -f "$FD/ext_notags" "$FD/ext_active"; printf 'true\n' >"$FD/gsettings.d/disable-user-extensions"
+  rm -f "$FD/ext_notags"
+  # which version runs: GNOME Shell loads an extension's files at login only, so after an upgrade the old one runs on
+  EXT_SRC_DIR=$HERE/../../contrib/gnome-shell/$EXT_UUID
+  check "the extension has a version name of its own (every one up to 0.3.0 said 1.0)" bash -c '[ -n "$1" ] && [ "$1" != 1.0 ]' _ "$EXT_V"
+  check "  ...the same in metadata.json, extension.js and the ctl" bash -c 'grep -qxF "const VERSION_NAME = '"'"'$1'"'"';" "$2" && grep -qE "^WINDOWS_EXT_VERSION=${1//./\\.}( |\$)" "$3"' _ "$EXT_V" "$EXT_SRC_DIR/extension.js" "$CTL"
+  wdetail() { FAKE_DIR=$FD PATH="$T/fakegnome:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["detail"].replace("\n", " / ") if c else "missing")'; }
+  : >"$FD/ext_old"
+  out=$(wdoc); check "doctor: upgraded, GNOME Shell still runs 0.3.0's extension -> warn: log out and in" \
+    grep -qxF "warn window extension $EXT_UUID $EXT_V is installed ($WE), but GNOME Shell still runs version 1.0: log out and in once" <<<"$out"
+  # the same with a system-wide copy (the Debian package's upgrade)
+  mv "$WE" "$T/we.away"; out=$(wdoc); mv "$T/we.away" "$WE"
+  check "  ...the package's upgrade too" grep -qxF "warn window extension $EXT_UUID $EXT_V is installed ($SE), but GNOME Shell still runs version 1.0: log out and in once" <<<"$out"
+  rm -f "$FD/ext_old"
+  out=$(wdoc); check "  ...after the login: ok" grep -q "^ok window extension $EXT_UUID $EXT_V is active (API v1) ($WE)" <<<"$out"
+  # a later upgrade, from this release's extension to a newer one
+  sed -i 's/"version-name": "[^"]*"/"version-name": "99.1"/' "$WE/metadata.json"
+  out=$(wdoc); check "doctor: a later version installed, this one still runs -> warn: log out and in, naming both" \
+    grep -qxF "warn window extension $EXT_UUID 99.1 is installed ($WE), but GNOME Shell still runs version $EXT_V: log out and in once" <<<"$out"
+  # an old copy that is also the installed one: a login would load it again
+  sed -i 's/"version-name": "[^"]*"/"version-name": "1.0"/' "$WE/metadata.json"; : >"$FD/ext_old"
+  out=$(wdoc); check "doctor: 0.3.0's extension installed and running -> warn: not this release's" \
+    grep -qxF "warn window extension $EXT_UUID 1.0 is active ($WE), but this release comes with version $EXT_V" <<<"$out"
+  out=$(wdetail); check "  ...it hides the package's own copy: says which to delete" grep -qF "GNOME uses this copy, not the package's ($SE): delete $WE, then log out and in once." <<<"$out"
+  rm -rf "$T/xdgdata/gnome-shell"
+  out=$(wdetail); check "  ...no other copy: install.sh again" grep -qF "run its install.sh again, then log out and in once" <<<"$out"
+  mv "$WE" "$T/we.away"
+  out=$(wdoc); check "doctor: the files are gone, 0.3.0's extension still runs -> warn" \
+    grep -qxF "warn window extension $EXT_UUID 1.0 is active, but this release comes with version $EXT_V" <<<"$out"
+  mv "$T/we.away" "$WE"; cp "$EXT_SRC_DIR/metadata.json" "$WE/"
+  # turned off or missing: nothing runs, so there is no version to compare
+  rm -f "$FD/ext_active"; printf '@as []\n' >"$FD/gsettings.d/enabled-extensions"
+  out=$(wdoc); check "doctor: upgraded while the extension is turned off -> not enabled, no word of an old version" \
+    grep -qxF "warn window extension $EXT_UUID $EXT_V is installed ($WE) but not enabled" <<<"$out"
+  mv "$WE" "$T/we.away"
+  out=$(wdoc); check "doctor: upgraded without the extension -> info, not installed" grep -qxF "info window extension $EXT_UUID is not installed" <<<"$out"
+  mv "$T/we.away" "$WE"; printf '%s\n' "['$EXT_UUID']" >"$FD/gsettings.d/enabled-extensions"
+  rm -f "$FD/ext_old"; : >"$FD/ext_active"; : >"$FD/ext_mute"
+  out=$(wdoc); check "doctor: no answer to which version runs -> warn, not ok" grep -q "^warn .*did not say which version GNOME Shell runs" <<<"$out"
+  rm -f "$FD/ext_mute"
+  rm -f "$FD/ext_active"; printf 'true\n' >"$FD/gsettings.d/disable-user-extensions"
   out=$(wdoc); check "doctor: user extensions turned off by GNOME -> warn" grep -q "^warn .*GNOME has turned off all user extensions" <<<"$out"
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"
   out=$(wdoc); check "doctor: extension=off -> info" grep -q "^info .*turned off (extension=off)" <<<"$out"
@@ -1076,9 +1124,9 @@ if command -v python3 >/dev/null; then
   # the doctor looks there too, and judges a system-wide copy found there as the package's (the service enables it)
   mdoc() { FAKE_MANAGER=$T/manager_env XDG_DATA_DIRS=$T/xdg1 FAKE_DIR=$FE PATH="$T/fakemgr:$T/fakegnome:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["status"] + " " + c[0]["summary"] + " | " + c[0]["detail"].replace("\n", " / ") if c else "missing")'; }
   efresh; printf 'XDG_DATA_DIRS=%s\n' "$T/xdg2" >"$T/manager_env"; d=$(mdoc)
-  check "doctor, deb on the session's XDG_DATA_DIRS: warn, the service enables it at its next start" grep -qF "warn window extension $EXT_UUID 1.0 is installed ($T/xdg2/gnome-shell/extensions/$EXT_UUID) but not enabled | The service enables it for $ME at its next start" <<<"$d"
+  check "doctor, deb on the session's XDG_DATA_DIRS: warn, the service enables it at its next start" grep -qF "warn window extension $EXT_UUID $EXT_V is installed ($T/xdg2/gnome-shell/extensions/$EXT_UUID) but not enabled | The service enables it for $ME at its next start" <<<"$d"
   printf 'XDG_DATA_HOME=%s\nXDG_DATA_DIRS=%s\n' "$T/mdata" "$T/xdg2" >"$T/manager_env"; d=$(mdoc)
-  check "  ...install.sh's copy in the session's XDG_DATA_HOME first, as GNOME Shell loads it" grep -qF "warn window extension $EXT_UUID 1.0 is installed ($T/mdata/gnome-shell/extensions/$EXT_UUID) but not enabled | gnome-extensions enable $EXT_UUID" <<<"$d"
+  check "  ...install.sh's copy in the session's XDG_DATA_HOME first, as GNOME Shell loads it" grep -qF "warn window extension $EXT_UUID $EXT_V is installed ($T/mdata/gnome-shell/extensions/$EXT_UUID) but not enabled | gnome-extensions enable $EXT_UUID" <<<"$d"
 fi
 rm -rf "$T/xdg1" "$T/xdg2" "$T/mdata" "$T/manager_env"
 # no gsettings at all: cannot tell whether the user enabled it: a warning, nothing changed
@@ -1103,11 +1151,11 @@ conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
 if command -v python3 >/dev/null; then
   edoc() { FAKE_DIR=$FE PATH="$T/fakegnome:$T/empty:$SYS" "$C" doctor --json 2>/dev/null | python3 -c 'import json,sys; c=[c for c in json.load(sys.stdin)["checks"] if c["id"]=="gnome.windows_extension"]; print(c[0]["status"] + " " + c[0]["summary"] + " | " + c[0]["detail"].replace("\n", " / ") if c else "missing")'; }
   efresh; d=$(edoc)
-  check "doctor, deb before the first start: warn, the service enables it at its next start" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled | The service enables it for $ME at its next start" <<<"$d"
+  check "doctor, deb before the first start: warn, the service enables it at its next start" grep -q "^warn window extension $EXT_UUID $EXT_V is installed ($SX) but not enabled | The service enables it for $ME at its next start" <<<"$d"
   erun; : >"$FE/ext_active"; d=$(edoc)
-  check "doctor, deb after the first start: ok, active, the system-wide copy" grep -q "^ok window extension $EXT_UUID 1.0 is active (API v1) ($SX)" <<<"$d"
+  check "doctor, deb after the first start: ok, active, the system-wide copy" grep -q "^ok window extension $EXT_UUID $EXT_V is active (API v1) ($SX)" <<<"$d"
   rm -f "$FE/ext_active"; FAKE_DIR=$FE PATH="$T/fakegnome:$SYS" gnome-extensions disable "$EXT_UUID"; d=$(edoc)
-  check "doctor, deb turned off by the user: info, kept off, how to turn it on" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) and turned off for $ME, which the service keeps (turned off after it was enabled on .* | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
+  check "doctor, deb turned off by the user: info, kept off, how to turn it on" grep -q "^info window extension $EXT_UUID $EXT_V is installed ($SX) and turned off for $ME, which the service keeps (turned off after it was enabled on .* | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
   efresh; conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5" "extension=off"; d=$(edoc)
   check "doctor, deb with extension=off: info, how to use it (the next start enables it)" grep -q "^info .*turned off (extension=off); still installed in $SX | .*xwlbridge-ctl config set extension auto, then xwlbridge-ctl restart: the service's next start enables it" <<<"$d"
   d=$(FAKE_SHELL_VERSION=46.0 edoc)
@@ -1115,30 +1163,30 @@ if command -v python3 >/dev/null; then
   conf "engine=builtin" "server=$T/rvnc/vncserver-x11" "uidisplay=:5"
   # a GNOME Shell the extension is not for (Ubuntu 24.04's 46): the service leaves it off, and the doctor says so
   efresh; d=$(FAKE_SHELL_VERSION=46.0 edoc)
-  check "doctor, deb on GNOME Shell 46.0: info, not for this shell, no promise of an enable" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) and is for GNOME Shell 49, 50; GNOME Shell 46.0 does not load it, so the service leaves it off | " <<<"$d"
+  check "doctor, deb on GNOME Shell 46.0: info, not for this shell, no promise of an enable" grep -q "^info window extension $EXT_UUID $EXT_V is installed ($SX) and is for GNOME Shell 49, 50; GNOME Shell 46.0 does not load it, so the service leaves it off | " <<<"$d"
   FAKE_SHELL_VERSION=46.0 erun; d=$(FAKE_SHELL_VERSION=46.0 edoc)
   check "  ...and a start leaves it so" bash -c '[ "$1" = yes ] && grep -q "^info .*GNOME Shell 46.0 does not load it, so the service leaves it off" <<<"$2"' _ "$(started && untouched && echo yes)" "$d"
   printf 'true\n' >"$FE/gsettings.d/disable-extension-version-validation"; d=$(FAKE_SHELL_VERSION=46.0 edoc)
-  check "  ...with disable-extension-version-validation (GNOME loads it anyway): warn, the service enables it" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled | The service enables it for $ME at its next start" <<<"$d"
+  check "  ...with disable-extension-version-validation (GNOME loads it anyway): warn, the service enables it" grep -q "^warn window extension $EXT_UUID $EXT_V is installed ($SX) but not enabled | The service enables it for $ME at its next start" <<<"$d"
   # an administrator's lock: the doctor names the lock, not the user
   efresh; echo enabled-extensions >"$FE/gs_locked"; erun; d=$(edoc); rm -f "$FE/gs_locked"
-  check "doctor, deb with enabled-extensions locked: warn, the lock, who can lift it" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled, and can't be: an administrator locked GNOME's list of enabled extensions (gsettings writable org.gnome.shell enabled-extensions: false) | Only the administrator can enable it for $ME now" <<<"$d"
+  check "doctor, deb with enabled-extensions locked: warn, the lock, who can lift it" grep -q "^warn window extension $EXT_UUID $EXT_V is installed ($SX) but not enabled, and can't be: an administrator locked GNOME's list of enabled extensions (gsettings writable org.gnome.shell enabled-extensions: false) | Only the administrator can enable it for $ME now" <<<"$d"
   # a first enable that died holding the marker, and one in progress
   efresh; mkdir -p "${MK%/*}"; echo "enabling 2026-10-01T10:00:00Z" >"$MK"; touch -d '3 minutes ago' "$MK"; d=$(edoc)
-  check "doctor, deb after an interrupted first enable: warn, interrupted (not the user's choice), the next start enables it" grep -q "^warn window extension $EXT_UUID 1.0 is installed ($SX) but not enabled: the service's first enable on 2026-10-01T10:00:00Z was interrupted | The service enables it for $ME at its next start" <<<"$d"
+  check "doctor, deb after an interrupted first enable: warn, interrupted (not the user's choice), the next start enables it" grep -q "^warn window extension $EXT_UUID $EXT_V is installed ($SX) but not enabled: the service's first enable on 2026-10-01T10:00:00Z was interrupted | The service enables it for $ME at its next start" <<<"$d"
   touch "$MK"; d=$(edoc)
-  check "doctor, deb while a start is enabling it: info" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX): the service is enabling it for $ME (since 2026-10-01T10:00:00Z)" <<<"$d"
+  check "doctor, deb while a start is enabling it: info" grep -q "^info window extension $EXT_UUID $EXT_V is installed ($SX): the service is enabling it for $ME (since 2026-10-01T10:00:00Z)" <<<"$d"
   # turned off before the first start (in disabled-extensions, no marker yet): the next start keeps it off, so the
   # doctor promises no enable
   KEPT_PRE="and turned off for $ME, which the service keeps (it is in GNOME's list of disabled extensions, so the service's first start leaves it off)"
   efresh; printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"; d=$(edoc)
-  check "doctor, deb turned off before the first start: info, kept off, how to turn it on (no promise of an enable)" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) $KEPT_PRE | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
+  check "doctor, deb turned off before the first start: info, kept off, how to turn it on (no promise of an enable)" grep -q "^info window extension $EXT_UUID $EXT_V is installed ($SX) $KEPT_PRE | .*To turn it on: the Extensions app, or gnome-extensions enable $EXT_UUID" <<<"$d"
   erun; d2=$(edoc)
   check "  ...and the start does keep it off; the doctor then says so too" bash -c '[ "$1" = yes ] && grep -q "^info .* and turned off for .*, which the service keeps (it was off when the service first ran" <<<"$2"' _ "$(kept_off && echo yes)" "$d2"
   # an interrupted first enable, and the user turned it off since: kept off as well
   efresh; mkdir -p "${MK%/*}"; echo "enabling 2026-10-01T10:00:00Z" >"$MK"; touch -d '3 minutes ago' "$MK"
   printf '%s\n' "['$EXT_UUID']" >"$FE/gsettings.d/disabled-extensions"; d=$(edoc)
-  check "doctor, deb after an interrupted first enable, turned off since: info, kept off" grep -q "^info window extension $EXT_UUID 1.0 is installed ($SX) $KEPT_PRE" <<<"$d"
+  check "doctor, deb after an interrupted first enable, turned off since: info, kept off" grep -q "^info window extension $EXT_UUID $EXT_V is installed ($SX) $KEPT_PRE" <<<"$d"
   erun
   check "  ...and the start keeps it off" kept_off
   # extension=off and turned off before: the way back is auto plus turning it on, not a restart

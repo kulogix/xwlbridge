@@ -40,6 +40,7 @@ EOC
   export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/sysbus
   dbus-update-activation-environment HOME XDG_RUNTIME_DIR DBUS_SYSTEM_BUS_ADDRESS 2>/dev/null
   ME=$(id -un) MK=$HOME/.local/state/xwlbridge/extension-enabled
+  EXTV=$(sed -n 's/.*"version-name": "\([^"]*\)".*/\1/p' "$SYSEXT/metadata.json" 2>/dev/null)   # the package's extension
   ROLE="the window integration of -showwindows (it also tells the bridge GNOME's primary monitor on mutter 50.1)"
   version_call() { gdbus call --session --dest org.xwlbridge.Windows --object-path /org/xwlbridge/Windows --method org.xwlbridge.Windows1.Version 2>/dev/null; }
   ext_state() { gnome-extensions info "$UUID" 2>/dev/null | sed -n 's/^ *State: *//p' | head -1; }
@@ -97,7 +98,7 @@ EOC
       check "  ...ACTIVE without a new login (Version() answers)" bash -c '[ "$1" = ACTIVE ] && [ "$2" = "(uint32 1,)" ]' _ "$(ext_state)" "$(version_call)"
       check "  ...the bridge started right after it found it" said "window sync with the desktop: extension version 1"
       d=$(doctor); echo "     doctor: $d"
-      check "  ...doctor: ok, active, the system-wide copy" grep -q "^ok window extension $UUID 1.0 is active (API v1) ($SYSEXT)" <<<"$d"
+      check "  ...doctor: ok, active, the system-wide copy" grep -q "^ok window extension $UUID $EXTV is active (API v1) ($SYSEXT)" <<<"$d"
       svc --display
       check "[$ME] second start: nothing about the extension (the marker settles it)" test "$(ext_lines)" = 0
       check "  ...the bridge finds it" said "window sync with the desktop: extension version 1"
@@ -109,7 +110,7 @@ EOC
       check "  ...the bridge runs without it" said "the GNOME Shell extension $UUID is not running"
       check "  ...GNOME still has it off (INACTIVE)" test "$(ext_state)" = INACTIVE
       d=$(doctor); echo "     doctor: $d"
-      check "  ...doctor: info, the user's choice is kept" grep -q "^info window extension $UUID 1.0 is installed ($SYSEXT) and turned off for $ME, which the service keeps" <<<"$d"
+      check "  ...doctor: info, the user's choice is kept" grep -q "^info window extension $UUID $EXTV is installed ($SYSEXT) and turned off for $ME, which the service keeps" <<<"$d"
       logout; login; svc --display; lists
       check "[$ME] after a new login and a start: still off" bash -c '[ "$1" = 0 ] && [ "$2" != ACTIVE ] && [ -z "$3" ]' _ "$(ext_lines)" "$(ext_state)" "$(version_call)"
       ;;
@@ -157,7 +158,7 @@ EOC
       check "  ...nothing claimed, no marker, not enabled, GNOME has not started it" bash -c '! grep -q "enabled the GNOME Shell extension" "$1" && [ ! -e "$2" ] && ! gsettings get org.gnome.shell enabled-extensions | grep -qF "$3" && [ "$4" != ACTIVE ] && [ -z "$5" ]' _ "$SVCLOG" "$MK" "'$UUID'" "$(ext_state)" "$(version_call)"
       check "  ...the bridge runs without it" said "the GNOME Shell extension $UUID is not running"
       d=$(doctor); echo "     doctor: $d"
-      check "  ...doctor: warn, the lock (not the user's choice)" grep -q "^warn window extension $UUID 1.0 is installed ($SYSEXT) but not enabled, and can't be: an administrator locked GNOME's list of enabled extensions" <<<"$d"
+      check "  ...doctor: warn, the lock (not the user's choice)" grep -q "^warn window extension $UUID $EXTV is installed ($SYSEXT) but not enabled, and can't be: an administrator locked GNOME's list of enabled extensions" <<<"$d"
       : >"$SYNC/locked_up"
       for _ in $(seq 300); do [ -e "$SYNC/unlocked" ] && break; sleep 0.2; done
       check "[$ME] the administrator lifted the lock during the session" test "$(gsettings writable org.gnome.shell enabled-extensions)" = true

@@ -57,6 +57,7 @@ declare -A CFG=(
 )
 # the GNOME Shell extension for -showwindows' window integration (install.sh installs it; setting `extension`)
 WINDOWS_EXT=xwlbridge-windows@xwlbridge
+WINDOWS_EXT_VERSION=0.4.0   # the one that comes with this release: its version-name (see VERSION_NAME in extension.js)
 CFG_FILE=""
 CFG_ERRORS=()
 CFG_WARNINGS=()
@@ -944,10 +945,12 @@ rvnc_has_password() {
 # The window extension (-showwindows' window integration): installed where, enabled, loaded, API version.
 # Read-only: gnome-extensions info, gsettings get, and Version(), Features() and two GetNameOwner calls on the
 # session bus. Judged as the bridge judges it: the name's owner must be gnome-shell's connection (the name is
-# free while the screen is locked, so another process may hold it) and Features must list move-resize.
+# free while the screen is locked, so another process may hold it) and Features must list move-resize. GNOME Shell
+# loads an extension's files at login only, so after an upgrade the old one runs on: the running one says which it is
+# (VersionName), and is compared with the installed files and with the one this release comes with.
 doctor_windows_extension() {
   local shell_run=$1 d dir="" ver="" st="" info api enabled="" el due feats="" owner="" shell="" pid=""
-  local sysdir="" mst="" mdate="" locked="" unfit=""
+  local sysdir="" mst="" mdate="" locked="" unfit="" run="" other=""
   # where GNOME Shell finds it (ext_user_dir, ext_system_copy: the user's copy first)
   d=$(ext_user_dir)
   if [ -f "$d/metadata.json" ]; then dir=$d; elif sysdir=$(ext_system_copy); then dir=$sysdir; fi
@@ -965,6 +968,10 @@ doctor_windows_extension() {
     owner=$(t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.xwlbridge.Windows 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
     shell=$(t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetNameOwner s org.gnome.Shell 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
     [ -n "$owner" ] && pid=$(t5 busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s "$owner" 2>/dev/null | sed -n 's/^u //p')
+    # an extension without VersionName is from 0.3.0 or before: 1.0, as they all said
+    if grep -q '"version-name"' <<<"$feats"; then
+      run=$(t5 busctl --user call org.xwlbridge.Windows /org/xwlbridge/Windows org.xwlbridge.Windows1 VersionName 2>/dev/null | sed -n 's/^s "\(.*\)"$/\1/p')
+    else run=1.0; fi
   fi
   if el=$(t5 gsettings get org.gnome.shell enabled-extensions 2>/dev/null); then
     case $el in *"'$WINDOWS_EXT'"*) enabled=yes;; *) enabled=no;; esac
@@ -1008,6 +1015,21 @@ doctor_windows_extension() {
   elif [ -n "$api" ] && ! grep -q '"move-resize"' <<<"$feats"; then
     report warn gnome.windows_extension "$what answers (API v$api) but can't move windows here: its features are ${feats#as }" \
       "This mutter has no window tags (GNOME 49 or later is needed): $without"
+  elif [ -n "$api" ] && [ -z "$run" ]; then
+    report warn gnome.windows_extension "$what answers (API v$api), but did not say which version GNOME Shell runs" \
+      "Run the doctor again. If it stays so, log out and in once: GNOME loads an extension's new files at login only."
+  elif [ -n "$api" ] && [ -n "$dir" ] && [ "$run" != "$ver" ]; then
+    report warn gnome.windows_extension "$what is installed ($dir), but GNOME Shell still runs version $run: log out and in once" \
+      "GNOME loads an extension's new files at login only. Until then -showwindows has only what version $run can do."
+  elif [ -n "$api" ] && [ "$run" != "$WINDOWS_EXT_VERSION" ]; then
+    # logging out would load the same one again: the installed files are not this release's
+    other="Install this release's: run its install.sh again, then log out and in once."
+    if [ $system = 1 ]; then other="Install the xwlbridge package of this release again, then log out and in once."
+    elif sysdir=$(ext_system_copy) && grep -qF "\"$WINDOWS_EXT_VERSION\"" "$sysdir/metadata.json"; then
+      other="GNOME uses this copy, not the package's ($sysdir): delete $dir, then log out and in once."
+    fi
+    report warn gnome.windows_extension "window extension $WINDOWS_EXT $run is active${dir:+ ($dir)}, but this release comes with version $WINDOWS_EXT_VERSION" \
+      "-showwindows has only what version $run can do." "$other"
   elif [ -n "$api" ]; then
     report ok gnome.windows_extension "$what is active (API v$api)${dir:+ ($dir)}"
   elif [ -z "$dir" ]; then

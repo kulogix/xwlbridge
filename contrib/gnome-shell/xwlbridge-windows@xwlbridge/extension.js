@@ -26,8 +26,8 @@
 //   like every other method). That matches the unprivileged _XWAYLAND_MAY_GRAB_KEYBOARD announcement, which any
 //   X client can already send on GNOME's own Xwayland; Super+Escape stays non-maskable either way.
 // - Signals about windows are sent to the owning process's bus names only (unicast), not broadcast.
-// - Version, Features, GetMonitors and GetPointer carry nothing private and answer anyone. Per-process caps keep one
-//   process from crowding out another's subscriptions or initial positions.
+// - Version, VersionName, Features, GetMonitors and GetPointer carry nothing private and answer anyone.
+//   Per-process caps keep one process from crowding out another's subscriptions or initial positions.
 // Lock screen: gnome-shell disables extensions in its unlock-dialog mode, so the service goes away while the
 // screen is locked and comes back at unlock; the bridge watches the name and resyncs with GetState.
 
@@ -47,6 +47,12 @@ const BUS_NAME = 'org.xwlbridge.Windows';
 const OBJECT_PATH = '/org/xwlbridge/Windows';
 const IFACE = 'org.xwlbridge.Windows1';
 const API_VERSION = 1;
+// Which extension this is: the release that last changed it, the same as metadata.json's version-name and
+// xwlbridge-ctl's WINDOWS_EXT_VERSION (packaging/tests checks that). Change all three in every release that changes
+// this file: after an upgrade the doctor compares the one that runs with the one installed. It is written here
+// because only the code can tell: GNOME Shell may read metadata.json again while it runs (reloadExtension), but it
+// imports this file once per login. Up to 0.3.0 every version-name was 1.0, and there was no VersionName().
+const VERSION_NAME = '0.4.0';
 const TAG_PREFIX = 'xwlbridge:';
 const MAX_TAG_LENGTH = 256;
 
@@ -137,6 +143,8 @@ const FEATURES = [
     'not-responding',
     // per-axis maximise (E10): SetMaximized, and the MAX_HORZ/MAX_VERT bits
     'maximize-axes',
+    // VersionName: which release's extension this is (VERSION_NAME)
+    'version-name',
 ];
 
 const IFACE_XML = `
@@ -144,6 +152,9 @@ const IFACE_XML = `
   <interface name="${IFACE}">
     <method name="Version">
       <arg type="u" name="version" direction="out"/>
+    </method>
+    <method name="VersionName">
+      <arg type="s" name="name" direction="out"/>
     </method>
     <method name="Features">
       <arg type="as" name="features" direction="out"/>
@@ -2096,8 +2107,8 @@ export default class XwlbridgeWindows extends Extension {
 
     // ------------------------------------------------------------------ callers
 
-    // The caller's process id. A caller of anything but Version and Features is remembered (unique bus names
-    // are never reused) and gets the signals about its own windows until its connection closes.
+    // The caller's process id. A caller of anything but Version, VersionName and Features is remembered (unique
+    // bus names are never reused) and gets the signals about its own windows until its connection closes.
     _callerPid(sender, subscribe = true) {
         const known = this._subscribers.get(sender);
         if (known)
@@ -2181,6 +2192,7 @@ export default class XwlbridgeWindows extends Extension {
             m[`${name}Async`] = (args, invocation) => this._serve(fn, args, invocation, subscribe);
         };
         add('Version', () => new GLib.Variant('(u)', [API_VERSION]), false);
+        add('VersionName', () => new GLib.Variant('(s)', [VERSION_NAME]), false);
         add('Features', () => new GLib.Variant('(as)', [this._features()]), false);
         add('MoveResize', this._moveResize);
         add('SetInitialPosition', this._setInitialPosition);

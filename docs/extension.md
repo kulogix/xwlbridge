@@ -15,8 +15,8 @@ through a small D-Bus service. It changes nothing for other windows and does not
 
 `install.sh` installs it into `~/.local/share/gnome-shell/extensions/` and enables it. **GNOME on Wayland loads
 a newly installed extension at login only: log out and in once.** Upgrades replace the files in place, and
-GNOME runs the new version after the next login. If you turned the extension off in the Extensions app, an
-upgrade keeps it off.
+GNOME runs the new version after the next login; until then `xwlbridge-ctl doctor` warns that GNOME Shell still
+runs the old one. If you turned the extension off in the Extensions app, an upgrade keeps it off.
 
 To go without it:
 
@@ -27,8 +27,10 @@ To go without it:
 (`xwlbridge-ctl run` gives the bridge `XWLBRIDGE_WINDOWS_EXTENSION=off`). Without the extension, `-showwindows`
 works as in 0.1.2. `uninstall.sh` disables and removes it.
 
-`xwlbridge-ctl doctor` reports whether it is installed, enabled and running, and its version. On a GNOME older
-than 49, `install.sh` leaves it out.
+`xwlbridge-ctl doctor` reports whether it is installed, enabled and running, and its version. The version (its
+`version-name`) is the xwlbridge release that last changed the extension; up to 0.3.0 it was always 1.0. The doctor
+compares the one GNOME Shell runs with the installed files, and with the one its own release comes with (an older
+copy in your home directory hides the Debian package's). On a GNOME older than 49, `install.sh` leaves it out.
 
 The Debian package installs it system-wide (`/usr/share/gnome-shell/extensions/`), and GNOME runs an extension
 only for a user who enabled it. So the service enables it for each user once, at its first start in a GNOME
@@ -224,7 +226,7 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
   window minimised, the flag unset, and nothing restores them on unshow). An extension that can would
   advertise `show-desktop` and serve `ShowDesktop(b on, u timestamp)`, gated like `ActivateWorkspace`; the
   bridge sends it `(on, 0)` (0: the current time, as mutter takes it for that message).
-- **Nothing else.** `Version`, `Features`, `GetMonitors` and `GetPointer` answer anyone: they carry nothing private (the
+- **Nothing else.** `Version`, `VersionName`, `Features`, `GetMonitors` and `GetPointer` answer anyone: they carry nothing private (the
   monitor layout is public through GNOME's own D-Bus APIs). Arguments are range-checked; at most 64 callers
   are remembered (4 per process; a process crowds out only its own) and 256 waiting initial positions and
   states (64 per process; each expires after 60 s).
@@ -258,7 +260,8 @@ rectangle.
 | method | |
 |---|---|
 | `Version() -> u` | API version: 1 |
-| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `workspace-requests`, `sticky`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `workspaces`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `session-mode`, `showing-desktop`, `not-responding`, `maximize-axes`, `shortcuts-inhibit`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods, and `show-desktop-hides` where it also has `Meta.Window.inhibit_mapped` (GNOME 50.1); empty on a mutter without window tags |
+| `VersionName() -> s` | Which extension runs: the xwlbridge release that last changed it (`0.4.0`), from the running code, not from `metadata.json` (`Features` lists `version-name`; the extension of 0.3.0 and before has neither). `xwlbridge-ctl doctor` compares it with the installed files after an upgrade. |
+| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `workspace-requests`, `sticky`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `workspaces`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `session-mode`, `showing-desktop`, `not-responding`, `maximize-axes`, `version-name`, `shortcuts-inhibit`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods, and `show-desktop-hides` where it also has `Meta.Window.inhibit_mapped` (GNOME 50.1); empty on a mutter without window tags |
 | `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)` | Moves and resizes. `w` or `h` 0 keeps the size. Flags: 1 = clamp into the work area of the monitor the rectangle is (mostly) on (shrinking it to fit; a rectangle that is exactly a monitor is left alone), 2 = user-initiated (mutter's user-action constraints). Returns the rectangle applied: a move is applied at once and the reply is mutter's result; a new size waits for the app to draw it, so the reply is the rectangle asked for after the clamp, and `Changed` carries the final one. A maximized or fullscreen window is not changed; the reply is its rectangle. |
 | `SetInitialPosition(s tag, i x, i y)` | Where the window opens. Before the window exists it waits (up to 60 s) and is applied when GNOME first shows it, after GNOME's own placement and before the first frame is drawn, so the window appears there without a jump. For a window already shown, it moves it now. |
 | `SetInitialPositionUnconstrained(s tag, i x, i y)` | The same, as a user move (`Meta.Window.move_frame(true, x, y)`): mutter does not keep the window's top edge out of the work area, so an override-redirect window asked for inside GNOME's top bar (0,0) is shown there, as on GNOME's own Xwayland. The bridge uses it for override-redirect toplevels when `Features` lists `or-unconstrained`; without the feature the plain call keeps them just below the top bar. |
@@ -322,11 +325,12 @@ Wayland client that tags its toplevels and calls the API from the same process: 
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
 lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (103 checks; only the scale-up row tells
+`MonitorsChanged` must come before the `Changed` of the window it moved (104 checks; only the scale-up row tells
 the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
-are gone). `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable
+are gone); with `OLD_EXT=dir`, an earlier release's extension, also an upgrade while that one runs, and the doctor
+before and after the next login. `contrib/gnome-shell/tests/run_deb_flow.sh PACKAGE.deb [BUNDLE_DIR]` (as root, in a disposable
 container only: it installs the package and adds users) installs the Debian package and runs the service's start
 (`xwlbridge-ctl run`, with `-showwindows`) for fresh users, each in a scratch session with a real headless GNOME
 Shell: enabled at the first start and running without a new login, the bridge started right after finds it, a
@@ -336,7 +340,7 @@ the doctor, nothing settled; lifted during the session, the next start enables i
 installed during a session (enabled for the next login). `packaging/tests/test_ctl.sh` covers the installer's
 and the service's choices with fakes (opt-out, upgrades, a user who turned the extension off, GNOME versions and
 the doctor on a GNOME Shell the extension is not for, no running shell, settings that cannot be read or written
-or do not keep the change, a lock, a shell that does not answer or writes late, a start stopped or killed while
+or do not keep the change, an extension older than the installed one, a lock, a shell that does not answer or writes late, a start stopped or killed while
 it enables it, two starts at once, GNOME's `$XDG_DATA_DIRS` search path, the session's and not the starting
 process's).
 Not covered here: a real user drag (the `user` flag).

@@ -467,6 +467,12 @@ def main():
     # -- public calls
     check('Version() == 1', ext.call('Version') == (1,))
     feats = ext.call('Features')[0]
+    # which release's extension runs (the doctor's check after an upgrade): the one of this tree
+    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'xwlbridge-windows@xwlbridge',
+                           'metadata.json'), encoding='utf-8') as f:
+        name = json.load(f)['version-name']
+    check('VersionName() is metadata.json\'s version-name, and Features() lists version-name',
+          'version-name' in feats and ext.call('VersionName') == (name,), feats)
     check('Features() lists move-resize, initial-position, initial-state, state',
           all(f in feats for f in ('move-resize', 'initial-position', 'initial-state', 'state')), feats)
     check('Features() lists window-type and skip-taskbar (E2)',
