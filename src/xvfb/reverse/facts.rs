@@ -19,48 +19,51 @@ impl State {
             return;
         }
         for n in wmfacts::drain() {
-            match n {
-                Notice::Started => {
-                    crate::vlog!(
-                        "-showwindows: record facts: following the clients' grabs, warps, drag-and-drop messages, \
-                         cursor hiding and screen-saver requests"
-                    );
-                    // what came before is unknown: no grab of that time is
-                    // still inhibited on the strength of it
-                    self.keyboard_grabs_clear("RECORD started following the clients");
-                    self.confine_grabs_clear("RECORD started following the clients");
-                    self.late_keyboards_clear();
-                }
-                Notice::Stopped => {
-                    crate::vlog!(
-                        "-showwindows: record facts: stopped (the agent's RECORD thread ended); none until it runs again"
-                    );
-                    // no client's end can be reported now: don't leave an
-                    // inhibitor holding the desktop awake for ever
-                    idle::clear();
-                    self.keyboard_grabs_clear("RECORD stopped following the clients");
-                    self.confine_grabs_clear("RECORD stopped following the clients");
-                    self.late_keyboards_clear();
-                }
-                Notice::Lost(n) => crate::warning!(
-                    "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
-                ),
-                Notice::Fact(f) => {
-                    crate::vlog!("-showwindows: record fact: {f}");
-                    match f.what {
-                        What::ScreenSaverSuspend { suspend: true } => {
-                            idle::suspend(f.client, || app_name(&self.x, f.client))
-                        }
-                        What::ScreenSaverSuspend { suspend: false } => idle::unsuspend(f.client),
-                        What::ClientGone => idle::gone(f.client),
-                        What::WarpPointer { .. } | What::XiWarpPointer { .. } => self.warp_fact(&f),
-                        What::SetInputFocus { .. } => self.set_input_focus_fact(&f),
-                        _ => {}
+            self.wm_notice(n);
+        }
+    }
+
+    /// Works one notice.
+    pub(super) fn wm_notice(&mut self, n: Notice) {
+        match n {
+            Notice::Started => {
+                crate::vlog!(
+                    "-showwindows: record facts: following the clients' grabs, warps, drag-and-drop messages, \
+                     cursor hiding and screen-saver requests"
+                );
+                // what came before is unknown: no grab of that time is
+                // still inhibited on the strength of it
+                self.keyboard_grabs_clear("RECORD started following the clients");
+                self.confine_grabs_clear("RECORD started following the clients");
+            }
+            Notice::Stopped => {
+                crate::vlog!(
+                    "-showwindows: record facts: stopped (the agent's RECORD thread ended); none until it runs again"
+                );
+                // no client's end can be reported now: don't leave an
+                // inhibitor holding the desktop awake for ever
+                idle::clear();
+                self.keyboard_grabs_clear("RECORD stopped following the clients");
+                self.confine_grabs_clear("RECORD stopped following the clients");
+            }
+            Notice::Lost(n) => crate::warning!(
+                "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
+            ),
+            Notice::Fact(f) => {
+                crate::vlog!("-showwindows: record fact: {f}");
+                match f.what {
+                    What::ScreenSaverSuspend { suspend: true } => {
+                        idle::suspend(f.client, || app_name(&self.x, f.client))
                     }
-                    self.keyboard_grab_fact(&f);
-                    self.confine_grab_fact(&f);
-                    self.late_keyboard_fact(&f);
+                    What::ScreenSaverSuspend { suspend: false } => idle::unsuspend(f.client),
+                    What::ClientGone => idle::gone(f.client),
+                    What::WarpPointer { .. } | What::XiWarpPointer { .. } => self.warp_fact(&f),
+                    What::SetInputFocus { .. } => self.set_input_focus_fact(&f),
+                    _ => {}
                 }
+                self.keyboard_grab_fact(&f);
+                self.confine_grab_fact(&f);
+                self.late_keyboard_fact(&f);
             }
         }
     }

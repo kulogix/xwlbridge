@@ -611,6 +611,21 @@ fn a_move_deletes_the_x_sources_data_before_it_is_told() {
     );
 }
 
+/// A drag that went out and comes back drops on the window its button went
+/// down on: the desktop's pointer never left that one's surface for its grab,
+/// so the X source gets the release alone, as on GNOME's Xwayland.
+#[test]
+fn a_drop_back_on_the_origin_has_no_motion_before_the_release() {
+    let mut dnd = Dnd::new(D, true);
+    started(&mut dnd);
+    let own = OfferId(0xff00_0003);
+    offered(&mut dnd, own, &[URIS], ALL);
+    enter(&mut dnd, own, Some(W1), 5);
+    dnd.observed_status(W1, XS, true, XAction::Copy);
+    dnd.offer_action(own, COPY, 6);
+    assert_eq!(dnd.drop(9, 7), vec![Cmd::ReleaseButtons]);
+}
+
 /// Escape over Nautilus: GNOME cancels; the X source is told the target
 /// refuses, then released, so it ends with XdndLeave (or a refused drop).
 #[test]
@@ -685,6 +700,8 @@ fn an_x_drag_over_another_shown_window_stays_inside_x() {
     assert_eq!(
         dnd.drop(9, 7),
         vec![
+            // in place, before the release
+            Cmd::MovePointer { root: (120, 60) },
             Cmd::ReleaseButtons,
             Cmd::SetActions {
                 offer: own,
@@ -757,7 +774,10 @@ fn with_record_the_own_offer_says_what_the_x_target_says() {
             .is_empty()
     );
     dnd.offer_action(own, MOVE, 6);
-    assert_eq!(dnd.drop(9, 7), vec![Cmd::ReleaseButtons]);
+    assert_eq!(
+        dnd.drop(9, 7),
+        vec![Cmd::MovePointer { root: (100, 50) }, Cmd::ReleaseButtons]
+    );
     assert_eq!(
         dnd.observed_finished(W2, XS, true, XAction::Move, 5, 8),
         vec![
@@ -1600,7 +1620,10 @@ fn a_new_drag_of_the_same_x_window_in_the_last_ones_tail_is_a_drag_of_its_own() 
                 enter(&mut dnd, own, Some(W2), 5);
                 dnd.observed_status(W2, XS, true, XAction::Move);
                 dnd.offer_action(own, MOVE, 6);
-                assert_eq!(dnd.drop(9, 7), vec![Cmd::ReleaseButtons]);
+                assert_eq!(
+                    dnd.drop(9, 7),
+                    vec![Cmd::MovePointer { root: (100, 50) }, Cmd::ReleaseButtons]
+                );
                 end.push(Cmd::DestroyOffer { offer: own });
             }
         }

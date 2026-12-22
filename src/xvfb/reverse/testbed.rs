@@ -2154,6 +2154,7 @@ impl Bed {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
+        self.state.late_keyboards_turn(std::time::Instant::now());
         self.state.flush_initial_commits();
         self.state.crossing.flush(&self.state.x);
         self.state.axes_due();
@@ -2173,6 +2174,7 @@ impl Bed {
         while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
+        self.state.late_keyboards_turn(std::time::Instant::now());
         // (as the loop: a map those reads pulled in)
         self.state.flush_initial_commits();
         self.state.crossing.flush(&self.state.x);
@@ -24518,7 +24520,10 @@ pub(super) mod tests {
 
     /// Delivers one `wl_keyboard` event to the bridge and works the
     /// dispatch's end, as the loop does.
-    fn deliver_keyboard(bed: &mut Bed, ev: wayland_client::protocol::wl_keyboard::Event) {
+    pub(in crate::xvfb::reverse) fn deliver_keyboard(
+        bed: &mut Bed,
+        ev: wayland_client::protocol::wl_keyboard::Event,
+    ) {
         let keyboard = bed
             .state
             .keyboard
@@ -24554,7 +24559,7 @@ pub(super) mod tests {
         );
     }
 
-    fn keyboard_leave(bed: &mut Bed, w: Window, serial: u32) {
+    pub(in crate::xvfb::reverse) fn keyboard_leave(bed: &mut Bed, w: Window, serial: u32) {
         let surface = bed.state.windows[&w].surface.clone();
         deliver_keyboard(
             bed,
@@ -24562,7 +24567,12 @@ pub(super) mod tests {
         );
     }
 
-    fn keyboard_enter(bed: &mut Bed, serial: u32, w: Window, keys: &[u32]) {
+    pub(in crate::xvfb::reverse) fn keyboard_enter(
+        bed: &mut Bed,
+        serial: u32,
+        w: Window,
+        keys: &[u32],
+    ) {
         let surface = bed.state.windows[&w].surface.clone();
         let keys = keys.iter().flat_map(|k| k.to_ne_bytes()).collect();
         deliver_keyboard(
@@ -24963,6 +24973,67 @@ pub(super) mod tests {
         );
         assert_eq!(bed.state.dnd.injected(), 0);
         assert!(!x_key_down(&bed, 64), "no Alt in X");
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// A drop on another shown X window than the one the button went down on
+    /// is a motion in place and then the release, as on GNOME's Xwayland
+    /// (mutter enters the surface under the pointer when the release ends
+    /// its implicit grab): a toolkit that chooses the drag's action at
+    /// motions (GTK 4) has the one for the Shift pressed since the last.
+    #[test]
+    fn a_drop_on_another_x_window_is_a_motion_in_place_and_the_release() {
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xinput;
+        let mut bed = bed!(true, []);
+        let w2 = aware_window(&bed, (360, 20, 300, 200), 5);
+        bed.settle();
+        let (_w, source) = started_x_drag_with(&mut bed, true);
+        let offer = own_offer_over(&mut bed, source, w2);
+        let at = |bed: &Bed| {
+            let p = bed.state.x.query_pointer(bed.root).unwrap();
+            let p = p.reply().unwrap();
+            (p.root_x, p.root_y)
+        };
+        let before = at(&bed);
+        // the user presses Shift: GNOME's action is a move
+        bed.mutter.offer_action(offer, 2);
+        bed.settle();
+        assert!(x_key_down(&bed, 50), "Shift is mirrored into X");
+        bed.client
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        bed.client
+            .xinput_xi_select_events(
+                bed.root,
+                &[xinput::EventMask {
+                    deviceid: xinput::Device::ALL_MASTER.into(),
+                    mask: vec![
+                        xinput::XIEventMask::RAW_KEY_RELEASE
+                            | xinput::XIEventMask::RAW_MOTION
+                            | xinput::XIEventMask::RAW_BUTTON_RELEASE,
+                    ],
+                }],
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        bed.state.dnd_drop();
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut order = Vec::new();
+        while let Ok(Some(ev)) = bed.client.poll_for_event() {
+            match ev {
+                Event::XinputRawMotion(_) => order.push("motion"),
+                Event::XinputRawButtonRelease(e) if e.detail == 1 => order.push("release"),
+                Event::XinputRawKeyRelease(_) => order.push("Shift up"),
+                _ => {}
+            }
+        }
+        assert_eq!(&order[..2], ["motion", "release"], "{order:?}");
+        assert_eq!(at(&bed), before);
+        assert!(!bed.state.dnd.holds_buttons());
         assert!(bed.mutter.books().errors.is_empty());
     }
 

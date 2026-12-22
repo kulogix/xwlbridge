@@ -87,6 +87,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 // mutter's modifiers follow: set and report all of them again (latches, layout)
                 state.kbd_state.reset();
                 state.kbd_state.set_held(held);
+                state.late_keyboards_enter();
                 state.focus_left = None;
                 // mutter never gives an override-redirect window (or, with the extension's
                 // `no-focus`, an on-screen keyboard) the focus on its own Xwayland: the X focus
@@ -143,7 +144,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                     latched: mods_latched,
                     locked: mods_locked,
                     group,
-                })
+                });
+                state.late_keyboards_modifiers();
             }
             // GNOME's key repeat rate and delay: onto the reverse keyboards, as Xwayland puts them onto its
             // seat keyboard and that keyboard's master

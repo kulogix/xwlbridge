@@ -54,6 +54,7 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection};
 use x11rb::protocol::record::{self, ConnectionExt as _, ExtRange, Range, Range8, Range16};
+use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::ConnectionExt as _;
 use x11rb::rust_connection::RustConnection;
 
@@ -354,6 +355,10 @@ pub struct Attrib {
     /// A connection of the thread's own for X-Resource lookups (RECORD's is
     /// busy), connected like the agent's.
     pub lookup: Option<RustConnection>,
+    /// The reverse master pointer under -showwindows, which that connection
+    /// gives a client that asks for its keyboard's state
+    /// (`wmfacts::Reader::asking`).
+    pub reverse: Option<u16>,
 }
 
 /// Classifies clients by their program, once each.
@@ -372,6 +377,10 @@ impl Classifier {
                 .and_then(|r| r.reply().ok())
                 .is_some()
         });
+        if let (Some(c), Some(_)) = (&conn, a.reverse) {
+            // (known by the time the first client is to be adopted)
+            let _ = c.extension_information(xinput::X11_EXTENSION_NAME);
+        }
         if conn.is_none() {
             crate::warning!(
                 "xvfb: can't look up X clients' programs (X-Resource 1.2); no client counts as an engine helper or a desktop driver"
@@ -382,6 +391,44 @@ impl Classifier {
             rules: a.rules,
             agent_base: a.agent_base,
             known: HashMap::new(),
+        }
+    }
+
+    /// The resource base of the lookup connection (0: there is none).
+    fn base(&self) -> u32 {
+        self.conn.as_ref().map_or(0, |c| c.setup().resource_id_base)
+    }
+
+    /// Gives the clients that asked for their keyboard's state
+    /// (`wmfacts::Reader::asking`) the reverse master `pointer`, but for a
+    /// desktop driver: its XTest goes to the keyboard and pointer it has, and
+    /// a VNC viewer's input would go to the shown windows' ones, which is
+    /// where the desktop's own ends, and never reach the desktop. (RealVNC's
+    /// vncagent asks for that state, and has only override-redirect windows;
+    /// it asks before it has one.)
+    fn adopt_asking(&mut self, facts: &mut wmfacts::Reader, pointer: Option<u16>) {
+        for (client, w) in facts.asking() {
+            let who = self.who(client);
+            if who.class == Class::Driver && self.rules.names_driver(&who.program) {
+                crate::vlog!(
+                    "xvfb: X client {client:#x} ({}) asks for its keyboard's state, and keeps the core \
+                     keyboard: it drives the desktop",
+                    who.name
+                );
+                continue;
+            }
+            self.adopt(w, pointer);
+        }
+    }
+
+    /// Gives the client of `w` the reverse master `pointer`. Not waited for;
+    /// a window that has gone is no matter.
+    fn adopt(&self, w: u32, pointer: Option<u16>) {
+        if let (Some(c), Some(pointer)) = (&self.conn, pointer)
+            && let Ok(set) = c.xinput_xi_set_client_pointer(w, pointer)
+        {
+            set.ignore_error();
+            let _ = c.flush();
         }
     }
 
@@ -471,6 +518,7 @@ pub fn run(
     let messages = message_types(&conn)?;
     let ctx = create_context(&conn, &ext)?;
     let agent_base = attrib.agent_base;
+    let reverse = attrib.reverse;
     let ledger = attrib.ledger.clone();
     let mut classifier = Classifier::new(attrib);
     // clients that read the root, and that injected input, until they go
@@ -481,10 +529,12 @@ pub fn run(
     let mut prefetched: HashMap<u32, (String, Option<u32>)> = HashMap::new();
     let mut idle = IdlePrograms::default();
     // what the clients ask of the window manager, for the -showwindows
-    // thread (read only while it takes them)
+    // thread (read only under -showwindows, from here on)
     let setup = conn.setup();
     let mut facts = wmfacts::Reader::new(ext.wm, messages, agent_base)
-        .screen(setup.roots[0].root, setup.resource_id_mask);
+        .screen(setup.roots[0].root, setup.resource_id_mask)
+        .resumed(wmfacts::followed_before())
+        .adopter(classifier.base());
     let mut live: Option<wmfacts::Live> = None;
     for reply in conn.record_enable_context(ctx)? {
         let r = match reply {
@@ -492,7 +542,7 @@ pub fn run(
             Err(_) if stop.load(Ordering::Acquire) => return Ok(()),
             Err(e) => return Err(e.into()),
         };
-        if wmfacts::subscribed() {
+        if wmfacts::followed() {
             // the bridge's own connections ask nothing of the window manager:
             // known by the process the X server reports for them, from the
             // moment they connect (the classifier's verdict, which XTest
@@ -502,6 +552,7 @@ pub fn run(
                 facts.own_client(r.xid_base, ours);
             }
             facts.record(&r);
+            classifier.adopt_asking(&mut facts, reverse);
             // (none come before StartOfData)
             let read = facts.take();
             if let Some(live) = &live {
@@ -2128,20 +2179,37 @@ sys.stdin.read()
         let (tx, rx) = std::sync::mpsc::channel();
         let wm = ext.wm;
         let c = server.connect();
-        // gives clients another master, as the -showwindows thread does
-        let adopter = server.connect();
-        adopter
-            .xinput_xi_query_version(2, 2)
-            .unwrap()
-            .reply()
-            .unwrap();
-        let (adopts, screen) = {
-            let s = adopter.setup();
-            (s.resource_id_base, (s.roots[0].root, s.resource_id_mask))
+        // gives the clients that ask for their keyboard's state the reverse
+        // master, as the RECORD thread does
+        let mut adopts = classifier(Some(server.connect()), 1);
+        // two desktop drivers (this process is the bridge's own to the
+        // classifier, so it is told)
+        let drivers = [server.connect(), server.connect()];
+        for d in &drivers {
+            let base = d.setup().resource_id_base;
+            let who = Who {
+                base,
+                class: Class::Driver,
+                name: "x0vncserver".into(),
+                program: "python3/x0vncserver".into(),
+                pid: Some(1),
+            };
+            adopts.known.insert(base, Arc::new(who));
+        }
+        let maker = server.connect();
+        let xi = maker.xinput_xi_query_version(2, 2).unwrap();
+        xi.reply().unwrap();
+        let reverse = crate::xvfb::reverse::create_master(&maker)
+            .expect("the reverse master")
+            .pointer;
+        let screen = {
+            let s = c.setup();
+            (s.roots[0].root, s.resource_id_mask)
         };
         let reader = std::thread::spawn(move || {
-            let mut facts = wmfacts::Reader::new(wm, messages, 1).screen(screen.0, screen.1);
-            facts.adopter = adopts;
+            let mut facts = wmfacts::Reader::new(wm, messages, 1)
+                .screen(screen.0, screen.1)
+                .adopter(adopts.base());
             let Ok(replies) = rec.record_enable_context(ctx) else {
                 return;
             };
@@ -2153,6 +2221,7 @@ sys.stdin.read()
                     return;
                 }
                 facts.record(&r);
+                adopts.adopt_asking(&mut facts, Some(reverse));
                 for f in facts.take() {
                     if tx.send(Some(f)).is_err() {
                         return;
@@ -2336,7 +2405,7 @@ sys.stdin.read()
         suspend(0, 2);
         suspend(1, 3);
         // the client has a top-level, asks for its keyboard's state, and only
-        // then gets another master; again after it, then the second is heard
+        // then gets the master; again after it, then the second is heard
         use x11rb::protocol::xkb::{self, ConnectionExt as _};
         c.xkb_use_extension(1, 0).unwrap().reply().unwrap();
         let select_state = |c: &RustConnection| {
@@ -2352,17 +2421,74 @@ sys.stdin.read()
             .check()
             .unwrap();
         };
-        let adopt = |w: u32| {
-            adopter
-                .xinput_xi_set_client_pointer(w, 2u16)
-                .unwrap()
-                .check()
-                .unwrap();
+        let pointer = |c: &RustConnection, w: u32| {
+            let p = c.xinput_xi_get_client_pointer(w).unwrap();
+            p.reply().unwrap().deviceid
+        };
+        let adopted = |c: &RustConnection, w: u32| {
+            let start = Instant::now();
+            while pointer(c, w) != reverse {
+                assert!(start.elapsed() < wait, "{program}: {w:#x} is not adopted");
+                std::thread::sleep(Duration::from_millis(1));
+            }
         };
         select_state(&c);
-        adopt(w);
-        adopt(unmapped);
+        adopted(&c, w);
         select_state(&c);
+        let override_redirect = |c: &RustConnection| {
+            c.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let w = c.generate_id().unwrap();
+            c.create_window(
+                0,
+                w,
+                root,
+                -100,
+                -100,
+                1,
+                1,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new().override_redirect(1),
+            )
+            .unwrap();
+            w
+        };
+        // VNC servers, whose XTest is the desktop's and goes to the keyboard
+        // and pointer they have, with only override-redirect windows: one
+        // that asks for the state before it has one, as RealVNC's vncagent
+        // (all three XKB events with all their details), and one after
+        let core = pointer(&maker, x11rb::NONE);
+        let [d, _] = &drivers;
+        d.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let events = xkb::EventType::NEW_KEYBOARD_NOTIFY
+            | xkb::EventType::MAP_NOTIFY
+            | xkb::EventType::STATE_NOTIFY;
+        let maps = xkb::MapPart::from(0xffu16);
+        d.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::from(0u16),
+            events,
+            maps,
+            maps,
+            &xkb::SelectEventsAux::new(),
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        let driven = drivers.each_ref().map(&override_redirect);
+        select_state(&drivers[1]);
+        // GTK 4's order: an override-redirect leader window, the selection
+        // right after it. It gets the master for that, before any top-level
+        let g = server.connect();
+        let leader = override_redirect(&g);
+        select_state(&g);
+        adopted(&g, leader);
+        // (asked before it, so looked at before it)
+        for (d, w) in drivers.iter().zip(driven) {
+            assert_eq!(pointer(d, w), core, "{program}: a desktop driver's");
+        }
         // everything above was handled; then the client goes
         c.get_input_focus().unwrap().reply().unwrap();
         drop(c);
@@ -2371,6 +2497,7 @@ sys.stdin.read()
         // a client's end makes no output: another client's round trip does
         let other = server.connect();
         let mut got = Vec::new();
+        let mut others = Vec::new();
         let start = std::time::Instant::now();
         while got
             .last()
@@ -2378,7 +2505,7 @@ sys.stdin.read()
         {
             match rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(Some(f)) if f.client == base => got.push(f),
-                Ok(_) => {}
+                Ok(f) => others.extend(f.map(|f| (f.client, f.what))),
                 Err(_) if start.elapsed() < wait => {
                     other.get_input_focus().unwrap().reply().unwrap();
                 }
@@ -2464,13 +2591,24 @@ sys.stdin.read()
             [
                 &What::LateKeyboard {
                     window: w,
-                    late: true
+                    parts: 0x3fff
                 },
                 &What::LateKeyboard {
                     window: w,
-                    late: false
+                    parts: 0
                 }
             ]
+        );
+        assert_eq!(
+            others,
+            [(
+                g.setup().resource_id_base,
+                What::LateKeyboard {
+                    window: leader,
+                    parts: 0x3fff
+                }
+            )],
+            "{program}"
         );
         // in the server's time order
         assert!(got.windows(2).take(23).all(|p| p[0].time <= p[1].time));

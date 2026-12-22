@@ -191,6 +191,8 @@ struct Own {
     window: Option<XWindow>,
     /// The shown window whose surface it is (content, header or shadow).
     on: Option<XWindow>,
+    /// Where the pointer is.
+    root: (i16, i16),
     /// That window went away: the compositor's next leave is its surface's
     /// destruction.
     gone: bool,
@@ -1096,6 +1098,7 @@ impl Outbound {
             offer,
             window,
             on: e.window,
+            root,
             gone: e.destroyed,
             status: XAction::None,
             base: COPY,
@@ -1130,8 +1133,9 @@ impl Outbound {
     pub fn own_motion(&mut self, root: (i16, i16), out: &mut Vec<Cmd>) {
         if let Some(d) = self.drag()
             && !d.released
-            && d.own.is_some_and(|o| o.window.is_some() && !o.dropped)
+            && let Some(own) = d.own.as_mut().filter(|o| o.window.is_some() && !o.dropped)
         {
+            own.root = root;
             out.push(Cmd::MovePointer { root });
         }
     }
@@ -1176,7 +1180,17 @@ impl Outbound {
         d.dropped = true;
         d.on_own = own.window.is_some();
         if !d.released {
-            // the X source drops on the window under the X pointer itself
+            // the X source drops on the window under the X pointer itself. On
+            // another window than the one the button went down on, a motion
+            // in place comes first, as on GNOME's Xwayland: mutter ends the
+            // implicit grab at the release and enters the surface under the
+            // pointer (meta_wayland_pointer_update), and Xwayland makes that
+            // enter a motion. It has the modifiers held now, so a key
+            // pressed since the last motion decides the drop's action (GTK 4
+            // chooses it at motions alone)
+            if own.window.is_some_and(|w| w != d.origin) {
+                out.push(Cmd::MovePointer { root: own.root });
+            }
             out.push(Cmd::ReleaseButtons);
             d.released = true;
         }

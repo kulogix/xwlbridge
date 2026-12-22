@@ -95,11 +95,13 @@ This is an accident filter, not a security boundary.
   must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, SetInputFocus, the core pointer,
   button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer and its active
   and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. Three more are
-  recorded for their order only: CreateWindow, XKB's SelectEvents and the `-showwindows` thread's own
-  XISetClientPointer say which clients asked for their keyboard's state changes before they had the reverse
-  keyboard (`src/xvfb/reverse/latekbd.rs` sends those the changes). The context is the
-  same in every mode; only the `-showwindows` (and `-showscreen`) thread reads these requests, through an eventfd
-  it polls, in the order the X server handled them. An active grab (GrabPointer, GrabKeyboard, XIGrabDevice) is a
+  recorded for their order only: CreateWindow, XKB's SelectEvents and the bridge's own XISetClientPointer say which
+  clients asked for their keyboard's state changes before they had the reverse keyboard. The RECORD thread gives
+  such a client the reverse master at once, unless it is a desktop driver (`-xtestdrivers`), and the `-showwindows`
+  thread sends it the changes it has not heard from the X server (`src/xvfb/reverse/latekbd.rs`). The context is the
+  same in every mode; the window manager's requests are read only under `-showwindows` (and `-showscreen`), from the
+  context's start, and that mode's thread takes them through an eventfd it polls, in the order the X server handled
+  them. An active grab (GrabPointer, GrabKeyboard, XIGrabDevice) is a
   fact only once its reply says whether it succeeded; a passive grab (GrabButton, GrabKey, XIPassiveGrabDevice) is
   one as it is made, without its outcome; and a request is one only at a length the server accepts. RECORD is never
   asked for key or pointer events. The X server reports every SendEvent, but the bridge reads a SendEvent only when

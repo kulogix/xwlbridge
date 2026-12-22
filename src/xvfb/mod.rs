@@ -1677,6 +1677,9 @@ pub fn spawn_agent(server: Arc<Server>, display: u32, auth: Auth) {
             Err(e) => crate::warning!("xvfb: no clipboard relay: {e}"),
         }
     }
+    if server.config.showwindows {
+        wmfacts::follow();
+    }
     let spawned = std::thread::Builder::new()
         .name("xvfb-agent".into())
         .spawn(move || supervise(server, display, auth));
@@ -2337,6 +2340,10 @@ impl Agent {
             rules: server.config.xtest_rules(),
             agent_base: own_base,
             lookup: connect(display, &auth).ok().map(|(c, _)| c),
+            reverse: reverse
+                .as_ref()
+                .filter(|_| server.config.showwindows)
+                .map(|d| d.pointer),
         };
         let rec_ledger = ledger.clone();
         let record = connect(display, &auth).and_then(|(rconn, _)| {

@@ -2126,8 +2126,9 @@ fn send_activate(
 /// idempotent; it is not waited for (an error, such as a window already gone,
 /// comes to the event loop), and it is flushed at once, as the client is
 /// starting up. The client does not wait either: one that asked for its
-/// keyboard's state events before this reached the X server is sent them
-/// (`latekbd`).
+/// keyboard's state events before this reached the X server got the master
+/// for that (GTK 4, whose first window is override-redirect, always does),
+/// and is sent the events (`latekbd`).
 fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<u32, AnyError> {
     // from the window's creation on: a client that draws before it maps (its
     // backing store, its first frame) is seen, not missed by a Damage made
@@ -5431,6 +5432,7 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        state.late_keyboards_turn(Instant::now());
         // the initial commits of the windows those events showed
         state.flush_initial_commits();
         state.crossing.flush(&state.x);
@@ -5472,6 +5474,7 @@ fn run(
         while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
             state.x_event(ev, seq, &qh);
         }
+        state.late_keyboards_turn(Instant::now());
         // (a map those later reads pulled in: its initial commit, then its
         // chrome, before the poll)
         state.flush_initial_commits();
@@ -5555,6 +5558,7 @@ fn run(
             .chain(state.pending_lock_timeout_ms())
             .chain(state.ping_timeout_ms())
             .chain(state.axes_timeout_ms())
+            .chain(state.late_keyboards_timeout_ms())
             .min()
             .unwrap_or(1000);
         if let Some(deadline) = state.dnd.deadline() {
@@ -8840,7 +8844,7 @@ impl State {
             // devices go (back) on the reverse master
             Event::XinputHierarchy(e) => self.rewire(Some(e.flags)),
             // (selected only while a client needs it: `latekbd`)
-            Event::XkbStateNotify(e) => self.keyboard_state_event(&e),
+            Event::XkbStateNotify(e) => self.keyboard_state_event(&e, seq),
             // A window of the bridge's own (a restarted agent's clipboard
             // window): its connection keeps its devices
             Event::CreateNotify(e) if e.parent == self.root && self.bridge_window(e.window) => {
@@ -8856,6 +8860,7 @@ impl State {
             // override-redirect window gets the DAMAGE (its popup is made
             // later), not the reverse master.
             Event::CreateNotify(e) if e.parent == self.root => {
+                self.late_keyboard_window(e.window, seq);
                 let watched = if e.override_redirect {
                     watch_damage(&self.x, e.window)
                 } else {
@@ -8929,6 +8934,7 @@ impl State {
                 self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
                 self.early_gone(e.window);
+                self.late_keyboard_window_gone(e.window, seq);
             }
             Event::ReparentNotify(e) if e.parent != self.root => {
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
@@ -8937,6 +8943,7 @@ impl State {
                 self.hide(e.window, qh);
                 self.unshown_drop(e.window);
                 self.early_gone(e.window);
+                self.late_keyboard_window_gone(e.window, seq);
             }
             // the X screen itself was resized (xrandr, a VNC client's size):
             // the pointer reaches the new size, and the sync checks the
@@ -17992,6 +17999,8 @@ impl State {
                 ),
                 Cmd::RaiseWindow { window } => self.dnd_raise(window),
                 Cmd::MovePointer { root } => {
+                    // (one in place is a motion too: `Outbound::own_drop`)
+                    self.seat_forget_motion();
                     self.fake_motion(0, root.0, root.1);
                     let _ = self.x.flush();
                 }

@@ -77,16 +77,28 @@ fn parse_list(arg: Option<&str>, default: &[&str]) -> Vec<String> {
 
 impl Rules {
     pub fn new(helpers: Option<&str>, drivers: Option<&str>) -> Rules {
-        let all_drivers = drivers.is_some_and(|d| d.split(',').any(|n| n.trim() == "all"));
+        let mut list = parse_list(drivers, DEFAULT_DRIVERS);
+        let all_drivers = list.iter().any(|n| n == "all");
+        if all_drivers {
+            // (the ones known by name still are: `names_driver`)
+            list.retain(|n| n != "all");
+            list.extend(DEFAULT_DRIVERS.iter().map(|n| n.to_string()));
+        }
         Rules {
             helpers: parse_list(helpers, DEFAULT_HELPERS),
-            drivers: if all_drivers {
-                Vec::new()
-            } else {
-                parse_list(drivers, DEFAULT_DRIVERS)
-            },
+            drivers: list,
             all_drivers,
         }
+    }
+
+    /// Whether `program` (a process's names, "/"-joined) is listed as a
+    /// desktop driver by name: under `-xtestdrivers all` every program's
+    /// input is the desktop's, but not every program is made for that.
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+    pub fn names_driver(&self, program: &str) -> bool {
+        program
+            .split('/')
+            .any(|n| self.drivers.iter().any(|d| d == n))
     }
 
     /// The class of a process going by any of `names` (see [`process_names`]).
@@ -172,6 +184,10 @@ mod tests {
             Class::Helper
         );
         assert_eq!(r.classify(&["anything".into()]), Class::Driver);
+        // (by name only the ones that are listed, or known to be one)
+        assert!(!r.names_driver("python3/anything"));
+        assert!(r.names_driver("python3/x0vncserver"));
+        assert!(Rules::new(None, Some("all,mine")).names_driver("mine"));
         let r = Rules::new(Some(""), Some("none"));
         assert_eq!(r.classify(&["x11vnc".into()]), Class::Other);
     }

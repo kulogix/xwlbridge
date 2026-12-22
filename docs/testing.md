@@ -264,6 +264,12 @@ The others:
   reaches the grabbing client only when the grab's shortcuts are inhibited (Super_L always reaches it, a delivery
   check only). B must equal R in every case, log no waiting for the extension's grant in the viewer case, and
   each of its inhibitors must be active within 16.7 ms of that case's grab fact (the log is sliced per case).
+- `run_gtk4_mods.sh BRIDGE [xvnc|xvfb|xwayland]`: what a GTK 4 X11 app hears of the keyboard, compared step by step with
+  the same app on GNOME's own Xwayland: modifiers, Caps and Num Lock, the password entry's Caps Lock warning, a layout
+  switch, and the action of drags when Shift or Ctrl changes with the pointer still; for apps started before, with and
+  after the bridge, and after its agent restarted. The same keys and drags are then made by a VNC viewer's stand-in
+  (XTest on the core devices), also while another app or the overview has the keyboard, and each change must be heard
+  once. It needs python3-gi with GTK 4, python3-xlib, libei, xkill, PipeWire and WirePlumber.
 - `run_grabs.sh BRIDGE [xvnc|xvfb|xwayland]`: X clients' grabs on the bridge against GNOME's own Xwayland in the same
   session. A mapped, focused client asks for `GrabPointer` (both `owner_events`), `GrabKeyboard`, `XIGrabDevice` on
   the core master pointer and keyboard and on its own `XIGetClientPointer` device and its paired master keyboard,
