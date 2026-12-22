@@ -456,7 +456,8 @@ struct Backend {
     conn: Connection,
     signals: Receiver<Signal>,
     wake: Arc<Wake>,
-    /// `-fps`: cap mutter's frame rate (default: the monitor's refresh rate).
+    /// `-fps`: cap mutter's frame rate (default: the monitor's refresh rate, at
+    /// most [`MAX_DEFAULT_FPS`]).
     fps: Option<u32>,
     baked_cursor: bool,
     /// `-recordmonitor` where it is safe ([`record_choice`]): record each

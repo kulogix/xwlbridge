@@ -33,11 +33,11 @@ define_config! {
         seat: Option<String> = value("name|transient"),
         /// fallback screen size before outputs are known
         geometry: Option<Geometry> = value("WxH"),
-        /// cap the screen capture frame rate (default: 30 for wlr, optimized for vncagent-x11; the monitor refresh rate for gnome, where frames only come on change)
+        /// cap the screen capture frame rate (default: 30 for wlr, optimized for vncagent-x11; for gnome the monitor's refresh rate, at most 60, and frames only come on change)
         fps: Option<u32> = value("n"),
         /// show the X windows clients map on the stock engines' display natively on the desktop, with the desktop's input on them going to them only (experimental)
         showwindows: bool = flag,
-        /// with -showwindows: the X system tray, its icons in the desktop's top bar (an XEmbed to StatusNotifierItem proxy; X tray apps need the AppIndicator extension, and the menu of each icon opens with the "-notray" form of their entry); off: -showwindows leaves the tray alone, as before 0.3
+        /// with -showwindows: the icons X apps put in the system tray (XEmbed) in the desktop's top bar, as StatusNotifierItems (the default); GNOME shows them with the AppIndicator extension, and an app's own menu (the entry "Menu" of its icon) needs the xwlbridge-windows extension, which tells where the pointer is and shows a menu that touches none of the app's windows; -notray leaves the tray alone, as in 0.2.0
         tray: bool = noflag,
         /// with -showwindows: show the whole X screen as one window (its X windows composited in stacking order over a plain background, like a rootful X server), instead of one window per X window
         showscreen: bool = flag,

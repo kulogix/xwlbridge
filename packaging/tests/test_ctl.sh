@@ -476,7 +476,7 @@ check "uidisplay on another host is not checked locally" grep -q -- '-uidisplay 
 for e in builtin auto; do
   conf "engine=$e" "server=$T/rvnc/vncserver-x11" "uidisplay=none"
   PATH="$T/decoy_suid:$T/empty:$SYS" "$C" run >"$T/out" 2>"$T/err"; rc=$?
-  check "engine=$e (-> builtin) + uidisplay=none -> 78, bridge not started" bash -c '[ $1 -eq 78 ] && [ ! -s "$2" ] && grep -q "uidisplay=none needs engine xvnc or xvfb" "$3"' _ $rc "$T/out" "$T/err"
+  check "engine=$e (-> builtin) + uidisplay=none -> 78, bridge not started" bash -c '[ $1 -eq 78 ] && [ ! -s "$2" ] && grep -q "uidisplay=none needs engine xvnc, xvfb or xwayland" "$3"' _ $rc "$T/out" "$T/err"
 done
 conf "engine=xvnc" "server=$T/rvnc/vncserver-x11" "uidisplay=auto"
 out=$(DISPLAY= PATH="$T/tiger:$T/empty:$SYS" "$C" command 2>"$T/err")
@@ -484,6 +484,10 @@ check "xvnc + uidisplay auto without DISPLAY -> windows hidden + note" bash -c '
 conf "engine=xvnc" "server=$T/rvnc/vncserver-x11" "uidisplay=none"
 out=$(PATH="$T/tiger:$T/empty:$SYS" "$C" command 2>/dev/null)
 check "xvnc + uidisplay=none allowed, and said (the bridge's own default would be auto)" bash -c 'grep -q -- "-engine xvnc -uidisplay none" <<<"$1"' _ "$out"
+conf "engine=xwayland" "server=$T/rvnc/vncserver-x11" "uidisplay=none"
+out=$(PATH="$T/empty:$SYS" "$C" command 2>/dev/null)
+check "xwayland + uidisplay=none allowed too" grep -q -- "-engine xwayland -uidisplay none" <<<"$out"
+conf "engine=xvnc" "server=$T/rvnc/vncserver-x11" "uidisplay=none"
 out=$(PATH="$T/tiger:$T/empty:$SYS" setpriv --no-new-privs "$C" command 2>/dev/null)
 check "no-new-privs + uidisplay=none -> vncserver-x11-core directly" grep -q -- "$T/rvnc/vncserver-x11-core" <<<"$out"
 

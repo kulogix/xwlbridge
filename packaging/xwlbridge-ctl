@@ -378,7 +378,7 @@ build_command() {
     if [ "$ui" = auto ]; then NOTES+=("uidisplay auto: $why; RealVNC's windows stay hidden"); ui=none; fi
   fi
   if [ "$ui" = none ] && [ "$engine" = builtin ]; then
-    ERR="uidisplay=none needs engine xvnc or xvfb: on the built-in X server RealVNC's own windows crash every few seconds. Use uidisplay=auto, or install TigerVNC (sudo apt install tigervnc-standalone-server) and set engine=xvnc"
+    ERR="uidisplay=none needs engine xvnc, xvfb or xwayland: on the built-in X server RealVNC's own windows crash every few seconds. Use uidisplay=auto, or install TigerVNC (sudo apt install tigervnc-standalone-server) and set engine=xvnc"
     return $EX_CONFIG
   fi
   # always said, also "none": a bridge started from a session with a local
