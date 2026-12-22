@@ -962,7 +962,9 @@ fn server_args(
 /// Starts the X server `program` (Xvfb, TigerVNC's Xvnc or Xwayland; see
 /// `resolve_server`) at the current screen size, on `-display` or the lowest
 /// free display, and returns once it serves; [`stop`] stops it. The display is
-/// never one that another X server holds (see [`crate::xdisplay`]).
+/// one that no other X server had right before the start (see
+/// [`crate::xdisplay`]); a server without an abstract socket that takes it in
+/// the instant until ours binds can still lose its socket file.
 ///
 /// No other local user may reach it. With no authorization configured, an
 /// Xorg server lets every local connection in (its sockets are world-writable,

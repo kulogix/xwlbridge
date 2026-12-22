@@ -1,9 +1,18 @@
 # HiDPI and mixed DPI (`-showwindows`)
 
-xwlbridge 0.3.0 follows Xwayland's native-scaling model for the windows
+xwlbridge follows Xwayland's native-scaling model for the windows
 `-showwindows` puts on the desktop. It is on by default when the desktop has a
 scaled monitor; `-nohidpi` (or `hidpi=off` / `XWLBRIDGE_HIDPI=off`) restores
 the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
+`-showscreen` has no HiDPI scaling, and `extension=off` turns it off too: the
+shown windows learn the scale from the [window extension](extension.md).
+
+Where the extension is not turned off but GNOME does not run it (a GNOME version
+other than 49 and 50, before the first login after the install, or turned off in
+the Extensions app), a scaled desktop gets only half of this: the X screen has
+the scaled size, but the apps are told scale 1 and their windows are shown at one
+logical pixel per X pixel, as with HiDPI off. `-nohidpi` then gives the X screen
+the desktop's logical size again.
 
 ## The model
 
@@ -74,7 +83,8 @@ the 0.1.2/0.2.0 behaviour, in which one X pixel is one GNOME logical pixel.
   is republished at once. The key set is the same at 1x and 2x; only the
   S-derived DPI/cursor-size values differ.
 - `Xft.dpi`, `Xft.antialias`, `Xft.hinting`, `Xft.hintstyle`, `Xft.rgba`,
-  `Xcursor.size`, `Xcursor.theme` and `*customization` in the root's
+  `Xcursor.size`, `Xcursor.theme` and `*customization` (unless the
+  distribution's `00-xrdb` session script ran, which sets it) in the root's
   `RESOURCE_MANAGER` are kept in step with that table (other resource lines are
   preserved), exactly like gsd-xsettings' Xwayland root. Qt and Xft toolkits
   read them; Java reads `gnome.Xft/DPI`/`gnome.Gdk/WindowScalingFactor` from
@@ -160,12 +170,12 @@ back, or to 125 %, which is S = 2 as well):
   2x as at 1x, as when they are opened at 2x. Qt 6 takes the new device pixel
   ratio but keeps its window size, so it is the exception: after 1 -> 2 it
   lays its 2x content out in its 1x X size and is shown at half the logical
-  size of a Qt 6 window opened at 2x (162x152 against 312x252 with the
-  bridge's frame), cramped until it is resized; after a start at 2x, a change
-  to 1x shows it at about twice that size (612x452). GNOME's own Xwayland
-  resizes it to keep its logical size: 600x400 X pixels shown at 328x268
-  after 1 -> 2, the size a Qt 6 window opened at 2x has there (and 0.3.0
-  ended 1 -> 2 at the bridge's 600x400 too). The bridge does not, because
+  size of a Qt 6 window opened at 2x (150x100 against 300x200, without the
+  frame), cramped until it is resized; after a start at 2x, a change to 1x
+  shows it at twice that size (600x400). GNOME's own Xwayland resizes it to
+  keep its logical size: 600x400 X pixels shown at 300x200 after 1 -> 2, the
+  size a Qt 6 window opened at 2x has there (and 0.3.0 ended 1 -> 2 at
+  600x400 too). The bridge does not, because
   mutter keeps the logical size of every X window it frames, and for the
   other toolkits that is no size a new window has (the table below).
 - **Positions follow at the new S.** The desktop keeps each window's place in
@@ -202,20 +212,19 @@ Measured on GNOME 50.1 (headless, `contrib/gnome-shell/tests/run_live_scale.sh`,
 xvnc, xvfb and xwayland engines), 1 -> 2 -> 1 -> 1.25 -> 1, against windows
 opened at each scale and GNOME's own Xwayland in the same session:
 
-X size, and the logical size it is shown at:
+X size, and the logical size it is shown at, both without the frame that the
+bridge or GNOME draws around the window:
 
 | window | X size at 1x | after 1 -> 2 (bridge) | opened at 2x (bridge) | GNOME's Xwayland after 1 -> 2 | opened at 2x on GNOME's Xwayland |
 |---|---|---|---|---|---|
 | plain Xlib, undecorated | 400x300 | 400x300, 200x150 | 400x300, 200x150 | 400x300, 200x150 | 400x300, 200x150 |
-| xterm (bitmap font) | 244x134 | 244x134, 135x120 | 244x134, 135x120 | 484x256, old buffer at 136x101 | 244x130, 150x133 |
-| GTK 3 | 300x200 | 600x400, 312x252 | 600x400, 312x252 | 1200x762, 628x449 | 600x400, 328x268 |
-| GTK 3, client-side decorations | 352x299 | 704x598, 352x299 | 704x598, 352x299 | 1460x1240, 730x620 | 704x598, 352x299 |
-| Qt 6 | 300x200 | 300x200 (device pixel ratio 2), 162x152 | 600x400, 312x252 | 600x400, 328x268 | 600x400, 328x268 |
-| Qt 5 | 300x200 | 300x200, 162x152 | 300x200, 162x152 | 600x400, 328x268 | 300x200, 178x168 |
+| xterm (bitmap font) | 244x134 | 244x134, 122x67 | 244x134, 122x67 | 484x256, old picture at 122x67 | 244x130, 122x65 |
+| GTK 3 | 300x200 | 600x400, 300x200 | 600x400, 300x200 | 1200x762, 600x381 | 600x400, 300x200 |
+| GTK 3, client-side decorations, with the shadow it draws | 352x299 | 704x598, 352x299 | 704x598, 352x299 | 1460x1240, 730x620 | 704x598, 352x299 |
+| Qt 6 | 300x200 | 300x200 (device pixel ratio 2), 150x100 | 600x400, 300x200 | 600x400, 300x200 | 600x400, 300x200 |
+| Qt 5 | 300x200 | 300x200, 150x100 | 300x200, 150x100 | 600x400, 300x200 | 300x200, 150x100 |
 
-(The logical sizes of framed windows differ between the two columns of each
-side by the frame: the bridge's header is not mutter's. GNOME's Xwayland's
-Qt 6 and Qt 5 windows are 600x438 in some runs.)
+(GNOME's Xwayland's Qt 6 and Qt 5 windows are 600x438 in some runs.)
 
 Every bridge surface was at the new S within one frame of GNOME's Xwayland
 surfaces (in the first or second frame the shell painted after its monitors
@@ -232,13 +241,13 @@ keeps its X size. Only for Qt 6 is the kept logical size also the size of a
 window opened at 2x there. After a start at 2x and a change to 1x, mutter
 shrinks the X windows it frames: Qt 5 is 150x61 and xterm 118x56 there (opened
 at 1x: 300x200 and 244x134), and Qt 6 is 300x161 (opened at 1x: 300x200, both
-shown at 328x268). The bridge follows the model instead: what the window shows
+shown at 328x268 with GNOME's frame). The bridge follows the model instead: what the window shows
 when the bridge starts at that scale, which for Qt 6 is not GNOME's Xwayland's
 result.
 
-## Measured in the 2x VM (2026-10-24)
+## Measured in a virtual machine at 2x (2026-10-24)
 
-`dsh-p2mon`, Virtual-1 1920x1200 at 2x + Virtual-2 1280x800 at 1x, GNOME 50.1;
+Two monitors, 1920x1200 at 2x and 1280x800 at 1x, GNOME 50.1;
 a 300x200 window requested by the toolkit (its own `get_scale_factor`/`dpr`
 and `xwininfo`; a parallel run on GNOME's Xwayland `:0` at the same scale is
 the control):
@@ -253,15 +262,16 @@ the control):
 | xterm | Xft font 29.33 px at 2x (14.67 at 1x) | — |
 | Wine | 1132x821 at 1x; at 2x its own DPI (no `LogPixels` on either display) | 1132x821 at 1x; at 2x its own DPI, not XSETTINGS |
 
-A real GTK app (`gnome-calculator`) now has exactly the Xwayland size:
+A real GTK app (`gnome-calculator`) has exactly the Xwayland size:
 410x666 at 1x and 820x1332 at 2x on both displays, including its 25/50 px CSD
-shadow extents. The first frame log of a 30x8 xterm at 2x is
-`buffer 546x286 X pixels, viewport destination 273x143 logical, S = 2`: the
-buffer is exactly S times the logical size, so the 2x monitor shows it 1:1.
+shadow extents. The first frame log of a 30x8 xterm at 2x was
+`buffer 546x286 X pixels, viewport destination 273x143 logical, S = 2` (with
+the frame that 0.3.0 drew): the buffer is exactly S times the logical size, so
+the 2x monitor shows it 1:1.
 
-### Round-4 acceptance (2026-10-24)
+### Settings and pixels against GNOME's own Xwayland (2026-10-24)
 
-On `dsh-p2mon`, GNOME 50.1, at 1x and 2x, the engine display's XSETTINGS is
+On the same machine, at 1x and 2x, the engine display's XSETTINGS is
 key-for-key equal to GNOME Xwayland's: 53 keys, no missing, no extra, no
 different values; `RESOURCE_MANAGER` is line-for-line equal. A live change of
 theme, font, cursor size, decoration layout, double-click time and
@@ -270,19 +280,9 @@ updated both again (serial 3). With the portal stopped, the GSettings fallback
 produced the same table and followed a live theme change. Screenshots of
 `gnome-calculator`, a GTK 3 app, a GTK 4 app and a Qt 6 app, cropped inside the
 client area, were 100% pixel-identical between `:0` and `:20` at 1x and 2x.
-Evidence: `tests/out/release/p5_hidpi/vm/settings/round4/` (tables, diffs,
-apps, Wine), `.../pixels/` (screenshots, crops, `pixels_compare.txt`),
-`.../fallback/` (portal stopped).
 
-Earlier rounds saw GTK 3/4 and Qt 6 create half-size windows and X
-self-moves that the desktop did not follow. Both had one cause: an
-`xdg_toplevel.configure` size is in **logical** pixels, and the bridge applied
-it to the X window as X pixels. The compositor repeats the current logical
-size on every configure, so a 600x400 X window was resized to 300x200 (then
-150x100 ...) and the resize/`xSendEvent` echo swallowed a pending X move.
-`Space::configure_size` converts the configure size once; the window sync then
-keeps X at S times the logical size and a move-only configure reaches the
-desktop again.
+An `xdg_toplevel.configure` size is in **logical** pixels. The bridge converts
+it to X pixels once, so the X window stays S times the logical size.
 
 ## Opting out
 

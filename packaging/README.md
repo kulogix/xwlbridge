@@ -13,6 +13,9 @@ This directory installs it as a per-user systemd service that starts with your
 GNOME session. Nothing here needs root, except the optional `apt install` and
 the choice about RealVNC's system service described below.
 
+The pages under `docs/` that this page links to are in the source repository, not
+in the release bundle: https://github.com/kulogix/xwlbridge/tree/main/docs
+
 ## Install
 
 From a release bundle:
@@ -48,9 +51,15 @@ auto|builtin|xvnc|xvfb|xwayland` (for a new settings file), `--no-enable`,
 ([docs/extension.md](../docs/extension.md)). GNOME on Wayland loads a newly
 installed extension at login: log out and in once. To go without it:
 `--no-extension` (or `xwlbridge-ctl config set extension off` and `install.sh`
-again). Running a newer `install.sh` upgrades
-in place (settings are kept; the service restarts, so connected viewers
-reconnect).
+again). The extension is for GNOME Shell 49 and 50; on another version
+`install.sh` leaves it out.
+
+Running a newer `install.sh` upgrades in place: settings are kept, and the
+service restarts, so connected viewers reconnect and X apps on the bridge's
+display end. A changed extension runs after you log out and in once; until then
+the doctor warns that GNOME Shell still runs the old one. After an install with
+`--prefix DIR`, give `--prefix DIR` again. Changed defaults and the way back are in
+[Upgrading from 0.3.0](https://github.com/kulogix/xwlbridge/blob/main/docs/install.md#upgrading-from-030).
 
 Requirements: GNOME on Wayland, PipeWire (standard), RealVNC Server installed
 and licensed (`sudo vnclicense -add <key>`). Built binaries need glibc as new
@@ -61,11 +70,11 @@ as the distro they were built on: use the bundle built for your distro.
     xwlbridge-ctl doctor          # or: xwlbridge-ctl doctor --json
 
 It reports, without printing any key or password: the GNOME/mutter version and
-its remote-desktop APIs, PipeWire, Xwayland, the bridge binary and settings, the
+its remote-desktop APIs, the window decorations, PipeWire, Xwayland, the bridge binary and settings, the
 X server engines available (and refuses RealVNC's own `Xvnc`), RealVNC Server's
 version, licence, authentication and encryption, RealVNC's system service and
-the port, the AppIndicator extension (tray icon), the window extension
-(installed, enabled, running, version), GNOME's own Remote Desktop
+the port, the AppIndicator extension (tray icons), the window extension
+(installed, enabled, running, and which version GNOME Shell runs), GNOME's own Remote Desktop
 settings, automatic login, the screen lock, the service's state, and the
 clipboard path a run would use (relay or backend fallback).
 
@@ -141,7 +150,7 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 |---|---|---|
 | `engine` | `auto` | X server: `builtin` (no extra packages), `xvnc` (TigerVNC's Xvnc: every X extension, follows monitor changes), `xvfb`, `xwayland` (a rootful Xwayland on a private compositor: every X extension; the complete engine on RHEL 10); `auto` = xvnc if TigerVNC is installed, else builtin |
 | `capture` | `area` | `area` (RecordArea, safe everywhere) or `monitor` (RecordMonitor, damage hints from mutter; mutter >= 51 only: older mutter crashes when a recorded monitor is disabled ([mutter#2718](https://gitlab.gnome.org/GNOME/mutter/-/issues/2718)), so there the bridge refuses it and falls back to RecordArea. `XWLBRIDGE_RECORDMONITOR=force` in the service's environment (`systemctl --user edit` the unit: `[Service]` `Environment=XWLBRIDGE_RECORDMONITOR=force`) overrides that, for a distribution's mutter with the fix, mutter!5316) |
-| `uidisplay` | `auto` | where RealVNC's windows appear: `auto` = the GNOME desktop (Xwayland), `none` = hidden (engine `xvnc`/`xvfb` only), or an X display |
+| `uidisplay` | `auto` | where RealVNC's windows appear: `auto` = the GNOME desktop (Xwayland), `none` = hidden (not with engine `builtin`), or an X display |
 | `rfb_port` | `5900` | TCP port (`-RfbPort`); `realvnc` or empty = RealVNC's own `RfbPort` setting |
 | `server` | `vncserver-x11` | the RealVNC Server program |
 | `server_log` | `30` | RealVNC log level sent to the journal; empty = RealVNC's own logging |
@@ -151,9 +160,17 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 | `xvnc`, `xvfb` | `auto` | engine binaries; auto = found on PATH (`Xtigervnc` first) |
 | `backend` | `gnome` | `gnome`, `wlr` or `auto` |
 | `bridge` | `auto` | the `xwlbridge` binary; auto = next to `xwlbridge-ctl`, else on PATH |
-| `display` | `auto` | `xwlbridge.service` only: the display number (e.g. `20`); auto = the bridge picks one that no X server has |
-| `extension` | `auto` | the window extension `xwlbridge-windows@xwlbridge`: `auto` = `install.sh` installs and enables it (with the Debian package the service enables it once, at its first start; a later disable stays), and the bridge uses it while GNOME runs it; `off` = `install.sh` leaves it out (removing its own copy), the service does not enable it, and the bridge does not use it ([docs/extension.md](../docs/extension.md)) |
+| `display` | `auto` | `xwlbridge.service` only: the display number (e.g. `20`), refused while another X server has it; auto = the bridge picks one that no X server has |
+| `extension` | `auto` | the window extension `xwlbridge-windows@xwlbridge`: `auto` = `install.sh` installs and enables it (with the Debian package the service enables it once, at its first start; a later disable stays), and the bridge uses it while GNOME runs it; `off` = `install.sh` leaves it out (removing its own copy), the service does not enable it, the bridge does not use it, and HiDPI scaling is off too ([docs/extension.md](../docs/extension.md)) |
 | `tray` | `on` | X tray icons (XEmbed) on GNOME's top bar with `-showwindows`; `off` = the bridge runs with `-notray` (0.2.0's behaviour). GNOME needs the AppIndicator extension ([docs/tray.md](../docs/tray.md)) |
+| `decorations` | `on` | title bars and resize edges around X windows with `-showwindows`; `off` = none (`-nodecorations`) |
+| `windowbuttons` | | button layout of those title bars, e.g. `:minimize,maximize,close` (`-windowbuttons`); empty = GNOME's own |
+| `desktopfiles` | `on` | with `-showwindows`, a hidden `.desktop` entry, with the app's icon, for an X app that no installed entry matches; `off` = none (`-nodesktopfiles`) |
+| `hidpi` | `on` | with `-showwindows`, X apps follow the desktop's scale, which needs the window extension ([docs/hidpi.md](../docs/hidpi.md)); `off` = X pixels are logical pixels (`-nohidpi`) |
+| `sessionscripts` | `default` | the distribution's `Xwayland-session.d` scripts that `-showwindows` runs on the bridge's display (`-sessionscripts`): `default` = all but `00-pulseaudio-x11`, `all`, or `off` |
+
+`-showwindows` itself is not on by default: `bridge_args=-showwindows`, with an
+engine other than `builtin` ([docs/no-split.md](../docs/no-split.md)).
 
 RealVNC's own settings (authentication, encryption, permissions, ...) stay in
 RealVNC's files and its Options dialog (status window > menu > Options), e.g. a
@@ -213,6 +230,9 @@ Untick them before OK if you do not want them.
   (RealVNC's virtual mode) to TigerVNC's; see docs/troubleshooting.md for the
   one-line restore.
 - `xvfb`: Xorg's Xvfb, complete but a fixed screen size.
+- `xwayland`: a rootful Xwayland on a private compositor inside the bridge,
+  complete, and it resizes with the desktop. It is never chosen by `auto`: on
+  RHEL 10 and its rebuilds, which package no Xvnc and no Xvfb, set it yourself.
 
 **Never RealVNC's Xvnc.** The RealVNC package installs its own `/usr/bin/Xvnc`
 (a set-uid root launcher for its virtual-mode server). `xwlbridge-ctl` only
@@ -238,7 +258,9 @@ that need a stable X display mirroring the desktop, without RealVNC:
 `doctor` without the RealVNC checks, `status`, `logs`, `start`, `stop`,
 `restart`, `enable`, `disable`, `show`). It runs `xwlbridge -nowrap` with the
 same `engine`, `capture`, `backend`, `log` and `bridge_args` settings. Both units
-can run at the same time (each starts its own bridge).
+can run at the same time (each starts its own bridge). `install.sh` and
+`xwlbridge-ctl restart` then restart `xwlbridge-realvnc.service` only; restart
+the other with `xwlbridge-ctl --display restart`.
 
 Without `--display` or `--realvnc`, `doctor`, `status`, `logs`, `start`, `stop`,
 `restart` and `show` act on `xwlbridge.service` when it is enabled and
@@ -254,8 +276,8 @@ takes over a per-user install of a pre-release package of this fork (those
 unpublished packages used the name xwlrvnc before 0.1.0): it stops and disables `xwlrvnc.service`, copies
 `~/.config/xwlrvnc/xwlrvnc.conf` to `~/.config/xwlbridge/xwlbridge.conf` (a
 `bridge=` path to the old binary becomes `auto`; an existing new file is kept),
-installs and enables `xwlbridge-realvnc.service`, and starts it when the old
-service was running inside a graphical session. `--dry-run` shows what it
+installs and enables `xwlbridge-realvnc.service`, and, inside a graphical
+session, starts it when the old service was running or enabled. `--dry-run` shows what it
 would do, `--no-start` does not start anything. It can be run again.
 `install.sh` runs it once when it finds an xwlrvnc install. xwlrvnc's own
 files stay until `~/.local/share/xwlrvnc/uninstall.sh --keep-config`. Tested
@@ -282,8 +304,8 @@ Logs go to the journal (`xwlbridge-ctl logs`, or `journalctl --user -u xwlbridge
 `xwlbridge-realvnc.service` is a systemd *user* unit, wanted by and part of
 `graphical-session.target`: it starts after you log in to GNOME and stops when
 you log out. It restarts on failure with a back-off (2 s growing to 2 min) and
-does not restart on a settings error (exit 78: fix the settings, then
-`xwlbridge-ctl restart`). If you stop RealVNC from its own menu, it stays stopped
+does not restart on a settings error (exit 78) or an unknown bridge option
+(exit 2): fix the settings, then `xwlbridge-ctl restart`. If you stop RealVNC from its own menu, it stays stopped
 until `xwlbridge-ctl start` or your next login.
 
 A stop is not a failure: on `xwlbridge-ctl stop` and on logging out xwlbridge
@@ -341,6 +363,10 @@ go for the set-uid launcher to work.)
     ~/.local/share/xwlbridge/uninstall.sh --keep-config
     ~/.local/share/xwlbridge/uninstall.sh --purge    # also RealVNC's per-user files created since the install
 
+It also removes the hidden desktop entries that the bridge wrote for X apps, and
+your changes to the two units (`systemctl --user edit`). After an install with
+`--prefix DIR`, run `DIR/share/xwlbridge/uninstall.sh --prefix DIR`.
+
 RealVNC Server itself and the settings it had before are never touched. Past
 log lines stay in the journal until it rotates them. `--purge` tells RealVNC's
 new files from yours by the listing of `~/.vnc` the first install made
@@ -351,15 +377,16 @@ with `vncpasswd -user`) count as new: leave out `--purge` to keep them.
 ## Debian package (optional)
 
     cargo install cargo-deb
-    packaging/build-deb.sh            # target/debian/xwlbridge_<version>_amd64.deb
-    sudo apt install ./target/debian/xwlbridge_*.deb
+    packaging/build-deb.sh            # target/debian/xwlbridge_<version>-1_amd64.deb
+    sudo apt install ./target/debian/xwlbridge_<version>-1_amd64.deb
     systemctl --user enable --now xwlbridge-realvnc   # per user
 
 The package installs `/usr/bin/xwlbridge`, `/usr/bin/xwlbridge-ctl`, the two user units
 in `/usr/lib/systemd/user/`, the app-grid entry, the default settings in
 `/usr/share/xwlbridge/` (copied to `~/.config/xwlbridge/` by `xwlbridge-ctl config
 set`) and the window extension in `/usr/share/gnome-shell/extensions/`. It enables
-nothing by itself: each user enables the service.
+nothing by itself: each user enables the service. After an upgrade of the package,
+each user runs `systemctl --user daemon-reload` and `xwlbridge-ctl restart`.
 
 The service enables the window extension for its user once, at its first start in
 a GNOME session, and logs one line about it: at once through the running shell
@@ -375,6 +402,7 @@ tries again; for a lock, `xwlbridge-ctl doctor` says so too.
 
 Before removing the package, each user who enabled the service runs `systemctl
 --user disable --now xwlbridge-realvnc xwlbridge` (and may delete `~/.config/xwlbridge`,
-`~/.local/state/xwlbridge`, and turn the extension off with `gnome-extensions disable
+`~/.local/state/xwlbridge`, the entries `~/.local/share/applications/xwlbridge-*.desktop`
+that the bridge wrote, and turn the extension off with `gnome-extensions disable
 xwlbridge-windows@xwlbridge`); dpkg cannot reach per-user files. GNOME ignores an
 enabled extension that is no longer installed.

@@ -21,6 +21,18 @@ xwlbridge is based on [xwlrvnc](https://github.com/pgaskin/xwlrvnc) by Patrick G
 
 Version 0.1.0 is the first release under this name. Licence: MIT.
 
+**New in 0.4.0**, mainly for `-showwindows`, which shows X apps that run on the bridge as windows on the GNOME desktop:
+
+- X apps type with your keyboard layouts, follow layout switches, Caps Lock and Num Lock, repeat held keys as GNOME does, and reach the session's input methods (IBus).
+- Drag and drop between X apps and Wayland apps, in both directions.
+- The title bar is the one GNOME gives X11 windows, and it stays while a window is maximised.
+- An X app that hangs gets GNOME's "not responding" dialog, and *Force Quit* ends only that app (1).
+- Each X app is its own app in the dash and in Alt+Tab, with its own icon if it has one.
+- X apps see GNOME's workspaces, minimising and *Show Desktop*, and can stay below other windows or be translucent. Splash screens, on-screen displays, rofi and dmenu are shown (1).
+- An X app that starts no longer makes GNOME's screen-sharing indicator flash.
+
+(1) Needs the GNOME Shell extension that xwlbridge brings (GNOME 49 and 50). All changes: [CHANGELOG.md](CHANGELOG.md). Coming from 0.3.0: [the upgrade steps](docs/install.md#upgrading-from-030).
+
 ## Contents
 - [The problem](#the-problem) · [How it works](#how-it-works) · [Supported desktops](#supported-desktops) · [Install](#install) · [Quick start](#quick-start) · [On-demand session](#on-demand-session)
 - [Use cases](#use-cases) · [Coming from xwlrvnc](#coming-from-xwlrvnc) · [Security](#security) · [Limitations](#limitations) · [Troubleshooting](#troubleshooting)
@@ -52,7 +64,7 @@ xwlbridge runs an X server (the engine) whose root window shows the desktop. A b
 
 | engine (`-engine builtin\|xvfb\|xvnc\|xwayland`) | what it is |
 |---|---|
-| `builtin` | xwlbridge's own minimal X server (from upstream). No extra packages. A subset of X11: read-only XKEYBOARD from the compositor's keymap (`-noxkb` hides it), RandR monitors/CRTCs/modes, MIT-SHM, MIT-SCREEN-SAVER requests, the bell. No XInput2, no RECORD, no Composite. |
+| `builtin` | xwlbridge's own minimal X server (from upstream). No extra packages. A subset of X11: read-only XKEYBOARD from the compositor's keymap (`-noxkb` hides it), RandR monitors/CRTCs/modes, MIT-SHM, the core screen-saver requests (`xset s`), the bell. No XInput2, no RECORD, no Composite, no MIT-SCREEN-SAVER. |
 | `xvnc` | TigerVNC's Xvnc, its VNC listener confined to a private Unix socket. Complete X11. Resizes with the desktop. RealVNC's `/usr/bin/Xvnc` (set-uid launcher) and any set-uid server are refused; `-xserver PATH` picks the binary. |
 | `xvfb` | Xorg's Xvfb. Complete X11. Fixed size. |
 | `xwayland` | A rootful Xwayland on a private headless Wayland compositor inside xwlbridge. It never touches your session. Complete X11. Resizes. The complete engine on RHEL/AlmaLinux 10. A few percent of frames can be torn during fast motion. |
@@ -76,6 +88,8 @@ Only XTest meant for the desktop is forwarded. `-xtesthelpers` and `-xtestdriver
 | sway and other wlroots compositors | upstream backend | not re-tested in this fork beyond labwc |
 | KDE Plasma | – | not supported (no backend) |
 
+The GNOME Shell extension that `-showwindows` uses is for GNOME 49 and 50. On other versions `-showwindows` works without the extension, and so without the window sync and without HiDPI scaling ([docs/extension.md](docs/extension.md)).
+
 Where GNOME on Xorg still exists (Ubuntu 24.04, Debian 13, RHEL 9), X11 tools work natively and do not need this.
 
 ## Install
@@ -89,7 +103,9 @@ tar xzf xwlbridge-*.tar.gz && cd xwlbridge-*/
 ~/.local/bin/xwlbridge-ctl doctor
 ```
 
-`install.sh` installs `~/.local/bin/xwlbridge` and `xwlbridge-ctl`, both systemd user units, the settings file `~/.config/xwlbridge/xwlbridge.conf` and an app-grid entry, then runs the doctor. The doctor checks the service that `install.sh` enabled (`--display` or `--realvnc` names one). On Ubuntu, `~/.local/bin` is on PATH only after the next login. The bundle's x86_64 binary needs glibc >= 2.39. Uninstall: `~/.local/share/xwlbridge/uninstall.sh`.
+`install.sh` installs `~/.local/bin/xwlbridge` and `xwlbridge-ctl`, both systemd user units, the settings file `~/.config/xwlbridge/xwlbridge.conf`, an app-grid entry and, on GNOME 49 and 50, the GNOME Shell extension `xwlbridge-windows@xwlbridge`, which starts at the next login. It then starts one of the services and runs the doctor. The doctor checks the service that `install.sh` enabled (`--display` or `--realvnc` names one). On Ubuntu, `~/.local/bin` is on PATH only after the next login. The bundle's x86_64 binary needs glibc >= 2.39. Uninstall: `~/.local/share/xwlbridge/uninstall.sh`.
+
+Upgrading from 0.3.0: run the new `install.sh` over the old install, then log out and in once. See [Upgrading from 0.3.0](docs/install.md#upgrading-from-030).
 
 Build from source (Ubuntu 24.04/26.04, Debian 13 shown; Rust is pinned by `rust-toolchain.toml`):
 
@@ -99,7 +115,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profil
 . "$HOME/.cargo/env"
 git clone https://github.com/kulogix/xwlbridge && cd xwlbridge
 rustup toolchain install
-cargo build --profile dist --features gnome,xvfb   # stripped; --release keeps debug info (about 190 MB)
+cargo build --profile dist --features gnome,xvfb   # stripped; --release keeps debug info (more than 200 MB)
 sudo apt install xwayland x11-xkb-utils           # runtime: Xwayland, xkbcomp for the stock engines
 packaging/install.sh                              # the same per-user install as the bundle's
 ```
@@ -211,12 +227,13 @@ ffmpeg x11grab (30 frames) was tested on Ubuntu 26.04 and with EPEL's ffmpeg-fre
 ```sh
 xwlbridge run -- xdotool mousemove 640 360 click 1 type 'hello'
 xwlbridge run -- python3 my_pyautogui_script.py
-xwlbridge run -- java -Dawt.robot.screenshotMethod=x11 -jar my-robot-tests.jar
+xwlbridge run -- java -jar my-robot-tests.jar
 ```
 
 xdotool typing and a click were tested on Ubuntu 26.04. Java's `Robot` uses the RemoteDesktop/ScreenCast portal on
-Wayland unless `-Dawt.robot.screenshotMethod=x11` keeps it on X11. Characters outside the current keyboard layout are
-not typed.
+Wayland unless `-Dawt.robot.screenshotMethod=x11` keeps it on X11; `xwlbridge run` sets that option through
+`JAVA_TOOL_OPTIONS`. On GNOME, characters outside the current keyboard layout are typed too; on the wlr backend they are
+not.
 
 ### Screenshot tools
 
@@ -224,25 +241,29 @@ xwd, scrot, import and maim work on the bridge. On the stock engines see the one
 
 ### X11-only remote-access apps
 
-TeamViewer 15.82 and newer works on GNOME 50 by itself. TeamViewer 15.20.6 (2021) worked through the bridge on Ubuntu 26.04 and AlmaLinux 10.2, with helpers from `contrib/legacy-remote-access/` (in a clone of this repository; the release bundle does not contain them) and, with 0.1.0, `-xtestdrivers default,TeamViewer_Desktop`. From 0.1.1 TeamViewer's capture process is a default desktop driver, so that flag is not needed. Old builds have known security holes. See [docs/legacy-remote-access-apps.md](docs/legacy-remote-access-apps.md).
+TeamViewer 15.82 and newer works on GNOME 50 by itself. TeamViewer 15.20.6 (2021) worked through the bridge on Ubuntu 26.04 and AlmaLinux 10.2, with helpers from `contrib/legacy-remote-access/` (in a clone of this repository; the release bundle and the Debian package do not contain them) and, with 0.1.0, `-xtestdrivers default,TeamViewer_Desktop`. From 0.1.1 TeamViewer's capture process is a default desktop driver, so that flag is not needed. Old builds have known security holes. See [docs/legacy-remote-access-apps.md](docs/legacy-remote-access-apps.md).
 
 ### Keeping an X app entirely on the bridge
 
 `-showwindows` (stock engines, experimental) shows X windows mapped on the engine display as native desktop windows.
 
-- **Decorations.** Each X window gets a GNOME-style header (title, close/minimise/maximise buttons in your `button-layout`, double-click to maximise) and invisible resize edges; a click on the header is handed to GNOME's move/resize at the press, so there is no bridge-side drag loop. The header follows GNOME's live settings (button layout, titlebar actions and font, colour scheme, accent) through the settings portal, with dconf as the fallback. Windows that draw their own title bar (`_GTK_FRAME_EXTENTS`, `_MOTIF_WM_HINTS` decorations 0) keep it: one title bar, never two. `-nodecorations`, or `decorations=off` in the service settings, restores the 0.2.0 look.
+- **Decorations.** X windows and dialogs get the title bar that GNOME gives X11 windows (title, close/minimise/maximise buttons in your `button-layout`, double-click to maximise) and invisible resize edges; a click on the header is handed to GNOME's move/resize at the press, so there is no bridge-side drag loop. The header follows GNOME's live settings (button layout, titlebar actions, system font and text scaling, colour scheme, accent, Ubuntu's Yaru colours) through the settings portal, with dconf as the fallback. Windows that draw their own title bar (`_GTK_FRAME_EXTENTS`, `_MOTIF_WM_HINTS` decorations 0) keep it: one title bar, never two. `-nodecorations`, or `decorations=off` in the service settings, restores the 0.2.0 look.
 - **App identity.** An X app that no installed `.desktop` entry matches gets a hidden (`NoDisplay`) entry the bridge writes
   to the top level of `~/.local/share/applications/` as `xwlbridge-<name>.desktop` (marked `X-Xwlbridge-Generated`; it never overwrites a file it did not write),
   so each app is its own app in the dash and Alt+Tab and *Quit* closes only its windows, as on GNOME's own Xwayland;
   launching that entry starts the app on the bridge (`xwlbridge run`). Its `_NET_WM_ICON` becomes the entry's icon (a PNG under `~/.local/share/icons/hicolor/`), so the dash and Alt+Tab show the app's own picture. `-nodesktopfiles`, or `desktopfiles=off`, turns both off.
 - **Window types and transients.** A client's panels, toolbars, menus and dialogs belong to its main window, so they stay above it; a focused transient that goes away gives the keyboard back to its parent; a window a client moves off the X screen is put back on it; and a GTK 4 client-side-decorated window resizes from its shadow margin as it does on Xwayland.
-- **System tray and notifications.** XEmbed icons (Java, Wine, GTK, Qt, ...) appear on GNOME's top bar as StatusNotifierItems with the application's own menu (*Open*, *Menu*, *Middle click*) and its balloon messages become GNOME notifications. This needs GNOME's AppIndicator extension ([docs/tray.md](docs/tray.md)); `-notray`, or `tray=off`, leaves the tray alone as 0.2.0 did.
-- **HiDPI and mixed DPI.** Xwayland's native-scaling model: the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), surfaces are committed at S times their logical size, input is converted back, and the engine display mirrors GNOME's full 53-key XSETTINGS table and `RESOURCE_MANAGER` live. GTK 3/4, Qt 6 and Xft apps then get the same physical size as on GNOME's Xwayland at 1x and 2x. `-nohidpi`, `hidpi=off` or `XWLBRIDGE_HIDPI=off` restores the 0.2.0 behaviour.
-- **Input methods.** The bridge runs the distribution's `Xwayland-session.d` scripts on the engine display as GNOME does for its Xwayland, so XIM apps (xterm, Tk, Motif, Java, Wine) reach the session's IBus through `ibus-x11`, and `00-xrdb` merges `~/.Xresources`. `-sessionscripts default|all|off` (or `sessionscripts=` in the service settings) chooses: `default` skips `00-pulseaudio-x11`, `all` runs it too, `off` runs none.
+- **System tray and notifications.** XEmbed icons (Java, Wine, GTK, Qt, ...) appear on GNOME's top bar as StatusNotifierItems with a menu of three entries (*Open*, *Menu*, which opens the application's own menu, and *Middle click*), and their balloon messages become GNOME notifications. This needs GNOME's AppIndicator extension ([docs/tray.md](docs/tray.md)); `-notray`, or `tray=off`, leaves the tray alone as 0.2.0 did.
+- **Drag and drop.** Files, links and text can be dragged from a Wayland app onto an X window and from an X app onto a Wayland app, as on GNOME's own Xwayland.
+- **Keyboard.** X windows type with GNOME's keyboard layouts and follow a switch of the input source, Caps Lock, Num Lock and GNOME's key repeat. An app that grabs the keyboard gets GNOME's shortcuts while the grab lasts if GNOME's rule for Xwayland apps grants it: the VM and VNC viewers on GNOME's own list, apps that announce the grab (SDL 3 games do), and those you add to `xwayland-grab-access-rules`. Without the GNOME Shell extension, GNOME asks first.
+- **Window state.** With the GNOME Shell extension, X apps see GNOME's workspaces, minimising and *Show Desktop*, and can ask to be moved to a workspace, kept above or below other windows, maximised on one axis or shown translucent. Shaped windows keep their shape, with or without it.
+- **Hung apps.** With the GNOME Shell extension, an X app that answers window managers' pings (`_NET_WM_PING`) and stops doing so gets GNOME's own "not responding" dialog, and *Force Quit* ends that app only.
+- **HiDPI and mixed DPI.** Xwayland's native-scaling model: the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), surfaces are committed at S times their logical size, input is converted back, and the engine display mirrors GNOME's full 53-key XSETTINGS table and `RESOURCE_MANAGER` live. GTK 3/4, Qt 6 and Xft apps then get the same physical size as on GNOME's Xwayland at 1x and 2x. This needs the GNOME Shell extension, which tells the bridge the scale. `-nohidpi`, `hidpi=off` or `XWLBRIDGE_HIDPI=off` restores the 0.2.0 scaling; with a scaled monitor, window positions and sizes are then not synced.
+- **Input methods.** The bridge runs the distribution's `Xwayland-session.d` scripts on the engine display as GNOME does for its Xwayland, so XIM apps (xterm, Tk, Motif, Java, Wine) reach the session's IBus through `ibus-x11`, and `00-xrdb` merges `~/.Xresources`. GTK, Qt and SDL apps reach IBus without a script. `-sessionscripts default|all|off` (or `sessionscripts=` in the service settings) chooses: `default` skips `00-pulseaudio-x11`, `all` runs it too, `off` runs none.
 - **Games.** On Xvnc, one RandR output per monitor; a game's mode change on its own output is kept and the game is shown letterboxed on that monitor with clicks mapped through the letterbox. The mode is restored on unfullscreen, minimise, focus loss, exit or monitor change. The CPU composition is the default; `XWLBRIDGE_GAME_PRESENT=gpu` selects the opt-in GPU presentation path.
-- **Window sync.** With the GNOME Shell extension (`extension=off` opts out), an X window and its desktop window keep one position: a window that moves or resizes itself moves on the desktop too, X windows open where the app asks, and GNOME's moves, maximising, stacking and focus reach the X app. Without it, `-showwindows` works as in 0.2.0.
+- **Window sync.** With the GNOME Shell extension (GNOME 49 and 50; `extension=off` opts out), an X window and its desktop window keep one position: a window that moves or resizes itself moves on the desktop too, X windows open where the app asks, and GNOME's moves, maximising, stacking and focus reach the X app. Without it, X windows open where GNOME puts them, and a window that moves itself moves only inside X.
 
-`-windowbuttons LAYOUT` overrides the decoration button layout, `-sessionscripts default|all|off` chooses the session scripts, and `-nodecorations`, `-nodesktopfiles`, `-notray`, `-nohidpi` and `extension=off` each turn one feature off. See [docs/no-split.md](docs/no-split.md), [docs/tray.md](docs/tray.md), [docs/hidpi.md](docs/hidpi.md) and [docs/extension.md](docs/extension.md).
+`-windowbuttons LAYOUT` overrides the decoration button layout, `-sessionscripts default|all|off` chooses the session scripts, and `-nodecorations`, `-nodesktopfiles`, `-notray` and `-nohidpi` each turn one feature off. `extension=off` turns off the window sync, everything else that needs the GNOME Shell extension, and the HiDPI scaling. See [docs/no-split.md](docs/no-split.md), [docs/tray.md](docs/tray.md), [docs/hidpi.md](docs/hidpi.md) and [docs/extension.md](docs/extension.md).
 
 ### Accessibility
 
@@ -250,7 +271,7 @@ TeamViewer 15.82 and newer works on GNOME 50 by itself. TeamViewer 15.20.6 (2021
 
 ### Input Leap / Barrier, conferencing apps
 
-Input Leap/Barrier server: does not work, because X clients never see the local user's input. Input Leap/Barrier client: not tested. Conferencing apps in X11 mode: not tested.
+Input Leap/Barrier server: does not work, because X clients do not see what the local user types and clicks on the desktop. Input Leap/Barrier client: not tested. Conferencing apps in X11 mode: not tested.
 
 ## Coming from xwlrvnc
 
@@ -270,18 +291,18 @@ xwlbridge-ctl migrate
 - The bridge display is your desktop. Any client that can connect sees the whole screen, types and clicks anywhere and reads and writes the clipboard, with no portal prompt. Treat access like access to your logged-in session.
 - The builtin engine admits only your user and root. Stock engines get a fresh MIT-MAGIC-COOKIE plus localuser entries for your uid and root. Never run `xhost +` on it.
 - VNC servers on top are reachable from the network unless you restrict them: use `-localhost` and SSH tunnels, or a password and encryption.
-- xwlbridge needs no root and installs nothing system-wide.
+- xwlbridge needs no root, and `install.sh` installs nothing system-wide (the optional Debian package does).
 
 Report vulnerabilities privately through GitHub's private vulnerability reporting. See [SECURITY.md](SECURITY.md).
 
 ## Limitations
 
-- X clients never see the local user's input (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work.
+- X clients do not see what the local user types and clicks in GNOME and in Wayland apps (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work. With `-showwindows` they see the input on the X windows it shows.
 - Stock engines do not follow GNOME's pointer position.
-- Characters outside the current keyboard layout are not typed.
+- On the wlr backend, characters outside the current keyboard layout are not typed. On GNOME they are.
 - GNOME's Wayland windows are not X windows: wmctrl and `xdotool search` see only the windows `-showwindows` shows (through `_NET_CLIENT_LIST`), never native Wayland ones.
-- Xvnc gets one RandR output per monitor; Xvfb has a fixed screen and one output for the whole desktop.
-- Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock.
+- Xvnc gets one RandR output per monitor. Xvfb has a fixed screen and Xwayland follows the desktop's size, both with one output for the whole desktop.
+- Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock, unless the lock-screen extension in [contrib/gnome-shell](contrib/gnome-shell/README.md) is enabled.
 - A restart of the bridge ends every X client on its display.
 - `-showwindows` and `-showscreen` are experimental.
 - GNOME 45 and older: no input. KDE: no backend.
@@ -309,11 +330,15 @@ Start with `xwlbridge-ctl doctor`, `xwlbridge-ctl logs -f`, or run with `-verbos
 - [docs/install.md](docs/install.md)
 - [docs/realvnc-server-6.md](docs/realvnc-server-6.md)
 - [docs/no-split.md](docs/no-split.md)
+- [docs/extension.md](docs/extension.md)
+- [docs/hidpi.md](docs/hidpi.md)
+- [docs/tray.md](docs/tray.md)
 - [docs/accessibility.md](docs/accessibility.md)
 - [docs/legacy-remote-access-apps.md](docs/legacy-remote-access-apps.md)
 - [docs/architecture.md](docs/architecture.md)
 - [docs/limitations.md](docs/limitations.md)
 - [docs/troubleshooting.md](docs/troubleshooting.md)
+- [docs/testing.md](docs/testing.md)
 - [packaging/README.md](packaging/README.md)
 - [CHANGELOG.md](CHANGELOG.md)
 - [CONTRIBUTING.md](CONTRIBUTING.md)

@@ -24,13 +24,18 @@ To go without it:
 - later: `xwlbridge-ctl config set extension off`, then run `install.sh` again.
 
 `extension=off` also tells the bridge not to use the extension where it is running anyway
-(`xwlbridge-ctl run` gives the bridge `XWLBRIDGE_WINDOWS_EXTENSION=off`). Without the extension, `-showwindows`
-works as in 0.1.2. `uninstall.sh` disables and removes it.
+(`xwlbridge-ctl run` gives the bridge `XWLBRIDGE_WINDOWS_EXTENSION=off`); it turns HiDPI scaling off too
+([hidpi.md](hidpi.md#opting-out)). Without the extension, `-showwindows` works, but X windows open where GNOME
+puts them, their positions and stacking are not kept in step with the desktop (as in 0.1.2), and most of what the
+extension carries out (below) is not there. A window's size still follows both ways, and activation and requests for
+attention go through the compositor's `xdg_activation_v1`.
+`uninstall.sh` disables and removes it.
 
 `xwlbridge-ctl doctor` reports whether it is installed, enabled and running, and its version. The version (its
 `version-name`) is the xwlbridge release that last changed the extension; up to 0.3.0 it was always 1.0. The doctor
 compares the one GNOME Shell runs with the installed files, and with the one its own release comes with (an older
-copy in your home directory hides the Debian package's). On a GNOME older than 49, `install.sh` leaves it out.
+copy in your home directory hides the Debian package's). On a GNOME version other than 49 and 50, `install.sh` leaves
+it out.
 
 The Debian package installs it system-wide (`/usr/share/gnome-shell/extensions/`), and GNOME runs an extension
 only for a user who enabled it. So the service enables it for each user once, at its first start in a GNOME
@@ -161,8 +166,9 @@ still be closing that one when the bridge's first calls for the new one arrive).
   and the root property) and the keyboard going back to a closed transient's parent need no coordinates, so they
   follow the desktop whenever the extension is there, and `_NET_SUPPORTED` announces them then.
 
-While the extension is not there, `-showwindows` behaves exactly as 0.1.2 did (and `_NET_SUPPORTED` announces
-only what 0.1.2 carries out). The log says which: `window sync with the desktop: extension version 1, ...`, or
+While the extension is not there, window positions, sizes and stacking behave as in 0.1.2, and `_NET_SUPPORTED`
+leaves out what only the extension carries out. The log says which:
+`window sync with the desktop: extension version 1, ...`, or
 `no window sync with the desktop (...): windows keep the 0.1.2 behaviour`; a layout that does not fit is
 `no geometry sync with the desktop (...): window positions and sizes keep the 0.1.2 behaviour; window state still
 follows the desktop`.
@@ -178,7 +184,8 @@ where a `Stick` sent at map reaches an extension that does not know the window y
 extension) and `MoveResize` (when the client moves or resizes it, without the work-area clamp other windows get)
 calls for it; `SetNoFocus` (where the extension has `no-focus`) keeps a click from
 giving it the keyboard. That needs `initial-position` and `move-resize`; without
-them such a window is not shown, as before. Workspaces are mirrored (the root's workspace properties and each
+them such a window is shown only as a popup, where it touches a shown window of its client.
+Workspaces are mirrored (the root's workspace properties and each
 window's `_NET_WM_DESKTOP`), and X clients can request them: `_NET_WM_DESKTOP` moves or sticks a window, the root's
 `_NET_CURRENT_DESKTOP` switches workspace, `_NET_NUMBER_OF_DESKTOPS` and a client's write of `_NET_DESKTOP_NAMES`
 set GNOME's preferences, and a window's pre-map `_NET_WM_DESKTOP`/`_NET_WM_STATE_STICKY` opens it there. Sticky for
@@ -204,10 +211,11 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
   Wayland client has the same process id (`Meta.Window.get_pid`). Another process's window, tagged or not,
   answers "no such window", exactly like a tag that does not exist, so a caller cannot even probe for
   other windows. Two bridges on one desktop each see only their own windows.
-- **Signals are private.** `Changed`, `Restacked`, `WindowGone` and `CloseDialogResponse` go only to the bus
-  names of the window's own process (unicast), never to the whole bus, and the bridge takes signals only from
-  the extension's own bus name; `AppsChanged` names no window and goes to every caller the
-  extension remembers.
+- **Signals are private.** `Changed`, `Restacked`, `Stacking`, `WindowGone` and `CloseDialogResponse` go only to the
+  bus names of the window's own process (unicast), never to the whole bus, and the bridge takes signals only from
+  the extension's own bus name. `MonitorsChanged`, `WorkspaceSwitched`, `WorkspacesChanged` and `AppsChanged` name
+  no window and go to every caller the extension remembers. Only `Disabling` goes to the whole bus: it says the
+  session mode and nothing about a window.
 - **No focus stealing.** `Activate` needs the timestamp of the input it follows (0 is refused) and focuses the
   window only while the keyboard is on no window or on one of the caller's own; otherwise the window demands
   attention. A timestamp alone would not do: compositor time is the monotonic clock in ms, easy to make up.
@@ -226,8 +234,9 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
   window minimised, the flag unset, and nothing restores them on unshow). An extension that can would
   advertise `show-desktop` and serve `ShowDesktop(b on, u timestamp)`, gated like `ActivateWorkspace`; the
   bridge sends it `(on, 0)` (0: the current time, as mutter takes it for that message).
-- **Nothing else.** `Version`, `VersionName`, `Features`, `GetMonitors` and `GetPointer` answer anyone: they carry nothing private (the
-  monitor layout is public through GNOME's own D-Bus APIs). Arguments are range-checked; at most 64 callers
+- **Nothing else.** `Version`, `VersionName`, `Features`, `GetMonitors`, `GetWorkArea`, `GetWorkspaces` and
+  `GetPointer` answer any process of the session: they name no window (the monitor layout is public through GNOME's
+  own D-Bus APIs; `GetWorkspaces` has the workspaces' names). Arguments are range-checked; at most 64 callers
   are remembered (4 per process; a process crowds out only its own) and 256 waiting initial positions and
   states (64 per process; each expires after 60 s).
 - **Lock screen.** GNOME disables extensions while the screen is locked; the service then goes away and comes
@@ -261,7 +270,7 @@ rectangle.
 |---|---|
 | `Version() -> u` | API version: 1 |
 | `VersionName() -> s` | Which extension runs: the xwlbridge release that last changed it (`0.4.0`), from the running code, not from `metadata.json` (`Features` lists `version-name`; the extension of 0.3.0 and before has neither). `xwlbridge-ctl doctor` compares it with the installed files after an upgrade. |
-| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `workspace-requests`, `sticky`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `workspaces`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `session-mode`, `showing-desktop`, `not-responding`, `maximize-axes`, `version-name`, `shortcuts-inhibit`, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods, and `show-desktop-hides` where it also has `Meta.Window.inhibit_mapped` (GNOME 50.1); empty on a mutter without window tags |
+| `Features() -> as` | `move-resize`, `clamp-work-area`, `initial-position`, `or-unconstrained`, `initial-state`, `initial-restore`, `initial-minimized`, `activate`, `focus`, `raise`, `restack`, `above`, `below`, `demands-attention`, `stick`, `workspace`, `workspace-requests`, `sticky`, `minimize`, `state`, `monitors`, `restacked`, `stacking`, `work-area`, `workspaces`, `pointer`, `map-focus`, `no-focus`, `opacity`, `apps-changed`, `session-mode`, `showing-desktop`, `not-responding`, `version-name`, `maximize-axes` where mutter has `Meta.Window.set_maximize_flags`/`set_unmaximize_flags`, `shortcuts-inhibit` where the extension could take over GNOME Shell's handler for its shortcuts dialog, `hidden` where mutter has `Meta.Window.showing_on_its_workspace`/`located_on_workspace`, `window-type`/`skip-taskbar` where mutter exports `Meta.Window.set_type` and the window-list methods, and `show-desktop-hides` where it also has `Meta.Window.inhibit_mapped` (GNOME 50.1); empty on a mutter without window tags |
 | `MoveResize(s tag, i x, i y, i w, i h, u flags) -> (iiii)` | Moves and resizes. `w` or `h` 0 keeps the size. Flags: 1 = clamp into the work area of the monitor the rectangle is (mostly) on (shrinking it to fit; a rectangle that is exactly a monitor is left alone), 2 = user-initiated (mutter's user-action constraints). Returns the rectangle applied: a move is applied at once and the reply is mutter's result; a new size waits for the app to draw it, so the reply is the rectangle asked for after the clamp, and `Changed` carries the final one. A maximized or fullscreen window is not changed; the reply is its rectangle. |
 | `SetInitialPosition(s tag, i x, i y)` | Where the window opens. Before the window exists it waits (up to 60 s) and is applied when GNOME first shows it, after GNOME's own placement and before the first frame is drawn, so the window appears there without a jump. For a window already shown, it moves it now. |
 | `SetInitialPositionUnconstrained(s tag, i x, i y)` | The same, as a user move (`Meta.Window.move_frame(true, x, y)`): mutter does not keep the window's top edge out of the work area, so an override-redirect window asked for inside GNOME's top bar (0,0) is shown there, as on GNOME's own Xwayland. The bridge uses it for override-redirect toplevels when `Features` lists `or-unconstrained`; without the feature the plain call keeps them just below the top bar. |
@@ -289,12 +298,13 @@ rectangle.
 | `SetAlive(s tag, b alive)` | The bridge's check-alive state for an X window: `false` shows the shell's own `CloseDialog` (`resource:///org/gnome/shell/ui/closeDialog.js`, the dialog GNOME shows for an X window on its own Xwayland) on the caller's window and gives it the keyboard if the window has the focus and no window drag runs; called while the dialog is shown, it only does the latter, as mutter does when a ping times out under a shown dialog. `true` hides it. The dialog is made once per window, its `response` is sent back as `CloseDialogResponse`, it takes the keyboard whenever the window is focused while it is shown, and untracking the window or disabling the extension hides and drops it. The bridge pings an X window whose `WM_PROTOCOLS` lists `_NET_WM_PING` as mutter does (a ClientMessage `[_NET_WM_PING, serial, 0, 0, 0]`, one in flight, the pong on the root matched on its serial): on pointer motion over its content or frame (more than 400 motions while a ping is in flight make it not alive before the timeout, with no dialog yet), a button press on it, `_NET_ACTIVE_WINDOW` and a close, and every 5000 ms from the dialog's show while it is up; never an override-redirect window. `org.gnome.mutter check-alive-timeout` is the deadline (read live: a new value is for the next ping, 0 sends none). A window that is not alive gets no pointer input (the bridge acts as on `wl_pointer.leave`) and the desktop's default cursor, and no keys while its dialog is shown; when it answers it is entered again at the pointer. Force Quit kills only the X client's own process (X-Resource's local client pid), falling back to `XKillClient` when there is no pid or the kill fails; never pid 1, the bridge, its engine server or one of the bridge's own X connections. `Features` lists `not-responding`; without it nothing is pinged. |
 | `GetState() -> a(sa{sv})` | The caller's tagged windows, bottom to top: tag and `rect (iiii)`, `monitor i`, `workspace i` (-1 = all), `minimized b`, `maximized b`, `fullscreen b`, `above b`, `focused b`, `demands_attention b`, `user b` (a user grab is active), `shown b`, `stack u` (0 = bottom), `flags u`, `serial u` (as in `Changed`), `type u` (mutter's `MetaWindowType`), `skip_taskbar b` and `opacity u` (mutter's 8-bit value, 255 opaque). |
 | `GetMonitors() -> a(i(iiii)(iiii)db)` | Per monitor: index, geometry, work area (without panels), scale, primary. |
+| `GetWorkArea() -> (iiii)` | The active workspace's work area across every monitor (`Features` lists `work-area`). The bridge publishes it as the root's `_NET_WORKAREA` when the extension has no `workspaces`. |
 | `GetWorkspaces() -> (ia(s(iiii)a(iiii))b)` | The active workspace index, per workspace its name (`Meta.prefs_get_workspace_name`), work area across every monitor and work area on each monitor (`Features` lists `workspaces`), and whether the active workspace shows the desktop (`showing-desktop`; an extension without that feature answers `(ia(s(iiii)a(iiii)))`, without the flag, which the bridge reads too). The bridge publishes these as `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP` (from the first active-workspace change, as mutter leaves it unset at start), `_NET_DESKTOP_NAMES`, `_NET_DESKTOP_GEOMETRY`, `_NET_DESKTOP_VIEWPORT`, one `_NET_WORKAREA` rectangle per workspace and `_GTK_WORKAREAS_D<i>` per workspace; all of them are in `_NET_SUPPORTED` while the feature is there. mutter keeps the show-desktop flag private (`MetaWorkspace.showing_desktop`): the extension reads it off a witness, a NORMAL window on the active workspace with no transient parent, not skipping the taskbar, not minimised and not mapped-inhibited, which is not showing on its workspace exactly while the workspace shows the desktop; with no such window it follows `Meta.WorkspaceManager::showing-desktop-changed`, which mutter emits exactly when the active workspace's flag changes (a show, an unshow, a switch between workspaces whose flags differ). To follow it the extension must know the flag once. When it is enabled (after the lock screen, say) with no witness on a workspace, it reads the flag off one of the bridge's own windows that it hides from the window list (conky, a dock, a palette on its own): mutter keeps such a window shown only for that, so the extension puts it back in the list for the question and hides it again at once (as a UTILITY meanwhile, so its skip-taskbar and with it the dash and Alt+Tab do not change). Where neither is there (an empty workspace, minimised windows only), the flag is what it was when the extension was disabled, kept on the `Meta.Workspace`, until the first window that tells it: a flag that changed meanwhile (Super+D, a window that opened behind the lock screen) can be told wrong until then, as a rule with no window of the bridge there to show or hide by it. The bridge publishes the flag as the root's `_NET_SHOWING_DESKTOP` (written only when it changes, as mutter writes it only on that signal; in `_NET_SUPPORTED` while `showing-desktop` is there). Which windows the desktop hides then is `SetShowDesktopHides`'s. |
-| `GetPointer() -> (iib)` | The pointer's position and whether a button is held (`Features` lists `pointer`). The session's status icons use it to open an X app's own menu where the menu was clicked. |
+| `GetPointer() -> (iib)` | The pointer's position (`Features` lists `pointer`), and a flag meant for a held button, which is always false on GNOME 50.1 (the extension takes it from a call that mutter 50.1 does not have). The session's status icons use it to open an X app's own menu where the menu was clicked. |
 
 | signal | |
 |---|---|
-| `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags, u serial)` | The window moved, was resized or changed state. Flags: 1 = a user grab (interactive move or resize) is active on it, 2 minimized, 4 maximized, 8 fullscreen, 16 above, 32 focused, 64 hidden (not showing on its workspace: minimised, another workspace, or showing the desktop; `hidden` feature), 128 visible (showing on its own, active workspace; `hidden` feature), 256 maximised horizontally and 512 maximised vertically (GNOME's left/right half tile sets 512 only: mutter tiles a side half on the vertical axis; `maximize-axes` feature), 1024 sticky (on all workspaces by request; `sticky` feature). Changes are coalesced (one per window per main-loop turn, only when something differs); `serial` grows with every `Changed`. Sent from the first show on, and for a window minimised before it is ever shown (an X window that asked for HIDDEN before map). |
+| `Changed(s tag, (iiii) rect, i monitor, i workspace, u flags, u serial)` | The window moved, was resized or changed state. Flags: 1 = a user grab (interactive move or resize) is active on it, 2 minimized, 4 maximized, 8 fullscreen, 16 above, 32 focused, 64 hidden (not showing on its workspace: minimised, its parent minimised, or the desktop shown; a window that is only on another workspace does not have it; `hidden` feature), 128 visible (showing on its own, active workspace; `hidden` feature), 256 maximised horizontally and 512 maximised vertically (GNOME's left/right half tile sets 512 only: mutter tiles a side half on the vertical axis; `maximize-axes` feature), 1024 sticky (on all workspaces by request; `sticky` feature). Changes are coalesced (one per window per main-loop turn, only when something differs); `serial` grows with every `Changed`. Sent from the first show on, and for a window minimised before it is ever shown (an X window that asked for HIDDEN before map). |
 | `Restacked(as tags)` | The stacking order of the caller's windows changed (bottom to top; windows that are not showing - minimised, on another workspace - first). |
 | `Stacking(as tags)` | The caller's windows in GNOME's true stacking order, bottom to top, hidden windows at their real position (the root's `_NET_CLIENT_LIST_STACKING`). |
 | `MonitorsChanged()` | Monitors or work areas changed: call `GetMonitors`. It comes before the `Changed` of the windows the change moved (the same main-loop turn's signals), so a `Changed` after it is in the new layout. |
@@ -307,10 +317,11 @@ rectangle.
 
 Errors: `org.freedesktop.DBus.Error.InvalidArgs` (a tag without the `xwlbridge:` prefix, an out-of-range
 position, size or workspace), `org.xwlbridge.Windows1.Error.NoSuchWindow` (no such window of the caller),
-`org.freedesktop.DBus.Error.AccessDenied` (the bus could not name the caller's process).
+`org.freedesktop.DBus.Error.AccessDenied` (the bus could not name the caller's process, or a workspace request of
+a caller that tracks no window), `org.freedesktop.DBus.Error.Failed` (the extension was turned off meanwhile).
 
 **Receiving signals.** The extension sends signals to the bus names that have called it (any method but
-`Version` and `Features`). A client subscribes to the signals (a match rule on the sender
+`Version`, `VersionName` and `Features`). A client subscribes to the signals (a match rule on the sender
 `org.xwlbridge.Windows`) and then calls `GetState()` for a full picture. When the name's owner changes (GNOME restarted,
 the screen was locked and unlocked, the extension was turned off and on), the client does the same again:
 the new instance knows nothing of earlier callers.
@@ -384,11 +395,11 @@ binary with `-showwindows` against this extension in a scratch headless gnome-sh
 raised and flagged from the X side, and from the desktop by a probe extension): the frame around each window
 (measured on both sides and checked against the `_NET_FRAME_EXTENTS` the bridge declares), placement at map,
 self-moves and the clamp, desktop moves, an animation's coalescing, a self-resize, stacking both ways, raise gating,
-keep-above, the extension going and coming back (as at the lock screen) and maximise (25 checks); `sync` runs with
-the bridge's decorations, `sync-nodecorations` with `-nodecorations`; `off` checks the 0.1.2 behaviour with
+keep-above, the extension going and coming back (as at the lock screen) and maximise; `sync` runs with
+the bridge's decorations (39 checks), `sync-nodecorations` with `-nodecorations` (38 checks); `off` checks the 0.1.2 behaviour with
 `XWLBRIDGE_WINDOWS_EXTENSION=off`, and that without the extension `_NET_WM_STATE_FOCUSED` follows the desktop's
 focus, a window maximised before map opens maximised with its pre-map state replaced at map, and shown windows
-carry ICCCM `WM_STATE`, with the pre-map cases below that need no extension (25 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
+carry ICCCM `WM_STATE`, with the pre-map cases below that need no extension (30 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
 so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
 `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
 away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
@@ -413,7 +424,7 @@ back, a refused activation and a client's
 again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
 extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
 user's next Always on Top change, also on a window that opened while it was away, and a drag from 3 px outside a
-framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (128 checks on
+framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (203 checks on
 Xvnc); `primary` starts the shell with two virtual monitors
 (`--virtual-monitor 1280x800 --virtual-monitor 1024x768`), flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 ->
 Meta-1 through `org.gnome.Mutter.DisplayConfig` (`primary_flip.py`: `GetCurrentState`, then `ApplyMonitorsConfig`
@@ -516,5 +527,5 @@ first size to it, as GNOME's own Xwayland does at manage. The extension's
 `clamp-work-area` flag keeps a window inside the work area when it moves or
 resizes it; both use the same work area, and the bridge applies its initial
 clamp once, so a window is not cut twice. `xdg_toplevel.wm_capabilities`
-(xdg-shell v5) gates the maximise, fullscreen and minimise buttons and
+(xdg-shell v5) gates what the header's maximise and minimise buttons do and
 `_NET_WM_ALLOWED_ACTIONS`; the extension's own features are unchanged by it.

@@ -12,14 +12,14 @@ xwlbridge runs an X server (the engine) whose root window shows the desktop. A b
 
 ### Backends
 
-- `gnome`: mutter's D-Bus APIs on the session bus: ScreenCast (PipeWire frames), RemoteDesktop (input through libei / EIS), the RemoteDesktop clipboard, and DisplayConfig (monitor layout, dynamic resolution, DPMS wake). It uses no xdg-desktop-portal and shows no permission dialog. It must run as the user inside the GNOME session. GNOME shows its screen-sharing indicator while the desktop is mirrored. It needs the `gnome` build feature.
+- `gnome`: mutter's D-Bus APIs on the session bus: ScreenCast (PipeWire frames), RemoteDesktop (input through libei / EIS), the RemoteDesktop clipboard, and DisplayConfig (monitor layout, dynamic resolution, DPMS wake). For these it uses no xdg-desktop-portal and shows no permission dialog. It must run as the user inside the GNOME session. GNOME shows its screen-sharing indicator while the desktop is mirrored. It needs the `gnome` build feature.
 - `wlr`: upstream's Wayland-protocol backend (wlr-screencopy / ext-image-copy-capture, virtual pointer and keyboard, data-control) for sway, labwc and other wlroots compositors. The default build has only this backend.
 - `auto` picks `gnome` for mutter and `wlr` otherwise.
 
 ### Engines
 
-- `builtin`: xwlbridge's own minimal X server, from upstream. It needs no extra packages. It implements a subset of X11: read-only XKEYBOARD from the compositor's keymap (`-noxkb` hides it), RandR monitors, CRTCs and modes, MIT-SHM including ShmCreateSegment, MIT-SCREEN-SAVER requests, and the bell (rung on the compositor's xdg_system_bell_v1 where present). It has no XInput2, no RECORD and no Composite.
-- `xvnc`: TigerVNC's Xvnc, with its VNC listener confined to a private Unix socket. Complete X11. It resizes with the desktop. RealVNC's set-uid `/usr/bin/Xvnc` and any set-uid server are refused. `-xserver PATH` picks the binary.
+- `builtin`: xwlbridge's own minimal X server, from upstream. It needs no extra packages. It implements a subset of X11: read-only XKEYBOARD from the compositor's keymap (`-noxkb` hides it), RandR monitors, CRTCs and modes, MIT-SHM including ShmCreateSegment, the core screen-saver requests (a client reads back what it set; the desktop does the blanking), and the bell (rung on the compositor's xdg_system_bell_v1 where present). It has no XInput2, no RECORD, no Composite and no MIT-SCREEN-SAVER.
+- `xvnc`: TigerVNC's Xvnc, with its VNC listener confined to a private Unix socket. Complete X11. It resizes with the desktop. RealVNC's set-uid `/usr/bin/Xvnc` and any set-uid or set-gid server are refused. `-xserver PATH` picks the binary.
 - `xvfb`: Xorg's Xvfb. Complete X11. Fixed size.
 - `xwayland`: a rootful Xwayland on a private headless Wayland compositor inside xwlbridge. It never touches the user's session. Complete X11. It resizes. A few percent of frames can be torn during fast motion. Its compositor can offer Xwayland a Wayland seat (pointer, touch, gestures, relative pointer) on request; `-showwindows` makes one, puts its devices on the reverse master and sends the desktop's pointer on shown windows through it (motion, buttons, scroll frames); keys stay on XTest ([no-split.md](no-split.md), "Pointer input per engine").
 
@@ -75,24 +75,24 @@ This is an accident filter, not a security boundary.
 
 ## Clipboard
 
-`-clipboard auto|none|wlr|ext|session|xwayland` selects the path. `xwayland` relays the engine clients' selections X to X with the desktop's own Xwayland. It works while no remote-desktop session runs. `-noprimary` stops bridging PRIMARY.
+`-clipboard auto|none|wlr|ext|session|xwayland` selects the path. `xwayland` relays the engine clients' selections X to X with the desktop's own Xwayland. It works while no remote-desktop session runs. `auto` takes this path on GNOME with a stock engine when the desktop's Xwayland answers. `-noprimary` stops bridging PRIMARY.
 
 ## -uidisplay
 
-`-uidisplay display|auto|none` puts RealVNC Server's own UI process (vncserverui) on another X display, normally the desktop's Xwayland. A small preload library (`uihook/`), embedded in the binary, does this. The hook is written only into a directory owned by the user and writable by no one else.
+`-uidisplay display|auto|none` puts RealVNC Server's own UI process (vncserverui) on another X display, normally the desktop's Xwayland. `auto`, the display xwlbridge was started with, is the default for RealVNC Server started in a desktop session. A small preload library (`uihook/`), embedded in the binary, does this. The hook is written only into a directory owned by the user and writable by no one else.
 
 ## xwlbridge run and the display registry
 
-`xwlbridge run [-display N] [--] command` runs an X tool on a running bridge's display. It finds the display through a registry in `$XDG_RUNTIME_DIR/xwlbridge-displays`. The command gets the engine's cookie, Wayland hidden and toolkits pinned to X11 (GTK, Qt, SDL, Electron, Firefox, Clutter, winit). `xwlbridge run -print` prints that environment. A command wrapped by xwlbridge gets the same environment.
+`xwlbridge run [-display N] [--] command` runs an X tool on a running bridge's display. It finds the display through a registry in `$XDG_RUNTIME_DIR/xwlbridge-displays`. The command gets the engine's cookie when it needs one, Wayland hidden, toolkits pinned to X11 (GTK, Qt, SDL, Electron, Firefox, Clutter, winit) and Java's Robot set to read the screen through X11. `xwlbridge run -print` prints that environment. A command wrapped by xwlbridge gets the same environment, without the Java setting.
 
 ## -showwindows, -reverseinput, -a11ybus
 
-- `-showwindows` (stock engines, experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. `-showscreen` shows the whole X screen as one window. Per-window decorations (`src/xvfb/decor.rs`, `-nodecorations` to opt out): a header `wl_subsurface` painted with cairo/pango `dlopen`, a content-vs-visible-frame `FrameGeom` conversion so winsync keeps working in client coordinates (the window geometry is header + content, with 12 px resize margins outside it on all four sides but still in the surface's input region, because mutter picks input by buffer box and input region, V5m), `FrameGeom::hit` with the resize zones, corners and dead pixels of the same X window on GNOME's own Xwayland (measured: `contrib/gnome-shell/tests/README-margins.md`), `_NET_FRAME_EXTENTS`, and presses on the frame handed to mutter's `xdg_toplevel.move`/`resize`. `decor_settings.rs` follows GNOME's live settings (settings portal, dconf fallback). Every shown window is on one Wayland connection, so one protocol error closes all of them: every `wl_surface` is made in `src/xvfb/reverse/surfaces.rs`, which keeps it out of mutter's Xwayland surface association (on mutter, surface numbers start at 4096, which GNOME's Xwayland reaches only with 4096 live Wayland objects; a surface that a number freed meanwhile by the bridge's other reader of the connection would put below that is made again), and an override-redirect window is shown only as a popup of a shown window of its client that it overlaps or touches, as mutter requires of a popup. The desktop's input on shown windows comes through the master `xwlbridge-reverse`, which every X client with a top-level window (not override-redirect) gets as its ClientPointer when that window is created and when it is shown. The bridge's own X connections never get it: the window thread's has it already, and the agent's keeps the core devices (its focus window holds the core keyboard). The window thread knows them by their resource base: its own, and the agent's, which the agent publishes before it creates its first window and takes back when it stops, as the X server then gives the slot to the next client. The window thread outlives agents, so this holds across agent restarts.
+- `-showwindows` (stock engines, experimental): X windows mapped on the engine display are shown natively on the desktop. The desktop's input on them goes to them only. `-showscreen`, given with it, shows the whole X screen as one window instead. Per-window decorations (`src/xvfb/decor.rs`, `-nodecorations` to opt out): a header `wl_subsurface` painted with cairo/pango `dlopen`, a drop shadow in a second `wl_subsurface` that takes no input, a content-vs-visible-frame `FrameGeom` conversion so winsync keeps working in client coordinates (the window geometry is header + content, with 12 px resize margins outside it, on every side the window is not tiled against, but still in the surface's input region, because mutter picks input by buffer box and input region), `FrameGeom::hit` with the resize zones, corners and dead pixels of the same X window on GNOME's own Xwayland (measured: `contrib/gnome-shell/tests/README-margins.md`), `_NET_FRAME_EXTENTS`, and presses on the frame handed to mutter's `xdg_toplevel.move`/`resize`. `decor_settings.rs` follows GNOME's live settings (settings portal, dconf fallback). Every shown window is on one Wayland connection, so one protocol error closes all of them: every `wl_surface` is made in `src/xvfb/reverse/surfaces.rs`, which keeps it out of mutter's Xwayland surface association (on mutter, surface numbers start at 4096, which GNOME's Xwayland reaches only with 4096 live Wayland objects; a surface that a number freed meanwhile by the bridge's other reader of the connection would put below that is made again), and an override-redirect window is a popup only of a shown window of its client that it overlaps or touches, as mutter requires of a popup. Any other override-redirect window (a splash screen, a notification, a menu clear of its client's windows) is a borderless toplevel of its own, which the window extension puts in its place; without the extension an override-redirect window is shown only as such a popup. A drag-and-drop picture is not shown, nor is a window off the screen or of at most 2x2 pixels. The desktop's input on shown windows comes through the master `xwlbridge-reverse`, which every X client with a top-level window (not override-redirect) gets as its ClientPointer when that window is created and when it is shown. The bridge's own X connections never get it: the window thread's has it already, and the agent's keeps the core devices (its focus window holds the core keyboard). The window thread knows them by their resource base: its own, and the agent's, which the agent publishes before it creates its first window and takes back when it stops, as the X server then gives the slot to the next client. The window thread outlives agents, so this holds across agent restarts.
  A drag a native Wayland app starts over a shown window is carried as XDND from the bridge's own source window D (InputOnly, override-redirect, never mapped) to the X window under it, as mutter's `meta-xwayland-dnd.c` does for its Xwayland: `src/xvfb/dnd/` holds the protocol machines (inbound and outbound) and `src/xvfb/reverse.rs` drives them, sending `XdndEnter`/`Position`/`Leave`/`Drop` from D and mirroring the target's status into the `wl_data_offer`. The other direction, an X app's drag that leaves its shown window, starts a `wl_data_source` from that window's surface and takes XDND through the bridge's proxy window P (InputOnly, override-redirect, mapped over the screen while the drag may reach it). D and P are excluded from every shown-window path by the bridge-window rule.
 - The window manager's facts (stock engines). On GNOME's own Xwayland, mutter is the X window manager and sees the
   requests it acts on. On the bridge's display the bridge stands in for it, so the agent's one RECORD context
   (`src/xvfb/record.rs`; the same context that attributes XTest input) also records the requests a window manager
-  must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, the core pointer,
+  must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, SetInputFocus, the core pointer,
   button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer and its active
   and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. Three more are
   recorded for their order only: CreateWindow, XKB's SelectEvents and the `-showwindows` thread's own
@@ -113,11 +113,16 @@ This is an accident filter, not a security boundary.
   output), while a request that makes no output (an ungrab without crossing events, a Suspend, HideCursor or
   ShowCursor, a client's end) waits for the server's next output to some client, up to about half a second
   measured on an idle display. A consumer that must see one sooner (the end of a keyboard grab, of a suspend, of a
-  hidden cursor) makes a round trip of its own while it waits for it. MIT-SCREEN-SAVER's Suspend is acted on: it
+  hidden cursor) makes a round trip of its own while it waits for it. The thread logs every fact with `-verbose`
+  (a `record fact:` line) and acts on some. A keyboard grab of a shown window that mutter's rules grant takes the
+  desktop's shortcuts (`src/xvfb/reverse/grabs.rs`), and a grab of the core keyboard gets the desktop's keys
+  (`coreroute.rs`). A pointer grab that confines the pointer confines the desktop's (`confine.rs`), and a warp under a
+  hidden cursor locks it for relative motion (`warps.rs`). A SetInputFocus from one
+  shown window of a client to another moves the desktop's keyboard there (with the window extension). MIT-SCREEN-SAVER's Suspend
   becomes a global `org.freedesktop.ScreenSaver.Inhibit` on the session bus, one cookie per suspending X client,
   released when its last Suspend(False) arrives or the client goes (`src/xvfb/idle.rs`), so an X video player keeps
   GNOME from blanking and locking as it would on Xorg (the `gnome` build feature; without it the log says
-  unsupported). The other facts are logged with `-verbose` as a `record fact:` line. Xorg sizes RECORD's interval lists from the context's ranges
+  unsupported). Xorg sizes RECORD's interval lists from the context's ranges
   and aborts on an overflow, so every range of the context carries core requests, and the bridge checks the ranges
   against a model of Xorg's lists before it creates the context.
 - `-a11ybus` (stock engines): a private AT-SPI bus for the display.
@@ -138,21 +143,29 @@ Two systemd user units, both PartOf, After and Requisite of `graphical-session.t
 
 | Path | Content |
 |---|---|
+| `src/main.rs`, `src/config.rs`, `src/xdisplay.rs`, `src/util` | Start-up and exit, the options, the check for another X server on a display number, helpers |
 | `src/bridge` | X protocol server, input, keymap/XKB, capture, clipboard, backends (`wayland/`, `gnome/`) |
-| `src/xvfb` | Stock engines and agent: `record.rs` input attribution and the one RECORD context, `wmfacts.rs` the window manager's facts from it, `idle.rs` their screen-saver suspends as GNOME idle inhibitors, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `crossing.rs` the desktop pointer's core crossings under the core pointer's sprite (the agent's park of its `PointerWindows` entry on the root, and what the X server withholds before it lands), `decor.rs`/`decor_settings.rs` window decorations, `grabpolicy.rs` mutter's policy for X keyboard grabs (its `xwayland-grab-access-rules`, read live with `gsettings.rs`, and `_XWAYLAND_MAY_GRAB_KEYBOARD`; `reverse/grabs.rs` keeps it for shown windows), `wlhost.rs` private compositor for `-engine xwayland`, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
+| `src/xvfb` | Stock engines and agent: `record.rs` the one RECORD context, `attrib.rs` whose XTest input it is and whether it is meant for the desktop, `wmfacts.rs` the window manager's facts from it, `idle.rs` their screen-saver suspends as GNOME idle inhibitors, `reverse.rs` -showwindows/-reverseinput (its `wl_registry`, `wl_pointer` and `wl_keyboard` handlers, X ClientMessage requests and PropertyNotify in `reverse/`), `crossing.rs` the desktop pointer's core crossings under the core pointer's sprite (the agent's park of its `PointerWindows` entry on the root, and what the X server withholds before it lands), `decor.rs`/`decor_settings.rs` window decorations, `grabpolicy.rs` mutter's policy for X keyboard grabs (its `xwayland-grab-access-rules`, read live with `gsettings.rs`, and `_XWAYLAND_MAY_GRAB_KEYBOARD`; `reverse/grabs.rs` keeps it for shown windows), `winsync.rs` the bridge's side of the window extension, `wmstate.rs` `_NET_WM_STATE`, `dnd/` drag and drop, `tray/` the X system tray, `settings.rs` GNOME's settings as XSETTINGS and X resources, `identity.rs` application identity and generated `.desktop` entries, `sessiond.rs` and `ime.rs` the Xwayland session scripts and IBus, `xserver.rs` which X server program runs, `rfb.rs` one RandR output per monitor on Xvnc, `wlhost.rs` private compositor for `-engine xwayland` and `seatwiring.rs` its seat's devices, `xrelay.rs` Xwayland clipboard relay, `a11ybus.rs` |
 | `src/uidisplay.rs`, `uihook/` | `-uidisplay` |
 | `src/childenv.rs` | `run` and the environment |
 | `dynres/` | Upstream's RealVNC dynamic-resolution hook |
-| `packaging/`, `contrib/` | Packaging and extras |
+| `protocols/` | GNOME's gtk-shell protocol description, from mutter |
+| `packaging/` | Installer, `xwlbridge-ctl`, the units, the Debian package |
+| `contrib/gnome-shell` | The window extension and the lock-screen extension for GNOME Shell, and the container suites ([testing.md](testing.md)) |
+| `contrib/legacy-remote-access` | Helpers for old remote-access apps ([legacy-remote-access-apps.md](legacy-remote-access-apps.md)) |
 | `tools/x11-a11y-proxy` | Accessibility proxy (Python + GTK 4) |
 
 ## Exit statuses
 
 | Status | Meaning |
 |---|---|
-| 0 | Stopped (SIGTERM). |
+| 0 | Stopped (SIGTERM, SIGINT or SIGHUP). |
+| 1 | It could not start. |
+| 2 | Wrong command line. |
 | 69 | The X server engine or the desktop was lost. |
 | 70 | Backend failure. |
+
+When the wrapped command ends by itself, its own status is used. [troubleshooting.md](troubleshooting.md#exit-status-for-service-managers) has each case.
 
 ## Relation to upstream
 

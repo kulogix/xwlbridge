@@ -42,13 +42,31 @@ gnome-shell receives, for clients with and without a shown window, event-only be
 
 Also test the commands listed in [troubleshooting](./troubleshooting.md#ensuring-the-x-server-works-with-xlib).
 
+The unit tests, the installer's test (`packaging/tests/test_ctl.sh`) and the accessibility proxy's tests are in
+[CONTRIBUTING.md](../CONTRIBUTING.md#tests).
+
 ## Container checks against a headless GNOME Shell
 
 `contrib/gnome-shell/tests/` holds scripts that run in a scratch headless gnome-shell (a container or VM, never
-inside your own desktop session). The window-extension suite (`run_bridge_sync.sh`) needs gnome-shell, Xvnc or Xvfb,
-xlogo, xeyes, xdotool, python3-xlib and, for `state`, python3-gi with GTK 3 and GTK 4 (`gi Gtk 4.0`), libei.so.1 and
-libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX11 is missing). Besides the window extension's
-(see [extension.md](./extension.md#tested)):
+inside your own desktop session). Give a suite a session bus of its own, for example:
+
+```sh
+docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
+  dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_titles.sh /xwlbridge xvnc
+```
+
+`IMAGE` is an image of yours with gnome-shell, the engine and the tools the suite uses; this repository has none.
+Without an engine a suite takes the first one listed for it below, but `run_xsaver.sh` must be given one and
+`run_display_in_use.sh` runs every engine that is installed. A suite that misses a program it cannot do without names
+it and exits with status 2; a few leave out the cases that need a missing one and say so. The status is 0 when every
+check passed. With most suites `OUT=DIR` keeps the logs in DIR.
+
+The window-extension suite (`run_bridge_sync.sh`) needs gnome-shell, Xvnc or Xvfb,
+xlogo, xeyes, xdotool, python3-xlib and, for `state` and `primary`, python3-gi with GTK 3; `state` also uses GTK 4
+(`gi Gtk 4.0`), libei.so.1 and libX11 (its two resize-margin checks are skipped when one of them is missing).
+[extension.md](./extension.md#tested) describes it and the window extension's other suites: `run_windows_ext.sh`,
+`run_install_flow.sh`, `run_deb_flow.sh`, `run_workspaces.sh`, `run_workspace_requests.sh` and `run_show_desktop.sh`.
+The others:
 
 - `run_display_in_use.sh BRIDGE [builtin|xvfb|xvnc|xwayland ...]`: `-display N` while another X server has display N
   (with a lock file and both sockets; without the abstract socket; without a lock; with the abstract socket alone; a lock
@@ -60,7 +78,8 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
 - `run_ct_input.sh`: real pointer and keyboard input in the headless shell: libei through RemoteDesktop's
   `ConnectToEIS` drives the absolute pointer and buttons, and keys go through `NotifyKeyboardKeysym` because mutter's
   EIS device has no keyboard capability; clicks must land at the right window-local position, a title-bar drag must
-  move the window and a key must reach the focused native GTK 4 and Xwayland windows (10 checks).
+  move the window, a key must reach the focused native GTK 4 and Xwayland windows, and a drag from 3 px outside either
+  window's frame must resize it (10 checks). It takes no bridge: it tests the input path the other suites use.
 - `run_margins.sh BRIDGE [xvnc|xvfb] [--full]`: a framed window's pointer zones with real input (libei through
   RemoteDesktop's `ConnectToEIS`, keys through `NotifyKeyboardKeysym`; the driver is `margins.py`). It proves,
   on GNOME 50.1, that mutter picks pointer input by a surface's box and input region, never by the xdg window
@@ -97,10 +116,10 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   ConfigureNotify events, so a move held for less than a frame counts too), the desktop's pointer on it must land in
   its X window at the X point it maps to, and the desktop must pick the bridge's header at its right end (the close
   button); at the end a framed window widened by another X client must take input across its whole header; no
-  protocol error, and the window sync on at the end (about 260 checks; `START=2 STEPS="1 2 1.25 2"` starts at 2x).
+  protocol error, and the window sync on at the end (`START=2 STEPS="1 2 1.25 2"` starts at 2x).
   Qt 6, which keeps its X size with the new device pixel ratio, is printed as a `note` line with its logical size
-  against a window opened at that scale. It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has
-  them).
+  against a window opened at that scale. It needs xterm, xdotool, python3-xlib, python3-dbus, GTK 3 (gi), PyQt6 and
+  PyQt5, and gsd-xsettings for the settings of GNOME's own Xwayland.
 - `run_render_copy.sh BRIDGE [xvnc|xvfb|xwayland]`: the SHM/RENDER frame copy path against the CPU one and against
   GNOME's own Xwayland (R). `copy_probe.py` opens depth-24 and depth-32 windows with distinct corners and seeded
   60 fps damage that stop after 300 frames (`frozen`), the same on every path. At S=1 and 2 a shot of each window
@@ -127,12 +146,12 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   Xwayland in the same session. The core settings (`xset q`: timeout 0, cycle 0) must equal Xwayland's; with no
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
   ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
-  `xset s default` must restore 0/0 (13 checks).
+  `xset s default` must restore 0/0 (13 checks). `XSAVER_OUT=DIR` keeps its logs.
 - `run_titles.sh BRIDGE [xvnc|xvfb|xwayland]`: titles of shown windows. X clients set `_NET_WM_NAME`/`WM_NAME` byte
   for byte (a 4096-byte Latin-1 WM_NAME, a `_NET_WM_NAME` over 4096 bytes, titles mutter cuts to 512 characters
-  and titles it keeps whole, NULs, invalid UTF-8, a wrong type, an empty one, live changes), on the bridge and on
+  and titles it keeps whole, COMPOUND_TEXT, NULs, invalid UTF-8, a wrong type, an empty one, live changes), on the bridge and on
   the shell's own Xwayland. Each shown window's title must be GNOME's own, as far as one Wayland request carries it
-  (4083 bytes), and every shown window must stay shown (78 checks). `SHELL_EXTERNAL=1` runs it against a
+  (4083 bytes), and every shown window must stay shown (83 checks). `SHELL_EXTERNAL=1` runs it against a
   gnome-shell of another GNOME version in another container (no own Xwayland there, so no R comparison).
 - `run_reverse_keymap.sh BRIDGE [xvnc|xvfb|xwayland] [de|fr|ru|us+de|de+us|us+fr|us+ru|ru+us]`: non-US layouts in shown
   windows against GNOME's own Xwayland in the same session. A person's keys (a RemoteDesktop session of the test's
@@ -169,7 +188,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   `LOAD=8` busy loops beside it. Before 0.4.0 about 1 start in 100 to 200 stalled that way on each engine (the
   window thread asleep in a Wayland roundtrip whose answer the ping thread had read).
 - `run_agent_restart.sh BRIDGE [xvnc|xvfb|xwayland] [RESTARTS]`: agent restarts under `-showwindows`. The bridge's
-  agent is killed RESTARTS times (default 20, 22 s apart), as a client killing it would (`xkill` on the window the
+  agent is killed RESTARTS times (20 by default and at most, 22 s apart), as a client killing it would (`xkill` on the window the
   core keyboard's focus is on), and the bridge restarts it. Before the first restart and after each one, xev, a
   GTK 3 entry and xterm (when installed) that stay open through every restart, and a new xev, must get the person's
   key; `xdotool`'s key must reach the entry through the desktop (with PipeWire installed); every other round, a
@@ -217,8 +236,8 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   `OUT/summary.txt`; a check that cannot be measured fails. `uxan selftest DIR` runs the same checks on crafted
   cells (28 defects, each of which must fail its class, and the clean cells, which must pass all; each of the 31
   metrics must fail on some defect), and `UXAN_MUTATE=CLASS` turns a class off to show what it alone catches. Run it
-  in a container with gnome-shell, Xvnc, python3-xlib, python3-dbus, PyGObject with GTK 4 and libadwaita, libei and
-  cargo (or `UXAN=` a built uxan), e.g. `docker run --rm --network none -v "$PWD":/src:ro -v
+  in a container with gnome-shell, Xvnc, python3-xlib, python3-dbus, PyGObject with GTK 4 and libadwaita, libei,
+  cargo and a C compiler (or `UXAN=` a built uxan), e.g. `docker run --rm --network none -v "$PWD":/src:ro -v
   "$PWD/target/release/xwlbridge":/xwlbridge:ro -v /tmp/ux:/out IMAGE bash
   /src/contrib/gnome-shell/tests/ux_pixels/run_ux_pixels.sh /xwlbridge /out`; it stops when the disk has less than
   20 GB free or `OUT` holds more than 2 GB (a run writes about 2 MB). A cell stops only what it started: its bridge
@@ -234,7 +253,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   from an override-redirect window (one that names itself keeps it: mutter reads no user-time window for those), or
   across an unmap, then `XGrabKeyboard`. mutter's system list, deny rules, `*` and `?` and the user's
   `xwayland-grab-access-rules`, changed live with `gsettings` between cases, must give the bridge mutter's verdict (147
-  checks). `screen` runs it under `-showscreen`. The bridge acts on no grab here.
+  checks). `screen` runs it under `-showscreen`. It checks the verdict alone; `run_inhibit_grant.sh` checks what a granted grab does.
 - `run_inhibit_grant.sh BRIDGE`: whether a granted X keyboard grab is silent like on GNOME's own Xwayland, on
   the bridge (B, xvnc) and on the shell's Xwayland (R) in the same headless session, one display at a time.
   `grab_probe.py --hold` keeps the grab while a persistent seat keyboard sends Super_L (evdev 125) and then
@@ -245,7 +264,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   reaches the grabbing client only when the grab's shortcuts are inhibited (Super_L always reaches it, a delivery
   check only). B must equal R in every case, log no waiting for the extension's grant in the viewer case, and
   each of its inhibitors must be active within 16.7 ms of that case's grab fact (the log is sliced per case).
-- `run_grabs.sh BRIDGE [xvnc|xvfb]`: X clients' grabs on the bridge against GNOME's own Xwayland in the same
+- `run_grabs.sh BRIDGE [xvnc|xvfb|xwayland]`: X clients' grabs on the bridge against GNOME's own Xwayland in the same
   session. A mapped, focused client asks for `GrabPointer` (both `owner_events`), `GrabKeyboard`, `XIGrabDevice` on
   the core master pointer and keyboard and on its own `XIGetClientPointer` device and its paired master keyboard,
   then arms a passive `GrabButton` and gets a real click from `ct_input.py`, then grabs the keyboard and must get a
@@ -301,7 +320,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   creator (as GNOME's sharing indicator is inside gnome-shell; a headless shell without GDM/logind has no screen
   shield, and mutter answers `AccessDenied` to an outside Stop). Only what the session supports is run: Lock must
   log the bridge's Locked verdict within 600 ms of `Closed`, Stop its Stopped verdict within 600 ms; unsupported
-  checks are reported and skipped, never faked by closing the bridge's own session.
+  checks are reported and skipped, never faked by closing the bridge's own session. The exit status is then 2.
 - `run_role_cycles.sh BRIDGE [xwayland|xvnc|xvfb]`: the surface roles of shown windows. `CYCLES` (default 500)
   maps and unmaps, after random delays (`SEED`), of new clients' top-levels (which reuse the last one's XID), framed
   and unframed ones, a top-level unmapped and mapped again, its decorations flipped while unmapped, dialogs,
@@ -329,3 +348,49 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   wrong length must not, not even as a log line; the client's end must follow. Then a client with no shown window
   makes ten grabs whose facts only the facts' eventfd can wake that thread for, each of which must be logged
   within 100 ms, and the engine must keep running with the context (20 checks).
+- `run_actions.sh BRIDGE`: `_NET_WM_ALLOWED_ACTIONS` of shown windows, on Xvnc. The same X client is mapped on GNOME's
+  own Xwayland and on the bridge, with windows of each type, fixed sizes, a minimum size larger than the work area,
+  Motif functions, skip-taskbar and fullscreen. The property must hold the same atoms in mutter's order, and must be
+  written at the moments mutter writes it (38 checks). It needs xprop and python3-xlib; the GTK 3 windows need
+  python3-gi with GTK 3, and the last case xlogo and xdotool (skipped without them). `ONLY=name,...` picks cases.
+- `run_max_axes.sh BRIDGE`: windows maximised on one axis or on both, on Xvnc, against GNOME's own Xwayland: asked for
+  before the window is mapped, together with the map and at run time, half tiled and untiled (also with a real
+  Super+Left), and with the bridge's decorations. The `_NET_WM_STATE` atoms, each change of them, the geometry and the
+  first frame must be the same (236 checks). The first restore of a window mapped with one axis maximised is checked
+  against the client's own rectangle, because mutter gives that window no size on that axis. `ONLY=ab` runs
+  parts a and b (of a to f), and `LOOPS=N` repeats part a.
+- `run_not_responding.sh BRIDGE [xvnc|xvfb]`: an X client that stops answering `_NET_WM_PING`, on GNOME's own Xwayland
+  and on the bridge, with real input. It compares when a ping is sent and what it carries, GNOME's "not responding"
+  dialog and its timing, Wait, Force Quit (which must end only that client), closing the window, and the input and the
+  cursor of a window that does not answer, and that it hears of the pointer leaving it (134 checks on Xvnc). Times must
+  agree within 100 ms. `ONLY=name,...` picks cases.
+- `run_coldconnect.sh BRIDGE [xvnc|xvfb|xwayland] [BRIDGE OPTIONS]`: remote-desktop sessions of X apps that only start.
+  Under `-showwindows`, `APPS` (default 10) starts of an X app (`APP`, default xclock) must create no session. Then a
+  client reads the screen, on Xvnc also a viewer on its private VNC socket, and the time to the first picture is
+  printed, not checked. It needs PipeWire, WirePlumber, dbus-monitor, python3-gi and python3-xlib.
+- `run_buttons.sh BRIDGE [xvnc|xvfb|xwayland]`: mouse buttons above 7, for core and XInput2 clients, against GNOME's
+  own Xwayland, with the known differences of each engine (see [no-split.md](./no-split.md#limits-of--showwindows)).
+  Then the title bar's Minimise, Maximise and Close (`header_buttons.py`): what each press, slide and release does, and
+  the colours the buttons are drawn with, must be as on the title bar GNOME draws. `SECTIONS=mouse` or `header` runs one
+  part.
+- `run_clipboard.sh BRIDGE`: CLIPBOARD and PRIMARY relayed with the desktop's Xwayland, on Xvfb: values of 0 bytes to
+  80 MiB both ways, a reader that stops early, an owner that goes away during a transfer, and the time of a copy. It
+  needs wl-clipboard, xclip, python3-xlib and python3-gi.
+- `run_dnd_actions.sh BRIDGE [xvfb|xvnc|xwayland]`: drags between X and Wayland apps with Shift, Ctrl, Alt and Escape,
+  each compared with the same drag on GNOME's own Xwayland. It needs python3-gi with GTK 3 and GTK 4, python3-xlib and
+  xinput.
+- `run_frame_sync.sh BRIDGE [xvnc|xvfb|xwayland]`: `_NET_WM_SYNC_REQUEST`, `_NET_WM_FRAME_DRAWN` and
+  `_NET_WM_FRAME_TIMINGS`, on GNOME's own Xwayland and on the bridge: resize drags, maximising, first frames, dialogs
+  and menus, and animations (see [no-split.md](./no-split.md#window-decorations)). It prints a table of the times. It
+  fails when a case gives no data, when the bridge commits a frame between a resize request and the client's answer
+  (other than after the 1 s timeout), and when mutter paints a black fullscreen background behind a window of the
+  bridge. The cases that type into or click on a window that is frozen, or slow to draw, when it is mapped need `KBD=1`. `fsdrag.sh LOG...` prints the drag
+  cases of a run, and `fs_vs_base.sh BASE_LOG LOG` compares them with those of another build.
+- `run_recordmonitor_guard.sh BRIDGE [guard|force]`: `-recordmonitor` while a second monitor is disabled and enabled
+  again, `CYCLES` (default 10) times. On mutter older than 51 the bridge must refuse RecordMonitor and the shell must
+  survive; `force` overrides the refusal and only reports whether the shell survives (see
+  [install.md](./install.md#gnome-versions)). It needs PipeWire, WirePlumber, python3-gi, python3-xlib and PIL.
+- `xsockets_test.sh`: the suites themselves. Most of those that start a gnome-shell are run up to that point beside
+  other X servers, whose sockets and lock files must stay as they were (not `run_deb_flow.sh`, `run_install_flow.sh`,
+  `run_role_cycles.sh`, `run_recordmonitor_guard.sh` and the pixel harness). It runs in a container only and takes no
+  bridge.

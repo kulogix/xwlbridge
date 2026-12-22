@@ -17,14 +17,15 @@ tray, and it shows what the icons do in GNOME's top bar:
 
 - Every application that docks an XEmbed icon on the bridge's display (the display `-showwindows` creates)
   appears once in the top bar, with the icon the application draws.
-- The tooltip is the icon's name; the menu (left click) offers **Open** (the same as a left double click on
-  the icon), **Menu** (the application's own menu) and **Middle click**, which do what a click on the icon
+- The icon's name goes with it as its title and tooltip; the menu (left click) offers **Open** (the same as
+  a left double click on the icon), **Menu** (the application's own menu) and **Middle click**, which do what a click on the icon
   does for applications that have no menu of their own.
 - A notification the application sends through the tray (a balloon message: "backup finished", "new mail")
-  becomes a GNOME notification: `_NET_SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA`
-  chunks (20 bytes each, a length that need not be a multiple of 20) and `_NET_SYSTEM_TRAY_CANCEL_MESSAGE`
-  are reassembled per icon; the notification's application name and summary are the icon's title, the body
-  the message and its expiry the balloon's timeout. A message cancelled before it is whole shows nothing.
+  becomes a GNOME notification: `SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA`
+  chunks (20 bytes each, a length that need not be a multiple of 20) are reassembled per icon; the
+  notification's application name and summary are the icon's title, and the body is the message. GNOME decides how
+  long it shows: the balloon's timeout is passed on, but GNOME Shell does not use it. The application's cancel of a
+  message is not carried out.
 - An application's own notifications (`notify-send`, `libnotify`, Qt, Java, Electron) are not the tray's
   business: the programs xwlbridge starts keep the session bus (`DBUS_SESSION_BUS_ADDRESS`), so they go to
   GNOME directly, and with `-showwindows` they behave as for any GNOME application. When the application
@@ -47,8 +48,9 @@ and never calls `ContextMenu`: so each icon also carries a minimal `com.canonica
 | wheel | `Scroll` → buttons 4/5 (vertical) or 6/7 (horizontal) |
 
 A click is made with XTest on the bridge's reverse pointer device, on the X point that corresponds to the
-GNOME point the click came from (for the menu entries: the session's pointer), so the application's own
-menu opens where the user is and the bridge's pointer on the desktop never moves from it.
+GNOME point the click came from. For the menu entries that is where the session's pointer is, which the
+[window extension](extension.md) tells, so the application's own menu opens where the user is; without the extension
+it is a fixed point near the top of the desktop. The desktop's pointer does not move.
 
 ## Requirements
 
@@ -71,7 +73,8 @@ menu opens where the user is and the bridge's pointer on the desktop never moves
 - GNOME's AppIndicator extension only opens the item's menu on a single left click; it never calls
   `ContextMenu`, and an item without a menu gets nothing. That is why the **Open** / **Menu** /
   **Middle click** entries are there, and why a double click is the only way to `Activate` an icon.
-- The application's own menu opens where the pointer is, as on an X panel; the parked icon itself is not a
-  place on the X screen.
+- The application's own menu opens where the pointer is, as on an X panel (without the window extension at a fixed
+  point near the top of the desktop); the parked icon itself is not a place on the X screen. The menu of an application with no window shown needs the window extension
+  ([limitations.md](limitations.md)).
 - The tray is a `-showwindows` feature: from a VNC viewer, the icons are in GNOME's top bar, not on the
   bridge's display.

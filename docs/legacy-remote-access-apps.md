@@ -37,7 +37,7 @@ AnyDesk incoming sessions needed the logind proxy plus an `LD_PRELOAD` environme
 
 ## Requirements
 
-- xwlbridge 0.2.0, built with `--features gnome,xvfb` (see [install.md](install.md)), with `xwlbridge` and `xwlbridge-ctl` in `~/.local/bin`.
+- xwlbridge from the release bundle or the Debian package, or built with `--features gnome,xvfb` (see [install.md](install.md)), with `xwlbridge` and `xwlbridge-ctl` on your PATH. `install.sh` puts them in `~/.local/bin`.
 - An engine that is a complete X server:
 
   | distribution | engine |
@@ -48,8 +48,8 @@ AnyDesk incoming sessions needed the logind proxy plus an `LD_PRELOAD` environme
   RHEL 10 packages no Xvnc or Xvfb. Every GNOME install has Xwayland.
 - systemd and Python 3; PyGObject (`python3-gi` / `python3-gobject`) for the logind proxy.
 - `python3-xlib` for `wm_state.py`. RHEL 10 has no `python3-xlib`; use `wm_state_ctypes.py` there. It calls libX11 through ctypes.
-- The helper files, in `contrib/legacy-remote-access/` of a clone of this repository (the release bundle does not
-  contain them). They assume the display `:20` that step 1 sets:
+- The helper files, in `contrib/legacy-remote-access/` of a clone of this repository (the release bundle and
+  the Debian package do not contain them). They assume the display `:20` that step 1 sets:
 
   | file | purpose |
   |---|---|
@@ -185,10 +185,11 @@ AlmaLinux 10.2: it worked through the bridge with `-engine xwayland`, unattended
 The helper files were renamed for 0.1.0 and were not re-run with TeamViewer after the renaming.
 
 Known gaps on the bridge side:
-- AltGr (level-3) characters that TeamViewer types with an XKB latch now arrive as that character (the latch
-  presses the keymap's level-3 key); characters outside the layout are injected as keysyms on GNOME 46+ (an older
-  mutter drops them).
-- Each extra monitor is not its own output.
+- Characters that the desktop's keyboard layout does not have are injected as keysyms, which needs GNOME 46 or newer;
+  an older mutter drops them. AltGr (level-3) characters that TeamViewer types with an XKB latch arrive as that
+  character.
+- With `-engine xwayland` all monitors are one output. With `-engine xvnc` each monitor is an output of its own since
+  0.3.0; TeamViewer was tested before that.
 - A bridge restart ends the vendor's session. Reconnecting works once its processes restart.
 - With `-engine xwayland`, a few percent of frames can be torn during fast motion.
 - The login screen is not reachable. While the screen is locked, viewers see a padlock unless the lock-screen extension in `contrib/gnome-shell` is enabled.

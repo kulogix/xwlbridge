@@ -1,4 +1,4 @@
-# V5m pointer zones: measured tables
+# Pointer zones of a framed X window: measured tables
 
 Facts measured on a headless gnome-shell 50.1 (mutter 50.1, 1280x720, scale 1) with real pointer input
 (`ct_input.py`: RemoteDesktop `ConnectToEIS` + libei; keys through `NotifyKeyboardKeysym`), by
@@ -10,7 +10,7 @@ every point where B does not do what R does.
   mutter (mutter-x11-frames: a GTK 4 window with a header bar). Its frame rect (`get_frame_rect`, the
   visible frame) is 320x259: **its header is 39 px**; its `_NET_FRAME_EXTENTS` are 0,0,39,0; its buffer rect
   adds GTK's invisible borders, 14 left, 12 top, 14 right, 17 bottom.
-- **B**: the same X client shown by the bridge (`-showwindows -engine xvnc`); frame 320x257 since v_ssdheader (its
+- **B**: the same X client shown by the bridge (`-showwindows -engine xvnc`); frame 320x257 (its
   header is 37, the GNOME session's frame; the tables below were measured with its earlier 46 px header: the zones
   are relative to the frame's edges and did not move, the header's interior rows did).
 - **GTK 4**: a native GTK 4 window beside them (header bar, and in `--full` the default `plain` title bar).
@@ -37,7 +37,7 @@ double click there maximises. A window that cannot be resized has no zones (its 
 only the edge that is not against the screen resizes, and not near the corners. The bridge follows all of it
 (`src/xvfb/decor.rs` `FrameGeom::hit`).
 
-## The tables (the final `--full` run, 2026-11-02, the fixed bridge: `tests/out/v5m/full-new3` in the project workspace; 697 checks, 0 failed)
+## The tables (a `--full` run of 2026-11-02: 697 checks, 0 failed)
 
 HB points are rows above the header's bottom row of the measured window (R 39, B 37; for GTK 4 the same rows as R's). A point where only GTK 4 differs from R is a note of the run, not a failure.
 
@@ -524,7 +524,7 @@ B draws the frame of a GNOME session's own Xwayland: mutter-x11-frames under lib
 `default-decoration` title bar, 30 px controls 3 px in from the header's right edge and 3 px down, minimise and
 maximise unless the window is fixed-size, close unless its Motif hints remove it, no window-menu control). The
 tables above were measured on R without libadwaita (this harness's shell runs without GNOME in
-XDG_CURRENT_DESKTOP: GTK 4's own 39 px `default-decoration` header bar) until v_realr measures them on the
+XDG_CURRENT_DESKTOP: GTK 4's own 39 px `default-decoration` header bar), not on the
 session frame. The zones are relative to the frame's edges and the header's own edges and agree; the header's
 interior does not (its height, and its controls: a press on one of B's is that control), so the sweeps leave out
 the points on B's controls (the right header band from 3 px in, the right corner map's pixels from 3 px in and

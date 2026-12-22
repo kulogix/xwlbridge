@@ -1,6 +1,6 @@
 # x11-a11y-proxy — accessible GNOME windows for X apps that live on the bridge's display
 
-An X app can run *entirely* under X on the xwlbridge bridge's engine display (`-engine xvnc|xvfb`, e.g. `:20`) — no
+An X app can run *entirely* under X on the xwlbridge bridge's engine display (`-engine xvnc|xvfb|xwayland`, e.g. `:20`) — no
 split display, every X feature it needs — and still be a first-class, accessible window on GNOME:
 
 - **one GNOME window per X top-level window**, showing its live pixels (DAMAGE-driven), with the X title, transient

@@ -43,7 +43,7 @@ xwlbridge setxkbmap -query
 xwlbridge setxkbmap -print
 xwlbridge sh -c 'xkbcomp -xkb "$DISPLAY" - | head'
 # with -showwindows: the keymap shown windows type with (the reverse master's keyboard: all of the desktop's layouts)
-xwlbridge sh -c 'xkbcomp -xkb -i "$(xinput list --id-only "xwlbridge-reverse keyboard")" "$DISPLAY" - | head'
+xwlbridge -engine xvnc -showwindows sh -c 'sleep 2; xkbcomp -xkb -i "$(xinput list --id-only "xwlbridge-reverse keyboard")" "$DISPLAY" - | head'
 
 # test typing through XKB (xdotool needs it)
 xwlbridge xdotool sleep 1 type 'Hello World!'
@@ -90,6 +90,16 @@ xwlbridge -verbose -profile sh -c "for x in 1 2 3; do echo \$x; xwd -root -silen
 
 ```
 
+### After an upgrade, new `-showwindows` features are missing
+
+GNOME Shell runs the old window extension until you log out and in once. `xwlbridge-ctl doctor` then warns `... is installed (...), but GNOME Shell still runs version ...: log out and in once`. What works until then is in [Upgrading from 0.3.0](install.md#upgrading-from-030).
+
+If the doctor warns `... is active (...), but this release comes with version ...`, GNOME Shell loads another copy of the extension than the one of this release, or `install.sh` of this release has not run. The lines below the warning say what to do.
+
+### `display :N is unavailable`
+
+With `-display N` (setting `display`), the bridge exits with status 1 when another X server has display N. The message names the process in that server's lock file `/tmp/.XN-lock`, or the socket that answers. Choose another number, or leave the option out: the bridge then takes a free one. If the process named is no X server, the lock file is a leftover: remove it.
+
 ### Log messages
 
 #### xwlbridge
@@ -123,7 +133,7 @@ process and pause longer than that before the next (`xdotool keydown ctrl; sleep
 `-xtestpersist`, which keeps whatever any client leaves held until a client releases it, as Xorg does (on every
 engine); `-xtestgrace 0` releases even a one-shot client's keys at once (the earlier behaviour).
 
-With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
+With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland`):
 
 - `xvfb: agent stopped: ...` then `xvfb: restarting the agent`: the agent (the bridge's X client of the stock
   X server) lost its connection while the X server lives on (an X error, a client killing it); whatever it held
@@ -132,7 +142,7 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   client 0x...`, and its windows as `the bridge's own window ...: not adopted`). Before 0.4.0, shown windows could
   get no keys at all after a restart, until the bridge itself was restarted.
 - `xvfb: the X server is gone; exiting` (exit status 69), or `the agent stopped N times in 60s; exiting`: the
-  stock X server (`-engine xvnc`/`xvfb`) died. The bridge stops the wrapped command (RealVNC Server would
+  stock X server died, or the agent keeps failing. The bridge stops the wrapped command (RealVNC Server would
   otherwise wait for its display forever) and exits; run it under a service manager that restarts it
   (`Restart=on-failure`). `gnome: the backend thread panicked` exits the same way with status 70.
 - `the compositor hasn't read input for Ns` / `input came faster than the compositor read it`: mutter wasn't
@@ -206,11 +216,13 @@ With `-backend gnome` and the stock engines (`-engine xvnc`/`xvfb`):
   itself is stuck (check gnome-shell's journal).
 
 Exit status, for a service manager (use `Restart=on-failure`): the wrapped command's own status normally; **69** when
-what xwlbridge mirrors is gone for good: the stock X server of `-engine xvfb|xvnc` died (also when the wrapped
+what xwlbridge mirrors is gone for good: the X server of a stock engine died (also when the wrapped
 command, an X client, exited first because its display went), or (GNOME) the session bus closed xwlbridge's
-connection (the connection broke, or its signal stream ended) and no stop request followed within 10 s. A D-Bus
-call that only took longer than its 5 s timeout (a stalled gnome-shell) does not count: the bridge retries and
-serves once gnome-shell answers. The command is stopped first in both cases. **70**: the GNOME backend failed.
+connection (the connection broke, or its signal stream ended) and no stop request followed within 10 s. The command
+is stopped first in both cases. A D-Bus call that only took longer than its 5 s timeout (a stalled gnome-shell) does
+not count: the bridge retries and serves once gnome-shell answers. 69 also comes at the start, before the command
+runs, when there is no session bus, or when no GNOME Shell answers on it within 30 s. **70**: the GNOME backend
+failed.
 
 On GNOME, `the screen locked and GNOME closed remote access: xwlbridge-lockscreen@xwlbridge is installed but not active`
 means viewers get a padlock instead of the lock screen. GNOME turns all user extensions off after gnome-shell fails
@@ -241,9 +253,13 @@ on-failure`) whether to start it again:
 |---|---|
 | 0 | a stop was asked for (SIGTERM, SIGINT or SIGHUP: `systemctl stop`, Ctrl+C) and the wrapped command ended because of it (it exited 0, or died of / exited 128 + one of those signals), or `-nowrap` was stopped; also when the command exits 0 by itself. Whatever else goes down during a stop (a stock X server a service manager signals along with us) is expected |
 | the command's | the command exited by itself; 128 + n when it was killed by signal n (not one we passed on for a stop) |
-| 69 | the stock X server (`-engine xvnc`/`xvfb`) died (also when the command, an X client, exited first because of it), or its agent keeps failing; or (GNOME) the session bus closed our connection and no stop came within 10 s; the command is stopped first |
+| 69 | the X server of a stock engine died (also when the command, an X client, exited first because of it), or its agent keeps failing; or (GNOME) the session bus closed our connection and no stop came within 10 s; the command is stopped first. Also at the start, before the command runs: there is no session bus, or no GNOME Shell answers on it within 30 s |
 | 70 | the GNOME backend failed (`gnome: the backend thread panicked`); the command is stopped first |
-| 1, 2 | startup failure (no display, X server won't start, command can't be spawned); 2 is a usage error |
+| 1, 2 | startup failure (no display, the display asked for is another X server's, X server won't start, command can't be spawned); 2 is a usage error |
+
+The packaged services run `xwlbridge-ctl run`, which has two statuses of its own: 78 for an error in the settings (the
+service is not restarted) and 75 while something it needs is not there yet, such as the desktop's X display or the end
+of another RealVNC Server (the service tries again).
 
 A command that reports a failure of its own while stopping still exits with it. During a stop, 69 and 70 are not
 reported (the stop wins).
@@ -439,7 +455,7 @@ point only their capture here (docs/no-split.md).
   Yes, as long as your network and compositor are fast enough, at the cost of higher CPU usage. Try `xwlbridge -fps 60 -nodamage vncserver-x11 -CaptureMethod=1 -PollInterval=10 -PollCursorTime=150 -CompareFB=TRUE`, which makes RealVNC do the screen diffing, sends frames at a higher rate, and increases the update interval for client-rendered cursors. Do not set `PollCursorTime` too short or it may drop cursor input randomly.
 
 - **Can I completely disable the unsupported VNC Server features?** \
-  Yes, as long as you have a RealVNC subscription which lets you control the required [parameters](https://help.realvnc.com/hc/en-us/articles/360002251297-RealVNC-Server-Parameter-Reference#permissions-0-80). Try adding `-ConnNotifyTimeout=0 -DisableTrayIcon=2 -EnableChat=FALSE -QueryConnect=FALSE -RecordQuery=FALSE` to the `vncserver-x11` arguments. This isn't really necessary though, those features will just do nothing if enabled since the GUI stuff is stubbed out.
+  Yes, as long as you have a RealVNC subscription which lets you control the required [parameters](https://help.realvnc.com/hc/en-us/articles/360002251297-RealVNC-Server-Parameter-Reference#permissions-0-80). Try adding `-ConnNotifyTimeout=0 -DisableTrayIcon=2 -EnableChat=FALSE -QueryConnect=FALSE -RecordQuery=FALSE` to the `vncserver-x11` arguments. This isn't really necessary: with `-uidisplay` these windows appear on your desktop and work, and with `-uidisplay none` they stay out of sight.
 
 - **Can I show a single monitor only?** \
   Yes, use the `-Monitor` RealVNC parameter. The XRandR output names match Wayland (you can check them with your compositor, or using `xwlbridge xrandr --query`).
@@ -447,7 +463,7 @@ point only their capture here (docs/no-split.md).
 - **Can I run multiple instances of RealVNC?** \
   Not with the packaged service: RealVNC runs one user-mode server per user, and a second one exits with `Existing server found; exiting.` (see [realvnc-server-6.md](realvnc-server-6.md)). Upstream's answer, for bridges you start by hand on a wlroots compositor, was to give each `vncserver-x11` its own `-RfbPort` and add `-newinstance` to the end of its command; this fork has not tested that.
 
-- **Which injected (XTest) input reaches the desktop?** (`-engine xvfb`/`xvnc`) \
+- **Which injected (XTest) input reaches the desktop?** (stock engines) \
   Input an X client injects is meant either for the desktop or for windows that live on the bridge's own display (a tray proxy such as KDE's `xembedsniproxy` clicking an icon, Xpra's server, `xdotool` typing into a window it focused there). The agent tells them apart per client, through RECORD:
   - engine helpers, `-xtesthelpers` (default `xembedsniproxy,xpra`): never forwarded;
   - desktop drivers, `-xtestdrivers` (default: RealVNC's `vncagent`/`vncserver-x11(-core)`, `x11vnc`, `x0vncserver`, `vino-server`, `krfb`, TeamViewer's capture process (`TeamViewer_Desktop`), and the Barrier/Input Leap/Deskflow/Synergy clients): always forwarded, even while a window on the bridge display has the X focus or a grab;
@@ -461,13 +477,13 @@ point only their capture here (docs/no-split.md).
   Only while something needs the desktop: an X client watching the screen (DAMAGE) or reading it (`GetImage`, `ShmGetImage`: scrot, xwd, ffmpeg x11grab, Java's `Robot`, PyAutoGUI), or injecting input (XTest). GNOME shows its sharing indicator for as long as that lasts:
   - the session stops 10 s (`-warm SECS`) after the last watcher, read or input, and 30 s (`-linger SECS`) after a client that read the screen went away, so a burst of one-shot screenshots finds it running;
   - `-alwayson` (= `-warm always`) keeps it up from start to stop, for hosts that need every first screenshot current (the indicator stays);
-  - with `-showwindows` on `-engine xvfb`/`xvnc`, a client that connects starts nothing (`-coldconnect none`, the default there): an X app that just starts costs no session and GNOME's indicator does not flash for it, and a screen reader still gets the desktop, because its first read starts the session (`-coldwait` waits for the frame) and a session that is live or starting when a client connects is kept 1.5 s for its read (a warm or a held session is not cut under a reader that connects during its timeout, as `-coldconnect start` would have started it for that connection). Its first-shot reading is the black one-shot case above, the same as with `-coldconnect none` elsewhere;
-  - outside `-showwindows`, on `-engine xvfb`/`xvnc`, a client that connects while the session is stopped starts it at once (`-coldconnect start`, the default), so a slow reader (Java's `Robot`, ffmpeg) gets the current desktop; a fast one-shot tool (scrot, xwd, maim, import) reads within a few milliseconds of connecting and gets a **black** screen on its first shot after the session stopped (black, never an old picture: an idle stop paints the screen black; the person's Stop shows a pause picture), and current pictures from then on. A program whose connection started the session but neither read the screen nor injected input (xprop or xclip in a loop) no longer starts it by connecting. `-coldconnect none` starts the session only for reads and input;
+  - with `-showwindows` (on a stock engine), a client that connects starts nothing (`-coldconnect none`, the default there): an X app that just starts costs no session, and GNOME's indicator does not flash for it. A client that reads the screen starts the session with its first read, and that first read can be black (next item). A session that runs or is starting when a client connects is kept for 1.5 s, for that client's read;
+  - without `-showwindows`, on a stock engine, a client that connects while the session is stopped starts it at once (`-coldconnect start`, the default), so a slow reader (Java's `Robot`, ffmpeg) gets the current desktop; a fast one-shot tool (scrot, xwd, maim, import) reads within a few milliseconds of connecting and gets a **black** screen on its first shot after the session stopped (black, never an old picture: an idle stop paints the screen black; the person's Stop shows a pause picture), and current pictures from then on. A program whose connection started the session but neither read the screen nor injected input (xprop or xclip in a loop) no longer starts it by connecting. `-coldconnect none` starts the session only for reads and input;
   - on the built-in engine a screen read waits for the first frame (up to `-coldwait` ms, default 2000), so even the first shot is current;
   - input that arrives while no session runs waits for it (sessions come up in a fraction of a second; a client's input is dropped whole once any of it has waited 5 s, never typed without its beginning).
 
 - **How does the clipboard work on GNOME with a stock engine?** \
-  With `-engine xvfb`/`xvnc` and the desktop's Xwayland reachable (xwlbridge started from the session, with its `DISPLAY`), `-clipboard auto` relays selections X to X between the bridge display and GNOME's Xwayland, which mutter keeps in step with the Wayland clipboard: every type the owner offers (text, images, HTML, ...), CLIPBOARD and PRIMARY, large values in steps (INCR, up to 64 MiB), and no screen-sharing session or indicator needed. Every client of the bridge display can read and set the desktop's clipboard at any time, as any Xwayland client can; the bridge display lets in only the desktop user (by uid, or its cookie). `-clipboard session` uses mutter's remote-desktop clipboard instead (text only, CLIPBOARD only; only while a session runs, or with `-showwindows` at any time while the desktop is unlocked through a session the bridge creates and never starts), as the built-in engine does. The relay stays connected to the desktop's Xwayland, so where mutter closes Xwayland when no X client is left (`autoclose-xwayland`) it keeps it running (about 60 MB). Values in transit are capped at 128 MiB; an owner that doesn't answer a conversion is asked again every 0.4 s for up to 10 s (xclip, for one, ignores other requests while a clipboard manager reads a large value from it).
+  With `-engine xvnc`, `xvfb` or `xwayland` and the desktop's Xwayland reachable (xwlbridge started from the session, with its `DISPLAY`), `-clipboard auto` relays selections X to X between the bridge display and GNOME's Xwayland, which mutter keeps in step with the Wayland clipboard: every type the owner offers (text, images, HTML, ...), CLIPBOARD and PRIMARY, values of any size (INCR; one over 64 MiB is passed on piece by piece), and no screen-sharing session or indicator needed. Every client of the bridge display can read and set the desktop's clipboard at any time, as any Xwayland client can; the bridge display lets in only the desktop user and root (by uid), or a client with its cookie. `-clipboard session` uses mutter's remote-desktop clipboard instead (text only, CLIPBOARD only; only while a session runs, or with `-showwindows` at any time while the desktop is unlocked through a session the bridge creates and never starts), as the built-in engine does. The relay stays connected to the desktop's Xwayland, so where mutter closes Xwayland when no X client is left (`autoclose-xwayland`) it keeps it running (about 60 MB). Values in transit are capped at 128 MiB; an owner that doesn't answer a conversion is asked again every 0.4 s for up to 10 s (xclip, for one, ignores other requests while a clipboard manager reads a large value from it).
 
 - **Copy/paste does not work between X apps and the desktop.** \
   Run `xwlbridge-ctl doctor` and read its clipboard line. It says whether a run uses the relay (every type both ways, CLIPBOARD and PRIMARY; CLIPBOARD only under `-noprimary`) or the backend fallback, with that backend's limits: on GNOME the remote-desktop clipboard is text only and CLIPBOARD only, without `-showwindows` only while a remote-desktop session runs (with it, at any time while the desktop is unlocked, through a remote-desktop session the bridge creates and never starts); on the wlr backend data-control is text only, CLIPBOARD and PRIMARY, at any time. Stock engines refuse a Wayland value larger than one X request; the built-in engine carries values up to 64 MiB. `-clipboard none` bridges nothing. For the relay, run xwlbridge in the GNOME session so `DISPLAY` names the desktop's Xwayland and GNOME's Xwayland is running or startable on demand. `-clipboard auto` picks the relay on the GNOME backend with a stock engine; `-clipboard xwayland` forces it with a stock engine (with whatever `DISPLAY` or `-xwayland` names, also on the wlr backend); `-clipboard session` picks mutter's session clipboard on GNOME and bridges nothing on wlr. An explicit `-clipboard xwayland` stops the run (exit 2) only when no `DISPLAY` can be resolved; a `DISPLAY` that does not answer leaves the relay retrying, and X apps have no clipboard until it answers.

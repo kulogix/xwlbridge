@@ -3,13 +3,13 @@
 This page is for screen-reader users who run X apps that live on the bridge's display. There are two ways to use such apps with a screen reader on GNOME:
 
 1. `-showwindows`: the app's windows are shown natively on the desktop. Their accessibility is then Xwayland's.
-2. The proxy `tools/x11-a11y-proxy` (supported in 0.2.0). Use it for apps whose accessibility tree must stay off the desktop, or that have no tree.
+2. The proxy `tools/x11-a11y-proxy` (supported). Use it for apps whose accessibility tree must stay off the desktop, or that have no tree.
 
 See [../tools/x11-a11y-proxy/README.md](../tools/x11-a11y-proxy/README.md) for the proxy itself.
 
 The proxy is a GNOME-side program (Python + GTK 4, MIT). It needs a stock engine: `-a11ybus` and `-reverseinput` work on `xvnc`, `xvfb` and `xwayland` (the measurements below used `xvnc`). It shows each X top-level window of an app as a GNOME window with live pixels. The window holds accessible GTK objects generated from the app's AT-SPI tree. The proxy reads that tree on the engine's private bus (`-a11ybus`). Keyboard and pointer go to the app through the bridge's `-reverseinput` master.
 
-GNOME's accessibility settings (high contrast, text scaling, cursor size, reduced motion) are mirrored into the engine as XSETTINGS (the same 53 keys gsd-xsettings publishes on GNOME 50's Xwayland) and as X resources.
+The proxy mirrors GNOME's accessibility settings (high contrast, text scaling, cursor size, reduced motion) into the engine as XSETTINGS (the same 53 keys gsd-xsettings publishes on GNOME 50's Xwayland) and as X resources.
 
 Apps without an accessibility tree (Tk, Xt/Athena such as xcalc, Motif) get one inferred from Tk's send, editres, the text they draw, their resource files and, optionally, OCR (a sidecar not in this repository).
 
@@ -65,9 +65,11 @@ Tests ran in real sessions: Ubuntu 24.04 "Ubuntu on Xorg" (native X11, Orca 46) 
 
 ## Without the proxy
 
-An app on the engine registers on the desktop's accessibility bus. Orca may then follow a window nobody can see.
+An app on the engine registers on the desktop's accessibility bus, and Orca may then follow a window nobody can see. With `-a11ybus` apps register on the display's own bus instead, but for a GTK 4 app that is started neither through the proxy nor as the bridge's wrapped command.
 
-With `-showwindows` the app's windows are visible and their accessibility is Xwayland's. In the tests where the app stays entirely on the engine, Orca's words were identical to Xwayland's for Java and Qt 6. `-showwindows` is experimental. Settings such as high contrast reach engine apps only with the proxy's `--settings-only` mirror (3/3 with it, 0/3 without).
+With `-showwindows` the app's windows are visible and their accessibility is Xwayland's. In the tests where the app stays entirely on the engine, Orca's words were identical to Xwayland's for Java and Qt 6. `-showwindows` is experimental. With it the bridge itself publishes GNOME's settings (theme, high contrast, fonts, text scaling, cursor size) on the display, as XSETTINGS and X resources ([hidpi.md](hidpi.md#what-apps-learn)). The proxy's mirror then stays off, so Tk and Motif apps get no high contrast there, as on GNOME's own Xwayland.
+
+On a display without `-showwindows`, settings such as high contrast reach engine apps only through the proxy; `--settings-only` runs its mirror alone (3/3 with it, 0/3 without).
 
 ## `-a11ybus`: a private accessibility bus for the display
 
@@ -90,7 +92,7 @@ The engine's core pointer and keyboard carry the display clients' input (VNC vie
 - Raw events from the reverse master are never forwarded to the desktop, because they are the desktop's own input coming back. `XWLBRIDGE_REVERSE_ECHO=1` turns that off for testing.
 - The reverse master's keyboards get the desktop's whole keymap, as GNOME's own Xwayland holds it: every input source of the set plus the layout GNOME adds for the locale (`us` for the C and en_US locales), loaded again whenever the desktop's keymap changes, with the active input source as their layout group. An app the proxy types into reads its keys with the reverse master's keymap, so the person's keys give the characters of the desktop's layout (AltGr, umlauts, dead keys, Cyrillic), and under a non-Latin source the app still finds the Latin layout's c and v for Ctrl+C and Ctrl+V (GTK 3 and Qt look in the keymap's other layouts), as on GNOME's own Xwayland. A switch between the sources of a set is a group change: the bridge hears of it from the GNOME backend while a remote-desktop session's keyboard reports it (without a session it keeps the layout it had, as the core keyboard does). The core keyboard keeps the active input source alone (the forward path). With `-showwindows` the reverse thread does all of this instead, from the keymap and the layout GNOME tells its own keyboard ([no-split.md](no-split.md)).
 
-A client drives it by making the reverse master its ClientPointer (XISetClientPointer with window None) and using core XTest. It focuses an app's window with XISetFocus on the reverse keyboard. The engine needs Composite (Xvfb and TigerVNC's Xvnc have it). Otherwise the shield stays and a warning is logged.
+A client drives it by making the reverse master its ClientPointer (XISetClientPointer with window None) and using core XTest. It focuses an app's window with XISetFocus on the reverse keyboard. The engine needs Composite (Xvfb, TigerVNC's Xvnc and Xwayland have it). Otherwise the shield stays and a warning is logged.
 
 Both flags are off by default.
 

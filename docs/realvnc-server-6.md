@@ -3,11 +3,12 @@
 RealVNC Server's user mode (`vncserver-x11`) shares an X display. A GNOME session on Wayland has no X display that
 shows the desktop, so RealVNC has nothing to share. xwlbridge gives it one: an X display that mirrors the GNOME desktop
 through mutter's own remote-desktop APIs (ScreenCast over PipeWire for the picture, RemoteDesktop with libei for
-input, the remote-desktop clipboard).
+input). The clipboard goes through the remote-desktop session or, with the engines `xvnc`, `xvfb` and `xwayland`,
+through the desktop's own Xwayland.
 
-With `-uidisplay auto` RealVNC's own user interface runs on GNOME's Xwayland instead of on the bridge's display: the
-tray icon, the status window, Options, the Information Center, connection notices and accept/reject prompts, chat
-and file transfer are ordinary windows on your desktop.
+With `-uidisplay auto`, the default when RealVNC is started in a desktop session, RealVNC's own user interface runs on
+GNOME's Xwayland instead of on the bridge's display: the tray icon, the status window, Options, the Information
+Center, connection notices and accept/reject prompts, chat and file transfer are ordinary windows on your desktop.
 
     VNC viewers <-> RealVNC Server (vncserver-x11-core, vncagent) <-> bridge X display <-> xwlbridge <-> mutter
                         `-- vncserverui (status, tray icon, Options, notices, chat, files, clipboard) <-> GNOME's Xwayland
@@ -140,7 +141,7 @@ then the policy files in `/etc/vnc/policy.d/`, which override everything. Useful
 ```sh
 vncserver-x11 -getconfig RfbPort          # the value the running server uses
 vncserver-x11 -reload                     # apply edits to the files without a restart
-xwlbridge-ctl realvnc-get RfbPort         # what the files say, without asking the server
+xwlbridge-ctl realvnc-get RfbPort         # what the files and `server_args` say, without asking the server
 ```
 
 ## Authentication
@@ -169,6 +170,11 @@ set-uid launcher `vncserver-x11` would drop the preload, so xwlbridge starts the
 | Remote printing (the viewer's printer added as a CUPS queue) | needs you in a CUPS admin group (`lpadmin` on Debian/Ubuntu, `wheel` on Fedora/RHEL/Arch) | works (root helper) |
 | PRIMARY selection | RealVNC's UI reads and sets the desktop's PRIMARY itself | through the bridge |
 
+The right-hand column is a bridge started by hand with the engine `xvnc`, `xvfb` or `xwayland`. With the built-in
+engine, and in the service (which may not gain root), RealVNC's core is started directly in any case: system
+authentication and remote printing are then as in the left-hand column. The service does not start with
+`uidisplay=none` and the built-in engine.
+
 Before starting RealVNC, xwlbridge checks that it can use the desktop's display (waiting up to 30 s for the session's
 Xwayland) and whether a system tray is there. If the display cannot be used yet, RealVNC starts anyway with its UI on
 the bridge's display, and xwlbridge moves the UI to the desktop once the display answers. The hook is written only
@@ -182,17 +188,18 @@ wrapper the set-uid launcher runs in between and drops the hook (xwlbridge warns
 
 RealVNC's package enables its **service mode**, `vncserver-x11-serviced.service`, which runs as root, listens on port
 5900 and shares the console's X server. A GNOME Wayland session has none, so it cannot share your desktop, but it
-still holds port 5900. RealVNC's user mode does not move to another port when 5900 is taken: it keeps retrying and
-accepts nobody. Choose one:
+still holds port 5900. RealVNC's user mode does not move to another port when 5900 is taken: it keeps running without
+listening, and does not try again until it is restarted. Choose one:
 
-1. Disable the system service: `sudo systemctl disable --now vncserver-x11-serviced.service`.
+1. Disable the system service: `sudo systemctl disable --now vncserver-x11-serviced.service`, then
+   `xwlbridge-ctl restart`.
 2. Keep it and serve your desktop on another port: `RfbPort=5901` in `~/.vnc/config.d/vncserver-x11`, then
    `vncserver-x11 -reload`. Viewers connect to `host::5901` (RealVNC Viewer syntax).
 
-`install.sh` chooses port 5901 by itself when 5900 is taken at install time. With `--port realvnc` (or when RealVNC's
+On a first install, `install.sh` chooses port 5901 by itself when 5900 is taken. With `--port realvnc` (or when RealVNC's
 own settings set `RfbPort`) it keeps RealVNC's port; if that is in use, it says so and by whom (RealVNC's system
-service, another user's process, or the process `ss` shows) and still finishes the install: the service serves the port
-once it is free. Both cases are covered by `packaging/tests/test_ctl.sh`.
+service, another user's process, or the process `ss` shows) and still finishes the install: restart the service once
+the port is free. Both cases are covered by `packaging/tests/test_ctl.sh`.
 GNOME's app grid shows RealVNC's **VNC Server** launcher, which starts the system service, not your user-mode server;
 use the tray icon, `xwlbridge-ctl show` or the **VNC Server (Wayland desktop)** entry that install.sh adds.
 
@@ -246,7 +253,7 @@ configuration files and their order are the same as 6.x. Whether 6.x licence key
 | the port changed back after Options > Apply | it came from the command line (`rfb_port`): put `RfbPort=` in `~/.vnc/config.d/vncserver-x11` and set `rfb_port=realvnc` |
 | the viewer asks for a user name instead of a password | `Authentication=VncAuth` is not in effect: put it in `~/.vnc/config.d/vncserver-x11` |
 | `-uidisplay auto: ... no DISPLAY` | xwlbridge was started outside the GNOME session: use the service, a terminal in the session, or `-uidisplay :0` |
-| `Unrecognized option: -displayfd` | the engine found RealVNC's `/usr/bin/Xvnc`: install TigerVNC (`Xtigervnc`) or pass `-xserver /usr/bin/Xtigervnc` |
+| `-engine xvnc needs TigerVNC's Xvnc (Xtigervnc); refused /usr/bin/Xvnc ...`, or from the service `engine=xvnc but no usable TigerVNC Xvnc` | only RealVNC's `/usr/bin/Xvnc` was found: install TigerVNC (`Xtigervnc`). If it is installed outside PATH, name it: `-xserver PATH` for a bridge started by hand, the setting `xvnc=PATH` for the service |
 | no tray icon | check GTK 2 and the extension (`gnome-extensions list --enabled`); `xwlbridge-ctl show` |
 | printing from the viewer fails with `client-error-forbidden` | join a CUPS admin group (`sudo usermod -aG lpadmin $USER` on Debian/Ubuntu), log out and in |
 
