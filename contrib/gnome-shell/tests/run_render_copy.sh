@@ -12,8 +12,8 @@
 #    and gnome-shell CPU for the same interval. Pass (medians, full animation): bridge CPU/frame RENDER <= 0.5 x
 #    CPU; replies/frame RENDER <= 1; frames/s RENDER >= 0.95 x CPU;
 #  - with MUTTER_DEBUG_PAINT=opaque-region on the shell: a #808080 framed depth-24 window, S=1 and 2, classified
-#    against an untinted shot (the probe extension turns the tint off and on): B's centre opaque (green tint), a
-#    bottom corner square pixel blended (purple tint), a margin pixel blended or not painted; R's three printed.
+#    against an untinted shot (the probe extension turns the tint off and on): B's centre and a bottom corner square
+#    pixel opaque (green tint, as R's), a margin pixel blended or not painted; R's three printed.
 # Run it in a container or VM with gnome-shell, the engine, python3-xlib and python3-dbus (and PIL for the
 # screenshot compares), never inside your own desktop session (it refuses to run where a gnome-shell already owns
 # org.gnome.Shell):
@@ -256,10 +256,9 @@ print('%d %d %s' % (count, maxd, (first or 'none').replace(' ', '')))
 P
 }
 # compare_content A ABOX R RBOX: the mean absolute RGB difference of the two content boxes (each box file: the box
-# and the shot's size in logical px; a shot is at the stage scale), the bottom corner squares (15 logical px)
-# excluded. Boxes of different sizes (a maximised window: R's has mutter's title bar, so its X window is shorter)
-# are compared on their common top-left part, where the probe draws (printed "top-left WxH: D"); a different
-# scale prints "scale ...".
+# and the shot's size in logical px; a shot is at the stage scale), the square bottom corners included. Boxes of
+# different sizes are compared on their common top-left part, where the probe draws (printed "top-left WxH: D"); a
+# different scale prints "scale ...".
 compare_content() { python3 - "$@" <<'P'
 import sys
 from PIL import Image
@@ -276,12 +275,9 @@ crop = lambda im, b: im.crop((round(b[0] * sa), round(b[1] * sa), round((b[0] + 
 ca, cr = crop(a, ab), crop(r, rb)
 same = ab[2:] == rb[2:]
 pa, pr = ca.load(), cr.load(); total = n = 0
-k = round(15 * sa) if same else 0
 W, H = ca.size
 for y in range(H):
     for x in range(W):
-        if y >= H - k and (x < k or x >= W - k):
-            continue
         total += sum(abs(pa[x, y][i] - pr[x, y][i]) for i in range(3)); n += 3
 d = total / max(1, n)
 print('%.3f' % d if same else 'top-left %dx%d: %.3f' % (w, h, d))
@@ -312,7 +308,7 @@ for s in 1 2; do
     if [ ! -s "$r.png" ]; then fail "S=$s $c: R's shot is missing ($r.png)"; continue; fi
     dr=$(compare_content "$a.png" "$a.box" "$r.png" "$r.box")
     dc=$(compare_content "$b.png" "$b.box" "$r.png" "$r.box")
-    echo "  S=$s $c: B vs R content mean |diff| (corner squares excluded): RENDER [$dr]  CPU [$dc]"
+    echo "  S=$s $c: B vs R content mean |diff|: RENDER [$dr]  CPU [$dc]"
     case "$dr$dc" in
       *scale*) skip "S=$s $c: R shows X windows at another scale than B: $dr / $dc" ;;
       '') fail "S=$s $c: the B vs R content compare printed nothing" ;;
@@ -473,7 +469,7 @@ else
     start_bridge "XWLBRIDGE_SHOW_COPY=" "opaque-$s"
     if opaque_side B "$s"; then
       check "opaque S=$s: B's centre is opaque" "${OP_CENTRE%% *}" opaque
-      check "opaque S=$s: B's bottom corner square is blended" "${OP_CORNER%% *}" blended
+      check "opaque S=$s: B's bottom corner square is opaque, as R's" "${OP_CORNER%% *}" opaque
       case "${OP_MARGIN%% *}" in blended|none) pass "opaque S=$s: B's margin is blended or not painted (${OP_MARGIN%% *})" ;;
         *) fail "opaque S=$s: B's margin is ${OP_MARGIN%% *}, want blended or none" ;; esac
     fi

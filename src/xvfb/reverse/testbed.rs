@@ -14103,7 +14103,8 @@ pub(super) mod tests {
     #[test]
     fn restoring_a_maximised_window_attaches_its_header_once() {
         // U3, v_ssdheader: the header stays attached across a maximise and its restore (GNOME's own Xwayland keeps
-        // the title bar); the restore repaints it once, with rounded corners, and re-attaches the shadow once
+        // the title bar); the restore repaints it once, with its rounded top
+        // corners, and re-attaches the shadow once
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -14128,7 +14129,7 @@ pub(super) mod tests {
         );
         let c = bed.state.windows[&w].chrome.as_ref().unwrap();
         assert!(c.shown);
-        assert_eq!(c.state.tiles, 0, "rounded corners again");
+        assert_eq!(c.state.tiles, 0, "rounded top corners again");
         assert!(!c.state.maximized, "the maximise glyph again");
         assert!(c.shadow_buffers.is_some(), "the shadow is back");
     }
@@ -14404,12 +14405,20 @@ pub(super) mod tests {
             );
             let (tl, tr, bl, br) = s.frame.corner_radii(r);
             if tiled_left {
-                assert_eq!((tl, bl), (0.0, 0.0), "the left corners are square");
-                assert_eq!((tr, br), (r, r), "the right corners stay round");
+                assert_eq!(tl, 0.0, "the tiled top corner is square");
+                assert_eq!(tr, r, "the other top corner stays round");
             } else {
-                assert_eq!((tr, br), (0.0, 0.0), "the right corners are square");
-                assert_eq!((tl, bl), (r, r), "the left corners stay round");
+                assert_eq!(tr, 0.0, "the tiled top corner is square");
+                assert_eq!(tl, r, "the other top corner stays round");
             }
+            // both bottom corners are square wherever the tiling: R's frame
+            // is rounded on top only (v_sqbottom; mutation: give
+            // corner_radii back its bottom radius and this fails)
+            assert_eq!(
+                (bl, br),
+                (0.0, 0.0),
+                "the bottom corners are square, as R's"
+            );
             // the pointer: no resize edge where the margin used to be
             // (content-local points, as the pointer maps them)
             use crate::xvfb::decor::{Edge, Hit};
@@ -14456,29 +14465,30 @@ pub(super) mod tests {
                 "the tiled top corner is drawn square"
             );
             assert_eq!(alpha(round, 0), 0, "the other top corner stays round");
-            // the content's bottom corner that touches the tiled edge is
-            // square too (arrange_content keeps it opaque there)
+            // the content's bottom corners are square in the content buffer
+            // on both sides: v_sqbottom squares them as R's frame has them,
+            // tiled edge or not (arrange_content keeps them opaque; an arc
+            // of r 15 would take the corner pixels' alpha down to 0)
             let cb = s.buffers.as_ref().unwrap();
             let fx = bed.state.frame_x(s.frame);
-            let x = usize::try_from(fx.left.max(0)).unwrap()
-                + if tiled_left {
-                    0
-                } else {
-                    usize::from(s.width) - 1
-                };
-            let y = usize::try_from(fx.header.max(0)).unwrap() + usize::from(s.height) - 1;
-            let count = (0..2)
-                .filter(|&i| {
-                    // SAFETY: one buffer of `frame` bytes at `slot(i)`
-                    let px =
-                        unsafe { std::slice::from_raw_parts(cb.map.add(cb.slot(i)), cb.frame) };
-                    px[(y * usize::from(cb.width) + x) * 4 + 3] == 0xff
-                })
-                .count();
-            assert_eq!(
-                count, 1,
-                "the tiled bottom corner is drawn square in the content buffer"
-            );
+            let (ox, oy) = fx.content_origin();
+            let (ox, oy) = (usize::try_from(ox).unwrap(), usize::try_from(oy).unwrap());
+            let y = oy + usize::from(s.height) - 1;
+            for x_off in [0usize, usize::from(s.width) - 1] {
+                let x = ox + x_off;
+                let count = (0..2)
+                    .filter(|&i| {
+                        // SAFETY: one buffer of `frame` bytes at `slot(i)`
+                        let px =
+                            unsafe { std::slice::from_raw_parts(cb.map.add(cb.slot(i)), cb.frame) };
+                        px[(y * usize::from(cb.width) + x) * 4 + 3] == 0xff
+                    })
+                    .count();
+                assert_eq!(
+                    count, 1,
+                    "the content's bottom corner at x offset {x_off} is drawn square in the content buffer"
+                );
+            }
         }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
@@ -16398,6 +16408,38 @@ pub(super) mod tests {
                 &attached_bytes(&bed, render),
                 &format!("first frame: depth {} framed {}", c.depth, c.framed),
             );
+            // v_sqbottom: R's X11 frame is square at the bottom, so a framed
+            // window's composed content keeps its corner pixels at the
+            // client's full alpha on both paths, whatever the metrics radius
+            // (with the old 15 px arc the four extreme corner pixels had
+            // coverage 0 and went transparent, depth 24 and 32 alike)
+            if c.framed {
+                for w in [cpu, render] {
+                    let (ox, oy, cw, ch) = {
+                        let s = &bed.state.windows[&w];
+                        let fx = bed.state.frame_x(s.frame);
+                        let (ox, oy) = fx.content_origin();
+                        (
+                            usize::try_from(ox).unwrap(),
+                            usize::try_from(oy).unwrap(),
+                            usize::from(s.width),
+                            usize::from(s.height),
+                        )
+                    };
+                    let bytes = attached_bytes(&bed, w);
+                    let bw = usize::from(buffer_size(&bed, w).0);
+                    for cx in [ox, ox + cw - 1] {
+                        let at = ((oy + ch - 1) * bw + cx) * 4;
+                        assert_eq!(
+                            bytes[at + 3],
+                            0xff,
+                            "depth {} S {}: the content's bottom corner at x {cx} keeps its alpha",
+                            c.depth,
+                            c.scale
+                        );
+                    }
+                }
+            }
             let mut seed = 0x9e37_79b9u32;
             for frame in 0..300u32 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -16443,11 +16485,13 @@ pub(super) mod tests {
             let (frames, masked) = render_counts(&bed, render);
             assert_eq!(frames, committed as u64, "{ctx}: RENDER frames");
             assert_eq!(render_counts(&bed, cpu), (0, 0), "{ctx}: the CPU window");
-            if c.framed {
-                assert!(masked > 0, "{ctx}: corner-mask frames");
-            } else {
-                assert_eq!(masked, 0, "{ctx}: an unframed window has no corners");
-            }
+            // v_sqbottom: a framed window's bottom corners are square, as
+            // R's, so the RENDER path never asks for a corner mask (the
+            // A8 mask machinery is driven by the bottom radii alone); the
+            // equality of the two paths and the corner alpha above are the
+            // shape's guard
+            assert_eq!(masked, 0, "{ctx}: square bottom corners, no masks");
+            assert!(bed.state.corner_masks.is_empty(), "{ctx}: nothing cached");
             // At the end of each framed equality case, force a full frame on
             // the RENDER window and verify the bytes match the incremental
             // result.  This catches a bug both paths share.
@@ -16493,8 +16537,13 @@ pub(super) mod tests {
     /// used to round those corner pixels twice (`b*m*m`); RENDER's SRC
     /// composites are idempotent.  Normalising the rectangles to disjoint
     /// ones in `try_paint` keeps the two paths byte-identical and equal to a
-    /// forced full frame.  Mutation: remove `normalize_damage_rects` from
-    /// `try_paint`.
+    /// forced full frame.  v_sqbottom made the framed window's bottom corners
+    /// square, as R's are, so today no rounding runs there at all and no
+    /// corner mask is asked: the byte equality, the full corner alpha and the
+    /// zero mask count below are what keep it that way (mutation: round the
+    /// bottom corners again, and with it double-round overlapping damage and
+    /// carve the corner pixels transparent).  Mutation: remove
+    /// `normalize_damage_rects` from `try_paint`.
     #[cfg(feature = "gnome")]
     #[test]
     fn overlapping_damage_rects_do_not_double_round_corners() {
@@ -16512,7 +16561,8 @@ pub(super) mod tests {
             let gcs = gcs_for(&bed, [cpu, render]);
             bed.client.sync().unwrap();
             bed.settle();
-            // base frame: the corner squares are painted and rounded once
+            // base frame: the corner squares are painted, each once (v_sqbottom:
+            // the corners are square, nothing rounds them)
             let (cw, ch) = {
                 let s = &bed.state.windows[&cpu];
                 (s.width, s.height)
@@ -16531,7 +16581,7 @@ pub(super) mod tests {
             bed.state.windows.get_mut(&cpu).unwrap().frame_pending = true;
             bed.state.windows.get_mut(&render).unwrap().frame_pending = true;
             // two overlapping fills over the bottom-right corner square
-            // (r = 15, so the square is at (cw-15, ch-15))
+            // (where it was with r = 15: the square is at (cw-15, ch-15))
             let rect1 = (cw as i16 - 20, ch as i16 - 20, 20, 20);
             let rect2 = (cw as i16 - 15, ch as i16 - 15, 15, 15);
             for (w, gc) in [(cpu, gcs[0]), (render, gcs[1])] {
@@ -16583,7 +16633,9 @@ pub(super) mod tests {
             let committed = buffer_commit_count(&bed, render) - since;
             let (frames, masked) = render_counts(&bed, render);
             assert_eq!(frames, committed as u64, "S {scale}: RENDER frames");
-            assert!(masked > 0, "S {scale}: corner-mask frames");
+            // the corners are square: no mask composite, and both corner
+            // pixels keep the client's alpha on both paths
+            assert_eq!(masked, 0, "S {scale}: square corners, no corner mask");
             assert_eq!(
                 render_counts(&bed, cpu),
                 (0, 0),
@@ -17232,9 +17284,16 @@ pub(super) mod tests {
         buffer_commit(bed, surface).opaque
     }
 
+    /// v_sqbottom: a framed window's bottom corners are square, as R's X11
+    /// frame's are, so its depth-24 opaque region is ONE rectangle over the
+    /// whole content at every scale, with or without the corner tiling - not
+    /// the pair a rounded corner carves (a full-width band plus an
+    /// `r`-high inner row).  Mutation: give `corner_radii` back its bottom
+    /// radius and this fails (the inner row splits off, the left or right
+    /// corner square of the bottom row disappears).
     #[cfg(feature = "gnome")]
     #[test]
-    fn a_framed_depth_24_window_declares_its_opaque_content() {
+    fn a_framed_depth_24_window_declares_its_whole_opaque_content() {
         for scale in [1u32, 2] {
             let Some(mut bed) = framed_bed(true) else {
                 return;
@@ -17248,14 +17307,10 @@ pub(super) mod tests {
                 i32::from(s.width) / scale as i32,
                 i32::from(s.height) / scale as i32,
             );
-            let cr = 15;
             // the content's logical origin: the left margin, and the top
             // margin plus the header above it
             let (x0, y0) = (f.left, f.top + f.header);
-            let want = vec![
-                (x0, y0, lw, lh - cr),
-                (x0 + cr, y0 + lh - cr, lw - 2 * cr, cr),
-            ];
+            let want = vec![(x0, y0, lw, lh)];
             assert_eq!(last_opaque(&bed, w), Some(want.clone()), "S = {scale}");
             // mutter keeps the region across commits: it is sent once, and
             // every later damage frame's commit still has it
@@ -17280,8 +17335,8 @@ pub(super) mod tests {
                     "damage frame {k}, S = {scale}: sent only on change"
                 );
             }
-            // tiled left: the left corners are square, only the right corner
-            // square is cut away
+            // tiled left: the region still reaches the floor at the window's
+            // left edge - a square corner cuts nothing away
             bed.state.configure_states(
                 w,
                 TopStates {
@@ -17305,7 +17360,7 @@ pub(super) mod tests {
                 i32::from(s.height) / scale as i32,
             );
             let (x0, y0) = (f.left, f.top + f.header);
-            let want = vec![(x0, y0, lw, lh - cr), (x0, y0 + lh - cr, lw - cr, cr)];
+            let want = vec![(x0, y0, lw, lh)];
             assert_eq!(last_opaque(&bed, w), Some(want), "tiled left, S = {scale}");
             assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
         }
@@ -17477,8 +17532,9 @@ pub(super) mod tests {
     }
 
     /// 50 resizes past the headroom, hide/show and destroy of one RENDER
-    /// window (framed: with its corner masks): its slot pixmaps and pictures
-    /// and its source picture exist while it is shown, and every one is
+    /// window (framed; v_sqbottom squares its bottom corners, so it needs no
+    /// corner masks): its slot pixmaps and pictures and its source picture
+    /// exist while it is shown, and every one is
     /// freed again; no X error.
     fn resizes_hide_show_and_destroy_body(framed: bool) {
         use x11rb::protocol::xproto::{CreateGCAux, ImageFormat};
@@ -17503,10 +17559,16 @@ pub(super) mod tests {
             }
         };
         if framed {
-            // the corner masks are kept per radius for the connection: a
-            // first framed window of the same radius makes them
+            // v_sqbottom: the framed window's bottom corners are square, as
+            // R's frame has them, so the A8 corner masks are never asked for
+            // (mutation: round `corner_radii`'s bottom again and the mask of
+            // r 15 is cached, this fails, and `both_copy_paths...` notices
+            // the transparent corner pixels)
             let first = show(&mut bed);
-            assert!(bed.state.corner_masks.contains_key(&15), "masks of r 15");
+            assert!(
+                bed.state.corner_masks.is_empty(),
+                "square bottom corners make no masks"
+            );
             bed.client.unmap_window(first).unwrap();
             bed.settle();
             assert!(!bed.state.windows.contains_key(&first), "hidden");
@@ -17549,7 +17611,8 @@ pub(super) mod tests {
         bed.settle();
         above(&bed, "shown again and resized");
         if framed {
-            // the content's centre (its corners are rounded)
+            // the content's centre (v_sqbottom: its corners are square,
+            // as R's frame has them)
             let s = &bed.state.windows[&w];
             assert_eq!((s.width, s.height), (120, 90));
             let (ox, oy) = bed.state.frame_x(s.frame).content_origin();
@@ -17604,9 +17667,15 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// v_sqbottom: with the framed window's bottom corners square (as R's),
+    /// `render_choice`'s `cw >= 2r && ch >= 2r` guard has nothing left to
+    /// refuse: even a 20 x 20 content takes the RENDER path, and no frame of
+    /// it asks for a corner mask.  Mutation: give `corner_radii` back its
+    /// bottom radius (20 px < 2r = 30 at S = 1 drops this window to the CPU
+    /// path, and the frame asks for masks of r 15).
     #[cfg(feature = "gnome")]
     #[test]
-    fn content_below_twice_the_corner_radius_keeps_the_cpu_path() {
+    fn square_bottom_corners_make_even_tiny_content_render_eligible() {
         let Some(mut bed) = framed_bed(true) else {
             eprintln!("skipped: no cairo/pango or Xvfb here");
             return;
@@ -17614,10 +17683,17 @@ pub(super) mod tests {
         set_sync_scale(&mut bed, 1);
         let w = shown_depth(&mut bed, 24, 20, 20);
         assert!(
-            !bed.state.windows[&w].buffers.as_ref().unwrap().render,
-            "20 x 20 content is below 2r = 30"
+            bed.state.windows[&w].buffers.as_ref().unwrap().render,
+            "20 x 20 content: no corner radius left for the size to fall below"
         );
-        // growing past 2r at the next (re)allocation switches it to RENDER
+        bed.damaged(w);
+        bed.settle();
+        assert_eq!(
+            render_counts(&bed, w).1,
+            0,
+            "a square corner asks for no mask"
+        );
+        // and it stays on RENDER across a reallocation
         bed.resize(w, 100, 100);
         bed.settle();
         bed.damaged(w);
@@ -17626,6 +17702,7 @@ pub(super) mod tests {
             bed.state.windows[&w].buffers.as_ref().unwrap().render,
             "100 x 100 content uses RENDER"
         );
+        assert!(bed.state.corner_masks.is_empty(), "still no masks");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
@@ -17985,8 +18062,9 @@ pub(super) mod tests {
     /// its header (GNOME's own Xwayland keeps the title bar), so its buffer
     /// stays ARGB8888 (the header band is the header subsurface's) and its
     /// opaque region is the whole content under the header, square at the
-    /// bottom (one set); restored, it gets the framed region with its
-    /// rounded bottom corners back (one more set).
+    /// bottom (one set); restored, it gets the framed region back (one more
+    /// set) - square at the bottom there too since v_sqbottom made the
+    /// framed window's bottom corners match R's.
     #[cfg(feature = "gnome")]
     #[test]
     fn a_maximised_window_declares_its_whole_content_opaque_and_gets_the_framed_region_back() {
@@ -18134,12 +18212,19 @@ pub(super) mod tests {
         assert_eq!(bed.state.x_errors, Vec::<String>::new(), "no stray X error");
     }
 
-    /// S4 (Fix 4 b): a framed RENDER window whose corner mask fails falls
-    /// back to the CPU in that frame (and stays there), byte for byte the CPU
-    /// window's, with no X error.
+    /// S4 (Fix 4 b) as v_sqbottom turned it: a framed window never consults
+    /// the corner-mask machinery - its bottom corners are square, as R's X11
+    /// frame has them - so even an A8 format the server would refuse (here:
+    /// the depth-32 ARGB format, a BadMatch for a depth-8 pixmap) cannot
+    /// knock it off the RENDER path: its frame goes through RENDER, nothing
+    /// is cached, its bytes equal the CPU window's, no X error.  Mutation:
+    /// give `corner_radii` back its bottom radius (the mask of r 15 is then
+    /// asked for, fails, and the window falls back to the CPU - as
+    /// `a_refused_corner_mask_is_an_error_and_not_cached` covers for a
+    /// radius that exists).
     #[cfg(feature = "gnome")]
     #[test]
-    fn a_failed_corner_mask_frame_is_painted_on_the_cpu() {
+    fn a_framed_window_never_needs_the_corner_masks() {
         let Some(mut bed) = framed_bed(true) else {
             return;
         };
@@ -18147,7 +18232,7 @@ pub(super) mod tests {
             return;
         };
         set_sync_scale(&mut bed, 1);
-        // shown on the CPU, so no mask of this radius is cached yet
+        // shown on the CPU, so nothing RENDER-related is cached yet
         bed.state.copy_formats = None;
         let cpu = shown_depth(&mut bed, 24, 220, 140);
         let render = shown_depth(&mut bed, 24, 220, 140);
@@ -18161,14 +18246,15 @@ pub(super) mod tests {
         }
         bed.settle();
         let s = &bed.state.windows[&render];
-        assert_eq!(s.render_frames, 0, "the frame took the CPU path");
-        assert!(s.render_failed, "and the window stays there");
-        assert!(!s.buffers.as_ref().unwrap().render);
+        assert!(s.render_frames >= 1, "the frame went through RENDER");
+        assert!(!s.render_failed, "a format nothing uses cannot fail it");
+        assert!(s.buffers.as_ref().unwrap().render);
         assert!(bed.state.corner_masks.is_empty(), "no mask cached");
+        assert_eq!(render_counts(&bed, render).1, 0, "no mask composite");
         assert_same_bytes(
             &attached_bytes(&bed, cpu),
             &attached_bytes(&bed, render),
-            "the CPU fallback frame",
+            "the RENDER frame and the CPU one",
         );
         assert_eq!(bed.state.x_errors, Vec::<String>::new());
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
@@ -18253,10 +18339,14 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
-    /// S5 (Fix 5): a framed window too small for RENDER at S = 2 (40 px <
-    /// 2r = 60) becomes RENDER at S = 1 (2r = 30) without a rename (a scale
-    /// change keeps the X size): its source picture is made lazily on that
-    /// first RENDER frame.
+    /// S5 (Fix 5), re-pointed by v_sqbottom: the content size no longer
+    /// decides between the copy paths (a framed window's bottom corners are
+    /// square, so there is no radius the size could fall below), and the
+    /// CPU-to-RENDER flip comes from the RENDER formats appearing: shown
+    /// without them, the 40 x 40 framed window sits on the CPU path with no
+    /// source picture; a scale change reallocates its buffers where the
+    /// formats are, and its source picture is made lazily on that first
+    /// RENDER frame - the window is not renamed, no corner mask is asked.
     #[cfg(feature = "gnome")]
     #[test]
     fn a_window_that_becomes_render_at_a_scale_change_gets_its_picture_lazily() {
@@ -18267,17 +18357,20 @@ pub(super) mod tests {
             return;
         }
         set_sync_scale(&mut bed, 2);
+        let formats = bed.state.copy_formats;
+        bed.state.copy_formats = None;
         let w = shown_depth(&mut bed, 24, 40, 40);
         let pixmap = {
             let s = &bed.state.windows[&w];
             assert!(
                 !s.buffers.as_ref().unwrap().render,
-                "40 px < 2r = 60 at S = 2"
+                "no formats: the CPU path (v_sqbottom: the size alone would not refuse RENDER)"
             );
             assert!(s.source_picture.is_none(), "no picture on the CPU path");
             s.pixmap.expect("named")
         };
         let at = buffer_size(&bed, w);
+        bed.state.copy_formats = formats;
         set_sync_scale(&mut bed, 1);
         bed.damaged(w);
         bed.settle();
@@ -18285,11 +18378,12 @@ pub(super) mod tests {
         assert_ne!(buffer_size(&bed, w), at, "reallocated at S = 1");
         assert!(
             s.buffers.as_ref().unwrap().render,
-            "40 px >= 2r = 30 at S = 1"
+            "square bottom corners: RENDER at S = 1"
         );
         assert_eq!(s.pixmap, Some(pixmap), "not renamed");
         assert!(s.source_picture.is_some(), "the picture was made lazily");
         assert!(s.render_frames >= 1, "and the frame went through RENDER");
+        assert_eq!(s.mask_frames, 0, "and no corner mask");
         assert_eq!(bed.state.x_errors, Vec::<String>::new());
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }

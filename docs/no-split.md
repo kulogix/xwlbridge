@@ -215,14 +215,13 @@ the bridge on GNOME:
   slot the compositor still holds is never overwritten;
 - the content is copied once per frame by the X server, straight into the
   attached `wl_shm` buffer at its surface stride, with RENDER `Composite` over
-  an SHM pixmap on the slot (alpha, premultiplied corners and the A8 corner
-  masks included); one reply waits for the frame, not one per rectangle. A
-  depth-24 framed window also declares its opaque content to mutter (a surface
-  opaque region: the content less its bottom corner squares), for mutter's
+  an SHM pixmap on the slot (alpha included); one reply waits for the frame,
+  not one per rectangle. A depth-24 framed window also declares its opaque
+  content to mutter (a surface opaque region: the whole content), for mutter's
   culling. The CPU path stays as the fallback (`XWLBRIDGE_SHOW_COPY=cpu`, the
   `-showscreen` root, emulated-mode presentations, shaped windows, depths
-  other than 24/32, content smaller than twice the corner radius, and a window
-  whose RENDER setup the X server refused), moving each damaged rectangle's
+  other than 24/32, and a window whose RENDER setup the X server refused),
+  moving each damaged rectangle's
   rows itself. Both paths produce the same bytes. Damage stays the window's X damage
   rectangles (at most 16; a more fragmented region becomes its bounding box),
   not whole-window per frame, and only the changed area is re-uploaded. Buffer

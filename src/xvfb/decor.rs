@@ -152,14 +152,21 @@ impl FrameGeom {
 
     /// The four corner radii of the visible window: top left, top right,
     /// bottom left, bottom right. 0 where the corner touches a tiled edge
-    /// (a native tiled window's square flush corner), `radius` elsewhere.
+    /// (a native tiled window's square flush corner), `radius` at the top
+    /// corners elsewhere.  The bottom corners are ALWAYS 0: GNOME 50.1's own
+    /// X11 frame (mutter-x11-frames) rounds only its top (libadwaita's
+    /// `window.csd.ssd-frame` sets both `border-bottom-*-radius` to 0),
+    /// measured in v_sqbottom against R's shots: R's bottom-corner cut is
+    /// 0 px at S=1 and S=2 (the client fills the frame to its corner
+    /// pixel), while rounding them cost a 9.3/10.1 inward bottom-corner
+    /// crop MAE.
     pub fn corner_radii(self, radius: f64) -> (f64, f64, f64, f64) {
         let square = |edges: u8| (self.tiles & edges != 0).then_some(0.0);
         (
             square(TILE_LEFT | TILE_TOP).unwrap_or(radius),
             square(TILE_RIGHT | TILE_TOP).unwrap_or(radius),
-            square(TILE_LEFT | TILE_BOTTOM).unwrap_or(radius),
-            square(TILE_RIGHT | TILE_BOTTOM).unwrap_or(radius),
+            0.0,
+            0.0,
         )
     }
 
@@ -656,6 +663,9 @@ pub struct Metrics {
     /// The frame's invisible resize margin (settings/look, M3).
     #[allow(dead_code)]
     pub margin: i32,
+    /// The frame's TOP corner radius (`--window-radius: 15px`); its bottom
+    /// corners are square, as GNOME's own X11 frame's are (v_sqbottom; see
+    /// [`FrameGeom::corner_radii`]).
     pub radius: f64,
     /// The visible window-control circle (`windowcontrols > button {
     /// min-width: 22px }`).
@@ -2087,8 +2097,8 @@ mod tests {
         assert_eq!(g.right, RESIZE_MARGIN);
         assert_eq!(g.top, RESIZE_MARGIN);
         assert_eq!(g.header, HEADER_HEIGHT);
-        // the corners touching a tiled edge are square: top left and bottom
-        // left touch the left edge, bottom left and bottom right the floor
+        // the corners touching a tiled edge are square (top left the left
+        // edge; the bottom ones are square in any case, v_sqbottom)
         assert_eq!(g.corner_radii(m), (0.0, m, 0.0, 0.0));
         // and the hit test: no resize edge on the tiled side, content flush
         let top = f64::from(RESIZE_MARGIN + HEADER_HEIGHT);
@@ -2131,9 +2141,11 @@ mod tests {
             "the header's dead top row"
         );
         assert_eq!(t.hit((60.5, 10.5), (100, 100)), Hit::Title);
-        // the untiled frame keeps its rounded corners and margins
+        // the untiled frame keeps its rounded TOP corners and its margins;
+        // its bottom corners are square, as GNOME's own X11 frame has them
+        // (v_sqbottom: R's bottom-corner cut is 0 px at S=1 and S=2)
         let u = FrameGeom::ADWAITA;
-        assert_eq!(u.corner_radii(m), (m, m, m, m));
+        assert_eq!(u.corner_radii(m), (m, m, 0.0, 0.0));
     }
 
     #[test]
@@ -2181,6 +2193,64 @@ mod tests {
             let a = shadow_alpha(&px, stride, x, y);
             assert!(a > 0, "no shadow at ({x},{y}): the ring has a gap");
         }
+    }
+
+    /// R's X11 frame casts its CSS `box-shadow` around a shape rounded on
+    /// top only (libadwaita's `window.csd.ssd-frame`; v_sqbottom measured R's
+    /// bottom-corner cut as 0 px at S=1 and S=2): inside the square bottom
+    /// corner there is no shadow at all (the parent covers it), the diagonal
+    /// outside it carries the crisp ring a square corner gives, and the top
+    /// corner keeps its arc (nothing there).  Mutation: give
+    /// [`FrameGeom::corner_radii`] back its bottom radius and the two
+    /// `== 0` and the diagonal-ring assertions fail (the arc carves the
+    /// corner and moves the ring ~5 px inward).
+    #[test]
+    fn the_shadow_follows_the_square_bottom_corners_of_rs_frame() {
+        let content = (120u16, 80u16);
+        let g = FrameGeom::ADWAITA;
+        let r = Metrics::theme(true, false).radius;
+        let (sw, sh) = g.surface_size(content);
+        let (bw, bh) = shadow_size((sw, sh));
+        let stride = usize::from(bw) * 4;
+        let mut px = vec![0u8; stride * usize::from(bh)];
+        paint_shadow(&mut px, bw, bh, stride, true, g, r);
+        let (fx, fy) = g.frame_origin();
+        let (ww, wh) = g.window_size(content);
+        // the visible rect in shadow-buffer pixels (the shape's box)
+        let (x0, y0) = (SHADOW_PAD + fx, SHADOW_PAD + fy);
+        let (x0, y0) = (usize::try_from(x0).unwrap(), usize::try_from(y0).unwrap());
+        let (ww, wh) = (usize::from(ww), usize::from(wh));
+        let rr = r as usize; // the top radius, 15
+        // bottom left: inside the corner square, 4 px from both edges - the
+        // shape covers it, so the buffer is transparent there
+        assert_eq!(
+            shadow_alpha(&px, stride, x0 + rr / 4, y0 + wh - 1 - rr / 4),
+            0,
+            "no shadow inside the square bottom-left corner"
+        );
+        // bottom right, the same
+        assert_eq!(
+            shadow_alpha(&px, stride, x0 + ww - 1 - rr / 4, y0 + wh - 1 - rr / 4),
+            0,
+            "no shadow inside the square bottom-right corner"
+        );
+        // the diagonal outside the bottom-left corner pixel: a square corner
+        // carries the crisp ring right to its corner (an arc of r 15 leaves
+        // 12 there, d 6.9; the square corner 47)
+        let diag = shadow_alpha(&px, stride, x0 - 1, y0 + wh);
+        assert!(diag > 20, "the ring must reach the square corner: {diag}");
+        // and the top keeps its arc: inside the corner square below/left of
+        // where the arc runs is shadow, and the diagonal outside the TOP
+        // corner is not ringed (the arc rounds it away from it)
+        assert!(
+            shadow_alpha(&px, stride, x0 + rr / 4, y0 + rr / 4) > 0,
+            "the top corner keeps its rounding"
+        );
+        let top_diag = shadow_alpha(&px, stride, x0 - 1, y0 - 1);
+        assert!(
+            top_diag < diag,
+            "the bottom corner carries more shadow than the round top's: {top_diag} vs {diag}"
+        );
     }
 
     #[test]

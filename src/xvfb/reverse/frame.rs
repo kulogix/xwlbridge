@@ -136,8 +136,11 @@ fn content_placement(
     (base, damage, fx)
 }
 
-/// The content's bottom corner radii: a framed window's (square on a tiled
-/// edge), none for an unframed/maximised one.
+/// The content's bottom corner radii: a framed window's are square on every
+/// edge now that [`decor::FrameGeom::corner_radii`] squares the bottom as
+/// GNOME's own X11 frame has it (v_sqbottom), and an unframed/maximised one
+/// has none to square; `round_bottom`, the damage rounding and the A8 corner
+/// masks stay the primitives for a non-zero radius.
 fn bottom_radii(frame: decor::FrameGeom, radius: f64) -> (f64, f64) {
     if frame.is_framed() {
         let (_, _, bl, br) = frame.corner_radii(radius);
@@ -2856,8 +2859,7 @@ impl State {
             // the frame is X pixels here (`content_placement` above), like
             // the buffer and the radius: `arrange_content` clears the
             // margins around the content in buffer pixels.  The bottom
-            // corners follow the tiling: square where the window is tiled
-            // against the floor or a side.
+            // corners are square, as R's (`corner_radii`).
             let radius =
                 self.decor.as_ref().map_or(12.0, |p| p.metrics().radius) * f64::from(scale);
             let (_, _, bl, br) = s.frame.corner_radii(radius);
@@ -3700,6 +3702,37 @@ mod tests {
         }
     }
 
+    /// R's X11 frame squares the window's bottom (v_sqbottom, C6): with the
+    /// shipped metrics radius the content's bottom corner radii are 0, so
+    /// `arrange_content` rounds nothing, the RENDER path never asks for an
+    /// A8 corner mask, and the depth-24 opaque region is the whole content
+    /// rectangle - the corner square included, where a rounded corner carved
+    /// `cr` x `cr` out of it.  Mutation: give `corner_radii` back its bottom
+    /// radius; the `(0.0, 0.0)` and the one-rectangle assertions fail.
+    #[test]
+    fn a_framed_window_squares_its_bottom_so_the_regions_are_whole() {
+        let g = decor::FrameGeom::framed(decor::HEADER_HEIGHT, 0);
+        for scale in [1u32, 2] {
+            let radius = decor::Metrics::theme(true, false).radius * f64::from(scale);
+            assert_eq!(bottom_radii(g, radius), (0.0, 0.0), "S {scale}");
+            let content = (220u16, 140u16);
+            let rects =
+                opaque_region_rects(g, content, 24, false, bottom_radii(g, radius), scale, false)
+                    .expect("a depth-24 framed window declares its opaque region");
+            let (ox, oy) = g.content_origin();
+            let s = i32::try_from(scale).unwrap();
+            assert_eq!(
+                rects,
+                vec![(ox, oy, i32::from(content.0) / s, i32::from(content.1) / s)],
+                "S {scale}: one rectangle over the whole content, bottom corners included"
+            );
+        }
+        // an unframed window has none either (the rounding primitives stay
+        // covered for a non-zero radius by `every_corner_coverage_...` here
+        // and `arranged_content_is_premultiplied_...` in decor.rs)
+        assert_eq!(bottom_radii(decor::FrameGeom::NONE, 30.0), (0.0, 0.0));
+    }
+
     /// Every coverage value `corner_coverage` gives the corner masks for the
     /// radii in use (r = 12, 15, 24, 30 X px; both corners), quantized as the
     /// A8 mask holds it and multiplied as pixman does, stays within one of
@@ -3718,6 +3751,56 @@ mod tests {
                             assert!(
                                 new.abs_diff(v1) <= 1,
                                 "r {r} dx {dx} dy {dy} right {right} b {b}: {new} vs V1 {v1}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// V12's A8 mask must hold the coverage the CPU path applies: since
+    /// v_sqbottom squared the framed window's bottom corners, no production
+    /// frame asks for a mask any more, so this pins `corner_coverage` to
+    /// `decor::round_bottom`'s own arithmetic directly (their agreement used
+    /// to be tested by `both_copy_paths_produce_identical_bytes`, which
+    /// compares the two paths pixel by pixel - it cannot see it now that
+    /// both leave the corners alone).  Each pixel of a 2r x 2r all-opaque
+    /// content through `round_bottom` must equal the byte the A8 mask of the
+    /// same position, multiplied by pixman's rule, gives.  Mutation: shift
+    /// the ramp in `corner_coverage` (`0.5 - d` to `1.0 - d`) and this fails
+    /// while `every_corner_coverage_multiplies_within_one_of_v1` passes (it
+    /// only checks the quantization against the same float).
+    #[test]
+    fn the_corner_masks_hold_exactly_the_cpu_rounding() {
+        for r in [1usize, 3, 8, 12, 15, 24, 30] {
+            let side = 2 * r;
+            let stride = side * 4;
+            let mut px = vec![0xffu8; side * stride];
+            decor::round_bottom(
+                &mut px,
+                side as u16,
+                side as u16,
+                stride,
+                (0, 0),
+                (r as f64, r as f64),
+            );
+            for dy in 0..r {
+                let y = r + dy; // round_bottom's rows, top of the square = r
+                for dx in 0..r {
+                    for right in [false, true] {
+                        let x = if right { side - r + dx } else { dx };
+                        let i = y * stride + x * 4;
+                        let want = decor::multiply_mask(
+                            0xff,
+                            decor::mask_coverage(corner_coverage(r, dx, dy, right)),
+                        );
+                        for b in 0..4 {
+                            assert_eq!(
+                                px[i + b],
+                                want,
+                                "r {r} ({dx},{dy}) right {right} byte {b}: CPU {}, mask {want}",
+                                px[i + b]
                             );
                         }
                     }

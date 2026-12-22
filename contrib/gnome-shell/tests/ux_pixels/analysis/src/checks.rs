@@ -1,13 +1,16 @@
 //! The checks of one cell: every check is a number measured the same way on the bridged window (B) and on its
-//! reference (R: the native libadwaita window for the corners and the shadow, uxpattern framed by GNOME's own Xwayland
-//! for the header and for input, the client's own pixels for the content), and a threshold. A check that cannot be computed (a shot, a window or a log missing)
+//! reference (R: uxpattern framed by GNOME's own Xwayland for the corners, the shadow's corner field, the header and
+//! for input - v_sqbottom re-anchored the corners and the shadow's corners to R's own X11 frame, which rounds its
+//! top only, the native libadwaita window for the shadow's side profiles, the client's own pixels for the content),
+//! and a threshold. A check that cannot be computed (a shot, a window or a log missing)
 //! is a FAIL with the reason, never a quiet pass.
 //!
 //! Geometry (logical px, the bridge's frame contract, src/xvfb/decor.rs): the window's frame rect in the shell's
 //! window list is the visible window, the content plus the header on top (H logical px, the bridge log's "framed
 //! (header H logical px": GNOME's own X11 title bar, 37 at the default font), kept while the window is maximised; the
-//! content (W x H logical, W*S x H*S X px) starts H px below the frame's top; the corners are rounded (15 px), the drop
-//! shadow lies outside the frame.
+//! content (W x H logical, W*S x H*S X px) starts H px below the frame's top; the header's top corners are rounded
+//! (15 px) and the bottom corners are SQUARE, as GNOME's own X11 frame has them (v_sqbottom); the drop shadow lies
+//! outside the frame and follows that shape.
 //! A shot of the logical rect (x0, y0, w, h) has w*S x h*S px; a logical point (x, y) is shot px ((x-x0)*S, (y-y0)*S).
 //! SPDX-License-Identifier: MIT
 use crate::evidence::{Evidence, Shot};
@@ -87,11 +90,11 @@ pub const METRICS: [(&str, &[(&str, &str)]); 6] = [
     (
         "corner",
         &[
-            ("arc radius vs native, worst corner (px)", "|B-R| <= 3"),
-            ("frame corners not rounded (of 4)", "B == 0"),
+            ("arc radius vs R's frame, worst corner (px)", "|B-R| <= 3"),
+            ("R's rounded corners not rounded (of 2)", "B == 0"),
             ("client-coloured px outside the arc", "B == 0"),
-            ("corner crop MAE vs native, worst (0..255)", "B <= 8"),
-            ("partly covered px on the bottom arcs", "B >= R/2"),
+            ("corner crop MAE vs R's frame, worst (0..255)", "B <= 8"),
+            ("partly covered px on R's arcs", "B >= R/2"),
         ],
     ),
     (
@@ -124,8 +127,8 @@ pub const METRICS: [(&str, &[(&str, &str)]); 6] = [
             ("wallpaper px between window and shadow: bottom", "B == 0"),
             ("wallpaper px between window and shadow: top", "B == 0"),
             ("shadow profile MAE vs native, worst side", "B <= 8"),
-            ("shadow MAE outside the bottom corners vs native", "B <= 8"),
-            ("wallpaper px outside the bottom-left arc", "B <= R"),
+            ("shadow MAE outside the corners vs R's frame", "B <= 8"),
+            ("wallpaper px outside the bottom-left corner", "B <= R"),
         ],
     ),
     (
@@ -343,8 +346,7 @@ fn corner_mae(
     sum / cnt
 }
 
-/// Partly covered px of a bottom corner's box: neither the desktop nor the client's square colour (the arc's
-/// antialiasing).
+/// Partly covered px of a corner's box: neither the desktop nor `colour` (the arc's antialiasing).
 fn partial(img: &Img, c: ((i64, i64), (i64, i64)), n: i64, colour: [u8; 3]) -> usize {
     let mut k = 0;
     for j in 0..n {
@@ -464,28 +466,35 @@ fn reference(e: &Evidence) -> Result<(View<'_>, (i64, i64)), String> {
 fn corner_class(e: &Evidence) -> Result<Vec<M>, String> {
     let s = e.s;
     let (b, _, _) = bridged(e)?;
-    let (n, _) = native(e)?;
+    // v_sqbottom (review C6): the shape's reference is the same client framed by GNOME's own Xwayland (the frames
+    // client), which rounds its top corners and squares its bottom; comparing B's corners with the native libadwaita
+    // window (round on all four) let a bridge that rounded its bottom corners pass them all.
+    let (n, _) = reference(e)?;
     let box_n = (RADIUS * s + 2).min(C - 1);
     let (mut worst_dr, mut flat, mut col_b, mut col_r, mut worst_mae) = (0.0f64, 0, 0, 0, 0.0f64);
     let (mut rr, mut rb) = (Vec::new(), Vec::new());
-    let (mut part_b, mut arc_r) = (0, 0.0);
+    let (mut part_b, mut part_r) = (0, 0);
+    // the header's own colour, for counting the top arcs' antialiasing px (their mix with the desktop)
+    let hc = mode(n.img, n.v.x + 40 * s, n.v.y + 8 * s, 80 * s, 8 * s);
     for (c, colour) in CORNERS.iter().enumerate() {
         let (cb, cn) = (corner(b.v, c), corner(n.v, c));
         let (r_b, r_n) = (radius(b.img, cb, box_n), radius(n.img, cn, box_n));
         rr.push(r_n);
         rb.push(r_b);
         worst_dr = worst_dr.max((r_b - r_n).abs());
-        if r_b < 0.5 * r_n {
+        // a corner R rounds (its top two; the bottom two read 0) that B has cut flat
+        if r_n >= 4.0 && r_b < 0.5 * r_n {
             flat += 1;
         }
         col_b += coloured_outside(b.img, cb, box_n, r_n);
         col_r += coloured_outside(n.img, cn, box_n, r_n);
         worst_mae = worst_mae.max(corner_mae(b.img, cb, n.img, cn, box_n, 3 * s));
-        if c >= 2 {
-            part_b += partial(b.img, cb, box_n, *colour);
-            // an antialiased arc of radius r has about one partly covered px per px of its length, pi r / 2
-            arc_r += std::f64::consts::FRAC_PI_2 * r_n;
-        }
+        // antialiasing px of R's arcs: the header's colour at the top, the client's corner square at the bottom
+        // (v_sqbottom: the square bottom has none, so a bridge that rounds it shows px R does not, and one that
+        // cuts the top with no antialiasing shows none where R has its ramp)
+        let own = if c < 2 { hc } else { *colour };
+        part_b += partial(b.img, cb, box_n, own);
+        part_r += partial(n.img, cn, box_n, own);
     }
     let rs = |v: &[f64]| {
         v.iter()
@@ -505,13 +514,13 @@ fn corner_class(e: &Evidence) -> Result<Vec<M>, String> {
             0.0,
             flat as f64,
             flat == 0,
-            "corners whose radius is under half the native's",
+            "R's rounded (top) corners whose B radius is under half R's",
         ),
         m(
             col_r as f64,
             col_b as f64,
             col_b == 0,
-            "V1: px beyond the native's arc in a client or header colour (R: the native's own)",
+            "V1: px beyond R's arc in a client or header colour (R: R's frame's own)",
         ),
         m(
             0.0,
@@ -520,10 +529,11 @@ fn corner_class(e: &Evidence) -> Result<Vec<M>, String> {
             format!("{box_n} px boxes plus {} px outside, 4 corners", 3 * s),
         ),
         m(
-            arc_r.round(),
+            part_r as f64,
             part_b as f64,
-            2.0 * part_b as f64 >= arc_r.round(),
-            "V1: an antialiased arc, not a binary cut (R: the native arcs' length, px)",
+            2.0 * part_b as f64 >= part_r as f64,
+            "V1: the arcs of R's frame are antialiased, not cut with a binary edge (R: R's own partly covered px; \
+             v_sqbottom: its square bottom contributes none)",
         ),
     ])
 }
@@ -634,7 +644,7 @@ fn header_class(e: &Evidence) -> Result<Vec<M>, String> {
     let cw = e.content.0 * s;
     let (b, want, _) = bridged(e)?;
     // R's frame (the same client on GNOME's own Xwayland, a GNOME session's libadwaita frame) is the header's
-    // reference; the corners and the shadow keep the native window's until v_realr
+    // reference
     let (n, nwant) = reference(e)?;
     // height: window px rows above the content's first row, at a quarter of the width (clear of title and buttons)
     let (h_b, h_r) = (
@@ -879,32 +889,45 @@ fn shadow_class(e: &Evidence) -> Result<Vec<M>, String> {
             names[worst_side]
         ),
     ));
-    // around the bottom corners: the desktop px of a box beyond the arc, B against the native's
-    let ext = 12 * s;
+    // around the corners: the desktop/shadow px of the box, B against R's own frame (v_sqbottom: R's shadow shape is
+    // the window's - rounded top, square bottom; the native window is round on all four and is not the shape's bar)
+    let (r, _) = reference(e)?;
+    // 6 logical px, not 12: with 12 the rounded bottom's shadow passed at S = 1 (6.87; 9.15 with 6)
+    let ext = 6 * s;
     let box_n = (RADIUS * s + 2).min(C - 1);
     let (mut sum, mut cnt) = (0.0, 0.0);
-    for c in [2usize, 3] {
-        let (cb, cn) = (corner(b.v, c), corner(n.v, c));
+    let mut worst_corner = 0.0f64;
+    for c in 0..4 {
+        let (cb, cn) = (corner(b.v, c), corner(r.v, c));
+        let (mut cs, mut cc) = (0.0, 0.0);
         for j in -ext..box_n {
             for i in -ext..box_n {
-                let q = at(n.img, cn, i, j);
+                let q = at(r.img, cn, i, j);
                 if !is_outside(q) {
                     continue;
                 }
-                sum += (darkness(at(b.img, cb, i, j)) - darkness(q)).abs();
-                cnt += 1.0;
+                cs += (darkness(at(b.img, cb, i, j)) - darkness(q)).abs();
+                cc += 1.0;
             }
         }
+        if cc > 0.0 {
+            worst_corner = worst_corner.max(cs / cc);
+        }
+        sum += cs;
+        cnt += cc;
     }
     let corner_mae = if cnt > 0.0 { sum / cnt } else { f64::NAN };
     out.push(m(
         0.0,
-        corner_mae,
-        corner_mae <= 8.0,
-        format!("V4: the shadow follows the rounded corners ({cnt} px within {ext} px)"),
+        worst_corner,
+        corner_mae <= 8.0 && worst_corner <= 8.0,
+        format!(
+            "V4/v_sqbottom: the shadow follows R's frame's shape, worst corner ({cnt} px within {ext} px)"
+        ),
     ));
-    // the bottom-left corner's box: beyond the arc it shows the shadow, never the bare wallpaper (V4: a shadow of
-    // the surface box with its margins leaves the wallpaper there)
+    // the bottom-left corner's box: to the corner pixel it shows the client, never the bare wallpaper (V4: a shadow
+    // of the surface box with its margins leaves the wallpaper there; v_sqbottom: a rounded bottom cuts the corner
+    // and shows it too)
     let bl = |img: &Img, v: Vis| -> usize {
         let c = corner(v, 2);
         (0..box_n)
@@ -912,7 +935,7 @@ fn shadow_class(e: &Evidence) -> Result<Vec<M>, String> {
             .filter(|&(i, j)| is_wall(at(img, c, i, j)))
             .count()
     };
-    let (wb, wr) = (bl(b.img, b.v), bl(n.img, n.v));
+    let (wb, wr) = (bl(b.img, b.v), bl(r.img, r.v));
     out.push(m(
         wr as f64,
         wb as f64,

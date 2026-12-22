@@ -1,10 +1,12 @@
 //! The selftest's crafted cells: the evidence a session writes (scenario.txt, shots, window lists, click logs, the
 //! shell's and the bridge's logs), drawn instead of shot. The geometry is the sessions' (uxsession.sh) and the frame
-//! is drawn as the bridge and libadwaita draw it (src/xvfb/decor.rs): the visible window is the content plus a header
-//! (`checks::HEADER`, GNOME's own X11 title bar), its four corners rounded (15 px) and antialiased, a 1 px ring and a
-//! soft shadow outside it, everything in logical px times S; the maximised window keeps its header above the client,
-//! as GNOME's own Xwayland does. In a clean cell the bridged, the native and R's window are the same drawing; a defect
-//! changes the bridged window's (or its logs) the way the defect it stands for did.
+//! is drawn as the bridge and GNOME's own X11 frame draw it (src/xvfb/decor.rs): the visible window is the content
+//! plus a header (`checks::HEADER`, GNOME's own X11 title bar), its top corners rounded (15 px) and antialiased and
+//! its bottom corners SQUARE (v_sqbottom, as mutter-x11-frames has them; the native libadwaita window keeps its four
+//! rounded ones), a 1 px ring and a soft shadow outside it following the shape, everything in logical px times S; the
+//! maximised window keeps its header above the client, as GNOME's own Xwayland does. In a clean cell the bridged and
+//! R's window are the same drawing and the native's differs by its rounded bottom; a defect changes the bridged
+//! window's (or its logs) the way the defect it stands for did.
 //! SPDX-License-Identifier: MIT
 use crate::checks::{click_points, HEADER, RADIUS};
 use crate::img::{mix, save_png, Img};
@@ -27,7 +29,8 @@ pub enum Defect {
     // corner
     PinkCorner,
     HardCorner,
-    SquareCorner,
+    RoundBottom,
+    SquareTop,
     NoNative,
     // origin
     OriginOffset,
@@ -59,26 +62,31 @@ pub enum Defect {
     BadGeometry,
 }
 
-pub const DEFECTS: [(Defect, &str, &str); 28] = [
+pub const DEFECTS: [(Defect, &str, &str); 29] = [
     (Defect::None, "-", "the clean cell"),
     (
         Defect::PinkCorner,
         "corner",
-        "V1: corner px with alpha cut but RGB kept (the client's colour added to the desktop)",
+        "V1: top-corner px with alpha cut but RGB kept (the header's colour added to the desktop)",
     ),
     (
         Defect::HardCorner,
         "corner",
-        "V1: a binary cut (no antialiasing)",
+        "V1: a binary cut of the header's top arc (no antialiasing)",
     ),
     (
-        Defect::SquareCorner,
+        Defect::RoundBottom,
         "corner",
-        "the content's bottom corners not rounded",
+        "v_sqbottom: the content's and the shadow's bottom corners rounded, where R's frame squares them",
+    ),
+    (
+        Defect::SquareTop,
+        "corner",
+        "v_sqbottom: the header's top corners square, where R's frame rounds them",
     ),
     (
         Defect::NoNative,
-        "corner",
+        "origin",
         "no native window shot: nothing to compare with",
     ),
     (
@@ -248,12 +256,28 @@ fn shadow_alpha(d: f64) -> f64 {
     }
 }
 
-/// A framed window (the bridged one, or the native one when `native`) in a shot of `rect` (logical), its visible
-/// frame at `frame` (logical), drawn with the defects of `cfg` that are the frame's (none for the native window).
-fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), native: bool) -> Img {
+/// Which window a drawing is: the bridge's (the crafted defects apply to it), R's frame (the same client framed by
+/// GNOME's own Xwayland, which the checks compare the shape with - rounded top, square bottom, v_sqbottom), or a
+/// native libadwaita window (rounded on all four).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    Bridge,
+    RFrame,
+    Native,
+}
+
+/// A framed window in a shot of `rect` (logical), its visible frame at `frame` (logical), drawn per `kind`: the
+/// bottom corners are square for the X11-frame kinds and rounded for the native window (v_sqbottom), the top corners
+/// rounded for all, and the defects of `cfg` that are the frame's apply to the bridge's window only.
+fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), kind: Kind) -> Img {
     let s = cfg.s;
     let sf = s as f64;
-    let d = if native { Defect::None } else { cfg.defect };
+    let native = kind == Kind::Native;
+    let d = if kind == Kind::Bridge {
+        cfg.defect
+    } else {
+        Defect::None
+    };
     let mut img = Img::new((rect.2 * s) as usize, (rect.3 * s) as usize, [0, 255, 0]);
     let (vx, vy, vw, vh) = (
         (frame.0 - rect.0) * s,
@@ -264,14 +288,26 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
     let hd = HEADER * s;
     let r = RADIUS as f64 * sf;
     let vis = (vx as f64, vy as f64, (vx + vw) as f64, (vy + vh) as f64);
-    // the shadow on the desktop
-    let (gap, sr, gain, top_drop) = match d {
-        Defect::ShadowGap => (6.0 * sf, r, 1.0, 0.0),
-        Defect::BoxShadow => (0.0, 0.0, 1.0, 0.0),
-        Defect::SoftShadow => (0.0, r, 0.5, 0.0),
-        Defect::LowTopShadow => (0.0, r, 1.0, 6.0 * sf),
-        _ => (0.0, r, 1.0, 0.0),
+    // the shadow on the desktop: its shape follows the window's (v_sqbottom): rounded top, square bottom for the
+    // X11-frame kinds, round on all four for the native; BoxShadow squares the whole box (the bridge once drew it
+    // from the surface box), RoundBottom rounds the bottom, SquareTop squares the top
+    let (gap, gain, top_drop) = match d {
+        Defect::ShadowGap => (6.0 * sf, 1.0, 0.0),
+        Defect::BoxShadow => (0.0, 1.0, 0.0),
+        Defect::SoftShadow => (0.0, 0.5, 0.0),
+        Defect::LowTopShadow => (0.0, 1.0, 6.0 * sf),
+        _ => (0.0, 1.0, 0.0),
     };
+    let (mut sr_t, mut sr_b) = if native { (r, r) } else { (r, 0.0) };
+    match d {
+        Defect::BoxShadow => {
+            sr_t = 0.0;
+            sr_b = 0.0;
+        }
+        Defect::SquareTop => sr_t = 0.0,
+        Defect::RoundBottom => sr_b = r,
+        _ => {}
+    }
     let shape = (
         vis.0 - gap,
         vis.1 - gap + top_drop,
@@ -286,7 +322,7 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
     };
     for y in 0..img.h as i64 {
         for x in 0..img.w as i64 {
-            let dl = sdf(x, y, shape, sr, sr) / sf;
+            let dl = sdf(x, y, shape, sr_t, sr_b) / sf;
             let a = if dl > clip {
                 0.0
             } else {
@@ -297,11 +333,14 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
             }
         }
     }
-    // the window
-    let rb = match d {
-        Defect::SquareCorner => 0.0,
-        _ => r,
+    // the window: the bottom corners are square for the X11-frame kinds (RoundBottom, the 0.3.0 bridge, rounds them
+    // with the shadow; the native has always had them round), the top ones rounded (SquareTop squares them)
+    let rb = if native || d == Defect::RoundBottom {
+        r
+    } else {
+        0.0
     };
+    let rt = if d == Defect::SquareTop { 0.0 } else { r };
     let hc = header_colour(cfg.dark);
     let ink = if d == Defect::BackdropHeader {
         mix(hc, ink_colour(cfg.dark), 0.5)
@@ -336,8 +375,25 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
                 if d == Defect::TransparentHeader {
                     continue;
                 }
-                let dd = sdf(x, y, head_rect, r, 0.0);
-                let cov = (0.5 - dd).clamp(0.0, 1.0);
+                let dd = sdf(x, y, head_rect, rt, 0.0);
+                let mut cov = (0.5 - dd).clamp(0.0, 1.0);
+                if d == Defect::HardCorner {
+                    // a binary cut of the top arc: no antialiasing row
+                    cov = if dd < 0.0 { 1.0 } else { 0.0 };
+                }
+                if d == Defect::PinkCorner && dd < 2.0 {
+                    // premultiplied alpha scaled, RGB kept: the compositor adds the header's colour to the desktop,
+                    // so the ramp and the px up to 2 beyond the arc keep a colour of their own
+                    let a = cov;
+                    img.set(
+                        x,
+                        y,
+                        [0, 1, 2].map(|i| {
+                            (hc[i] as f64 + bg[i] as f64 * (1.0 - a)).min(255.0).round() as u8
+                        }),
+                    );
+                    continue;
+                }
                 if cov <= 0.0 {
                     continue;
                 }
@@ -350,11 +406,8 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
                 continue;
             }
             // the content: the client's px where it is drawn, the desktop where it is not
-            let dd = sdf(x, y, vis, r, rb);
-            let mut cov = (0.5 - dd).clamp(0.0, 1.0);
-            if d == Defect::HardCorner {
-                cov = if dd < 0.0 { 1.0 } else { 0.0 };
-            }
+            let dd = sdf(x, y, vis, rt, rb);
+            let cov = (0.5 - dd).clamp(0.0, 1.0);
             let (cx, cy) = (x - vx - ox, y - vy - hd - oy);
             let inside_surface = x >= vx - 6 * s && x < vx + vw + 6 * s && y < vy + vh + 6 * s;
             if d == Defect::OriginOffset {
@@ -373,17 +426,6 @@ fn framed(cfg: &Cfg, rect: (i64, i64, i64, i64), frame: (i64, i64, i64, i64), na
             } else {
                 client.get(cx, cy)
             };
-            if d == Defect::PinkCorner && cov < 1.0 {
-                // premultiplied alpha scaled, RGB kept: the compositor adds the client's colour to the desktop
-                let a = cov;
-                img.set(
-                    x,
-                    y,
-                    [0, 1, 2]
-                        .map(|i| (c[i] as f64 + bg[i] as f64 * (1.0 - a)).min(255.0).round() as u8),
-                );
-                continue;
-            }
             if cov > 0.0 {
                 img.set(x, y, mix(bg, c, cov));
             }
@@ -428,7 +470,8 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
     let s = cfg.s;
     let d = cfg.defect;
     fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
-    // R's frame is a GNOME session's (libadwaita): the bridge's own drawing in a clean cell
+    // R's frame is a GNOME session's X11 frame (the same client on GNOME's own Xwayland): rounded top, square
+    // bottom - the bridge's own drawing in a clean cell; the native libadwaita window keeps its four round corners
     let title_px = HEADER * s;
     let fb = (BX, Y0, W, H + HEADER);
     let fnat = (NX, Y0, W, H + HEADER);
@@ -437,13 +480,22 @@ pub fn write_cell(cfg: &Cfg, dir: &str) -> Result<(), String> {
     let fmax = (0, PANEL, mw, mh);
     let (rb, rn, rr) = (shot_rect(fb), shot_rect(fnat), shot_rect(fr));
     let rmax = (0, PANEL, mw, 80);
-    save_png(&framed(cfg, rb, fb, false), &format!("{dir}/bri.png"))?;
+    save_png(
+        &framed(cfg, rb, fb, Kind::Bridge),
+        &format!("{dir}/bri.png"),
+    )?;
     let mut shots = format!("bri=bri.png@{},{},{},{}", rb.0, rb.1, rb.2, rb.3);
     if d != Defect::NoNative {
-        save_png(&framed(cfg, rn, fnat, true), &format!("{dir}/nat.png"))?;
+        save_png(
+            &framed(cfg, rn, fnat, Kind::Native),
+            &format!("{dir}/nat.png"),
+        )?;
         let _ = write!(shots, ";nat=nat.png@{},{},{},{}", rn.0, rn.1, rn.2, rn.3);
     }
-    save_png(&framed(cfg, rr, fr, true), &format!("{dir}/ref.png"))?;
+    save_png(
+        &framed(cfg, rr, fr, Kind::RFrame),
+        &format!("{dir}/ref.png"),
+    )?;
     let _ = write!(shots, ";ref=ref.png@{},{},{},{}", rr.0, rr.1, rr.2, rr.3);
     // the maximised window at frame 10 (after the clicks), its top 80 logical px: the header, the client below it
     // (the frame less the header); HeaderOverMax draws the header over the client's own top rows, NoHeaderMax the

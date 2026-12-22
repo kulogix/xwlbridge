@@ -103,7 +103,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   bridge CPU/frame on RENDER at most half the CPU path's, at most one reply per frame and at least 95 % of the CPU
   path's frame rate. With `MUTTER_DEBUG_PAINT=opaque-region` on the shell it classifies a #808080 framed depth-24
   window's centre, bottom corner square and margin against an untinted shot (the probe extension turns the tint
-  off and on): the centre opaque, the corner and the margin blended; R's are printed. A missing window, shot or
+  off and on): the centre and the corner opaque, as R's, the margin blended; R's are printed. A missing window, shot or
   comparison fails; a real skip (no PIL, no R, the variable unset) says `skipped:`. Needs gnome-shell, the engine,
   python3-xlib, python3-dbus and PIL.
 - `run_max_toggle.sh BRIDGE [xvnc|xvfb|xwayland]`: a size the desktop asks for right after another one. For gaps of
@@ -185,8 +185,8 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   a headless gnome-shell on a #00ff00 wallpaper, with a settings portal and a keyboard as on a GNOME desktop, showing
   the same measuring X client (`uxpattern.py`: corner squares, two-pixel edge signatures, a 3 x 3 target grid, a
   frame number) through the bridge (`-engine xvnc`), as the content of a native libadwaita window (`uxnative.py`,
-  the reference for the corners and the shadow) and on GNOME's own Xwayland, framed by its own X11 frames client (R:
-  the reference for the header and for input). `uxan` (`ux_pixels/analysis`: a Rust crate with no dependencies but a
+  the reference for the shadow's sides) and on GNOME's own Xwayland, framed by its own X11 frames client (R: the
+  reference for the corners, the shadow around them, the header and for input). `uxan` (`ux_pixels/analysis`: a Rust crate with no dependencies but a
   vendored C PNG codec) then checks each cell against those references, 31 numbers with a threshold each: corners
   (radius, no client colour beyond the arc, crop MAE, antialiasing), the content origin (the client's pixels exactly
   at the frame's origin + H x S, H the header's height from the bridge's log, the frame number shown, no see-through
@@ -198,7 +198,7 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   warning, no protocol error, every committed buffer its viewport destination x S, every window geometry within its
   surface). Results: `OUT/cell-*/checks.txt`, `checks.jsonl` and `verdict.txt`, a line per cell in
   `OUT/summary.txt`; a check that cannot be measured fails. `uxan selftest DIR` runs the same checks on crafted
-  cells (26 defects, each of which must fail its class, and the clean cells, which must pass all; each of the 31
+  cells (28 defects, each of which must fail its class, and the clean cells, which must pass all; each of the 31
   metrics must fail on some defect), and `UXAN_MUTATE=CLASS` turns a class off to show what it alone catches. Run it
   in a container with gnome-shell, Xvnc, python3-xlib, python3-dbus, PyGObject with GTK 4 and libadwaita, libei and
   cargo (or `UXAN=` a built uxan), e.g. `docker run --rm --network none -v "$PWD":/src:ro -v
