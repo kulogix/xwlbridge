@@ -79,6 +79,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 if w == 0 {
                     return; // the cursor surface
                 }
+                // the desktop's grab held the pointer away during its resize
+                // drag, as the keyboard: the end of a drag whose window does
+                // not get the keyboard back (it never takes the focus, or
+                // another client's window has it)
+                state.resize_grab_over();
                 let target = surface
                     .data::<Target>()
                     .copied()

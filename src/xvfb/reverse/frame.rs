@@ -1967,7 +1967,8 @@ impl State {
         let aspect = if vertically_maximised || s.tiles & sides != 0 {
             None
         } else {
-            super::constrain_aspect(&hints, (target.0 * sc - 2 * border).max(1), want, sc)
+            let want = ((target.0 * sc - 2 * border).max(1), want);
+            super::constrain_aspect(&hints, want, want, sc, super::Dragged::Corner)
         };
         let (inner_w, inner) = match aspect {
             Some((aw, ah)) => (Some(aw), ah),

@@ -12243,6 +12243,7 @@ pub(super) mod tests {
             states,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         bed.state.configure_states(w, states, false, &bed.qh);
@@ -12321,6 +12322,7 @@ pub(super) mod tests {
             states: resizing,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         assert_eq!(
@@ -12339,6 +12341,7 @@ pub(super) mod tests {
             states: ended,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         assert_eq!(bed.state.windows[&w].x_size(), (224, 348));
@@ -12351,6 +12354,7 @@ pub(super) mod tests {
             states: ended,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         assert_eq!(bed.state.windows[&w].x_size(), (333, 201));
@@ -13994,6 +13998,7 @@ pub(super) mod tests {
             states,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         bed.state.configure_states(w, states, false, &bed.qh);
@@ -14346,6 +14351,434 @@ pub(super) mod tests {
         let (_, width, height) = x_geometry(&bed, tiled);
         assert_eq!((width, height), (640, 688 - 45), "tiled: X at 24 pt");
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// `WM_NORMAL_HINTS` with 16/9 as GTK 3 writes it (Gdk's ASPECT hint): 65536/36864, both limits.
+    #[cfg(feature = "gnome")]
+    fn gtk3_16_9() -> [u32; 18] {
+        let mut gtk3 = hints18(None, None, None);
+        gtk3[0] |= 1 << 7;
+        (gtk3[11], gtk3[12], gtk3[13], gtk3[14]) = (65536, 36864, 65536, 36864);
+        gtk3
+    }
+
+    /// mutter's release of a resize drag of `w`, in one dispatch: the drag's last step if `step` gives one, then
+    /// the release's own configure, still `resizing` (`meta_window_drag_end` sends it through `grab_op_ended`
+    /// while the drag is the current one), and then the keyboard back from the grab (`clutter_grab_dismiss`). The
+    /// release's configure has the drag's size (`surface_state_changed`): `size`, which is the size the window
+    /// committed (the side that is not dragged is the window's own, `calculate_window_size`), or the last step's
+    /// again where that one is not answered yet. The configures are worked at the dispatch's end, after the enter.
+    #[cfg(feature = "gnome")]
+    fn mutter_release(
+        bed: &mut Bed,
+        w: Window,
+        step: Option<(i32, i32)>,
+        size: (i32, i32),
+        serial: u32,
+    ) {
+        let toplevel = toplevel_of(bed, w);
+        let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+        for size in step.into_iter().chain([size]) {
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, size.0, size.1, &[3]);
+        }
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_keyboard(
+            bed,
+            wayland_client::protocol::wl_keyboard::Event::Enter {
+                serial,
+                surface,
+                keys: Vec::new(),
+            },
+        );
+        bed.settle();
+    }
+
+    /// The side of `w` a resize of the bridge's asking drags now (`Shown::dragged`).
+    #[cfg(feature = "gnome")]
+    fn dragged_side(bed: &Bed, w: Window) -> super::super::Dragged {
+        bed.state.windows[&w].dragged.side
+    }
+
+    /// The X size of `w` and the window geometry of its newest content commit.
+    #[cfg(feature = "gnome")]
+    fn x_and_committed(bed: &Bed, w: Window) -> ((i32, i32), (i32, i32)) {
+        let (_, width, height) = x_geometry(bed, w);
+        (
+            (i32::from(width), i32::from(height)),
+            committed_size(bed, w),
+        )
+    }
+
+    /// v_aspectsnap: a window with a ratio in numbers above 16384, as GTK 3 writes 16/9 (65536/36864), keeps it while the
+    /// user resizes it. The numbers were capped like sizes, so the ratio was 1/1 and the window went square. The sizes
+    /// are GNOME's own Xwayland's (measured, S = 1), from a press on the frame to the end of the drag: which side is
+    /// dragged comes from that press, and ends with mutter's release (its last configure still says `resizing`; the
+    /// keyboard comes back).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_user_resize_keeps_an_aspect_ratio_written_as_gtk_3_writes_it() {
+        use super::super::Dragged;
+        use crate::xvfb::decor::{Edge, Hit};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let gtk3 = gtk3_16_9();
+        // the edge, a point of its zone, the content size the drag asks for, and R's
+        for (edge, p, asks, r) in [
+            (Edge::SouthEast, (403.0, 228.0), (460, 235), (449, 253)),
+            (Edge::East, (403.0, 112.0), (483, 225), (483, 271)),
+            (Edge::South, (200.0, 228.0), (400, 282), (502, 282)),
+        ] {
+            let w = shown_framed_sized(&mut bed, (400, 225), Some(gtk3));
+            let header = bed.state.windows[&w].frame.header;
+            let want = (r, (r.0, r.1 + header));
+            keyboard_enter(&mut bed, 4, w, &[]);
+            assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(edge));
+            assert!(bed.state.header_press(w, 1, 5, p));
+            keyboard_leave(&mut bed, w, 6);
+            drag_configure(&mut bed, w, (asks.0, asks.1 + header));
+            bed.damaged(w);
+            bed.settle();
+            assert_eq!(
+                x_and_committed(&bed, w),
+                want,
+                "{edge:?}: X and the desktop's frame"
+            );
+            // the release: the drag's size once more, still `resizing`, and the keyboard back. A corner's is
+            // the pointer's, a side's has the window's own other dimension
+            let release = if edge == Edge::SouthEast {
+                (asks.0, asks.1 + header)
+            } else {
+                want.1
+            };
+            mutter_release(&mut bed, w, None, release, 7);
+            assert_eq!(
+                x_and_committed(&bed, w),
+                want,
+                "{edge:?}: after the release"
+            );
+            let side = dragged_side(&bed, w);
+            assert_eq!(side, Dragged::Corner, "{edge:?}: the drag is over");
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_aspectsnap round 2: the dragged side ends with its drag. mutter 50.1 sends no configure without `resizing`
+    /// at a release, so the side stayed, and the window's next resize that the bridge did not start (Super and the
+    /// middle button, Alt+F8) was snapped by it: after a drag, or only a click, on the left or right edge a resize
+    /// from the bottom moved nothing (400x225 for 400x168), and after one on the top or bottom edge a resize from
+    /// the right moved nothing. The end is the keyboard coming back from mutter's grab; the release's own last
+    /// step, in the same dispatch as that enter, is still the side's. Mutations: `resize_grab_over` not called at
+    /// the keyboard enter (the next resize moves nothing); `configure_size` reads the side from the window instead
+    /// of from the configure (the release's last step is a corner's).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_dragged_side_ends_at_mutters_release_and_the_next_resize_is_a_corners() {
+        use super::super::{Dragged, snap_resize};
+        use crate::xvfb::decor::{Edge, Hit};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let gtk3 = gtk3_16_9();
+        // the edge, a point of its zone, the drag's two steps and R's size after them (None: only a click), then
+        // the resize the bridge did not start, and what a corner's rule makes of it where the window is 400x225
+        type Step = ((i32, i32), (i32, i32));
+        // (a side's step has the window's own other dimension: 440x247 and 462x260 after the first)
+        let east: Step = ((440, 225), (483, 247));
+        let south: Step = ((400, 260), (462, 282));
+        for (edge, p, drag, next, meant) in [
+            (
+                Edge::East,
+                (403.0, 112.0),
+                Some((east, (483, 271))),
+                (400, 168),
+                None,
+            ),
+            (
+                Edge::East,
+                (403.0, 112.0),
+                None,
+                (400, 168),
+                Some((375, 211)),
+            ),
+            (
+                Edge::West,
+                (-3.0, 112.0),
+                None,
+                (400, 282),
+                Some((424, 238)),
+            ),
+            (
+                Edge::South,
+                (200.0, 228.0),
+                Some((south, (502, 282))),
+                (317, 225),
+                None,
+            ),
+            (
+                Edge::South,
+                (200.0, 228.0),
+                None,
+                (317, 225),
+                Some((336, 189)),
+            ),
+            (
+                Edge::North,
+                (200.0, -3.0),
+                None,
+                (340, 255),
+                Some((367, 206)),
+            ),
+        ] {
+            let name = format!("{edge:?}, drag {drag:?}");
+            let w = shown_framed_sized(&mut bed, (400, 225), Some(gtk3));
+            let header = bed.state.windows[&w].frame.header;
+            // (the top edge is above the header)
+            let p = if edge == Edge::North {
+                (p.0, p.1 - f64::from(header))
+            } else {
+                p
+            };
+            let framed = |(width, height): (i32, i32)| (width, height + header);
+            keyboard_enter(&mut bed, 4, w, &[]);
+            assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(edge), "{name}");
+            assert!(bed.state.header_press(w, 1, 5, p));
+            keyboard_leave(&mut bed, w, 6);
+            let now = match drag {
+                Some(((first, last), r)) => {
+                    drag_configure(&mut bed, w, framed(first));
+                    bed.damaged(w);
+                    bed.settle();
+                    // the last step comes with the release
+                    mutter_release(&mut bed, w, Some(framed(last)), framed(last), 7);
+                    bed.damaged(w);
+                    bed.settle();
+                    assert_eq!(x_and_committed(&bed, w), (r, framed(r)), "{name}: R's size");
+                    r
+                }
+                None => {
+                    // the grab's first configure and the release's: the size the window has
+                    drag_configure(&mut bed, w, framed((400, 225)));
+                    mutter_release(&mut bed, w, None, framed((400, 225)), 7);
+                    assert_eq!(x_and_committed(&bed, w).0, (400, 225), "{name}: a click");
+                    (400, 225)
+                }
+            };
+            // Super and the middle button, or Alt+F8: mutter's own grab, no press for the bridge
+            keyboard_leave(&mut bed, w, 8);
+            drag_configure(&mut bed, w, framed(next));
+            bed.damaged(w);
+            bed.settle();
+            let corner = snap_resize(&gtk3, next, now, 1, Dragged::Corner);
+            if let Some(meant) = meant {
+                assert_eq!(corner, meant, "{name}: mutter's corner rule");
+            }
+            assert_ne!(corner, now, "{name}: the resize moves the window");
+            let got = x_and_committed(&bed, w);
+            assert_eq!(got, (corner, framed(corner)), "{name}: a corner's");
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_aspectsnap round 2: an enter ends a drag only once the drag has begun (a `resizing` configure since the
+    /// press). The press on the edge of a window without the focus focuses it (`meta_window_drag_begin`'s
+    /// `meta_window_focus`, before the grab), so its own enter comes between the press and the drag. Mutation:
+    /// `DraggedSide::grab_over` ends a drag that has not begun (483x225 from the right edge is then a corner's).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_enter_of_the_press_itself_does_not_end_the_dragged_side() {
+        use crate::xvfb::decor::{Edge, Hit};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed_sized(&mut bed, (400, 225), Some(gtk3_16_9()));
+        let header = bed.state.windows[&w].frame.header;
+        let p = (403.0, 112.0);
+        assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(Edge::East));
+        assert!(bed.state.header_press(w, 1, 5, p));
+        // the focus the press gives, pointer and keyboard, then the grab takes them
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_pointer(
+            &mut bed,
+            wayland_client::protocol::wl_pointer::Event::Enter {
+                serial: 6,
+                surface,
+                surface_x: 300.0,
+                surface_y: 112.0,
+            },
+        );
+        keyboard_enter(&mut bed, 6, w, &[]);
+        keyboard_leave(&mut bed, w, 7);
+        drag_configure(&mut bed, w, (483, 225 + header));
+        bed.damaged(w);
+        bed.settle();
+        let want = ((483, 271), (483, 271 + header));
+        assert_eq!(x_and_committed(&bed, w), want, "the right edge's");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_aspectsnap round 2: the pointer coming back ends the drag as the keyboard does: mutter's grab holds both
+    /// away. That is the end for a window that does not get the keyboard back: one that never takes the focus, or
+    /// one dragged while another client's window has the focus. Mutation: `resize_grab_over` not called at the
+    /// pointer's enter.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_dragged_side_ends_when_only_the_pointer_comes_back() {
+        use super::super::{Dragged, snap_resize};
+        use crate::xvfb::decor::{Edge, Hit};
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let gtk3 = gtk3_16_9();
+        let w = shown_framed_sized(&mut bed, (400, 225), Some(gtk3));
+        let header = bed.state.windows[&w].frame.header;
+        let p = (403.0, 112.0);
+        assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(Edge::East));
+        assert!(bed.state.header_press(w, 1, 5, p));
+        drag_configure(&mut bed, w, (400, 225 + header));
+        // the release: mutter's last configure, and the pointer is on the window again
+        configure_states(&mut bed, w, (400, 225 + header), &[3]);
+        let side = dragged_side(&bed, w);
+        assert_eq!(
+            side,
+            Dragged::Width,
+            "mutter's release ends it with no configure"
+        );
+        let surface = bed.state.windows[&w].surface.clone();
+        feed_pointer(
+            &mut bed,
+            wayland_client::protocol::wl_pointer::Event::Enter {
+                serial: 8,
+                surface,
+                surface_x: 200.0,
+                surface_y: 200.0,
+            },
+        );
+        bed.settle();
+        drag_configure(&mut bed, w, (400, 168 + header));
+        bed.damaged(w);
+        bed.settle();
+        let corner = snap_resize(&gtk3, (400, 168), (400, 225), 1, Dragged::Corner);
+        assert_eq!(corner, (375, 211));
+        let want = (corner, (corner.0, corner.1 + header));
+        assert_eq!(x_and_committed(&bed, w), want, "a corner's");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// A framed 400x225 window with GTK 3's 16/9 and an extended sync counter, shown: (window, the paced counter).
+    #[cfg(feature = "gnome")]
+    fn shown_framed_sync_16_9(bed: &mut Bed) -> (Window, u32) {
+        let (w, c) = unmapped_sync_window(bed, false, true, 0);
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().width(400).height(225))
+            .unwrap();
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &gtk3_16_9(),
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        redirect(bed, w);
+        bed.settle();
+        bed.painted(w);
+        bed.damaged(w);
+        bed.settle();
+        assert!(bed.state.windows[&w].chrome.as_ref().unwrap().shown);
+        client_events(bed, w);
+        (w, c)
+    }
+
+    /// v_aspectsnap round 2: a drag step held for a sync request keeps the side it arrived under, whatever ends the
+    /// drag while it waits: mutter's release (its configure and the keyboard's enter in one dispatch), or the focus
+    /// lost (a configure without `resizing`). It goes at the answered frame with the side's size (483x271 for the
+    /// right edge by 83, 502x282 for the bottom edge by 57), not a corner's. Mutation: `configure_size` reads the
+    /// side from the window instead of from the configure.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_drag_step_held_at_the_end_of_its_drag_keeps_its_side() {
+        use super::super::Dragged;
+        use crate::xvfb::decor::{Edge, Hit};
+        #[derive(Clone, Copy, Debug)]
+        enum End {
+            Release,
+            FocusLost,
+        }
+        type Size = (i32, i32);
+        let east: (Edge, (f64, f64), Size, Size, Size, Size) = (
+            Edge::East,
+            (403.0, 112.0),
+            (440, 225),
+            (440, 247),
+            (483, 225),
+            (483, 271),
+        );
+        let south = (
+            Edge::South,
+            (200.0, 228.0),
+            (400, 260),
+            (462, 260),
+            (400, 282),
+            (502, 282),
+        );
+        for (end, (edge, p, first, first_r, last, r)) in [
+            (End::Release, east),
+            (End::Release, south),
+            (End::FocusLost, east),
+            (End::FocusLost, south),
+        ] {
+            let name = format!("{edge:?}, {end:?}");
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, 1);
+            use_fake_clock(&mut bed);
+            let (w, c) = shown_framed_sync_16_9(&mut bed);
+            let header = bed.state.windows[&w].frame.header;
+            let framed = |(width, height): Size| (width, height + header);
+            let x_size = |bed: &Bed| {
+                let (_, width, height) = x_geometry(bed, w);
+                (i32::from(width), i32::from(height))
+            };
+            bed.mutter.books().hold_frames = true;
+            keyboard_enter(&mut bed, 4, w, &[]);
+            assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(edge), "{name}");
+            assert!(bed.state.header_press(w, 1, 5, p));
+            keyboard_leave(&mut bed, w, 6);
+            drag_configure(&mut bed, w, framed(first));
+            assert_eq!(requests(&bed, &client_events(&bed, w)).len(), 1, "{name}");
+            assert_eq!(x_size(&bed), first_r, "{name}: the first step");
+            // the last step waits for the first one's answer
+            drag_configure(&mut bed, w, framed(last));
+            assert!(bed.state.windows[&w].deferred_resize.is_some(), "{name}");
+            match end {
+                End::Release => mutter_release(&mut bed, w, None, framed(last), 7),
+                End::FocusLost => {
+                    configure_states(&mut bed, w, framed(last), &[]);
+                }
+            }
+            let over = dragged_side(&bed, w);
+            let s = &bed.state.windows[&w];
+            assert!(s.deferred_resize.is_some(), "{name}: the step still waits");
+            assert_eq!(x_size(&bed), first_r, "{name}: X waits too");
+            // the answer, its frame's commit and that commit's callback: the held step goes
+            set_counter(&bed, c, 240);
+            bed.settle();
+            assert!(bed.mutter.release_frames() > 0, "{name}");
+            bed.settle();
+            assert_eq!(x_size(&bed), r, "{name}: the held step is its side's");
+            assert_eq!(over, Dragged::Corner, "{name}: the drag was over");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new(), "{name}");
+        }
     }
 
     /// v_ssdheader round 2, R3: a maximised window keeps its header, so its
@@ -15449,6 +15882,7 @@ pub(super) mod tests {
             states: TopStates::default(),
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         bed.settle();
@@ -15480,6 +15914,7 @@ pub(super) mod tests {
             states: TopStates::default(),
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         bed.settle();
@@ -15804,6 +16239,7 @@ pub(super) mod tests {
             states,
             before: false,
             asks: true,
+            dragged: super::super::Dragged::Corner,
         };
         bed.state.configure_size(&c, true);
         bed.settle();
@@ -18754,6 +19190,7 @@ pub(super) mod tests {
                 states,
                 before: false,
                 asks: true,
+                dragged: super::super::Dragged::Corner,
             };
             bed.state.configure_size(&c, true);
             bed.state.configure_states(w, states, false, &bed.qh);

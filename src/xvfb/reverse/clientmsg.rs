@@ -409,7 +409,7 @@ impl State {
                 );
                 return;
             }
-            t.resize(seat, self.press_serial, edge);
+            self.start_resize(e.window, self.press_serial, edge);
             crate::log!(
                 "-showwindows: {:#x} asks for a resize ({edge:?}): the desktop resizes its window",
                 e.window

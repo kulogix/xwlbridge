@@ -1235,53 +1235,97 @@ fn hint(v: &[u32], i: usize) -> i32 {
         .map_or(0, |n| n.min(u32::from(MAX_SIDE)) as i32)
 }
 
-/// The X size `(w, h)` of a toplevel the user is resizing, snapped down to
-/// `WM_NORMAL_HINTS` (32-bit values) as mutter constrains an X11 resize
-/// (`constraints.c`, `constrain_aspect_ratio` and
-/// `constrain_size_increments`): first into the aspect ratio's range by
-/// shrinking the dimension that leaves it, then down to
-/// `base + n * increment`. xdg-shell allows a client to use a smaller size
-/// than the configured one while the toplevel is in the `resizing` state, so
-/// the X client gets whole terminal cells or a video's aspect instead of an
-/// arbitrary size. Base 1 if the hints give none.
-fn snap_resize(v: &[u32], w: i32, h: i32) -> (i32, i32) {
-    let flags = v.first().copied().unwrap_or(0);
-    let (mut w, mut h) = (w.max(1), h.max(1));
-    if flags & P_ASPECT != 0 && v.len() >= 15 {
-        let (min_num, min_den) = (hint(v, 11), hint(v, 12));
-        let (max_num, max_den) = (hint(v, 13), hint(v, 14));
-        if min_num > 0 && min_den > 0 && max_num > 0 && max_den > 0 {
-            // w / h < min and > max, compared as integers
-            if i64::from(w) * i64::from(min_den) < i64::from(min_num) * i64::from(h) {
-                h = (i64::from(w) * i64::from(min_den) / i64::from(min_num)) as i32;
-            } else if i64::from(w) * i64::from(max_den) > i64::from(max_num) * i64::from(h) {
-                w = (i64::from(h) * i64::from(max_num) / i64::from(max_den)) as i32;
-            }
+/// Which dimensions of a window the user's resize drags: mutter's resize
+/// gravity, as far as an aspect ratio goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Dragged {
+    /// A corner; also no drag at all, and one the bridge did not start and
+    /// so knows no edge of (Super and a button, the keyboard).
+    #[default]
+    Corner,
+    /// The left or the right edge: the height follows the width.
+    Width,
+    /// The top or the bottom edge: the width follows the height.
+    Height,
+}
+
+impl Dragged {
+    fn by(edge: xdg_toplevel::ResizeEdge) -> Dragged {
+        use xdg_toplevel::ResizeEdge;
+        match edge {
+            ResizeEdge::Left | ResizeEdge::Right => Dragged::Width,
+            ResizeEdge::Top | ResizeEdge::Bottom => Dragged::Height,
+            _ => Dragged::Corner,
         }
     }
-    if flags & P_RESIZE_INC != 0 && v.len() >= 11 {
-        // without PBaseSize, ICCCM's base is PMinSize's (or 0)
-        let (base_w, base_h) = if flags & P_BASE_SIZE != 0 && v.len() >= 17 {
-            (hint(v, 15), hint(v, 16))
-        } else if flags & P_MIN_SIZE != 0 && v.len() >= 7 {
-            (hint(v, 5), hint(v, 6))
-        } else {
-            (0, 0)
-        };
-        let (inc_w, inc_h) = (hint(v, 9), hint(v, 10));
-        let step = |n: i32, base: i32, inc: i32| {
-            if inc > 0 && n >= base {
-                base + (n - base) / inc * inc
-            } else if inc > 0 {
-                base
-            } else {
-                n
-            }
-        };
-        w = step(w, base_w, inc_w);
-        h = step(h, base_h, inc_h);
+}
+
+/// The side of the resize the bridge asked the desktop for, from the press
+/// that asks (`start_resize`) to the end of the desktop's drag.
+///
+/// mutter ends no drag with a configure: the one it sends at the release
+/// still says `resizing` (`meta_window_drag_end` calls `grab_op_ended` while
+/// the drag is still the current one). What does end is its grab, which holds
+/// the keyboard and the pointer away from every client: the `wl_keyboard`
+/// enter or `wl_pointer` enter after the release's configures is the end of
+/// the drag. Without it the side would stay for the window's next resize, one
+/// the bridge did not start (Super and a button, the keyboard), which has no
+/// side the bridge knows and is a corner's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct DraggedSide {
+    side: Dragged,
+    /// The desktop's drag has begun: a `resizing` configure came since the
+    /// press. Only then is an enter the end of its grab: the press on a
+    /// window without the focus brings an enter of its own, before the grab.
+    begun: bool,
+}
+
+impl DraggedSide {
+    /// The press that asks the desktop for a resize from `edge`.
+    fn asked(edge: xdg_toplevel::ResizeEdge) -> DraggedSide {
+        DraggedSide {
+            side: Dragged::by(edge),
+            begun: false,
+        }
     }
-    (w.max(1), h.max(1))
+
+    /// A configure arrives: the side it is worked with (`Configured::dragged`).
+    fn configure(&mut self, resizing: bool) -> Dragged {
+        self.begun |= resizing && self.side != Dragged::Corner;
+        self.side
+    }
+
+    /// The desktop's grab is over (it gave the keyboard or the pointer
+    /// back). Whether a side ended with it.
+    fn grab_over(&mut self) -> bool {
+        let ended = self.begun;
+        if ended {
+            *self = DraggedSide::default();
+        }
+        ended
+    }
+}
+
+/// The X size (X pixels) of a toplevel of size `now` whose user resizes it to
+/// `want`: `WM_NORMAL_HINTS` (32-bit values) as mutter constrains an X11
+/// window's resize (measured on GNOME 50.1's own Xwayland). With an aspect
+/// ratio that is `constrain_aspect`; without one each dimension gets its
+/// increments and its limits. `sc`: X pixels to a logical one.
+///
+/// Under a ratio one dimension can come out larger than the configure's, where
+/// xdg-shell calls the size of a `resizing` configure a maximum. mutter takes
+/// the size that is committed and keeps the side that is not dragged where it
+/// is (`meta_window_wayland_finish_move_resize`). Keeping to the maximum, the
+/// bridge left a window whose one side was pulled outwards as it was.
+fn snap_resize(
+    v: &[u32],
+    want: (i32, i32),
+    now: (i32, i32),
+    sc: i32,
+    dragged: Dragged,
+) -> (i32, i32) {
+    let want = (want.0.max(1), want.1.max(1));
+    constrain_aspect(v, want, now, sc, dragged).unwrap_or_else(|| constrain_size(v, want))
 }
 
 /// The X content height (border excluded, X pixels) a window whose title
@@ -1363,17 +1407,27 @@ fn constrain_width(v: &[u32], w: i32) -> i32 {
     w.clamp(min_w, max_w).max(1)
 }
 
-/// The content size (`w`, `h` in X pixels) a free window of a title bar
-/// height change gets under its `WM_NORMAL_HINTS` aspect ratio, as mutter
-/// re-runs its constraints over it (`constrain_size_increments`,
-/// `constrain_size_limits` and `constrain_aspect_ratio`, constraints.c:
-/// 1494-1762, at a `meta_window_idle_move_resize` from the unconstrained
-/// rect): both axes get the increments and the limits first, the aspect
-/// ratio is checked on the size they leave and, when it does not hold,
-/// BOTH dimensions move to the point of the sizes it does allow that is
-/// closest to the wanted one (`meta_rectangle_find_linepoint_closest_to_point`
-/// of the non-side-gravity branch, constraints.c:1712-1743; a reheader is no
-/// drag, so the gravity is never a side one and the fudge is 1). The move
+/// The size `(w, h)` of a free window under its increments and its limits
+/// (`constrain_width`, `constrain_height`).
+fn constrain_size(v: &[u32], (w, h): (i32, i32)) -> (i32, i32) {
+    (constrain_width(v, w), constrain_height(v, h, false))
+}
+
+/// The content size (X pixels) a free window of size `now` gets for `want`
+/// under its `WM_NORMAL_HINTS` aspect ratio, at a title bar height change or
+/// in a user's resize, as mutter runs its constraints over it
+/// (`constrain_size_increments`, `constrain_size_limits` and
+/// `constrain_aspect_ratio`, constraints.c:1494-1762; a new title bar's
+/// `meta_window_idle_move_resize` starts from the unconstrained rect): both
+/// axes get the increments and the limits first, and the aspect ratio is
+/// checked on the size they leave. When it does not hold, BOTH dimensions
+/// move to the point of the sizes it does allow that is closest to the wanted
+/// one (`meta_rectangle_find_linepoint_closest_to_point` of the
+/// non-side-gravity branch, constraints.c:1712-1743: a corner, or no drag),
+/// or, while one side is `dragged`, the other dimension alone follows
+/// (constraints.c:1705-1715; the check then has two pixels of fudge, not one,
+/// 1671-1689, and the change is a whole number of pixels on both sides of the
+/// window's middle, boxes.c `meta_rectangle_resize_with_gravity`). The move
 /// can leave the grid or the limits, and mutter then drops the aspect ratio
 /// (it has the lowest priority, constraints.c:1639) and snaps both axes
 /// back: the same here. `sc` is the scale: mutter's pixels are logical, so
@@ -1383,7 +1437,13 @@ fn constrain_width(v: &[u32], w: i32) -> i32 {
 /// 50.1's own Xwayland (S = 1): a 16/9 window of 400x225 under a 45 px title
 /// bar is 403x226 under a 37 px one, a 4/3..16/9 one of 400x300 is 403x302,
 /// and two 16/9 windows with a 10x10 grid are 390x220 and 400x220.
-fn constrain_aspect(v: &[u32], w: i32, h: i32, sc: i32) -> Option<(i32, i32)> {
+fn constrain_aspect(
+    v: &[u32],
+    want: (i32, i32),
+    now: (i32, i32),
+    sc: i32,
+    dragged: Dragged,
+) -> Option<(i32, i32)> {
     let flags = v.first().copied().unwrap_or(0);
     if flags & P_ASPECT == 0 || v.len() < 15 {
         return None;
@@ -1400,30 +1460,49 @@ fn constrain_aspect(v: &[u32], w: i32, h: i32, sc: i32) -> Option<(i32, i32)> {
     if minr > maxr || maxr <= 0.0 {
         return None;
     }
-    let (mut w, mut h) = (constrain_width(v, w), constrain_height(v, h, false));
+    let (mut w, mut h) = constrain_size(v, want);
     let (fw, fh, s) = (f64::from(w), f64::from(h), f64::from(sc));
-    // the fudge of a non-side gravity: one of mutter's pixels, which are
-    // logical (S X pixels)
-    if fw - fh * minr <= -minr * s || fw - fh * maxr >= maxr * s {
+    // the fudge: one of mutter's pixels, which are logical (S X pixels), two
+    // while a side is dragged
+    let fudge = if dragged == Dragged::Corner {
+        s
+    } else {
+        2.0 * s
+    };
+    if fw - fh * minr <= -minr * fudge || fw - fh * maxr >= maxr * fudge {
         let alt_w = fw.clamp(fh * minr, fh * maxr);
         let alt_h = fh.clamp(fw / maxr, fw / minr);
-        // the point of the line (alt_w, h)-(w, alt_h) nearest (w, h), in
-        // mutter's own terms and order (boxes.c:1010-1019): it is cut to
-        // int, and another form of the same formula lands a pixel off where
-        // the point is a whole number. `dx` is not 0: w is out of range
-        let (dx, dy) = (fw - alt_w, alt_h - fh);
-        let den = dx * dx + dy * dy;
-        let bw = (fh * dx * dy + fw * dx * dx + alt_h * alt_w * dy - fh * fw * dy) / den;
-        let bh = (fw * dx * dy + fh * dy * dy + fw * fh * dx - alt_w * alt_h * dx) / den;
-        // cut to a whole logical pixel, then the grid and the limits again
-        // with the ratio dropped (it has mutter's lowest priority)
-        let whole = |n: f64| (n as i32) / sc * sc;
-        (w, h) = (
-            constrain_width(v, whole(bw)),
-            constrain_height(v, whole(bh), false),
-        );
+        let (bw, bh) = match dragged {
+            Dragged::Width => (fw, alt_h),
+            Dragged::Height => (alt_w, fh),
+            Dragged::Corner => {
+                // the point of the line (alt_w, h)-(w, alt_h) nearest (w, h),
+                // in mutter's own terms and order (boxes.c:1010-1019): it is
+                // cut to int, and another form of the same formula lands a
+                // pixel off where the point is a whole number. `dx` is not 0:
+                // w is out of range
+                let (dx, dy) = (fw - alt_w, alt_h - fh);
+                let den = dx * dx + dy * dy;
+                (
+                    (fh * dx * dy + fw * dx * dx + alt_h * alt_w * dy - fh * fw * dy) / den,
+                    (fw * dx * dy + fh * dy * dy + fw * fh * dx - alt_w * alt_h * dx) / den,
+                )
+            }
+        };
+        // cut to a whole logical pixel (and to what a window can have: a ratio
+        // can ask for any length), then the grid and the limits again with
+        // the ratio dropped (it has mutter's lowest priority)
+        let whole = |n: f64| (n as i32).min(i32::from(MAX_SIDE)) / sc * sc;
+        let even = |n: i32, now: i32| n - (now / sc - n / sc) % 2 * sc;
+        let best = match dragged {
+            Dragged::Width => (whole(bw), even(whole(bh), now.1)),
+            Dragged::Height => (even(whole(bw), now.0), whole(bh)),
+            Dragged::Corner => (whole(bw), whole(bh)),
+        };
+        (w, h) = constrain_size(v, best);
     }
-    Some((w.max(1), h.max(1)))
+    let side = |n: i32| n.clamp(1, i32::from(MAX_SIDE));
+    Some((side(w), side(h)))
 }
 
 /// What an xdg_toplevel configure says about the window's state.
@@ -1467,6 +1546,11 @@ struct Configured {
     /// copy of the configure before it or an echo of a committed geometry
     /// asks for none.
     asks: bool,
+    /// The side of the window the user was dragging when it arrived
+    /// (`Shown::dragged`): an aspect ratio is kept from that side
+    /// (`snap_resize`), also when the configure is worked after the drag
+    /// has ended (the release's last step, a step held for a sync request).
+    dragged: Dragged,
 }
 
 /// xdg_toplevel configure states (`xdg_toplevel_state`, as 32-bit values).
@@ -2868,6 +2952,15 @@ struct Shown {
     /// (and for its final configure, which no longer says `resizing`) the
     /// X size is snapped to `WM_NORMAL_HINTS` (`snap_resize`).
     resizing: bool,
+    /// What the resize the bridge asked the desktop for drags, from its
+    /// press (`start_resize`) to the end of that drag: the desktop's grab
+    /// gives the keyboard or the pointer back (`resize_grab_over`), or a
+    /// configure no longer says `resizing` (`configure_states`: another
+    /// compositor's release, the focus lost). A configure is not worked
+    /// with this but with the side it arrived under (`Configured::dragged`),
+    /// as the enter that ends the drag is read before the release's own
+    /// configures of the same dispatch are worked.
+    dragged: DraggedSide,
     /// The window manager's state of the window (`_NET_WM_STATE`'s source:
     /// the bridge owns the property, as mutter does on its own Xwayland;
     /// toplevels only).
@@ -3047,6 +3140,8 @@ struct Shown {
     /// unanswered X is not resized again; the configure goes (with its own
     /// request) at the frame callback of the commit carrying the answered
     /// frame, or at the 1 s timeout (`framesync_frame_done`, `framesync_tick`).
+    /// It goes with the side it arrived under (`Configured::dragged`),
+    /// whatever ended the drag while it waited: the release, the focus lost.
     deferred_resize: Option<Configured>,
     /// The invisible first commit that places, shows and focuses this
     /// toplevel on the desktop while its sync counter freezes it before its
@@ -5988,6 +6083,41 @@ impl State {
         decor::Edge::of_sides(edge.sides() & !s.edges.constrained())
     }
 
+    /// Asks the desktop to resize shown toplevel `w` from `edge` for the press
+    /// `serial`, and keeps which dimensions the user drags (an aspect ratio
+    /// moves the other one after it: `snap_resize`). Whether it was asked.
+    fn start_resize(&mut self, w: Window, serial: u32, edge: xdg_toplevel::ResizeEdge) -> bool {
+        let (Some(seat), Some(s)) = (self.seat.as_ref(), self.windows.get_mut(&w)) else {
+            return false;
+        };
+        let Role::Toplevel(t) = &s.role else {
+            return false;
+        };
+        t.resize(seat, serial, edge);
+        s.dragged = DraggedSide::asked(edge);
+        true
+    }
+
+    /// The desktop gave the keyboard or the pointer to a shown window: no
+    /// grab of the desktop's holds them, so a resize drag that had begun is
+    /// over and its side with it (`DraggedSide`).
+    fn resize_grab_over(&mut self) {
+        for (w, s) in &mut self.windows {
+            let side = s.dragged.side;
+            if s.dragged.grab_over() {
+                // (a held step keeps the side: `Configured::dragged`)
+                let held = if s.deferred_resize.is_some() {
+                    ", a step is held"
+                } else {
+                    ""
+                };
+                crate::vlog!(
+                    "-showwindows: {w:#x} the resize drag is over ({side:?}{held}): its side ends with it"
+                );
+            }
+        }
+    }
+
     /// A press in a CSD window's shadow resize border: starts the desktop's
     /// interactive resize.  The client did not ask for this itself: GTK's CSD
     /// shadow margins are not its content, so it ignores a press there (which
@@ -5999,14 +6129,9 @@ impl State {
         let Some(edge) = self.csd_edge(w, p) else {
             return false;
         };
-        let (Some(seat), Some(s)) = (self.seat.as_ref(), self.windows.get(&w)) else {
+        if !self.start_resize(w, serial, toplevel_edge(edge)) {
             return false;
-        };
-        let Role::Toplevel(t) = &s.role else {
-            return false;
-        };
-        let t = t.clone();
-        t.resize(seat, serial, toplevel_edge(edge));
+        }
         crate::log!("-showwindows: {w:#x} CSD shadow border: resize ({edge:?}) from the press");
         // The compositor has the resize grab.  The press also goes to X, as it
         // would on a window manager's frame window: consuming it here left the
@@ -6168,12 +6293,11 @@ impl State {
                 true
             }
             decor::Hit::Edge(e) if button == 1 => {
-                if let Some(seat) = self.seat.as_ref() {
+                if self.start_resize(w, serial, resize_edge(e)) {
                     crate::log!(
                         "-showwindows: {w:#x} frame: resize {e:?} at the press (serial {serial})"
                     );
                     self.header_press_at = Some(Instant::now());
-                    t.resize(seat, serial, resize_edge(e));
                 }
                 true
             }
@@ -7184,6 +7308,7 @@ impl State {
             fullscreen: false,
             tiles: 0,
             resizing: false,
+            dragged: DraggedSide::default(),
             // what the client declared stands, and what was asked at map is
             // taken as accepted until the compositor answers (`wmstate::mapped`);
             // a pre-map HIDDEN is already Iconic (`wmstate::managed`)
@@ -8116,6 +8241,7 @@ impl State {
                 fullscreen: false,
                 tiles: 0,
                 resizing: false,
+                dragged: DraggedSide::default(),
                 wm: wmstate::WinState::default(),
                 visible: None,
                 opacity: 255,
@@ -8369,6 +8495,7 @@ impl State {
                 fullscreen: false,
                 tiles: 0,
                 resizing: false,
+                dragged: DraggedSide::default(),
                 wm: wmstate::WinState::default(),
                 visible: None,
                 opacity,
@@ -9545,11 +9672,17 @@ impl State {
         // compositor's and is not constrained.
         let snap = own.is_none() && !max && !full && st.tiles == 0 && (st.resizing || s.resizing);
         let (gw, gh) = if snap {
+            // (the hints are of the size inside the X border)
+            let border = 2 * i32::from(s.border);
+            let inside = |(w, h): (i32, i32)| (w - border, h - border);
+            let now = inside((i32::from(current.0), i32::from(current.1)));
+            let dragged = c.dragged;
             let hints = self.normal_hints(w);
-            let (nw, nh) = snap_resize(&hints, gw, gh);
+            let (nw, nh) = snap_resize(&hints, inside((gw, gh)), now, scale as i32, dragged);
+            let (nw, nh) = (nw + border, nh + border);
             if (nw, nh) != (gw, gh) {
                 crate::vlog!(
-                    "-showwindows: {w:#x} resized by the user to {gw}x{gh}: snapped to {nw}x{nh} (WM_NORMAL_HINTS)"
+                    "-showwindows: {w:#x} resized by the user to {gw}x{gh}: snapped to {nw}x{nh} (WM_NORMAL_HINTS, {dragged:?})"
                 );
             }
             (nw, nh)
@@ -9686,6 +9819,11 @@ impl State {
             "-showwindows: {w:#x} configure states: maximized {maximized} fullscreen {fullscreen} tiles {tiles} activated {activated} resizing {resizing} suspended {suspended}"
         );
         if let Some(s) = self.windows.get_mut(&w) {
+            // (a release as other compositors make it, or the focus lost
+            // during the drag; mutter's own release: `resize_grab_over`)
+            if s.resizing && !resizing {
+                s.dragged = DraggedSide::default();
+            }
             s.resizing = resizing;
             if s.suspended != suspended {
                 if suspended {
@@ -16181,6 +16319,7 @@ impl State {
                 fullscreen: false,
                 tiles: 0,
                 resizing: false,
+                dragged: DraggedSide::default(),
                 wm: wmstate::WinState::default(),
                 visible: None,
                 opacity: 255,
@@ -16773,10 +16912,16 @@ impl Dispatch<xdg_toplevel::XdgToplevel, Window> for State {
                     .windows
                     .get(w)
                     .is_some_and(|s| !s.fullscreen_due.is_empty() || s.fullscreen_after.is_some());
+                let states = toplevel_states(&states);
+                let dragged = state
+                    .windows
+                    .get_mut(w)
+                    .map_or(Dragged::Corner, |s| s.dragged.configure(states.resizing));
                 state.configures.push(Configured {
                     window: *w,
                     size,
-                    states: toplevel_states(&states),
+                    states,
+                    dragged,
                     before,
                     // a copy or an echo asks for no size, so it cannot undo
                     // a request of the same dispatch (`superseded`)
@@ -19496,8 +19641,9 @@ mod tests {
     }
 
     #[test]
-    fn a_resize_snaps_down_to_the_hints_increments_base_and_aspect() {
-        use super::snap_resize;
+    fn a_resize_snaps_down_to_the_hints_increments_and_base() {
+        let snap_resize =
+            |v: &[u32], w, h| super::snap_resize(v, (w, h), (w, h), 1, super::Dragged::Corner);
         // xterm/urxvt: PResizeInc|PBaseSize, a cell 10x17, base 4x8
         let mut v = [0u32; 18];
         v[0] = (1 << 6) | (1 << 8);
@@ -19510,20 +19656,96 @@ mod tests {
         v[0] = (1 << 6) | (1 << 4);
         (v[5], v[6], v[9], v[10]) = (50, 30, 6, 13);
         assert_eq!(snap_resize(&v, 101, 100), (98, 95));
-        // mpv: PAspect 4:3 .. 16:9; a too narrow or too wide size shrinks
-        let mut v = [0u32; 18];
-        v[0] = 1 << 7;
-        (v[11], v[12], v[13], v[14]) = (4, 3, 16, 9);
-        assert_eq!(snap_resize(&v, 300, 300), (300, 225));
-        assert_eq!(snap_resize(&v, 400, 200), (355, 200));
         // no hints: the configured size
         assert_eq!(snap_resize(&[], 333, 201), (333, 201));
         assert_eq!(snap_resize(&[0; 18], 333, 201), (333, 201));
     }
 
     #[test]
+    fn a_resize_under_an_aspect_ratio_gives_the_size_gnomes_own_xwayland_gives() {
+        use super::Dragged::{self, Corner, Height, Width};
+        // measured on GNOME 50.1's own Xwayland (S = 1): real drags of a
+        // corner or a side of a window `now` big, by the drag's distance
+        type Row = ((i32, i32), Dragged, (i32, i32));
+        let check = |name: &str, v: &[u32], now: (i32, i32), rows: &[Row]| {
+            for &(by, dragged, r) in rows {
+                let want = (now.0 + by.0, now.1 + by.1);
+                let b = super::snap_resize(v, want, now, 1, dragged);
+                assert_eq!(b, r, "{name}: {now:?} dragged by {by:?} ({dragged:?})");
+            }
+        };
+        let ratio = |min: (u32, u32), max: (u32, u32)| {
+            let mut v = [0u32; 18];
+            v[0] = 1 << 7;
+            (v[11], v[12], v[13], v[14]) = (min.0, min.1, max.0, max.1);
+            v
+        };
+        let rows = [
+            ((60, 10), Corner, (449, 253)),
+            ((10, 60), Corner, (433, 243)),
+            ((-60, 30), Corner, (367, 206)),
+            ((-50, -50), Corner, (340, 191)),
+            ((83, 0), Width, (483, 271)),
+            ((-83, 0), Width, (317, 177)),
+            ((0, 57), Height, (502, 282)),
+            ((0, -57), Height, (298, 168)),
+        ];
+        check("16/9", &ratio((16, 9), (16, 9)), (400, 225), &rows);
+        // what a real GTK 3 window writes for 16/9: numbers over 16384,
+        // which are no sizes to be capped (capped, the ratio is 1/1)
+        let gtk3 = ratio((65536, 36864), (65536, 36864));
+        check("GTK 3's 16/9", &gtk3, (400, 225), &rows);
+        let rows = [
+            ((60, 10), Corner, (460, 270)),
+            ((-60, 30), Corner, (356, 267)),
+            ((83, 0), Width, (483, 272)),
+            ((0, 57), Height, (422, 317)),
+        ];
+        check("4/3..16/9", &ratio((4, 3), (16, 9)), (400, 260), &rows);
+        // 0/0 is no lower bound
+        let rows = [
+            ((60, 10), Corner, (449, 253)),
+            ((-60, 30), Corner, (340, 255)),
+            ((0, 57), Height, (400, 282)),
+        ];
+        check("0/0..16/9", &ratio((0, 0), (16, 9)), (400, 225), &rows);
+        let mut grid = ratio((16, 9), (16, 9));
+        grid[0] |= (1 << 6) | (1 << 8);
+        (grid[9], grid[10]) = (10, 10);
+        let rows = [
+            ((60, 10), Corner, (440, 240)),
+            ((-60, 30), Corner, (350, 200)),
+            ((83, 0), Width, (470, 260)),
+            ((0, 57), Height, (480, 270)),
+        ];
+        check("16/9 and a 10x10 grid", &grid, (390, 220), &rows);
+        // (a ratio no window can have ends at the largest side X is asked for)
+        let thin = ratio((1, 1000), (1, 1000));
+        check(
+            "1/1000",
+            &thin,
+            (400, 225),
+            &[((83, 0), Width, (483, 16384))],
+        );
+        // computed with mutter's arithmetic, not measured: at S = 2 the same
+        // as at 1 in logical pixels
+        let twice = |(w, h)| (2 * w, 2 * h);
+        for (want, dragged, r) in [
+            ((460, 235), Corner, (449, 253)),
+            ((483, 225), Width, (483, 271)),
+            ((400, 282), Height, (502, 282)),
+        ] {
+            let b = super::snap_resize(&gtk3, twice(want), twice((400, 225)), 2, dragged);
+            assert_eq!(b, twice(r), "S = 2: {want:?} ({dragged:?})");
+        }
+    }
+
+    #[test]
     fn an_aspect_window_moves_both_dimensions_to_the_aspect_line() {
-        use super::constrain_aspect;
+        // (a title bar height change is no drag)
+        let constrain_aspect = |v: &[u32], w, h, sc| {
+            super::constrain_aspect(v, (w, h), (w, h), sc, super::Dragged::Corner)
+        };
         let hints = |min: (u32, u32), max: (u32, u32)| {
             let mut v = [0u32; 18];
             v[0] = 1 << 7;
@@ -20337,6 +20559,7 @@ mod tests {
             },
             before: false,
             asks,
+            dragged: Dragged::Corner,
         };
         // S3's case and X13's: a maximise and the restore right after it in
         // one batch, between another window's configure: only the restore

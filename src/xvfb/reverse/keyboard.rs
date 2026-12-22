@@ -35,6 +35,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 keys,
                 ..
             } => {
+                // the desktop's grab held the keyboard away during its
+                // resize drag: this is that drag's end
+                state.resize_grab_over();
                 let Some((w, _)) = state.surface_point(&surface, 0.0, 0.0) else {
                     return;
                 };
