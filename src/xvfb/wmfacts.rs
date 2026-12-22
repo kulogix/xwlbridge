@@ -14,6 +14,10 @@
 //!   XIPassiveGrabDevice and XIPassiveUngrabDevice (54-55);
 //! - XFIXES' HideCursor and ShowCursor (29-30), and MIT-SCREEN-SAVER's
 //!   Suspend (5);
+//! - CreateWindow (1), XKB's SelectEvents (1) and the bridge's own
+//!   XISetClientPointer (44), which are no facts themselves: the order the
+//!   server handled them in says which clients asked for their keyboard's
+//!   state before they had the reverse one (`LateKeyboard`);
 //! - the replies to GrabPointer, GrabKeyboard and XIGrabDevice: an active
 //!   grab is a fact once the server has answered it, with the answer's status
 //!   (a grab the server refused with an X error gets no reply, and is no
@@ -53,6 +57,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 use x11rb::protocol::record::{EnableContextReply, HType};
 
+/// CreateWindow: no fact itself (see [`Keyboard`]).
+pub const CREATE_WINDOW: u8 = 1;
 /// The core requests the window manager must know about.
 pub const SEND_EVENT: u8 = 25;
 pub const GRAB_POINTER: u8 = 26;
@@ -69,6 +75,7 @@ pub const SET_INPUT_FOCUS: u8 = 42;
 pub const FORCE_SCREEN_SAVER: u8 = 115;
 /// XInput's minor opcodes.
 pub const XI_WARP_POINTER: u8 = 41;
+pub const XI_SET_CLIENT_POINTER: u8 = 44;
 pub const XI_GRAB_DEVICE: u8 = 51;
 pub const XI_UNGRAB_DEVICE: u8 = 52;
 pub const XI_PASSIVE_GRAB_DEVICE: u8 = 54;
@@ -76,6 +83,8 @@ pub const XI_PASSIVE_UNGRAB_DEVICE: u8 = 55;
 /// XFIXES' minor opcodes.
 pub const XFIXES_HIDE_CURSOR: u8 = 29;
 pub const XFIXES_SHOW_CURSOR: u8 = 30;
+/// XKEYBOARD's minor opcode.
+pub const XKB_SELECT_EVENTS: u8 = 1;
 /// MIT-SCREEN-SAVER's minor opcode.
 pub const SCREEN_SAVER_SUSPEND: u8 = 5;
 /// The extension that has XScreenSaverSuspend (x11rb has no name for it
@@ -109,6 +118,7 @@ pub struct Majors {
     pub xinput: Option<u8>,
     pub xfixes: Option<u8>,
     pub saver: Option<u8>,
+    pub xkb: Option<u8>,
 }
 
 /// The client message types that are facts: each is one a consumer reads.
@@ -346,6 +356,16 @@ pub enum What {
     ScreenSaverSuspend {
         suspend: bool,
     },
+    /// The client's XkbStateNotify selection is of the core keyboard,
+    /// though the bridge has given it the reverse master since: it made the
+    /// selection after it created `window`, its first top-level, and before
+    /// the bridge's XISetClientPointer (`late`). Or it has selected again,
+    /// or asked for none, since then (not `late`): that request went to the
+    /// reverse keyboard, whose events it now hears or does not want.
+    LateKeyboard {
+        window: u32,
+        late: bool,
+    },
     /// The client is gone: what it held (grabs, suspends, hidden cursors)
     /// went with it.
     ClientGone,
@@ -376,6 +396,7 @@ impl What {
             What::HideCursor { .. } => "XFixesHideCursor",
             What::ShowCursor { .. } => "XFixesShowCursor",
             What::ScreenSaverSuspend { .. } => "ScreenSaverSuspend",
+            What::LateKeyboard { .. } => "LateKeyboard",
             What::ClientGone => "ClientGone",
         }
     }
@@ -596,6 +617,9 @@ impl fmt::Display for Fact {
                 write!(f, ": window {window:#x}")
             }
             What::ScreenSaverSuspend { suspend } => write!(f, ": suspend {suspend}"),
+            What::LateKeyboard { window, late } => {
+                write!(f, ": window {window:#x} late {late}")
+            }
             What::ClientGone => Ok(()),
         }
     }
@@ -637,6 +661,20 @@ struct Pending {
     what: What,
 }
 
+/// Which keyboard a client with a top-level window has as its core keyboard
+/// (the one `XkbUseCoreKbd` names in its requests), in the X server's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keyboard {
+    /// Still the core keyboard: `window` is its first top-level, and
+    /// `selected` whether it has asked for that keyboard's XkbStateNotify
+    /// since it created it.
+    Core { window: u32, selected: bool },
+    /// The reverse keyboard: the bridge has given it the reverse master
+    /// (`reverse::adopt_at_create`). `late`: its window, while its
+    /// XkbStateNotify selection is of the core keyboard all the same.
+    Reverse { late: Option<u32> },
+}
+
 /// Reads the facts out of one RECORD context's data: its requests, the
 /// replies that answer the grabs among them, and its clients' ends. One per
 /// RECORD thread run (a new context knows nothing of an old one's grabs).
@@ -652,6 +690,16 @@ pub struct Reader {
     pending: HashMap<u32, VecDeque<Pending>>,
     /// Clients with a fact, whose end is one too.
     seen: HashSet<u32>,
+    /// The clients with a top-level window, and the ones the bridge gave the
+    /// reverse master.
+    keyboards: HashMap<u32, Keyboard>,
+    /// The root window and the mask of a client's own bits in its resource
+    /// ids ([`screen`](Self::screen)); 0: no top-level is known.
+    root: u32,
+    id_mask: u32,
+    /// A test's connection that adopts, as the -showwindows thread's does.
+    #[cfg(test)]
+    pub adopter: u32,
     out: Vec<Fact>,
 }
 
@@ -664,8 +712,30 @@ impl Reader {
             ours: HashSet::new(),
             pending: HashMap::new(),
             seen: HashSet::new(),
+            keyboards: HashMap::new(),
+            root: 0,
+            id_mask: 0,
+            #[cfg(test)]
+            adopter: 0,
             out: Vec::new(),
         }
+    }
+
+    /// The display's root window and resource id mask, by which a top-level
+    /// window and a window's client are known.
+    pub fn screen(mut self, root: u32, id_mask: u32) -> Reader {
+        (self.root, self.id_mask) = (root, id_mask);
+        self
+    }
+
+    /// Whether `base` is the connection that gives clients the reverse
+    /// master.
+    fn adopts(&self, base: u32) -> bool {
+        #[cfg(test)]
+        if base == self.adopter {
+            return true;
+        }
+        super::reverse::is_reverse_client(base)
     }
 
     /// Whether `base` is one of the bridge's own connections: the agent's,
@@ -698,11 +768,23 @@ impl Reader {
     /// Reads one of RECORD's replies (any category; the ones without facts
     /// are passed over).
     pub fn record(&mut self, r: &EnableContextReply) {
-        if self.own(r.xid_base) {
-            return;
-        }
         // the client's own byte order; RECORD says whether it is not ours
         let little = cfg!(target_endian = "little") != r.client_swapped;
+        let adopts = self.adopts(r.xid_base);
+        if adopts && r.category == super::record::FROM_CLIENT {
+            let timed = r.element_header & u8::from(HType::FROM_CLIENT_TIME) != 0;
+            let sequenced = r.element_header & u8::from(HType::FROM_CLIENT_SEQUENCE) != 0;
+            super::record::for_each_request(
+                &r.data,
+                little,
+                timed,
+                sequenced,
+                |op, minor, body, time, _| self.adoption(op, minor, body, little, time),
+            );
+        }
+        if adopts || self.own(r.xid_base) {
+            return;
+        }
         match r.category {
             super::record::FROM_CLIENT => {
                 let timed = r.element_header & u8::from(HType::FROM_CLIENT_TIME) != 0;
@@ -743,6 +825,27 @@ impl Reader {
         time: u32,
         seq: Option<u32>,
     ) {
+        if op == CREATE_WINDOW {
+            if let Some(window) = toplevel_created(body, self.root, little) {
+                self.keyboards.entry(client).or_insert(Keyboard::Core {
+                    window,
+                    selected: false,
+                });
+            }
+            return;
+        }
+        if Some(op) == self.majors.xkb {
+            // (an XKB event sent to a client of the other byte order ends
+            // the X server, which has no swap function for it: such a
+            // client's selection is not followed)
+            if minor == XKB_SELECT_EVENTS
+                && little == cfg!(target_endian = "little")
+                && let Some(on) = xkb_state_selected(body, little)
+            {
+                self.state_selected(client, on, time);
+            }
+            return;
+        }
         let Some((what, reply)) = parse(&self.majors, &self.messages, op, minor, body, little)
         else {
             return;
@@ -759,6 +862,58 @@ impl Reader {
             q.pop_front();
         }
         q.push_back(Pending { seq, time, what });
+    }
+
+    /// `client` asked for the XkbStateNotify events of its core keyboard
+    /// (`on`), or for no more of them.
+    fn state_selected(&mut self, client: u32, on: bool, time: u32) {
+        match self.keyboards.get_mut(&client) {
+            Some(Keyboard::Core { selected, .. }) => *selected = on,
+            // the reverse keyboard's, now that it has it: on or off, it is
+            // what the client gets from here on
+            Some(Keyboard::Reverse { late }) => {
+                if let Some(window) = late.take() {
+                    self.fact(
+                        client,
+                        time,
+                        What::LateKeyboard {
+                            window,
+                            late: false,
+                        },
+                    );
+                }
+            }
+            None => {}
+        }
+    }
+
+    /// A request of the bridge's -showwindows connection: an
+    /// XISetClientPointer for a client's window gives that client the
+    /// reverse keyboard from here on.
+    fn adoption(&mut self, op: u8, minor: u8, body: &[u8], little: bool, time: u32) {
+        if Some(op) != self.majors.xinput || minor != XI_SET_CLIENT_POINTER || body.len() != 8 {
+            return;
+        }
+        // (without a window it is the connection's own pointer)
+        let client = u32_at(&body[0..4], little) & !self.id_mask;
+        if client == 0 || self.id_mask == 0 {
+            return;
+        }
+        match self.keyboards.get(&client) {
+            Some(Keyboard::Reverse { .. }) => {}
+            Some(&Keyboard::Core {
+                window,
+                selected: true,
+            }) => {
+                self.keyboards
+                    .insert(client, Keyboard::Reverse { late: Some(window) });
+                self.fact(client, time, What::LateKeyboard { window, late: true });
+            }
+            _ => {
+                self.keyboards
+                    .insert(client, Keyboard::Reverse { late: None });
+            }
+        }
     }
 
     /// The replies RECORD reported for `client` in one element block: `data`
@@ -816,6 +971,7 @@ impl Reader {
     /// The client is gone (RECORD's ClientDied).
     pub fn client_died(&mut self, client: u32) {
         self.pending.remove(&client);
+        self.keyboards.remove(&client);
         if self.seen.remove(&client) {
             self.out.push(Fact {
                 client,
@@ -884,6 +1040,63 @@ fn u32_at(b: &[u8], little: bool) -> u32 {
         u32::from_le_bytes(a)
     } else {
         u32::from_be_bytes(a)
+    }
+}
+
+/// The window a CreateWindow request (`body`: what follows its header) makes,
+/// if it is one that gets its client the reverse master
+/// (`reverse::adopt_at_create`): a child of `root` that is not
+/// override-redirect.
+fn toplevel_created(body: &[u8], root: u32, little: bool) -> Option<u32> {
+    const OVERRIDE_REDIRECT: u32 = 1 << 9;
+    if root == 0 || body.len() < 28 || u32_at(&body[4..8], little) != root {
+        return None;
+    }
+    let mask = u32_at(&body[24..28], little);
+    if mask & OVERRIDE_REDIRECT != 0 {
+        // the values are in the order of the mask's bits
+        let at = 28 + 4 * (mask & (OVERRIDE_REDIRECT - 1)).count_ones() as usize;
+        if u32_at(body.get(at..at + 4)?, little) != 0 {
+            return None;
+        }
+    }
+    Some(u32_at(&body[0..4], little))
+}
+
+/// Whether an XkbSelectEvents request (`body`: what follows its header) asks
+/// for the state events of the client's core keyboard, or for none of them
+/// any more. None: it names another device, or says nothing of them.
+fn xkb_state_selected(body: &[u8], little: bool) -> Option<bool> {
+    const USE_CORE_KBD: u16 = 0x100;
+    const NEW_KEYBOARD: u16 = 1;
+    const STATE: u16 = 1 << 2;
+    let w16 = |at: usize| Some(u16_at(body.get(at..at + 2)?, little));
+    if w16(0)? != USE_CORE_KBD || w16(2)? & STATE == 0 {
+        return None;
+    }
+    let (affect, clear, all) = (w16(2)?, w16(4)?, w16(6)?);
+    if clear & STATE != 0 {
+        return Some(false);
+    }
+    if all & STATE != 0 {
+        return Some(true);
+    }
+    // its own detail masks, after XkbNewKeyboardNotify's if that has some
+    // too (XkbMapNotify's are in the request's fixed part)
+    let at = if affect & !clear & !all & NEW_KEYBOARD != 0 {
+        16
+    } else {
+        12
+    };
+    let (affect, details) = (w16(at)?, w16(at + 2)?);
+    match (
+        affect & details != 0,
+        affect == u16::MAX || affect == 0x3fff,
+    ) {
+        (true, _) => Some(true),
+        // every part of it off
+        (false, true) => Some(false),
+        (false, false) => None,
     }
 }
 
@@ -1318,10 +1531,12 @@ mod tests {
     const XI: u8 = 131;
     const XFIXES: u8 = 138;
     const SAVER: u8 = 144;
+    const XKB: u8 = 135;
     const MAJORS: Majors = Majors {
         xinput: Some(XI),
         xfixes: Some(XFIXES),
         saver: Some(SAVER),
+        xkb: Some(XKB),
     };
     /// The [`Message`] types' atoms, in [`Message::ALL`]'s order.
     const MESSAGES: Messages = Messages([0x1a3, 0x1a4, XDND_STATUS, 0x1a6, 0x1a7, 0x1a8, 0x1b0]);
@@ -1957,6 +2172,174 @@ mod tests {
             Message::MotifDragAndDrop.atom_name(),
             "_MOTIF_DRAG_AND_DROP_MESSAGE"
         );
+    }
+
+    #[test]
+    fn a_client_is_late_when_it_asks_for_its_keyboards_state_between_its_window_and_the_reverse_master()
+     {
+        const ROOT: u32 = 0x21f;
+        const CLIENT: u32 = 0x100_0000;
+        const WINDOW: u32 = CLIENT | 3;
+        const LITTLE: bool = cfg!(target_endian = "little");
+        let reader = || {
+            let mut r = Reader::new(MAJORS, MESSAGES, 0x20_0000).screen(ROOT, 0x1f_ffff);
+            r.adopter = 0x60_0000;
+            r
+        };
+        let create = |window: u32, parent: u32, override_redirect: Option<u32>| {
+            let mut f = vec![
+                L(window),
+                L(parent),
+                W(0),
+                W(0),
+                W(10),
+                W(10),
+                W(0),
+                W(1),
+                L(0),
+            ];
+            match override_redirect {
+                // background pixel and override-redirect
+                Some(v) => f.extend([L(1 << 1 | 1 << 9), L(0), L(v)]),
+                None => f.push(L(0)),
+            }
+            req(LITTLE, CREATE_WINDOW, 0, &f)
+        };
+        // GDK's two: the events with all their details, then the details
+        let select = |device: u16, on: bool| {
+            let (clear, all) = if on { (0, 7) } else { (4, 0) };
+            let f = [W(device), W(7), W(clear), W(all), W(0), W(0)];
+            let mut f = f.to_vec();
+            if !on {
+                f.extend([W(0), W(0)]);
+            }
+            req(LITTLE, XKB, XKB_SELECT_EVENTS, &f)
+        };
+        let details = |parts: u16| {
+            let f = [W(0x100), W(4), W(0), W(0), W(0), W(0), W(0x3fff), W(parts)];
+            req(LITTLE, XKB, XKB_SELECT_EVENTS, &f)
+        };
+        let run = |r: &mut Reader, q: &[u8]| {
+            r.request(CLIENT, q[0], q[1], &q[4..], LITTLE, 5, Some(1));
+        };
+        let adopt = |r: &mut Reader, w: u32| {
+            let q = req(LITTLE, XI, XI_SET_CLIENT_POINTER, &[L(w), W(8), W(0)]);
+            r.adoption(q[0], q[1], &q[4..], LITTLE, 7);
+        };
+        let fact = |late: bool, time: u32| Fact {
+            client: CLIENT,
+            time,
+            what: What::LateKeyboard {
+                window: WINDOW,
+                late,
+            },
+        };
+
+        // window, selection, adoption: late; the adoptions at its other
+        // windows change nothing, a selection after them ends it
+        let mut r = reader();
+        run(&mut r, &create(WINDOW, ROOT, Some(0)));
+        run(&mut r, &create(WINDOW + 1, ROOT, None));
+        run(&mut r, &select(0x100, true));
+        run(&mut r, &details(0x11));
+        assert!(r.take().is_empty(), "it still has the core keyboard");
+        adopt(&mut r, WINDOW);
+        adopt(&mut r, WINDOW + 1);
+        assert_eq!(r.take(), [fact(true, 7)]);
+        run(&mut r, &details(0x11));
+        run(&mut r, &details(0x11));
+        assert_eq!(r.take(), [fact(false, 5)]);
+        r.client_died(CLIENT);
+        assert_eq!(r.take().len(), 1, "its end");
+        // the adoption fell between GDK's two: only the second counts
+        let mut r = reader();
+        run(&mut r, &create(WINDOW, ROOT, None));
+        run(&mut r, &select(0x100, true));
+        adopt(&mut r, WINDOW);
+        run(&mut r, &details(0x11));
+        assert_eq!(r.take(), [fact(true, 7), fact(false, 5)]);
+        // a late one that then asks for no state events is sent none either
+        let mut r = reader();
+        run(&mut r, &create(WINDOW, ROOT, None));
+        run(&mut r, &select(0x100, true));
+        adopt(&mut r, WINDOW);
+        run(&mut r, &select(0x100, false));
+        assert_eq!(r.take(), [fact(true, 7), fact(false, 5)]);
+
+        // none of these is late
+        let none = |what: &str, steps: &dyn Fn(&mut Reader)| {
+            let mut r = reader();
+            steps(&mut r);
+            r.client_died(CLIENT);
+            assert!(r.take().is_empty(), "{what}");
+        };
+        none("adopted in time", &|r| {
+            run(r, &create(WINDOW, ROOT, None));
+            adopt(r, WINDOW);
+            run(r, &select(0x100, true));
+            run(r, &details(0x11));
+        });
+        none("asked before it had a window (Qt, Java)", &|r| {
+            run(r, &select(0x100, true));
+            run(r, &create(WINDOW, ROOT, None));
+            adopt(r, WINDOW);
+        });
+        none("only an override-redirect window by then", &|r| {
+            run(r, &create(WINDOW, ROOT, Some(1)));
+            run(r, &select(0x100, true));
+            run(r, &create(WINDOW + 1, ROOT, None));
+            adopt(r, WINDOW + 1);
+        });
+        none("only a child window by then", &|r| {
+            run(r, &create(WINDOW, 0x500_0001, None));
+            run(r, &select(0x100, true));
+            run(r, &create(WINDOW + 1, ROOT, None));
+            adopt(r, WINDOW + 1);
+        });
+        none("the core keyboard by its number", &|r| {
+            run(r, &create(WINDOW, ROOT, None));
+            run(r, &select(3, true));
+            adopt(r, WINDOW);
+        });
+        none("asked for no state events any more", &|r| {
+            run(r, &create(WINDOW, ROOT, None));
+            run(r, &select(0x100, true));
+            run(r, &select(0x100, false));
+            adopt(r, WINDOW);
+        });
+        none("every part of the state off", &|r| {
+            run(r, &create(WINDOW, ROOT, None));
+            run(r, &select(0x100, true));
+            run(r, &details(0));
+            adopt(r, WINDOW);
+        });
+        none("a client of the other byte order", &|r| {
+            let f = [
+                L(WINDOW),
+                L(ROOT),
+                W(0),
+                W(0),
+                W(9),
+                W(9),
+                W(0),
+                W(1),
+                L(0),
+                L(0),
+            ];
+            let q = req(!LITTLE, CREATE_WINDOW, 0, &f);
+            r.request(CLIENT, q[0], q[1], &q[4..], !LITTLE, 5, Some(1));
+            let f = [W(0x100), W(7), W(0), W(7), W(0), W(0)];
+            let q = req(!LITTLE, XKB, XKB_SELECT_EVENTS, &f);
+            r.request(CLIENT, q[0], q[1], &q[4..], !LITTLE, 5, Some(1));
+            adopt(r, WINDOW);
+        });
+        none("a new client in a gone one's slot", &|r| {
+            run(r, &create(WINDOW, ROOT, None));
+            run(r, &select(0x100, true));
+            r.client_died(CLIENT);
+            run(r, &create(WINDOW, ROOT, None));
+            adopt(r, WINDOW);
+        });
     }
 
     #[test]

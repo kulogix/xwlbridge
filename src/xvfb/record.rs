@@ -60,10 +60,11 @@ use x11rb::rust_connection::RustConnection;
 use super::attrib::{self, Class, Fake, Ledger, Rules, Who};
 use super::motion::{Motion, MotionLog};
 use super::wmfacts::{
-    self, CHANGE_ACTIVE_POINTER_GRAB, FORCE_SCREEN_SAVER, GRAB_BUTTON, GRAB_KEYBOARD, GRAB_POINTER,
-    SCREEN_SAVER_SUSPEND, SEND_EVENT, SET_INPUT_FOCUS, UNGRAB_KEY, UNGRAB_POINTER, WARP_POINTER,
-    XFIXES_HIDE_CURSOR, XFIXES_SHOW_CURSOR, XI_GRAB_DEVICE, XI_PASSIVE_GRAB_DEVICE,
-    XI_PASSIVE_UNGRAB_DEVICE, XI_UNGRAB_DEVICE, XI_WARP_POINTER,
+    self, CHANGE_ACTIVE_POINTER_GRAB, CREATE_WINDOW, FORCE_SCREEN_SAVER, GRAB_BUTTON,
+    GRAB_KEYBOARD, GRAB_POINTER, SCREEN_SAVER_SUSPEND, SEND_EVENT, SET_INPUT_FOCUS, UNGRAB_KEY,
+    UNGRAB_POINTER, WARP_POINTER, XFIXES_HIDE_CURSOR, XFIXES_SHOW_CURSOR, XI_GRAB_DEVICE,
+    XI_PASSIVE_GRAB_DEVICE, XI_PASSIVE_UNGRAB_DEVICE, XI_SET_CLIENT_POINTER, XI_UNGRAB_DEVICE,
+    XI_WARP_POINTER, XKB_SELECT_EVENTS,
 };
 use crate::bridge::input::{
     BUTTON_PRESS, BUTTON_RELEASE, InputPolicy, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY, ONE_SHOT,
@@ -481,7 +482,9 @@ pub fn run(
     let mut idle = IdlePrograms::default();
     // what the clients ask of the window manager, for the -showwindows
     // thread (read only while it takes them)
-    let mut facts = wmfacts::Reader::new(ext.wm, messages, agent_base);
+    let setup = conn.setup();
+    let mut facts = wmfacts::Reader::new(ext.wm, messages, agent_base)
+        .screen(setup.roots[0].root, setup.resource_id_mask);
     let mut live: Option<wmfacts::Live> = None;
     for reply in conn.record_enable_context(ctx)? {
         let r = match reply {
@@ -726,7 +729,8 @@ pub(super) struct Extensions {
     pub xtest: u8,
     /// Without MIT-SHM (Xvfb -noshm) there are no ShmGetImage requests to see.
     pub shm: Option<u8>,
-    /// XInput, XFIXES and MIT-SCREEN-SAVER, for the window manager's facts.
+    /// XInput, XFIXES, MIT-SCREEN-SAVER and XKEYBOARD, for the window
+    /// manager's facts.
     pub wm: wmfacts::Majors,
 }
 
@@ -743,6 +747,7 @@ impl Extensions {
                 xinput: major(x11rb::protocol::xinput::X11_EXTENSION_NAME)?,
                 xfixes: major(x11rb::protocol::xfixes::X11_EXTENSION_NAME)?,
                 saver: major(wmfacts::SCREEN_SAVER_NAME)?,
+                xkb: major(x11rb::protocol::xkb::X11_EXTENSION_NAME)?,
             },
         })
     }
@@ -775,7 +780,7 @@ pub(super) fn create_context(
     // never a context the server would refuse or abort on
     let lists = xorg_intervals(&ranges)?;
     crate::vlog!(
-        "xvfb: RECORD context: {} ranges ({}); XInput {}, XFIXES {}, MIT-SCREEN-SAVER {}",
+        "xvfb: RECORD context: {} ranges ({}); XInput {}, XFIXES {}, MIT-SCREEN-SAVER {}, XKEYBOARD {}",
         ranges.len(),
         lists
             .iter()
@@ -784,7 +789,8 @@ pub(super) fn create_context(
             .join(", "),
         present(ext.wm.xinput),
         present(ext.wm.xfixes),
-        present(ext.wm.saver)
+        present(ext.wm.saver),
+        present(ext.wm.xkb)
     );
     let ctx = conn.generate_id()?;
     let header = record::HType::FROM_CLIENT_TIME | record::HType::FROM_CLIENT_SEQUENCE;
@@ -809,6 +815,10 @@ fn present(major: Option<u8>) -> &'static str {
 ///   replies to 26 and 31 (27-30 have none), XInput 41, 51-52 (and 51's
 ///   reply) and 54-55, XFIXES 29-30 and MIT-SCREEN-SAVER 5, each extension's
 ///   minors next to some of those core requests;
+/// - which keyboard a client's XKB state events come from (see `wmfacts`):
+///   CreateWindow, XKB's SelectEvents, and XInput 44 (one span with 41, so
+///   42 and 43, XIChangeCursor and XIChangeHierarchy, are recorded and not
+///   read);
 /// - the agent's markers (NoOperation) and XTest's FakeInput, and who
 ///   connects and leaves.
 pub(super) fn ranges(e: &Extensions) -> Vec<Range> {
@@ -852,7 +862,12 @@ pub(super) fn ranges(e: &Extensions) -> Vec<Range> {
         ),
         range(
             core(WARP_POINTER, SET_INPUT_FOCUS),
-            ext(xi, XI_WARP_POINTER, XI_WARP_POINTER),
+            ext(xi, XI_WARP_POINTER, XI_SET_CLIENT_POINTER),
+        ),
+        // which keyboard's state events a client gets (`wmfacts`)
+        range(
+            core(CREATE_WINDOW, CREATE_WINDOW),
+            ext(e.wm.xkb, XKB_SELECT_EVENTS, XKB_SELECT_EVENTS),
         ),
         range(
             core(FORCE_SCREEN_SAVER, FORCE_SCREEN_SAVER),
@@ -1880,7 +1895,7 @@ sys.stdin.read()
 
     /// Every set of the extensions an engine may lack (XTEST it must have).
     fn all_extension_sets() -> Vec<Extensions> {
-        (0..16u8)
+        (0..32u8)
             .map(|bits| {
                 let on = |bit: u8, major: u8| (bits & bit != 0).then_some(major);
                 Extensions {
@@ -1890,6 +1905,7 @@ sys.stdin.read()
                         xinput: on(2, 131),
                         xfixes: on(4, 138),
                         saver: on(8, 144),
+                        xkb: on(16, 135),
                     },
                 }
             })
@@ -1912,7 +1928,7 @@ sys.stdin.read()
                     xorg_intervals(&r).unwrap_or_else(|err| panic!("{e:?} turn {turn}: {err}"));
                 let (_, used, size) = lists.iter().find(|l| l.0 == "request").unwrap();
                 assert_eq!(*size, 2 * r.len());
-                let exts = [e.shm, e.wm.xfixes, e.wm.saver]
+                let exts = [e.shm, e.wm.xfixes, e.wm.saver, e.wm.xkb]
                     .iter()
                     .filter(|m| m.is_some())
                     .count()
@@ -1962,7 +1978,7 @@ sys.stdin.read()
             "{err}"
         );
         assert!(xorg_intervals(&[reads, xtest]).is_ok());
-        let mut today = ranges(&all_extension_sets()[15]);
+        let mut today = ranges(all_extension_sets().last().unwrap());
         today[0].core_requests = Range8::default();
         assert!(xorg_intervals(&today).is_err());
         // a reply list overflows the same way
@@ -2111,8 +2127,21 @@ sys.stdin.read()
         let ctx = create_context(&rec, &ext).expect("the context is created");
         let (tx, rx) = std::sync::mpsc::channel();
         let wm = ext.wm;
+        let c = server.connect();
+        // gives clients another master, as the -showwindows thread does
+        let adopter = server.connect();
+        adopter
+            .xinput_xi_query_version(2, 2)
+            .unwrap()
+            .reply()
+            .unwrap();
+        let (adopts, screen) = {
+            let s = adopter.setup();
+            (s.resource_id_base, (s.roots[0].root, s.resource_id_mask))
+        };
         let reader = std::thread::spawn(move || {
-            let mut facts = wmfacts::Reader::new(wm, messages, 1);
+            let mut facts = wmfacts::Reader::new(wm, messages, 1).screen(screen.0, screen.1);
+            facts.adopter = adopts;
             let Ok(replies) = rec.record_enable_context(ctx) else {
                 return;
             };
@@ -2138,7 +2167,6 @@ sys.stdin.read()
             "{program}: StartOfData"
         );
 
-        let c = server.connect();
         let base = c.setup().resource_id_base;
         let root = c.setup().roots[0].root;
         let saver = ext.wm.saver.unwrap();
@@ -2307,6 +2335,34 @@ sys.stdin.read()
         suspend(1, 2);
         suspend(0, 2);
         suspend(1, 3);
+        // the client has a top-level, asks for its keyboard's state, and only
+        // then gets another master; again after it, then the second is heard
+        use x11rb::protocol::xkb::{self, ConnectionExt as _};
+        c.xkb_use_extension(1, 0).unwrap().reply().unwrap();
+        let select_state = |c: &RustConnection| {
+            c.xkb_select_events(
+                xkb::ID::USE_CORE_KBD.into(),
+                xkb::EventType::from(0u16),
+                xkb::EventType::STATE_NOTIFY,
+                xkb::MapPart::from(0u16),
+                xkb::MapPart::from(0u16),
+                &xkb::SelectEventsAux::new(),
+            )
+            .unwrap()
+            .check()
+            .unwrap();
+        };
+        let adopt = |w: u32| {
+            adopter
+                .xinput_xi_set_client_pointer(w, 2u16)
+                .unwrap()
+                .check()
+                .unwrap();
+        };
+        select_state(&c);
+        adopt(w);
+        adopt(unmapped);
+        select_state(&c);
         // everything above was handled; then the client goes
         c.get_input_focus().unwrap().reply().unwrap();
         drop(c);
@@ -2355,6 +2411,8 @@ sys.stdin.read()
                 "XFixesShowCursor",
                 "ScreenSaverSuspend",
                 "ScreenSaverSuspend",
+                "LateKeyboard",
+                "LateKeyboard",
                 "ClientGone",
             ],
             "{program}"
@@ -2401,8 +2459,21 @@ sys.stdin.read()
         );
         assert_eq!(got[20].what, What::ScreenSaverSuspend { suspend: true });
         assert_eq!(got[21].what, What::ScreenSaverSuspend { suspend: false });
+        assert_eq!(
+            [&got[22].what, &got[23].what],
+            [
+                &What::LateKeyboard {
+                    window: w,
+                    late: true
+                },
+                &What::LateKeyboard {
+                    window: w,
+                    late: false
+                }
+            ]
+        );
         // in the server's time order
-        assert!(got.windows(2).take(21).all(|p| p[0].time <= p[1].time));
+        assert!(got.windows(2).take(23).all(|p| p[0].time <= p[1].time));
         eprintln!(
             "{program}: RECORD context created; {} facts in order, the client's end after {} ms of round trips",
             got.len(),

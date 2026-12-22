@@ -94,7 +94,10 @@ This is an accident filter, not a security boundary.
   (`src/xvfb/record.rs`; the same context that attributes XTest input) also records the requests a window manager
   must know about, and the replies to the grabs among them (`src/xvfb/wmfacts.rs`): SendEvent, the core pointer,
   button, keyboard and key grabs and ungrabs, WarpPointer, ForceScreenSaver, XInput's XIWarpPointer and its active
-  and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. The context is the
+  and passive device grabs, XFIXES' HideCursor and ShowCursor, and MIT-SCREEN-SAVER's Suspend. Three more are
+  recorded for their order only: CreateWindow, XKB's SelectEvents and the `-showwindows` thread's own
+  XISetClientPointer say which clients asked for their keyboard's state changes before they had the reverse
+  keyboard (`src/xvfb/reverse/latekbd.rs` sends those the changes). The context is the
   same in every mode; only the `-showwindows` (and `-showscreen`) thread reads these requests, through an eventfd
   it polls, in the order the X server handled them. An active grab (GrabPointer, GrabKeyboard, XIGrabDevice) is a
   fact only once its reply says whether it succeeded; a passive grab (GrabButton, GrabKey, XIPassiveGrabDevice) is
@@ -104,7 +107,7 @@ This is an accident filter, not a security boundary.
   `XdndLeave`, `XdndDrop` and `XdndFinished`, and Motif's `_MOTIF_DRAG_AND_DROP_MESSAGE` (the bridge interns them
   before it enables the context). Any other client message is not read (no fact, no data, no log line), and
   neither is a synthetic key or button event: XIM's `_XIM_PROTOCOL` and `_XIM_MOREDATA`, for one, carry the keys
-  typed into an input method and the text it commits. Requests from the bridge's own connections are left out, known by the process the X server reports for a connection
+  typed into an input method and the text it commits. Requests from the bridge's own connections are left out (but for that XISetClientPointer), known by the process the X server reports for a connection
   from the moment it connects, as the XTest input's attribution knows them.
   Xorg sends RECORD's data when it next sends output to any client: an active grab arrives at once (its reply is
   output), while a request that makes no output (an ungrab without crossing events, a Suspend, HideCursor or

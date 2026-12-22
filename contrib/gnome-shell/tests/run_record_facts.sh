@@ -64,8 +64,8 @@ export DISPLAY=:20
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 shown() { grep -c '"title":"factprobe"' "$OUT/desk.jsonl" 2>/dev/null; }
-check "the RECORD context has every fact's range (7 ranges, Xorg's request list full but not over)" \
-  "$(grep -c 'xvfb: RECORD context: 7 ranges (request 14/14, .* reply 2/12, .*XInput yes, XFIXES yes, MIT-SCREEN-SAVER yes$' "$OUT/bridge.log")" 1
+check "the RECORD context has every fact's range (8 ranges, Xorg's request list full but not over)" \
+  "$(grep -c 'xvfb: RECORD context: 8 ranges (request 16/16, .* reply 2/14, .*XInput yes, XFIXES yes, MIT-SCREEN-SAVER yes, XKEYBOARD yes$' "$OUT/bridge.log")" 1
 check "the -showwindows thread follows the facts" \
   "$(grep -c -- '-showwindows: record facts: following' "$OUT/bridge.log")" 1
 GO=$OUT/go

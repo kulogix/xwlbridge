@@ -31,7 +31,8 @@
 //! A client of a shown window reads this keyboard as its XkbUseCoreKbd: the bridge adopts it when it creates its
 //! first top-level window (`adopt_at_create`), before toolkits read their keymap and lock state (GDK does as its
 //! display opens, and keeps that device). So GTK 3 sees all of the keymap's layouts (its shortcuts find c and v
-//! under a non-Latin layout, as on Xwayland) and its own Caps/Num Lock state follows the desktop's.
+//! under a non-Latin layout, as on Xwayland) and its own Caps/Num Lock state follows the desktop's. GDK does not
+//! wait for that: one that selected its keyboard's state events first is sent them (`latekbd`).
 //!
 //! The core keyboard's lock state is left alone: it is the forward path's keyboard (VNC viewers, engine-side
 //! XTest tools). Its keymap is the active layout alone (`Agent::upload_keymap`), and the layout the desktop has

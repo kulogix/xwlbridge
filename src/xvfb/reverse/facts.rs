@@ -29,6 +29,7 @@ impl State {
                     // still inhibited on the strength of it
                     self.keyboard_grabs_clear("RECORD started following the clients");
                     self.confine_grabs_clear("RECORD started following the clients");
+                    self.late_keyboards_clear();
                 }
                 Notice::Stopped => {
                     crate::vlog!(
@@ -39,6 +40,7 @@ impl State {
                     idle::clear();
                     self.keyboard_grabs_clear("RECORD stopped following the clients");
                     self.confine_grabs_clear("RECORD stopped following the clients");
+                    self.late_keyboards_clear();
                 }
                 Notice::Lost(n) => crate::warning!(
                     "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
@@ -57,6 +59,7 @@ impl State {
                     }
                     self.keyboard_grab_fact(&f);
                     self.confine_grab_fact(&f);
+                    self.late_keyboard_fact(&f);
                 }
             }
         }

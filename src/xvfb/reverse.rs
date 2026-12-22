@@ -152,6 +152,8 @@ mod grabs;
 mod kbdstate;
 mod keyboard;
 pub(super) mod keymap;
+// the desktop's keyboard state for clients that asked for it too early,
+mod latekbd;
 // a shown surface across a live change of S,
 mod livescale;
 mod ping;
@@ -2035,7 +2037,9 @@ fn send_activate(
 /// nothing about the client that has it now. XISetClientPointer is
 /// idempotent; it is not waited for (an error, such as a window already gone,
 /// comes to the event loop), and it is flushed at once, as the client is
-/// starting up.
+/// starting up. The client does not wait either: one that asked for its
+/// keyboard's state events before this reached the X server is sent them
+/// (`latekbd`).
 fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<u32, AnyError> {
     // from the window's creation on: a client that draws before it maps (its
     // backing store, its first frame) is seen, not missed by a Damage made
@@ -4110,6 +4114,9 @@ struct State {
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
+    /// The clients whose XKB state events come from the core keyboard
+    /// (`latekbd`).
+    late_keyboards: latekbd::LateKeyboards,
     /// Damage-path counters, read by the testbed.
     paint_stats: PaintStats,
     /// `XWLBRIDGE_PAINT_STATS`: log the counters every 120 frames.
@@ -4853,6 +4860,7 @@ fn new_state(
         generated_writes: 0,
         desktop_icons: HashMap::new(),
         adopted_damage: HashMap::new(),
+        late_keyboards: Default::default(),
         paint_stats: PaintStats::default(),
         paint_stats_on: std::env::var_os("XWLBRIDGE_PAINT_STATS").is_some_and(|v| !v.is_empty()),
         copy_formats,
@@ -8720,6 +8728,8 @@ impl State {
             // a device came, went, was re-enabled or moved: the seat's
             // devices go (back) on the reverse master
             Event::XinputHierarchy(e) => self.rewire(Some(e.flags)),
+            // (selected only while a client needs it: `latekbd`)
+            Event::XkbStateNotify(e) => self.keyboard_state_event(&e),
             // A window of the bridge's own (a restarted agent's clipboard
             // window): its connection keeps its devices
             Event::CreateNotify(e) if e.parent == self.root && self.bridge_window(e.window) => {
