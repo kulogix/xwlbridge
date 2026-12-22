@@ -536,7 +536,9 @@ fn main() {
     #[cfg_attr(not(feature = "xvfb"), allow(unused_mut))]
     let (mut display, listeners) = if xvfb_engine {
         // a number asked for must be free: with -displayfd the X server takes
-        // no notice of another one's lock (see xdisplay.rs)
+        // no notice of another one's lock (see xdisplay.rs). This refuses it
+        // before anything starts; xvfb::start looks again, after the backend
+        // has waited for the desktop
         if let Some(n) = config.display
             && let Err(e) = xdisplay::check_free(n)
         {
@@ -1328,6 +1330,7 @@ fn peer_uid(stream: &UnixStream) -> io::Result<u32> {
 
 fn bind_display(forced: Option<u32>) -> io::Result<(u32, Vec<UnixListener>)> {
     let _ = fs::create_dir_all("/tmp/.X11-unix");
+    let _turn = xdisplay::turn();
     let candidates: Vec<u32> = match forced {
         Some(n) => vec![n],
         None => (20..100).collect(),

@@ -151,7 +151,7 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 | `xvnc`, `xvfb` | `auto` | engine binaries; auto = found on PATH (`Xtigervnc` first) |
 | `backend` | `gnome` | `gnome`, `wlr` or `auto` |
 | `bridge` | `auto` | the `xwlbridge` binary; auto = next to `xwlbridge-ctl`, else on PATH |
-| `display` | `auto` | `xwlbridge.service` only: the display number (e.g. `20`); auto = the bridge picks one |
+| `display` | `auto` | `xwlbridge.service` only: the display number (e.g. `20`); auto = the bridge picks one that no X server has |
 | `extension` | `auto` | the window extension `xwlbridge-windows@xwlbridge`: `auto` = `install.sh` installs and enables it (with the Debian package the service enables it once, at its first start; a later disable stays), and the bridge uses it while GNOME runs it; `off` = `install.sh` leaves it out (removing its own copy), the service does not enable it, and the bridge does not use it ([docs/extension.md](../docs/extension.md)) |
 | `tray` | `on` | X tray icons (XEmbed) on GNOME's top bar with `-showwindows`; `off` = the bridge runs with `-notray` (0.2.0's behaviour). GNOME needs the AppIndicator extension ([docs/tray.md](../docs/tray.md)) |
 

@@ -153,6 +153,7 @@ use crate::bridge::Server;
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE, MOTION_NOTIFY};
 use crate::bridge::xkbdesc::one_layout;
 use crate::config::EngineType;
+use crate::xdisplay;
 
 /// A CRTC's mode and position: the desktop's layout, or a client's emulated
 /// mode.
@@ -729,23 +730,28 @@ pub struct Started {
     pub a11y_bus: Option<String>,
 }
 
+/// Stops an X server of ours, if it still runs, and reaps it.
+fn stop_server(child: &mut Child) {
+    // SIGTERM lets it remove its sockets; then reap it, killing it if it
+    // won't go (a hung X server must not hang our exit)
+    if matches!(child.try_wait(), Ok(None)) {
+        unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+        let deadline = Instant::now() + ENGINE_STOP_GRACE;
+        while matches!(child.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                crate::warning!("xvfb: the X server didn't exit on SIGTERM; killing it");
+                let _ = child.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let _ = child.wait();
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
-        // SIGTERM lets it remove its sockets; then reap it, killing it if it
-        // won't go (a hung X server must not hang our exit)
-        if matches!(self.child.try_wait(), Ok(None)) {
-            unsafe { libc::kill(self.child.id() as i32, libc::SIGTERM) };
-            let deadline = Instant::now() + ENGINE_STOP_GRACE;
-            while matches!(self.child.try_wait(), Ok(None)) {
-                if Instant::now() >= deadline {
-                    crate::warning!("xvfb: the X server didn't exit on SIGTERM; killing it");
-                    let _ = self.child.kill();
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        }
-        let _ = self.child.wait();
+        stop_server(&mut self.child);
         if let Some(h) = &self.host {
             let (commits, frames, configures) = h.resizer().stats();
             let cursor_frames = h.resizer().cursor_frames();
@@ -886,30 +892,27 @@ fn xwayland_size(w: u16, h: u16) -> (u16, u16) {
 }
 
 /// The command line (after the program) [`start`] runs `engine`'s X server
-/// with: on display `:display` (or a free one, written to `displayfd`), no
+/// with: on display `:display` (written to `displayfd` once it serves), no
 /// TCP, never reset, the cookie in `auth`, the screen saver off
 /// ([`SAVER_ARGS`]), at `w`x`h`; Xvnc's RFB listener on `rfb_socket`.
 fn server_args(
     engine: EngineType,
-    display: Option<u32>,
+    display: u32,
     displayfd: RawFd,
     auth: &Path,
     rfb_socket: &Path,
     (w, h): (u16, u16),
 ) -> Vec<OsString> {
     let strs = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
-    let mut args = Vec::new();
-    if let Some(n) = display {
-        args.push(format!(":{n}").into());
-    }
-    args.extend(strs(&[
+    let mut args = strs(&[
+        &format!(":{display}"),
         "-displayfd",
         &displayfd.to_string(),
         "-nolisten",
         "tcp",
         "-noreset",
         "-auth",
-    ]));
+    ]);
     args.push(auth.into());
     args.extend(strs(&SAVER_ARGS));
     match engine {
@@ -956,8 +959,9 @@ fn server_args(
 }
 
 /// Starts the X server `program` (Xvfb, TigerVNC's Xvnc or Xwayland; see
-/// `resolve_server`) at the current screen size, on `-display` or a free
-/// display, and returns once it serves; [`stop`] stops it.
+/// `resolve_server`) at the current screen size, on `-display` or the lowest
+/// free display, and returns once it serves; [`stop`] stops it. The display is
+/// never one that another X server holds (see [`crate::xdisplay`]).
 ///
 /// No other local user may reach it. With no authorization configured, an
 /// Xorg server lets every local connection in (its sockets are world-writable,
@@ -975,35 +979,15 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
     // a stop that cuts our startup short removes these (the X server dies
     // with us then, by its parent-death signal, and can't)
     crate::engine_files(&[auth.file.as_path(), sock.as_path()], &dir.0);
-    // -displayfd: the server picks a free display and writes its number once ready
-    let mut fds = [0; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
-    let wr_fd = wr.as_raw_fd();
     let (w, h) = (geom.width.max(64), geom.height.max(64));
     let engine = server.config.engine;
     let mut host = None;
     // Xwayland's end of its compositor connection, open until it has it
     let mut wl_sock: Option<OwnedFd> = None;
-    let mut cmd = Command::new(program);
-    crate::childenv::pin_x11(&mut cmd);
-    cmd.args(server_args(
-        engine,
-        server.config.display,
-        wr_fd,
-        &auth.file,
-        &sock,
-        (w, h),
-    ));
+    // ...and how it is told: the variable to set, its value, the one to unset
+    let mut wl_env = None;
     if engine == EngineType::Xwayland {
-        // On our compositor only: WAYLAND_SOCKET wins over WAYLAND_DISPLAY in
-        // libwayland, and both of the user's are dropped so nothing can reach
-        // the desktop's compositor; no libei socket either (rootful Xwayland
-        // handles XTest itself).
         let (w, h) = xwayland_size(w, h);
-        cmd.env_remove("LIBEI_SOCKET");
         match std::env::var("XWLBRIDGE_XWAYLAND_COMPOSITOR") {
             // For measurements only: an existing private compositor (e.g. a
             // weston --backend=headless) instead of ours; fixed size then
@@ -1011,8 +995,7 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
                 crate::warning!(
                     "xwayland: on the compositor {other:?} (XWLBRIDGE_XWAYLAND_COMPOSITOR); the screen keeps its size"
                 );
-                cmd.env("WAYLAND_DISPLAY", other)
-                    .env_remove("WAYLAND_SOCKET");
+                wl_env = Some(("WAYLAND_DISPLAY", other, "WAYLAND_SOCKET"));
             }
             _ => {
                 let (compositor, sock) = wlhost::Host::start(w, h)?;
@@ -1026,32 +1009,69 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
                         None => crate::warning!("xwayland: the compositor made no seat"),
                     }
                 }
-                cmd.env("WAYLAND_SOCKET", sock.as_raw_fd().to_string())
-                    .env_remove("WAYLAND_DISPLAY");
+                let fd = sock.as_raw_fd().to_string();
+                wl_env = Some(("WAYLAND_SOCKET", fd, "WAYLAND_DISPLAY"));
                 host = Some(compositor);
                 wl_sock = Some(sock);
             }
         }
     }
     let sock_fd = wl_sock.as_ref().map(|s| s.as_raw_fd());
-    unsafe {
-        cmd.pre_exec(move || {
-            // the write end (and Xwayland's compositor socket) must survive
-            // exec; and the server must not outlive us
-            libc::fcntl(wr_fd, libc::F_SETFD, 0);
-            if let Some(fd) = sock_fd {
-                libc::fcntl(fd, libc::F_SETFD, 0);
+    let turn = xdisplay::turn();
+    let mut numbers = xdisplay::Numbers::new(server.config.display, xdisplay::check_free);
+    let (child, display) = loop {
+        // -displayfd: the server writes its number once ready
+        let mut fds = [0; 2];
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let (rd, wr) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+        let wr_fd = wr.as_raw_fd();
+        let mut cmd = Command::new(program);
+        crate::childenv::pin_x11(&mut cmd);
+        if let Some((set, value, unset)) = &wl_env {
+            // On our compositor only: WAYLAND_SOCKET wins over WAYLAND_DISPLAY
+            // in libwayland, and both of the user's are dropped so nothing can
+            // reach the desktop's compositor; no libei socket either (rootful
+            // Xwayland handles XTest itself). An Xwayland that didn't get its
+            // display hasn't touched the socket (dix/main.c makes the
+            // listeners first), so the next one can have it.
+            cmd.env_remove("LIBEI_SOCKET")
+                .env(set, value)
+                .env_remove(unset);
+        }
+        unsafe {
+            cmd.pre_exec(move || {
+                // the write end (and Xwayland's compositor socket) must survive
+                // exec; and the server must not outlive us
+                libc::fcntl(wr_fd, libc::F_SETFD, 0);
+                if let Some(fd) = sock_fd {
+                    libc::fcntl(fd, libc::F_SETFD, 0);
+                }
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        // nothing that takes time may come between this and the X server: who
+        // starts on that number meanwhile, without an abstract socket, loses it
+        let n = numbers.number()?;
+        cmd.args(server_args(engine, n, wr_fd, &auth.file, &sock, (w, h)));
+        let mut child = cmd.spawn().map_err(|e| {
+            io::Error::new(e.kind(), format!("can't start {}: {e}", program.display()))
+        })?;
+        drop(wr);
+        match read_display(rd) {
+            Ok(display) => break (child, display),
+            Err(e) => {
+                stop_server(&mut child);
+                numbers.failed(n, e)?;
+                crate::log!("xvfb: the X server didn't get display :{n}; trying the next free one");
             }
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-            Ok(())
-        });
-    }
-    let child = cmd
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("can't start {}: {e}", program.display())))?;
-    ENGINE_PID.store(child.id(), Ordering::Relaxed);
-    drop(wr);
+        }
+    };
+    drop(turn);
     drop(wl_sock);
+    ENGINE_PID.store(child.id(), Ordering::Relaxed);
     // from here on, a failure stops it again (and removes the directory)
     let mut engine = Engine {
         child,
@@ -1059,7 +1079,6 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
         _dir: dir,
         host,
     };
-    let display = read_display(rd)?;
     let mut a11y_bus = None;
     if server.config.a11ybus {
         match a11ybus::start(&engine._dir.0, display) {
@@ -6277,7 +6296,7 @@ mod server_args_tests {
 
     const STOCK: [EngineType; 3] = [EngineType::Xvfb, EngineType::Xvnc, EngineType::Xwayland];
 
-    fn args(engine: EngineType, display: Option<u32>, size: (u16, u16)) -> Vec<String> {
+    fn args(engine: EngineType, display: u32, size: (u16, u16)) -> Vec<String> {
         server_args(
             engine,
             display,
@@ -6312,7 +6331,7 @@ mod server_args_tests {
         // as the defaults); the stock servers' 600 s made the saver go On while
         // the person worked in native apps, which X input never reaches
         for engine in STOCK {
-            for display in [None, Some(20)] {
+            for display in [0, 20] {
                 let a = args(engine, display, (1920, 1080));
                 assert_eq!(
                     dix_value(&a, "-s").as_deref(),
@@ -6348,11 +6367,11 @@ mod server_args_tests {
             common.iter().chain(rest).map(|s| s.to_string()).collect()
         };
         assert_eq!(
-            args(EngineType::Xvfb, Some(20), (1920, 1080)),
+            args(EngineType::Xvfb, 20, (1920, 1080)),
             with(&["-screen", "0", "1920x1080x24"])
         );
         assert_eq!(
-            args(EngineType::Xvnc, Some(20), (1920, 1080)),
+            args(EngineType::Xvnc, 20, (1920, 1080)),
             with(&[
                 "-geometry",
                 "1920x1080",
@@ -6374,23 +6393,23 @@ mod server_args_tests {
             ])
         );
         assert_eq!(
-            args(EngineType::Xwayland, Some(20), (1920, 1080)),
+            args(EngineType::Xwayland, 20, (1920, 1080)),
             with(&["-geometry", "1920x1080", "-shm"])
         );
         // Xwayland's smallest screen; the others take the size as it is
         assert_eq!(
-            args(EngineType::Xwayland, Some(20), (64, 64)),
+            args(EngineType::Xwayland, 20, (64, 64)),
             with(&["-geometry", "320x200", "-shm"])
         );
         assert_eq!(
-            args(EngineType::Xvfb, Some(20), (64, 64)),
+            args(EngineType::Xvfb, 20, (64, 64)),
             with(&["-screen", "0", "64x64x24"])
         );
-        // no -display: the server picks one (-displayfd), no ":N" argument
-        assert_eq!(
-            args(EngineType::Xvfb, None, (1920, 1080))[..],
-            with(&["-screen", "0", "1920x1080x24"])[1..]
-        );
+        // always a number: with -displayfd alone the X server would take the
+        // first one whose abstract socket is free, whoever has the display
+        for engine in STOCK {
+            assert_eq!(args(engine, 0, (1920, 1080))[0], ":0", "{engine:?}");
+        }
     }
 }
 
