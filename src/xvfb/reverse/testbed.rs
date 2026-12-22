@@ -2190,8 +2190,8 @@ impl Bed {
         }
     }
 
-    /// Until the client's requests are done, the bridge has worked their events, and the fake mutter has handled
-    /// what the bridge sent and the bridge has worked its answers.
+    /// Until the client's requests are done, the bridge has worked their events, and the fake mutter and the X
+    /// server have handled what the bridge sent and the bridge has worked their answers.
     pub(super) fn settle(&mut self) {
         self.client.sync().unwrap();
         // the bridge's own events: its X connection has read them once it waited for a reply
@@ -2199,6 +2199,9 @@ impl Bed {
         for _ in 0..3 {
             self.turn();
             self.queue.roundtrip(&mut self.state).unwrap();
+            // and what the X server says to the requests of that turn (a configure's resize: its ConfigureNotify,
+            // the damage of the new area): without this the next turns read them only if the server was quick
+            self.state.x.sync().unwrap();
         }
         self.turn();
     }
