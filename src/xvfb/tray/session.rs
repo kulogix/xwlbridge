@@ -19,7 +19,7 @@
 //! once it appears (the watcher is looked for every tick). Without a watcher (GNOME without the AppIndicator
 //! extension) the items are exported all the same, and one log line says that nothing shows them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
@@ -33,7 +33,7 @@ use super::clicks::Command;
 use super::item::{self, Shared};
 use super::manager::Event;
 use super::menu::Menu;
-use super::notify::Notifier;
+use super::notify::{Notifier, Shown};
 use crate::xvfb::tray::Look;
 
 pub const WATCHER: &str = "org.kde.StatusNotifierWatcher";
@@ -48,6 +48,10 @@ pub const ITEM_PATH: &str = "/StatusNotifierItem";
 
 /// The object of every icon's menu.
 pub const MENU_PATH: &str = "/StatusNotifierItem/Menu";
+
+/// How many of an icon's balloons are remembered for its cancel. An app cancels the message it has just
+/// replaced or no longer means, not one from long ago.
+const REMEMBERED: usize = 32;
 
 /// The names an item may take, in order (the first free one is used per icon).
 pub fn candidates(pid: u32) -> impl Iterator<Item = String> {
@@ -139,6 +143,9 @@ struct Bus {
     reported: bool,
     /// Sends the balloons as notifications.
     notifier: Arc<Notifier>,
+    /// The last balloons of each icon ([`REMEMBERED`]), by container: the id the icon cancels one by, and
+    /// its notification.
+    balloons: HashMap<u32, VecDeque<(u32, Shown)>>,
 }
 
 impl Bus {
@@ -151,6 +158,7 @@ impl Bus {
             registered: None,
             commands,
             reported: false,
+            balloons: HashMap::new(),
         }
     }
 
@@ -215,10 +223,12 @@ impl Bus {
             Event::Undocked { container } => self.undock(container),
             Event::Notify {
                 container,
+                id,
                 title,
                 text,
                 timeout,
-            } => self.notify(container, &title, &text, timeout),
+            } => self.notify(container, id, &title, &text, timeout),
+            Event::Cancel { container, id } => self.cancel(container, id),
         }
     }
 
@@ -283,6 +293,8 @@ impl Bus {
     }
 
     fn undock(&mut self, container: u32) {
+        // (its notifications stay on the desktop)
+        self.balloons.remove(&container);
         // dropping the icon's connection ends its unique name: the watcher (and the desktop) drops the item
         if let Some(icon) = self.items.remove(&container) {
             crate::vlog!(
@@ -292,10 +304,32 @@ impl Bus {
         }
     }
 
-    fn notify(&mut self, container: u32, title: &str, text: &str, timeout: i32) {
-        let _ = container;
-        if let Err(e) = self.notifier.send(title, title, text, timeout) {
-            crate::vlog!("-showwindows: tray: no notification ({e}): {title}: {text}");
+    fn notify(&mut self, container: u32, id: u32, title: &str, text: &str, timeout: i32) {
+        match self.notifier.send(title, title, text, timeout) {
+            Ok(shown) => {
+                let last = self.balloons.entry(container).or_default();
+                last.truncate(REMEMBERED - 1);
+                last.push_front((id, shown));
+            }
+            Err(e) => {
+                crate::vlog!("-showwindows: tray: no notification ({e}): {title}: {text}");
+            }
+        }
+    }
+
+    /// The icon takes its balloon `id` back: that notification is closed, no other one.
+    fn cancel(&mut self, container: u32, id: u32) {
+        let Some(last) = self.balloons.get_mut(&container) else {
+            return;
+        };
+        // (the newest of them, should a client count from the start again)
+        let Some(at) = last.iter().position(|(balloon, _)| *balloon == id) else {
+            return;
+        };
+        if let Some((_, shown)) = last.remove(at)
+            && let Err(e) = shown.close()
+        {
+            crate::vlog!("-showwindows: tray: balloon {id} of icon {container:#x}: {e}");
         }
     }
 }
@@ -409,6 +443,58 @@ mod tests {
             "the icon's connection is still on the bus as {first_name}"
         );
         assert!(owner_of(&watcher_conn, &names[1]).is_some());
+    }
+
+    /// A cancel names one message of one icon. (GNOME closes a notification only for the connection that
+    /// sent it.)
+    #[test]
+    fn a_cancel_closes_the_balloon_it_names() {
+        use crate::xvfb::tray::notify::tests::{Call, serve_notifications};
+        let Some(bus) = bus() else { return };
+        let (_server, calls) = serve_notifications(&bus);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut tray = Bus::new(
+            connect(Some(&bus.address)).unwrap(),
+            Some(bus.address.clone()),
+            tx,
+        );
+        let balloon = |container, id, text: &str| Event::Notify {
+            container,
+            id,
+            title: "Title".into(),
+            text: text.into(),
+            timeout: 0,
+        };
+        // every icon counts from 1
+        tray.event(balloon(0x10, 1, "first"));
+        tray.event(balloon(0x10, 2, "second"));
+        tray.event(balloon(0x20, 1, "another icon's"));
+        let shown = std::mem::take(&mut *calls.lock().unwrap());
+        let sender = shown[0].sender().to_string();
+        let ids: Vec<(u32, &str)> = shown
+            .iter()
+            .map(|c| match c {
+                Call::Notify { id, body, .. } => (*id, body.as_str()),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        let want = [(101, "first"), (102, "second"), (103, "another icon's")];
+        assert_eq!(ids, want);
+        // the first icon's first one, once; a number it never used; and one of an icon that is gone
+        for (container, id) in [(0x10, 1), (0x10, 1), (0x10, 3), (0x30, 1)] {
+            tray.event(Event::Cancel { container, id });
+        }
+        let close = |id| Call::Close {
+            sender: sender.clone(),
+            id,
+        };
+        assert_eq!(*calls.lock().unwrap(), [close(101)]);
+        tray.event(Event::Undocked { container: 0x10 });
+        for container in [0x10, 0x20] {
+            tray.event(Event::Cancel { container, id: 1 });
+            tray.event(Event::Cancel { container, id: 2 });
+        }
+        assert_eq!(*calls.lock().unwrap(), [close(101), close(103)]);
     }
 
     /// What a StatusNotifier host sees of an X icon that only draws itself again: `NewIcon`, and then the

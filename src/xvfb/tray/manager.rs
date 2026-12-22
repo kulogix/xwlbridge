@@ -50,11 +50,11 @@ const IDLE: Duration = Duration::from_millis(100);
 /// The shortest time between two reads of one icon's pixels (see [`MAX_ICON_UPDATES`]).
 const READ_INTERVAL: Duration = Duration::from_millis(1000 / MAX_ICON_UPDATES as u64);
 
-// `_NET_SYSTEM_TRAY_OPCODE`'s message types.
+// `_NET_SYSTEM_TRAY_OPCODE`'s opcodes (the freedesktop.org system tray protocol; GNOME Shell's
+// na-tray-manager.c has the same three).
 const REQUEST_DOCK: u32 = 0;
 const BEGIN_MESSAGE: u32 = 1;
-const MESSAGE_DATA: u32 = 2;
-const CANCEL_MESSAGE: u32 = 3;
+const CANCEL_MESSAGE: u32 = 2;
 
 /// What the tray tells the bus thread.
 #[derive(Clone, Debug)]
@@ -65,13 +65,16 @@ pub enum Event {
     Look { container: u32, look: Box<Look> },
     /// The icon is gone.
     Undocked { container: u32 },
-    /// A balloon message (`_NET_SYSTEM_TRAY_BEGIN_MESSAGE`), whole.
+    /// A balloon message (`SYSTEM_TRAY_BEGIN_MESSAGE`), whole. The icon may cancel it by its `id`.
     Notify {
         container: u32,
+        id: u32,
         title: String,
         text: String,
         timeout: i32,
     },
+    /// The icon takes its balloon message `id` back (`SYSTEM_TRAY_CANCEL_MESSAGE`).
+    Cancel { container: u32, id: u32 },
 }
 
 /// Starts the tray on `display` (the agent's X server), for `screen`, its icons on the session bus at
@@ -178,7 +181,7 @@ struct Atoms {
     manager: u32,
     selection: u32,
     opcode: u32,
-    /// `_NET_SYSTEM_TRAY_MESSAGE_DATA`: the message type GTK and Qt send balloon text with.
+    /// `_NET_SYSTEM_TRAY_MESSAGE_DATA`: the message type balloon text is sent with.
     message_data: u32,
     orientation: u32,
     icon_size: u32,
@@ -218,11 +221,6 @@ impl Atoms {
     }
 }
 
-/// A balloon being reassembled (the timeout comes with its `BEGIN_MESSAGE`, the text after it).
-struct Balloon {
-    timeout: i32,
-}
-
 struct Manager {
     conn: RustConnection,
     /// -engine xwayland: the Wayland seat the reverse pointer moves by.
@@ -233,8 +231,6 @@ struct Manager {
     atoms: Atoms,
     icons: HashMap<u32, Icon>,
     balloons: Balloons,
-    /// The balloon each icon has open (by icon window).
-    open: HashMap<u32, Balloon>,
     events: Option<Sender<Event>>,
     /// What the desktop has been told of each icon's look, by container.
     told: HashMap<u32, Look>,
@@ -315,7 +311,6 @@ impl Manager {
             atoms,
             icons: HashMap::new(),
             balloons: Balloons::new(),
-            open: HashMap::new(),
             events: None,
             told: HashMap::new(),
             last_poll: Instant::now(),
@@ -568,43 +563,50 @@ impl Manager {
     }
 
     fn client_message(&mut self, e: &ClientMessageEvent) -> Result<(), AnyError> {
+        // An opcode message has 32-bit data. Bytes are a balloon's text from a client that sends it with
+        // this type instead of _NET_SYSTEM_TRAY_MESSAGE_DATA: no opcode can be read out of them.
+        if e.format == 8 {
+            let bytes = e.data.as_data8();
+            self.message_data(e.window, &bytes);
+            return Ok(());
+        }
         let data = e.data.as_data32();
         match data[1] {
             REQUEST_DOCK => self.dock(data[2])?,
             BEGIN_MESSAGE => {
                 // data[2] is the timeout, data[3] the length, data[4] the id; the icon is the message's
-                // window (as GTK's and Qt's tray code send it), not the manager's
+                // window (as GTK's and Tk's tray code sends it), not the manager's
                 let mut header = [0u8; 40];
-                header[0..4].copy_from_slice(&data[2].to_ne_bytes());
-                header[4..8].copy_from_slice(&data[3].to_ne_bytes());
-                let h = self.balloons.begin(e.window, &header);
-                self.open.insert(e.window, Balloon { timeout: h.timeout });
+                for (at, value) in data[2..].iter().enumerate() {
+                    header[at * 4..at * 4 + 4].copy_from_slice(&value.to_ne_bytes());
+                }
+                self.balloons.begin(e.window, &header);
             }
-            // (some clients send the text with the opcode type instead of _NET_SYSTEM_TRAY_MESSAGE_DATA)
-            MESSAGE_DATA => {
-                let bytes = e.data.as_data8();
-                self.message_data(e.window, &bytes);
-            }
-            // data[2] is the balloon's id, not an icon: the icon is the message's window
+            // data[2] is the balloon's id, not an icon: the icon is the message's window. The balloon may
+            // still be on its way or shown already
             CANCEL_MESSAGE => {
-                self.balloons.cancel(e.window);
-                self.open.remove(&e.window);
+                self.balloons.cancel(e.window, data[2]);
+                if let Some(icon) = self.icons.get(&e.window) {
+                    self.send(Event::Cancel {
+                        container: icon.container,
+                        id: data[2],
+                    });
+                }
             }
             _ => {}
         }
         Ok(())
     }
 
-    /// Text of a balloon: one 20-byte segment (`_NET_SYSTEM_TRAY_MESSAGE_DATA`, or `MESSAGE_DATA` sent with
-    /// the opcode type). The message goes out as a notification once the length announced is there.
+    /// Text of a balloon: one 20-byte segment. The message goes out as a notification once the length
+    /// announced is there.
     fn message_data(&mut self, icon: u32, bytes: &[u8]) {
         if !self.icons.contains_key(&icon) {
             return;
         }
-        let Some((_, text)) = self.balloons.data(icon, bytes) else {
+        let Some((header, text)) = self.balloons.data(icon, bytes) else {
             return;
         };
-        let timeout = self.open.get(&icon).map_or(0, |b| b.timeout);
         let container = self.icons.get(&icon).map(|i| i.container);
         let title = container
             .and_then(|c| self.told.get(&c))
@@ -613,9 +615,10 @@ impl Manager {
         if let Some(container) = container {
             self.send(Event::Notify {
                 container,
+                id: header.id,
                 title,
                 text,
-                timeout,
+                timeout: header.timeout,
             });
         }
     }
@@ -704,8 +707,7 @@ impl Manager {
         let Some(icon) = self.icons.remove(&w) else {
             return;
         };
-        self.balloons.cancel(w);
-        self.open.remove(&w);
+        self.balloons.forget(w);
         self.read.remove(&w);
         self.pending.retain(|p| *p != w);
         // the icon's client may have destroyed it, and its Damage with it
@@ -1175,7 +1177,7 @@ pub(super) mod tests {
     use super::*;
     use crate::xvfb::tests::TestXvfb;
     use x11rb::protocol::composite::{self, Redirect};
-    use x11rb::protocol::xproto::{CreateGCAux, Rectangle};
+    use x11rb::protocol::xproto::{ClientMessageData, CreateGCAux, Rectangle};
 
     /// How long a test waits for what must come (a loaded machine is slow, a missing event never comes).
     pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -1227,6 +1229,18 @@ pub(super) mod tests {
             unreachable!()
         }
 
+        /// The next thing the desktop is told of a balloon: its id, and its text (`None`: it is cancelled).
+        fn balloon(&self) -> (u32, Option<String>) {
+            let events = self.events.as_ref().unwrap();
+            loop {
+                match events.recv_timeout(PATIENCE).expect("news of a balloon") {
+                    Event::Notify { id, text, .. } => return (id, Some(text)),
+                    Event::Cancel { id, .. } => return (id, None),
+                    _ => {}
+                }
+            }
+        }
+
         /// Ends the tray: how many times its loop woke up.
         fn stop(mut self) -> usize {
             self.stop.store(true, Ordering::SeqCst);
@@ -1261,6 +1275,8 @@ pub(super) mod tests {
         conn: RustConnection,
         window: u32,
         gc: u32,
+        /// The tray's window.
+        tray: u32,
     }
 
     impl TestIcon {
@@ -1305,7 +1321,50 @@ pub(super) mod tests {
             conn.send_event(false, owner, EventMask::NO_EVENT, dock)
                 .unwrap();
             conn.flush().unwrap();
-            TestIcon { conn, window, gc }
+            TestIcon {
+                conn,
+                window,
+                gc,
+                tray: owner,
+            }
+        }
+
+        /// Sends the tray a message about this icon, of the type `atom` (what GTK's and Tk's tray code does
+        /// for a balloon: the message's window is the icon, and it goes to the tray's window).
+        fn send(&self, atom: &str, format: u8, data: impl Into<ClientMessageData>) {
+            let atom = self.conn.intern_atom(false, atom.as_bytes()).unwrap();
+            let event = ClientMessageEvent {
+                response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
+                format,
+                sequence: 0,
+                window: self.window,
+                type_: atom.reply().unwrap().atom,
+                data: data.into(),
+            };
+            self.conn
+                .send_event(false, self.tray, EventMask::NO_EVENT, event)
+                .unwrap();
+            self.conn.flush().unwrap();
+        }
+
+        /// Announces the balloon `id` with `length` bytes of text.
+        fn begin(&self, id: u32, length: usize) {
+            let data = [x11rb::CURRENT_TIME, 1, 5000, length as u32, id];
+            self.send("_NET_SYSTEM_TRAY_OPCODE", 32, data);
+        }
+
+        /// Text of the announced balloon, in messages of the type `atom`.
+        fn text(&self, atom: &str, text: &str) {
+            for part in text.as_bytes().chunks(20) {
+                let mut data = [0u8; 20];
+                data[..part.len()].copy_from_slice(part);
+                self.send(atom, 8, data);
+            }
+        }
+
+        fn cancel(&self, id: u32) {
+            let data = [x11rb::CURRENT_TIME, 2, id, 0, 0];
+            self.send("_NET_SYSTEM_TRAY_OPCODE", 32, data);
         }
 
         /// The application draws its icon again: all `rgb`. Nothing else changes (no property).
@@ -1340,6 +1399,50 @@ pub(super) mod tests {
             tray.shows(n * 0x10_1010);
             std::thread::sleep(Duration::from_millis(u64::from(n % 3) * 70));
         }
+    }
+
+    const TEXT: &str = "_NET_SYSTEM_TRAY_MESSAGE_DATA";
+
+    #[test]
+    fn a_balloon_is_cancelled_by_its_id() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::dock(&xvfb);
+        let whole = |id, text: &str| (id, Some(text.to_string()));
+        icon.begin(1, 28);
+        icon.text(TEXT, "hello world, how are you the");
+        assert_eq!(tray.balloon(), whole(1, "hello world, how are you the"));
+        // the one that is shown, while the next one is on its way: that one still arrives whole
+        icon.begin(2, 30);
+        icon.text(TEXT, "twenty bytes of text");
+        icon.cancel(1);
+        icon.text(TEXT, " and ten  ");
+        assert_eq!(tray.balloon(), (1, None));
+        assert_eq!(tray.balloon(), whole(2, "twenty bytes of text and ten  "));
+        // the one on its way: its text never arrives, and the next one does
+        icon.begin(3, 40);
+        icon.text(TEXT, "twenty bytes of text");
+        icon.cancel(3);
+        icon.text(TEXT, "twenty more, too late");
+        icon.begin(4, 5);
+        icon.text(TEXT, "after");
+        assert_eq!(tray.balloon(), (3, None));
+        assert_eq!(tray.balloon(), whole(4, "after"));
+    }
+
+    #[test]
+    fn text_sent_with_the_opcode_type_is_still_text() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::dock(&xvfb);
+        icon.begin(1, 28);
+        icon.text("_NET_SYSTEM_TRAY_OPCODE", "hello world, how are you the");
+        let text = "hello world, how are you the".to_string();
+        assert_eq!(tray.balloon(), (1, Some(text)));
     }
 
     #[test]

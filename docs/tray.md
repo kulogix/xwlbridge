@@ -24,8 +24,9 @@ tray, and it shows what the icons do in GNOME's top bar:
   becomes a GNOME notification: `SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA`
   chunks (20 bytes each, a length that need not be a multiple of 20) are reassembled per icon; the
   notification's application name and summary are the icon's title, and the body is the message. GNOME decides how
-  long it shows: the balloon's timeout is passed on, but GNOME Shell does not use it. The application's cancel of a
-  message is not carried out.
+  long it shows: the balloon's timeout is passed on, but GNOME Shell does not use it. When the application cancels a
+  message (`SYSTEM_TRAY_CANCEL_MESSAGE`, by the message's id), its notification is closed and no other one; a message
+  cancelled before it is whole shows nothing.
 - An application's own notifications (`notify-send`, `libnotify`, Qt, Java, Electron) are not the tray's
   business: the programs xwlbridge starts keep the session bus (`DBUS_SESSION_BUS_ADDRESS`), so they go to
   GNOME directly, and with `-showwindows` they behave as for any GNOME application. When the application

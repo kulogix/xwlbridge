@@ -1,17 +1,18 @@
-//! Balloon messages: `_NET_SYSTEM_TRAY_BEGIN_MESSAGE` and `_NET_SYSTEM_TRAY_MESSAGE_DATA`.
+//! Balloon messages: `SYSTEM_TRAY_BEGIN_MESSAGE` and `_NET_SYSTEM_TRAY_MESSAGE_DATA`.
 //!
 //! A tray app shows a balloon (a notification) by sending the tray a `BEGIN_MESSAGE` with a 40-byte header
 //! and then one `MESSAGE_DATA` per chunk of at most 20 bytes of text (the last one NUL-terminated). The
-//! header holds a timeout and a length (32 bits each, native order), then padding. Icons interleave, a
-//! message may be cancelled halfway, and the length is not always a multiple of 20: [`Balloons`] is given
-//! segment after segment and hands back each message whole, with the header it started with.
+//! header holds a timeout, a length and the message's id (32 bits each, native order), then padding. Icons
+//! interleave, a message may be cancelled halfway (by its id), and the length is not always a multiple of 20:
+//! [`Balloons`] is given segment after segment and hands back each message whole, with the header it started
+//! with.
 
 use std::collections::HashMap;
 
 /// The longest text a single message may have (anything longer is a client that lost track, not a balloon).
 pub const MAX_TEXT: usize = 64 * 1024;
 
-/// The 40-byte `BEGIN_MESSAGE` header: a timeout and a length, 32 bits each, native order.
+/// The 40-byte `BEGIN_MESSAGE` header: a timeout, a length and an id, 32 bits each, native order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Header {
     /// How long the balloon should stay up, in milliseconds (0: the notification server's choice, negative:
@@ -19,12 +20,14 @@ pub struct Header {
     pub timeout: i32,
     /// How many bytes of text follow.
     pub length: u32,
+    /// The number the client cancels the message by. Each icon counts its own.
+    pub id: u32,
 }
 
 impl Header {
-    /// The header in `data`: the timeout at offset 0 and the length at offset 4 (what GTK's, Qt's and the
-    /// other toolkits' tray code writes). A length that makes no sense (negative, or more text than a
-    /// balloon has) is read as none.
+    /// The header in `data`: the timeout at offset 0, the length at offset 4 and the id at offset 8 (the
+    /// order GTK's and Tk's tray code sends them in). A length that makes no sense (negative, or more text
+    /// than a balloon has) is read as none.
     pub fn parse(data: &[u8; 40]) -> Header {
         let int = |at: usize| {
             let mut b = [0; 4];
@@ -36,6 +39,7 @@ impl Header {
         Header {
             timeout,
             length: length.clamp(0, MAX_TEXT as i32) as u32,
+            id: int(8) as u32,
         }
     }
 }
@@ -100,8 +104,16 @@ impl Balloons {
         ))
     }
 
-    /// `SYSTEM_TRAY_CANCEL_MESSAGE`, or the icon going away: whatever it had started is dropped.
-    pub fn cancel(&mut self, icon: u32) {
+    /// `SYSTEM_TRAY_CANCEL_MESSAGE` for `icon`: its message `id` is dropped if it is not whole yet. One with
+    /// another id goes on.
+    pub fn cancel(&mut self, icon: u32, id: u32) {
+        if self.open.get(&icon).is_some_and(|o| o.header.id == id) {
+            self.open.remove(&icon);
+        }
+    }
+
+    /// The icon is gone: whatever it had started is dropped.
+    pub fn forget(&mut self, icon: u32) {
         self.open.remove(&icon);
     }
 
@@ -165,14 +177,35 @@ mod tests {
         assert!(!b.busy(1));
     }
 
+    fn header_with_id(length: u32, id: u32) -> [u8; 40] {
+        let mut h = header(1000, length);
+        h[8..12].copy_from_slice(&id.to_ne_bytes());
+        h
+    }
+
     #[test]
-    fn a_cancel_forgets_an_incomplete_message() {
+    fn a_cancel_forgets_the_incomplete_message_it_names() {
         let mut b = Balloons::new();
-        b.begin(7, &header(1000, 40));
+        assert_eq!(b.begin(7, &header_with_id(40, 3)).id, 3);
         assert!(b.data(7, b"half").is_none());
-        b.cancel(7);
+        b.cancel(7, 3);
         assert!(!b.busy(7));
         assert!(b.data(7, b"ignored").is_none());
+    }
+
+    #[test]
+    fn a_cancel_of_another_message_leaves_the_incomplete_one() {
+        let mut b = Balloons::new();
+        b.begin(7, &header_with_id(8, 3));
+        b.begin(8, &header_with_id(8, 2));
+        assert!(b.data(7, b"half").is_none());
+        // the icon's message before this one; and the same number on another icon
+        b.cancel(7, 2);
+        b.cancel(9, 3);
+        assert_eq!(b.data(7, b"full").unwrap().1, "halffull");
+        assert!(b.busy(8));
+        b.forget(8);
+        assert!(!b.busy(8));
     }
 
     #[test]

@@ -119,7 +119,6 @@ impl Notifier {
 }
 
 /// A notification that was sent, and where it is taken back.
-#[allow(dead_code)]
 pub struct Shown {
     /// The connection it was sent on: GNOME lets no other one close it.
     conn: Connection,
@@ -130,7 +129,6 @@ pub struct Shown {
 
 impl Shown {
     /// Takes the notification off the desktop. Nothing happens if it is gone already.
-    #[allow(dead_code)]
     pub fn close(&self) -> zbus::Result<()> {
         self.conn.call_method(
             Some(self.server.as_str()),
