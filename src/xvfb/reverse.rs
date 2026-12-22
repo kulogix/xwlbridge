@@ -47,7 +47,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use wayland_client::protocol::{
     wl_buffer, wl_callback, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
@@ -4031,6 +4031,12 @@ struct State {
     /// written, with the window it changed on: refreshed once the entry
     /// landed (`refresh_generated_icon`).
     entry_refresh: HashMap<String, Window>,
+    /// When a generated entry was last handed to the writer thread as in use,
+    /// by app id (`entry_used`), and when the shown windows' were last gone
+    /// over (`shown_entries_used`). Wall-clock times, as the record's file has:
+    /// a suspended machine's days count.
+    entry_uses: HashMap<String, SystemTime>,
+    entry_uses_checked: SystemTime,
     /// The windows whose initial commit show() queued and that are not
     /// flushed yet (`flush_initial_commits`).
     initial_commits_queued: Vec<Window>,
@@ -4796,6 +4802,8 @@ fn new_state(
         pending_entry_bound: early::PENDING_ENTRY_BOUND,
         entry_io: entryio::Writer::new(),
         entry_refresh: HashMap::new(),
+        entry_uses: HashMap::new(),
+        entry_uses_checked: SystemTime::now(),
         initial_commits_queued: Vec::new(),
         chrome_due: Vec::new(),
         blank_buffer: None,
@@ -6762,6 +6770,9 @@ impl State {
             }
             // a shown window has the app id: an early entry is in use now
             self.confirm_provisional(&app_id);
+            if matched {
+                self.entry_used(&app_id);
+            }
         }
         let mut parent = None;
         if let Some(p) = self.transient_for(w)

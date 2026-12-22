@@ -20225,6 +20225,77 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// entry-sweep: a generated entry an earlier run wrote is never written again while its app matches it, so its age
+    /// says nothing of the app's use, and a start's sweep removed the entry of an app used every day after 30 days
+    /// (a pinned icon went with it). A shown window is a use: recorded beside `applications`, never in it (GNOME
+    /// loads every app again for a file touched there), once a day for all of the app's windows, and again for a
+    /// window that stays open; the entry of an app that shows none still goes.
+    #[test]
+    fn the_generated_entry_of_an_app_in_use_is_kept_by_the_next_starts_sweep() {
+        use crate::xvfb::identity;
+        use std::path::Path;
+        use std::time::SystemTime;
+        let mut bed = bed!(true, []);
+        let (root, apps) = early_home(&mut bed, "entry-use");
+        let old = SystemTime::now() - Duration::from_secs(31 * 24 * 60 * 60);
+        let age = |path: &Path| {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(old).unwrap();
+        };
+        let time = |path: &Path| std::fs::metadata(path).unwrap().modified().unwrap();
+        let entry = |name: &str| {
+            let path = apps.join(format!("xwlbridge-{name}.desktop"));
+            let bridge = "/bin/xwlbridge";
+            let text = identity::generated_entry(name, name, bridge, Some("/bin/sh"), None);
+            std::fs::write(&path, text).unwrap();
+            age(&path);
+            path
+        };
+        let (used, unused) = (entry("Used"), entry("Unused"));
+        // (installed since the bridge wrote it an entry: the installed one is its app's)
+        let replaced = entry("Installed");
+        let installed = "[Desktop Entry]\nType=Application\nName=I\nStartupWMClass=Installed\n";
+        std::fs::write(apps.join("installed.desktop"), installed).unwrap();
+        bed.state.desktop_index = None;
+        bed.state.desktop_index_checked = None;
+        let show = |bed: &mut Bed, class: &[u8]| {
+            let w = unmapped(bed, class, true);
+            bed.settle();
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            assert!(bed.state.windows.contains_key(&w));
+        };
+        // the writer thread's end: everything it was sent is on disk
+        let written = |bed: &mut Bed| bed.state.entry_io = super::super::entryio::Writer::new();
+        let uses = root.join("xwlbridge/used");
+        let record = uses.join("xwlbridge-Used.desktop");
+
+        show(&mut bed, b"installed\0Installed\0");
+        written(&mut bed);
+        assert!(!uses.exists(), "an installed app's window records nothing");
+        show(&mut bed, b"used\0Used\0");
+        written(&mut bed);
+        assert!(record.exists(), "the app's first window is recorded");
+        assert_eq!(time(&used), old, "and the entry is not touched");
+        std::fs::remove_file(&record).unwrap();
+        show(&mut bed, b"used\0Used\0");
+        written(&mut bed);
+        assert!(!record.exists(), "its next one that day writes nothing");
+
+        // the windows stay open: a day on, they are a use again
+        bed.state.entry_uses_checked = old;
+        bed.state.entry_uses.insert("Used".to_owned(), old);
+        bed.settle();
+        written(&mut bed);
+        assert!(time(&record) > old, "a window that stays open is recorded");
+        assert_eq!(identity::clean_generated(&apps).unwrap(), 2);
+        assert!(used.exists(), "the app in use keeps its entry");
+        assert!(!unused.exists(), "the unused one's is removed");
+        assert!(!replaced.exists(), "and so is the one GNOME does not use");
+        assert_eq!(bed.state.generated_writes, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn a_wm_class_change_before_the_map_moves_the_early_entry() {
         // V36 T9: WM_CLASS changed after the early write, before the map: the

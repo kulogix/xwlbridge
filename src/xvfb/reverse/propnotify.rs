@@ -126,7 +126,9 @@ impl State {
                         }
                         s.app_id = app_id.clone();
                     }
-                    if !matched {
+                    if matched {
+                        self.entry_used(&app_id);
+                    } else {
                         self.queue_generated_desktop(e.window, &app_id, &class);
                     }
                     // a shown window has the app id: an early entry is in use

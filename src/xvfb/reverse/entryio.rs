@@ -28,8 +28,12 @@
 //! the entry: the one-entry-per-app rule), and a `_NET_WM_ICON` change that
 //! arrives meanwhile is remembered and refreshed once the entry has landed.
 //!
+//! The thread also records, at most once a day for an entry, that a window of
+//! the entry's app is shown (`State::entry_used`), so that the sweep of the
+//! unused entries keeps it.
+//!
 //! One thread serves all jobs, started at the first one (a bridge that never
-//! writes an entry has none), so two writes of one file never run at once. One
+//! uses an entry has none), so two writes of one file never run at once. One
 //! job that panics is that job's failure and not the thread's ([`work`]): it is
 //! answered as the failed write [`Job::run`] answers an I/O error, so the loop
 //! takes the app's count with its answer and the app can still get an entry,
@@ -38,13 +42,14 @@
 //! bookkeeping needs the outcome before the window can be shown or destroyed);
 //! it first lets the jobs in flight land.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
+use std::time::SystemTime;
 
 use x11rb::protocol::xproto::Window;
 
@@ -292,11 +297,32 @@ impl Shared {
     }
 }
 
+/// What the writer thread is sent.
+enum Task {
+    Write(Job),
+    /// The generated entry `path` in `applications` is in use now
+    /// ([`identity::record_use`]). Nothing waits for it: it has no answer.
+    Used {
+        applications: PathBuf,
+        path: PathBuf,
+    },
+}
+
+/// Records an entry's use ([`Task::Used`]).
+fn record_use(applications: &Path, path: &Path) {
+    if let Err(e) = identity::record_use(applications, path, SystemTime::now()) {
+        crate::vlog!(
+            "-showwindows: can't record that {} is in use: {e}",
+            path.display()
+        );
+    }
+}
+
 /// The writer thread and what the reverse thread knows of its jobs.
 pub(super) struct Writer {
     shared: Arc<Shared>,
     /// None until the first job (and after the thread is gone).
-    tx: Option<mpsc::Sender<Job>>,
+    tx: Option<mpsc::Sender<Task>>,
     thread: Option<thread::JoinHandle<()>>,
     /// The jobs submitted and not yet taken, by app id.
     in_flight: HashMap<String, usize>,
@@ -335,13 +361,29 @@ impl Writer {
             self.start();
         }
         let job = match self.tx.as_ref() {
-            Some(tx) => match tx.send(job) {
-                Ok(()) => return,
-                Err(mpsc::SendError(job)) => job,
+            Some(tx) => match tx.send(Task::Write(job)) {
+                Ok(()) | Err(mpsc::SendError(Task::Used { .. })) => return,
+                Err(mpsc::SendError(Task::Write(job))) => job,
             },
             None => job,
         };
         self.shared.finish(job.run());
+    }
+
+    /// A window of the app of the generated entry `path` in `applications` is
+    /// shown: the thread records it (without a thread, this does).
+    pub(super) fn used(&mut self, applications: PathBuf, path: PathBuf) {
+        if self.tx.is_none() {
+            self.start();
+        }
+        let task = Task::Used { applications, path };
+        let unsent = match self.tx.as_ref() {
+            Some(tx) => tx.send(task).err().map(|mpsc::SendError(task)| task),
+            None => Some(task),
+        };
+        if let Some(Task::Used { applications, path }) = unsent {
+            record_use(&applications, &path);
+        }
     }
 
     fn start(&mut self) {
@@ -481,7 +523,7 @@ impl Drop for Writer {
 }
 
 /// The writer thread.
-fn work(shared: &Shared, rx: &mpsc::Receiver<Job>) {
+fn work(shared: &Shared, rx: &mpsc::Receiver<Task>) {
     /// Marks the thread ended, however it ends.
     struct Exit<'a>(&'a Shared);
     impl Drop for Exit<'_> {
@@ -491,9 +533,16 @@ fn work(shared: &Shared, rx: &mpsc::Receiver<Job>) {
         }
     }
     let _exit = Exit(shared);
-    while let Ok(job) = rx.recv() {
+    while let Ok(task) = rx.recv() {
         #[cfg(test)]
         shared.gate.pass();
+        let job = match task {
+            Task::Write(job) => job,
+            Task::Used { applications, path } => {
+                record_use(&applications, &path);
+                continue;
+            }
+        };
         // (v_entryio2: a panic inside one job is that job's failure, and the
         // thread's end with it would strand the app — its `Done` is what takes
         // the job's `in_flight` count, and without it `busy_with` refuses that
@@ -555,6 +604,46 @@ impl State {
     pub(super) fn generated_entries_turn(&mut self) {
         self.entry_writes_done();
         self.pending_entries_due();
+        self.shown_entries_used();
+    }
+
+    /// A window of `app_id` is shown. When GNOME has it under the entry the
+    /// bridge generated, that entry is in use: the writer thread records it, so
+    /// that a later start's sweep ([`identity::clean_generated`]) keeps an app
+    /// that is still used, however old its entry. The first window of an app
+    /// in a day costs that; the others, and those of installed apps, nothing.
+    pub(super) fn entry_used(&mut self, app_id: &str) {
+        let now = SystemTime::now();
+        let known = self.entry_uses.get(app_id);
+        if known.is_some_and(|at| identity::used_lately(*at, now))
+            || !self.desktop_files
+            || self.screen_mode()
+            || !self.desktop_index().generated_for(app_id)
+        {
+            return;
+        }
+        let Some(dir) = self.generated_applications_dir() else {
+            return;
+        };
+        let Some(path) = identity::generated_path(&dir, app_id) else {
+            return;
+        };
+        self.entry_uses.insert(app_id.to_owned(), now);
+        self.entry_io.used(dir, path);
+    }
+
+    /// Once a day the windows that are shown are uses of their entries again:
+    /// an app may stay open for longer than an unused entry is kept.
+    fn shown_entries_used(&mut self) {
+        let now = SystemTime::now();
+        if identity::used_lately(self.entry_uses_checked, now) {
+            return;
+        }
+        self.entry_uses_checked = now;
+        let shown: HashSet<String> = self.windows.values().map(|s| s.app_id.clone()).collect();
+        for app_id in shown {
+            self.entry_used(&app_id);
+        }
     }
 
     /// The entries the writer thread finished since the last turn, worked

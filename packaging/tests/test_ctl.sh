@@ -692,8 +692,10 @@ printf '[Desktop Entry]\nType=Application\nName=Top\nX-Xwlbridge-Generated=true\
 printf '[Desktop Entry]\nType=Application\nName=Not ours\n' >"$APPS/xwlbridge-foreign.desktop"
 for n in one two; do printf '[Desktop Entry]\nType=Application\nName=%s\nX-Xwlbridge-Generated=true\nExec=true\nX-Xwlbridge-NoExec=true\n' "$n" >"$DE/$n.desktop"; done
 printf '[Desktop Entry]\nType=Application\nName=Not ours\n' >"$DE/other.desktop"
+mkdir -p "$HDE/.local/share/xwlbridge/used"; : >"$HDE/.local/share/xwlbridge/used/xwlbridge-top.desktop"
 out=$(HOME=$HDE XDG_CONFIG_HOME= XDG_DATA_HOME= FAKE_DIR=$T PATH="$T/fakebin:$T/empty:$SYS" bash "$HDE/.local/share/xwlbridge/uninstall.sh" 2>&1); rc=$?
 check "uninstall removes only the marked generated desktop entries in both places" bash -c '[ $1 -eq 0 ] && [ ! -e "$2/xwlbridge-top.desktop" ] && [ ! -e "$3/one.desktop" ] && [ ! -e "$3/two.desktop" ] && [ -f "$2/xwlbridge-foreign.desktop" ] && [ -f "$3/other.desktop" ] && grep -q "removed 3 generated desktop entry(s)" <<<"$4"' _ $rc "$APPS" "$DE" "$out"
+check "  ...and the records of their last use, so that nothing of ours is left there" test ! -e "$HDE/.local/share/xwlbridge"
 rm -rf "$HDE"
 
 # a user whose RealVNC settings already choose the port: left to RealVNC

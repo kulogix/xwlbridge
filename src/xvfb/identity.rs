@@ -160,6 +160,13 @@ impl DesktopIndex {
         })
     }
 
+    /// Whether the entry GNOME takes a window of `app_id` for is the one the
+    /// bridge generated for it (an installed app's comes first).
+    pub fn generated_for(&self, app_id: &str) -> bool {
+        let id = self.startup.get(app_id);
+        id.is_some() && id == generated_desktop_id(app_id).as_ref()
+    }
+
     /// GNOME Shell's four steps: the `WM_CLASS` half that matched, if any.
     pub fn resolve(&self, instance: &str, class: &str) -> Option<String> {
         if self.startup.contains_key(instance) {
@@ -564,10 +571,74 @@ pub fn write_generated(path: &Path, contents: &str) -> io::Result<WriteOutcome> 
     }
 }
 
-/// A generated entry not touched for this long is stale, whichever program it
-/// names (the app may have been removed, or renamed to a path that now exists
-/// again).
+/// A generated entry whose app showed no window for this long ([`last_use`])
+/// is stale, whichever program it names (the app may have been removed, or
+/// renamed to a path that now exists again).
 const GENERATED_STALE_AFTER: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Where, below [`EARLY_LIST_DIR`], the uses of the generated entries are
+/// recorded: one empty file per entry, named like it, whose modification time
+/// is the last recorded use. The entry's own time is not moved: every change in
+/// an applications directory, of a file's times too, reaches GNOME's app
+/// monitor and queues a reload of the shell's app cache.
+const USED_DIR: &str = "used";
+
+/// A use is recorded once the last one known is this old: one small write a
+/// day at most for an entry, however many windows its app shows.
+pub const RECORD_USE_AFTER: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Whether `at` is less than [`RECORD_USE_AFTER`] ago (a time in the future,
+/// of a clock set back since, is).
+pub fn used_lately(at: SystemTime, now: SystemTime) -> bool {
+    now.duration_since(at).unwrap_or_default() < RECORD_USE_AFTER
+}
+
+/// Where the uses of the generated entries of `applications` are recorded.
+fn uses_dir(applications: &Path) -> Option<PathBuf> {
+    Some(applications.parent()?.join(EARLY_LIST_DIR).join(USED_DIR))
+}
+
+/// When the generated entry at `path` was last known to be in use: when it was
+/// written, or its last recorded use.
+fn last_use(applications: &Path, path: &Path) -> Option<SystemTime> {
+    let modified = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    let record = uses_dir(applications).zip(path.file_name());
+    modified(path).max(record.and_then(|(dir, name)| modified(&dir.join(name))))
+}
+
+/// Records that the generated entry at `path` in `applications` is in use at
+/// `now` (a window of its app is shown), unless that is known for the day
+/// already. A file that is not a generated entry is no entry of ours to keep.
+/// Whether anything was written.
+pub fn record_use(applications: &Path, path: &Path, now: SystemTime) -> io::Result<bool> {
+    if !fs::read(path).is_ok_and(|c| is_generated(&String::from_utf8_lossy(&c)))
+        || last_use(applications, path).is_some_and(|at| used_lately(at, now))
+    {
+        return Ok(false);
+    }
+    let Some((dir, name)) = uses_dir(applications).zip(path.file_name()) else {
+        return Ok(false);
+    };
+    fs::create_dir_all(&dir)?;
+    let mut create = fs::OpenOptions::new();
+    let record = create.create(true).truncate(true).write(true);
+    record.open(dir.join(name))?.set_modified(now)?;
+    Ok(true)
+}
+
+/// Removes the recorded uses of entries that are gone.
+fn forget_uses(applications: &Path) {
+    let Some(records) = uses_dir(applications).and_then(|dir| fs::read_dir(dir).ok()) else {
+        return;
+    };
+    for record in records.flatten() {
+        if record.file_type().is_ok_and(|t| t.is_file())
+            && !applications.join(record.file_name()).exists()
+        {
+            let _ = fs::remove_file(record.path());
+        }
+    }
+}
 
 /// What a generated entry's `Exec` runs: the app's argv[0], no program
 /// (`Exec=true` with `X-Xwlbridge-NoExec=true`), or something not written by
@@ -647,9 +718,14 @@ pub fn migrate_generated(applications: &Path) -> io::Result<usize> {
 
 /// Removes the generated entries in `dir` that no longer serve: regular
 /// `*.desktop` files carrying [`is_generated`]'s marker whose `Exec` program is
-/// gone, or that have not been modified for 30 days. A file without the marker
-/// is never touched, and symlinks are neither followed nor removed.
-fn clean_generated_in(dir: &Path, remove_when_empty: bool) -> io::Result<usize> {
+/// gone, or whose app showed no window for 30 days ([`last_use`]). A file
+/// without the marker is never touched, and symlinks are neither followed nor
+/// removed.
+fn clean_generated_in(
+    applications: &Path,
+    dir: &Path,
+    remove_when_empty: bool,
+) -> io::Result<usize> {
     let now = SystemTime::now();
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -678,10 +754,8 @@ fn clean_generated_in(dir: &Path, remove_when_empty: bool) -> io::Result<usize> 
         if !is_generated(&contents) {
             continue;
         }
-        let stale = fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|m| now.duration_since(m).ok())
+        let stale = last_use(applications, &path)
+            .and_then(|at| now.duration_since(at).ok())
             .is_some_and(|age| age > GENERATED_STALE_AFTER);
         let remove = stale
             || match generated_exec(&contents) {
@@ -708,8 +782,10 @@ fn clean_generated_in(dir: &Path, remove_when_empty: bool) -> io::Result<usize> 
 /// never removed, and the old subdirectory goes when it is left empty.
 /// Returns how many files were removed.
 pub fn clean_generated(applications: &Path) -> io::Result<usize> {
-    let mut removed = clean_generated_in(applications, false)?;
-    removed += clean_generated_in(&applications.join(LEGACY_GENERATED_DIR), true)?;
+    let mut removed = clean_generated_in(applications, applications, false)?;
+    let legacy = applications.join(LEGACY_GENERATED_DIR);
+    removed += clean_generated_in(applications, &legacy, true)?;
+    forget_uses(applications);
     Ok(removed)
 }
 
@@ -1680,6 +1756,65 @@ mod tests {
         make_stale(&path);
         assert_eq!(clean_generated(&dir).unwrap(), 1);
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn an_entry_in_use_outlives_the_thirty_days_and_an_unused_one_does_not() {
+        const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+        let temp = TempDir::new();
+        let (dir, used) = generated_at(&temp, "xwlbridge-used.desktop", Some("/bin/sh"));
+        let (_, unused) = generated_at(&temp, "xwlbridge-unused.desktop", Some("/bin/sh"));
+        let uses = temp.path.join("xwlbridge/used");
+        let now = SystemTime::now();
+        let set = |path: &Path, at| {
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_modified(at).unwrap();
+        };
+        let time = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+        // both were written 31 days ago; one app shows windows today: one
+        // write, and none for its other windows of the day
+        for path in [&used, &unused] {
+            set(path, now - 31 * DAY);
+        }
+        assert!(record_use(&dir, &used, now).unwrap());
+        let record = uses.join("xwlbridge-used.desktop");
+        let recorded = time(&record);
+        assert!(!record_use(&dir, &used, now + DAY / 2).unwrap());
+        assert_eq!(time(&record), recorded);
+        // (the entry itself is not touched: GNOME would load every app again)
+        assert_eq!(time(&used), now - 31 * DAY);
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(used.exists() && !unused.exists());
+        // the next day's first window is a write again
+        assert!(record_use(&dir, &used, now + DAY).unwrap());
+        assert!(time(&record) > recorded);
+        // not used any more: gone 30 days after the last use, its record too
+        set(&record, now - 29 * DAY);
+        assert_eq!(clean_generated(&dir).unwrap(), 0);
+        assert!(used.exists());
+        set(&record, now - 31 * DAY);
+        assert_eq!(clean_generated(&dir).unwrap(), 1);
+        assert!(!used.exists() && !record.exists());
+    }
+
+    #[test]
+    fn only_a_generated_entrys_use_is_recorded() {
+        let temp = TempDir::new();
+        let dir = temp.applications("applications");
+        let foreign = dir.join("xwlbridge-foreign.desktop");
+        fs::write(
+            &foreign,
+            "[Desktop Entry]\nType=Application\nName=Not ours\n",
+        )
+        .unwrap();
+        make_stale(&foreign);
+        let now = SystemTime::now();
+        assert!(!record_use(&dir, &foreign, now).unwrap());
+        assert!(!record_use(&dir, &dir.join("xwlbridge-none.desktop"), now).unwrap());
+        assert!(!temp.path.join("xwlbridge").exists());
+        // a new entry was written today: that is its use
+        let (_, new) = generated_at(&temp, "xwlbridge-new.desktop", Some("/bin/sh"));
+        assert!(!record_use(&dir, &new, now).unwrap());
     }
 
     #[test]

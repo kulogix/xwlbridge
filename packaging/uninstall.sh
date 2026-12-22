@@ -131,6 +131,11 @@ if [ -d "$EARLY_DIR" ] && [ ! -L "$EARLY_DIR" ]; then
   for f in "$EARLY_DIR"/early-entries.*; do
     [ -f "$f" ] && [ ! -L "$f" ] && rm -f -- "$f"
   done
+  # when each entry's app last showed a window: empty files named like the entries
+  if [ -d "$EARLY_DIR/used" ] && [ ! -L "$EARLY_DIR/used" ]; then
+    rm -f -- "$EARLY_DIR"/used/xwlbridge-*.desktop
+    rmdir -- "$EARLY_DIR/used" 2>/dev/null
+  fi
 fi
 
 # 3. files from the manifest (settings unless --keep-config)
