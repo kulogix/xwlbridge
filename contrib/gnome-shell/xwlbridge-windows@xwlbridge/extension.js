@@ -109,6 +109,9 @@ const AutoAllowDialog = GObject.registerClass({
 // on the window across a disable (the lock screen), so an enable keeps it hidden with the desktop at once, not
 // only once the bridge has told it again
 const KEPT_SHOW_DESKTOP = '_xwlbridgeShowDesktop1';
+// E9b: on a Meta.Workspace, its show-desktop flag as it was at a disable: what an enable starts from where no
+// window tells the flag
+const KEPT_WORKSPACE_FLAG = '_xwlbridgeShowsDesktop1';
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'or-unconstrained', 'initial-state',
@@ -420,15 +423,25 @@ export default class XwlbridgeWindows extends Extension {
         this._hasInhibit = typeof proto.inhibit_mapped === 'function' &&
             typeof proto.uninhibit_mapped === 'function' && typeof proto.hide_from_window_list === 'function' &&
             typeof proto.show_in_window_list === 'function';
-        this._wsShowing = new Map();     // Meta.Workspace (not the active one) -> its show-desktop flag, when set
+        // each workspace's show-desktop flag (Meta.Workspace -> whether it shows the desktop), and the workspaces
+        // whose flag is what it was before a disable, not read off a window yet (_readShowingDesktop)
+        this._showsDesktop = new Map();
+        this._flagUnread = new Set();
         this._activeWs = null;
         this._leaveId = 0;
+        this._leaving = false;           // the activation of _queueLeaveDesktop is under way
         this._below = new Set();         // windows that asked to stay below (Meta.Window)
         this._belowLow = new Map();      // window -> monotonic times of its lowers (the loop guard)
         this._belowWarned = new Set();   // windows whose loop guard was logged for this burst
         this._belowEnforcing = false;
 
-        this._dbus = Gio.DBusExportedObject.wrapJSObject(IFACE_XML, this._methods());
+        // The interface's description is parsed once and kept for as long as the shell has the extension: gjs has GLib
+        // cache its methods by its address and never drops that entry, so the description of an earlier enable,
+        // freed, leaves its entry to a new one at the same address, whose methods are then looked up in freed
+        // memory: calls answered "No such method" until the next enable (gjs 1.88 alone: one enable in six, each
+        // after a collection), and a damaged heap
+        this._ifaceInfo ??= Gio.DBusInterfaceInfo.new_for_xml(IFACE_XML);
+        this._dbus = Gio.DBusExportedObject.wrapJSObject(this._ifaceInfo, this._methods());
         this._dbus.export(Gio.DBus.session, OBJECT_PATH);
         this._nameId = Gio.bus_own_name_on_connection(Gio.DBus.session, BUS_NAME,
             Gio.BusNameOwnerFlags.NONE, null,
@@ -480,21 +493,22 @@ export default class XwlbridgeWindows extends Extension {
             this._workspaceSwitched = true;
             this._queueWorkspaces();
         });
-        // show desktop (W13): the workspace manager's signal (MetaDisplay declares one of the same name but
-        // mutter 50.1 never emits it)
-        this._showingDesktop = this._readShowingDesktop() ?? false;
-        // E9b: each workspace's own flag (mutter keeps one per workspace), read off a witness on it where there
-        // is one; a workspace starts with it unset
+        // E9b: each workspace has its own show-desktop flag (mutter keeps one per workspace). Until a window tells
+        // it, it is what it was at the last disable: it can have changed since (the user's Super+D, a window that
+        // opened behind the lock screen)
         this._activeWs = wm.get_active_workspace();
         for (let i = 0; i < wm.get_n_workspaces(); i++) {
             const ws = wm.get_workspace_by_index(i);
-            if (ws !== this._activeWs && this._readShowingDesktop(ws))
-                this._wsShowing.set(ws, true);
+            this._showsDesktop.set(ws, ws[KEPT_WORKSPACE_FLAG] === true);
+            this._flagUnread.add(ws);
         }
+        // show desktop (W13): the workspace manager's signal (MetaDisplay declares one of the same name but
+        // mutter 50.1 never emits it)
         this._connect(wm, 'showing-desktop-changed', () => this._showingDesktopChanged());
         for (const win of display.list_all_windows())
             this._watchWindow(win);
-        // E9b: windows kept hidden with the desktop before a disable are hidden again before the next frame
+        // E9b: the flags are read now that the windows are known, and the windows kept hidden with the desktop
+        // before a disable are hidden again before the next frame
         this._syncShowDesktop();
         this._setPrevFocus(display.focus_window);
     }
@@ -537,7 +551,10 @@ export default class XwlbridgeWindows extends Extension {
         this._belowLow.clear();
         this._belowWarned.clear();
         this._belowEnforcing = false;
-        this._wsShowing.clear();
+        for (const [ws, shows] of this._showsDesktop)
+            ws[KEPT_WORKSPACE_FLAG] = shows;
+        this._showsDesktop.clear();
+        this._flagUnread.clear();
         this._activeWs = null;
         this._grabWindow = null;
         this._grabActive = false;
@@ -655,8 +672,10 @@ export default class XwlbridgeWindows extends Extension {
         // show-desktop mode, and kept the mode (the window list's exemption) and the keyboard (a hidden window
         // is not focused); a hidden window that does not have the keyboard gets a user time from nothing else
         // (input events set the focus window's). GNOME's own Xwayland leaves the mode for that activation.
+        // The activation that _queueLeaveDesktop itself makes sets it too, and is not one to redo: where it does
+        // not leave the mode, it would be redone at every frame.
         tracked.ids.push(win.connect('notify::user-time', () => {
-            if (tracked.desktopInhibited && global.display.focus_window !== win)
+            if (tracked.desktopInhibited && !this._leaving && global.display.focus_window !== win)
                 this._queueLeaveDesktop(win);
         }));
         tracked.ids.push(win.connect('shown', () => {
@@ -1242,35 +1261,83 @@ export default class XwlbridgeWindows extends Extension {
         return null;
     }
 
-    // A workspace's show-desktop flag (the active one's by default), read off a witness: mutter keeps the flag
-    // private (MetaWorkspace.showing_desktop), but a NORMAL window on that workspace with no transient parent,
-    // not skipping the taskbar (so not hidden from the window list), not minimised and not mapped-inhibited
-    // is not showing on its workspace exactly while that workspace shows the desktop
-    // (meta_window_showing_on_its_workspace; a window on all workspaces is on the active one). null: no such
-    // window, nothing to read it by.
-    _readShowingDesktop(ws = global.workspace_manager.get_active_workspace()) {
+    // A workspace's show-desktop flag, read off a window on it; null: no window there tells it. mutter keeps the
+    // flag private (MetaWorkspace.showing_desktop), but a window that is no desktop component (a DESKTOP, a DOCK,
+    // or hidden from the window list), not minimised and not mapped-inhibited is not showing on its workspace
+    // exactly while that workspace shows the desktop (meta_window_showing_on_its_workspace; a window on all
+    // workspaces is on the active one). An ordinary window tells it as it is: NORMAL, with no transient parent, not
+    // skipping the taskbar (so nobody hid it from the window list). With none, and only for a flag no window has
+    // told yet, one the bridge hides from the list is asked (_readOffListed); after that mutter's signals tell
+    // every change.
+    _readShowingDesktop(ws) {
         if (!this._hasVisibility)
             return null;
         const witness = global.display.list_all_windows().find(win =>
             win.get_window_type() === Meta.WindowType.NORMAL && !win.get_transient_for() &&
-            !win.is_skip_taskbar() && !win.minimized &&
-            !(typeof win.is_mapped_inhibited === 'function' && win.is_mapped_inhibited()) &&
-            win.get_workspace() === ws);
-        return witness ? !witness.showing_on_its_workspace() : null;
+            !win.is_skip_taskbar() && !win.minimized && !this._isMappedInhibited(win) && win.get_workspace() === ws);
+        if (witness)
+            return !witness.showing_on_its_workspace();
+        return this._flagUnread.has(ws) ? this._readOffListed(ws) : null;
     }
 
-    // The flag the root's _NET_SHOWING_DESKTOP says on GNOME's own Xwayland (meta-x11-display.c): read off a
-    // witness where there is one, else as tracked. mutter emits showing-desktop-changed exactly when the
-    // active workspace's flag changes (a show or an unshow that changes it, a switch between workspaces whose
-    // flags differ: meta-workspace-manager.c, workspace.c), so without a witness each signal flips it; a
-    // workspace starts with it unset.
+    // The flag read off a window that is a desktop component only because the bridge hides it from the window list
+    // (a skip-taskbar window: conky, a palette on its own): for the question it is back in the list, and given back
+    // this extension's own inhibit after it. One with a transient parent need not be asked: the parent at the top
+    // is an ordinary window or one of these, or hides it by being minimised.
+    _readOffListed(ws) {
+        for (const [win, entry] of this._windows) {
+            const t = entry.tracked;
+            if (!t || win.get_transient_for() || win.minimized || win.get_workspace() !== ws || !this._listExempt(win))
+                continue;
+            if (t.desktopInhibited)
+                win.uninhibit_mapped();
+            let shows = null;
+            if (!this._isMappedInhibited(win)) {  // by another extension
+                const lifted = this._liftListExemption(win);
+                shows = !win.showing_on_its_workspace();
+                this._restoreListExemption(lifted);
+            }
+            if (t.desktopInhibited)
+                win.inhibit_mapped();
+            if (shows !== null)
+                return shows;
+        }
+        return null;
+    }
+
+    _isMappedInhibited(win) {
+        return typeof win.is_mapped_inhibited === 'function' && win.is_mapped_inhibited();
+    }
+
+    // Takes a workspace's flag off a window there, if one tells it. Returns whether it was another than known.
+    _learnShowingDesktop(ws) {
+        const read = this._readShowingDesktop(ws);
+        if (read === null)
+            return false;
+        this._flagUnread.delete(ws);
+        if (read === this._wsShowsDesktop(ws))
+            return false;
+        this._showsDesktop.set(ws, read);
+        return true;
+    }
+
+    // The flag the root's _NET_SHOWING_DESKTOP says on GNOME's own Xwayland (meta-x11-display.c), for the bridge.
     _showingDesktopNow() {
-        this._showingDesktop = this._readShowingDesktop() ?? this._showingDesktop;
-        return this._showingDesktop;
+        const ws = global.workspace_manager.get_active_workspace();
+        if (this._learnShowingDesktop(ws))
+            this._syncShowDesktop();
+        return this._wsShowsDesktop(ws);
     }
 
+    // mutter emits showing-desktop-changed exactly when the active workspace's flag changes (a show or an unshow
+    // that changes it, a switch between workspaces whose flags differ: meta-workspace-manager.c, workspace.c), so
+    // where no window tells the flag each signal flips it.
     _showingDesktopChanged() {
-        this._showingDesktop = this._readShowingDesktop() ?? !this._showingDesktop;
+        const ws = global.workspace_manager.get_active_workspace();
+        const read = this._readShowingDesktop(ws);
+        if (read !== null)
+            this._flagUnread.delete(ws);
+        this._showsDesktop.set(ws, read ?? !this._wsShowsDesktop(ws));
         // E9b: hidden with it, or shown again, in the same calc-showing pass as every other window
         this._syncShowDesktop();
         // each window's HIDDEN/VISIBLE bits, and the order (windows that are not showing go to the bottom)
@@ -1282,20 +1349,21 @@ export default class XwlbridgeWindows extends Extension {
     // E9b: a switch keeps each workspace's own flag. The new active workspace's is the old one's until mutter's
     // showing-desktop-changed, which it emits right after the switch exactly when the two flags differ
     // (meta_workspace_activate_with_focus): that signal then flips it, as it flips it on a show or an unshow.
+    // From a workspace whose flag no window has told, that says no more than was known there: a window on the new
+    // one is asked, once mutter's signal has come or not, and the windows stay as they are until then.
     _workspaceFlagsSwitched() {
         const now = global.workspace_manager.get_active_workspace();
-        if (now === this._activeWs)
+        const old = this._activeWs;
+        if (now === old)
             return;
-        if (this._activeWs) {
-            if (this._showingDesktop)
-                this._wsShowing.set(this._activeWs, true);
-            else
-                this._wsShowing.delete(this._activeWs);
-        }
         this._activeWs = now;
-        this._wsShowing.delete(now);
-        this._showingDesktop = this._readShowingDesktop(now) ?? this._showingDesktop;
-        this._syncShowDesktop();
+        this._showsDesktop.set(now, this._wsShowsDesktop(old));
+        if (this._flagUnread.has(old)) {
+            this._flagUnread.add(now);
+            return;
+        }
+        this._flagUnread.delete(now);
+        this._applyShowDesktop();
     }
 
     _pruneWorkspaceFlags() {
@@ -1303,18 +1371,27 @@ export default class XwlbridgeWindows extends Extension {
         const live = new Set();
         for (let i = 0; i < wm.get_n_workspaces(); i++)
             live.add(wm.get_workspace_by_index(i));
-        for (const ws of [...this._wsShowing.keys()]) {
-            if (!live.has(ws))
-                this._wsShowing.delete(ws);
+        for (const ws of [...this._showsDesktop.keys()]) {
+            if (!live.has(ws)) {
+                this._showsDesktop.delete(ws);
+                this._flagUnread.delete(ws);
+            }
         }
         this._syncShowDesktop();
     }
 
+    // a workspace mutter has just made starts with its flag unset
     _wsShowsDesktop(ws) {
-        if (!ws)
-            return false;
-        return ws === global.workspace_manager.get_active_workspace()
-            ? this._showingDesktop : this._wsShowing.get(ws) === true;
+        return this._showsDesktop.get(ws) === true;
+    }
+
+    // The windows hidden as their workspaces' flags say, the flags no window has told yet read first if one does now.
+    _syncShowDesktop() {
+        for (const ws of [...this._flagUnread]) {
+            if (this._learnShowingDesktop(ws) && ws === this._activeWs)
+                this._queueWorkspaces();
+        }
+        this._applyShowDesktop();
     }
 
     // E9b. mutter leaves a window shown with the desktop (and stays in show-desktop mode when it is activated) if
@@ -1325,7 +1402,7 @@ export default class XwlbridgeWindows extends Extension {
     // desktop this extension keeps those hidden with Meta.Window.inhibit_mapped. An inhibited window is not
     // showing on its workspace, as a window the desktop hides is not: mutter hides it in the same calc-showing
     // pass, not minimised, and shows it again in the pass that shows the others.
-    _syncShowDesktop() {
+    _applyShowDesktop() {
         if (!this._hasInhibit)
             return;
         for (const [win, entry] of this._windows) {
@@ -1407,39 +1484,50 @@ export default class XwlbridgeWindows extends Extension {
         return null;
     }
 
+    // The windows mutter asks about `win` that the bridge hides from the window list, back in it: mutter then takes
+    // `win` for what it is on GNOME's own Xwayland. For one call to mutter only: _restoreListExemption hides them
+    // again before anything else runs (no frame, no Alt+Tab). Such a window skips the taskbar, so on GNOME's own
+    // Xwayland it has no minimise function; one that is NORMAL here would have one while it is back in the list, so
+    // it is a UTILITY meanwhile: no minimise function, and its skip-taskbar stays (the shell sees no window-list
+    // change).
+    _liftListExemption(win) {
+        const lifted = [];
+        for (const w of this._desktopAsked(win)) {
+            if (!this._windows.get(w)?.tracked?.skipListed)
+                continue;
+            const type = w.get_window_type();
+            const retype = type === Meta.WindowType.NORMAL && typeof w.set_type === 'function';
+            if (retype)
+                w.set_type(Meta.WindowType.UTILITY);
+            w.show_in_window_list();
+            lifted.push([w, retype ? type : null]);
+        }
+        return lifted;
+    }
+
+    // in this order: hidden from the list first, so the NORMAL type finds it skipping the taskbar
+    _restoreListExemption(lifted) {
+        for (const [w, type] of lifted) {
+            w.hide_from_window_list();
+            if (type !== null)
+                w.set_type(type);
+        }
+    }
+
     // An activation, as on GNOME's own Xwayland: mutter's leaves show-desktop mode (minimising the rest of the
     // workspace, then restoring the window's ancestors: meta_window_activate_full) unless the window counts as a
     // desktop component, and for a window this extension keeps hidden with the desktop it counts only through
-    // the window list. So for the activation itself the windows mutter asks about are back in the window list,
-    // and hidden from it again as soon as mutter has acted (nothing runs between: no frame, no Alt+Tab). Such a
-    // window skips the taskbar, so on GNOME's own Xwayland it has no minimise function and the minimise-all
-    // leaves it alone; one that is NORMAL here would have one while it is back in the list (and be minimised,
-    // then restored with the restore animation as an ancestor), so it is a UTILITY meanwhile: no minimise
-    // function, and its skip-taskbar stays (the shell sees no window-list change).
+    // the window list. So for the activation itself the windows mutter asks about are back in the window list
+    // (_liftListExemption). They have no minimise function there either: with one, the minimise-all would take such
+    // a window too, and restore it with the restore animation as an ancestor.
     _activateLeavingDesktop(win, timestamp) {
-        const lifted = [];
-        if (this._hasInhibit && this._showingDesktop &&
-            this._windows.get(win)?.tracked?.desktopHides === true && this._listExempt(win)) {
-            for (const w of this._desktopAsked(win)) {
-                if (!this._windows.get(w)?.tracked?.skipListed)
-                    continue;
-                const type = w.get_window_type();
-                const retype = type === Meta.WindowType.NORMAL && typeof w.set_type === 'function';
-                if (retype)
-                    w.set_type(Meta.WindowType.UTILITY);
-                w.show_in_window_list();
-                lifted.push([w, retype ? type : null]);
-            }
-        }
+        const lifted = this._hasInhibit && this._wsShowsDesktop(global.workspace_manager.get_active_workspace()) &&
+            this._windows.get(win)?.tracked?.desktopHides === true && this._listExempt(win)
+            ? this._liftListExemption(win) : [];
         try {
             win.activate(timestamp);
         } finally {
-            // back in this order: hidden from the list first, so the NORMAL type finds it skipping the taskbar
-            for (const [w, type] of lifted) {
-                w.hide_from_window_list();
-                if (type !== null)
-                    w.set_type(type);
-            }
+            this._restoreListExemption(lifted);
         }
     }
 
@@ -1450,8 +1538,15 @@ export default class XwlbridgeWindows extends Extension {
             return;
         this._leaveId = global.compositor.get_laters().add(Meta.LaterType.BEFORE_REDRAW, () => {
             this._leaveId = 0;
-            if (this._showingDesktop && this._windows.get(win)?.tracked?.desktopInhibited)
+            if (!this._wsShowsDesktop(global.workspace_manager.get_active_workspace()) ||
+                !this._windows.get(win)?.tracked?.desktopInhibited)
+                return GLib.SOURCE_REMOVE;
+            this._leaving = true;
+            try {
                 this._activateLeavingDesktop(win, global.display.get_current_time_roundtrip());
+            } finally {
+                this._leaving = false;
+            }
             return GLib.SOURCE_REMOVE;
         });
     }
@@ -2008,6 +2103,9 @@ export default class XwlbridgeWindows extends Extension {
     }
 
     _flush() {
+        // a flag no window has told yet: something changed, perhaps a window that tells it
+        if (this._flagUnread.has(this._activeWs))
+            this._syncShowDesktop();
         // A switch goes first: it is when mutter publishes _NET_CURRENT_DESKTOP (it leaves it unset until
         // then), and the bridge needs to know that this WorkspacesChanged was a switch.
         if (this._workspaceSwitched) {

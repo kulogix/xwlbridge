@@ -6,7 +6,8 @@
 #   docker run --rm --network none -v "$PWD":/src:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_windows_ext.sh
 #
-# `run_windows_ext.sh i3` (or ONLY=i3) runs the setup and the I3 shortcut-inhibit block alone.
+# `run_windows_ext.sh i3` (or ONLY=i3) runs the setup and the I3 shortcut-inhibit block alone, `showdesktop` the
+# show-desktop block (E9b-M1), `enables` the many enables of the extension.
 # Exit status: 0 when every check passed. The shell's log is printed when something failed (or with -v).
 # SPDX-License-Identifier: MIT
 set -u
@@ -15,8 +16,9 @@ EXT=$HERE/../xwlbridge-windows@xwlbridge
 UUID=xwlbridge-windows@xwlbridge
 VERBOSE=0; [ "${1:-}" = -v ] && VERBOSE=1
 PYARGS=()
-[ "${1:-}" = i3 ] && PYARGS+=(--only i3)
-[ "${ONLY:-}" = i3 ] && PYARGS+=(--only i3)
+for only in i3 showdesktop enables; do
+  if [ "${1:-}" = $only ] || [ "${ONLY:-}" = $only ]; then PYARGS=(--only $only); fi
+done
 command -v gnome-shell >/dev/null || { echo "run_windows_ext.sh: gnome-shell is not installed here" >&2; exit 2; }
 [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { echo "run_windows_ext.sh: no session bus: run it under dbus-run-session" >&2; exit 2; }
 if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
@@ -50,6 +52,8 @@ D=$HOME/.local/share/gnome-shell/extensions/$UUID
 mkdir -p "$D" && cp "$EXT/metadata.json" "$EXT/extension.js" "$D/"
 gsettings set org.gnome.shell enabled-extensions "['$UUID']"
 gsettings set org.gnome.shell disable-user-extensions false
+# no welcome dialog over the desktop: it would keep the show-desktop key from mutter
+gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 LOG=$HOME/gnome-shell.log
 gnome-shell --headless --wayland --no-x11 --unsafe-mode --virtual-monitor 1280x800 --virtual-monitor 1024x768 >"$LOG" 2>&1 &
 GS=$!

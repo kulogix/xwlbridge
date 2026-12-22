@@ -72,6 +72,9 @@ class Wayland:
                 return
             except BlockingIOError:
                 select.select([], [self.sock], [], 1)
+            except (BrokenPipeError, ConnectionResetError):
+                self.dispatch(0)  # says the error the compositor sent before it closed the connection
+                raise
 
     def bind(self, iface, version, handler=None):
         name, ver = self.globals[iface]
@@ -129,7 +132,7 @@ class Wayland:
 class Toplevel:
     """One xdg_toplevel with an shm buffer, redrawn at every configured size."""
 
-    def __init__(self, wl, tag, title='xwlbridge extension test', size=(400, 300), maximized=False):
+    def __init__(self, wl, tag, title='xwlbridge extension test', size=(400, 300), maximized=False, parent=None):
         self.wl = wl
         self.size = size
         self.pending = None
@@ -149,6 +152,8 @@ class Toplevel:
         wl.send(self.xdg_surface, 1, struct.pack('<I', self.toplevel))
         wl.send(self.toplevel, 2, wl_string(title))
         wl.send(self.toplevel, 3, wl_string('org.xwlbridge.ExtensionTest'))
+        if parent is not None:
+            wl.send(self.toplevel, 1, struct.pack('<I', parent.toplevel))  # set_parent
         if tag is not None:
             if wl.tagmgr is None:
                 raise RuntimeError('the compositor offers no xdg_toplevel_tag_manager_v1')
@@ -212,6 +217,9 @@ class Toplevel:
         wl.send(self.toplevel, 0)
         wl.send(self.xdg_surface, 0)
         wl.send(self.surface, 0)
+        # an event already on its way is not answered: to ack a configure of a destroyed object is a protocol error
+        for obj in (self.toplevel, self.xdg_surface, self.surface):
+            wl.handlers.pop(obj, None)
 
 
 class Inhibitor:
@@ -323,16 +331,17 @@ def other_process(*args, timeout=10):
     return p.stdout.strip()
 
 
+def shell_eval(code):
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    r = bus.call_sync('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell', 'Eval',
+                      GLib.Variant('(s)', (code,)), None, Gio.DBusCallFlags.NONE, 5000, None)
+    return r.unpack()
+
+
 def i3_checks(wl, ext, seat, shortcuts, shell_ext):
     # -- I3: shortcut-inhibit grants. A fresh toplevel per case: mutter
     # remembers its last answer per surface, so a reused surface would not
     # ask the shell again.
-    def shell_eval(code):
-        bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-        r = bus.call_sync('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell', 'Eval',
-                          GLib.Variant('(s)', (code,)), None, Gio.DBusCallFlags.NONE, 5000, None)
-        return r.unpack()
-
     def modal_dialogs():
         ok, value = shell_eval(
             "(() => { const St = imports.gi.St; const walk = a => { if (!a.visible) return 0; "
@@ -453,6 +462,363 @@ def i3_checks(wl, ext, seat, shortcuts, shell_ext):
         check('I3: ...and they were all silent', before == after and not dialog_visible(), (before, after))
 
 
+def show_desktop_checks(wl, ext, shell_ext):
+    """The show-desktop flag across an extension enable, on a workspace with no ordinary window (E9b-M1).
+
+    mutter keeps the flag private. The extension reads it off an ordinary window (NORMAL, no parent, not skipping
+    the taskbar, not minimised), so these checks run on a workspace that has none but a minimised one. What mutter
+    does is told by a window of our own that the extension does not know and may not judge by: untagged, made a
+    UTILITY through the shell's Eval, so it skips the taskbar by its type but is not hidden from the window list.
+    mutter hides it exactly while its workspace shows the desktop, as it hides every X window of that kind on GNOME's
+    own Xwayland: that is what each of the bridge's windows must do too. The keys are real input (ct_input.py)."""
+    uuid = 'xwlbridge-windows@xwlbridge'
+    oracle = 'sd-oracle'
+    here = os.path.dirname(os.path.abspath(__file__))
+    keys = Gio.Settings.new('org.gnome.desktop.wm.keybindings')
+    prefs = Gio.Settings.new('org.gnome.desktop.wm.preferences')
+    mutter = Gio.Settings.new('org.gnome.mutter')
+    keys.set_strv('show-desktop', ['<Super>d'])  # upstream leaves it unbound
+    mutter.set_boolean('dynamic-workspaces', False)
+    prefs.set_int('num-workspaces', 4)
+    Gio.Settings.sync()
+
+    def js(code):
+        ok, value = shell_eval(code)
+        if not ok:
+            raise RuntimeError(f'Eval: {value}')
+        return json.loads(value) if value else None
+
+    def find(name):
+        return f'global.display.list_all_windows().find(w => (w.get_tag() ?? w.get_title()) === {json.dumps(name)})'
+
+    # name (the tag, or the title of an untagged window) -> what the desktop does with it
+    def desk():
+        return js('Object.fromEntries(global.display.list_all_windows().map(w => [w.get_tag() ?? w.get_title(), '
+                  '{shown: !w.is_hidden() && w.get_compositor_private()?.visible === true, min: w.minimized, '
+                  'desktop: !w.showing_on_its_workspace(), focus: w.has_focus()}]))')
+
+    def flag():
+        return ext.call('GetWorkspaces')[0][2]
+
+    def active(index):
+        js(f'global.workspace_manager.get_workspace_by_index({index}).activate(global.get_current_time())')
+        pump(wl, 0.8)
+
+    js('Main.overview.hide()')
+    ct = subprocess.Popen([sys.executable, os.path.join(here, 'ct_input.py'), 'serve'], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True, bufsize=1)
+    ready = ct.stdout.readline().strip()
+    ok = pump(wl, 10, lambda: not js('Main.overview.visible') and len(ext.call('GetWorkspaces')[0][1]) == 4)
+    check('E9b-M1: input, four workspaces, no overview', ready == 'ready' and ok, (ready, ok))
+
+    def super_d():
+        ct.stdin.write('keydown Super_L key d keyup Super_L\n')
+        answer = ct.stdout.readline().strip()
+        pump(wl, 0.8)
+        return answer
+
+    def extension(on):
+        method = 'EnableExtension' if on else 'DisableExtension'
+        shell_ext.call_sync(method, GLib.Variant('(s)', (uuid,)), 0, 5000, None)
+        # GetState: signals go to callers the extension knows
+        if not pump(wl, 10, lambda: (ext.error('GetState') is None) == on):
+            check(f'E9b-M1: {method} took effect', False, ext.error('GetState'))
+        pump(wl, 0.8)
+
+    def window(name, tagged=True, parent=None, size=(260, 180), skip=False):
+        """A window up and shown; skip: as the bridge maps an X window that skips the taskbar."""
+        if skip:
+            ext.call('SetInitialState', '(sa{sv})', name, {'skip_taskbar': GLib.Variant('b', True)})
+            ext.call('SetShowDesktopHides', '(sb)', name, True)
+        t = Toplevel(wl, name if tagged else None, title=name, size=size, parent=parent)
+        pump(wl, 5, lambda: t.configured >= 1 and name in desk())
+        pump(wl, 0.6)
+        return t
+
+    def agree(what, shows, *names):
+        """mutter's own flag is as the step made it, the extension says it, and the windows are hidden with it."""
+        d = desk()
+        told = d[oracle]['desktop']
+        if told != shows:
+            check(f'{what}: (the step itself) mutter {"shows" if shows else "does not show"} the desktop', False, d)
+        check(f'{what}: GetWorkspaces says {"it shows" if shows else "it does not show"} the desktop', flag() == told,
+              f'extension {flag()} mutter {told}')
+        for name, label in names:
+            check(f'{what}: the {label} is {"hidden" if shows else "shown"}, as the desktop does with any window',
+                  d[name]['shown'] == (not told), (d[name], 'mutter', d[oracle]))
+
+    def activations(name, seconds=1.0):
+        """How often mutter activated the window (it sets its user time each time) after the shell activated it once."""
+        js(f'(() => {{ const w = {find(name)}; global._xwlbCount = 0; '
+           'global._xwlbId = w.connect("notify::user-time", () => global._xwlbCount++); '
+           'Main.activateWindow(w, global.display.get_current_time_roundtrip()); })()')
+        pump(wl, seconds)
+        return js(f'(() => {{ {find(name)}.disconnect(global._xwlbId); return global._xwlbCount; }})()')
+
+    active(1)
+    window(oracle, tagged=False)
+    # on all workspaces, so it tells the active one's flag
+    js(f'(() => {{ const w = {find(oracle)}; w.set_type(imports.gi.Meta.WindowType.UTILITY); w.stick(); }})()')
+    plain = 'xwlbridge:99:0x4b0001'
+    conky, palette, late = 'xwlbridge:99:0x4b0002', 'xwlbridge:99:0x4b0003', 'xwlbridge:99:0x4b0004'
+    window(plain)
+
+    def settle():
+        """The desktop unshown and the extension sure of it: a show and an unshow seen with an ordinary window there."""
+        ext.call('Minimize', '(sb)', plain, False)
+        pump(wl, 0.6)
+        if desk()[oracle]['desktop']:
+            super_d()
+        super_d()
+        super_d()
+        ext.call('Minimize', '(sb)', plain, True)
+        pump(wl, 0.6)
+        d = desk()
+        if d[oracle]['desktop'] or not d[plain]['min'] or flag():
+            check('E9b-M1: a scenario starts with the desktop unshown', False, (d, flag()))
+
+    # -- 1: only a minimised window: nothing tells the flag, so what it was before the disable stands
+    settle()
+    super_d()
+    agree('1 nothing but a minimised window, shown', True)
+    extension(False)
+    extension(True)
+    agree('1 ...the extension back', True)
+    super_d()
+    agree('1 ...the next Super+D', False)
+
+    # -- 2: the same, but the desktop is unshown while the extension is away: what it kept is wrong and nothing
+    # tells it, until a palette opens (which must show: it did not, while the wrong flag stood)
+    settle()
+    super_d()
+    extension(False)
+    super_d()
+    extension(True)
+    print(f'info 2 unshown while the extension was away, nothing to tell it: it says {flag()}')
+    w = window(late, skip=True)
+    agree('2 a palette opens after an unshow the extension did not see', False, (late, 'new palette'))
+    w.destroy()
+    pump(wl, 0.5)
+
+    # -- 3: ...or until the minimised window is restored: the bridge is told, without asking
+    settle()
+    super_d()
+    extension(False)
+    super_d()
+    extension(True)
+    said = flag()
+    ext.signals.clear()
+    ext.call('Minimize', '(sb)', plain, False)
+    pump(wl, 0.6)
+    check(f'3 a restored window tells the flag (it said {said}): WorkspacesChanged is sent',
+          not said or any(n == 'WorkspacesChanged' for n, _ in ext.signals), ext.signals)
+    agree('3 ...then', False, (plain, 'restored window'))
+
+    # -- 4: a skip-taskbar window (conky) and no ordinary one: the case of a lock with the desktop shown
+    window(conky, skip=True)
+    settle()
+    super_d()
+    agree('4 a skip-taskbar window, shown', True, (conky, 'skip-taskbar window'))
+    extension(False)
+    extension(True)
+    agree('4 ...the extension back', True, (conky, 'skip-taskbar window'))
+    super_d()
+    agree('4 ...the next Super+D', False, (conky, 'skip-taskbar window'))
+    w = window(palette, skip=True)
+    agree('4 ...a palette opened then', False, (palette, 'new palette'))
+    n = activations(conky)
+    check('4 ...and an activation of the skip-taskbar window then is one', 1 <= n <= 2, f'{n} in 1 s')
+    agree('4 ...after it', False, (conky, 'skip-taskbar window'), (palette, 'new palette'))
+    w.destroy()
+    pump(wl, 0.5)
+
+    # -- 5: the flag changed while the extension was away (Super+D here; an X app that opens and closes a window
+    # behind the lock screen unshows the desktop too): what it kept is wrong, the skip-taskbar window tells it
+    settle()
+    super_d()
+    extension(False)
+    super_d()
+    extension(True)
+    agree('5 unshown while the extension was away', False, (conky, 'skip-taskbar window'))
+    super_d()
+    agree('5 ...shown again', True, (conky, 'skip-taskbar window'))
+    super_d()
+    extension(False)
+    super_d()
+    js(f'(() => {{ const w = {find(conky)}; global._xwlbCount = 0; '
+       'global._xwlbId = w.connect("notify::skip-taskbar", () => global._xwlbCount++); })()')
+    extension(True)
+    n = js(f'(() => {{ {find(conky)}.disconnect(global._xwlbId); return global._xwlbCount; }})()')
+    check('5 the flag is read off the skip-taskbar window: the shell sees no window-list change (the dash)', n == 0, n)
+    agree('5 shown while the extension was away', True, (conky, 'skip-taskbar window'))
+    super_d()
+    agree('5 ...unshown again', False, (conky, 'skip-taskbar window'))
+
+    # -- 6: each workspace keeps its own flag: one the extension could not read (an empty workspace) says nothing
+    # about the next one
+    def held_after_switch():
+        """To workspace 1: whether the extension keeps its skip-taskbar window hidden in the very turn of the switch."""
+        held = js('(() => { global.workspace_manager.get_workspace_by_index(1).activate(global.get_current_time()); '
+                  f'return {find(conky)}.is_mapped_inhibited(); }})()')
+        pump(wl, 0.8)
+        return held
+
+    settle()
+    active(2)
+    super_d()
+    extension(False)
+    super_d()
+    extension(True)
+    said = flag()
+    held = held_after_switch()
+    check('6 a switch does not hide a window by a flag nothing has told, not for a frame', held is False, held)
+    agree(f'6 from an empty workspace (said {said}, not shown there)', False, (conky, 'skip-taskbar window'))
+    active(2)
+    extension(False)
+    super_d()
+    extension(True)
+    said = flag()
+    active(1)
+    agree(f'6 from an empty workspace (said {said}, shown there)', False, (conky, 'skip-taskbar window'))
+    active(2)
+    agree('6 ...and back there', True)
+    super_d()
+    agree('6 ...and after Super+D there', False)
+    # to one that shows the desktop, its skip-taskbar window kept hidden meanwhile: that one is asked even so
+    active(1)
+    super_d()
+    active(2)
+    super_d()
+    extension(False)
+    super_d()
+    extension(True)
+    said = flag()
+    held = held_after_switch()
+    check('6 a switch to a workspace that shows the desktop keeps its window hidden, every frame', held is True, held)
+    agree(f'6 from an empty workspace (said {said}, not shown there) to one that shows the desktop', True,
+          (conky, 'skip-taskbar window'))
+    super_d()
+    agree('6 ...unshown', False, (conky, 'skip-taskbar window'))
+    active(3)
+    super_d()
+    active(2)
+    extension(False)
+    extension(True)
+    active(3)
+    agree('6 from an empty workspace to another that shows the desktop', True)
+    super_d()
+    agree('6 ...unshown', False)
+    active(1)
+
+    # -- 7: activated from another workspace: mutter switches, then leaves show-desktop mode there (the switch
+    # activates the window again: meta_workspace_activate_with_focus)
+    settle()
+    super_d()
+    active(2)
+    ext.call('Activate', '(su)', conky, now_ms())
+    pump(wl, 1)
+    d = desk()
+    check('7 a skip-taskbar window activated from another workspace: it is shown and has the keyboard',
+          d[conky]['shown'] and d[conky]['focus'], d[conky])
+    agree('7 ...and its workspace', False, (conky, 'skip-taskbar window'))
+
+    # -- 8: a window mutter keeps in show-desktop mode for another reason than the bridge's (its parent's parent is
+    # hidden from the window list by someone else): its activation cannot leave the mode, and is not repeated
+    settle()
+    top, mid, low = ('xwlbridge:99:0x4b0010', 'xwlbridge:99:0x4b0011', 'xwlbridge:99:0x4b0012')
+    w_top = window(top)
+    w_mid = window(mid, parent=w_top, skip=True)
+    w_low = window(low, parent=w_mid, skip=True)
+    js(f'{find(top)}.hide_from_window_list()')
+    super_d()
+    d = desk()
+    check('8 the dialog of a skip-taskbar dialog is hidden with the desktop', not d[low]['shown'] and
+          d[oracle]['desktop'], (d[low], d[oracle]))
+    n = activations(low)
+    check('8 ...its activation, which cannot leave the mode, is redone once, not every frame', 1 <= n <= 2,
+          f'{n} in 1 s')
+    js(f'{find(top)}.show_in_window_list()')
+    for w in (w_low, w_mid, w_top):
+        w.destroy()
+    pump(wl, 0.5)
+
+    # -- 9: windows that show or not for another reason than the desktop tell nothing: a minimised skip-taskbar
+    # window, one that another extension keeps from being shown, and one whose parents mutter keeps shown
+    settle()
+    active(2)
+    w = window(top)
+    ext.call('Minimize', '(sb)', top, True)
+    ext.call('SetSkipTaskbar', '(sb)', top, True)
+    pump(wl, 0.6)
+    extension(False)
+    extension(True)
+    agree('9 the extension back with a minimised skip-taskbar window alone', False)
+    w.destroy()
+    w = window(mid, skip=True)
+    js(f'{find(mid)}.inhibit_mapped()')
+    extension(False)
+    extension(True)
+    agree('9 ...with one that another extension keeps hidden', False)
+    w.destroy()
+    pump(wl, 0.5)
+    w_top = window(top)
+    w_mid = window(mid, parent=w_top, skip=True)
+    w_low = window(low, parent=w_mid, skip=True)
+    js(f'{find(top)}.hide_from_window_list()')
+    super_d()
+    extension(False)
+    extension(True)
+    agree('9 ...with the dialogs of one that somebody else hides from the window list, shown', True, (low, 'dialog'))
+    super_d()
+    for w in (w_low, w_mid, w_top):
+        w.destroy()
+    pump(wl, 0.5)
+    active(1)
+
+    # -- 10: should the flag have gone wrong all the same, GetWorkspaces reads it off an ordinary window, and the
+    # windows follow it
+    settle()
+    js(f'(() => {{ const e = Main.extensionManager.lookup({json.dumps(uuid)}).stateObj; '
+       'e._showsDesktop.set(global.workspace_manager.get_active_workspace(), true); e._applyShowDesktop(); })()')
+    pump(wl, 0.6)
+    wrong = desk()[conky]['shown']
+    ext.call('Minimize', '(sb)', plain, False)
+    pump(wl, 0.6)
+    said = flag()
+    pump(wl, 0.6)
+    agree(f'10 a wrong flag (the skip-taskbar window {"shown" if wrong else "hidden"} by it), asked for: it said {said}',
+          said, (conky, 'skip-taskbar window'))
+
+    settle()
+    ct.stdin.write('quit\n')
+    ct.wait(10)
+    active(0)
+    for settings, key in ((keys, 'show-desktop'), (prefs, 'num-workspaces'), (mutter, 'dynamic-workspaces')):
+        settings.reset(key)
+    Gio.Settings.sync()
+    pump(wl, 1)
+
+
+def enable_checks(wl, ext, cycles=120):
+    """Every enable (each unlock is one) serves the whole interface. gjs caches an interface's methods by the address
+    of its description and never drops the entry, so a description parsed again at each enable could take over the
+    entry of a freed one: calls were then answered "No such method" until the next enable. A collection after each
+    enable, as the shell makes one now and then, frees the last one's."""
+    methods = ('Features', 'GetState', 'GetMonitors', 'GetWorkArea', 'GetWorkspaces', 'GetPointer')
+    lost = []
+    for i in range(cycles):
+        ok, value = shell_eval('(() => { const e = Main.extensionManager.lookup("xwlbridge-windows@xwlbridge").stateObj; '
+                               'e.disable(); e.enable(); imports.system.gc(); })()')
+        if not ok:
+            lost.append((i, value))
+            break
+        # the name is asked for again without waiting: a call can come before the shell has it
+        pump(wl, 5, lambda: 'ServiceUnknown' not in (ext.error('Version') or ''))
+        bad = [m for m in methods if (ext.error(m) or '').endswith('UnknownMethod')]
+        if bad:
+            lost.append((i, bad))
+    check(f'every one of {cycles} enables serves every method', not lost, f'{len(lost)} did not: {lost[:5]}')
+
 
 def main():
     wl = Wayland()
@@ -497,10 +863,15 @@ def main():
         i = sys.argv.index('--only')
         if i + 1 < len(sys.argv):
             only = sys.argv[i + 1]
-    if only == 'i3':
+    if only in ('i3', 'showdesktop', 'enables'):
         shell_ext = Gio.DBusProxy.new_sync(ext.bus, Gio.DBusProxyFlags.NONE, None, 'org.gnome.Shell.Extensions',
                                            '/org/gnome/Shell/Extensions', 'org.gnome.Shell.Extensions', None)
-        i3_checks(wl, ext, seat, shortcuts, shell_ext)
+        if only == 'i3':
+            i3_checks(wl, ext, seat, shortcuts, shell_ext)
+        elif only == 'enables':
+            enable_checks(wl, ext)
+        else:
+            show_desktop_checks(wl, ext, shell_ext)
         check('no Wayland protocol error', not wl.errors, wl.errors)
         print(f'\n{PASS} passed, {FAIL} failed')
         return 1 if FAIL else 0
@@ -831,9 +1202,18 @@ def main():
     # state at manage), not racing the window's tag
     tag_s = 'xwlbridge:99:0x400004'
     ext.signals.clear()
+
+    def click(tag):
+        """The keyboard on this window as the user's click on it gives it (mutter's own activation). The bridge's
+        Activate would be refused while another app has the keyboard, and the helper process's window can: mutter
+        gives it the keyboard when A is minimised."""
+        was = shell_eval('global.display.focus_window?.get_tag() ?? null')[1]
+        shell_eval(f'Main.activateWindow(global.display.list_all_windows().find(w => w.get_tag() === "{tag}"))')
+        pump(wl, 3, lambda: (s := state_of(ext, tag)) is not None and s['focused'])
+        print(f'info the user gives the keyboard to {tag}; it was on {was}', flush=True)
+
     # the main window keeps the keyboard while the panel maps (E2/BL-3)
-    ext.call('Activate', '(su)', tag_a, now_ms())
-    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    click(tag_a)
     ext.call('SetInitialState', '(sa{sv})', tag_s, {
         'above': GLib.Variant('b', True),
         'type': GLib.Variant('u', 1),            # UTILITY
@@ -887,11 +1267,19 @@ def main():
     r = Toplevel(wl, tag_r, size=restore[2:], maximized=True)
     ok = pump(wl, 5, lambda: (s := state_of(ext, tag_r)) is not None and s['shown'] and s['maximized'])
     check('restore_rect: the window maps maximised', ok, state_of(ext, tag_r))
+    full = tuple(state_of(ext, tag_r)['rect'])
+    ext.signals.clear()
     r.unmaximize()
-    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_r)) is not None and not s['maximized'])
+    # mutter takes the state back at the request, and the size when the client (this process) has drawn it: until
+    # then the window is still where it was maximised
+    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_r)) is not None and not s['maximized'] and
+              tuple(s['rect']) != full)
+    pump(wl, 0.5)
     s = state_of(ext, tag_r)
     check('restore_rect: the first unmaximise restores to it',
           ok and tuple(s['rect']) == restore, s and s['rect'])
+    rects = [tuple(a_[1]) for n, a_ in ext.signals if n == 'Changed' and a_[0] == tag_r]
+    check('  ...with no other place reported on the way', restore in rects and set(rects) <= {full, restore}, rects)
     r.destroy()
     pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_r for n, a_ in ext.signals))
     ext.signals.clear()
@@ -901,7 +1289,9 @@ def main():
     tag_m = 'xwlbridge:99:0x400024'
     ext.call('SetInitialState', '(sa{sv})', tag_m, {'minimized': GLib.Variant('b', True)})
     m = Toplevel(wl, tag_m, size=(400, 300))
-    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_m)) is not None and s['minimized'])
+    # and its Changed read (GetState can answer before it)
+    ok = pump(wl, 5, lambda: (s := state_of(ext, tag_m)) is not None and s['minimized'] and
+              last_changed(ext, tag_m) is not None)
     s = state_of(ext, tag_m)
     changes = [a_ for n, a_ in ext.signals if n == 'Changed' and a_[0] == tag_m]
     check('initial minimized: minimised from its first report',
@@ -917,8 +1307,7 @@ def main():
 
     # -- E3/W11: focus on map follows GNOME's own Xwayland: an input-less window (an on-screen
     # keyboard) and a user time of 0 (show-without-activating) do not take the keyboard
-    ext.call('Activate', '(su)', tag_a, now_ms())
-    pump(wl, 3, lambda: state_of(ext, tag_a) is not None and state_of(ext, tag_a)['focused'])
+    click(tag_a)
     tag_b = 'xwlbridge:99:0x400006'
     ext.call('SetInitialState', '(sa{sv})', tag_b, {'no_input': GLib.Variant('b', True)})
     fb = Toplevel(wl, tag_b, size=(220, 160))
@@ -958,6 +1347,7 @@ def main():
     ext.signals.clear()
 
     # -- second window of ours: stacking
+    click(tag_a)
     tag_d = 'xwlbridge:99:0x400002'
     d = Toplevel(wl, tag_d, size=(200, 150))
     pump(wl, 4, lambda: (s := state_of(ext, tag_d)) is not None and s['shown'])
@@ -1108,6 +1498,8 @@ def main():
     pump(wl, 3, lambda: state_of(ext, tag_e1) is None and state_of(ext, tag_e2) is None)
 
     i3_checks(wl, ext, seat, shortcuts, shell_ext)
+    show_desktop_checks(wl, ext, shell_ext)
+    enable_checks(wl, ext)
 
     helper.terminate()
     helper.wait(5)

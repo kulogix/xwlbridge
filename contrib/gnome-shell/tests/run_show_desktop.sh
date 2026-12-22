@@ -19,6 +19,8 @@
 # and R's what mutter's source says. Then windows are activated while the desktop is shown (an X client's
 # _NET_ACTIVE_WINDOW, and the shell's own activation, as a dash click), R's and then B's: each side's state
 # after its own activation must be the other's after its own (mutter leaves show-desktop mode for them).
+# E9b-M1: the extension also goes and comes back while the desktop is shown and every ordinary window on both
+# displays is minimised, so none tells it the flag; then, and after the next Super+D, B's windows must be R's.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_show_desktop.sh /xwlbridge
@@ -56,6 +58,7 @@ const XML = `<node><interface name="org.xwlbridge.TestShowDesktop">
  <method name="SetActive"><arg type="i" direction="in"/></method>
  <method name="HideOverview"/>
  <method name="UnminimizeAll"/>
+ <method name="MinimizeOrdinary"/>
  <method name="ActivateWindow"><arg type="s" direction="in"/><arg type="b" direction="in"/></method>
  <method name="State"><arg type="s" direction="out"/></method>
  <method name="Introspect"><arg type="s" direction="out"/></method>
@@ -144,6 +147,14 @@ export default class ShowDesktopProbe extends Extension {
         for (const w of global.display.list_all_windows()) {
             if (w.minimized)
                 w.unminimize();
+        }
+    }
+    // E9b-M1: every window the extension could read the show-desktop flag off without help (its witness rule)
+    MinimizeOrdinary() {
+        for (const w of global.display.list_all_windows()) {
+            if (w.get_window_type() === Meta.WindowType.NORMAL && !w.get_transient_for() && !w.is_skip_taskbar() &&
+                !w.minimized)
+                w.minimize();
         }
     }
     State() {
@@ -496,6 +507,23 @@ step "after the extension came back to a stopped bridge" 1 "$HIDE"
 mark ext-unshow; superd; sleep 0.8
 step "unshown after the restart" 0
 
+echo "--- the same with every ordinary window minimised (E9b-M1: a lock with the desktop shown, no window to read the flag off)"
+mark ext3-min; probe MinimizeOrdinary >/dev/null; sleep 1
+mark ext3-show; superd; sleep 0.8
+step "shown, no ordinary window" 1 "$HIDE"
+mark ext3-off; gsettings set org.gnome.shell enabled-extensions "['sdprobe@test']"
+for i in $(seq 100); do [ "$(rootval "$BD" "")" != 1 ] && break; sleep 0.1; done
+sleep 0.5
+mark ext3-on; gsettings set org.gnome.shell enabled-extensions "['sdprobe@test', 'xwlbridge-windows@xwlbridge']"
+for i in $(seq 100); do [[ "$(rootval "$BD" "")" == [01] ]] && break; sleep 0.1; done
+sleep 0.8
+step "the extension back, no ordinary window" 1 "$HIDE"
+mark ext3-unshow; superd; sleep 0.8
+# the main window is minimised, and its transients are hidden with it
+step "unshown, no ordinary window" 0 "main dialog utility toolbar menu"
+mark ext3-restore; probe UnminimizeAll >/dev/null; sleep 1
+step "the ordinary windows restored" 0
+
 echo "--- windows activated while the desktop is shown (E9b): mutter leaves show-desktop mode for them"
 # meta_window_activate_full -> maybe_leave_show_desktop_mode: unless the window (or, when it has a parent, an
 # ancestor) is a desktop or a dock, every minimisable window on the workspace but it is minimised and the desktop
@@ -670,6 +698,8 @@ want = {'superd-show': ['1'], 'superd-unshow': ['0'], 'ws-show': ['1'], 'ws-to-1
         'ws-unshow': ['0'], 'r-show': ['1'], 'r-unshow': ['0'], 'b-show': [], 'b-unshow': [],
         'ext-show': ['1'], 'ext-off': {'R': [], 'B': ['none']}, 'ext-on': {'R': [], 'B': ['1']}, 'ext-unshow': ['0'],
         'ext2-off': {'R': [], 'B': ['none']}, 'ext2-on': {'R': [], 'B': ['1']},
+        'ext3-min': [], 'ext3-show': ['1'], 'ext3-off': {'R': [], 'B': ['none']}, 'ext3-on': {'R': [], 'B': ['1']},
+        'ext3-unshow': ['0'], 'ext3-restore': [],
         'end': []}
 # E9b's activations: each shows the desktop, and the activation leaves show-desktop mode (a focus does not:
 # the next run's reset unshows it)
