@@ -29,10 +29,14 @@
 //! arrives meanwhile is remembered and refreshed once the entry has landed.
 //!
 //! One thread serves all jobs, started at the first one (a bridge that never
-//! writes an entry has none), so two writes of one file never run at once.
-//! The V36 early write keeps its inline write (`State::ensure_generated_desktop`:
-//! its provisional-entry bookkeeping needs the outcome before the window can
-//! be shown or destroyed); it first lets the jobs in flight land.
+//! writes an entry has none), so two writes of one file never run at once. One
+//! job that panics is that job's failure and not the thread's ([`work`]): it is
+//! answered as the failed write [`Job::run`] answers an I/O error, so the loop
+//! takes the app's count with its answer and the app can still get an entry,
+//! and the thread goes on with the jobs after it. The V36 early write keeps its
+//! inline write (`State::ensure_generated_desktop`: its provisional-entry
+//! bookkeeping needs the outcome before the window can be shown or destroyed);
+//! it first lets the jobs in flight land.
 
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -86,6 +90,28 @@ pub(super) struct IconDone {
     pub path: Option<PathBuf>,
 }
 
+/// What a [`Job`] works on, kept for the answer a panicking job cannot give
+/// (`Done::panicked`): a panic consumes the job with it.
+struct Ident {
+    pub window: Window,
+    pub app_id: String,
+    pub name: String,
+    pub path: PathBuf,
+}
+
+impl Job {
+    /// The job's identity: which window, which app, which entry. Three small
+    /// clones, beside the two synced files a job writes.
+    fn ident(&self) -> Ident {
+        Ident {
+            window: self.window,
+            app_id: self.app_id.clone(),
+            name: self.name.clone(),
+            path: self.path.clone(),
+        }
+    }
+}
+
 /// A finished [`Job`].
 pub(super) struct Done {
     pub window: Window,
@@ -97,6 +123,29 @@ pub(super) struct Done {
     pub outcome: io::Result<identity::WriteOutcome>,
     /// Set when the icon was decided by this job (written, or none now).
     pub icon: Option<IconDone>,
+}
+
+impl Done {
+    /// The answer of a job that died panicking: what a write that failed with an
+    /// I/O error answers, so the loop reports it the same way (`entry_landed`'s
+    /// one warning line, no write recorded, no resend armed), `take_done` takes
+    /// the app's `in_flight` count with it, and nothing is claimed about the icon
+    /// the dead job may or may not have written (`None`: the entry keeps the
+    /// state it had, as for a PNG whose write failed). The contents are unknown,
+    /// as they are for any failed write.
+    fn panicked(ident: Ident, why: &str) -> Done {
+        Done {
+            window: ident.window,
+            app_id: ident.app_id,
+            name: ident.name,
+            path: ident.path,
+            contents: String::new(),
+            outcome: Err(io::Error::other(format!(
+                "its writer thread panicked: {why}"
+            ))),
+            icon: None,
+        }
+    }
 }
 
 impl Job {
@@ -185,6 +234,9 @@ struct Shared {
     /// Tests hold the thread's jobs here (a slow disk).
     #[cfg(test)]
     gate: Gate,
+    /// Tests hold one job's death here (a job that panics).
+    #[cfg(test)]
+    panic: Mutex<Option<String>>,
 }
 
 #[derive(Default)]
@@ -192,7 +244,9 @@ struct Finished {
     done: VecDeque<Done>,
     /// The eventfd is readable (lowered when the answers are taken).
     raised: bool,
-    /// The thread has ended (a panic in a job): nothing more will finish.
+    /// The thread has ended: nothing more will finish. A job's panic is not
+    /// such an end (`work` answers it as a failed write and goes on); only a
+    /// panic outside the jobs, or the queue's end, is.
     exited: bool,
 }
 
@@ -218,6 +272,24 @@ impl Shared {
         drop(finished);
         self.landed.notify_all();
     }
+
+    /// Tests: the job of the armed app dies here, inside the catch, once, as a
+    /// defect in [`Job::run`] would.
+    #[cfg(test)]
+    fn panic_if_armed(&self, app_id: &str) {
+        let armed = {
+            let mut armed = self.panic.lock().unwrap_or_else(PoisonError::into_inner);
+            if armed.as_deref() == Some(app_id) {
+                armed.take()
+            } else {
+                None
+            }
+        };
+        // (the arming is taken out before the panic: the app's next job runs)
+        if let Some(app_id) = armed {
+            panic!("the desktop entry writer panicked in {app_id:?}'s job (a test)");
+        }
+    }
 }
 
 /// The writer thread and what the reverse thread knows of its jobs.
@@ -240,6 +312,8 @@ impl Writer {
                 wake: (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }),
                 #[cfg(test)]
                 gate: Gate::default(),
+                #[cfg(test)]
+                panic: Mutex::new(None),
             }),
             tx: None,
             thread: None,
@@ -373,6 +447,24 @@ impl Writer {
     pub(super) fn in_flight(&self) -> usize {
         self.in_flight.values().sum()
     }
+
+    /// Tests: the next job the writer thread runs for `app_id` panics inside
+    /// [`Job::run`], where a defect in it would (v_entryio2: one job's panic is
+    /// that job's failure, not the thread's and not the app's for good).
+    #[cfg(test)]
+    pub(super) fn panic_next(&self, app_id: &str) {
+        *self
+            .shared
+            .panic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(app_id.to_owned());
+    }
+
+    /// Tests: whether the writer thread has ended.
+    #[cfg(test)]
+    pub(super) fn exited(&self) -> bool {
+        self.shared.lock().exited
+    }
 }
 
 impl Drop for Writer {
@@ -402,8 +494,33 @@ fn work(shared: &Shared, rx: &mpsc::Receiver<Job>) {
     while let Ok(job) = rx.recv() {
         #[cfg(test)]
         shared.gate.pass();
-        shared.finish(job.run());
+        // (v_entryio2: a panic inside one job is that job's failure, and the
+        // thread's end with it would strand the app — its `Done` is what takes
+        // the job's `in_flight` count, and without it `busy_with` refuses that
+        // app a second entry and its parked `entry_refresh` never goes. So the
+        // panic is caught, the job answers as the failed write `Job::run`
+        // answers an I/O error with (one line in the loop's log, `entry_landed`),
+        // and the thread goes on with the jobs after it. What the job works on is
+        // taken out first: the panic consumes the job with it, and three small
+        // clones beside the two synced files a job writes is nothing)
+        let ident = job.ident();
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // (the test's armed death, where a defect in the job would be)
+            #[cfg(test)]
+            shared.panic_if_armed(&job.app_id);
+            job.run()
+        }));
+        shared.finish(ran.unwrap_or_else(|p| Done::panicked(ident, &panic_text(&*p))));
     }
+}
+
+/// What a panic carried, taken from the payload by hand (`Any` does not display).
+fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_else(|| "a panic that carried no message".to_owned())
 }
 
 /// Tests: a latch that holds the writer thread's jobs (a slow disk). It lets
@@ -707,6 +824,104 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// One held job of `app_id`: submitted, waited for the thread to answer (a
+    /// dead thread answers nothing, and this must fail the test, not hang it).
+    /// The writer is held while it is queued, so an answer that arrives before
+    /// the release can only mean the job ran on the caller instead.
+    fn one_held_job(writer: &mut Writer, home: &Path, app_id: &str, argv0: Option<&str>) -> Done {
+        writer.hold();
+        writer.submit(job(home, app_id, argv0, IconPlan::Keep(None)));
+        assert_eq!(writer.in_flight(), 1, "{app_id:?}'s write is in flight");
+        assert!(
+            !readable(writer.fd(), 0),
+            "{app_id:?}'s job waits for the disk: it did not run on the caller"
+        );
+        writer.release();
+        assert!(
+            readable(writer.fd(), 5000),
+            "{app_id:?}'s answer wakes the loop's poll, as any write's does"
+        );
+        let start = Instant::now();
+        loop {
+            let mut done = writer.take_done();
+            if !done.is_empty() {
+                assert_eq!(done.len(), 1, "one job, one answer");
+                return done.remove(0);
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "the writer thread answered {app_id:?}'s job in 10 s: is it alive?"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_job_that_panics_answers_as_a_failed_write_and_the_thread_goes_on() {
+        // v_entryio2: a panic inside one job used to end the writer thread with its
+        // answer unsaid, and the app stayed in flight for the life of the bridge:
+        // busy_with refused it a second entry and its parked entry_refresh never
+        // went. The job now answers as the failed write an I/O error answers, and
+        // the same app's next job is accepted and lands on the thread that survived
+        let home = home("panic");
+        let mut writer = Writer::new();
+        let path = identity::generated_path(&home.join("applications"), "Panic").unwrap();
+
+        // the first job dies panicking: the loop is told, as it is told a failed write
+        writer.panic_next("Panic");
+        let dead = one_held_job(&mut writer, &home, "Panic", None);
+        assert_eq!(dead.app_id, "Panic");
+        assert_eq!(dead.window, 7);
+        assert_eq!(dead.path, path, "the entry it was writing");
+        assert!(dead.outcome.is_err(), "answered as a failed write");
+        let why = dead.outcome.as_ref().err().unwrap().to_string();
+        assert!(why.contains("panicked"), "and says so: {why}");
+        assert!(
+            why.contains("in \"Panic\"'s job"),
+            "and carries what the panic said: {why}"
+        );
+        assert!(dead.contents.is_empty(), "nothing was written");
+        assert!(dead.icon.is_none(), "and the icon's state is not claimed");
+        assert!(!path.exists(), "the dead job left no entry behind");
+        assert!(
+            !writer.busy_with("Panic"),
+            "its answer took the app's count"
+        );
+        assert_eq!(writer.in_flight(), 0);
+        assert!(!writer.exited(), "the writer thread survived the panic");
+
+        // the app may have an entry again, and the thread that lives writes it
+        let first = one_held_job(&mut writer, &home, "Panic", Some("/bin/one"));
+        assert!(
+            matches!(first.outcome, Ok(identity::WriteOutcome::Created)),
+            "the next job of the app runs and lands: {:?}",
+            first.outcome
+        );
+        assert!(path.exists(), "{}", path.display());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            first.contents,
+            "the entry the survivor wrote"
+        );
+        assert!(!writer.exited());
+
+        // and it is the catch, not a one-time rescue: a second panic is answered
+        // the same way, and the job after it lands again
+        writer.panic_next("Panic");
+        let dead2 = one_held_job(&mut writer, &home, "Panic", Some("/bin/two"));
+        assert!(dead2.outcome.is_err(), "{:?}", dead2.outcome);
+        assert!(!writer.busy_with("Panic"));
+        let second = one_held_job(&mut writer, &home, "Panic", Some("/bin/three"));
+        assert!(
+            matches!(second.outcome, Ok(identity::WriteOutcome::Rewritten)),
+            "{:?}",
+            second.outcome
+        );
+        assert_eq!(writer.in_flight(), 0);
+        assert!(!writer.exited(), "the thread is there to the end");
         let _ = std::fs::remove_dir_all(&home);
     }
 }

@@ -27136,6 +27136,91 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// v_entryio2: the loop side of a job that dies panicking. Its answer is worked like a
+    /// failed write's, so the app is not stranded: the icon refresh that was parked behind the
+    /// write goes with the answer, nothing is recorded as written and nothing is sent, the
+    /// writer thread lives, and another window of the app shown later is not refused its entry
+    /// (before the catch, `busy_with` kept the app for the rest of the bridge's run and its
+    /// parked refresh never ran).
+    #[test]
+    fn the_app_of_a_write_that_panics_gets_its_entry_at_its_next_window() {
+        let mut bed = bed!(true, []);
+        let (root, apps) = ff_entries(&mut bed, "eio-boom");
+        bed.state.entry_io.hold();
+        bed.state.entry_io.panic_next("EioBoom");
+        let first = eio_first_frame(&mut bed, b"eioboom\0EioBoom\0");
+        let path = apps.join("xwlbridge-EioBoom.desktop");
+        assert_eq!(
+            bed.state.entry_io.in_flight(),
+            1,
+            "the doomed write is in flight"
+        );
+        // an icon that arrives meanwhile is parked behind the write, as any refresh is
+        early_icon(&bed, first, 0xffff_0000);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.settle();
+        assert!(
+            bed.state.entry_refresh.contains_key("EioBoom"),
+            "the refresh waits for the write"
+        );
+        // the disk answers: the job dies in it, and the loop works what it was told
+        bed.state.entry_io.release();
+        bed.settle();
+        assert_eq!(
+            bed.state.entry_io.in_flight(),
+            0,
+            "the failed job's answer took the app's count"
+        );
+        assert!(
+            bed.state.entry_refresh.is_empty(),
+            "and the refresh parked behind it went: {:?}",
+            bed.state.entry_refresh
+        );
+        assert!(!path.exists(), "the dead job wrote no entry");
+        assert_eq!(
+            bed.state.generated_writes, 0,
+            "nothing is recorded as written"
+        );
+        assert!(
+            bed.state.desktop_resends.is_empty(),
+            "and the desktop is told nothing: {:?}",
+            bed.state.desktop_resends
+        );
+        assert!(
+            !bed.state.entry_io.exited(),
+            "the writer thread survived it"
+        );
+        // the app can have an entry again: another window of it shown now gets one, and the
+        // thread that lives writes it
+        let second = ff_classed(&bed, b"eioboom\0EioBoom\0");
+        bed.client.map_window(second).unwrap();
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(
+            bed.state.windows.contains_key(&second),
+            "the second window is shown"
+        );
+        redirect(&bed, second);
+        ff_draw(&bed, second);
+        bed.settle();
+        assert!(
+            path.exists(),
+            "the app's next window got the entry the dead job never wrote: {}",
+            path.display()
+        );
+        let entry = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            entry.contains("StartupWMClass=EioBoom"),
+            "its own app: {entry}"
+        );
+        assert_eq!(bed.state.generated_writes, 1);
+        assert_eq!(bed.state.entry_io.in_flight(), 0);
+        assert!(!bed.state.entry_io.exited());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// v_firsthold (F3, the first-frame twin of v_retile; the completeness critic's probe made a test): a window
     /// maximised or fullscreen before its map at the size X already has (an Xt or Motif client, Wine's
     /// SW_SHOWMAXIMIZED at the work area, a kiosk at the monitor's size), drawn once right after its map, before the
