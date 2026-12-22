@@ -468,13 +468,14 @@ c_motions400() {
   put "$s" motions400.last "$(q "(lambda m, f: m['x'] - (f['x'] - 100) + 200 * ((m['y'] - f['y']) // 3))([e for e in P if e['ev'] == 'motion'][-1], after(P, first(P, ev='ping')['t'] - 0.1, ev='motion'))")"
   put "$s" motions400.stopped_before_timeout "$(q "max(e['t'] for e in P if e['ev'] == 'motion') - first(P, ev='ping')['t'] < 11.5")"
   put "$s" motions400.dialog_delay "$(q "ms(first(P, ev='ping')['t'], at(SHOW, 0))")"
-  put "$s" motions400.leave "$(q "[e['ev'] for e in W if e['ev'] in ('enter', 'leave')]")"
+  # (the last two: the second connection may have come to watch before or after the pointer left the last case's place)
+  put "$s" motions400.leave "$(q "[e['ev'] for e in W if e['ev'] in ('enter', 'leave')][-2:]")"
   finish; setto 1500
 }
 row motions400.last "400 motions: the last motion that reached the client (the pinging one is 0: the 401st, 400, makes it not alive)" eq 399
 row motions400.stopped_before_timeout "400 motions: input stopped before the timeout" eq True
 row motions400.dialog_delay "400 motions: the dialog still waits for the timeout (12000 ms)" near 12000
-row motions400.leave "400 motions: Enter/Leave the second connection saw" info
+row motions400.leave "400 motions: Enter/Leave the second connection saw (entered, and left when not alive)" eq "['enter', 'leave']"
 
 # (3) the app answers again at show + 1000 ms: a late pong first (ignored), the dialog's next ping is answered
 c_resume() {
@@ -663,9 +664,9 @@ row input.dead_keys "not alive after Wait: keys the client got (the keyboard is 
 row input.dead_pinged "not alive after Wait: motion over it pings it" eq True
 row input.dead_drag_moved "not alive after Wait: a title-bar drag moved it" eq no
 row input.dead_close "not alive after Wait: the frame's close button sent a delete" eq 0
-row input.dead_crossing "not alive: crossing/focus the second connection saw (recorded)" info
+row input.dead_crossing "not alive: crossing/focus the second connection saw (the pointer leaves the window)" eq "['leave']"
 row input.alive_again "after the pong: pointer motion reaches it again" eq True
-row input.back_crossing "after the pong: crossing/focus the second connection saw (recorded)" info
+row input.back_crossing "after the pong: crossing/focus the second connection saw (the pointer enters it again)" eq "['enter']"
 row input.cursor_alive "cursor over the alive window (its X cursor)" eq
 row input.cursor_dead "cursor over the not-alive window" eq
 row input.cursor_back "cursor after the pong" eq

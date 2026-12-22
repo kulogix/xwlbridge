@@ -13,9 +13,11 @@
 //! button is a real event, numbered `8 + code - BTN_SIDE` past the middle
 //! one (`pointer_handle_button`), with no XTest button count to stop at.
 //!
-//! The pointer entered the rootful surface once, at start (`showwindows_seat`)
-//! and never leaves it: a second `wl_pointer.enter` would release every
-//! button Xwayland's device holds and warp it (`pointer_handle_enter`). Each
+//! The pointer enters the rootful surface at start (`showwindows_seat`). It
+//! leaves it when the desktop's pointer leaves the shown windows with no
+//! button held, and enters it again with the next motion (`away`); while it
+//! is in it stays in: a second `wl_pointer.enter` would release every button
+//! Xwayland's device holds and warp it (`pointer_handle_enter`). Each
 //! position is the X root point the XTest path computes
 //! (`selfdrag::root_position`), sent as surface coordinates of the rootful
 //! toplevel, which is the X screen at scale 1; relative motion is the
@@ -67,8 +69,9 @@
 //! input waits for a seat [`barrier`](crate::xvfb::wlhost::Seat::barrier)
 //! (Xwayland's pong): a Ctrl+click keeps its Ctrl, a Shift held over a click
 //! is released after it (also by the keyboard's leave), a key typed after a
-//! click goes to what the click focused, and a release on the pointer's leave
-//! goes before the window sync's configure it brings.
+//! click goes to what the click focused, a release on the pointer's leave
+//! goes before the window sync's configure it brings, and the X cursor read
+//! when the pointer comes back to a window is the window's.
 //! The core route's XTest keys (a client that grabbed the core keyboard,
 //! `coreroute`) go on a connection of their own, which that round trip does
 //! not order: for such a client a Ctrl and a seat click are not ordered, as
@@ -85,6 +88,7 @@ use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
 use super::State;
+use super::away::Away;
 use crate::xvfb::wlhost;
 
 /// How long a seat barrier waits for Xwayland's pong at most.
@@ -166,6 +170,11 @@ pub(super) enum Cmd {
         t: u32,
         axis: u32,
     },
+    Enter {
+        x: f64,
+        y: f64,
+    },
+    Leave,
     Frame,
 }
 
@@ -297,6 +306,24 @@ impl Framer {
         out.push(Cmd::Frame);
     }
 
+    /// The pointer enters the X screen's surface at `x`, `y`: that puts the X
+    /// pointer there, and the desktop's own motion may follow in the frame.
+    pub(super) fn enter(&mut self, out: &mut Vec<Cmd>, x: f64, y: f64) {
+        self.close(out);
+        out.push(Cmd::Enter { x, y });
+        self.open = true;
+        self.end_unless_in_frame(out);
+    }
+
+    /// The pointer leaves the X screen's surface, after what is still open.
+    pub(super) fn leave(&mut self, out: &mut Vec<Cmd>) {
+        self.close(out);
+        out.push(Cmd::Leave);
+        // (the host sends the leave's own frame, as mutter does)
+        self.in_frame = false;
+        self.desktop_next = false;
+    }
+
     /// Ends the frame being sent: a motion of the bridge's own without
     /// relative motion gets a zero one (so it comes from the relative
     /// device; the desktop's own goes as it came), then `frame`.
@@ -398,6 +425,8 @@ impl SeatRoute {
             Cmd::Axis { t, axis, value } => s.axis(t, axis, value),
             Cmd::AxisValue120 { axis, v120 } => s.axis_value120(axis, v120),
             Cmd::AxisStop { t, axis } => s.axis_stop(t, axis),
+            Cmd::Enter { x, y } => s.enter(x, y),
+            Cmd::Leave => s.leave(),
             Cmd::Frame => s.frame(),
         }
     }
@@ -605,11 +634,29 @@ impl State {
             self.crossing.moved_by(seq);
         }
         let t = self.pointer_time;
-        self.seat_send(|f, out| f.motion(out, t, f64::from(x), f64::from(y)));
+        let (x, y) = (f64::from(x), f64::from(y));
+        if self.away == Some(Away::Seat) {
+            self.seat_send(|f, out| f.enter(out, x, y));
+            self.came_back();
+        } else {
+            self.seat_send(|f, out| f.motion(out, t, x, y));
+        }
         if raise {
             self.seat_close();
             self.seat_barrier();
         }
+        if self.away.is_some() {
+            // (the pointer left before the seat was the sink)
+            self.seat_barrier();
+            self.pointer_moved();
+        }
+    }
+
+    /// The seat's pointer leaves the X screen's surface (`away`), read by
+    /// Xwayland before the X requests from here on.
+    pub(super) fn seat_leave(&mut self) {
+        self.seat_send(Framer::leave);
+        self.seat_barrier();
     }
 
     /// The desktop's relative motion (logical), to the seat times S, while
@@ -660,6 +707,7 @@ impl State {
     ) -> Option<(i16, i16)> {
         // what went to the seat before is read first (a motion moves the
         // pointer that the query reads), outside the grab
+        self.pointer_back();
         self.seat_barrier();
         // (not between a raise and its motion, as in `seat_motion`)
         if !self.crossing.raising() {
@@ -867,6 +915,56 @@ mod tests {
             now_us: 99,
             ..Framer::default()
         }
+    }
+
+    #[test]
+    fn an_enters_frame_has_the_desktops_own_motion_and_a_leave_ends_the_frame() {
+        let mut f = framer();
+        let mut out = Vec::new();
+        // the enter alone first (the raise of the window it enters is waited
+        // for), then the desktop's motion with its relative motion
+        f.desktop_event();
+        f.enter(&mut out, 5.0, 6.0);
+        f.close(&mut out);
+        f.desktop_motion();
+        f.motion(&mut out, 1, 5.0, 6.0);
+        f.relative(&mut out, 7, (2.0, 3.0), (2.0, 3.0));
+        f.desktop_frame(&mut out);
+        assert_eq!(
+            out,
+            [
+                Cmd::Enter { x: 5.0, y: 6.0 },
+                Cmd::Frame,
+                Cmd::Motion {
+                    t: 1,
+                    x: 5.0,
+                    y: 6.0
+                },
+                rel(2.0, 3.0),
+                Cmd::Frame
+            ]
+        );
+        // what is open goes before the leave, whose frame is the host's; the
+        // next event of the bridge's own is a frame of its own
+        out.clear();
+        f.desktop_event();
+        f.button(&mut out, 2, 0x110, false);
+        f.leave(&mut out);
+        f.enter(&mut out, 7.0, 8.0);
+        assert_eq!(
+            out,
+            [
+                Cmd::Button {
+                    t: 2,
+                    code: 0x110,
+                    pressed: false
+                },
+                Cmd::Frame,
+                Cmd::Leave,
+                Cmd::Enter { x: 7.0, y: 8.0 },
+                Cmd::Frame
+            ]
+        );
     }
 
     /// A desktop motion frame (motion, relative motion, frame) is one seat

@@ -260,7 +260,15 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   ClientPointer and close on an outside click. `core_crossing.py` maps P over the screen centre (where the bridge's
   core pointer sits) and Q and O clear of it, the real pointer goes O -> P -> O -> Q -> O, and each window's core
   EnterNotify/LeaveNotify must be Xwayland's (detail, mode, child, window coordinates), the X server's own
-  (`send_event` clear), and the client's whole ordered sequence of them Xwayland's. Both displays' outputs are
+  (`send_event` clear), and the client's whole ordered sequence of them Xwayland's. `leave_crossing.py` moves a mouse
+  (relative motion, `ct_input.py`'s `rmove`) off a window with child windows onto the desktop, a Wayland window and
+  another X window and back, also with a button held, during a client's grab, with a window mapped over the old place
+  and after a client's warp: every core and XI2 crossing of each step must be Xwayland's, with Nonlinear for Ancestor on
+  the stock engines. The button is pressed in a window and in a child of one, by a client that takes its presses; while
+  it is held off the windows the details differ on every engine (Ancestor for GNOME's Nonlinear, `docs/no-split.md`),
+  which is asserted as such. The windows have a cursor of their own and the X root's is hidden: the bridge's log must
+  not show the root's when the pointer comes back. A second session holds a pointer on the seat for the whole run: without one Xwayland's pointer
+  comes and goes with each input session and keeps the X pointer in the window left. Both displays' outputs are
   printed. The known differences are asserted as such: on the bridge an X client's `XIGrabDevice` of device 2 and the
   unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where Xwayland grants them (0); toolkit grabs from a
   client with a shown window match Xwayland. The probes report `ready` once their window is mapped and focused and

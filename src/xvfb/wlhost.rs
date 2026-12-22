@@ -135,6 +135,13 @@ enum InputCmd {
         x: f64,
         y: f64,
     },
+    Leave,
+    /// See [`Seat::lend`].
+    Lend {
+        x: f64,
+        y: f64,
+    },
+    TakeBack,
     Motion {
         t: u32,
         x: f64,
@@ -251,6 +258,11 @@ struct SeatState {
     /// own counter, as mutter's window configurations do).
     serial: u32,
     focus: Option<Focus>,
+    /// Who has the pointer on the X screen: the desktop's pointer, on a
+    /// shown window ([`Seat::enter`]), and the bridge's own XTest clicks for
+    /// their length ([`Seat::lend`]). It leaves with the last.
+    entered: bool,
+    lent: bool,
     pointers: Vec<Pointer>,
     touches: Vec<ObjectId>,
     /// gesture or relative pointer -> the wl_pointer it was made for
@@ -572,6 +584,25 @@ impl Seat {
         self.send(InputCmd::Enter { x, y });
     }
 
+    /// The pointer left the X screen: every pointer that has it entered gets
+    /// a leave (and from v5 its frame). Until the next [`Seat::enter`] pointer
+    /// events are dropped.
+    pub fn leave(&self) {
+        self.send(InputCmd::Leave);
+    }
+
+    /// For XTest input of the bridge's own on the reverse pointer (a click on
+    /// an X status icon) at (`x`, `y`): while the desktop's pointer is off
+    /// the X screen Xwayland has the X pointer on the root window whatever
+    /// moves it, and no such click would reach a window. Until the guard goes
+    /// the pointer is on the X screen, there if it was not on it already.
+    /// Waits until Xwayland has read that.
+    pub fn lend(&self, x: f64, y: f64) -> Lent<'_> {
+        self.send(InputCmd::Lend { x, y });
+        self.barrier(LEND_WAIT);
+        Lent(self)
+    }
+
     /// The pointer moved to (`x`, `y`); not sent when that is where the last
     /// motion was, as mutter does (send [`Seat::frame`] all the same).
     pub fn motion(&self, t: u32, x: f64, y: f64) {
@@ -660,6 +691,21 @@ impl Seat {
 
     pub fn touch_cancel(&self) {
         self.send(InputCmd::TouchCancel);
+    }
+}
+
+/// How long [`Seat::lend`] and its end wait for Xwayland at most.
+const LEND_WAIT: Duration = Duration::from_millis(250);
+
+/// The pointer is on the X screen for the bridge's own XTest input
+/// ([`Seat::lend`]); dropped, it leaves it again unless the desktop's pointer
+/// is there.
+pub struct Lent<'a>(&'a Seat);
+
+impl Drop for Lent<'_> {
+    fn drop(&mut self) {
+        self.0.send(InputCmd::TakeBack);
+        self.0.barrier(LEND_WAIT);
     }
 }
 
@@ -1079,8 +1125,19 @@ impl State {
                 // returns at once (meta-wayland-pointer.c): no enter, the
                 // focus's serial kept; there is one surface here, so a focus
                 // is always that one
-                InputCmd::Enter { .. } if seat.focus.is_some() => {}
-                InputCmd::Enter { x, y } => {
+                InputCmd::Enter { x, y } if seat.focus.is_some() => {
+                    // (one that was only lent is on the screen, elsewhere)
+                    if !std::mem::replace(&mut seat.entered, true) {
+                        released.push_front(InputCmd::Frame);
+                        released.push_front(InputCmd::Motion { t: 0, x, y });
+                    }
+                }
+                InputCmd::Lend { .. } if seat.focus.is_some() => seat.lent = true,
+                InputCmd::Enter { x, y } | InputCmd::Lend { x, y } => {
+                    match cmd {
+                        InputCmd::Enter { .. } => seat.entered = true,
+                        _ => seat.lent = true,
+                    }
                     let serial = seat.next_serial();
                     seat.focus = Some(Focus {
                         serial,
@@ -1095,6 +1152,37 @@ impl State {
                     for p in &mut seat.pointers {
                         send_enter(handle, &p.id, serial, &surface, x, y);
                         p.entered = Some(serial);
+                    }
+                    if seat.lent {
+                        released.push_front(InputCmd::Frame);
+                    }
+                }
+                InputCmd::Leave | InputCmd::TakeBack => {
+                    match cmd {
+                        InputCmd::Leave => seat.entered = false,
+                        _ => seat.lent = false,
+                    }
+                    if seat.focus.is_none() || seat.entered || seat.lent {
+                        continue;
+                    }
+                    // mutter's broadcast_leave: one serial for them all, and
+                    // a frame
+                    let serial = seat.next_serial();
+                    if let Some(surface) = focus_surface {
+                        for p in seat.entered() {
+                            let _ = handle.send_event(event(
+                                &p.id,
+                                "leave",
+                                vec![Argument::Uint(serial), Argument::Object(surface.clone())],
+                            ));
+                        }
+                        for p in seat.entered().filter(|p| p.version >= 5) {
+                            let _ = handle.send_event(event(&p.id, "frame", vec![]));
+                        }
+                    }
+                    seat.focus = None;
+                    for p in &mut seat.pointers {
+                        p.entered = None;
                     }
                 }
                 InputCmd::Motion { t, x, y } => {
@@ -1496,6 +1584,8 @@ impl State {
             caps: caps & SEAT_CAPS,
             serial: 0,
             focus: None,
+            entered: false,
+            lent: false,
             pointers: Vec::new(),
             touches: Vec::new(),
             swipes: Vec::new(),
@@ -1827,7 +1917,7 @@ mod tests {
     //! what a rootful Xwayland does: bind, make a toplevel, wait for its
     //! configure, attach a shm buffer with a frame callback, be resized; and
     //! its seat, wire-exact, and seen by a real Xwayland.
-    use super::Host;
+    use super::{Host, InputCmd, Seat};
     use std::os::fd::{AsFd, FromRawFd, OwnedFd};
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
@@ -1848,6 +1938,7 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum PointerEvent {
         Enter(f64, f64),
+        Leave,
         Motion(u32, f64, f64),
         Button(u32, u32, u32, u32),
         AxisSource(u32),
@@ -2083,6 +2174,10 @@ mod tests {
                     t.serial_events.push(("enter", serial));
                     t.entered_surface = Some(surface);
                     PointerEvent::Enter(surface_x, surface_y)
+                }
+                wl_pointer::Event::Leave { serial, .. } => {
+                    t.serial_events.push(("leave", serial));
+                    PointerEvent::Leave
                 }
                 wl_pointer::Event::Motion {
                     time,
@@ -2955,6 +3050,94 @@ mod tests {
                 PointerEvent::Frame,
                 PointerEvent::Frame,
             ]
+        );
+    }
+
+    /// The bridge's own XTest clicks have the pointer on the X screen for
+    /// their length: entered where they ask while the desktop's is off it,
+    /// and left after them; nothing while it is on it. A desktop's pointer
+    /// that comes in meanwhile moves there and stays.
+    #[test]
+    fn a_lent_pointer_is_on_the_screen_until_it_is_taken_back() {
+        let mut s = Seated::new(8);
+        let _pointer = entered(&mut s);
+        let seat = s.seat.clone();
+        let lend = |s: &mut Seated, f: &dyn Fn(&Seat)| {
+            s.t.pointer_events.clear();
+            seat.send(InputCmd::Lend { x: 7.0, y: 8.0 });
+            f(&seat);
+            seat.send(InputCmd::TakeBack);
+            s.roundtrip();
+            std::mem::take(&mut s.t.pointer_events)
+        };
+        assert_eq!(lend(&mut s, &|_| ()), [], "on it already");
+        s.seat.leave();
+        s.roundtrip();
+        assert_eq!(
+            lend(&mut s, &|_| ()),
+            [
+                PointerEvent::Enter(7.0, 8.0),
+                PointerEvent::Frame,
+                PointerEvent::Leave,
+                PointerEvent::Frame
+            ]
+        );
+        assert_eq!(
+            lend(&mut s, &|seat| seat.enter(30.0, 40.0)),
+            [
+                PointerEvent::Enter(7.0, 8.0),
+                PointerEvent::Frame,
+                PointerEvent::Motion(0, 30.0, 40.0),
+                PointerEvent::Frame
+            ],
+            "the desktop's came in"
+        );
+        assert_eq!(
+            lend(&mut s, &Seat::leave),
+            [PointerEvent::Leave, PointerEvent::Frame],
+            "and left: once, at the end"
+        );
+    }
+
+    /// The desktop's pointer left our windows: one leave, with a serial of
+    /// its own, and its frame (mutter's), then nothing until the next enter,
+    /// also at the place the pointer had; a pointer made meanwhile gets no
+    /// enter.
+    #[test]
+    fn a_leave_ends_the_focus_until_the_next_enter() {
+        let mut s = Seated::new(8);
+        let _pointer = entered(&mut s);
+        s.seat.motion(1, 30.0, 40.0);
+        s.seat.frame();
+        s.roundtrip();
+        s.t.pointer_events.clear();
+        s.seat.leave();
+        s.seat.leave();
+        s.seat.motion(2, 50.0, 60.0);
+        s.seat.button(3, 0x110, true);
+        s.seat.frame();
+        s.roundtrip();
+        assert_eq!(
+            s.t.pointer_events,
+            [PointerEvent::Leave, PointerEvent::Frame]
+        );
+        s.t.pointer_events.clear();
+        let _second = s.pointer();
+        s.roundtrip();
+        assert_eq!(s.t.pointer_events, [], "made while away");
+        s.seat.enter(30.0, 40.0);
+        s.seat.motion(4, 30.0, 40.0);
+        s.seat.frame();
+        s.roundtrip();
+        let both = |e: PointerEvent| s.t.pointer_events.iter().filter(|p| **p == e).count();
+        assert_eq!(both(PointerEvent::Enter(30.0, 40.0)), 2);
+        assert_eq!(both(PointerEvent::Motion(4, 30.0, 40.0)), 2);
+        assert_eq!(both(PointerEvent::Frame), 2);
+        let serials: Vec<u32> = s.t.serial_events.iter().map(|e| e.1).collect();
+        assert!(serials.windows(2).all(|w| w[0] <= w[1]), "{serials:?}");
+        assert_eq!(
+            s.t.serial_events.iter().map(|e| e.0).collect::<Vec<_>>(),
+            ["enter", "leave", "enter", "enter"]
         );
     }
 

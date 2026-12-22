@@ -403,7 +403,18 @@ impl State {
         // -engine xwayland: the X pointer may have been moved by others
         // since the seat's last motion (the tray's XTest, a client's warp)
         self.seat_forget_motion();
+        if self.away.is_some() {
+            // (a client's warp meanwhile is no mouse-look: GNOME's Xwayland
+            // takes none from a window without the pointer)
+            self.last_pos = None;
+        }
         self.motion(w, sx, sy, None);
+        self.pointer_back();
+        // the desktop's own motion of this enter goes to the same place, and
+        // must go: with the frame's relative motion alone (a mouse's)
+        // Xwayland would move its device by it, with no event, and the next
+        // press would be that far off (`fill_pointer_events`, dix)
+        self.seat_forget_motion();
         self.control_menu_closed(None);
         self.update_hover();
         self.update_edge_cursor();
@@ -438,6 +449,9 @@ impl State {
             self.dnd_apply(cmds);
             if release {
                 self.release_buttons();
+                // (worked by Xwayland before the leave below: the client
+                // gets it, then its LeaveNotify)
+                self.seat_barrier();
             }
         }
         self.pointer_on = None;
@@ -450,6 +464,8 @@ impl State {
         self.control_left();
         self.edge_cursor = None;
         self.update_confine();
+        // the X window it was in hears of it, as on GNOME's own Xwayland
+        self.pointer_away();
         scroll_forgets(
             &mut self.axis_rest,
             &mut self.axis_source,

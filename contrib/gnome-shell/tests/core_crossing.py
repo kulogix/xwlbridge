@@ -9,8 +9,8 @@ maps nothing, so its ClientPointer stays device 2) and the deepest window contai
 agent grabs device 2 and only display clients move it, so it sits at the screen centre, inside P. Then run_grabs.sh
 puts the real desktop pointer (ct_input.py) on O, and from there moves it O -> P -> O -> Q -> O; the script prints
 every core crossing each window got after the first move (detail, mode, child, send_event, focus, coordinates) and
-the counts. O is a third shown window so that on the bridge the X pointer really leaves P and Q: it stays put when
-the desktop pointer leaves every shown window.
+the counts. O is a third shown window, so that every step is from one X window to another (leave_crossing.py has the
+steps to the desktop and to a Wayland window).
 
   core_crossing.py STOP     prints `geometry NAME X Y W H`, `core-pointer X Y deepest NAME|root|0x..`, `ready`;
                             counts from STOP.start on (`armed`), and once STOP exists prints the `crossing ...`

@@ -225,6 +225,8 @@ struct Balloon {
 
 struct Manager {
     conn: RustConnection,
+    /// -engine xwayland: the Wayland seat the reverse pointer moves by.
+    seat: Option<crate::xvfb::wlhost::Seat>,
     screen: u32,
     root: u32,
     window: u32,
@@ -306,6 +308,7 @@ impl Manager {
         };
         Ok(Manager {
             conn,
+            seat: xvfb::engine_seat(),
             screen,
             root,
             window: 0,
@@ -1007,7 +1010,25 @@ impl Manager {
                 .stack_mode(StackMode::ABOVE),
         )?;
         self.conn.flush()?;
+        // -engine xwayland: the desktop's pointer is on the top bar, not on a
+        // shown window, and Xwayland takes the click for the icon only with
+        // its pointer back on the X screen (once the icon is in place there)
+        let first = steps.iter().find_map(|s| match *s {
+            Step::Move(x, y) => Some((f64::from(x), f64::from(y))),
+            _ => None,
+        });
+        let mut lent = match (self.seat.as_ref(), first) {
+            (Some(seat), Some((x, y))) => {
+                self.conn.get_input_focus()?.reply()?;
+                Some(seat.lend(x, y))
+            }
+            _ => None,
+        };
         let result = self.play(&steps);
+        if !matches!(restore, Some(clicks::Restore::Pointer(..))) {
+            // (before the icon goes: no window below it gets the pointer)
+            lent = None;
+        }
         // the icon goes back out of the way (and so does the pointer)
         if let Some(restore) = restore {
             match restore {
@@ -1031,6 +1052,14 @@ impl Manager {
                     }
                 }
             }
+        }
+        drop(lent);
+        if self.seat.is_some() {
+            // (Xwayland looks where its pointer is at a map or an unmap:
+            // the tray's own InputOnly window)
+            self.conn.map_window(self.window)?;
+            self.conn.unmap_window(self.window)?;
+            self.conn.flush()?;
         }
         result
     }
@@ -1362,5 +1391,129 @@ pub(super) mod tests {
         m.pending = vec![1, 2];
         assert_eq!(m.sleep(now), ms(30));
         assert_eq!(m.sleep(now + ms(200)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_click_reaches_its_icon_while_the_desktops_pointer_is_off_the_shown_windows() {
+        use x11rb::protocol::Event as XEvent;
+        use x11rb::protocol::xinput::ConnectionExt as _;
+        use x11rb::protocol::xproto::{
+            ClientMessageEvent, CreateWindowAux, EventMask, WindowClass,
+        };
+        // the usual case: the status icon is in the desktop's top bar. On
+        // -engine xwayland the Wayland seat has left the X screen then, and
+        // Xwayland has the X pointer on the root whatever moves it. The icon
+        // gets the click, the window below the point gets nothing, and the
+        // pointer is off every window again
+        // (the tray's connection base is process-wide: no other test's while
+        // this one runs, and a number no client of theirs has, see `pad`)
+        let _one = crate::xvfb::tray::TEST_BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let engines = [
+            TestXvfb::start().map(|x| (x, None)),
+            TestXvfb::start_xwayland_showwindows().map(|(x, n)| (x, Some(n))),
+        ];
+        for (x, seat) in engines.into_iter().flatten() {
+            let c = x.connect();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let master = crate::xvfb::reverse::create_master(&c).unwrap().pointer;
+            let root = c.setup().roots[0].root;
+            let seat = seat.map(|n| {
+                assert_eq!(crate::xvfb::seatwiring::wire(&c, n, master), 0, "wired");
+                let seat = x.seat().expect("the compositor's seat");
+                seat.set_wired(true);
+                seat.leave();
+                assert!(seat.barrier(Duration::from_secs(10)));
+                seat
+            });
+            let mask = EventMask::BUTTON_PRESS
+                | EventMask::BUTTON_RELEASE
+                | EventMask::ENTER_WINDOW
+                | EventMask::LEAVE_WINDOW;
+            let window = |x: i16, y: i16, w: u16, h: u16| {
+                let id = c.generate_id().unwrap();
+                c.create_window(
+                    0,
+                    id,
+                    root,
+                    x,
+                    y,
+                    w,
+                    h,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &CreateWindowAux::new().event_mask(mask),
+                )
+                .unwrap();
+                id
+            };
+            let (below, icon) = (window(50, 50, 200, 200), window(0, 0, 22, 22));
+            c.map_window(below).unwrap();
+            // (off the window below: the stock engine's pointer starts at the
+            // screen's centre)
+            c.sync().unwrap();
+            while c.poll_for_event().unwrap().is_some() {}
+            let auth = Auth {
+                cookie: [0; 16],
+                file: std::path::PathBuf::from("/nonexistent/Xauthority"),
+            };
+            let display = x.display.trim_start_matches(':').parse().unwrap();
+            let pad: Vec<_> = (0..24).map(|_| x.connect()).collect();
+            let mut tray = Manager::connect(display, &auth, 0, Some(master)).unwrap();
+            crate::xvfb::tray::set_connection_base(0);
+            drop(pad);
+            tray.seat = seat.clone();
+            tray.take_selection().unwrap();
+            c.send_event(
+                false,
+                tray.window,
+                EventMask::NO_EVENT,
+                ClientMessageEvent::new(
+                    32,
+                    tray.window,
+                    tray.atoms.opcode,
+                    [x11rb::CURRENT_TIME, REQUEST_DOCK, icon, 0, 0],
+                ),
+            )
+            .unwrap();
+            c.sync().unwrap();
+            let (_tx, commands) = channel();
+            let end = Instant::now() + Duration::from_secs(10);
+            while tray.icons.is_empty() && Instant::now() < end {
+                tray.pump(&commands).unwrap();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let container = tray.icons[&icon].container;
+            for round in 0..2 {
+                tray.command(Command::Click {
+                    container,
+                    button: 1,
+                    x: Some(120),
+                    y: Some(130),
+                })
+                .unwrap();
+                tray.conn.sync().unwrap();
+                c.sync().unwrap();
+                let (mut clicks, mut others) = (Vec::new(), Vec::new());
+                while let Some(ev) = c.poll_for_event().unwrap() {
+                    match ev {
+                        XEvent::ButtonPress(e) if e.event == icon => clicks.push("press"),
+                        XEvent::ButtonRelease(e) if e.event == icon => clicks.push("release"),
+                        XEvent::EnterNotify(e) if e.event == below => others.push("enter"),
+                        XEvent::ButtonPress(e) if e.event == below => others.push("press"),
+                        _ => {}
+                    }
+                }
+                let on = if seat.is_some() { "seat" } else { "stock" };
+                assert_eq!(clicks, ["press", "release"], "{on}, click {round}");
+                if seat.is_some() {
+                    assert_eq!(others, [""; 0], "the window below, click {round}");
+                    let at = c.xinput_xi_query_pointer(root, master).unwrap();
+                    assert_eq!(at.reply().unwrap().child, 0, "off every window again");
+                }
+            }
+        }
     }
 }

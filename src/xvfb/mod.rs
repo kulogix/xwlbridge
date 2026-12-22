@@ -808,8 +808,9 @@ fn engine_resizer() -> Option<wlhost::Resizer> {
 /// its devices are on the root window (sprite_check_lost_focus: the pointer
 /// "left for a Wayland window"), so no click would reach an X window on that
 /// master: the core pointer before the wiring, the reverse master after it
-/// (measured on Xwayland 24.1.10). On GNOME the seat is entered whenever the
-/// pointer is over an X window; here the X screen is all there is.
+/// (measured on Xwayland 24.1.10). Like GNOME's, the seat leaves when the
+/// desktop's pointer goes off the shown windows and enters again when it comes
+/// back (`reverse/away.rs`).
 fn showwindows_seat(compositor: &wlhost::Host, (w, h): (u16, u16)) -> Option<u32> {
     let seat = compositor.seat();
     let n = seat.create_seat(1)?;

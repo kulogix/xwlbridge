@@ -17,11 +17,15 @@
 # core_crossing.py maps P over the screen centre, where B's core pointer sits, and Q and O clear of it; the real
 # pointer goes O -> P -> O -> Q -> O and the client's core EnterNotify/LeaveNotify must be R's, window by window and
 # in order (on B the agent keeps the core pointer's PointerWindows entry on the root, so the X server's
-# multi-pointer rule withholds nothing from P and sends them all itself). Both displays' outputs are printed; the
+# multi-pointer rule withholds nothing from P and sends them all itself). leave_crossing.py moves a mouse from an X
+# window to the desktop, to a Wayland window and to another X window and back, with child windows, a button held, a
+# client's grab and a client's warp meanwhile: what the client is told of each step must be R's, on the stock engines
+# with detail Nonlinear for Ancestor (its header says why), and the bridge must not show the X root's cursor when the
+# pointer comes back to a window that has its own. Both displays' outputs are printed; the
 # statuses they have in common must be the same. The known differences are asserted as such: B holds the virtual
 # core pointer (device 2), so an X client's XIGrabDevice of device 2 and an unadopted client's GrabPointer get
 # AlreadyGrabbed (1) on B where R grants them (0); toolkit grabs from a client with a shown window go to its
-# ClientPointer (the reverse master on B) and match R. 54 checks.
+# ClientPointer (the reverse master on B) and match R.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_grabs.sh /xwlbridge [xvnc|xvfb|xwayland]
@@ -53,6 +57,8 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['xwlbridge-windows@xwlbridge']"
+# (the holding session below puts the pointer into the top-left corner first)
+gsettings set org.gnome.desktop.interface enable-hot-corners false
 x_listening >"$OUT/x11.before"
 gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
@@ -215,10 +221,30 @@ crossing() {
   waitline "$out" '^counts O ' 30
   wait $p 2>/dev/null
 }
+# a pointer on the seat for the whole run, as on a desktop with a mouse (button_inject.py --hold says why): without
+# one Xwayland's pointer is removed and added again with each input session, and R then keeps the X pointer in the
+# window that the desktop's pointer left
+# (the overview the session starts in is closed first: with a pointer there it takes the first click)
+overview() {
+  gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.freedesktop.DBus.Properties.Get org.gnome.Shell OverviewActive 2>/dev/null
+}
+for i in $(seq 50); do
+  overview | grep -q false && break
+  gdbus call --session --dest org.gnome.Shell --object-path /org/gnome/Shell \
+    --method org.freedesktop.DBus.Properties.Set org.gnome.Shell OverviewActive "<false>" >/dev/null 2>&1
+  sleep 0.2
+done
+python3 "$HERE/button_inject.py" --hold "$OUT/hold.ready" >"$OUT/hold.log" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 100); do [ -e "$OUT/hold.ready" ] && break; sleep 0.1; done
+[ -e "$OUT/hold.ready" ] || echo "run_grabs.sh: the holding RemoteDesktop session did not start" >&2
 grabs B "$OUT/grabs.B"; grabs R "$OUT/grabs.R"
 unadopted B "$OUT/unadopted.B"; unadopted R "$OUT/unadopted.R"
 menu B "$OUT/menu.B"; menu R "$OUT/menu.R"
 crossing B "$OUT/crossing.B"; crossing R "$OUT/crossing.R"
+env -u XAUTHORITY DISPLAY=:20 LEAVE_BRIDGE_LOG="$OUT/bridge.log" \
+  python3 "$HERE/leave_crossing.py" run "$OUT/leave.dir.B" rel >"$OUT/leave.B" 2>>"$OUT/ct.err"
+DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/leave_crossing.py" run "$OUT/leave.dir.R" rel >"$OUT/leave.R" 2>>"$OUT/ct.err"
 for f in grabs unadopted menu crossing; do
   echo "==== $f on B ($ENGINE)"; cat "$OUT/$f.B"
   echo "==== $f on R (GNOME's Xwayland)"; cat "$OUT/$f.R"
@@ -313,15 +339,18 @@ check "Q (clear of the core pointer) gets them on B" "$(counts "$OUT/crossing.B"
 # without send_event ($7, compared on its own below) and without the focus flag ($8: whether the keyboard focus is
 # the window, an ancestor or PointerRoot, which is the focus's state, not the crossing's)
 crossings() { grep "^crossing $2 " "$1" | awk '{print $3, $4, $5, $6, $9, $11}'; }
+# R's details as B has them: between two X windows the pointer passes the root on R and on -engine xwayland (mutter's
+# leave, then its enter), and the bridge's cover, a sibling of theirs, on the stock engines (src/xvfb/reverse/away.rs)
+as_b() { if [ "$ENGINE" = xwayland ]; then cat; else sed 's/detail=Ancestor/detail=Nonlinear/g'; fi; }
 check "Q's core crossings on B are R's (detail, mode, child, same-screen, window coordinates)" \
-  "$(crossings "$OUT/crossing.B" Q)" "$(crossings "$OUT/crossing.R" Q)"
+  "$(crossings "$OUT/crossing.B" Q)" "$(crossings "$OUT/crossing.R" Q | as_b)"
 # P: the X server's multi-pointer rule (HasPointer, dix/enterleave.c) withholds the reverse master's core crossings
 # from the window in device 2's PointerWindows entry; the agent parks that entry on the root (src/xvfb/crossing.rs,
 # `Park`), so the X server sends P's itself
 check "P (under the core pointer's sprite) gets the desktop pointer's core EnterNotify and LeaveNotify on B" \
   "$(counts "$OUT/crossing.B" P)" "1 1"
 check "P's core crossings on B are R's (detail, mode, child, same-screen, window coordinates)" \
-  "$(crossings "$OUT/crossing.B" P)" "$(crossings "$OUT/crossing.R" P)"
+  "$(crossings "$OUT/crossing.B" P)" "$(crossings "$OUT/crossing.R" P | as_b)"
 check "P's core crossings on B are the X server's own (send_event clear)" \
   "$(grep -c '^crossing P .* send_event=0 ' "$OUT/crossing.B")" 2
 check "Q's core crossings on B are the X server's own (send_event clear)" \
@@ -332,7 +361,15 @@ check "O gets on B the core crossings it gets on R (no extra event)" \
 # makes a GTK 2 app lose O's hover, and a click without motion after it), window by window as above plus send_event
 ordered() { grep '^crossing ' "$1" | awk '{print $2, $3, $4, $5, $6, $7, $9, $11}' | paste -sd ';'; }
 check "the client's core crossings on B are R's, in R's order (window, kind, detail, mode, child, send_event, same-screen, window coordinates)" \
-  "$(ordered "$OUT/crossing.B")" "$(ordered "$OUT/crossing.R")"
+  "$(ordered "$OUT/crossing.B")" "$(ordered "$OUT/crossing.R" | as_b)"
+check "R's pointer passes the root between two windows (every core crossing has detail Ancestor)" \
+  "$(grep '^crossing ' "$OUT/crossing.R" | grep -vc 'detail=Ancestor')" 0
+python3 "$HERE/leave_crossing.py" compare "$OUT/leave.R" "$OUT/leave.B" "$ENGINE" | tee "$OUT/leave.txt"
+read -r p f <<<"$(sed -n 's/^leave_crossing.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$OUT/leave.txt")"
+[ -n "${p:-}" ] || { p=0; f=1; echo "FAIL leave: the comparison did not finish (see $OUT/ct.err)"; }
+PASS=$((PASS + p)); FAIL=$((FAIL + f))
+check "the X root's own cursor is hidden on B (what the leave: checks of the cursor rest on)" \
+  "$(grep -o 'xvfb: cursor [a-z0-9]*' "$OUT/bridge.log" | tail -1)" "xvfb: cursor hidden"
 check "the bridge's log reports its grab of the core pointer" \
   "$(grep -c "the core pointer is grabbed and" "$OUT/bridge.log")" 1
 echo "run_grabs.sh ($ENGINE): $PASS passed, $FAIL failed"

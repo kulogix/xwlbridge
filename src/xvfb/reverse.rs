@@ -121,6 +121,8 @@ use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, KEY_PRESS, KEY_RELEASE,
 use crate::util::wire;
 
 // Parts of this module that most changes touch, in files of their own:
+// the X pointer while the desktop's is on none of our windows,
+mod away;
 // the X client's requests to the window manager (ClientMessage),
 mod clientmsg;
 // (a client-side-decorated window's geometry and `_GTK_EDGE_CONSTRAINTS`)
@@ -4288,6 +4290,13 @@ struct State {
     enter_serial: u32,
     /// Where the reverse pointer was last put (root coordinates).
     last_pos: Option<(i16, i16)>,
+    /// The desktop's pointer left our windows, and the X pointer with it
+    /// (`away`); the window it stands under then on the stock engines.
+    away: Option<away::Away>,
+    cover: Window,
+    /// The X cursor is to be read again after the dispatch: the pointer came
+    /// back to a window in it.
+    cursor_due: bool,
     lock: Option<Lock>,
     cursor: Option<CursorImage>,
     /// The desktop's keys held down, each with the keyboard its press went to (`coreroute`).
@@ -4877,6 +4886,7 @@ fn new_state(
         AtomEnum::ATOM,
         &[u32::from(super::dnd::codec::VERSION)],
     )?;
+    let cover = away::cover(&x, root)?;
     // Owner changes of XdndSelection, the drags' and the X sources' hand-offs
     x.xfixes_select_selection_input(
         dnd_window,
@@ -4995,6 +5005,9 @@ fn new_state(
         keyboard_enter_serial: 0,
         enter_serial: 0,
         last_pos: None,
+        away: None,
+        cover,
+        cursor_due: false,
         lock: None,
         cursor: None,
         keys_held: coreroute::Held::default(),
@@ -8274,9 +8287,7 @@ impl State {
         self.popups.push(w);
         self.resolve_pending_keyboard_grabs();
         // it is on top on the X screen too, where the reverse pointer goes
-        let _ = self
-            .x
-            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+        self.raise_x(w);
         Ok(())
     }
 
@@ -8807,6 +8818,9 @@ impl State {
     }
 
     fn x_event(&mut self, ev: Event, seq: u64, qh: &QueueHandle<State>) {
+        if self.cover_event(&ev, seq) {
+            return;
+        }
         // the reverse master's XI_Enter/XI_Leave (`crossing`)
         if self.crossing.event(&self.x, &ev, seq) {
             return;
@@ -9218,6 +9232,9 @@ impl State {
                     self.dnd_selection_request(e);
                 }
             }
+            // (away from our windows it is the root's: `came_back` reads the
+            // window's once the pointer is in one)
+            Event::XfixesCursorNotify(_) if self.away.is_some() => {}
             Event::XfixesCursorNotify(_) => self.update_cursor(),
             // a core keymap change (SetModifierMapping and the like): the DnD
             // mirror's cached modifier map follows it
@@ -9245,6 +9262,13 @@ impl State {
             crate::vlog!("-showwindows: dispatch {} end", self.dispatch_count);
         }
         self.leave_now();
+        if std::mem::take(&mut self.cursor_due) && self.away.is_none() {
+            // (-engine xwayland: the X cursor is the root's until Xwayland
+            // has read the seat's enter, which went another way than this
+            // request)
+            self.seat_barrier();
+            self.update_cursor();
+        }
         // the X commands of a cancel wait for the dispatch's end, where a
         // cancelling Escape (the keyboard enter at the drag's end) can go
         // before the X buttons are released
@@ -12085,6 +12109,7 @@ impl State {
                 n.ignore_error();
             }
         }
+        self.pointer_moved();
         // XTest moved the reverse master: the seat's next motion goes out
         // even to where its last one went
         if detail == 1 {
@@ -12105,13 +12130,9 @@ impl State {
     pub(super) fn raise_for_pointer(&mut self, w: Window) {
         // device 2's path as the agent last reported it, before the raise
         self.crossing.refresh(&self.x);
-        let Ok(c) = self
-            .x
-            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
-        else {
+        let Some(first) = self.raise_x(w) else {
             return;
         };
-        let first = c.sequence_number();
         let mut last = first;
         if self.synced_toplevel(w)
             && let Some(sync) = self.sync.as_mut()
@@ -12120,11 +12141,9 @@ impl State {
         }
         for p in self.popups.clone() {
             if p != w
-                && let Ok(c) = self
-                    .x
-                    .configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+                && let Some(seq) = self.raise_x(p)
             {
-                last = c.sequence_number();
+                last = seq;
             }
         }
         let rect = self
@@ -15611,9 +15630,7 @@ impl State {
             }
         }
         for p in self.popups.clone() {
-            let _ = self
-                .x
-                .configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+            self.raise_x(p);
         }
         crate::vlog!(
             "-showwindows: X's stacking follows the desktop's ({} restack(s))",
@@ -17900,6 +17917,9 @@ impl State {
                     let _ = self.x.map_window(self.dnd_proxy);
                 }
                 Cmd::UnmapProxy => {
+                    // (a drag that ended off our windows: the X pointer was
+                    // on P, and does not go to the window below it)
+                    self.pointer_away();
                     let _ = self.x.unmap_window(self.dnd_proxy);
                 }
                 Cmd::SendStatus {
@@ -18070,19 +18090,15 @@ impl State {
         if w == self.root {
             return;
         }
-        if let Ok(c) = self
-            .x
-            .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE))
+        if let Some(seq) = self.raise_x(w)
             && self.synced_toplevel(w)
             && let Some(sync) = self.sync.as_mut()
         {
-            sync.stack_echo.insert(w, c.sequence_number());
+            sync.stack_echo.insert(w, seq);
         }
         for p in self.popups.clone() {
             if p != w {
-                let _ = self
-                    .x
-                    .configure_window(p, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
+                self.raise_x(p);
             }
         }
     }
