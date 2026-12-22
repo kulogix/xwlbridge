@@ -93,6 +93,11 @@ pub struct FrameGeom {
     /// [`TILE_*`] bits): a corner touching a tiled edge is square, and a
     /// resize zone that would move a tiled edge is no zone.
     pub tiles: u8,
+    /// The shadow a client draws inside its own window (left, right, top,
+    /// bottom; its `_GTK_FRAME_EXTENTS`): the visible frame is the content
+    /// less it, as mutter's frame rect is (`custom_frame_extents`). Zero on a
+    /// window with a frame of the bridge's.
+    pub csd: [i32; 4],
 }
 
 /// `xdg_toplevel_state` 5 (TILED_LEFT) as a [`FrameGeom::tiles`] bit.
@@ -114,6 +119,7 @@ impl FrameGeom {
         top: 0,
         bottom: 0,
         tiles: 0,
+        csd: [0; 4],
     };
     /// The frame of a window at the default font: [`HEADER_HEIGHT`] and the
     /// resize margins (a shown window's is `framed(header_height_for(""),
@@ -127,6 +133,7 @@ impl FrameGeom {
         top: RESIZE_MARGIN,
         bottom: RESIZE_MARGIN,
         tiles: 0,
+        csd: [0; 4],
     };
 
     /// The frame of a window with a `header` px title bar tiled on `tiles`:
@@ -143,7 +150,23 @@ impl FrameGeom {
             top: m(TILE_TOP),
             bottom: m(TILE_BOTTOM),
             tiles,
+            csd: [0; 4],
         }
+    }
+
+    /// The frame of a window whose client draws its own decorations: nothing
+    /// of the bridge's around the content, and the client's shadow `csd`
+    /// inside it.
+    pub fn client_side(csd: [i32; 4]) -> FrameGeom {
+        FrameGeom {
+            csd: csd.map(|v| v.max(0)),
+            ..FrameGeom::NONE
+        }
+    }
+
+    /// Whether the client draws a shadow inside its content.
+    pub fn has_shadow(self) -> bool {
+        self.csd != [0; 4]
     }
 
     pub fn is_framed(self) -> bool {
@@ -182,24 +205,28 @@ impl FrameGeom {
     }
 
     /// The visible frame (xdg window geometry): the content plus the header,
-    /// with the invisible resize margins outside it.
+    /// with the invisible resize margins outside it, or less the client's own
+    /// shadow.
     pub fn window_size(self, content: (u16, u16)) -> (u16, u16) {
         let hh = self.header.max(0) as u32;
+        let [l, r, t, b] = self.csd.map(|v| v as u32);
         (
-            content.0,
-            (u32::from(content.1) + hh).min(u32::from(u16::MAX)) as u16,
+            u32::from(content.0).saturating_sub(l + r) as u16,
+            (u32::from(content.1).saturating_sub(t + b) + hh).min(u32::from(u16::MAX)) as u16,
         )
     }
 
     /// The window rectangle around a content rectangle: the content's origin,
-    /// moved up by the header; the resize margins lie outside it.
+    /// moved up by the header; the resize margins lie outside it. The
+    /// client's own shadow is taken off.
     pub fn window_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let hh = self.header.max(0);
+        let [l, r, t, b] = self.csd;
         (
-            x,
-            y.saturating_sub(hh),
-            w.max(0),
-            h.saturating_add(hh).max(0),
+            x.saturating_add(l),
+            y.saturating_sub(hh).saturating_add(t),
+            w.saturating_sub(l + r).max(0),
+            h.saturating_add(hh).saturating_sub(t + b).max(0),
         )
     }
 
@@ -207,19 +234,23 @@ impl FrameGeom {
     /// [`Self::window_rect`]).
     pub fn window_content_rect(self, x: i32, y: i32, w: i32, h: i32) -> (i32, i32, i32, i32) {
         let hh = self.header.max(0);
+        let [l, r, t, b] = self.csd;
         (
-            x,
-            y.saturating_add(hh),
-            w.max(0),
-            h.saturating_sub(hh).max(0),
+            x.saturating_sub(l),
+            y.saturating_add(hh).saturating_sub(t),
+            w.saturating_add(l + r).max(0),
+            h.saturating_sub(hh).saturating_add(t + b).max(0),
         )
     }
 
     /// Where the visible frame's outer corner (the header's top left, the
     /// xdg window geometry's origin) is inside the surface: the left and top
-    /// margins.
+    /// margins, or the client's own shadow.
     pub fn frame_origin(self) -> (i32, i32) {
-        (self.left.max(0), self.top.max(0))
+        (
+            self.left.max(0) + self.csd[0],
+            self.top.max(0) + self.csd[2],
+        )
     }
 
     /// Where the content's outer corner is inside the surface: below the
@@ -367,6 +398,23 @@ impl Edge {
             Edge::SouthWest => TILE_BOTTOM | TILE_LEFT,
             Edge::SouthEast => TILE_BOTTOM | TILE_RIGHT,
         }
+    }
+
+    /// The edge a resize that moves `sides` starts from (the inverse of
+    /// [`Edge::sides`]; none for no side, or two opposite ones).
+    pub fn of_sides(sides: u8) -> Option<Edge> {
+        [
+            Edge::North,
+            Edge::South,
+            Edge::East,
+            Edge::West,
+            Edge::NorthWest,
+            Edge::NorthEast,
+            Edge::SouthWest,
+            Edge::SouthEast,
+        ]
+        .into_iter()
+        .find(|e| e.sides() == sides)
     }
 }
 
@@ -2134,6 +2182,27 @@ mod tests {
         }
     }
 
+    /// v_tiledcsd: a client's own shadow is in its content and not in its
+    /// visible frame, and nothing of the bridge's is around either.
+    #[test]
+    fn a_clients_own_shadow_lies_outside_its_frame() {
+        let f = FrameGeom::client_side([26, 26, 23, 29]);
+        assert!(f.has_shadow() && !f.is_framed());
+        assert!(!FrameGeom::client_side([0; 4]).has_shadow());
+        assert_eq!(FrameGeom::client_side([0; 4]), FrameGeom::NONE);
+        assert_eq!(f.surface_size((452, 398)), (452, 398));
+        assert_eq!(f.window_size((452, 398)), (400, 346));
+        assert_eq!(f.window_size((20, 20)), (0, 0));
+        assert_eq!(f.content_origin(), (0, 0));
+        assert_eq!(f.frame_origin(), (26, 23));
+        // R: the X window of a frame at 440,203
+        assert_eq!(f.window_rect(414, 180, 452, 398), (440, 203, 400, 346));
+        assert_eq!(
+            f.window_content_rect(440, 203, 400, 346),
+            (414, 180, 452, 398)
+        );
+    }
+
     #[test]
     fn tiling_drops_the_margin_and_squares_the_tiled_corners() {
         let m = Metrics::theme(true, false).radius;
@@ -2968,7 +3037,7 @@ mod tests {
                 right: RESIZE_MARGIN * scale as i32,
                 top: RESIZE_MARGIN * scale as i32,
                 bottom: RESIZE_MARGIN * scale as i32,
-                tiles: 0,
+                ..FrameGeom::NONE
             };
             let radius = 12.0 * f64::from(scale);
             let mut banded = vec![0xa5u8; stride * usize::from(height)];
@@ -3046,7 +3115,7 @@ mod tests {
             right: RESIZE_MARGIN * s as i32,
             top: RESIZE_MARGIN * s as i32,
             bottom: RESIZE_MARGIN * s as i32,
-            tiles: 0,
+            ..FrameGeom::NONE
         };
         let radius = 15.0 * f64::from(s);
         paint_shadow_scaled(&mut px, width, height, stride, active, geom, radius, s);

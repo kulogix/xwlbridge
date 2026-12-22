@@ -14,7 +14,8 @@
 #     half F's logical size after 1 -> 2), and GTK 3, which follows XSETTINGS' scale, resizes itself to F's X size;
 #     every B window has R's toolkit scale;
 #   - its buffer is its X size plus the frame of F, and its logical size on the desktop is the buffer / S
-#     (pixel-exact at the new S): F's when the X sizes are the same, and R's for xlib; R's other X and logical sizes
+#     (pixel-exact at the new S): F's when the X sizes are the same, as is its frame's (of GTK 3 with its own title bar
+#     the window without the shadow it draws), and R's for xlib; R's other X and logical sizes
 #     are printed, not checked (mutter 50.1 resizes the X windows it frames, docs/hidpi.md);
 #   - it reached the new S within one frame of R's surfaces (the frames the shell painted after its monitors
 #     changed);
@@ -250,12 +251,12 @@ print(*g[-1]) if g else None" "$OUT/xwatch.$1.jsonl" "$2" 2>/dev/null
 }
 # Where the desktop's pointer on B window $1 lands on the engine display, at S $2, its X geometry being $3..$6:
 # points of its content (the logical X size / S at the bottom of the frame the desktop reports, the bridge's header
-# above it) are tried until the desktop shows that window under the pointer (others may cover parts of it). A JSON
+# above it, or a client's own shadow outside the frame) are tried until the desktop shows that window under the pointer (others may cover parts of it). A JSON
 # object: the desktop point, the content's logical origin, the X pointer and the window under it; null if none.
 probe_pointer() {
   local t=$1 S=$2 px py cx cy pick
-  local pts; pts=$(python3 - "$OUT/state.json" "$t" "$S" "$3" "$4" "$5" "$6" <<'P'
-import json, sys
+  local pts; pts=$(python3 - "$OUT/state.json" "$t" "$S" "$3" "$4" "$5" "$6" "$OUT/xwatch.B.jsonl" <<'P'
+import json, math, sys
 s = json.load(open(sys.argv[1]))
 t, S = sys.argv[2], int(sys.argv[3])
 gx, gy, gw, gh = map(int, sys.argv[4:8])
@@ -264,6 +265,10 @@ fx, fy, fw, fh = w['frame']
 cw, ch = gw / S, gh / S
 m = max((fw - cw) / 2, 0)
 cx, cy = fx + m, fy + fh - m - ch
+# a client that draws its own shadow: the desktop's frame leaves it out, so its X window begins further out
+shadow = [json.loads(line) for line in open(sys.argv[8]) if json.loads(line)['title'] == t][-1]['shadow']
+if shadow and fw < cw:
+    cx, cy = fx - math.ceil(shadow[0] / S), fy - math.ceil(shadow[2] / S)
 for ax, ay in ((.5, .5), (.25, .3), (.75, .3), (.25, .75), (.75, .75), (.5, .15), (.5, .85)):
     print(round(cx + ax * cw), round(cy + ay * ch), round(cx), round(cy))
 P

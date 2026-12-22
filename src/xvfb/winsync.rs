@@ -542,6 +542,27 @@ impl Geometry {
         }
     }
 
+    /// [`Self::reframe_desk`] for the rectangle the desktop was asked for and
+    /// has not answered: its answer comes through the new frame, and would not
+    /// be taken for the request's (which then stayed in flight, and X followed
+    /// the desktop no more). `content`: an X content rectangle of the old
+    /// frame as the new one's.
+    pub fn reframe_asked(&mut self, xid: Xid, content: impl Fn(Rect) -> Rect) {
+        if let Some(w) = self.wins.get_mut(&xid) {
+            w.in_flight = w.in_flight.map(&content);
+            w.late = w.late.map(&content);
+        }
+    }
+
+    /// The client resized its X window, and the bridge has moved it since
+    /// (`x_sent`), so the ConfigureNotify that says so is stale: the desktop
+    /// is told of the rectangle X has now, as of any resize of a client's.
+    pub fn resized_by_client(&mut self, xid: Xid) {
+        if let Some(w) = self.wins.get_mut(&xid) {
+            w.pending = Some(w.x);
+        }
+    }
+
     /// A maximise/restore (or fullscreen) state change: the compositor has
     /// just configured the X window to `expected`, and for [`SETTLE`] a
     /// desktop report at the position it already had is the surface of the

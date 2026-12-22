@@ -135,14 +135,26 @@ back, or to 125 %, which is S = 2 as well):
   either. Its surface is committed again at once, in the frame the desktop
   paints next: the same X-pixel buffer with the viewport destination and the
   window geometry at X / S, and for a window the bridge frames, the header,
-  margins and shadow at the new S, and its size limits (the X hints / S).
+  margins and shadow at the new S, and its size limits (the X hints / S). The
+  shadow a client draws in its own window (`_GTK_FRAME_EXTENTS`) is X pixels as
+  the window is, so the geometry leaves it out at the new S too: 452x398 with
+  a shadow of 26, 26, 23 and 29 is 400x346 at 1x and 200x172 at 2x.
   That is the surface the bridge gives the same X window when it starts at
   that scale. Pointer, touch and tablet input map through the new S from
   then on.
 - **Toolkits that follow the settings rescale themselves.** XSETTINGS and
   `Xft.dpi` change in the same step, so GTK 3 resizes its window to its size
   at the new scale (a 300x200 window is 600x400 X pixels at 2x, shown at
-  300x200 logical, exactly as a GTK window opened at 2x). Toolkits that do
+  300x200 logical, exactly as a GTK window opened at 2x). One with its own
+  title bar also writes its shadow at the new scale. The bridge takes the
+  first of the two requests as the answer to the scale: the visible window is
+  the one from before the change again, in its place, and the X window has the
+  size GTK gave it (904x796 for the one above), not that size with the
+  difference of the shadows. A client that writes the same shadow again, as
+  GTK does with every layout, changes nothing at any S. Size limits that come
+  with a client's own resize go to the desktop with the commit of that size:
+  committed before it, a new minimum above the old size made mutter resize the
+  window, and that undid GTK's size. Toolkits that do
   not follow them live keep their X size and are shown at 1 / S: an xterm with
   its bitmap font, a plain Xlib window and a Qt 5 window are half as large at
   2x as at 1x, as when they are opened at 2x. Qt 6 takes the new device pixel
@@ -207,7 +219,9 @@ Qt 6 and Qt 5 windows are 600x438 in some runs.)
 
 Every bridge surface was at the new S within one frame of GNOME's Xwayland
 surfaces (in the first or second frame the shell painted after its monitors
-changed), each X window moved once, straight to its place at the new S, the
+changed), each X window moved once, straight to its place at the new S (one
+whose client draws its own shadow and follows the scale once more, by the
+difference of its shadows, around the same visible window), the
 desktop's pointer on each window landed in its X window where it maps to,
 and back at 1x every window was its 1x self again. GNOME's own Xwayland is not consistent
 here: mutter 50.1 resizes an X window it frames, and a GTK one, to keep its

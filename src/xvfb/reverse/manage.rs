@@ -1,5 +1,6 @@
-//! The window manager's state at a map (v_firstframe step 1): `WM_STATE` and
-//! the managed `_NET_WM_STATE` are the bridge's first requests at a client's
+//! The window manager's state at a map (v_firstframe step 1): `WM_STATE`,
+//! the managed `_NET_WM_STATE` and, after it, `_GTK_EDGE_CONSTRAINTS` (`csd`)
+//! are the bridge's first requests at a client's
 //! MapNotify, before anything else of the show, as mutter writes them at
 //! manage (core/window.c:1447-1448, `set_wm_state` then `set_net_wm_state`)
 //! before the client's MapNotify on GNOME's own Xwayland, whose map is
@@ -27,7 +28,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{State, set_wm_state};
+use super::{State, csd, set_wm_state};
 use crate::xvfb::winsync;
 use crate::xvfb::wmstate;
 
@@ -362,8 +363,8 @@ impl State {
     }
 
     /// v_firstframe step 1: at `w`'s MapNotify, before anything else of its
-    /// show, writes `WM_STATE` and the managed `_NET_WM_STATE` that show()
-    /// would write at its end (mutter's manage order), when `w` is a window
+    /// show, writes `WM_STATE`, the managed `_NET_WM_STATE` and the
+    /// `_GTK_EDGE_CONSTRAINTS` that show() would write at its end (mutter's manage order), when `w` is a window
     /// show() is going to show: the checks are consider()'s before show()
     /// (not shown, not the root, not the bridge's, not a tray icon, viewable,
     /// InputOutput, not override-redirect, not -showscreen), with the bridge
@@ -419,6 +420,9 @@ impl State {
         ) {
             c.ignore_error();
         }
+        // and its edges, right after each _NET_WM_STATE mutter writes
+        // (window-x11.c:2391): all free at manage, whatever its state
+        self.write_edges(w, csd::EDGES_FREE);
         let _ = self.x.flush();
         crate::vlog!(
             "-showwindows: {w:#x} is managed at its map: WM_STATE {:?}, _NET_WM_STATE [{}]",
@@ -519,8 +523,10 @@ impl State {
         if let Ok(c) = restored {
             c.ignore_error();
         }
-        if let Ok(c) = self.x.delete_property(w, self.atoms.wm_state) {
-            c.ignore_error();
+        for a in [self.atoms.wm_state, self.atoms.gtk_edge_constraints] {
+            if let Ok(c) = self.x.delete_property(w, a) {
+                c.ignore_error();
+            }
         }
         let _ = self.x.flush();
         crate::vlog!(

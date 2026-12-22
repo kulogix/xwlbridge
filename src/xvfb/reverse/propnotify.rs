@@ -193,7 +193,20 @@ impl State {
                 {
                     self.apply_size_hints(e.window, t, self.frame_of(e.window));
                 }
+                // GTK writes the limits of a new scale and resizes its window
+                // to it in one flush: committed at the old size, the new
+                // limits made mutter resize a window smaller than them, and
+                // its configure undid the client's own size. They go with
+                // the commit of that size.
+                let own = self
+                    .server_geometry(e.window)
+                    .and_then(|g| g.clients.then_some(g.size));
+                let now = (self.commit_clock)();
                 if let Some(s) = self.windows.get_mut(&e.window) {
+                    if let Some(size) = own {
+                        let first = s.frames == 0;
+                        s.commit_hold.hold(size, now, first);
+                    }
                     s.dirty = true;
                 }
                 self.paint(e.window);
@@ -212,16 +225,14 @@ impl State {
             {
                 self.refresh_actions(e.window)
             }
-            // a CSD window's shadow margins changed: refresh the cached
-            // resize border (no X round-trip on every pointer motion)
+            // a CSD window's shadow margins changed: its frame stays and its
+            // X window goes around it (`csd`), and the cached resize border
+            // is refreshed (no X round-trip on every pointer motion)
             Event::PropertyNotify(e)
                 if e.atom == self.atoms.gtk_frame_extents
                     && self.windows.contains_key(&e.window) =>
             {
-                let ext = self.gtk_frame_extents(e.window);
-                if let Some(s) = self.windows.get_mut(&e.window) {
-                    s.csd = if s.frame.is_framed() { None } else { ext };
-                }
+                self.csd_extents_changed(e.window)
             }
             // a mode emulated for this fullscreen window (the agent set the
             // property): present it scaled on its monitor

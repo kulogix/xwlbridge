@@ -15,10 +15,18 @@
 # window is maximised (the content is then the work area less the header) and gone while it is fullscreen
 # (_NET_FRAME_EXTENTS 0,0,0,0, as GNOME's own Xwayland writes it); the resize margins, 12 px on every side, are
 # outside it and stay in the surface's input region. A frame extents request before map is answered 0,0,0,0, as
-# GNOME's own Xwayland answers it. Where a window opens, maximises and restores is checked too. Screenshots of the
-# frame (shot.*.png) are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo,
-# xeyes, xdotool and python3-xlib and python3-dbus, never inside your own desktop session (it refuses to run where a
-# gnome-shell already owns org.gnome.Shell):
+# GNOME's own Xwayland answers it. Where a window opens, maximises and restores is checked too. At each scale a GTK 3
+# window with its own title bar and shadow (csd_tiles.py) is maximised, on one axis too, tiled left and right with
+# Super+Left and Super+Right, and made fullscreen, on GNOME's own Xwayland (R) and on the bridge: its
+# _GTK_EDGE_CONSTRAINTS, _GTK_FRAME_EXTENTS, X window, desktop frame and visible rectangle must be R's at every step
+# (its window geometry leaves its shadow out, as mutter's frame rectangle does), and a plain X client that changes its
+# shadow and resizes its window in one flush must end at R's size, in both orders. Two more GTK 3 windows stay open on
+# the bridge while the desktop's scale goes to 2 and back to 1, one that follows it and one with GDK_SCALE=1 that does
+# not: each X window less its shadow must be the desktop's frame, the first the size of a window opened at that scale
+# and the second the size it had. Screenshots of the frame
+# (shot.*.png) are kept for comparisons. Run it in a container or VM with gnome-shell, the engine, xlogo, xeyes,
+# xdotool and python3-xlib, python3-dbus, python3-pil and python3-gi with GTK 3, never inside your own desktop session
+# (it refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_window_geometry.sh /xwlbridge xvnc
@@ -31,7 +39,8 @@ case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayl
 for t in gnome-shell $ENGBIN xlogo xeyes xdotool python3; do
   command -v $t >/dev/null || { echo "run_window_geometry.sh: $t is not installed here" >&2; exit 2; }
 done
-python3 -c 'import Xlib, dbus' 2>/dev/null || { echo "run_window_geometry.sh: python3 needs Xlib and dbus" >&2; exit 2; }
+python3 -c 'import Xlib, dbus, PIL, gi; gi.require_version("Gtk", "3.0")' 2>/dev/null \
+  || { echo "run_window_geometry.sh: python3 needs Xlib, dbus, PIL and gi with GTK 3" >&2; exit 2; }
 [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] || { echo "run_window_geometry.sh: no session bus: run it under dbus-run-session" >&2; exit 2; }
 if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
      --method org.freedesktop.DBus.NameHasOwner org.gnome.Shell 2>/dev/null | grep -q true; then
@@ -46,12 +55,15 @@ echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shel
 cat >"$EX/probe@test/extension.js" <<J
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
+import Clutter from 'gi://Clutter';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 export default class Probe extends Extension {
     enable() {
+        this._kbd = global.stage.context.get_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
         // until the startup animation is over, a cover pane hides the windows
         this._started = !Main.layoutManager._startingUp;
         if (!this._started)
@@ -93,6 +105,27 @@ export default class Probe extends Extension {
         if (verb === 'unmax') {
             try { w.unmaximize(); } catch (e) { w.unmaximize(Meta.MaximizeFlags.BOTH); }
         }
+        if (verb === 'maxaxis')
+            w.set_maximize_flags(+n[0]);
+        if (verb === 'unmaxaxis')
+            w.set_unmaximize_flags(+n[0]);
+        if (verb === 'full')
+            w.make_fullscreen();
+        if (verb === 'focus')
+            w.activate(global.get_current_time());
+        if (verb === 'unfull')
+            w.unmake_fullscreen();
+        // mutter's own tile: Super+Left or Super+Right to the focused window
+        if (verb === 'tile') {
+            w.activate(global.get_current_time());
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 300, () => {
+                const arrow = n[0] === 'Left' ? Clutter.KEY_Left : Clutter.KEY_Right;
+                const [down, up] = [Clutter.KeyState.PRESSED, Clutter.KeyState.RELEASED];
+                for (const [key, state] of [[Clutter.KEY_Super_L, down], [arrow, down], [arrow, up], [Clutter.KEY_Super_L, up]])
+                    this._kbd.notify_keyval(GLib.get_monotonic_time(), key, state);
+                return GLib.SOURCE_REMOVE;
+            });
+        }
     }
     disable() { GLib.source_remove(this._id); Main.layoutManager.disconnectObject(this); }
 }
@@ -107,12 +140,20 @@ gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
 gsettings set org.gnome.mutter experimental-features "['scale-monitor-framebuffer']" 2>/dev/null
-gnome-shell --headless --wayland --virtual-monitor 1920x1200 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
+gnome-shell --headless --wayland --virtual-monitor 1920x1200 >"$OUT/shell.log" 2>&1 & SP=$!; PIDS="$PIDS $SP"
 for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1; done
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 for i in $(seq 300); do [ "$(st "s['started'] and not s['overview']")" = True ] && break; sleep 0.1; done
+# GNOME's own Xwayland (R) is a child of gnome-shell; its display number is not fixed (as run_margins.sh)
+RDISPLAY=; RXAUTH=
+for i in $(seq 150); do
+  XPID=$(pgrep -P "$SP" -x Xwayland | head -1)
+  [ -n "$XPID" ] && read -r RDISPLAY RXAUTH <<<"$(tr '\0' '\n' </proc/"$XPID"/cmdline |
+    awk '/^:[0-9]+$/{d=$0} /mutter-Xwaylandauth/{a=$0} END{print d, a}')"
+  [ -n "$RDISPLAY" ] && break; sleep 0.1
+done
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
@@ -189,6 +230,20 @@ for i in range(50):
 print(got)
 w.destroy()
 d.flush()'; }
+# the client-side-decorated window's steps at scale S, on R and then on the bridge (csd_tiles.py). GTK has the
+# desktop's scale from the bridge's XSETTINGS; nothing on this headless session gives it to R's clients
+csd_tiles() { export MONITOR_W=1920 MONITOR_H=1200
+  env -u WAYLAND_DISPLAY DISPLAY="$RDISPLAY" XAUTHORITY="$RXAUTH" GDK_SCALE=$S python3 "$HERE/csd_tiles.py" measure R "$OUT" $S
+  env -u WAYLAND_DISPLAY python3 "$HERE/csd_tiles.py" measure B "$OUT" $S
+  python3 "$HERE/csd_tiles.py" compare "$OUT" $S | tee "$OUT/csd_tiles.$S.txt"; csd_count "$OUT/csd_tiles.$S.txt"; }
+# the checks of one run of csd_tiles.py ($1: its output)
+csd_count() { local p f
+  read -r p f <<<"$(sed -n 's/^csd_tiles.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$1")"
+  [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL ${S}x client-side: csd_tiles.py did not finish ($1)"; }
+  PASS=$((PASS + p)); FAIL=$((FAIL + f)); }
+# the two client-side-decorated windows kept open through the changes of scale, after change $1 (0: as they opened)
+csd_live() { env -u WAYLAND_DISPLAY python3 "$HERE/csd_tiles.py" live "$OUT" $S "$1" 2>&1 | tee "$OUT/csd_live.$1.txt"
+  csd_count "$OUT/csd_live.$1.txt"; }
 # the header the bridge draws (logical px), from its log's "framed (header N logical px"
 header_of_log() { blog "$OUT/bridge.log" | grep -o 'framed (header [0-9]* logical px' | head -1 | grep -o '[0-9][0-9]*'; }
 FM=0 FH=37 S=1
@@ -255,7 +310,15 @@ check "1x popup resized while shown: no invalid window geometry" "$(warnings)" 0
 check "1x popup: the desktop kept it up throughout (none dismissed)" \
   "$(blog "$OUT/bridge.log" | grep -c "the desktop dismissed popup $MENU")" 0
 kill $MPID 2>/dev/null; wait $MPID 2>/dev/null; sleep 1
-# --- desktop scale 2, xeyes shown across the change
+csd_tiles
+check "1x client-side: no invalid window geometry" "$(warnings)" 0
+# two GTK 3 windows with their own title bars and shadows stay open through both changes of scale: one follows the
+# desktop's, the other one (GDK_SCALE=1) does not
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 python3 "$HERE/csd_tiles.py" client csd-follows plain >/dev/null 2>&1 & PIDS="$PIDS $!"
+env -u WAYLAND_DISPLAY GDK_BACKEND=x11 GDK_SCALE=1 python3 "$HERE/csd_tiles.py" client csd-fixed plain >/dev/null 2>&1 & PIDS="$PIDS $!"
+shown csd-follows; shown csd-fixed
+csd_live 0
+# --- desktop scale 2, xeyes and those two shown across the change
 got=$(set_scale 2)
 for i in $(seq 100); do [ "$(blog "$OUT/bridge.log" | grep -c 'HiDPI: X space = logical x 2')" -gt 0 ] && break; sleep 0.1
 done; sleep 4
@@ -263,6 +326,8 @@ S=2
 echo "=== desktop scale $got: $(st "s['scale']"); bridge: $(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1)"
 check "2x: the bridge's S is 2" "$(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1 | grep -o '[0-9]*$')" 2
 check "2x, across the scale change: xeyes still shown" "$(shown xeyes && echo yes)" yes
+csd_live 1
+check "2x, the client-side windows across the change: no invalid window geometry" "$(warnings)" 0
 env -u WAYLAND_DISPLAY xlogo -title xlogo2 -geometry 420x380+200+240 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown xlogo2; sleep 2
 L2=$(xid xlogo2)
@@ -283,6 +348,8 @@ check "2x, restored: the visible frame is back" "$(desk xlogo2 w h)" "$(fsize $L
 check "2x, restored: decorated again" "$(frame_of xlogo2 $L2)" "$FM,$FH"
 shot xlogo2 restore2x
 check "2x resize, maximise/restore: no invalid window geometry" "$(warnings)" 0
+csd_tiles
+check "2x client-side: no invalid window geometry" "$(warnings)" 0
 # a game's mode change on its fullscreen window's output (Xvnc: one RandR output per monitor): the bridge shows it
 # on its emulated mode, letterboxed in a monitor-sized surface, and back
 if [ "$ENGINE" = xvnc ]; then
@@ -300,6 +367,14 @@ if [ "$ENGINE" = xvnc ]; then
   check "2x, unfullscreen: the mode is back" "$(env -u WAYLAND_DISPLAY xrandr | awk '/^ .*\*/{print $1; exit}')" "$MODE0"
   check "2x emulated mode: no invalid window geometry" "$(warnings)" 0
 fi
+# --- desktop scale 1 again, under the same bridge
+got=$(set_scale 1)
+for i in $(seq 100); do [ "$(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1 | grep -o '[0-9]*$')" = 1 ] && break; sleep 0.1
+done; sleep 4
+S=1
+echo "=== desktop scale $got again: $(st "s['scale']"); bridge: $(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1)"
+csd_live 2
+check "1x again: no invalid window geometry" "$(warnings)" 0
 # --- the bridge's own protocol log
 python3 "$HERE/window_geometry_check.py" "$OUT/bridge.log" >"$OUT/geometry_check.txt" 2>&1
 sed 's/^/  /' "$OUT/geometry_check.txt" | tail -20
@@ -312,11 +387,8 @@ check "protocol log: every geometry in force lies within each commit's surface" 
 check "protocol log: the popup's window geometries were sent (its map, its map again and its resize)" \
   "$(awk '{print ($14 >= 3) ? "yes" : "no"}' <<<"$sum")" yes
 # --- -showscreen at scale 1: a second bridge, the first one gone (its X clients with it)
-kill $BPID 2>/dev/null; wait $BPID 2>/dev/null
-got=$(set_scale 1)
-for i in $(seq 100); do [ "$(st "s['scale']")" = 1 ] && break; sleep 0.1; done; sleep 2
-S=1
-echo "=== desktop scale $got: $(st "s['scale']"); -showscreen"
+kill $BPID 2>/dev/null; wait $BPID 2>/dev/null; sleep 2
+echo "=== desktop scale $(st "s['scale']"); -showscreen"
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 21 -backend gnome -showwindows -showscreen -nowrap \
   >"$OUT/bridge_screen.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 150); do [ -S /tmp/.X11-unix/X21 ] && break; sleep 0.1; done; sleep 2

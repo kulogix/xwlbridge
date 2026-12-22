@@ -33,11 +33,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 // set_dbus_properties is version 1, release version 4
                 "gtk_shell1" => state.gtk_shell = Some(registry.bind(name, version.min(4), qh, ())),
-                // v6 carries `xdg_toplevel` `suspended`; v3 popup
-                // reposition; a compositor older than either keeps the
+                // v7 carries `xdg_toplevel` `constrained_*` (the edges of a
+                // tile that cannot be resized, `csd`), v6 `suspended`, v3
+                // popup reposition; a compositor older than any keeps the
                 // behaviour its version has
                 "xdg_wm_base" => {
-                    state.wm_base = Some(registry.bind(name, version.min(6), &state.ping_qh, ()))
+                    state.wm_base = Some(registry.bind(name, version.min(7), &state.ping_qh, ()))
                 }
                 // v8 (axis_value120, what GNOME's Xwayland binds) when the
                 // pointer goes to -engine xwayland's seat (`seatroute`): its

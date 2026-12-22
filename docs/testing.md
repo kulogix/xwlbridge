@@ -89,13 +89,15 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   at each scale. A probe extension records every window's buffer and logical size on each frame the shell paints.
   After each change every bridge window must keep its client's X size (GTK 3, which follows XSETTINGS, the size a
   GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size plus the
-  frame a window opened at that scale gets, with the logical size the buffer / S, its surface must be at the new S
+  frame a window opened at that scale gets, with the logical size the buffer / S, the desktop's frame of it must be as
+  large as such a window's when their X sizes are the same (GTK 3 with its own title bar: without the shadow it
+  draws), its surface must be at the new S
   within one frame of Xwayland's, at a change of S every position its X window took must be one the desktop gave it
   in the new layout at the new S (no placement at the old scale; the X windows' geometry comes from their
   ConfigureNotify events, so a move held for less than a frame counts too), the desktop's pointer on it must land in
   its X window at the X point it maps to, and the desktop must pick the bridge's header at its right end (the close
   button); at the end a framed window widened by another X client must take input across its whole header; no
-  protocol error, and the window sync on at the end (241 checks; `START=2 STEPS="1 2 1.25 2"` starts at 2x: 230).
+  protocol error, and the window sync on at the end (about 260 checks; `START=2 STEPS="1 2 1.25 2"` starts at 2x).
   Qt 6, which keeps its X size with the new device pixel ratio, is printed as a `note` line with its logical size
   against a window opened at that scale. It needs xterm, GTK 3 (gi), PyQt6 and PyQt5 (the multipanel image has
   them).
@@ -185,8 +187,16 @@ libX11 (its two resize-margin checks are skipped when GTK 4, libei.so.1 or libX1
   must go with a commit that has a buffer and lie within the surface that commit makes, and the geometry in force
   must lie within every later commit's surface. The visible frame (header + content; the resize margins, 12 px on
   every side, are outside it, in the surface's input region) and where windows open, maximise and restore are
-  checked too, and screenshots of the frame are kept (`shot.*.png` in `OUT`) for comparisons between builds (49
-  checks on Xvnc, 44 on the other engines).
+  checked too, and screenshots of the frame are kept (`shot.*.png` in `OUT`) for comparisons between builds. At both
+  scales `csd_tiles.py` maximises (on one axis too), tiles (Super+Left, Super+Right) and makes fullscreen a GTK 3
+  window with its own title bar and shadow, on GNOME's own Xwayland and on the bridge: `_GTK_EDGE_CONSTRAINTS`,
+  `_GTK_FRAME_EXTENTS`, the state, the X window, the desktop's frame and the window's visible rectangle in a
+  screenshot must be the same at each of its 13 steps. A plain X client then changes its shadow and resizes its window
+  in one flush, in both orders, and must end where it ends on GNOME's own Xwayland. Two more GTK 3 windows stay open
+  on the bridge while the scale goes to 2 and back to 1, one that follows it and one with `GDK_SCALE=1`: after each
+  change, and after each had the focus, the X window less its shadow must be the desktop's frame, the first must have
+  the X size of a window opened at that scale, and the second the one it had. Needs GTK 3 and PIL for Python (309 checks
+  on Xvnc, 303 on Xwayland).
 - `ux_pixels/run_ux_pixels.sh BRIDGE OUT`: the pixel harness of `-showwindows`. Each cell (desktop scale 1 and 2,
   Yaru light and dark with the orange accent, as an Ubuntu GNOME session; about 35 s each, 3 minutes for the four) is
   a headless gnome-shell on a #00ff00 wallpaper, with a settings portal and a keyboard as on a GNOME desktop, showing

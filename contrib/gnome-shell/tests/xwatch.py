@@ -6,8 +6,9 @@
 Watches $DISPLAY. A client window is a named window that is not a window manager's frame: on GNOME's Xwayland
 mutter reparents a decorated client into a frame window (which may carry the same name), so a window with
 WM_STATE is preferred, else the named window itself (no window manager, as on the bridge's engine display). Every
-line of LOG is a JSON object {"t": monotonic seconds, "title": ..., "xid": ..., "geom": [x, y, w, h]} (absolute
-position, size inside the border), written when a window appears or its geometry changes. A top-level client (a
+line of LOG is a JSON object {"t": monotonic seconds, "title": ..., "xid": ..., "geom": [x, y, w, h], "shadow":
+[l, r, t, b] or null} (absolute position, size inside the border; its _GTK_FRAME_EXTENTS, the shadow a client draws
+in its window itself, polled every 20 ms), written when a window appears or one of them changes. A top-level client (a
 child of the root: every window on the bridge's display) is followed through its ConfigureNotify events
 (SubstructureNotify on the root), so every geometry the X server gave it is logged, also one it held for less
 than a poll; a reparented one (on GNOME's Xwayland) is polled every 20 ms. Stops when STOPFILE exists.
@@ -26,6 +27,7 @@ root = d.screen().root
 WM_STATE = d.intern_atom('WM_STATE')
 NET_WM_NAME = d.intern_atom('_NET_WM_NAME')
 UTF8 = d.intern_atom('UTF8_STRING')
+EXTENTS = d.intern_atom('_GTK_FRAME_EXTENTS')
 last = {}
 
 
@@ -59,10 +61,22 @@ def walk(w, depth=0):
             yield from walk(c, depth + 1)
 
 
-def write(f, n, xid, rec):
+def shadow_of(w):
+    try:
+        p = w.get_full_property(EXTENTS, X.AnyPropertyType)
+    except error.XError:
+        return None
+    return [int(v) for v in p.value] if p and len(p.value) == 4 else None
+
+
+shadows = {}
+
+
+def write(f, n, xid, geom):
+    rec = (geom, shadows.get(n))
     if last.get(n) != rec:
         last[n] = rec
-        f.write(json.dumps({'t': time.monotonic(), 'title': n, 'xid': xid, 'geom': rec}) + '\n')
+        f.write(json.dumps({'t': time.monotonic(), 'title': n, 'xid': xid, 'geom': geom, 'shadow': rec[1]}) + '\n')
 
 
 # the root's children's ConfigureNotify: each geometry the X server gave a top-level, in its order
@@ -81,7 +95,10 @@ while not os.path.exists(stop):
             if n not in found or (ws and not found[n][1]):
                 found[n] = (w, ws, top)
         for n, (w, _ws, top) in found.items():
+            shadows[n] = shadow_of(w)
             if top and tops.get(w.id) == n:
+                if n in last:
+                    write(f, n, w.id, last[n][0])
                 continue  # its events carry it
             try:
                 g = w.get_geometry()

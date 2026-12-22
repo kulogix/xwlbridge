@@ -123,6 +123,8 @@ use crate::util::wire;
 // Parts of this module that most changes touch, in files of their own:
 // the X client's requests to the window manager (ClientMessage),
 mod clientmsg;
+// (a client-side-decorated window's geometry and `_GTK_EDGE_CONSTRAINTS`)
+mod csd;
 // when a shown toplevel acks the compositor's configure,
 mod configack;
 // the desktop's keys for an X client's grab of the core keyboard (dmenu, rofi),
@@ -531,6 +533,7 @@ fn frame_x(frame: decor::FrameGeom, scale: u32) -> decor::FrameGeom {
         top: mul(frame.top),
         bottom: mul(frame.bottom),
         tiles: frame.tiles,
+        csd: frame.csd.map(mul),
     }
 }
 
@@ -674,8 +677,10 @@ struct BlankBuffer((i32, i32));
 /// window geometry (V5m: the pick is the surface's buffer box intersected
 /// with its input region, meta-wayland-pointer.c / meta-surface-actor.c), so
 /// the margins still take input (the surface's input region covers them).
-/// Unframed, maximised or fullscreen, the geometry is the content;
-/// presenting an emulated mode, the monitor. Only the drop shadow, a
+/// Unframed or fullscreen, the geometry is the content, less the shadow a
+/// client-side-decorated window's client draws inside it
+/// (`_GTK_FRAME_EXTENTS`, `csd`: mutter's frame rect there too); presenting
+/// an emulated mode, the monitor. Only the drop shadow, a
 /// subsurface below the parent, lies outside it. The `-showscreen` window
 /// declares none ([`declares_geometry`]).
 ///
@@ -703,7 +708,8 @@ fn geometry_update(
 
 /// The window geometry of a framed window whose X-pixel content is
 /// `content`: the visible frame (content + header), the resize margins
-/// outside it on all four sides, in logical surface coordinates: its origin
+/// outside it on all four sides (of a client-side-decorated one: the content
+/// less its client's shadow), in logical surface coordinates: its origin
 /// is the left and top margins (the X-pixel margins rounded up to logical
 /// pixels under a viewport, as the surface is X / S).
 fn frame_geometry(
@@ -908,10 +914,17 @@ impl StateSizes {
 /// converted to X once here (subtracting the logical value would leave the
 /// client the frame's size again: 624x504 for a 300x200 request at S = 2);
 /// the side and bottom resize margins are outside the geometry and take
-/// nothing off the content.
+/// nothing off the content. A client's own shadow lies outside the geometry
+/// and inside the content, which is that much larger.
 fn configure_content(frame: decor::FrameGeom, w: i32, h: i32, scale: u32) -> (i32, i32) {
-    let hh = frame_x(frame, scale).header.max(0);
-    (w.max(1), h.saturating_sub(hh).max(1))
+    let fx = frame_x(frame, scale);
+    let [l, r, t, b] = fx.csd;
+    (
+        w.saturating_add(l + r).max(1),
+        h.saturating_sub(fx.header.max(0))
+            .saturating_add(t + b)
+            .max(1),
+    )
 }
 
 /// The surface-local point (logical) where GNOME opens the window menu for a
@@ -1419,6 +1432,9 @@ struct TopStates {
     /// Snapped against a screen edge: the `TILED_LEFT/RIGHT/TOP/BOTTOM`
     /// states as [`decor::TILE_*`] bits.
     tiles: u8,
+    /// The edges that cannot be resized: the `CONSTRAINED_LEFT/RIGHT/TOP/
+    /// BOTTOM` states (xdg-shell version 7) as the same bits.
+    constrained: u8,
     /// The desktop shows the window focused (`activated`): mutter sets it
     /// exactly when the window appears focused (`meta_window_appears_focused`,
     /// wayland/meta-wayland-xdg-shell.c:728-729), which on its own Xwayland
@@ -1467,6 +1483,11 @@ fn toplevel_states(states: &[u8]) -> TopStates {
             8 => out.tiles |= decor::TILE_BOTTOM,
             // SUSPENDED: `xdg_toplevel_state` 9 (xdg-shell version 6)
             9 => out.suspended = true,
+            // CONSTRAINED_LEFT/RIGHT/TOP/BOTTOM: 10..13 (version 7)
+            10 => out.constrained |= decor::TILE_LEFT,
+            11 => out.constrained |= decor::TILE_RIGHT,
+            12 => out.constrained |= decor::TILE_TOP,
+            13 => out.constrained |= decor::TILE_BOTTOM,
             _ => {}
         }
     }
@@ -2157,6 +2178,10 @@ struct Atoms {
     /// composited X server drops its CSD shadow margins (a window is 50 px
     /// smaller in each direction than on Xwayland).
     gtk_frame_extents: u32,
+    /// `_GTK_EDGE_CONSTRAINTS` (`csd`), in `_NET_SUPPORTED` too: GTK takes a
+    /// window's tiled state from it only when the window manager lists it,
+    /// and else guesses it from the maximised axes.
+    gtk_edge_constraints: u32,
     /// A GApplication's identity, as mutter reads it from an X window on
     /// GNOME's own Xwayland and GNOME Shell matches the window's app by
     /// (`gtkshell`).
@@ -2866,6 +2891,8 @@ struct Shown {
     desktop_hides: Option<bool>,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
+    /// `_GTK_EDGE_CONSTRAINTS` as last written, and the compositor's edges.
+    edges: csd::EdgeHint,
     /// `_NET_WM_ALLOWED_ACTIONS`: when mutter writes it and what it holds
     /// (`publish_allowed_actions`).
     allowed: wmstate::AllowedHint,
@@ -2915,8 +2942,9 @@ struct Shown {
     /// The maximise axes asked of the desktop (E10, `maximize-axes`) that no
     /// report of the desktop has carried yet (`wmstate::AskedAxes`).
     axes: wmstate::AskedAxes,
-    /// The client's own X size (border included) of a window that opened
-    /// maximised or fullscreen, until a configure in none of the states the
+    /// The client's own X size (border included, a client-side-decorated
+    /// client's own shadow left out: `csd::without_shadow`) of a window that
+    /// opened maximised or fullscreen, until a configure in none of the states the
     /// compositor sizes itself (maximised, fullscreen, tiled) was worked:
     /// what its first restore gives it back (`first_restore`).
     own_size: Option<(u16, u16)>,
@@ -2947,7 +2975,8 @@ struct Shown {
     p2_moves: u8,
     /// An emulated RandR mode on this window's output: the monitor view.
     present: Option<Present>,
-    /// The frame around the content (`NONE` = as 0.2.0).
+    /// The frame around the content (`NONE` = as 0.2.0), or the shadow a
+    /// client-side-decorated window's client draws inside it (`csd`).
     frame: decor::FrameGeom,
     /// The window geometry size (logical) a title bar height change
     /// re-derives the content from (`reheader`): the last size that came
@@ -2967,6 +2996,9 @@ struct Shown {
     /// the pointer-motion edge cursor does not make an X round-trip per
     /// motion; refreshed on the property's PropertyNotify.
     csd: Option<[i32; 4]>,
+    /// S changed under this client-side-decorated window and its client has
+    /// not answered it (`csd`).
+    rescaled: Option<csd::Rescaled>,
     /// The serial of the last wl_pointer button press on this window's
     /// surface: `_GTK_SHOW_WINDOW_MENU` needs the press's input serial.
     press_serial: u32,
@@ -3628,6 +3660,9 @@ fn supported_rows(a: &Atoms) -> Vec<(u32, Needs)> {
         (a.net_wm_name, Bridge),
         (a.net_wm_moveresize, Bridge),
         (a.gtk_show_window_menu, Bridge),
+        // the edges of an xdg_toplevel configure (its tiled and constrained
+        // states), as mutter lists and writes it (`csd`)
+        (a.gtk_edge_constraints, Bridge),
         (a.net_wm_state, Bridge),
         (a.net_wm_state_max_vert, Bridge),
         (a.net_wm_state_max_horz, Bridge),
@@ -4624,6 +4659,7 @@ fn new_state(
         net_supporting_wm_check: atom(b"_NET_SUPPORTING_WM_CHECK")?,
         net_wm_cm_s0: atom(b"_NET_WM_CM_S0")?,
         gtk_frame_extents: atom(b"_GTK_FRAME_EXTENTS")?,
+        gtk_edge_constraints: atom(b"_GTK_EDGE_CONSTRAINTS")?,
         gtk_application_id: atom(b"_GTK_APPLICATION_ID")?,
         gtk_unique_bus_name: atom(b"_GTK_UNIQUE_BUS_NAME")?,
         gtk_application_object_path: atom(b"_GTK_APPLICATION_OBJECT_PATH")?,
@@ -5937,7 +5973,11 @@ impl State {
             return None;
         }
         let ext = s.csd?;
-        csd_edge_at(p, (s.width, s.height), ext, self.scale())
+        // (an edge the desktop constrains is no resize border, and the other
+        // edge has a corner of the two alone, as GTK 3's own border windows
+        // go by `_GTK_EDGE_CONSTRAINTS`: gtkwindow.c `update_border_windows`)
+        let edge = csd_edge_at(p, (s.width, s.height), ext, self.scale())?;
+        decor::Edge::of_sides(edge.sides() & !s.edges.constrained())
     }
 
     /// A press in a CSD window's shadow resize border: starts the desktop's
@@ -6677,10 +6717,11 @@ impl State {
         // the title bar's height is measured before the title is set, as
         // GNOME's own frame is (a title that needs another height reheaders
         // at the end of the show)
+        let gtk_extents = self.gtk_frame_extents(w);
         let mut frame = if self.decorations && decision.framed && self.subcompositor.is_some() {
             decor::FrameGeom::framed(self.blank_header_height(), 0)
         } else {
-            decor::FrameGeom::NONE
+            self.client_side_frame(gtk_extents)
         };
         if frame.is_framed() {
             let (sx, sy) = self.surface_x(frame, (width, height));
@@ -6698,6 +6739,8 @@ impl State {
         // The visible frame has the header and no side or bottom border (the
         // invisible resize margins are outside it).
         let fx = frame_x(frame, self.scale());
+        // A client-side-decorated window has no frame of ours: it opens where
+        // it asked to, and its frame is that less its own shadow.
         let hh = i32::from(i16::try_from(fx.header.max(0)).unwrap_or(i16::MAX));
         let (frame_asked, frame_size) = (
             winsync::adjust_for_gravity(
@@ -6706,15 +6749,16 @@ impl State {
                 asked.1,
                 (0, 0, hh, 0),
             ),
-            frame_x(frame, self.scale()).window_size((width, height)),
+            fx.window_size((width, height)),
         );
+        let frame_asked = (frame_asked.0 + fx.csd[0], frame_asked.1 + fx.csd[2]);
         let fitted = p2_fit(
             frame_asked,
             (i32::from(frame_size.0), i32::from(frame_size.1)),
             (sw, sh),
         )
         .unwrap_or(frame_asked);
-        let (cx, cy) = (fitted.0, fitted.1.saturating_add(hh));
+        let (cx, cy, _, _) = fx.window_content_rect(fitted.0, fitted.1, 0, 0);
         if (cx, cy) != (i32::from(x), i32::from(y)) {
             self.x
                 .configure_window(w, &ConfigureWindowAux::new().x(cx).y(cy))?;
@@ -6860,7 +6904,7 @@ impl State {
             // screen's rules put it (show's fit), so the desktop opens it
             // there too
             if let Some(sync) = self.sync.as_mut() {
-                let (fx, fy, _, _) = frame.window_rect(
+                let (fx, fy, _, _) = fx.window_rect(
                     i32::from(x),
                     i32::from(y),
                     i32::from(width),
@@ -7004,8 +7048,8 @@ impl State {
         // the initial commit goes once the X events read with this map are
         // worked, not at the end of the loop's turn (`flush_initial_commits`)
         self.initial_commits_queued.push(w);
-        if chrome.is_none() {
-            frame = decor::FrameGeom::NONE;
+        if chrome.is_none() && frame.is_framed() {
+            frame = self.client_side_frame(gtk_extents);
         }
         crate::log!(
             "-showwindows: showing {w:#x} {:?} (class {:?}) {}x{}+{}+{} depth {}{}{}{}{}",
@@ -7071,11 +7115,7 @@ impl State {
                     .event_mask(mask | EventMask::PROPERTY_CHANGE),
             );
         }
-        let csd = if frame.is_framed() {
-            None
-        } else {
-            self.gtk_frame_extents(w)
-        };
+        let csd = if frame.is_framed() { None } else { gtk_extents };
         let scales = self.next_scales();
         let shown = Shown {
             x,
@@ -7148,6 +7188,15 @@ impl State {
             desktop_hides: None,
             // the record of the value written at the map, if it was: the
             // end-of-show publish writes nothing unless the state changed
+            edges: {
+                let mut e = csd::EdgeHint::at_map(if asks.maximize {
+                    winsync::MAXIMIZE_BOTH
+                } else {
+                    maximize_axes.unwrap_or(0)
+                });
+                e.written = self.managed_at_map.get(&w).map(|_| csd::EDGES_FREE);
+                e
+            },
             property: self
                 .managed_at_map
                 .get_mut(&w)
@@ -7181,7 +7230,8 @@ impl State {
                 }
                 axes
             },
-            own_size: (asks.maximize || asks.fullscreen).then_some((width, height)),
+            own_size: (asks.maximize || asks.fullscreen)
+                .then(|| csd::without_shadow((width, height), frame, self.scale())),
             bounds: None,
             bounds_used: false,
             capabilities: None,
@@ -7196,6 +7246,7 @@ impl State {
             reheaded: None,
             decision,
             csd,
+            rescaled: None,
             press_serial: 0,
             chrome,
             window_geometry: None,
@@ -7258,6 +7309,14 @@ impl State {
         // (over the client's pre-map atoms) even when sync_flags had nothing
         // to tell
         self.publish_state(w);
+        // and its edges after it (`csd`), unless `manage_at_map` did
+        if self.wm_announced
+            && let Some(s) = self.windows.get_mut(&w)
+            && s.edges.written.is_none()
+        {
+            s.edges.written = Some(csd::EDGES_FREE);
+            self.write_edges(w, csd::EDGES_FREE);
+        }
         self.publish_allowed_actions(w);
         // a tray click may make the application show a new window instead of
         // raising one: GNOME's token still activates it
@@ -7781,10 +7840,13 @@ impl State {
         qh: &QueueHandle<State>,
     ) -> Option<xdg_positioner::XdgPositioner> {
         let p = self.windows.get(&parent)?;
+        // (the anchor lies in the geometry: not in a client's own shadow)
+        let [l, _, t, _] = p.frame.csd;
         let (pw, ph) = self.logical_size(i32::from(p.width), i32::from(p.height));
+        let (_, _, pw, ph) = decor::FrameGeom::client_side(p.frame.csd).window_rect(0, 0, pw, ph);
         let ((ax, ay), (ox, oy)) = popup_anchor(
-            dx,
-            dy,
+            dx - l,
+            dy - t,
             u16::try_from(pw.max(1)).unwrap_or(u16::MAX),
             u16::try_from(ph.max(1)).unwrap_or(u16::MAX),
         );
@@ -7805,7 +7867,7 @@ impl State {
         let positioner = wm_base.create_positioner(qh, ());
         let (size_lw, size_lh) = self.logical_size(i32::from(size.0), i32::from(size.1));
         positioner.set_size(size_lw.max(1), size_lh.max(1));
-        positioner.set_anchor_rect(ax + fx - gx, ay + fy - gy, 1, 1);
+        positioner.set_anchor_rect(ax + l + fx - gx, ay + t + fy - gy, 1, 1);
         positioner.set_offset(ox, oy);
         positioner.set_anchor(xdg_positioner::Anchor::TopLeft);
         positioner.set_gravity(xdg_positioner::Gravity::BottomRight);
@@ -8054,6 +8116,7 @@ impl State {
                 skip_pager: false,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
+                edges: csd::EdgeHint::default(),
                 allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
@@ -8077,6 +8140,7 @@ impl State {
                 reheaded: None,
                 decision: decor::Decision::NONE,
                 csd: None,
+                rescaled: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,
@@ -8305,6 +8369,7 @@ impl State {
                 skip_pager: true,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
+                edges: csd::EdgeHint::default(),
                 allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
@@ -8328,6 +8393,7 @@ impl State {
                 reheaded: None,
                 decision,
                 csd: None,
+                rescaled: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,
@@ -8914,6 +8980,9 @@ impl State {
                 {
                     self.popup_moved(e.window, qh);
                 }
+                // the client's answer to a new S, if it is that (`csd`):
+                // before its resize goes to the desktop
+                self.csd_resized(e.window);
                 self.sync_x_configured(&e, seq, restacked);
                 // X's stacking changed of its own accord (no extension): the
                 // published list stays truthful about X
@@ -9152,7 +9221,9 @@ impl State {
                 self.rescale(c.size.0, c.size.1);
                 continue;
             }
+            self.edges_configured(c.window, c.states, csd::When::Before);
             let resized = self.configure_size(c, newest);
+            self.edges_configured(c.window, c.states, csd::When::After);
             if let Some(s) = self.windows.get_mut(&c.window) {
                 match resized {
                     Some(seq) => s.ack.resizing(seq),
@@ -9339,7 +9410,8 @@ impl State {
                     .map(|(bw, bh)| winsync::Space::new(scale).configure_size(bw, bh));
                 // (a window that opened maximised has the work area's X
                 // size now: the client's own is the one it mapped with)
-                let keep = frame_x(s.frame, scale).window_size(s.own_size.unwrap_or(s.x_size()));
+                let own = s.own_size.map(|o| csd::with_shadow(o, s.frame, scale));
+                let keep = frame_x(s.frame, scale).window_size(own.unwrap_or(s.x_size()));
                 let tiled = |asked: i32, bound: Option<i32>| match bound.filter(|b| *b > 0) {
                     Some(b) if asked > 0 => asked.min(b),
                     Some(b) => b,
@@ -9372,7 +9444,7 @@ impl State {
             s.maximized || s.fullscreen || s.tiles != 0,
             st,
             (width, height),
-            current,
+            csd::without_shadow(current, s.frame, scale),
         );
         s.own_size = keep;
         // a newer configure of the window decides X's size: this one only
@@ -9398,7 +9470,6 @@ impl State {
             || (c.asks
                 && width > 0
                 && height > 0
-                && (width as u16, height as u16) != current
                 && frame_bytes(width as u16, height as u16).is_some()))
         {
             return None;
@@ -9415,7 +9486,11 @@ impl State {
         // `s.frame` is NONE while fullscreen. A configure smaller than the
         // screen while the window still says fullscreen is that restore;
         // take the chrome's header off (only the header is subtracted,
-        // `configure_content`, so its margins do not matter).
+        // `configure_content`, so its margins do not matter). A window without
+        // a chrome has its own frame in every state: its client's shadow,
+        // which stays around the maximised or fullscreen geometry until the
+        // client drops it, as mutter resizes such an X window (measured:
+        // 1320x760 at -20,-20 for fullscreen on 1280x720, then 1280x720).
         let chrome_frame = s
             .chrome
             .as_ref()
@@ -9423,7 +9498,9 @@ impl State {
             .unwrap_or(decor::FrameGeom::NONE);
         let restoring = (s.maximized || s.fullscreen)
             && (width < self.screen.0 as i32 || height < self.screen.1 as i32);
-        let use_frame = if !full {
+        let use_frame = if s.chrome.is_none() {
+            s.frame
+        } else if !full {
             // a restore configure arrives while `s.frame` is still NONE (the
             // window's state is still the fullscreen one), and a maximised
             // configure may change the frame's tiles: the chrome's frame is
@@ -9438,11 +9515,12 @@ impl State {
         };
         // `width`/`height` are the surface box in X pixels; the frame is
         // logical, so subtract its X size (once)
-        let (gw, gh) = if use_frame.is_framed() {
+        let (gw, gh) = if use_frame.is_framed() || use_frame.has_shadow() {
             configure_content(use_frame, width, height, scale)
         } else {
             (width, height)
         };
+        let own = own.map(|o| csd::with_shadow(o, use_frame, scale));
         let (gw, gh) = own.map_or((gw, gh), |(ow, oh)| {
             crate::log!(
                 "-showwindows: {w:#x} is restored for the first time since it opened maximised or fullscreen: its own size, {ow}x{oh}"
@@ -9479,10 +9557,11 @@ impl State {
         let (iw, ih) = winsync::inner_size(gw, gh, s.border);
         let outer = |v: u32| u16::try_from(v + 2 * u32::from(s.border)).unwrap_or(u16::MAX);
         let outer = (outer(iw), outer(ih));
-        // X already has this size: the check above compares the configure's
-        // geometry with X's size, which for a framed window always differs
-        // (the geometry includes the header), and the S7 snap can land on
-        // X's size. A ConfigureWindow of that size sends no ConfigureNotify
+        // X already has this size. The sizes compared are the X window's:
+        // the configure's is its frame's, which has a title bar more and a
+        // client's own shadow less, so that one can be X's size and still ask
+        // for another (a maximise to it was dropped), and the S7 snap can land
+        // on X's size. A ConfigureWindow of that size sends no ConfigureNotify
         // (the server returns before it), so a sync request sent before it
         // could never be answered: no resize, no request, and nothing held
         // for it (a held step that lands here sends nothing, `undeferred`).
@@ -9494,6 +9573,10 @@ impl State {
         }
         let at = s.at;
         let first_frame = s.frames == 0 && matches!(s.role, Role::Toplevel(_));
+        // (its client's answer to a new S goes around this frame, `csd`)
+        if let Some(r) = self.windows.get_mut(&w).and_then(|s| s.rescaled.as_mut()) {
+            r.sized = Some(outer);
+        }
         // The user's resize drag of a window with a sync counter: the request
         // goes before the ConfigureWindow (mutter's move_resize, during its
         // own interactive resize only: no request for a maximise, tile or
@@ -9581,6 +9664,7 @@ impl State {
             activated,
             resizing,
             suspended,
+            constrained: _,
         } = st;
         // `suspended` is xdg-shell version 6: a compositor that bound us lower
         // cannot send it, and one that does is ignored as before.
@@ -9669,7 +9753,16 @@ impl State {
             .get(&w)
             .and_then(|s| s.chrome.as_ref().map(|c| c.frame))
             .unwrap_or(decor::FrameGeom::NONE);
-        let want_frame = if fullscreen {
+        // (a window without a chrome keeps its frame: its client's shadow,
+        // which only its `_GTK_FRAME_EXTENTS` changes, `csd_extents_changed`)
+        let client_side = self
+            .windows
+            .get(&w)
+            .filter(|s| s.chrome.is_none())
+            .map(|s| s.frame);
+        let want_frame = if let Some(f) = client_side {
+            f
+        } else if fullscreen {
             decor::FrameGeom::NONE
         } else if chrome_frame.is_framed() {
             // the tiled states drop the margin on the tiled edges and square
@@ -11218,7 +11311,7 @@ impl State {
         self.wm_announced = true;
         self.publish_client_list();
         crate::log!(
-            "-showwindows: announced _NET_WM_MOVERESIZE, _GTK_SHOW_WINDOW_MENU, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS{} to clients",
+            "-showwindows: announced _NET_WM_MOVERESIZE, _GTK_SHOW_WINDOW_MENU, _NET_WM_STATE (maximise, fullscreen, modal, focused), _GTK_FRAME_EXTENTS, _GTK_EDGE_CONSTRAINTS{} to clients",
             if self.decorations {
                 " and _NET_FRAME_EXTENTS/_NET_REQUEST_FRAME_EXTENTS (decorations)"
             } else {
@@ -11392,7 +11485,11 @@ impl State {
                 0
             }
         };
-        let (dminw, dminh) = (0, f.header.max(0) * scale);
+        // (a client's own shadow is in its hints and not in its geometry; a
+        // limit it leaves nothing of is 1, not 0, which is no limit)
+        let [l, r, t_, b] = f.csd;
+        let add = |v: i32, d: i32| if v > 0 { add((v + d).max(1), 0) } else { 0 };
+        let (dminw, dminh) = (-(l + r) * scale, (f.header.max(0) - t_ - b) * scale);
         t.set_min_size(add(minw, dminw), add(minh, dminh));
         t.set_max_size(add(maxw, dminw), add(maxh, dminh));
         if (minw, minh, maxw, maxh) != (0, 0, 0, 0) {
@@ -11413,6 +11510,7 @@ impl State {
         }
         let carried = self.carried(w);
         let atoms = self.atoms.state();
+        let owned = self.axes_owned(w);
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
@@ -11426,7 +11524,14 @@ impl State {
         // `at_manage`)
         let published = wmstate::published_with_skips(&s.wm, carried, s.skip_taskbar, s.skip_pager);
         let v = wmstate::net_wm_state(&published, &atoms);
-        if let Some(v) = s.property.write(v) {
+        // the edges its maximised axes make go with it, as mutter writes the
+        // two (`csd`)
+        let edges = (s.edges).stated((published.max_horz, published.max_vert), owned);
+        let v = s.property.write(v);
+        if let Some((e, csd::When::Before)) = edges {
+            self.publish_edges(w, e);
+        }
+        if let Some(v) = v {
             crate::vlog!(
                 "-showwindows: {w:#x}'s _NET_WM_STATE: [{}]",
                 wmstate::names(&published).join(" ")
@@ -11438,6 +11543,9 @@ impl State {
                 AtomEnum::ATOM,
                 &v,
             );
+        }
+        if let Some((e, csd::When::After)) = edges {
+            self.publish_edges(w, e);
         }
     }
 
@@ -12755,6 +12863,18 @@ impl State {
         }
     }
 
+    /// [`p2_fit`] on the X screen for shown window `w` at `pos` of `size`: a
+    /// client-side-decorated window's own shadow may lie past the edge (a
+    /// tiled one's does), as its X window does on GNOME's own Xwayland.
+    fn p2_fit_visible(&self, w: Window, pos: (i32, i32), size: (i32, i32)) -> Option<(i32, i32)> {
+        let csd = decor::FrameGeom::client_side(self.frame_x(self.frame_of(w)).csd);
+        let (x, y, vw, vh) = csd.window_rect(pos.0, pos.1, size.0, size.1);
+        let screen = (i32::from(self.screen.0), i32::from(self.screen.1));
+        let (nx, ny) = p2_fit((x, y), (vw, vh), screen)?;
+        let (nx, ny, _, _) = csd.window_content_rect(nx, ny, vw, vh);
+        Some((nx, ny))
+    }
+
     /// P2: moves shown toplevel `w` back on the X screen if it is off it.
     fn put_back(&mut self, w: Window) {
         let (sw, sh) = (i32::from(self.screen.0), i32::from(self.screen.1));
@@ -12774,7 +12894,7 @@ impl State {
         let b = i32::from(g.border_width);
         let (x, y) = (i32::from(g.x), i32::from(g.y));
         let size = (i32::from(g.width) + 2 * b, i32::from(g.height) + 2 * b);
-        let Some((nx, ny)) = p2_fit((x, y), size, (sw, sh)) else {
+        let Some((nx, ny)) = self.p2_fit_visible(w, (x, y), size) else {
             return;
         };
         if let Some(s) = self.windows.get_mut(&w) {
@@ -13847,7 +13967,8 @@ impl State {
     /// for an outstanding frame callback (`try_paint`): the same X-pixel
     /// buffer (no X window is resized; a toolkit that follows the new
     /// XSETTINGS resizes itself) with the viewport destination and window
-    /// geometry at X / S, a framed window's buffer with its frame at S. That
+    /// geometry at X / S (less a client's own shadow, X pixels too, at S), a
+    /// framed window's buffer with its frame at S. That
     /// is the surface a window opened at this S has. (0.3.0 left every shown
     /// surface at the old S until the client drew again: an idle window kept
     /// its old logical size, and the pointer mapped up to S times past it.)
@@ -13865,6 +13986,8 @@ impl State {
             shown.len()
         );
         for w in shown {
+            // a client's own shadow is X pixels, as its window is (`csd`)
+            self.csd_rescaled(w, old);
             // the size limits are logical too (the X hints / S), and go with
             // the commit below, as for a window shown at this S
             let toplevel = self.windows.get(&w).and_then(|s| match &s.role {
@@ -14939,12 +15062,21 @@ impl State {
             .iter()
             .filter(|(_, s)| matches!(s.role, Role::Toplevel(_)))
             .map(|(w, s)| {
-                let size = (i32::from(s.width), i32::from(s.height));
-                (*w, (i32::from(s.x), i32::from(s.y)), size)
+                // (a client's own shadow may lie past the edge)
+                let (x, y, fw, fh) = decor::FrameGeom::client_side(self.frame_x(s.frame).csd)
+                    .window_rect(
+                        i32::from(s.x),
+                        i32::from(s.y),
+                        i32::from(s.width),
+                        i32::from(s.height),
+                    );
+                (*w, (x, y), (fw, fh))
             })
             .collect();
         let (sw, sh) = (i32::from(self.screen.0), i32::from(self.screen.1));
         for (w, x, y) in off_screen(&frames, (sw, sh)) {
+            let csd = self.frame_x(self.frame_of(w)).csd;
+            let (x, y) = (x - csd[0], y - csd[2]);
             crate::vlog!(
                 "-showwindows: {w:#x} is outside the {sw}x{sh} X screen: moved to {x}+{y}"
             );
@@ -16047,6 +16179,7 @@ impl State {
                 skip_pager: false,
                 desktop_hides: None,
                 property: wmstate::Property::default(),
+                edges: csd::EdgeHint::default(),
                 allowed: wmstate::AllowedHint::default(),
                 answers: wmstate::Answers::default(),
                 asked: (false, false),
@@ -16070,6 +16203,7 @@ impl State {
                 reheaded: None,
                 decision: decor::Decision::NONE,
                 csd: None,
+                rescaled: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,
@@ -19115,6 +19249,7 @@ mod tests {
         use super::{TopStates, first_restore};
         let own = Some((220, 140));
         let st = |maximized, fullscreen, tiled: bool| TopStates {
+            constrained: 0,
             maximized,
             fullscreen,
             tiles: if tiled {
@@ -19177,6 +19312,7 @@ mod tests {
     fn a_state_the_compositor_sizes_keeps_its_size_over_a_0x0_configure() {
         use super::{StateSizes, TopStates};
         let st = |maximized, fullscreen| TopStates {
+            constrained: 0,
             maximized,
             fullscreen,
             tiles: 0,
@@ -19437,6 +19573,7 @@ mod tests {
         use super::{TopStates, toplevel_states};
         let b = |v: &[u32]| v.iter().flat_map(|x| x.to_ne_bytes()).collect::<Vec<u8>>();
         let t = |maximized, fullscreen, tiles, activated, resizing| TopStates {
+            constrained: 0,
             maximized,
             fullscreen,
             tiles,

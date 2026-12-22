@@ -246,7 +246,27 @@ the bridge on GNOME:
   the bridge draws none;
 - `-nodecorations` (or `decorations=off` with the service) turns all of it
   off, restoring 0.2.0 bit for bit (no `_NET_FRAME_EXTENTS`, cairo/pango never
-  loaded).
+  loaded), but for the next point, which draws nothing.
+
+A window whose client draws its own decorations (GTK's header bars) also draws
+its shadow, inside its X window, and says how wide it is in
+`_GTK_FRAME_EXTENTS`. Its xdg window geometry is the X window less that shadow,
+as mutter's frame rectangle is on GNOME's own Xwayland, so it opens, snaps and
+tiles by what the user sees: tiled left on a 1280 px desktop it covers columns
+0-639, and its X window is larger than the tile by the shadow, which lies
+outside it. When the client changes its shadow (GTK 3 has another one tiled,
+and none maximised) the visible window stays and its X window is resized
+around it, as mutter does it; a client that resizes its window in the same
+flush gets the size mutter would give it (the one it asked for after the new
+shadow, or that one with the shadow's difference when it asked before). At a
+new desktop scale the shadow keeps its X pixels, as the window does
+([hidpi.md](hidpi.md#a-live-change-of-scale)). `_GTK_EDGE_CONSTRAINTS`, listed in
+`_NET_SUPPORTED`, tells GTK which edges are tiled and which can be resized,
+from the configure's `tiled_*` and `constrained_*` states, with mutter's values
+and in its order: free at the map, written with `_NET_WM_STATE` and before the
+resize of a tile or a maximise, after the resize of a restore. On a window the
+bridge frames it stays free, as mutter writes the later values on its own
+frame.
 
 While a window is maximised the header stays, as on GNOME's own Xwayland,
 where mutter keeps an X11 window's title bar: the frame then has square

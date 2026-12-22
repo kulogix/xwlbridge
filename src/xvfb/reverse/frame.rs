@@ -266,8 +266,10 @@ impl Blank {
 /// The (logical surface size, window geometry) a content commit of `s`
 /// attaches, from `try_paint` and from the blank that must match its first
 /// frame: a framed window's surface box through its viewport and the window
-/// geometry of its visible frame; an unframed one (maximised, fullscreen)
-/// its buffer, declared as the whole surface.
+/// geometry of its visible frame; an unframed one its buffer, declared as the
+/// whole surface less the shadow a client-side-decorated client draws inside
+/// it (none while the extents it set do not fit its window: it is between two
+/// sizes, and mutter takes no geometry outside the surface).
 pub(super) fn attach_size(s: &super::Shown, scale: u32) -> ((i32, i32), Geometry) {
     let content = (s.width, s.height);
     let viewport = s.viewport.is_some();
@@ -278,7 +280,13 @@ pub(super) fn attach_size(s: &super::Shown, scale: u32) -> ((i32, i32), Geometry
     } else {
         let (bw, bh) = buffer_x(viewport, i32::from(content.0), i32::from(content.1), scale);
         let size = surface_logical(viewport, bw, bh, scale);
-        (size, (0, 0, size.0, size.1))
+        let [l, r, t, b] = frame_x(s.frame, scale).csd;
+        let fits = l + r < i32::from(content.0) && t + b < i32::from(content.1);
+        if s.frame.has_shadow() && fits {
+            (size, frame_geometry(s.frame, content, viewport, scale))
+        } else {
+            (size, (0, 0, size.0, size.1))
+        }
     }
 }
 

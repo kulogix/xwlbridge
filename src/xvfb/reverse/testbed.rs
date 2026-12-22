@@ -226,7 +226,8 @@ pub(super) struct Books {
     pub popups: Vec<PopupSpec>,
     /// Every `xdg_popup.reposition`, in request order.
     pub reposition_requests: Vec<Reposition>,
-    /// The xdg_wm_base version the fake announces (6 unless a test asks for 2).
+    /// The xdg_wm_base version the fake announces (7, as mutter 50, unless a test
+    /// asks for an older one).
     pub wm_base_version: u32,
     /// The `configure_bounds` the fake sends before a configure (v4); `None`
     /// sends none, and 0x0 would mean unknown.
@@ -418,7 +419,7 @@ const GLOBALS: [(u32, &str, u32, Kind); 14] = [
     (1, "wl_compositor", 6, Kind::Compositor),
     (2, "wl_subcompositor", 1, Kind::Subcompositor),
     (3, "wl_shm", 1, Kind::Shm),
-    (4, "xdg_wm_base", 6, Kind::WmBase),
+    (4, "xdg_wm_base", 7, Kind::WmBase),
     // mutter's (methods.rs GtkShell): the bridge binds it for a shown
     // GApplication's identity, and its presence says this is mutter
     (5, "gtk_shell1", 6, Kind::GtkShell),
@@ -1932,14 +1933,14 @@ impl Bed {
         activation: bool,
         manager_first: bool,
     ) -> Option<Bed> {
-        Self::with_wm_base_version(mutter, waiting, activation, manager_first, 6)
+        Self::with_wm_base_version(mutter, waiting, activation, manager_first, 7)
     }
 
     /// [`Bed::new`] for a test that needs `wp_cursor_shape_manager_v1` (P2: the
     /// cursor over a window that is not alive); every bed's fake announces it.
     #[cfg(feature = "gnome")]
     pub(super) fn with_cursor_shape() -> Option<Bed> {
-        Self::with_wm_base_version(false, [], true, false, 6)
+        Self::with_wm_base_version(false, [], true, false, 7)
     }
 
     /// [`Bed::new`] with the fake compositor's xdg_wm_base at `wm_base_version`
@@ -2530,7 +2531,6 @@ pub(super) mod tests {
     /// P1 helper: the client draws the whole of `w` and the bridge paints it
     /// (`try_paint`; its first frame waits for a damage after its map, which
     /// this is).
-    #[cfg(feature = "gnome")]
     fn painted(bed: &mut Bed, w: Window) {
         let gc = bed.client.generate_id().unwrap();
         bed.client
@@ -14890,6 +14890,7 @@ pub(super) mod tests {
         bed.painted(b);
         bed.settle();
         let state = |w: Window, activated: bool| TopStates {
+            constrained: 0,
             maximized: false,
             fullscreen: false,
             tiles: 0,
@@ -15035,6 +15036,7 @@ pub(super) mod tests {
                 bed.state.configure_states(
                     w,
                     TopStates {
+                        constrained: 0,
                         maximized: false,
                         fullscreen: false,
                         tiles,
@@ -15339,6 +15341,7 @@ pub(super) mod tests {
             bed.state.configure_states(
                 w,
                 TopStates {
+                    constrained: 0,
                     maximized,
                     fullscreen: false,
                     tiles,
@@ -15457,6 +15460,7 @@ pub(super) mod tests {
         bed.state.configure_states(
             w,
             TopStates {
+                constrained: 0,
                 maximized: false,
                 fullscreen: false,
                 tiles: TILE_LEFT | TILE_TOP | TILE_BOTTOM,
@@ -15963,6 +15967,7 @@ pub(super) mod tests {
         bed.state.configure_states(
             w,
             TopStates {
+                constrained: 0,
                 maximized: false,
                 fullscreen: false,
                 tiles: crate::xvfb::decor::TILE_LEFT,
@@ -17992,6 +17997,7 @@ pub(super) mod tests {
             bed.state.configure_states(
                 w,
                 TopStates {
+                    constrained: 0,
                     maximized: false,
                     fullscreen: false,
                     tiles: crate::xvfb::decor::TILE_LEFT,
@@ -19212,7 +19218,9 @@ pub(super) mod tests {
                 w,
                 gtk,
                 x11rb::protocol::xproto::AtomEnum::CARDINAL,
-                &[24u32, 24, 24, 24],
+                // (no shadow: one of a width resizes the X window, whose
+                // ConfigureNotify would come after this, `csd`)
+                &[0u32; 4],
             )
             .unwrap();
         bed.turn();
@@ -27098,6 +27106,12 @@ pub(super) mod tests {
                 "{what}: the early state was written: {ev:?}"
             );
             assert_eq!(ff_prop(&bed, w, wm_state), None, "{what}: no WM_STATE");
+            let edges = bed.atom(b"_GTK_EDGE_CONSTRAINTS");
+            assert!(
+                ev.contains(&FfEv::Prop(edges)),
+                "{what}: written too: {ev:?}"
+            );
+            assert_eq!(ff_prop(&bed, w, edges), None, "{what}: and gone too");
             assert_eq!(ff_prop(&bed, w, net), own, "{what}: the client's own back");
         }
         assert!(bed.state.managed_at_map.is_empty());
@@ -29150,5 +29164,1201 @@ pub(super) mod tests {
         bed.client.unmap_window(w).unwrap();
         bed.settle();
         assert_eq!(x_at(&bed, w), (50, 100), "not moved");
+    }
+
+    // --- v_tiledcsd: a client-side-decorated window's frame and edges (`csd`)
+
+    /// The property and resize events of a client's window ([`csd_order`]).
+    fn csd_mask() -> EventMask {
+        EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY
+    }
+
+    /// The client says its shadow is `ext` wide (left, right, top, bottom, X pixels), as GTK's
+    /// `gdk_window_set_shadow_width`.
+    fn set_extents(bed: &Bed, w: Window, ext: [u32; 4]) {
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_GTK_FRAME_EXTENTS"),
+                AtomEnum::CARDINAL,
+                &ext,
+            )
+            .unwrap();
+    }
+
+    /// A shown client-side-decorated window: 400x346 logical of visible frame with GTK 3's floating shadow
+    /// (26, 26, 23, 29) around it, at the desktop scale `s`.
+    fn shown_csd(bed: &mut Bed, s: u32, state: &[u32]) -> Window {
+        let (cw, ch) = (452 * s as u16, 398 * s as u16);
+        let w = ff_window(bed, (0, 0, cw, ch), false, state, csd_mask());
+        set_extents(bed, w, [26 * s, 26 * s, 23 * s, 29 * s]);
+        bed.client.map_window(w).unwrap();
+        // (the agent redirects every toplevel in production: `shown_framed`)
+        bed.client.sync().unwrap();
+        x11rb::protocol::composite::redirect_window(
+            &bed.state.x,
+            w,
+            x11rb::protocol::composite::Redirect::MANUAL,
+        )
+        .unwrap()
+        .check()
+        .unwrap();
+        bed.settle();
+        painted(bed, w);
+        bed.settle();
+        ff_events(bed, w);
+        w
+    }
+
+    fn edges_of(bed: &Bed, w: Window) -> Option<Vec<u32>> {
+        bed.state.x.sync().unwrap();
+        ff_prop(bed, w, bed.atom(b"_GTK_EDGE_CONSTRAINTS"))
+    }
+
+    /// The order of `_NET_WM_STATE` ('s'), `_GTK_EDGE_CONSTRAINTS` ('e') and ConfigureNotify ('c') on `w` since
+    /// the last call; a move that follows a resize (P2 on this small screen) is not told apart from it.
+    fn csd_order(bed: &Bed, w: Window) -> String {
+        let (state, edges) = (
+            bed.atom(b"_NET_WM_STATE"),
+            bed.atom(b"_GTK_EDGE_CONSTRAINTS"),
+        );
+        let mut order: Vec<char> = ff_events(bed, w)
+            .into_iter()
+            .filter_map(|e| match e {
+                FfEv::Prop(a) if a == state => Some('s'),
+                FfEv::Prop(a) if a == edges => Some('e'),
+                FfEv::Configure => Some('c'),
+                _ => None,
+            })
+            .collect();
+        order.dedup_by(|b, a| *a == 'c' && *b == 'c');
+        order.into_iter().collect()
+    }
+
+    // xdg_toplevel configure states as mutter 50.1 sends them (fill_states)
+    const TILED_LEFT_ALONE: &[u32] = &[7, 8, 5, 12, 13, 10];
+    const TILED_RIGHT_ALONE: &[u32] = &[7, 6, 8, 12, 11, 13];
+    const TILED_LEFT_MATCHED: &[u32] = &[7, 6, 8, 5, 12, 13, 10];
+    const TILED_RIGHT_MATCHED: &[u32] = &[7, 6, 8, 5, 12, 11, 13];
+    const MAXIMISED: &[u32] = &[1, 7, 6, 8, 5, 12, 11, 13, 10];
+    const VERT_ONLY: &[u32] = &[7, 8, 12, 13];
+    const HORZ_ONLY: &[u32] = &[6, 5, 11, 10];
+
+    /// v_tiledcsd T1: the window geometry of a client-side-decorated window is its X window less the shadow its
+    /// client draws in it, as mutter's frame rect is; a tile's size is the geometry's, so the X window is larger than
+    /// the tile by the shadow (R, GNOME 50.1: 692x740 for a 640x688 tile, then 680x728 once GTK 3 has its tiled
+    /// shadow); and when the client changes its shadow the frame stays and the X window goes around it. S = 1 and 2.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_side_decorated_windows_shadow_lies_outside_its_tile() {
+        for s in [1u32, 2] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, s);
+            bed.state.announce_wm().unwrap();
+            let w = shown_csd(&mut bed, s, &[]);
+            let last = |bed: &Bed| content_commits(bed, w, 0).pop().expect("a commit");
+            assert_eq!(
+                last(&bed).geometry,
+                Some((26, 23, 400, 346)),
+                "S {s}: floating"
+            );
+            let z = s as u16;
+
+            configure_states(&mut bed, w, (640, 688), TILED_LEFT_ALONE);
+            assert_eq!(
+                bed.state.windows[&w].x_size(),
+                (692 * z, 740 * z),
+                "S {s}: the tile is the frame, the shadow around it"
+            );
+            let at = x_at(&bed, w);
+            // GTK's tiled shadow: 20 on every side
+            set_extents(&bed, w, [20 * s; 4]);
+            bed.settle();
+            assert_eq!(
+                bed.state.windows[&w].x_size(),
+                (680 * z, 728 * z),
+                "S {s}: the same frame"
+            );
+            assert_eq!(
+                x_at(&bed, w),
+                (at.0 + 6 * z as i16, at.1 + 3 * z as i16),
+                "S {s}: at the same place"
+            );
+            painted(&mut bed, w);
+            assert_eq!(
+                last(&bed).geometry,
+                Some((20, 20, 640, 688)),
+                "S {s}: tiled"
+            );
+            assert_eq!(last(&bed).destination, Some((680, 728)), "S {s}");
+
+            // maximised: GTK has no shadow, and the X window is the work area
+            configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+            set_extents(&bed, w, [0; 4]);
+            bed.settle();
+            painted(&mut bed, w);
+            assert_eq!(bed.state.windows[&w].x_size(), (1280 * z, 688 * z), "S {s}");
+            assert_eq!(
+                last(&bed).geometry,
+                Some((0, 0, 1280, 688)),
+                "S {s}: maximised"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_tiledcsd T2: while its client changes the shadow of a tiled window, nothing is committed between the old
+    /// and the new: the commit waits for the X window's new size and a draw at it.
+    #[test]
+    fn a_changed_shadow_is_committed_with_the_draw_at_its_size() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        // (a tile that fits the bed's 640x480 X screen: P2 has nothing to move)
+        configure_states(&mut bed, w, (320, 440), TILED_LEFT_ALONE);
+        painted(&mut bed, w);
+        let before = content_count(&bed, w);
+        set_extents(&bed, w, [20; 4]);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].x_size(), (360, 480));
+        assert!(
+            bed.state.windows[&w].commit_hold.holding() || content_count(&bed, w) == before,
+            "a commit of the old draw in the new frame"
+        );
+        painted(&mut bed, w);
+        let after = content_commits(&bed, w, before);
+        assert!(
+            after.iter().all(|c| c.geometry == Some((20, 20, 320, 440))),
+            "{after:?}"
+        );
+        assert!(!after.is_empty());
+    }
+
+    /// v_tiledcsd T3: `_GTK_EDGE_CONSTRAINTS` has mutter's value for each of its states (R's values, measured on
+    /// GNOME 50.1), and against the resize mutter's order: a maximise or a tile writes it before the ConfigureNotify,
+    /// a restore after it (without the window extension: the configures alone say the state).
+    #[test]
+    fn the_edge_constraints_follow_the_configures_in_mutters_order() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        assert_eq!(edges_of(&bed, w), Some(vec![170]), "free at the map");
+        for (what, size, states, value, order) in [
+            ("tiled left", (640, 688), TILED_LEFT_ALONE, 89, "ec"),
+            ("restored", (400, 346), &[][..], 170, "ce"),
+            ("tiled right", (640, 688), TILED_RIGHT_ALONE, 149, "ec"),
+            (
+                "left, a partner right",
+                (600, 688),
+                TILED_LEFT_MATCHED,
+                93,
+                "ec",
+            ),
+            (
+                "right, a partner left",
+                (640, 688),
+                TILED_RIGHT_MATCHED,
+                213,
+                "ec",
+            ),
+            ("maximised", (1280, 688), MAXIMISED, 85, "ecs"),
+            (
+                "a tile of a maximised window",
+                (640, 688),
+                TILED_LEFT_ALONE,
+                89,
+                "ecs",
+            ),
+            ("restored", (400, 346), &[][..], 170, "ce"),
+            ("vertically", (400, 688), VERT_ONLY, 153, "ec"),
+            ("restored", (400, 346), &[][..], 170, "ce"),
+            ("horizontally", (1280, 346), HORZ_ONLY, 102, "ec"),
+            ("restored", (400, 346), &[][..], 170, "ce"),
+        ] {
+            csd_order(&bed, w);
+            configure_states(&mut bed, w, size, states);
+            assert_eq!(csd_order(&bed, w), order, "{what}");
+            assert_eq!(edges_of(&bed, w), Some(vec![value]), "{what}");
+            painted(&mut bed, w);
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_tiledcsd T4: with the window extension the maximised axes come with its reports, before or after the
+    /// configure. The edges they decide go with them, as mutter writes the two together: after the state a maximise
+    /// sets, before the one a restore leaves. A configure that maximises before its report writes no edges of its own
+    /// (GTK would lay out tiled first, then maximised).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_edges_of_a_maximise_go_with_its_state() {
+        use crate::xvfb::winsync::st;
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        report(&mut bed, w, 0, 1);
+        csd_order(&bed, w);
+        const BOTH: u32 = st::MAXIMIZED | st::MAX_HORZ | st::MAX_VERT;
+        let mut wire = 1;
+        for report_first in [false, true] {
+            let what = if report_first {
+                "report first"
+            } else {
+                "configure first"
+            };
+            let mut change = |bed: &mut Bed, flags, size, states: &[u32]| {
+                wire += 1;
+                if report_first {
+                    report(bed, w, flags, wire);
+                }
+                configure_states(bed, w, size, states);
+                let configured = csd_order(bed, w);
+                if !report_first {
+                    report(bed, w, flags, wire);
+                }
+                configured + "|" + &csd_order(bed, w)
+            };
+            let max = change(&mut bed, BOTH, (1280, 688), MAXIMISED);
+            let want = if report_first { "sec|" } else { "c|se" };
+            assert_eq!(max, want, "{what}: a maximise");
+            assert_eq!(edges_of(&bed, w), Some(vec![85]), "{what}");
+            painted(&mut bed, w);
+            // GNOME's half tile of it: VERT and the tile's edges, which only the configure says
+            let tile = change(&mut bed, st::MAX_VERT, (640, 688), TILED_LEFT_ALONE);
+            let want = if report_first { "sec|" } else { "ec|s" };
+            assert_eq!(tile, want, "{what}: a tile");
+            assert_eq!(edges_of(&bed, w), Some(vec![89]), "{what}");
+            painted(&mut bed, w);
+            let restored = change(&mut bed, 0, (400, 346), &[]);
+            let want = if report_first { "esc|" } else { "c|es" };
+            assert_eq!(restored, want, "{what}: a restore");
+            assert_eq!(edges_of(&bed, w), Some(vec![170]), "{what}");
+            painted(&mut bed, w);
+        }
+    }
+
+    /// v_tiledcsd T5: the edges are written with the managed state at the map, after it (mutter's
+    /// `meta_window_x11_set_net_wm_state`), and are free whatever the state is: mutter sets a pre-map maximise
+    /// without its edges, and only the next maximise writes them (R: 170, 170 restored, 85 maximised again).
+    #[test]
+    fn a_window_that_maps_maximised_has_free_edges_until_it_is_maximised_again() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let state = [
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+        ];
+        let w = ff_window(&bed, (0, 0, 452, 398), false, &state, csd_mask());
+        set_extents(&bed, w, [26, 26, 23, 29]);
+        ff_events(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(
+            csd_order(&bed, w).starts_with("se"),
+            "after the state, first"
+        );
+        configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+        painted(&mut bed, w);
+        assert_eq!(edges_of(&bed, w), Some(vec![170]), "at the map");
+        assert_eq!(csd_order(&bed, w).matches('e').count(), 0);
+        configure_states(&mut bed, w, (400, 346), &[]);
+        painted(&mut bed, w);
+        assert_eq!(edges_of(&bed, w), Some(vec![170]), "restored");
+        configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+        assert_eq!(edges_of(&bed, w), Some(vec![85]), "maximised again");
+    }
+
+    /// v_tiledcsd T6: a window the bridge frames keeps the edges of its map on the client's window: mutter writes the
+    /// later ones on its frame's (R: 170 through tiles, maximise and fullscreen).
+    #[test]
+    fn a_framed_windows_edges_stay_those_of_its_map() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        let w = shown_framed(&mut bed);
+        assert_eq!(edges_of(&bed, w), Some(vec![170]));
+        for (size, states) in [
+            ((640, 688), TILED_LEFT_ALONE),
+            ((1280, 688), MAXIMISED),
+            ((1280, 720), &[2, 7, 8, 5, 12, 13, 10][..]),
+        ] {
+            configure_states(&mut bed, w, size, states);
+            painted(&mut bed, w);
+            assert_eq!(edges_of(&bed, w), Some(vec![170]), "{states:?}");
+        }
+    }
+
+    /// v_tiledcsd T7: `_NET_SUPPORTED` lists `_GTK_EDGE_CONSTRAINTS`, as mutter's does (meta-x11-display.c:711-716):
+    /// GTK 3 takes GDK_WINDOW_STATE_TILED from the property only then.
+    #[test]
+    fn the_edge_constraints_are_announced() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let edges = bed.atom(b"_GTK_EDGE_CONSTRAINTS");
+        assert!(root_atoms(&bed, b"_NET_SUPPORTED").contains(&edges));
+    }
+
+    /// v_tiledcsd T8: a window that opened maximised with GTK's floating shadow, and has none while it is maximised,
+    /// gets its client's own frame back at a restore that leaves the size to the client (0x0), and then the shadow
+    /// around it: the size it mapped with, as on R.
+    #[test]
+    fn a_first_restore_gives_the_clients_frame_and_then_its_shadow() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let state = [
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+        ];
+        let w = shown_csd(&mut bed, 1, &state);
+        configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+        set_extents(&bed, w, [0; 4]);
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(bed.state.windows[&w].x_size(), (1280, 688));
+        configure_states(&mut bed, w, (0, 0), &[]);
+        assert_eq!(bed.state.windows[&w].x_size(), (400, 346), "its frame");
+        set_extents(&bed, w, [26, 26, 23, 29]);
+        bed.settle();
+        assert_eq!(bed.state.windows[&w].x_size(), (452, 398), "as it mapped");
+    }
+
+    /// v_tiledcsd T9: a client-side-decorated window opens with its X window where it asked for it: the desktop is
+    /// told the place of its frame, the shadow further in; its size limits are its frame's too.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_side_decorated_window_opens_where_it_asked_and_limits_its_frame() {
+        use crate::xvfb::winsync::Request;
+        for s in [1u32, 2] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, s);
+            bed.state.sync.as_mut().unwrap().geo.set_scale(s);
+            sync_features(&mut bed, &["initial-position", "state"]);
+            bed.state.announce_wm().unwrap();
+            // 400x300 X pixels at 40,60 at both scales: on the 640x480 X screen
+            let (cw, ch) = (400u16, 300u16);
+            let w = ff_window(&bed, (0, 0, cw, ch), false, &[], csd_mask());
+            set_extents(&bed, w, [26 * s, 26 * s, 23 * s, 29 * s]);
+            let mut hints = [0u32; 18];
+            hints[0] = 1 | 2 | 16; // USPosition, USSize, PMinSize
+            (hints[1], hints[2]) = (40, 60);
+            (hints[3], hints[4]) = (u32::from(cw), u32::from(ch));
+            (hints[5], hints[6]) = (152 * s, 102 * s);
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+            bed.client
+                .configure_window(w, &ConfigureWindowAux::new().x(40).y(60))
+                .unwrap();
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            assert_eq!(x_at(&bed, w), (40, 60), "S {s}: the X window");
+            let asked: Vec<_> = told(&bed)
+                .into_iter()
+                .filter_map(|(r, _)| match r {
+                    Request::SetInitialPosition { x, y, .. } => Some((x, y)),
+                    _ => None,
+                })
+                .collect();
+            let frame = [(66, 83), (46, 53)][s as usize - 1];
+            assert_eq!(asked, [frame], "S {s}: its frame");
+            let toplevel = toplevel_of(&bed, w);
+            let min = |bed: &Bed| {
+                (bed.mutter.books().min_sizes.iter())
+                    .rfind(|m| m.0 == toplevel)
+                    .copied()
+            };
+            assert_eq!(
+                min(&bed),
+                Some((toplevel, 100, 50)),
+                "S {s}: 152x102 less its shadow"
+            );
+            // GTK's tiled shadow: the same limits are more of its frame
+            set_extents(&bed, w, [20 * s; 4]);
+            bed.settle();
+            assert_eq!(min(&bed), Some((toplevel, 112, 62)), "S {s}: 20 all round");
+        }
+    }
+
+    /// v_tiledcsd T10: a popup of a client-side-decorated window is placed from its frame, where xdg-shell measures
+    /// it (its geometry), and lands where its client put it; the anchor lies in the frame.
+    #[test]
+    fn a_popup_of_a_client_side_decorated_window_stays_where_its_client_put_it() {
+        let mut bed = bed!(true, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        let at = x_at(&bed, w);
+        // (inside, over the shadow's top left and past the frame's bottom right corner)
+        for (dx, dy) in [(60i16, 70i16), (5, 3), (440, 385)] {
+            bed.window((at.0 + dx, at.1 + dy, 80, 90), true, &[]);
+            bed.settle();
+            let spec = bed.mutter.books().popups.last().cloned().expect("a popup");
+            let (ax, ay, aw, ah) = spec.anchor_rect;
+            assert_eq!(
+                (ax + spec.offset.0, ay + spec.offset.1),
+                (i32::from(dx) - 26, i32::from(dy) - 23),
+                "from the frame's corner"
+            );
+            assert!(
+                ax >= 0 && ay >= 0 && ax + aw <= 400 && ay + ah <= 346,
+                "the anchor in the frame: {spec:?}"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// v_tiledcsd T11: without the window sync P2 keeps windows on the X screen: a client's own shadow past its edge
+    /// (a tiled window's) is no reason to move it, as its X window is at -20,12 on R.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_shadow_past_the_screens_edge_is_not_put_back() {
+        let mut bed = bed!(false, []);
+        // (a sync that is off: `resized` moves the windows itself only then)
+        set_sync_scale(&mut bed, 1);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        let to = |bed: &mut Bed, x: i32, y: i32| {
+            bed.client
+                .configure_window(w, &ConfigureWindowAux::new().x(x).y(y))
+                .unwrap();
+            bed.settle();
+            bed.state.keep_on_screen();
+            bed.settle();
+            x_at(bed, w)
+        };
+        assert_eq!(to(&mut bed, -26, -23), (-26, -23), "the frame at 0,0");
+        assert_eq!(
+            to(&mut bed, -40, -30),
+            (-26, -23),
+            "the frame past the edge"
+        );
+        // the X screen changed: the windows off it are moved, and this one is on it
+        bed.state.resized();
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (-26, -23), "the X screen's change");
+        // a smaller X screen: its frame (400x346) goes to the corner it has left, the shadow past it
+        assert_eq!(to(&mut bed, 174, 77), (174, 77), "the frame at 200,100");
+        ff_events(&bed, w);
+        bed.state.screen = (500, 400);
+        bed.state.resized();
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (74, 31), "the frame at 100,54");
+        assert_eq!(ff_events(&bed, w), [FfEv::Configure], "in one move");
+    }
+
+    /// v_tiledcsd T12: an edge the desktop constrains is no resize border of a client-side-decorated window, as GTK
+    /// shows no border window for one that is not resizable.
+    #[test]
+    fn a_constrained_edge_of_a_client_side_decorated_window_does_not_resize() {
+        use crate::xvfb::decor::Edge;
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        assert_eq!(bed.state.csd_edge(w, (5.0, 200.0)), Some(Edge::West));
+        configure_states(&mut bed, w, (640, 688), TILED_LEFT_ALONE);
+        set_extents(&bed, w, [20; 4]);
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(
+            bed.state.csd_edge(w, (5.0, 300.0)),
+            None,
+            "the screen's edge"
+        );
+        assert_eq!(bed.state.csd_edge(w, (670.0, 300.0)), Some(Edge::East));
+        assert_eq!(
+            bed.state.csd_edge(w, (670.0, 5.0)),
+            Some(Edge::East),
+            "the free edge has the corner"
+        );
+    }
+
+    /// v_tiledcsd T13: a changed shadow is no move or resize of the visible window: the desktop's rectangle of it is
+    /// kept, in the new content's coordinates, and nothing is asked of the desktop; the resize is the bridge's own.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_changed_shadow_is_no_move_on_the_desktop() {
+        use crate::xvfb::winsync::Rect;
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &[]);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        // before the desktop's first report of the window, and after it
+        for reported in [false, true] {
+            let at = x_at(&bed, w);
+            let (x, y) = (i32::from(at.0), i32::from(at.1));
+            if reported {
+                bed.state
+                    .desktop_geometry(w, Rect::new(x + 26, y + 23, 400, 346), 0, 1);
+                bed.settle();
+            }
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            set_extents(&bed, w, [20; 4]);
+            bed.settle();
+            let sync = bed.state.sync.as_ref().unwrap();
+            assert_eq!(
+                sync.geo.desk(w),
+                reported.then(|| Rect::new(x + 6, y + 3, 440, 386)),
+                "the same frame"
+            );
+            assert!(
+                !sync.geo.pending(w),
+                "no move of the client's (reported: {reported})"
+            );
+            assert!(sync.sent.is_empty(), "nothing asked: {:?}", sync.sent);
+            assert_eq!(x_at(&bed, w), (at.0 + 6, at.1 + 3));
+            set_extents(&bed, w, [26, 26, 23, 29]);
+            bed.settle();
+            assert_eq!(x_at(&bed, w), at, "and back");
+        }
+    }
+
+    /// v_tiledcsd T14: a shadow that changes sides and not its sum moves the X window and does not resize it: the
+    /// client gets the synthetic ConfigureNotify of ICCCM 4.1.5.
+    #[test]
+    fn a_shadow_that_only_moves_its_window_is_told_so() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        let at = x_at(&bed, w);
+        bed.client.sync().unwrap();
+        while bed.client.poll_for_event().unwrap().is_some() {}
+        set_extents(&bed, w, [20, 32, 23, 29]);
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (at.0 + 6, at.1));
+        assert_eq!(bed.state.windows[&w].x_size(), (452, 398));
+        let mut told = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::ConfigureNotify(e) = ev
+                && e.response_type & 0x80 != 0
+            {
+                told.push((e.x, e.y, e.width, e.height));
+            }
+        }
+        assert_eq!(told, [(at.0 + 6, at.1, 452, 398)]);
+    }
+
+    /// v_tiledcsd T15: a panel P1 gives a parent opens on the desktop where the X screen's rules put it: its frame's
+    /// place, the X window's less its shadow, both in X pixels before they are the desktop's (at S = 2 the logical
+    /// shadow was taken off the X position).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_grouped_panel_opens_where_its_frame_is_at_each_scale() {
+        use crate::xvfb::winsync::Request;
+        for s in [1u32, 2] {
+            let mut bed = bed!(true, []);
+            set_sync_scale(&mut bed, s);
+            bed.state.sync.as_mut().unwrap().geo.set_scale(s);
+            sync_features(&mut bed, &["initial-position"]);
+            bed.state.announce_wm().unwrap();
+            let main = shown_toplevel(&mut bed, (20, 20, 200, 150), None);
+            painted(&mut bed, main);
+            let w = unmapped_window(&bed, (200, 100, 240, 200));
+            set_window_type(&bed, w, &[b"_NET_WM_WINDOW_TYPE_UTILITY"]);
+            set_extents(&bed, w, [26 * s, 26 * s, 23 * s, 29 * s]);
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            assert!(bed.state.windows[&w].p1_grouped, "S {s}");
+            let asked: Vec<_> = told(&bed)
+                .into_iter()
+                .filter_map(|(r, _)| match r {
+                    Request::SetInitialPosition { xid, x, y } if xid == w => Some((x, y)),
+                    _ => None,
+                })
+                .collect();
+            let frame = [(226, 123), (126, 73)][s as usize - 1];
+            assert_eq!(asked, [frame], "S {s}");
+        }
+    }
+
+    // --- v_tiledcsd round 2: the client's shadow across a new desktop scale, its own resize beside a new shadow, and
+    // a frame of its X window's size
+
+    /// The desktop is one monitor at `scale` over the whole X screen from now on, as the extension answers a
+    /// `GetMonitors` (the way a live scale change comes).
+    #[cfg(feature = "gnome")]
+    fn new_layout(bed: &mut Bed, scale: u32) {
+        use crate::xvfb::winsync::{Event, MonitorInfo, Rect};
+        let (sw, sh) = bed.state.screen;
+        let s = scale as i32;
+        let rect = Rect::new(0, 0, i32::from(sw) / s, i32::from(sh) / s);
+        bed.state.hidpi = true;
+        bed.state.sync_event_from(Event::Monitors(vec![MonitorInfo {
+            index: 0,
+            rect,
+            work_area: rect,
+            scale: f64::from(scale),
+            primary: true,
+        }]));
+        assert_eq!(bed.state.scale(), scale);
+    }
+
+    /// GTK 3's floating shadow at its window scale `s`, in X pixels.
+    #[cfg(feature = "gnome")]
+    fn floating(s: u32) -> [u32; 4] {
+        [26 * s, 26 * s, 23 * s, 29 * s]
+    }
+
+    /// A bed whose commit holds end by the client's draws alone (a clock that stands), its window sync on at S `s`,
+    /// and [`shown_csd`]'s window at that S.
+    #[cfg(feature = "gnome")]
+    fn csd_at_scale(bed: &mut Bed, s: u32) -> Window {
+        use_fake_clock(bed);
+        set_sync_scale(bed, s);
+        bed.state.sync.as_mut().unwrap().geo.set_scale(s);
+        sync_features(bed, &[]);
+        bed.state.announce_wm().unwrap();
+        shown_csd(bed, s, &[])
+    }
+
+    /// The frames the desktop was asked to give `w` (MoveResize) since the last call, one that waits for its pacing
+    /// time included.
+    #[cfg(feature = "gnome")]
+    fn frames_asked(bed: &mut Bed, w: Window) -> Vec<crate::xvfb::winsync::Rect> {
+        use crate::xvfb::winsync::Request;
+        bed.state.sync_send(w);
+        std::mem::take(&mut bed.state.sync.as_mut().unwrap().sent)
+            .into_iter()
+            .filter_map(|r| match r {
+                Request::MoveResize { xid, rect, .. } if xid == w => Some(rect),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The window geometries of `w`'s commits from the `from`th on, each once in a row.
+    fn geometries(bed: &Bed, w: Window, from: usize) -> Vec<(i32, i32, i32, i32)> {
+        let mut out: Vec<_> = content_commits(bed, w, from)
+            .into_iter()
+            .map(|c| c.geometry.expect("a geometry"))
+            .collect();
+        out.dedup();
+        out
+    }
+
+    /// v_tiledcsd R1: the desktop's scale changes under a client-side-decorated window. Its X window keeps its size,
+    /// and its first commit at the new S is the surface of a window that opened at that S with the same properties:
+    /// the shadow is the property's X pixels, not the logical pixels they were at the old S (which gave 26,23 174x147
+    /// at 1 -> 2). The same extents written again are no change.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_new_scale_takes_the_clients_shadow_at_it() {
+        for (from, to, surface, geometry, min) in [
+            (1u32, 2u32, (226, 199), (13, 12, 200, 172), (50, 24)),
+            (2, 1, (904, 796), (52, 46, 800, 692), (200, 100)),
+        ] {
+            let what = format!("{from} -> {to}");
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, from);
+            let mut hints = [0u32; 18];
+            hints[0] = 16; // PMinSize
+            (hints[5], hints[6]) = (152 * from, 102 * from);
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+            bed.settle();
+            client_events(&bed, w);
+            let size = x_size(&bed, w);
+            let before = content_count(&bed, w);
+            new_layout(&mut bed, to);
+            bed.settle();
+            let first = content_commits(&bed, w, before).remove(0);
+            assert_eq!(first.destination, Some(surface), "{what}: the surface");
+            assert_eq!(first.geometry, Some(geometry), "{what}: its geometry");
+            let toplevel = toplevel_of(&bed, w);
+            assert_eq!(
+                (bed.mutter.books().min_sizes.iter())
+                    .rfind(|m| m.0 == toplevel)
+                    .copied(),
+                Some((toplevel, min.0, min.1)),
+                "{what}: its smallest frame"
+            );
+            for _ in 0..2 {
+                set_extents(&bed, w, floating(from));
+                bed.settle();
+                painted(&mut bed, w);
+            }
+            assert_eq!(x_size(&bed, w), size, "{what}: X keeps its size");
+            assert_eq!(configures(&client_events(&bed, w)), [], "{what}: untouched");
+            assert_eq!(geometries(&bed, w, before), [geometry], "{what}");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_tiledcsd R2: a client that follows the new scale (GTK 3) writes its shadow at it and resizes its window to
+    /// it. The two are its answer to the scale: its window ends at the size it set, with its frame's logical size as
+    /// before, whichever of the two comes first and whether they come at once. No commit has one without the other.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_that_follows_the_scale_ends_at_its_own_size() {
+        for (from, to, first) in [(1u32, 2u32, (13, 12, 200, 172)), (2, 1, (52, 46, 800, 692))] {
+            for shadow_first in [false, true] {
+                for at_once in [true, false] {
+                    let what = format!(
+                        "{from} -> {to}, {} first, {}",
+                        if shadow_first { "shadow" } else { "size" },
+                        if at_once { "at once" } else { "one by one" }
+                    );
+                    let mut bed = bed!(false, []);
+                    let w = csd_at_scale(&mut bed, from);
+                    let before = content_count(&bed, w);
+                    new_layout(&mut bed, to);
+                    bed.settle();
+                    client_events(&bed, w);
+                    let own = (452 * to, 398 * to);
+                    for shadow in [shadow_first, !shadow_first] {
+                        if shadow {
+                            set_extents(&bed, w, floating(to));
+                        } else {
+                            bed.resize(w, own.0, own.1);
+                        }
+                        if !at_once {
+                            bed.settle();
+                        }
+                    }
+                    bed.settle();
+                    painted(&mut bed, w);
+                    let own = (own.0 as u16, own.1 as u16);
+                    assert_eq!(x_size(&bed, w), own, "{what}");
+                    let mut sizes = configures(&client_events(&bed, w));
+                    sizes.dedup();
+                    assert_eq!(sizes, [own], "{what}: the client's resize alone");
+                    assert_eq!(
+                        geometries(&bed, w, before),
+                        [first, (26, 23, 400, 346)],
+                        "{what}"
+                    );
+                    let last = content_commits(&bed, w, 0).pop().unwrap();
+                    assert_eq!(last.destination, Some((452, 398)), "{what}");
+                    // from here on it is a window like any other: a new shadow goes around the frame
+                    set_extents(&bed, w, [20 * to; 4]);
+                    bed.settle();
+                    let z = to as u16;
+                    assert_eq!(x_size(&bed, w), (440 * z, 386 * z), "{what}: then 20");
+                    assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+                }
+            }
+        }
+    }
+
+    /// v_tiledcsd R3: the frame stays where the desktop has it through a new scale and the client's answer to it: X
+    /// goes to the frame's place less the shadow it has then, and the desktop hears of the client's size in the same
+    /// place. Before the desktop's first report in the new layout the answer moves nothing (that report places the
+    /// window).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_that_follows_the_scale_stays_where_the_desktop_has_it() {
+        use crate::xvfb::winsync::Rect;
+        let frame = Rect::new(100, 60, 400, 346);
+        for (reported, shadow_first, at_once) in [
+            (false, true, true),
+            (false, false, true),
+            (true, true, true),
+            (true, true, false),
+            (true, false, true),
+            (true, false, false),
+        ] {
+            let what = format!(
+                "reported before the answer: {reported}, the shadow first: {shadow_first}, at once: {at_once}"
+            );
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, 1);
+            bed.state.desktop_geometry(w, frame, 0, 1);
+            bed.settle();
+            assert_eq!(x_at(&bed, w), (74, 37));
+            new_layout(&mut bed, 2);
+            bed.settle();
+            assert_eq!(x_at(&bed, w), (74, 37), "no report yet");
+            if reported {
+                bed.state
+                    .desktop_geometry(w, Rect::new(100, 60, 200, 172), 0, 2);
+                bed.settle();
+                assert_eq!(x_at(&bed, w), (174, 96), "13,12 from the frame");
+            }
+            frames_asked(&mut bed, w);
+            for shadow in [shadow_first, !shadow_first] {
+                if shadow {
+                    set_extents(&bed, w, floating(2));
+                } else {
+                    bed.resize(w, 904, 796);
+                }
+                if !at_once {
+                    bed.settle();
+                }
+            }
+            bed.settle();
+            painted(&mut bed, w);
+            let mut asked = frames_asked(&mut bed, w);
+            asked.dedup();
+            if reported {
+                assert_eq!(asked, [frame], "{what}: the client's size there");
+            } else {
+                assert_eq!(asked, [], "{what}");
+                assert_eq!(x_at(&bed, w), (74, 37), "{what}: still none");
+                bed.state.desktop_geometry(w, frame, 0, 2);
+                bed.settle();
+            }
+            assert_eq!(x_at(&bed, w), (148, 74), "{what}: 26,23 from the frame");
+            assert_eq!(x_size(&bed, w), (904, 796), "{what}");
+        }
+    }
+
+    /// v_tiledcsd R4: a size the desktop gave the window at the new S is its frame's: the client's shadow at that S
+    /// goes around it (a tile stays the tile), unless the client sized its window itself after it.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_tile_made_at_the_new_scale_keeps_its_frame_when_the_client_follows() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Resize {
+            None,
+            Before,
+            After,
+        }
+        for resize in [Resize::None, Resize::Before, Resize::After] {
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, 1);
+            new_layout(&mut bed, 2);
+            bed.settle();
+            if resize == Resize::Before {
+                // (the bridge has worked the configure when it reads of the client's resize)
+                bed.resize(w, 904, 796);
+                bed.client.sync().unwrap();
+                let toplevel = toplevel_of(&bed, w);
+                let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+                bed.mutter
+                    .toplevel_configure(toplevel, xdg, 300, 200, TILED_LEFT_ALONE);
+                bed.queue.roundtrip(&mut bed.state).unwrap();
+                bed.state.after_dispatch(&bed.qh);
+                bed.settle();
+            } else {
+                configure_states(&mut bed, w, (300, 200), TILED_LEFT_ALONE);
+            }
+            assert_eq!(
+                x_size(&bed, w),
+                (652, 454),
+                "{resize:?}: with the shadow of 26 X pixels"
+            );
+            if resize == Resize::After {
+                bed.resize(w, 904, 796);
+            }
+            set_extents(&bed, w, floating(2));
+            bed.settle();
+            painted(&mut bed, w);
+            let (size, geometry) = if resize == Resize::After {
+                ((904, 796), (26, 23, 400, 346))
+            } else {
+                ((704, 504), (26, 23, 300, 200))
+            };
+            assert_eq!(x_size(&bed, w), size, "{resize:?}");
+            let last = content_commits(&bed, w, 0).pop().unwrap();
+            assert_eq!(last.geometry, Some(geometry), "{resize:?}");
+        }
+    }
+
+    /// v_tiledcsd R5: a client that changes its shadow and resizes itself at once gets the size it asked for when the
+    /// resize is the later of the two, and that size with the change of the shadow when it is the earlier, as on
+    /// GNOME's own Xwayland, where the later request is worked with the earlier one in place. Its frame stays where
+    /// it is.
+    #[test]
+    fn a_clients_own_resize_beside_a_changed_shadow_is_kept() {
+        for (shadow_first, size) in [(true, (500, 450)), (false, (488, 438))] {
+            let what = format!("the shadow first: {shadow_first}");
+            let mut bed = bed!(false, []);
+            use_fake_clock(&mut bed);
+            bed.state.announce_wm().unwrap();
+            let w = shown_csd(&mut bed, 1, &[]);
+            let at = x_at(&bed, w);
+            let before = content_count(&bed, w);
+            for shadow in [shadow_first, !shadow_first] {
+                if shadow {
+                    set_extents(&bed, w, [20; 4]);
+                } else {
+                    bed.resize(w, 500, 450);
+                }
+            }
+            bed.settle();
+            painted(&mut bed, w);
+            assert_eq!(x_size(&bed, w), size, "{what}");
+            assert_eq!(x_at(&bed, w), (at.0 + 6, at.1 + 3), "{what}: its place");
+            let (gw, gh) = (i32::from(size.0) - 40, i32::from(size.1) - 40);
+            assert_eq!(
+                geometries(&bed, w, before),
+                [(20, 20, gw, gh)],
+                "{what}: one commit, of the draw at that size"
+            );
+        }
+        // the desktop hears of the size, in the same place
+        #[cfg(feature = "gnome")]
+        {
+            use crate::xvfb::winsync::Rect;
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, 1);
+            bed.state
+                .desktop_geometry(w, Rect::new(100, 60, 400, 346), 0, 1);
+            bed.settle();
+            frames_asked(&mut bed, w);
+            set_extents(&bed, w, [20; 4]);
+            bed.resize(w, 500, 450);
+            bed.settle();
+            painted(&mut bed, w);
+            assert_eq!(frames_asked(&mut bed, w), [Rect::new(100, 60, 460, 410)]);
+            assert_eq!(x_at(&bed, w), (80, 40));
+        }
+        // and a client that moves its window after the shadow has it where it put it
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        set_extents(&bed, w, [20; 4]);
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().x(30).y(40))
+            .unwrap();
+        bed.settle();
+        assert_eq!(x_at(&bed, w), (30, 40));
+        assert_eq!(x_size(&bed, w), (440, 386), "around the same frame");
+    }
+
+    /// v_tiledcsd R6: a frame of the size the X window has with its shadow is a resize (the configure's size was
+    /// compared with X's): maximised to it, the window ends at it once its client has no shadow. The same for a
+    /// title bar of the bridge's: the X window is the frame less it.
+    #[test]
+    fn a_frame_of_the_x_windows_own_size_is_a_resize() {
+        let mut bed = bed!(false, []);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        bed.resize(w, 1280, 688);
+        bed.settle();
+        painted(&mut bed, w);
+        configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+        assert_eq!(x_size(&bed, w), (1332, 740), "the shadow around it");
+        set_extents(&bed, w, [0; 4]);
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (1280, 688));
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((0, 0, 1280, 688)));
+
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        let w = shown_framed(&mut bed);
+        let header = bed.state.windows[&w].frame.header as u16;
+        configure_states(&mut bed, w, (220, 140), MAXIMISED);
+        assert_eq!(x_size(&bed, w), (220, 140 - header), "less the title bar");
+    }
+
+    /// v_tiledcsd R7: a client's shadow changes while the desktop has a MoveResize of the window to answer (the client
+    /// resized itself just before): the answer is still that request's, and X follows it and the desktop's later
+    /// moves. (The answer, read with the new shadow, matched no request: it stayed in flight, and the window was
+    /// where the desktop had it no more.)
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_shadow_that_changes_while_the_desktop_is_asked_keeps_the_sync() {
+        use crate::xvfb::winsync::{Event, Rect};
+        for s in [1u32, 2] {
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, s);
+            bed.state
+                .desktop_geometry(w, Rect::new(100, 60, 400, 346), 0, 1);
+            bed.settle();
+            frames_asked(&mut bed, w);
+            bed.resize(w, 560 * s, 480 * s);
+            bed.settle();
+            let asked = frames_asked(&mut bed, w);
+            assert_eq!(asked, [Rect::new(100, 60, 508, 428)], "S {s}");
+            set_extents(&bed, w, [20 * s; 4]);
+            bed.settle();
+            let show = show_of(&bed, w);
+            // (kept on the monitor: 40 higher)
+            bed.state.sync_event_from(Event::Applied {
+                xid: w,
+                show,
+                requested: asked[0],
+                applied: Rect::new(100, 20, 508, 428),
+                wire: 2,
+            });
+            bed.settle();
+            let z = s as i16;
+            assert_eq!(x_at(&bed, w), (80 * z, 0), "S {s}: its answer");
+            bed.state
+                .desktop_geometry(w, Rect::new(120, 50, 508, 428), 0, 3);
+            bed.settle();
+            assert_eq!(x_at(&bed, w), (100 * z, 30 * z), "S {s}: a later move");
+            assert_eq!(
+                bed.state.windows[&w].x_size(),
+                (548 * s as u16, 468 * s as u16)
+            );
+        }
+    }
+
+    /// v_tiledcsd R8: a client that does not follow the scale and resizes itself to the size of one that does is
+    /// taken for one until it writes its shadow again (GTK does with every layout): the same X pixels as before, so
+    /// the frame is the X window less those, and the size stays the client's.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_that_only_doubles_its_window_keeps_its_shadow() {
+        let mut bed = bed!(false, []);
+        let w = csd_at_scale(&mut bed, 1);
+        new_layout(&mut bed, 2);
+        bed.settle();
+        bed.resize(w, 904, 796);
+        bed.settle();
+        set_extents(&bed, w, floating(1));
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (904, 796));
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((13, 12, 426, 371)));
+        // another size is no answer, and after it the shadow alone is: it is committed at once
+        let mut bed = bed!(false, []);
+        let w = csd_at_scale(&mut bed, 1);
+        new_layout(&mut bed, 2);
+        bed.settle();
+        bed.resize(w, 800, 700);
+        bed.settle();
+        painted(&mut bed, w);
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((13, 12, 374, 323)));
+        set_extents(&bed, w, floating(2));
+        bed.settle();
+        assert_eq!(x_size(&bed, w), (800, 700));
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((26, 23, 348, 298)));
+        // a user's resize to that size is the desktop's, and no answer
+        let mut bed = bed!(false, []);
+        let w = csd_at_scale(&mut bed, 1);
+        new_layout(&mut bed, 2);
+        bed.settle();
+        configure_states(&mut bed, w, (426, 371), &[]);
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (904, 796));
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((13, 12, 426, 371)));
+    }
+
+    /// v_tiledcsd R9: size limits a client writes with its own resize in one flush (GTK 3's at a new scale) go to the
+    /// desktop with the commit of that size: a commit of the old size with them made mutter resize a window smaller
+    /// than its new minimum, and that configure undid the client's size (300x200 in GTK 3 at 1 -> 2: 368x300 instead
+    /// of 704x598).
+    #[test]
+    fn new_limits_are_committed_with_the_clients_own_resize() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        let before = content_count(&bed, w);
+        let mut hints = [0u32; 18];
+        hints[0] = 16; // PMinSize
+        (hints[5], hints[6]) = (500, 400);
+        for resizes in [true, false] {
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+            if resizes {
+                bed.resize(w, 904, 796);
+            }
+            bed.settle();
+            if resizes {
+                painted(&mut bed, w);
+                assert_eq!(
+                    geometries(&bed, w, before),
+                    [(26, 23, 852, 744)],
+                    "none at the old size"
+                );
+            } else {
+                // (without a resize they go at once)
+                assert!(!bed.state.windows[&w].commit_hold.holding());
+                assert!(!bed.state.windows[&w].dirty);
+            }
+        }
+    }
+
+    /// v_tiledcsd R10: S changes again before the client answered: its answer is still told by the shadow and the size
+    /// it had at the S it draws for, and back at that S there is nothing to answer.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_second_new_scale_before_the_answer_keeps_what_the_client_drew() {
+        for shadow_first in [true, false] {
+            let mut bed = bed!(false, []);
+            let w = csd_at_scale(&mut bed, 1);
+            new_layout(&mut bed, 2);
+            new_layout(&mut bed, 3);
+            bed.settle();
+            for shadow in [shadow_first, !shadow_first] {
+                if shadow {
+                    set_extents(&bed, w, floating(3));
+                } else {
+                    bed.resize(w, 452 * 3, 398 * 3);
+                }
+                bed.settle();
+            }
+            painted(&mut bed, w);
+            assert_eq!(x_size(&bed, w), (452 * 3, 398 * 3));
+            let last = content_commits(&bed, w, 0).pop().unwrap();
+            assert_eq!(last.geometry, Some((26, 23, 400, 346)));
+        }
+        let mut bed = bed!(false, []);
+        let w = csd_at_scale(&mut bed, 1);
+        new_layout(&mut bed, 2);
+        new_layout(&mut bed, 1);
+        bed.settle();
+        assert!(bed.state.windows[&w].rescaled.is_none());
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((26, 23, 400, 346)));
+    }
+
+    /// v_tiledcsd R11: a resize of the bridge's own that X has done and the bridge has not heard of (the desktop's
+    /// answer to a MoveResize, a smaller window than asked) is not the client's: a new shadow written before it goes
+    /// around the frame it made.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_bridges_own_resize_beside_a_changed_shadow_is_not_the_clients() {
+        use crate::xvfb::winsync::{Event, Rect};
+        let mut bed = bed!(false, []);
+        let w = csd_at_scale(&mut bed, 1);
+        bed.state
+            .desktop_geometry(w, Rect::new(100, 60, 400, 346), 0, 1);
+        bed.settle();
+        frames_asked(&mut bed, w);
+        bed.resize(w, 560, 480);
+        bed.settle();
+        let asked = frames_asked(&mut bed, w);
+        assert_eq!(asked, [Rect::new(100, 60, 508, 428)]);
+        set_extents(&bed, w, [20; 4]);
+        bed.client.sync().unwrap();
+        let show = show_of(&bed, w);
+        bed.state.sync_event_from(Event::Applied {
+            xid: w,
+            show,
+            requested: asked[0],
+            applied: Rect::new(100, 60, 480, 400),
+            wire: 2,
+        });
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (520, 440));
+        let last = content_commits(&bed, w, 0).pop().unwrap();
+        assert_eq!(last.geometry, Some((20, 20, 480, 400)));
     }
 }

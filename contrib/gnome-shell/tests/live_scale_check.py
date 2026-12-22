@@ -11,7 +11,8 @@ window of that kind opened on the bridge at this scale:
     size a GTK window opened at this scale has (F's);
   - B's toolkit scale is R's (the same XSETTINGS and Xft.dpi);
   - B's buffer is its X size plus the frame the bridge draws (F's), and its logical size is the buffer / S;
-  - B's logical size on the desktop is F's when they have the same X size, and R's for xlib (no frame on either
+  - B's logical size on the desktop is F's when they have the same X size, and so is its frame's (which leaves out the
+    shadow GTK 3 draws in a window with its own title bar); and R's for xlib (no frame on either
     side, no toolkit that rescales); a window whose X size is not F's is printed as a "note" line, with R's
     sizes and those of a window opened at this scale on GNOME's Xwayland (RF): Qt 6 takes the new device pixel
     ratio in its old X size, so after 1 -> 2 it is shown at about half F's logical size (cramped) and after
@@ -24,7 +25,9 @@ window of that kind opened on the bridge at this scale:
     layout, at the new S (the timeline's frame rectangles: each position-changed and each painted frame; mutter may
     move a window twice before it paints, to its place in the new layout and then by its constraints, or put it
     in the new layout at its old logical place for a moment): it went straight to its place in the new X space, and
-    followed the desktop if the desktop moved it again (to keep a window that grew on the screen). With a 0.3.0
+    followed the desktop if the desktop moved it again (to keep a window that grew on the screen). An X window whose
+    client draws its own shadow begins outside the frame by that shadow: the one it had, and the one it has once it
+    followed the scale (xwatch.B.jsonl has both), so it may move once more around the same frame. With a 0.3.0
     window extension, which sends MonitorsChanged after the desktop's reports, it is first placed at the old scale.
     A move the bridge's X-screen fit made (its log says so) while the X screen had not grown to the new layout yet
     (125 %) is printed as a "note" line instead.
@@ -121,6 +124,16 @@ def positions(path, title, t0, t1):
     return out
 
 
+def shadows(path, title, t0, t1):
+    """The shadows ([l, r, t, b], X pixels) X window `title` had between monotonic times t0 and t1, and at t0."""
+    try:
+        seq = [e for e in map(json.loads, open(path)) if e['title'] == title]
+    except OSError:
+        return []
+    before = [e['shadow'] for e in seq if e['t'] < t0][-1:]
+    return [s for s in before + [e['shadow'] for e in seq if t0 <= e['t'] < t1] if s]
+
+
 def desk_positions(timeline, title, offset):
     """The content positions (logical) the desktop gave `title` in the layout of the last monitors change: where it
     was before the change, which the desktop keeps in the new layout until it moves the window (mutter emits no
@@ -211,6 +224,8 @@ for n, s in enumerate(steps, 1):
         if gf and sf and sf['dst'] and gb[2:] == gf[2:]:
             check(f'{tag}: B\'s logical size on the desktop is that of a window of its X size opened at this scale',
                   sb['dst'], sf['dst'])
+            check(f'{tag}: B\'s frame is as large as that of a window of its X size opened at this scale',
+                  sb['frame'][2:], sf['frame'][2:])
         elif gf and sf and sf['dst']:
             # not checked: a toolkit that takes the new scale without resizing its X window (Qt 6 with the new
             # device pixel ratio) is shown at the old X size / S, smaller (1 -> 2) or larger (2 -> 1) than F
@@ -234,11 +249,16 @@ for n, s in enumerate(steps, 1):
             t0 = step_times[n - 1]
             t1 = step_times[n] if len(step_times) > n else float('inf')
             pb, pr = positions(f'{out}/xwatch.B.jsonl', b, t0, t1), positions(f'{out}/xwatch.R.jsonl', r, t0, t1)
-            # the frame the bridge draws around the content (logical): the margin on each side, the header above
+            # the frame the bridge draws around the content (logical): the header above it (its resize margins are
+            # outside the desktop's frame)
             fx, fy, fw, fh = sb['frame']
             m = max((fw - gb[2] / S) / 2, 0)
-            offset = (m, fh - m - gb[3] / S) if m else (0, 0)
+            offset = (m, fh - m - gb[3] / S)
             desk = desk_positions(timeline, b, offset)
+            if fw * S < gb[2]:
+                # its client's own shadow lies outside the frame
+                own = shadows(f'{out}/xwatch.B.jsonl', b, t0, t1)
+                desk = [d for e in own for d in desk_positions(timeline, b, (-math.ceil(e[0] / S), -math.ceil(e[2] / S)))]
             stray = [p for p in (pb or []) if not any(abs(p[0] - d[0] * S) <= S and abs(p[1] - d[1] * S) <= S
                                                      for d in desk)]
             fit = [p for p in stray if (b, p) in fitted]
