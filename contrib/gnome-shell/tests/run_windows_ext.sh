@@ -6,8 +6,9 @@
 #   docker run --rm --network none -v "$PWD":/src:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_windows_ext.sh
 #
-# `run_windows_ext.sh i3` (or ONLY=i3) runs the setup and the I3 shortcut-inhibit block alone, `showdesktop` the
-# show-desktop block (E9b-M1), `enables` the many enables of the extension.
+# `run_windows_ext.sh i3` (or ONLY=i3) runs the setup and the block on inhibiting the desktop's shortcuts alone,
+# `showdesktop` the show-desktop block, `enables` the many enables of the extension, `pointer` the pointer's
+# position and held button.
 # Exit status: 0 when every check passed. The shell's log is printed when something failed (or with -v).
 # SPDX-License-Identifier: MIT
 set -u
@@ -16,7 +17,7 @@ EXT=$HERE/../xwlbridge-windows@xwlbridge
 UUID=xwlbridge-windows@xwlbridge
 VERBOSE=0; [ "${1:-}" = -v ] && VERBOSE=1
 PYARGS=()
-for only in i3 showdesktop enables; do
+for only in i3 showdesktop enables pointer; do
   if [ "${1:-}" = $only ] || [ "${ONLY:-}" = $only ]; then PYARGS=(--only $only); fi
 done
 command -v gnome-shell >/dev/null || { echo "run_windows_ext.sh: gnome-shell is not installed here" >&2; exit 2; }

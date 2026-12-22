@@ -80,6 +80,8 @@ const STATE_STICKY = 1024;      // on all workspaces by request (`on_all_workspa
 
 const COORD_LIMIT = 1 << 20;    // |x|, |y| for a desktop position
 const SIZE_LIMIT = 1 << 16;     // width, height
+const BUTTONS_HELD = Clutter.ModifierType.BUTTON1_MASK | Clutter.ModifierType.BUTTON2_MASK |
+    Clutter.ModifierType.BUTTON3_MASK | Clutter.ModifierType.BUTTON4_MASK | Clutter.ModifierType.BUTTON5_MASK;
 const MAX_SUBSCRIBERS = 64;     // bus names that get signals
 const MAX_SUBSCRIBERS_PER_PID = 4;
 const USER_TIME_SLACK_MS = 200;  // E3: translated user times compared with this much slack
@@ -2580,14 +2582,11 @@ export default class XwlbridgeWindows extends Extension {
             [[wm.get_active_workspace_index(), out, this._showingDesktopNow()]]);
     }
 
-    // The pointer's position, and whether a button is held: what a status icon's menu needs to open
-    // where the user clicked (nothing private: whoever can read the pointer of the session they run
-    // in can read it from X or from the compositor directly).
+    // The pointer's position, what a status icon's menu needs to open where the user clicked, and
+    // whether a button is held, which the bridge does not use (nothing private: whoever can read the
+    // pointer of the session they run in can read it from X or from the compositor directly).
     _getPointer() {
-        const [x, y] = global.get_pointer();
-        const pressed = global.display.get_grab_op
-            ? global.display.get_grab_op() !== 0
-            : false;
-        return new GLib.Variant('((iib))', [[x, y, pressed]]);
+        const [x, y, mods] = global.get_pointer();
+        return new GLib.Variant('((iib))', [[x, y, (mods & BUTTONS_HELD) !== 0]]);
     }
 }

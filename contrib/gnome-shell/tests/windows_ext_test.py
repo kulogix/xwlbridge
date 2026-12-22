@@ -820,6 +820,34 @@ def enable_checks(wl, ext, cycles=120):
     check(f'every one of {cycles} enables serves every method', not lost, f'{len(lost)} did not: {lost[:5]}')
 
 
+def pointer_checks(wl, ext):
+    """GetPointer says where the pointer is and whether a button is held. The pointer is a virtual one of the shell's
+    own; the desktop does nothing with its middle button."""
+    def device(js):
+        ok, value = shell_eval('(() => { const {Clutter, GLib} = imports.gi; const now = GLib.get_monotonic_time(); '
+                               f'{js} return true; }})()')
+        if not ok:
+            print(f'     the shell: {value}', flush=True)
+
+    def pointer(want):
+        pump(wl, 5, lambda: ext.call('GetPointer')[0] == want)
+        return ext.call('GetPointer')[0]
+
+    device('const seat = Clutter.get_default_backend().get_default_seat(); globalThis.testPointer = '
+           'seat.create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE); '
+           # down first: a pointer nobody has moved is in the top left corner, where the hot corner's barrier holds it
+           'for (const x of [0, 400]) globalThis.testPointer.notify_absolute_motion(now, x, 300);')
+    at = pointer((400, 300, False))
+    check('GetPointer: the position, no button held', at == (400, 300, False), at)
+    device('globalThis.testPointer.notify_button(now, Clutter.BUTTON_MIDDLE, Clutter.ButtonState.PRESSED);')
+    at = pointer((400, 300, True))
+    check('GetPointer: a button is held', at == (400, 300, True), at)
+    device('globalThis.testPointer.notify_button(now, Clutter.BUTTON_MIDDLE, Clutter.ButtonState.RELEASED);')
+    at = pointer((400, 300, False))
+    check('GetPointer: ...and let go', at == (400, 300, False), at)
+    device('globalThis.testPointer.run_dispose(); delete globalThis.testPointer;')
+
+
 def main():
     wl = Wayland()
     ext = Ext()
@@ -863,13 +891,15 @@ def main():
         i = sys.argv.index('--only')
         if i + 1 < len(sys.argv):
             only = sys.argv[i + 1]
-    if only in ('i3', 'showdesktop', 'enables'):
+    if only in ('i3', 'showdesktop', 'enables', 'pointer'):
         shell_ext = Gio.DBusProxy.new_sync(ext.bus, Gio.DBusProxyFlags.NONE, None, 'org.gnome.Shell.Extensions',
                                            '/org/gnome/Shell/Extensions', 'org.gnome.Shell.Extensions', None)
         if only == 'i3':
             i3_checks(wl, ext, seat, shortcuts, shell_ext)
         elif only == 'enables':
             enable_checks(wl, ext)
+        elif only == 'pointer':
+            pointer_checks(wl, ext)
         else:
             show_desktop_checks(wl, ext, shell_ext)
         check('no Wayland protocol error', not wl.errors, wl.errors)
@@ -1500,6 +1530,7 @@ def main():
     i3_checks(wl, ext, seat, shortcuts, shell_ext)
     show_desktop_checks(wl, ext, shell_ext)
     enable_checks(wl, ext)
+    pointer_checks(wl, ext)
 
     helper.terminate()
     helper.wait(5)

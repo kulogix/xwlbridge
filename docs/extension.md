@@ -300,7 +300,7 @@ rectangle.
 | `GetMonitors() -> a(i(iiii)(iiii)db)` | Per monitor: index, geometry, work area (without panels), scale, primary. |
 | `GetWorkArea() -> (iiii)` | The active workspace's work area across every monitor (`Features` lists `work-area`). The bridge publishes it as the root's `_NET_WORKAREA` when the extension has no `workspaces`. |
 | `GetWorkspaces() -> (ia(s(iiii)a(iiii))b)` | The active workspace index, per workspace its name (`Meta.prefs_get_workspace_name`), work area across every monitor and work area on each monitor (`Features` lists `workspaces`), and whether the active workspace shows the desktop (`showing-desktop`; an extension without that feature answers `(ia(s(iiii)a(iiii)))`, without the flag, which the bridge reads too). The bridge publishes these as `_NET_NUMBER_OF_DESKTOPS`, `_NET_CURRENT_DESKTOP` (from the first active-workspace change, as mutter leaves it unset at start), `_NET_DESKTOP_NAMES`, `_NET_DESKTOP_GEOMETRY`, `_NET_DESKTOP_VIEWPORT`, one `_NET_WORKAREA` rectangle per workspace and `_GTK_WORKAREAS_D<i>` per workspace; all of them are in `_NET_SUPPORTED` while the feature is there. mutter keeps the show-desktop flag private (`MetaWorkspace.showing_desktop`): the extension reads it off a witness, a NORMAL window on the active workspace with no transient parent, not skipping the taskbar, not minimised and not mapped-inhibited, which is not showing on its workspace exactly while the workspace shows the desktop; with no such window it follows `Meta.WorkspaceManager::showing-desktop-changed`, which mutter emits exactly when the active workspace's flag changes (a show, an unshow, a switch between workspaces whose flags differ). To follow it the extension must know the flag once. When it is enabled (after the lock screen, say) with no witness on a workspace, it reads the flag off one of the bridge's own windows that it hides from the window list (conky, a dock, a palette on its own): mutter keeps such a window shown only for that, so the extension puts it back in the list for the question and hides it again at once (as a UTILITY meanwhile, so its skip-taskbar and with it the dash and Alt+Tab do not change). Where neither is there (an empty workspace, minimised windows only), the flag is what it was when the extension was disabled, kept on the `Meta.Workspace`, until the first window that tells it: a flag that changed meanwhile (Super+D, a window that opened behind the lock screen) can be told wrong until then, as a rule with no window of the bridge there to show or hide by it. The bridge publishes the flag as the root's `_NET_SHOWING_DESKTOP` (written only when it changes, as mutter writes it only on that signal; in `_NET_SUPPORTED` while `showing-desktop` is there). Which windows the desktop hides then is `SetShowDesktopHides`'s. |
-| `GetPointer() -> (iib)` | The pointer's position (`Features` lists `pointer`), and a flag meant for a held button, which is always false on GNOME 50.1 (the extension takes it from a call that mutter 50.1 does not have). The session's status icons use it to open an X app's own menu where the menu was clicked. |
+| `GetPointer() -> (iib)` | The pointer's position (`Features` lists `pointer`), and whether a button is held (the bridge does not use it). The session's status icons use it to open an X app's own menu where the menu was clicked. |
 
 | signal | |
 |---|---|
@@ -336,14 +336,15 @@ Wayland client that tags its toplevels and calls the API from the same process: 
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
 lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (202 checks; only the scale-up row tells
+`MonitorsChanged` must come before the `Changed` of the window it moved (205 checks; only the scale-up row tells
 the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). A
 part of it (alone: `run_windows_ext.sh showdesktop`) turns the extension off and on around Super+D (real key input) on a
 workspace with no ordinary window: the bridge's windows must be hidden exactly while mutter hides a window of the
 same kind that the extension does not know, with only minimised windows, a skip-taskbar window or an empty
 workspace there and the desktop shown or unshown while the extension was away, and an activation that cannot leave
-show-desktop mode is not repeated. The last one (`run_windows_ext.sh enables`) turns the extension off and on 120
-times, each time with a garbage collection, and every method must answer after each. `contrib/gnome-shell/tests/run_install_flow.sh`
+show-desktop mode is not repeated. `run_windows_ext.sh pointer` runs the pointer's position and held button alone. The
+last part (`run_windows_ext.sh enables`) turns the extension off and on 120 times, each time with a garbage collection,
+and every method must answer after each. `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries
 are gone); with `OLD_EXT=dir`, an earlier release's extension, also an upgrade while that one runs, and the doctor
