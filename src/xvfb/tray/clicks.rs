@@ -25,7 +25,8 @@
 //! pointer does not move and gets no button, so nothing of this can reach the desktop as input of its own.
 //! The connection gives the reverse direction's master device as its ClientPointer (as the reverse path
 //! does for every X client), where there is one. The container is raised over the agent's full-screen
-//! window for the click (the only way the pointer can enter the icon at all) and lowered again after it.
+//! window for the click (the only way the pointer can enter the icon at all) and lowered again after it. It
+//! goes back to its place a little later: an app opens its menu where its icon is when it hears of the click.
 
 /// The X buttons a wheel notch maps to.
 pub const WHEEL_UP: u8 = 4;
@@ -52,10 +53,11 @@ pub enum Command {
         x: Option<i32>,
         y: Option<i32>,
     },
-    /// A click on one of the icon's notifications: its app is brought up. The topmost of its windows that
-    /// the desktop shows is activated (a click on the icon could just as well hide it); without one it is a
-    /// left click on the icon, which has no position.
-    Open { container: u32 },
+    /// A click on one of the icon's notifications: its app (the X client `client`) is brought up. The
+    /// topmost of its windows that the desktop shows is activated (a click on the icon could just as well
+    /// hide it), also when the icon is gone; without one it is a left click on the icon, which has no
+    /// position.
+    Open { container: u32, client: u32 },
 }
 
 impl Command {
@@ -64,7 +66,7 @@ impl Command {
         match self {
             Command::Click { container, .. }
             | Command::Scroll { container, .. }
-            | Command::Open { container } => *container,
+            | Command::Open { container, .. } => *container,
         }
     }
 }
@@ -160,7 +162,7 @@ pub enum Restore {
     /// The core pointer (with XTest): to this root position, with `window` (a parked icon) as the pointer's
     /// window for the length of the motion.
     Pointer(i16, i16, u32),
-    /// A window: back to this root position.
+    /// A window: below the others at once, and back to this root position a little later.
     Window(u32, i16, i16),
 }
 

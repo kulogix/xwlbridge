@@ -50,8 +50,8 @@ pub const ITEM_PATH: &str = "/StatusNotifierItem";
 /// The object of every icon's menu.
 pub const MENU_PATH: &str = "/StatusNotifierItem/Menu";
 
-/// How many of an icon's balloons are remembered for its cancel. An app cancels the message it has just
-/// replaced or no longer means, not one from long ago.
+/// How many of an app's balloons are remembered, for a click, its cancel and the app's end. An app cancels the
+/// message it has just replaced or no longer means, not one from long ago, and GNOME keeps ten of an app.
 const REMEMBERED: usize = 32;
 
 /// The names an item may take, in order (the first free one is used per icon).
@@ -132,6 +132,16 @@ struct Icon {
     sent: Look,
 }
 
+/// A balloon that was sent as a notification.
+struct Balloon {
+    /// The icon it is from, for as long as that is docked, and the id the icon cancels it by.
+    container: Option<u32>,
+    id: u32,
+    /// Its app has a desktop entry.
+    known: bool,
+    shown: Shown,
+}
+
 struct Bus {
     /// The tray's own connection: the watcher is looked for on it.
     conn: Connection,
@@ -146,9 +156,8 @@ struct Bus {
     notifier: Arc<Notifier>,
     /// The installed apps, read for the first balloon and again when they changed.
     apps: Option<DesktopIndex>,
-    /// The last balloons of each icon ([`REMEMBERED`]), by container: the id the icon cancels one by, and
-    /// its notification.
-    balloons: HashMap<u32, VecDeque<(u32, Shown)>>,
+    /// The last balloons of each X client ([`REMEMBERED`]), the newest first.
+    balloons: HashMap<u32, VecDeque<Balloon>>,
 }
 
 impl Bus {
@@ -227,13 +236,23 @@ impl Bus {
             Event::Undocked { container } => self.undock(container),
             Event::Notify {
                 container,
+                client,
                 id,
                 classes,
+                shown,
                 title,
                 text,
                 timeout,
-            } => self.notify(container, id, &classes, &title, &text, timeout),
+            } => {
+                let apps = match self.apps.take() {
+                    Some(apps) if !apps.is_stale() => apps,
+                    _ => DesktopIndex::from_env(),
+                };
+                let app = App::of(self.apps.insert(apps), &classes, shown, &title);
+                self.notify(container, client, id, &app, &title, &text, timeout);
+            }
             Event::Cancel { container, id } => self.cancel(container, id),
+            Event::Ended { client } => self.ended(client),
         }
     }
 
@@ -298,8 +317,10 @@ impl Bus {
     }
 
     fn undock(&mut self, container: u32) {
-        // (its notifications stay on the desktop)
-        self.balloons.remove(&container);
+        // (its notifications stay on the desktop, for as long as its app runs)
+        for balloon in self.balloons.values_mut().flatten() {
+            balloon.container.take_if(|c| *c == container);
+        }
         // dropping the icon's connection ends its unique name: the watcher (and the desktop) drops the item
         if let Some(icon) = self.items.remove(&container) {
             crate::vlog!(
@@ -309,37 +330,39 @@ impl Bus {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn notify(
         &mut self,
         container: u32,
+        client: u32,
         id: u32,
-        classes: &[(String, String)],
+        app: &App,
         title: &str,
         text: &str,
         timeout: i32,
     ) {
-        let apps = match self.apps.take() {
-            Some(apps) if !apps.is_stale() => apps,
-            _ => DesktopIndex::from_env(),
-        };
-        let app = App::of(self.apps.insert(apps), classes, title);
         let summary = if title.is_empty() { &app.name } else { title };
         let icon = self.items.get(&container).map(|i| i.shared.clone());
         let picture = icon.as_ref().and_then(|i| i.look().pixmaps().pop());
         let clicked = move |token: &str| {
             if let Some(icon) = &icon {
                 icon.provide_token(token);
-                icon.send(Command::Open { container });
+                icon.send(Command::Open { container, client });
             }
         };
         let sent = self
             .notifier
-            .send(&app, picture.as_ref(), summary, text, timeout, clicked);
+            .send(app, picture.as_ref(), summary, text, timeout, clicked);
         match sent {
             Ok(shown) => {
-                let last = self.balloons.entry(container).or_default();
+                let last = self.balloons.entry(client).or_default();
                 last.truncate(REMEMBERED - 1);
-                last.push_front((id, shown));
+                last.push_front(Balloon {
+                    container: Some(container),
+                    id,
+                    known: app.entry.is_some(),
+                    shown,
+                });
             }
             Err(e) => {
                 crate::vlog!("-showwindows: tray: no notification ({e}): {title}: {text}");
@@ -349,17 +372,34 @@ impl Bus {
 
     /// The icon takes its balloon `id` back: that notification is closed, no other one.
     fn cancel(&mut self, container: u32, id: u32) {
-        let Some(last) = self.balloons.get_mut(&container) else {
-            return;
-        };
         // (the newest of them, should a client count from the start again)
-        let Some(at) = last.iter().position(|(balloon, _)| *balloon == id) else {
-            return;
-        };
-        if let Some((_, shown)) = last.remove(at)
-            && let Err(e) = shown.close()
-        {
-            crate::vlog!("-showwindows: tray: balloon {id} of icon {container:#x}: {e}");
+        let named = |b: &Balloon| b.container == Some(container) && b.id == id;
+        let balloon = self
+            .balloons
+            .values_mut()
+            .find_map(|last| last.remove(last.iter().position(named)?));
+        if let Some(balloon) = balloon {
+            balloon.close();
+        }
+    }
+
+    /// The X client `client` has ended. GNOME Shell takes the notifications of an app it knows off the desktop
+    /// when the app leaves the session bus, and leaves those of the others (js/ui/notificationDaemon.js,
+    /// `_onNameVanished`). These are all sent by the bridge, so it does that for the app. A click on one that
+    /// stays then only closes it.
+    fn ended(&mut self, client: u32) {
+        for balloon in self.balloons.remove(&client).unwrap_or_default() {
+            if balloon.known {
+                balloon.close();
+            }
+        }
+    }
+}
+
+impl Balloon {
+    fn close(&self) {
+        if let Err(e) = self.shown.close() {
+            crate::vlog!("-showwindows: tray: balloon {}: {e}", self.id);
         }
     }
 }
@@ -526,8 +566,10 @@ mod tests {
         );
         let balloon = |container, id, text: &str| Event::Notify {
             container,
+            client: 0x1000,
             id,
             classes: Vec::new(),
+            shown: 0,
             title: "Title".into(),
             text: text.into(),
             timeout: 0,
@@ -564,6 +606,63 @@ mod tests {
         assert_eq!(*calls.lock().unwrap(), [close(101), close(103)]);
     }
 
+    /// The messages of an app that has ended go, as GNOME's own do: those of an app with a desktop entry.
+    #[test]
+    fn the_balloons_of_an_app_go_when_it_ends() {
+        use crate::xvfb::tray::notify::tests::{Call, serve_notifications};
+        let Some(bus) = bus() else { return };
+        let (_server, calls) = serve_notifications(&bus);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut tray = Bus::new(
+            connect(Some(&bus.address)).unwrap(),
+            Some(bus.address.clone()),
+            tx,
+        );
+        let dir = std::env::temp_dir().join(format!("xwlbridge-ended-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = "[Desktop Entry]\nType=Application\nName=Mail\nStartupWMClass=mail\n";
+        std::fs::write(dir.join("mail.desktop"), entry).unwrap();
+        tray.apps = Some(DesktopIndex::new(vec![dir.clone()], vec![], vec![]));
+        // (client, icon, class): two icons of one app, another app with an entry, one without
+        let sent = [
+            (0x1000, 0x10, "mail"),
+            (0x1000, 0x11, "mail"),
+            (0x2000, 0x20, "mail"),
+            (0x3000, 0x30, "tool"),
+        ];
+        for (client, container, class) in sent {
+            tray.event(Event::Notify {
+                container,
+                client,
+                id: 1,
+                classes: vec![(class.into(), class.into())],
+                shown: 0,
+                title: String::new(),
+                text: "text".into(),
+                timeout: 0,
+            });
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        let closed = || {
+            let mut calls = calls.lock().unwrap();
+            let ids = calls.drain(..).filter_map(|c| match c {
+                Call::Close { id, .. } => Some(id),
+                _ => None,
+            });
+            let mut ids: Vec<u32> = ids.collect();
+            ids.sort();
+            ids
+        };
+        for container in [0x10, 0x11, 0x20, 0x30] {
+            tray.event(Event::Undocked { container });
+        }
+        assert_eq!(closed(), [], "an app may run on without its icon");
+        for client in [0x1000, 0x1000, 0x3000, 0x4000] {
+            tray.event(Event::Ended { client });
+        }
+        assert_eq!(closed(), [101, 102]);
+    }
+
     /// A click on a balloon: the desktop's activation token is kept for the icon's client, and the tray is
     /// asked to bring its app up. The balloon says which app that is, and has the icon's picture.
     #[test]
@@ -586,8 +685,10 @@ mod tests {
         tray.dock(0x10, look);
         tray.event(Event::Notify {
             container: 0x10,
+            client,
             id: 1,
             classes: vec![("a-balloon-app".into(), "A-balloon-app".into())],
+            shown: 0,
             title: String::new(),
             text: "text".into(),
             timeout: 0,
@@ -599,12 +700,81 @@ mod tests {
             panic!("no notification");
         };
         assert_eq!(app, "A-balloon-app");
+        // (it does so for an icon that is gone, too: the app may have a window)
+        tray.event(Event::Undocked { container: 0x10 });
         tell(&server, &sender, "ActivationToken", &(id, "a token"));
         tell(&server, &sender, "ActionInvoked", &(id, "default"));
         let open = asked.recv_timeout(Duration::from_secs(20));
-        assert_eq!(open, Ok(Command::Open { container: 0x10 }));
+        let container = 0x10;
+        assert_eq!(open, Ok(Command::Open { container, client }));
         let token = crate::xvfb::tray::tokens::Store::global().take(client);
         assert_eq!(token.as_deref(), Some("a token"));
+    }
+
+    /// The message of an app without an entry stays when the app ends, and the X server gives the app's number to
+    /// another one: a click on the message is not that one's. Nor is it anybody's when the tray has ended.
+    #[test]
+    fn a_click_on_a_balloon_opens_nothing_once_its_app_has_ended() {
+        use crate::xvfb::tray::notify::tests::{serve_notifications, tell};
+        use crate::xvfb::tray::tokens::Store;
+        let Some(bus) = bus() else { return };
+        let (server, calls) = serve_notifications(&bus);
+        let (tx, asked) = std::sync::mpsc::channel();
+        let mut tray = Bus::new(
+            connect(Some(&bus.address)).unwrap(),
+            Some(bus.address.clone()),
+            tx,
+        );
+        // (the session's notifier outlives the tray)
+        let notifier = tray.notifier.clone();
+        let (runs, ends) = (0x7abd_0000, 0x7abe_0000);
+        for (container, client) in [(0x10, runs), (0x20, ends)] {
+            let look = Look {
+                client,
+                ..Look::default()
+            };
+            tray.dock(container, look);
+            tray.event(Event::Notify {
+                container,
+                client,
+                id: 1,
+                classes: Vec::new(),
+                shown: 0,
+                title: String::new(),
+                text: "text".into(),
+                timeout: 0,
+            });
+            tray.event(Event::Undocked { container });
+        }
+        tray.event(Event::Ended { client: ends });
+        let sent = calls.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "both stay: {sent:?}");
+        let click = |id: u32| {
+            tell(&server, sent[0].sender(), "ActivationToken", &(id, "token"));
+            tell(&server, sent[0].sender(), "ActionInvoked", &(id, "default"));
+        };
+        let token = |client| Store::global().take(client);
+        let patience = Duration::from_secs(20);
+        // (they are heard one after the other)
+        click(102);
+        click(101);
+        let open = Command::Open {
+            container: 0x10,
+            client: runs,
+        };
+        assert_eq!(asked.recv_timeout(patience), Ok(open));
+        assert_eq!((token(ends), token(runs)), (None, Some("token".into())));
+
+        drop(tray);
+        let (tx, heard) = std::sync::mpsc::channel();
+        let clicked = move |_: &str| tx.send(()).unwrap();
+        let app = App::default();
+        let _last = notifier.send(&app, None, "", "", 0, clicked).unwrap();
+        click(101);
+        click(103);
+        assert_eq!(heard.recv_timeout(patience), Ok(()));
+        assert_eq!(token(runs), None);
+        assert!(asked.try_recv().is_err());
     }
 
     /// What a StatusNotifier host sees of an X icon that only draws itself again: `NewIcon`, and then the

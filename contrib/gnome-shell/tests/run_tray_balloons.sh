@@ -9,12 +9,16 @@
 #   - a cancel closes the notification of the balloon with its id and no other, also while the next is on its way;
 #   - a balloon cancelled before it is whole shows nothing, and the one after it is shown;
 #   - text sent with the opcode's message type is text;
-#   - a balloon stays when its application ends;
+#   - a balloon stays when its application closes its window, and goes when the application ends;
 # and, with three such applications at once (one with an installed desktop entry and one without, each with a window,
 # and one in the tray only), that
 #   - each balloon is shown under its own app's name and icon, and has that app's place in the message list;
 #   - a click on it brings up that app's window, or is a click on the icon of the app without one, and nothing else;
-#   - the messages of known apps go with the bridge, and nothing of it is left on the session bus.
+#   - with the overview or the calendar open, the click closes that too, as for an X application on GNOME's own
+#     Xwayland (which runs beside them); and a click still finds the window of an app whose icon is gone;
+#   - the messages of an app that ends go or stay as those of the application on GNOME's own Xwayland do, and a click
+#     on one that stays only closes it, also when another application has got the ended one's number from the X server;
+#   - the messages of known apps go with the bridge, and nothing of it is left on the session bus or in files.
 # The top bar's icon itself is not looked at (GNOME needs the AppIndicator extension for it). Run it in a container or
 # VM with gnome-shell, the engine, python3-xlib and python3-gi, never inside your own desktop session (it refuses to
 # run where a gnome-shell already owns org.gnome.Shell):

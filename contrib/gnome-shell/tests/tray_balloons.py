@@ -6,9 +6,11 @@
 # The messages are those of GTK's gtktrayicon-x11.c and Tk's tkUnixSysTray.c: each goes to the tray's window with the
 # icon as its window. SYSTEM_TRAY_BEGIN_MESSAGE (1) has the timeout, the length and the message's id; the text
 # follows in _NET_SYSTEM_TRAY_MESSAGE_DATA messages of 20 bytes; SYSTEM_TRAY_CANCEL_MESSAGE (2) has the id alone.
+import glob
 import json
 import os
 import signal
+import subprocess
 import sys
 import time
 
@@ -131,14 +133,59 @@ class Shell:
         self.press(x, y)
         return name
 
+    def focus(self):
+        return self.eval('global.display.focus_window?.get_title() ?? null')
+
+    def view(self):
+        """What is open besides the windows, and the focus."""
+        return self.eval('({overview: Main.overview.visible, calendar: Main.panel.statusArea.dateMenu.menu.isOpen,'
+                         ' focus: global.display.focus_window?.get_title() ?? null})')
+
+    def open(self, place):
+        """The overview, or the calendar with its message list."""
+        if place == 'overview':
+            self.eval('(() => { Main.overview.show(); return true; })()')
+            until(20, lambda: self.eval('Main.overview.visible && !Main.overview.animationInProgress'))
+        else:
+            self.eval('(() => { Main.panel.toggleCalendar(); return true; })()')
+            until(20, lambda: self.view()['calendar'])
+
+    def click_listed(self, text):
+        """The user's click on the message with this text in the open calendar's list; whether it is there."""
+        where = """(() => { const walk = a => a._header && a.notification?.body === %s ? a
+                : a.get_children().reduce((found, c) => found ?? walk(c), null);
+            const m = walk(Main.panel.statusArea.dateMenu.menu.actor);
+            if (!m?.mapped) return null;
+            const [x, y] = m.get_transformed_position(), [w, h] = m.get_transformed_size();
+            return [x + w / 2, y + h / 2, m.get_parent().get_parent().expanded]; })()""" % json.dumps(text)
+
+        def settled():
+            """Where it is once it has stopped moving, and whether the messages of its app are spread out."""
+            last = None
+            for _ in range(100):
+                place = self.eval(where)
+                if place and None not in place and place == last:
+                    return place
+                last = place
+                time.sleep(0.1)
+        place = settled()
+        if place and not place[2]:      # (several lie on each other: the first click spreads them out)
+            self.press(*place[:2])
+            until(5, lambda: (self.eval(where) or [0])[-1])
+            place = settled()
+        if place:
+            self.press(*place[:2])
+        return bool(place)
+
     def press(self, x, y):
         """The user's left click there."""
         self.pointer(f'notify_absolute_motion(now, {x}, {y})')
         self.pointer('notify_button(now, 1, Clutter.ButtonState.PRESSED)')
         self.pointer('notify_button(now, 1, Clutter.ButtonState.RELEASED)')
 
-    def focus(self):
-        return self.eval('global.display.focus_window?.get_title() ?? null')
+    def close_all(self):
+        self.eval('(() => { Main.overview.hide(); Main.panel.closeCalendar(); return true; })()')
+        until(20, lambda: not self.eval('Main.overview.visible') and not self.view()['calendar'])
 
     def nobodys(self):
         """The connections on the session bus whose process has ended."""
@@ -159,8 +206,8 @@ class Shell:
 class App:
     """The X application: one tray icon, and a window when asked."""
 
-    def __init__(self, name):
-        self.d = display.Display()
+    def __init__(self, name, connection=None):
+        self.d = connection or display.Display()
         self.root = self.d.screen().root
         self.name = name
         self.icon = self.window(22, 22, name)
@@ -181,6 +228,10 @@ class App:
         w.set_wm_class(self.name, self.name)
         return w
 
+    def number(self):
+        """The X server's number of this client: what all its windows' numbers begin with."""
+        return self.d.display.info.resource_id_base
+
     def show(self, shell, entry):
         """Shows a window; whether the shell takes it for one of the app with this desktop entry."""
         window = self.window(300, 200, self.name + ' window')
@@ -189,6 +240,11 @@ class App:
         found = until(30, lambda: shell.app_of(self.name + ' window') == entry)
         check(f'{self.name}: its window is shown, as one of {entry}', found, True)
         return window
+
+    def container(self):
+        """Where the tray keeps the icon."""
+        at = self.icon.query_tree().parent.get_geometry()
+        return at.x, at.y
 
     def clicks(self):
         """The buttons pressed on the icon since the last call."""
@@ -214,6 +270,157 @@ class App:
 
     def cancel(self, number):
         self.send(OPCODE, 32, [X.CurrentTime, CANCEL, number, 0, 0])
+
+
+class Native:
+    """An X application on GNOME's own Xwayland that notifies as libnotify does: what GNOME does for it is what the
+    bridge's applications should get."""
+
+    def __init__(self, shell, name, window):
+        display = next(n for n in sorted(os.listdir('/tmp/.X11-unix')) if n != 'X20' and n[1:].isdigit())[1:]
+        auth = glob.glob(os.environ['XDG_RUNTIME_DIR'] + '/.mutter-Xwaylandauth.*')[0]
+        self.name = name
+        self.process = subprocess.Popen([sys.executable, '-B', __file__, '--native', name, str(int(window))],
+                                        env=dict(os.environ, DISPLAY=':' + display, XAUTHORITY=auth),
+                                        stdin=subprocess.PIPE, text=True, bufsize=1)
+        if window:
+            found = until(30, lambda: (shell.app_of(name + ' window') or '').startswith('window:'))
+            check(f"{name}, on GNOME's own Xwayland: its window is shown, and it has no desktop entry", found, True)
+
+    def balloon(self, _number, text):
+        self.process.stdin.write(text + '\n')
+
+    def end(self):
+        self.process.stdin.close()
+        self.process.wait()
+
+
+def native(name, window):
+    """The process of a Native: a window if it is to have one, and a notification for each line it reads."""
+    d = display.Display()
+    s = d.screen()
+    w = s.root.create_window(60, 60, 300, 200, 0, s.root_depth, background_pixel=s.white_pixel)
+    w.set_wm_name(name + ' window')
+    w.set_wm_class(name, name)
+    if window:
+        w.map()
+    d.sync()
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    for line in sys.stdin:
+        bus.call_sync('org.freedesktop.Notifications', '/org/freedesktop/Notifications',
+                      'org.freedesktop.Notifications', 'Notify',
+                      GLib.Variant('(susssasa{sv}i)', (name, 0, '', name, line.strip(), [], {}, -1)),
+                      None, Gio.DBusCallFlags.NONE, 20000, None)
+
+
+def clicks_elsewhere(shell, mail, tool, hidden):
+    """A click on a message with the overview or the calendar open, on GNOME's own Xwayland and on the bridge's."""
+    own = Native(shell, 'balloonnative', True)
+    # (GNOME reads a new desktop entry 5 s after it was written; until then the bridge brings the window up)
+    entries = os.path.expanduser('~/.local/share/applications')
+    until(30, lambda: time.time() - os.path.getmtime(entries) > 11)
+
+    def click(app, place):
+        text = f'{app.name}, with the {place} open'
+        shell.open(place)
+        app.balloon(40, text)
+        shell.shown(text)
+        return shell.click(text) if place == 'overview' else shell.click_listed(text)
+    for place in 'overview', 'calendar':
+        for app in mail, own, tool:
+            before = shell.focus()
+            click(app, place)
+            want = {'overview': False, 'calendar': False, 'focus': app.name + ' window'}
+            until(10, lambda: shell.view() == want)
+            check(f'a click with the {place} open closes it and brings {app.name} up (before: {before})', shell.view(), want)
+            shell.close_all()
+        # an app that is in the tray only: what it shows for a click is its own affair
+        click(hidden, place)
+        check(f'...and is a left click on the icon of {hidden.name}', until(10, hidden.clicks), [1])
+        shell.close_all()
+    place = until(10, lambda: hidden.container()[0] == -200 and hidden.container())
+    check('the clicked icon is back in its place, off the screen', place, (-200, -200))
+    check('no icon was clicked besides', [app.clicks() for app in (mail, tool, hidden)], [[], [], []])
+    until(5, lambda: not shell.up())
+    check('...and the messages are closed', shell.up(), [])
+    return own
+
+
+def without_icon(shell, mail):
+    """A click on the message of an application whose icon is gone since, while its window is shown."""
+    late, text = App('balloonlate'), 'sent before the window was there'
+    late.balloon(1, text)
+    shell.shown(text)
+    late.show(shell, 'xwlbridge-balloonlate.desktop')
+    late.icon.destroy()
+    late.d.sync()
+    mail.balloon(60, 'mail first')
+    shell.shown('mail first')
+    for app, message in (mail, 'mail first'), (late, text):
+        before = shell.focus()
+        shell.open('calendar')
+        there = shell.click_listed(message)
+        time.sleep(1)
+        shell.close_all()       # (a click that comes to the bridge leaves it open, as with any app's own action)
+        until(10, lambda: shell.focus() == app.name + ' window')
+        if app is late:
+            check('the icon is gone, the app is not: its message stays', there, True)
+            check(f'...and a click on it brings {app.name} up (before: {before})', shell.focus(), app.name + ' window')
+    late.d.close()
+
+
+def ends(shell, own, mail, hidden):
+    """What is left of the messages of an application that ends."""
+    quiet = Native(shell, 'balloonquiet', False)
+    for app in own, quiet:
+        app.balloon(0, f'{app.name} ends')
+        shell.shown(f'{app.name} ends')
+    of = {app: [t for t in shell.up() if app.name in t] for app in (own, mail, hidden, quiet)}
+    check('each of them has messages', [app.name for app, texts in of.items() if not texts], [])
+    own.end()
+    mail.d.close()
+    until(10, lambda: not any(t in shell.up() for t in of[own] + of[mail]))
+    check('an app ends that GNOME knows: its messages go', [t for t in shell.up() if t in of[own] + of[mail]], [])
+    quiet.end()
+    hidden.d.close()
+    time.sleep(2.5)
+    check('one ends that GNOME does not know: they stay', [t for t in of[quiet] + of[hidden] if t not in shell.up()], [])
+    return of[quiet]
+
+
+def number_again(shell, tool, number, left):
+    """A click on what an application on GNOME's own Xwayland has left that has ended, and on what one of the bridge's has
+    left whose number the X server has given to another one."""
+    held = []
+
+    def next_is_it():           # (each gets the lowest number that is free)
+        held.append(display.Display())
+        return held[-1].display.info.resource_id_base == number
+    check('another application has the number of the one that has ended', until(10, next_is_it), True)
+    new = App('balloonnew', held.pop())
+    for connection in held:
+        connection.close()
+    new.show(shell, 'xwlbridge-balloonnew.desktop')
+    for app in new, tool:       # (it has messages of its own; and then the other one has the focus)
+        text = f'{app.name} is there'
+        app.balloon(70, text)
+        shell.shown(text)
+        shell.open('calendar')
+        shell.click_listed(text)
+        shell.close_all()
+        until(10, lambda: shell.focus() == app.name + ' window')
+    check('...and the focus is elsewhere', shell.focus(), 'balloontool window')
+    views = []
+    for text in left:
+        shell.open('calendar')
+        there = shell.click_listed(text)
+        time.sleep(1.5)
+        views.append(shell.view())
+        shell.close_all()
+        time.sleep(0.5)
+        check(f'a click on "{text}" closes it', (there, text in shell.up()), (True, False))
+        check('...and does nothing else', shell.focus(), 'balloontool window')
+    check("...as on GNOME's own Xwayland", views[0], views[1])
 
 
 def cancels(shell, app, first):
@@ -272,8 +479,11 @@ def three_apps(shell, bridge):
             check(f'a click brings {app.name} up (before: {before})', shell.focus(), app.name + ' window')
         until(5, lambda: not shell.up())
         check('...and closes the message', shell.up(), [])
-    check('...and its picture is gone', until(5, lambda: not os.path.exists(icon)), True)
+    check('...and its picture is still there, for the other messages of the app', os.path.exists(icon), True)
     check('no icon was clicked besides', [app.clicks() for app, _, _ in trio], [[], [], []])
+    own = clicks_elsewhere(shell, mail, tool, hidden)
+    without_icon(shell, mail)
+    until(5, lambda: not shell.up())
 
     names = {}
     for number in 2, 3:
@@ -293,6 +503,12 @@ def three_apps(shell, bridge):
     until(5, lambda: len(shell.up()) <= 5)
     check('a cancel closes the one of its own app (all three have that id)', shell.up(), rest)
 
+    number = hidden.number()
+    stay = ends(shell, own, mail, hidden)
+    left = [*stay, 'message 3 of balloonhidden']
+    number_again(shell, tool, number, left)
+    pictures = os.environ['XDG_RUNTIME_DIR'] + '/xwlbridge-balloon-*'
+    check('the icons are all white: one picture in one file', len(glob.glob(pictures)), 1)
     # the end of the bridge, as of an app that ends: what it sent for an app the shell knows goes with it
     check('one connection, of a process that has ended, sent them', len(shell.nobodys()), 1)
     running = os.path.exists(f'/proc/{bridge}/exe')
@@ -301,12 +517,15 @@ def three_apps(shell, bridge):
         os.kill(bridge, signal.SIGTERM)
     until(15, lambda: not shell.nobodys())
     check('the bridge ends: its connection is gone', shell.nobodys(), [])
-    rest = [text for text in names if names[text] == 'balloonhidden']
+    rest = [text for text in names if names[text] == 'balloonhidden' and text not in left]
     until(5, lambda: shell.up() == rest)
     check('...and so are the messages, but for those of the app without an entry', shell.up(), rest)
+    check('...and the pictures', until(10, lambda: not glob.glob(pictures)), True)
 
 
 def main():
+    if sys.argv[1] == '--native':
+        return native(sys.argv[2], sys.argv[3] == '1')
     shell = Shell()
     app = App('balloonapp')
     stay = 4
@@ -359,9 +578,12 @@ def main():
     app.balloon(30, text)
     shell.shown(text)
     window.destroy()
-    app.d.close()
+    app.d.sync()
     time.sleep(2)
-    check('the balloon stays when the app ends', shell.lived(text), None)
+    check('the app has closed its window: the balloon stays', shell.lived(text), None)
+    app.d.close()
+    check('...until the app ends', bool(until(10, lambda: shell.lived(text))), True)
+    # (the shell has messages of its own, whose banners would come first)
     shell.eval('Main.messageTray.getSources().forEach(s => s.destroy())')
     until(5, lambda: not shell.up())
     three_apps(shell, int(sys.argv[1]))

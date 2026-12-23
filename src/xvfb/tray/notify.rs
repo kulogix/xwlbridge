@@ -3,9 +3,8 @@
 //! An X tray icon shows a balloon with `SYSTEM_TRAY_BEGIN_MESSAGE` and `_NET_SYSTEM_TRAY_MESSAGE_DATA`
 //! (reassembled by [`super::balloons`]); the desktop shows notifications from
 //! `org.freedesktop.Notifications`. The icon's title is the notification's summary, the message its body, the
-//! balloon's timeout its expiry, and the icon's app ([`App`]) the app it is from. A click on it brings the app
-//! up. (X apps that notify through the session bus themselves need nothing from the tray: they reach GNOME's
-//! notification server directly.)
+//! balloon's timeout its expiry, and the icon's app ([`App`]) the app it is from. (X apps that notify through
+//! the session bus themselves need nothing from the tray: they reach GNOME's notification server directly.)
 //!
 //! # One connection that stays
 //!
@@ -24,16 +23,25 @@
 //! kept (as a "defunct" process, which takes a number and no memory) for as long as the connection: the bus
 //! does not say whose it is once the number is free (dbus-daemon 1.16), and GNOME then refuses the
 //! notification. Nothing is left of either when the bridge ends.
+//!
+//! # A click
+//!
+//! A click on a notification brings its app up. GNOME Shell does that by itself for an app it knows, if the
+//! notification has no action of its own: it activates the app's window, leaves the overview and closes the
+//! calendar with its message list (the same file, `openApp`). So the balloon of an app with a desktop entry and
+//! a shown window has none ([`App::shown`]). Without a window GNOME would start the app once more, and
+//! without an entry it would do nothing: those have a `default` action, which comes back to the tray until
+//! the app ends ([`Shown`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::mem::offset_of;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use zbus::address::transport::{Transport, UnixSocket};
@@ -59,17 +67,21 @@ pub struct App {
     pub name: String,
     /// The desktop id of its entry (no `.desktop`): the desktop has the name and the icon from there.
     pub entry: Option<String>,
+    /// The desktop shows a window of that entry, and has had the time to read the entry.
+    pub shown: bool,
 }
 
 impl App {
     /// The app behind a tray icon: `classes` are the `WM_CLASS`es (instance, class) of its X client's
-    /// windows, those that tell most first, and `title` is the icon's. The entry is the one GNOME finds for
-    /// a window with that class, so that the app of a balloon is the app of its windows.
-    pub fn of(apps: &DesktopIndex, classes: &[(String, String)], title: &str) -> App {
+    /// windows, those that tell most first (`shown` of them are of shown windows), and `title` is the
+    /// icon's. The entry is the one GNOME finds for a window with that class, so that the app of a balloon is
+    /// the app of its windows.
+    pub fn of(apps: &DesktopIndex, classes: &[(String, String)], shown: usize, title: &str) -> App {
         let known = classes
             .iter()
             .enumerate()
             .find_map(|(at, (i, c))| Some((at, apps.desktop_id(i, c)?)));
+        let shown = known.as_ref().is_some_and(|(at, _)| *at < shown) && apps.is_settled();
         let (at, entry) = known.map_or((0, None), |(at, id)| (at, Some(id)));
         let name = classes[at..]
             .iter()
@@ -80,6 +92,7 @@ impl App {
         App {
             name: name.to_string(),
             entry,
+            shown,
         }
     }
 }
@@ -98,8 +111,10 @@ pub type Args<'a> = (
 );
 
 /// What a balloon message becomes. GNOME shows `picture` beside the app's name if it knows no entry of it.
+/// `opens`: the server brings up an app's shown window itself.
 pub fn notify_args<'a>(
     app: &'a App,
+    opens: bool,
     picture: &'a str,
     summary: &'a str,
     body: &'a str,
@@ -112,45 +127,90 @@ pub fn notify_args<'a>(
         picture,
         summary,
         body,
-        vec!["default", "Open"],
+        if opens && app.shown {
+            Vec::new()
+        } else {
+            vec!["default", "Open"]
+        },
         HashMap::from_iter(entry.map(|id| ("desktop-entry", Value::from(id)))),
         timeout,
     )
 }
 
-/// What is kept of a notification until the server says that it is closed.
-struct Up {
-    /// Told of a click on it, with the desktop's activation token (or an empty one).
-    clicked: Box<dyn Fn(&str) + Send>,
-    /// The tray icon's picture (the server is given the name of a file).
-    picture: Option<PathBuf>,
+/// What is told of a click on a notification, with the desktop's activation token (or an empty one). Kept
+/// until the server says that the notification is closed, or its [`Shown`] is dropped.
+type Clicked = Box<dyn Fn(&str) + Send>;
+type AllUp = Arc<Mutex<HashMap<u32, Clicked>>>;
+
+/// The tray icons' pictures, in files that the notification server reads. The same picture is always the same
+/// file: GNOME has one icon for all notifications of an app, which it takes from the last one, and keeps what
+/// it has read of a file until it ends.
+#[derive(Default)]
+struct Pictures {
+    /// The one used last first.
+    files: VecDeque<PathBuf>,
+    /// The bridge ends: there are no more.
+    closed: bool,
 }
 
-impl Drop for Up {
-    fn drop(&mut self) {
-        if let Some(path) = &self.picture {
-            let _ = std::fs::remove_file(path);
+impl Pictures {
+    /// How many there are at most: an app may draw something new for every message.
+    const MOST: usize = 64;
+
+    /// The file with `picture`, in `dir`.
+    fn file(&mut self, dir: &Path, picture: &Pixmap) -> Option<PathBuf> {
+        if self.closed {
+            return None;
+        }
+        let (width, height, argb) = picture;
+        let mut hash = DefaultHasher::new();
+        picture.hash(&mut hash);
+        let (pid, hash) = (std::process::id(), hash.finish());
+        let path = dir.join(format!("xwlbridge-balloon-{pid}-{hash:016x}.png"));
+        self.files.retain(|f| *f != path);
+        if !path.exists() {
+            let rgba: Vec<u8> = argb
+                .chunks_exact(4)
+                .flat_map(|p| [p[1], p[2], p[3], p[0]])
+                .collect();
+            let png = pngout::encode_rgba(*width as u32, *height as u32, &rgba);
+            std::fs::write(&path, png).ok()?;
+        }
+        self.files.push_front(path.clone());
+        for old in self.files.drain(Self::MOST.min(self.files.len())..) {
+            let _ = std::fs::remove_file(old);
+        }
+        Some(path)
+    }
+
+    fn remove(&mut self) {
+        for file in self.files.drain(..) {
+            let _ = std::fs::remove_file(file);
         }
     }
 }
 
-type AllUp = Arc<Mutex<HashMap<u32, Up>>>;
+impl Drop for Pictures {
+    fn drop(&mut self) {
+        self.remove();
+    }
+}
 
-/// Writes a tray icon's picture where the notification server can read it.
-fn write_picture(dir: &Path, (width, height, argb): &Pixmap) -> Option<PathBuf> {
-    static N: AtomicU32 = AtomicU32::new(0);
-    let (pid, n) = (std::process::id(), N.fetch_add(1, Ordering::Relaxed));
-    let path = dir.join(format!("xwlbridge-balloon-{pid}-{n}.png"));
-    let rgba: Vec<u8> = argb
-        .chunks_exact(4)
-        .flat_map(|p| [p[1], p[2], p[3], p[0]])
-        .collect();
-    let png = pngout::encode_rgba(*width as u32, *height as u32, &rgba);
-    std::fs::write(&path, png).ok().map(|()| path)
+/// The bridge ends: the pictures of the session's notifications go with it.
+pub fn end() {
+    if let Some(notifier) = SESSION.get() {
+        let mut pictures = lock(&notifier.pictures);
+        pictures.closed = true;
+        pictures.remove();
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A child that has ended and keeps its process number until this is dropped.
-struct Ended(libc::pid_t);
+pub(super) struct Ended(libc::pid_t);
 
 impl Drop for Ended {
     fn drop(&mut self) {
@@ -160,7 +220,7 @@ impl Drop for Ended {
 }
 
 /// A connection to `socket` that a child of this process made (see the module comment).
-fn connect_apart(socket: &UnixSocket) -> io::Result<(UnixStream, Ended)> {
+pub(super) fn connect_apart(socket: &UnixSocket) -> io::Result<(UnixStream, Ended)> {
     // (a path ends with a NUL, an abstract name starts with one)
     let (at, name, end) = match socket {
         UnixSocket::File(path) => (0, path.as_os_str().as_bytes(), 1),
@@ -217,6 +277,8 @@ struct Line {
     /// The process it counts for (none on a bus that is no local socket, and knows no processes).
     _child: Option<Ended>,
     up: AllUp,
+    /// The server is GNOME Shell, which brings up the app of a notification without an action.
+    gnome: bool,
 }
 
 impl Line {
@@ -233,10 +295,19 @@ impl Line {
         let conn = builder.method_timeout(TIMEOUT).build()?;
         let up = AllUp::default();
         hear(&conn, up.clone())?;
+        let server = conn.call_method(
+            Some(NOTIFICATIONS),
+            NOTIFICATIONS_PATH,
+            Some(NOTIFICATIONS),
+            "GetServerInformation",
+            &(),
+        );
+        let name = server.and_then(|s| s.body().deserialize::<(String, String, String, String)>());
         Ok(Line {
             conn,
             _child: child,
             up,
+            gnome: name.is_ok_and(|(name, ..)| name == "gnome-shell"),
         })
     }
 }
@@ -250,7 +321,7 @@ fn hear(conn: &Connection, up: AllUp) -> zbus::Result<()> {
         .build();
     let signals = MessageIterator::for_match_rule(rule, conn, Some(64))?;
     let hear = move || {
-        let up = || up.lock().unwrap_or_else(PoisonError::into_inner);
+        let up = || lock(&up);
         let mut token = (0u32, String::new());
         for message in signals.filter_map(Result::ok) {
             let body = message.body();
@@ -259,9 +330,9 @@ fn hear(conn: &Connection, up: AllUp) -> zbus::Result<()> {
                 Some("ActivationToken") => token = body.deserialize().unwrap_or_default(),
                 Some("ActionInvoked") => {
                     if let Ok((id, "default")) = body.deserialize::<(u32, &str)>()
-                        && let Some(n) = up().get(&id)
+                        && let Some(clicked) = up().get(&id)
                     {
-                        (n.clicked)(if token.0 == id { &token.1 } else { "" });
+                        clicked(if token.0 == id { &token.1 } else { "" });
                     }
                 }
                 Some("NotificationClosed") => {
@@ -285,20 +356,23 @@ pub struct Notifier {
     address: Option<String>,
     /// Opened for the first notification, and again when the bus closed it.
     line: Mutex<Option<Line>>,
+    pictures: Mutex<Pictures>,
 }
+
+static SESSION: OnceLock<Arc<Notifier>> = OnceLock::new();
 
 impl Notifier {
     fn new(address: Option<String>) -> Notifier {
         Notifier {
             address,
             line: Mutex::new(None),
+            pictures: Mutex::default(),
         }
     }
 
     /// The notifier of the bus at `address`. The session bus (`None`) has one for the whole process: it
     /// outlives the tray, which ends and starts again with the agent.
     pub fn of(address: Option<String>) -> Arc<Notifier> {
-        static SESSION: OnceLock<Arc<Notifier>> = OnceLock::new();
         match address {
             None => SESSION
                 .get_or_init(|| Arc::new(Notifier::new(None)))
@@ -307,8 +381,9 @@ impl Notifier {
         }
     }
 
-    fn connection(&self) -> zbus::Result<(Connection, AllUp)> {
-        let mut held = self.line.lock().unwrap_or_else(PoisonError::into_inner);
+    /// The connection, what is up on it, and whether its server is GNOME Shell.
+    fn connection(&self) -> zbus::Result<(Connection, AllUp, bool)> {
+        let mut held = lock(&self.line);
         let line = match held.take().filter(|l| !l.conn.is_closed()) {
             Some(line) => line,
             None => Line::open(match &self.address {
@@ -317,7 +392,7 @@ impl Notifier {
             })?,
         };
         let line = held.insert(line);
-        Ok((line.conn.clone(), line.up.clone()))
+        Ok((line.conn.clone(), line.up.clone(), line.gnome))
     }
 
     /// Shows a balloon of `app` as a notification, with the tray icon's `picture`. `clicked` is told of a
@@ -331,27 +406,25 @@ impl Notifier {
         timeout: i32,
         clicked: impl Fn(&str) + Send + 'static,
     ) -> zbus::Result<Shown> {
-        let (conn, up) = self.connection()?;
+        let (conn, all, gnome) = self.connection()?;
         let dir = std::env::var_os("XDG_RUNTIME_DIR").filter(|d| Path::new(d).is_absolute());
-        let kept = Up {
-            clicked: Box::new(clicked),
-            picture: dir.and_then(|dir| write_picture(Path::new(&dir), picture?)),
-        };
-        let file = kept.picture.as_deref().and_then(Path::to_str);
+        let file = dir.and_then(|dir| lock(&self.pictures).file(Path::new(&dir), picture?));
+        let file = file.as_deref().and_then(Path::to_str).unwrap_or_default();
         // (held until the id is there: a click may come at once)
-        let mut up = up.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut up = lock(&all);
         let reply = conn.call_method(
             Some(NOTIFICATIONS),
             NOTIFICATIONS_PATH,
             Some(NOTIFICATIONS),
             "Notify",
-            &notify_args(app, file.unwrap_or_default(), summary, body, timeout),
+            &notify_args(app, gnome, file, summary, body, timeout),
         )?;
         let id = reply.body().deserialize()?;
-        up.insert(id, kept);
+        up.insert(id, Box::new(clicked));
         drop(up);
         let server = reply.header().sender().map(|s| s.to_string());
         Ok(Shown {
+            up: all,
             conn,
             server: server.unwrap_or_else(|| NOTIFICATIONS.to_string()),
             id,
@@ -359,8 +432,11 @@ impl Notifier {
     }
 }
 
-/// A notification that was sent, and where it is taken back.
+/// A notification that was sent, and where it is taken back. A click on it is told of for as long as this is
+/// kept: the notification can stay on the desktop when its app has ended, and names that by a number which the
+/// X server gives to another app.
 pub struct Shown {
+    up: AllUp,
     /// The connection it was sent on: GNOME lets no other one close it.
     conn: Connection,
     /// The server that gave the id (its unique name: the ids of another one are not ours).
@@ -382,6 +458,12 @@ impl Shown {
     }
 }
 
+impl Drop for Shown {
+    fn drop(&mut self) {
+        lock(&self.up).remove(&self.id);
+    }
+}
+
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
@@ -397,6 +479,7 @@ pub(super) mod tests {
             icon: String,
             id: u32,
             body: String,
+            actions: Vec<String>,
         },
         Close {
             sender: String,
@@ -416,6 +499,7 @@ pub(super) mod tests {
 
     /// A notification server that shows nothing: its first notification is 101.
     struct FakeServer {
+        name: &'static str,
         calls: Calls,
         last: u32,
     }
@@ -431,7 +515,7 @@ pub(super) mod tests {
             icon: String,
             _summary: &str,
             body: String,
-            _actions: Vec<String>,
+            actions: Vec<String>,
             _hints: HashMap<String, zbus::zvariant::OwnedValue>,
             _timeout: i32,
         ) -> u32 {
@@ -443,9 +527,14 @@ pub(super) mod tests {
                 icon,
                 id,
                 body,
+                actions,
             };
             self.calls.lock().unwrap().push(call);
             id
+        }
+
+        fn get_server_information(&self) -> (&str, &str, &str, &str) {
+            (self.name, "", "", "1.2")
         }
 
         fn close_notification(&self, #[zbus(header)] header: zbus::message::Header<'_>, id: u32) {
@@ -456,8 +545,13 @@ pub(super) mod tests {
 
     /// Serves notifications on `bus` for as long as the connection is kept.
     pub fn serve_notifications(bus: &TestBus) -> (Connection, Calls) {
+        serve_as(bus, "a test")
+    }
+
+    fn serve_as(bus: &TestBus, name: &'static str) -> (Connection, Calls) {
         let calls = Calls::default();
         let server = FakeServer {
+            name,
             calls: calls.clone(),
             last: 100,
         };
@@ -547,7 +641,7 @@ pub(super) mod tests {
         let stat = || std::fs::read_to_string(format!("/proc/{pid}/stat"));
         assert!(stat().unwrap().contains(") Z "), "{:?} runs", stat());
         // it goes when the connection does
-        shown.conn.close().unwrap();
+        shown.conn.clone().close().unwrap();
         show(&notifier, "two");
         assert!(stat().is_err(), "{:?} is still there", stat());
     }
@@ -557,23 +651,19 @@ pub(super) mod tests {
         assert!(Arc::ptr_eq(&Notifier::of(None), &Notifier::of(None)));
     }
 
-    /// The server tells of a click by the notification's id; the picture is there until it is closed.
+    /// The server tells of a click by the notification's id.
     #[test]
     fn a_click_is_told_to_the_balloon_it_was_on() {
         let Some(bus) = bus() else { return };
         let (server, calls) = serve_notifications(&bus);
         let notifier = Notifier::of(Some(bus.address.clone()));
         let (tx, clicks) = channel();
-        let dir = std::env::temp_dir();
-        let picture = (1, 1, vec![255, 1, 2, 3]);
-        for body in ["one", "two"] {
+        let _shown = ["one", "two"].map(|body| {
             let tx = tx.clone();
             let clicked = move |token: &str| tx.send(format!("{body}: {token}")).unwrap();
             let app = App::default();
-            notifier
-                .send(&app, Some(&picture), "App", body, 0, clicked)
-                .unwrap();
-        }
+            notifier.send(&app, None, "App", body, 0, clicked).unwrap()
+        });
         let sender = calls.lock().unwrap()[0].sender().to_string();
         let say = |signal, id: u32, what| tell(&server, &sender, signal, &(id, what));
         let told = || clicks.recv_timeout(Duration::from_secs(20)).unwrap();
@@ -585,17 +675,66 @@ pub(super) mod tests {
         say("ActionInvoked", 101, "default");
         assert_eq!(told(), "one: ", "a token is for one notification");
 
-        let path = write_picture(&dir, &picture).unwrap();
-        assert!(std::fs::read(&path).unwrap().starts_with(b"\x89PNG"));
-        let up = notifier.line.lock().unwrap().as_ref().unwrap().up.clone();
-        up.lock().unwrap().get_mut(&101).unwrap().picture = Some(path.clone());
+        let up = lock(&notifier.line).as_ref().unwrap().up.clone();
         tell(&server, &sender, "NotificationClosed", &(101u32, 2u32));
         let since = std::time::Instant::now();
-        while path.exists() {
-            assert!(since.elapsed().as_secs() < 20, "it is still there");
+        while lock(&up).contains_key(&101) {
+            assert!(since.elapsed().as_secs() < 20, "it is still kept");
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(up.lock().unwrap().keys().collect::<Vec<_>>(), [&102]);
+    }
+
+    /// GNOME Shell is left to bring up the window of an app it knows: it also leaves the overview.
+    #[test]
+    fn gnome_opens_the_app_of_a_balloon_that_has_a_window_itself() {
+        for (server, shown, action) in [
+            ("gnome-shell", true, false),
+            ("gnome-shell", false, true),
+            ("Plasma", true, true),
+        ] {
+            let Some(bus) = bus() else { return };
+            let (_server, calls) = serve_as(&bus, server);
+            let notifier = Notifier::of(Some(bus.address.clone()));
+            let app = App {
+                name: "Mail".into(),
+                entry: Some("org.example.Mail".into()),
+                shown,
+            };
+            let _shown = notifier.send(&app, None, "", "", 0, |_| {}).unwrap();
+            let Call::Notify { actions, .. } = calls.lock().unwrap()[0].clone() else {
+                panic!("no notification");
+            };
+            let has = actions.first().map(String::as_str) == Some("default");
+            assert_eq!(has, action, "{server}, shown: {shown}: {actions:?}");
+        }
+    }
+
+    /// GNOME Shell reads a file once, and has one picture for all messages of an app: the last one's.
+    #[test]
+    fn a_picture_is_one_file_until_the_bridge_ends() {
+        let dir = std::env::temp_dir().join(format!("xwlbridge-pictures-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let there = || std::fs::read_dir(&dir).unwrap().count();
+        let picture = |n: u8| (1, 1, vec![255, 1, 2, n]);
+        let mut pictures = Pictures::default();
+        let first = pictures.file(&dir, &picture(0)).unwrap();
+        assert!(std::fs::read(&first).unwrap().starts_with(b"\x89PNG"));
+        assert_ne!(pictures.file(&dir, &picture(1)).unwrap(), first);
+        assert_eq!(pictures.file(&dir, &picture(0)).unwrap(), first);
+        assert_eq!(there(), 2);
+        // the one that was not used for longest makes room
+        for n in 2..=Pictures::MOST as u8 {
+            pictures.file(&dir, &picture(n)).unwrap();
+        }
+        assert_eq!(there(), Pictures::MOST);
+        assert!(first.exists());
+        pictures.file(&dir, &picture(100)).unwrap();
+        assert!(!first.exists());
+        assert_eq!(there(), Pictures::MOST);
+        drop(pictures);
+        assert_eq!(there(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// The app of a balloon: its desktop entry by the rule for its windows, else its own name.
@@ -605,11 +744,20 @@ pub(super) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let entry = "[Desktop Entry]\nType=Application\nName=Mail\nStartupWMClass=mail\n";
         std::fs::write(dir.join("org.example.Mail.desktop"), entry).unwrap();
-        let apps = DesktopIndex::new(vec![dir.clone()], vec![], vec![]);
+        let index = || DesktopIndex::new(vec![dir.clone()], vec![], vec![]);
+        let new = index();
+        let then = std::time::SystemTime::now() - Duration::from_secs(60);
+        let opened = std::fs::File::open(&dir).unwrap();
+        opened.set_modified(then).unwrap();
+        let apps = index();
         std::fs::remove_dir_all(&dir).unwrap();
-        let app = |classes: &[(&str, &str)], title| {
+        let of = |apps: &DesktopIndex, classes: &[(&str, &str)], shown, title| {
             let own = |(a, b): &(&str, &str)| (a.to_string(), b.to_string());
-            let app = App::of(&apps, &classes.iter().map(own).collect::<Vec<_>>(), title);
+            let classes: Vec<_> = classes.iter().map(own).collect();
+            App::of(apps, &classes, shown, title)
+        };
+        let app = |classes: &[(&str, &str)], title| {
+            let app = of(&apps, classes, 0, title);
             (app.name, app.entry)
         };
         let mail = || Some("org.example.Mail".to_string());
@@ -620,16 +768,22 @@ pub(super) mod tests {
         assert_eq!(app(&[("tool", "Tool")], "3 new"), ("Tool".into(), None));
         assert_eq!(app(&[("tool", "")], "3 new"), ("tool".into(), None));
         assert_eq!(app(&[], "Icon"), ("Icon".into(), None));
+
+        // the window that has the entry is shown, and GNOME has read the entry
+        assert!(!of(&apps, &classes, 1, "").shown);
+        assert!(of(&apps, &classes, 2, "").shown);
+        assert!(!of(&apps, &[("tool", "Tool")], 1, "").shown);
+        assert!(!of(&new, &classes, 2, "").shown, "a new entry");
     }
 
     #[test]
     fn a_balloon_is_a_notification() {
         let mut app = App {
             name: "Mail".into(),
-            entry: None,
+            ..App::default()
         };
         let (name, id, icon, summary, body, actions, hints, timeout) =
-            notify_args(&app, "/run/icon.png", "3 new", "Hello, tray", 3000);
+            notify_args(&app, true, "/run/icon.png", "3 new", "Hello, tray", 3000);
         assert_eq!((name, id, icon), ("Mail", 0, "/run/icon.png"));
         assert_eq!((summary, body), ("3 new", "Hello, tray"));
         // (a click on it is told to us, and starts nothing)
@@ -637,7 +791,7 @@ pub(super) mod tests {
         assert!(hints.is_empty());
         assert_eq!(timeout, 3000);
         app.entry = Some("org.example.Mail".into());
-        let hints = notify_args(&app, "", "", "", 0).6;
+        let hints = notify_args(&app, true, "", "", "", 0).6;
         let entry = Value::from("org.example.Mail");
         assert_eq!(hints, HashMap::from([("desktop-entry", entry)]));
     }

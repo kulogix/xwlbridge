@@ -28,10 +28,11 @@ tray, and it shows what the icons do in GNOME's top bar:
   body is the message. GNOME shows it as the application's own, under the name and icon of its desktop entry, the same
   as for its windows. The entry is the one the application was installed with; for an application without one, the
   bridge writes one when it shows a window. An application with neither is shown under its `WM_CLASS`, with the tray
-  icon's picture. A click on it brings up the application's window; if none is shown, it is a left click on the tray
-  icon. GNOME decides how long it shows: the balloon's timeout is passed on, but GNOME Shell does not use it. When the
-  application cancels a message (`SYSTEM_TRAY_CANCEL_MESSAGE`, by the message's id), its notification is closed and no
-  other one; a message cancelled before it is whole shows nothing.
+  icon's picture. A click on it brings up the application's window, and closes the overview and the calendar, as for any
+  X application on GNOME; if none is shown, it is a left click on the tray icon. GNOME decides how long it shows: the
+  balloon's timeout is passed on, but GNOME Shell does not use it. When the application cancels a message
+  (`SYSTEM_TRAY_CANCEL_MESSAGE`, by the message's id), its notification is closed and no other one; a message cancelled
+  before it is whole shows nothing.
 - An application's own notifications (`notify-send`, `libnotify`, Qt, Java, Electron) are not the tray's
   business: the programs xwlbridge starts keep the session bus (`DBUS_SESSION_BUS_ADDRESS`), so they go to
   GNOME directly, and with `-showwindows` they behave as for any GNOME application. When the application
@@ -87,7 +88,15 @@ it is a fixed point near the top of the desktop. The desktop's pointer does not 
 - From the first balloon message on, `ps` lists a process `[tray-bus] <defunct>` of the bridge. It is meant: the
   notifications are sent in its name, so that GNOME does not take them for those of an app whose window the bridge
   shows. It uses no memory and goes with the bridge.
-- When the bridge ends, GNOME removes the notifications of applications that have a desktop entry, their own or the
-  bridge's. When only the application ends, or takes its icon away, they stay, and a click on one then only closes it.
+- When an application or the bridge ends, the notifications go that the application sent while it had a desktop entry, its
+  own or the bridge's. Those it sent before, or without ever having one, stay. When the application has ended, a click on
+  one that stays only closes it.
+- Notifications from before the bridge had to start its own X client again (it does so when an X error or `xkill` stopped
+  that client) are an exception: they stay when their application ends, until the bridge does. A click on one only closes
+  it, or GNOME brings up the application by its desktop entry, which starts it again if it has ended.
+- A click on a notification leaves the overview or the calendar open for an application that shows no window (it is in the
+  tray only), for one without a desktop entry, and when the message came within ten seconds after a desktop entry was
+  added or changed. If the application has hidden its window since the message came, the click starts its desktop entry
+  again.
 - The tray is a `-showwindows` feature: from a VNC viewer, the icons are in GNOME's top bar, not on the
   bridge's display.

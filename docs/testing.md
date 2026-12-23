@@ -301,7 +301,9 @@ The others:
   press does not arrive within 2 s is retried once (318 checks on Xvnc, 317 on Xwayland).
 - `run_tray_balloons.sh BRIDGE [xvnc|xvfb|xwayland]`: the balloon messages of X tray icons as GNOME notifications, with
   and without a shown window: each one stays, is shown under its own app's name and icon, a click on it brings that app
-  up, and the application's cancel closes the one it names (46 checks). It needs python3-xlib and python3-gi.
+  up, with the overview or the calendar open too, and the application's cancel closes the one it names. The clicks and
+  what stays when an application ends are compared with an X application on GNOME's own Xwayland (77 checks). It needs
+  python3-xlib and python3-gi.
 - `run_tray_icons.sh BRIDGE [xvnc|xvfb|xwayland]`: the tray icons of X applications: Xlib icons with each kind of
   `_XEMBED_INFO`, and GtkStatusIcons of GTK 3 and GTK 2: picture, transparency, clicks, the application's own menu,
   hiding and showing (35 checks; 42 where the AppIndicator extension is installed, with the icon and its menu in the top

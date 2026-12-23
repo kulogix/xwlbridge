@@ -782,6 +782,8 @@ pub fn stop() {
     // V36: the generated entries written for windows that were never shown
     // go with the bridge (a killed bridge's at its next start)
     reverse::withdraw_early_entries();
+    // (and so do the pictures of the tray's notifications)
+    tray::end();
     let engine = ENGINE.lock().unwrap_or_else(PoisonError::into_inner).take();
     drop(engine);
 }

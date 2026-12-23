@@ -160,6 +160,18 @@ impl DesktopIndex {
         })
     }
 
+    /// Whether GNOME Shell has had the time to read the applications directories
+    /// since they last changed: it waits 5 s after a change, then reads them
+    /// (`src/shell-app-cache.c`, see `reverse::early`).
+    #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // (the tray's notifications)
+    pub fn is_settled(&self) -> bool {
+        const READ: Duration = Duration::from_secs(10);
+        let read = |at: &SystemTime| at.elapsed().is_ok_and(|since| since >= READ);
+        self.watched
+            .iter()
+            .all(|(_, at)| at.as_ref().is_none_or(read))
+    }
+
     /// Whether the entry GNOME takes a window of `app_id` for is the one the
     /// bridge generated for it (an installed app's comes first).
     pub fn generated_for(&self, app_id: &str) -> bool {

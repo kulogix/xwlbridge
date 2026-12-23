@@ -17,11 +17,13 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::damage;
+use x11rb::protocol::res;
+use x11rb::protocol::shape::{self, SK, SO};
 use x11rb::protocol::xfixes::{self, SaveSetMapping, SaveSetMode, SaveSetTarget};
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
-    CreateWindowAux, EventMask, ImageFormat, PropMode, StackMode, WindowClass,
+    AtomEnum, ClientMessageEvent, ClipOrdering, ColormapAlloc, ConfigureWindowAux,
+    ConnectionExt as _, CreateWindowAux, EventMask, ImageFormat, PropMode, StackMode, WindowClass,
 };
 use x11rb::protocol::{Event as XEvent, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -33,7 +35,7 @@ use super::dock::{self, CONTAINER, Icon, PARK};
 use super::pixels::Image;
 use super::{ICON_SIZE, Look, MAX_ICON_UPDATES, selection_name};
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, MOTION_NOTIFY};
-use crate::xvfb::{self, AnyError, Auth};
+use crate::xvfb::{self, AnyError, Auth, attrib};
 
 /// The property of the tray's own window that says whose it is (the tests find the tray that runs).
 const PID_ATOM: &str = "_XWLBridge_TRAY_PID";
@@ -47,6 +49,11 @@ const POLL: Duration = Duration::from_secs(1);
 /// The longest the tray sleeps with nothing on its X connection (the bus thread's commands and the stop
 /// flag do not wake it).
 const IDLE: Duration = Duration::from_millis(100);
+
+/// How long a clicked icon stays where the click was, below everything else, before it goes back to [`PARK`]:
+/// an app that hears of the click asks where its icon is, and opens its menu there (GTK's
+/// `gtk_status_icon_position_menu`).
+const STAY: Duration = Duration::from_secs(2);
 
 /// The shortest time between two reads of one icon's pixels (see [`MAX_ICON_UPDATES`]).
 const READ_INTERVAL: Duration = Duration::from_millis(1000 / MAX_ICON_UPDATES as u64);
@@ -77,17 +84,22 @@ pub enum Event {
     /// The icon is gone.
     Undocked { container: u32 },
     /// A balloon message (`SYSTEM_TRAY_BEGIN_MESSAGE`), whole. The icon may cancel it by its `id`.
-    /// `classes` says whose it is ([`Manager::classes`]).
+    /// `classes` says whose it is ([`Manager::classes`]); the first `shown` of them are of windows that the
+    /// desktop shows.
     Notify {
         container: u32,
+        client: u32,
         id: u32,
         classes: Vec<(String, String)>,
+        shown: usize,
         title: String,
         text: String,
         timeout: i32,
     },
     /// The icon takes its balloon message `id` back (`SYSTEM_TRAY_CANCEL_MESSAGE`).
     Cancel { container: u32, id: u32 },
+    /// An X client that sent balloon messages has ended.
+    Ended { client: u32 },
 }
 
 /// Starts the tray on `display` (the agent's X server), for `screen`, its icons on the session bus at
@@ -252,6 +264,10 @@ struct Manager {
     atoms: Atoms,
     icons: HashMap<u32, Icon>,
     balloons: Balloons,
+    /// The clients that sent balloons, each with its process, until they end ([`Manager::look_for_ended`]).
+    senders: HashMap<u32, Option<u32>>,
+    /// The container the last click has moved, where it belongs, and when it goes back there ([`STAY`]).
+    parking: Option<(u32, i16, i16, Instant)>,
     events: Option<Sender<Event>>,
     /// What the desktop has been told of each icon's look, by container.
     told: HashMap<u32, Look>,
@@ -341,6 +357,8 @@ impl Manager {
             atoms,
             icons: HashMap::new(),
             balloons: Balloons::new(),
+            senders: HashMap::new(),
+            parking: None,
             events: None,
             told: HashMap::new(),
             last_poll: Instant::now(),
@@ -480,9 +498,15 @@ impl Manager {
     fn run(manager: Rc<RefCell<Manager>>, commands: &Receiver<Command>, stop: &AtomicBool) {
         while !stop.load(Ordering::SeqCst) {
             let fd = manager.borrow().conn.stream().as_raw_fd();
-            if let Err(e) = manager.borrow_mut().pump(commands) {
+            let pumped = manager.borrow_mut().pump(commands);
+            if let Err(e) = pumped {
                 // the X connection is gone (the engine restarted): a new one takes the selection back
                 crate::log!("-showwindows: tray: lost the X connection ({e})");
+                // (and with the X server its clients)
+                let mut m = manager.borrow_mut();
+                for (client, _) in std::mem::take(&mut m.senders) {
+                    m.send(Event::Ended { client });
+                }
                 break;
             }
             let sleep = manager.borrow().sleep(Instant::now());
@@ -527,6 +551,7 @@ impl Manager {
                 }
             }
             self.flush_pending();
+            self.park(Instant::now())?;
             if self.last_poll.elapsed() >= POLL {
                 self.last_poll = Instant::now();
                 if let Err(e) = self.poll() {
@@ -644,10 +669,19 @@ impl Manager {
             .map(|l| l.title.clone())
             .unwrap_or_default();
         if let Some(container) = container {
+            let client = self.client(icon);
+            let process = attrib::client_pid(&self.conn, client);
+            let before = self.senders.insert(client, process);
+            if before.is_some_and(|before| before != process) {
+                self.send(Event::Ended { client }); // (the one that had this number)
+            }
+            let (classes, shown) = self.classes(icon);
             self.send(Event::Notify {
                 container,
+                client,
                 id: header.id,
-                classes: self.classes(icon),
+                classes,
+                shown,
                 title,
                 text,
                 timeout: header.timeout,
@@ -769,6 +803,7 @@ impl Manager {
             return;
         };
         self.balloons.forget(w);
+        self.parking.take_if(|(c, ..)| *c == icon.container);
         self.read.remove(&w);
         self.pending.retain(|p| *p != w);
         // the icon's client may have destroyed it, and its Damage with it
@@ -795,6 +830,29 @@ impl Manager {
         self.send(Event::Undocked {
             container: icon.container,
         });
+        if let Err(e) = self.look_for_ended() {
+            crate::vlog!("-showwindows: tray: {e}");
+        }
+    }
+
+    /// Tells the desktop which of the clients that sent balloons have ended. The X server gives the number of one
+    /// that has to the next that connects, so one with another process is another one.
+    fn look_for_ended(&mut self) -> Result<(), AnyError> {
+        if self.senders.is_empty() {
+            return Ok(());
+        }
+        let clients = res::query_clients(&self.conn)?.reply()?.clients;
+        let mut senders = std::mem::take(&mut self.senders);
+        senders.retain(|client, process| {
+            let runs = clients.iter().any(|c| c.resource_base == *client)
+                && attrib::client_pid(&self.conn, *client) == *process;
+            if !runs {
+                self.send(Event::Ended { client: *client });
+            }
+            runs
+        });
+        self.senders = senders;
+        Ok(())
     }
 
     /// The icon `w` was mapped or unmapped, by the tray for the app or by the app itself.
@@ -879,8 +937,8 @@ impl Manager {
         }
     }
 
-    /// The windows of the icon `w`'s client that the desktop shows, the topmost first.
-    fn shown(&self, w: u32) -> Vec<u32> {
+    /// The windows of the X client `client` that the desktop shows, the topmost first.
+    fn shown(&self, client: u32) -> Vec<u32> {
         let list = self.atoms.net_client_list_stacking;
         let reply = self
             .conn
@@ -888,9 +946,7 @@ impl Manager {
             .ok()
             .and_then(|c| c.reply().ok());
         let windows = reply.iter().filter_map(|r| r.value32()).flatten();
-        let mut shown: Vec<u32> = windows
-            .filter(|x| self.client(*x) == self.client(w))
-            .collect();
+        let mut shown: Vec<u32> = windows.filter(|x| self.client(*x) == client).collect();
         shown.reverse();
         shown
     }
@@ -902,9 +958,11 @@ impl Manager {
 
     /// The `WM_CLASS`es (instance, class) that say which app the icon `w` is of: those of the windows of its
     /// client that the desktop shows, of its other top-level windows (the main window of an app that is in
-    /// the tray only), and the icon's own, which can be a name that its toolkit gives every icon.
-    fn classes(&self, w: u32) -> Vec<(String, String)> {
-        let mut windows = self.shown(w);
+    /// the tray only), and the icon's own, which can be a name that its toolkit gives every icon. And how many
+    /// of them are of shown windows.
+    fn classes(&self, w: u32) -> (Vec<(String, String)>, usize) {
+        let mut windows = self.shown(self.client(w));
+        let mut shown = windows.len();
         let tree = self.conn.query_tree(self.root).ok();
         if let Some(tree) = tree.and_then(|c| c.reply().ok()) {
             let of_client = |x: &u32| self.client(*x) == self.client(w);
@@ -921,11 +979,18 @@ impl Manager {
                     .ok()
             })
             .collect();
-        asked
+        let mut classes: Vec<(String, String)> = asked
             .into_iter()
-            .filter_map(|c| Some(wm_class(&c.reply().ok()?.value)))
-            .filter(|(instance, class)| !(instance.is_empty() && class.is_empty()))
-            .collect()
+            .map(|c| {
+                c.reply()
+                    .map_or_else(|_| Default::default(), |r| wm_class(&r.value))
+            })
+            .collect();
+        let named =
+            |(instance, class): &(String, String)| !(instance.is_empty() && class.is_empty());
+        shown = classes.iter().take(shown).filter(|c| named(c)).count();
+        classes.retain(named);
+        (classes, shown)
     }
 
     /// The icon's pixels, unless they are still those the desktop has.
@@ -965,7 +1030,8 @@ impl Manager {
             let look = self.look(w);
             self.change(w, look);
         }
-        Ok(())
+        // (one can end after its icon)
+        self.look_for_ended()
     }
 
     /// The icon `w` drew (its DAMAGE object `damage` is not empty any more): read now, or when it is due.
@@ -1028,19 +1094,21 @@ impl Manager {
     /// The container goes to that position (the middle of the icon under the pointer when the call had no
     /// position: the session's pointer, or the top right corner; the screen's top left corner under the top
     /// bar, where no window goes), the container is raised over the agent's window for the length of the
-    /// click and lowered again: the icon's menu, if the click opens it, is an override-redirect window the
-    /// reverse path shows on the desktop where the app put it (see [`clicks`]).
+    /// click, lowered again and later put back ([`STAY`]): the icon's menu, if the click opens it, is an
+    /// override-redirect window the reverse path shows on the desktop where the app put it (see [`clicks`]).
     fn command(&mut self, command: Command) -> Result<(), AnyError> {
+        if let Command::Open { client, .. } = command
+            && let Some(&window) = self.shown(client).first()
+        {
+            return self.activate(window);
+        }
         let container = command.container();
         let Some(icon) = self.icons.values().find(|i| i.container == container) else {
             return Ok(());
         };
         let (w, size) = (icon.window, icon.size);
-        if let Command::Open { .. } = command
-            && let Some(&window) = self.shown(w).first()
-        {
-            return self.activate(window);
-        }
+        // (the one before is back in its place before this one leaves it)
+        self.park(Instant::now() + STAY)?;
         let target = clicks::target(size);
         // the click's root point for a container at `(ox, oy)`: the icon's click point inside it
         let inside = |ox: i32, oy: i32| {
@@ -1049,6 +1117,7 @@ impl Manager {
                 (oy + i32::from(target.1)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             )
         };
+        let parked = clicks::Restore::Window(container, PARK.0, PARK.1);
         #[allow(clippy::type_complexity)]
         let (steps, at, restore): (Vec<Step>, (i32, i32), Option<clicks::Restore>) = match command {
             Command::Click {
@@ -1060,11 +1129,7 @@ impl Manager {
                 // the click's X point is the desktop's point: the container moves under it
                 clicks::Origin::Container(ox, oy) => {
                     let (px, py) = inside(ox, oy);
-                    (
-                        clicks::click(px, py, button),
-                        (ox, oy),
-                        Some(clicks::Restore::Window(container, PARK.0, PARK.1)),
-                    )
+                    (clicks::click(px, py, button), (ox, oy), Some(parked))
                 }
                 // under the top bar: the icon stays parked, the click goes to the point itself
                 clicks::Origin::Asked(x, y) => (
@@ -1085,7 +1150,7 @@ impl Manager {
                     (
                         clicks::scroll(px, py, steps, horizontal),
                         (ox, oy),
-                        Some(clicks::Restore::Window(container, PARK.0, PARK.1)),
+                        Some(parked),
                     )
                 }
                 clicks::Origin::Asked(x, y) => (
@@ -1102,14 +1167,14 @@ impl Manager {
                 };
                 let at = self.pointer();
                 let (px, py) = inside(at.0, at.1);
-                (clicks::click(px, py, button), at, None)
+                (clicks::click(px, py, button), at, Some(parked))
             }
             Command::Scroll {
                 steps, horizontal, ..
             } => {
                 let at = self.pointer();
                 let (px, py) = inside(at.0, at.1);
-                (clicks::scroll(px, py, steps, horizontal), at, None)
+                (clicks::scroll(px, py, steps, horizontal), at, Some(parked))
             }
         };
         let _ = w;
@@ -1119,6 +1184,8 @@ impl Manager {
             at,
             steps.len()
         );
+        // (it takes the pointer for the length of the click: the whole of it, none after that)
+        shape::mask(&self.conn, SO::SET, SK::INPUT, container, 0, 0, x11rb::NONE)?;
         self.conn.configure_window(
             container,
             &ConfigureWindowAux::new()
@@ -1150,14 +1217,14 @@ impl Manager {
         if let Some(restore) = restore {
             match restore {
                 clicks::Restore::Window(w, x, y) => {
-                    self.conn.configure_window(
-                        w,
-                        &ConfigureWindowAux::new()
-                            .x(i32::from(x))
-                            .y(i32::from(y))
-                            .stack_mode(StackMode::BELOW),
-                    )?;
+                    let below = ConfigureWindowAux::new().stack_mode(StackMode::BELOW);
+                    self.conn.configure_window(w, &below)?;
+                    // where no window is over it, the pointer would stay in the icon and its app show a
+                    // tooltip (GNOME Shell's tray keeps the pointer out of its icons, too: na-xembed.c)
+                    let (order, none) = (ClipOrdering::UNSORTED, &[]);
+                    shape::rectangles(&self.conn, SO::SET, SK::INPUT, order, w, 0, 0, none)?;
                     self.conn.flush()?;
+                    self.parking = Some((w, x, y, Instant::now() + STAY));
                 }
                 clicks::Restore::Pointer(x, y, icon) => {
                     // the pointer cannot be put back where no window is: a 1x1 click-through window
@@ -1179,6 +1246,15 @@ impl Manager {
             self.conn.flush()?;
         }
         result
+    }
+
+    /// Puts the container of the last click back in its place, if that is due at `now`.
+    fn park(&mut self, now: Instant) -> Result<(), AnyError> {
+        if let Some((w, x, y, _)) = self.parking.take_if(|(.., due)| *due <= now) {
+            let place = ConfigureWindowAux::new().x(i32::from(x)).y(i32::from(y));
+            self.conn.configure_window(w, &place)?;
+        }
+        Ok(())
     }
 
     /// Asks the window manager (the reverse path) to activate `window`, as a pager does. It uses the desktop's
@@ -1329,6 +1405,11 @@ pub(super) mod tests {
 
     impl Tray {
         pub fn start(xvfb: &TestXvfb) -> Tray {
+            Tray::polls_after(xvfb, Duration::from_secs(3600))
+        }
+
+        /// A tray whose poll starts after `quiet`.
+        fn polls_after(xvfb: &TestXvfb, quiet: Duration) -> Tray {
             let display = xvfb.display.trim_start_matches(':').parse().unwrap();
             let stop = Arc::new(AtomicBool::new(false));
             let (tx, rx) = channel();
@@ -1337,7 +1418,7 @@ pub(super) mod tests {
             let thread = std::thread::spawn(move || {
                 let mut m = connect(display);
                 m.take_selection().unwrap();
-                m.last_poll = Instant::now() + Duration::from_secs(3600);
+                m.last_poll = Instant::now() + quiet;
                 tx.send(m.start_bus()).unwrap();
                 let m = Rc::new(RefCell::new(m));
                 Manager::run(m.clone(), &asked, &stopped);
@@ -1456,7 +1537,10 @@ pub(super) mod tests {
 
         /// [`TestIcon::new`], with the visual that the tray offers (`argb`) or the screen's.
         fn with_visual(xvfb: &TestXvfb, argb: bool) -> TestIcon {
-            let conn = xvfb.connect();
+            TestIcon::on(xvfb.connect(), argb)
+        }
+
+        fn on(conn: RustConnection, argb: bool) -> TestIcon {
             let screen = &conn.setup().roots[0];
             let aux = CreateWindowAux::new().background_pixel(screen.black_pixel);
             let (depth, visual, aux) = if argb {
@@ -1519,6 +1603,11 @@ pub(super) mod tests {
         fn parent(&self) -> u32 {
             let tree = self.conn.query_tree(self.window).unwrap();
             tree.reply().unwrap().parent
+        }
+
+        /// Its X client's resource base.
+        fn client(&self) -> u32 {
+            self.window & !self.conn.setup().resource_id_mask
         }
 
         fn atom(&self, name: &str) -> u32 {
@@ -1859,10 +1948,13 @@ pub(super) mod tests {
             loop {
                 let event = events.recv_timeout(PATIENCE).expect("the balloon");
                 if let Event::Notify {
-                    container, classes, ..
+                    container,
+                    classes,
+                    shown,
+                    ..
                 } = event
                 {
-                    return (container, classes);
+                    return (container, classes, shown);
                 }
             }
         };
@@ -1888,7 +1980,10 @@ pub(super) mod tests {
         };
         let ask = atom("_NET_ACTIVE_WINDOW");
         let click = |container| {
-            tray.commands.send(Command::Open { container }).unwrap();
+            let client = icon.client();
+            let open = Command::Open { container, client };
+            while other.poll_for_event().unwrap().is_some() {} // (of the click before)
+            tray.commands.send(open).unwrap();
             let since = Instant::now();
             loop {
                 assert!(since.elapsed() < PATIENCE, "nothing came of the click");
@@ -1904,13 +1999,262 @@ pub(super) mod tests {
             }
         };
         list(&[hidden, shown, foreign]);
-        let (container, classes) = balloon(3);
+        let (container, classes, of_shown) = balloon(3);
         assert_eq!(classes[..2], ["shown", "hidden"].map(name));
+        assert_eq!(of_shown, 2);
         assert_eq!(click(container), "the window");
         // (had the icon been clicked as well, this would find it: it has not left its place before)
         assert_eq!(click(container), "the window");
         list(&[foreign]);
         assert_eq!(click(container), "the icon");
+        // the icon is gone, and the window is still there
+        icon.conn.destroy_window(icon.window).unwrap();
+        icon.conn.sync().unwrap();
+        tray.undocked();
+        list(&[hidden, shown, foreign]);
+        assert_eq!(click(container), "the window");
+    }
+
+    /// Waits until the desktop is told that an X client that sent balloons has ended.
+    fn ended(tray: &Tray) -> u32 {
+        loop {
+            let event = tray.events.as_ref().unwrap().recv_timeout(PATIENCE);
+            if let Event::Ended { client } = event.expect("the end of an app") {
+                return client;
+            }
+        }
+    }
+
+    #[test]
+    fn the_end_of_an_app_that_sent_balloons_is_told() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let [quiet, one, two] = [(); 3].map(|()| TestIcon::dock(&xvfb));
+        for icon in [&one, &two] {
+            icon.begin(1, 4);
+            icon.text(TEXT, "text");
+            tray.balloon();
+        }
+        let clients = [one.client(), two.client()];
+        drop(quiet);
+        drop(one);
+        assert_eq!(ended(&tray), clients[0]);
+        // the X server ends, and with it all that are left
+        drop(xvfb);
+        assert_eq!(ended(&tray), clients[1]);
+    }
+
+    /// An app that runs on without its icon has not ended; when it does, no icon tells.
+    #[test]
+    fn the_end_of_an_app_without_an_icon_is_looked_for() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::polls_after(&xvfb, Duration::ZERO);
+        let icon = TestIcon::dock(&xvfb);
+        icon.begin(1, 4);
+        icon.text(TEXT, "text");
+        tray.balloon();
+        icon.conn.destroy_window(icon.window).unwrap();
+        icon.conn.flush().unwrap();
+        tray.undocked();
+        std::thread::sleep(POLL * 2);
+        let early: Vec<Event> = tray.events.as_ref().unwrap().try_iter().collect();
+        assert!(early.is_empty(), "the app still runs: {early:?}");
+        let client = icon.client();
+        drop(icon);
+        assert_eq!(ended(&tray), client);
+    }
+
+    /// The X server gives the number of an app that has ended to the next that connects, which can be before the
+    /// tray looks: that one's process is another.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_app_with_the_number_of_one_that_ended_is_not_that_one() {
+        use crate::xvfb::tray::notify::connect_apart;
+        use x11rb::rust_connection::DefaultStream;
+        use zbus::address::transport::UnixSocket;
+        for has_a_balloon in [false, true] {
+            let Some(xvfb) = TestXvfb::start() else {
+                return;
+            };
+            let tray = Tray::start(&xvfb);
+            let icon = TestIcon::dock(&xvfb);
+            icon.begin(1, 4);
+            icon.text(TEXT, "text");
+            tray.balloon();
+            icon.conn.destroy_window(icon.window).unwrap();
+            icon.conn.flush().unwrap();
+            tray.undocked();
+            // (once this one is there, the tray has looked who has ended)
+            let quiet = TestIcon::dock(&xvfb);
+            tray.told(false);
+            let number = icon.client();
+            drop(icon);
+            // (the X server hears of that end a little later: those that come too early keep their numbers)
+            let (since, mut early) = (Instant::now(), Vec::new());
+            let socket = format!("/tmp/.X11-unix/X{}", xvfb.display.trim_start_matches(':'));
+            let socket = UnixSocket::File(socket.into());
+            let (conn, _process) = loop {
+                let (stream, process) = connect_apart(&socket).unwrap();
+                let (stream, _) = DefaultStream::from_unix_stream(stream).unwrap();
+                let conn = RustConnection::connect_to_stream(stream, 0).unwrap();
+                if conn.setup().resource_id_base == number {
+                    break (conn, process);
+                }
+                early.push(conn);
+                assert!(since.elapsed() < PATIENCE, "{number:#x} is not free");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let new = TestIcon::on(conn, false);
+            new.request_dock();
+            if has_a_balloon {
+                new.begin(1, 4);
+                new.text(TEXT, "text");
+            } else {
+                drop(quiet); // (the tray looks when an icon goes)
+            }
+            assert_eq!(ended(&tray), number);
+            if has_a_balloon {
+                assert_eq!(tray.balloon().0, 1, "its own comes after that");
+            }
+        }
+    }
+
+    /// A click without a position goes to the desktop's pointer. The icon's container is below everything
+    /// else as soon as the click is made, and stays where it was made until the app has opened its menu there.
+    #[test]
+    fn a_clicked_icon_goes_back_to_its_place() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let (icon, other) = (TestIcon::dock(&xvfb), xvfb.connect());
+        let container = tray.told(false);
+        let root = other.setup().roots[0].root;
+        let above = other.generate_id().unwrap();
+        let io = WindowClass::INPUT_OUTPUT;
+        other
+            .create_window(
+                0,
+                above,
+                root,
+                0,
+                0,
+                9,
+                9,
+                0,
+                io,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new();
+        let aux = aux.event_mask(EventMask::SUBSTRUCTURE_NOTIFY);
+        other.change_window_attributes(root, &aux).unwrap();
+        other.sync().unwrap();
+        let commands: [fn(u32) -> Command; 3] = [
+            |container| Command::Click {
+                container,
+                button: 1,
+                x: None,
+                y: None,
+            },
+            |container| Command::Scroll {
+                container,
+                steps: 120,
+                horizontal: false,
+                x: None,
+                y: None,
+            },
+            |container| Command::Click {
+                container,
+                button: 1,
+                x: Some(100),
+                y: Some(50),
+            },
+        ];
+        for command in commands {
+            let command = command(container);
+            tray.commands.send(command).unwrap();
+            let since = Instant::now();
+            let mut places: Vec<((i16, i16), u32, Duration)> = Vec::new();
+            while places.last().is_none_or(|(at, ..)| *at != PARK) {
+                assert!(since.elapsed() < PATIENCE, "{command:?}: {places:?}");
+                match other.poll_for_event().unwrap() {
+                    Some(XEvent::ConfigureNotify(e)) if e.window == container => {
+                        places.push(((e.x, e.y), e.above_sibling, since.elapsed()));
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            let [raised, lowered, back] = places[..] else {
+                panic!("{command:?}: {places:?}");
+            };
+            assert_ne!(raised.1, x11rb::NONE, "{command:?}: over the others");
+            assert_eq!(
+                (lowered.0, lowered.1),
+                (raised.0, x11rb::NONE),
+                "{command:?}"
+            );
+            assert!(
+                back.2 - lowered.2 > Duration::from_secs(1),
+                "{command:?}: {places:?}"
+            );
+            assert_eq!(back.1, x11rb::NONE, "{command:?}");
+        }
+        drop(icon);
+    }
+
+    /// The pointer is out of a clicked icon at once, also with no window over the icon's place.
+    #[test]
+    fn a_clicked_icon_hears_the_pointer_leave_at_once() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::dock(&xvfb);
+        let container = tray.told(false);
+        let root = icon.conn.setup().roots[0].root;
+        for (window, mask) in [
+            (
+                icon.window,
+                EventMask::BUTTON_PRESS | EventMask::LEAVE_WINDOW,
+            ),
+            (root, EventMask::SUBSTRUCTURE_NOTIFY),
+        ] {
+            let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+            icon.conn.change_window_attributes(window, &aux).unwrap();
+        }
+        icon.conn.sync().unwrap();
+        for _ in 0..2 {
+            let click = Command::Click {
+                container,
+                button: 1,
+                x: Some(100),
+                y: Some(50),
+            };
+            tray.commands.send(click).unwrap();
+            let (since, mut heard) = (Instant::now(), Vec::new());
+            while heard.last() != Some(&"back in its place") {
+                assert!(since.elapsed() < PATIENCE, "{heard:?}");
+                match icon.conn.poll_for_event().unwrap() {
+                    Some(XEvent::ButtonPress(_)) => heard.push("pressed"),
+                    Some(XEvent::LeaveNotify(_)) => heard.push("left"),
+                    Some(XEvent::ConfigureNotify(e))
+                        if e.window == container && (e.x, e.y) == PARK =>
+                    {
+                        heard.push("back in its place");
+                    }
+                    Some(_) => {}
+                    None => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            assert_eq!(heard, ["pressed", "left", "back in its place"]);
+        }
     }
 
     #[test]

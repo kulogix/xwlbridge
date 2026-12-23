@@ -129,6 +129,12 @@ pub fn start(display: u32, auth: Auth, pointer: Option<u16>) -> Option<manager::
     }
 }
 
+/// The bridge ends: what the tray has left in files goes.
+pub fn end() {
+    #[cfg(feature = "gnome")]
+    notify::end();
+}
+
 /// The size every icon is given, in pixels (`_NET_SYSTEM_TRAY_ICON_SIZE`; GNOME's and KDE's trays use 22
 /// for a status icon too).
 pub const ICON_SIZE: u16 = 22;
