@@ -95,20 +95,20 @@ class Bar:
         return self.shell.eval('(() => { const i = ' + self.FIND % json.dumps(title) +
                                "; return i?.visible ? (i.icon?.content ? 'its picture' : 'no picture') : 'nothing'; })()")
 
+    def settled(self, actor):
+        """Where it is, once it has stayed there for half a second (the icons beside it come and go)."""
+        middle = '(a => { const [x, y] = a.get_transformed_position(), [w, h] = a.get_transformed_size(); ' \
+            'return [x + w / 2, y + h / 2]; })'
+        places = []
+        until(20, lambda: places.append(self.shell.eval(f'{actor}?.mapped ? {middle}({actor}) : null'))
+              or len(places) >= 10 and places[-1] and places[-10:] == places[-1:] * 10)
+        return places[-1]
+
     def choose(self, title, entry):
         """The user clicks the icon and then this entry of the menu that opens; the menu's entries."""
         find = self.FIND % json.dumps(title)
-        middle = '(a => { const [x, y] = a.get_transformed_position(), [w, h] = a.get_transformed_size(); ' \
-            'return [x + w / 2, y + h / 2]; })'
-
-        def settled(actor):
-            """Where it is, once it has stayed there for half a second (the icons beside it come and go)."""
-            places = []
-            until(20, lambda: places.append(self.shell.eval(f'{actor}?.mapped ? {middle}({actor}) : null'))
-                  or len(places) >= 10 and places[-1] and places[-10:] == places[-1:] * 10)
-            return places[-1]
         until(5, lambda: self.shell.eval(f'({find})?.menu.numMenuItems'))
-        place = settled(find)
+        place = self.settled(find)
         if not place:
             return 'no icon'
         self.shell.press(*place)
@@ -118,8 +118,15 @@ class Bar:
             return self.shell.eval(f'(() => {{ const i = {find}, [x, y] = global.get_pointer(); return `no menu: '
                                    '${i.menu.numMenuItems} entries, the pointer at ${x},${y}, hovers ${i.hover}`; })()')
         if entry in entries:
-            self.shell.press(*settled(f'{find}.menu._getMenuItems()[{entries.index(entry)}]'))
+            self.shell.press(*self.settled(f'{find}.menu._getMenuItems()[{entries.index(entry)}]'))
         return entries
+
+
+    def turn(self, title, way):
+        """The user turns the wheel a notch over the icon."""
+        if place := self.settled(self.FIND % json.dumps(title)):
+            self.shell.pointer(f'notify_absolute_motion(now, {place[0]}, {place[1]})')
+            self.shell.pointer(f'notify_discrete_scroll(now, Clutter.ScrollDirection.{way}, Clutter.ScrollSource.WHEEL)')
 
 
 class Icon(App):
@@ -265,6 +272,15 @@ def flags(desktop, bar):
     check('they end: no icon is left', until(5, lambda: not any(map(desktop.item, ('iconset', 'iconhalf')))), True)
 
 
+def wheel(bar):
+    """The wheel over an icon in the top bar: the X buttons of the same direction."""
+    icon = Icon('iconwheel', (1, 1))
+    for way, button in ('UP', 4), ('DOWN', 5), ('LEFT', 6), ('RIGHT', 7):
+        bar.turn(icon.name, way)
+        check(f'the wheel over it in the top bar, {way.lower()}: button {button}', until(5, icon.clicks), [button])
+    icon.d.close()
+
+
 def gtk(desktop, bar, shell, version):
     """A real GtkStatusIcon."""
     icon = Gtk(version)
@@ -310,6 +326,8 @@ def main():
     shell, desktop = Shell(), Desktop(sys.argv[1])
     bar = Bar(shell)
     flags(desktop, bar)
+    if bar.there:
+        wheel(bar)
     for version, library in (3, 'libgtk-3.so.0'), (2, 'libgtk-x11-2.0.so.0'):
         try:
             ctypes.CDLL(library)

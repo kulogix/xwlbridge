@@ -45,7 +45,7 @@ pub enum Command {
         x: Option<i32>,
         y: Option<i32>,
     },
-    /// `steps` notches of the wheel (positive: up or left) at `(x, y)`.
+    /// `steps` notches of the wheel (positive: down or right, see [`scroll`]) at `(x, y)`.
     Scroll {
         container: u32,
         steps: i32,
@@ -102,11 +102,12 @@ pub fn click(x: i16, y: i16, button: u8) -> Vec<Step> {
     steps
 }
 
-/// The wheel: one press and release per notch, in the direction of `org.kde.StatusNotifierItem`'s `Scroll`
-/// (a positive `delta` is up or left, which is X's button 4 or 6).
+/// The wheel: one press and release per notch. `delta` is that of `org.kde.StatusNotifierItem`'s `Scroll`, whose
+/// direction the protocol leaves open. GNOME's AppIndicator extension sends Clutter's, rounded down: 1 for a notch
+/// down or right, -1 for one up or left, and 0 for a part of one down or right.
 pub fn scroll(x: i16, y: i16, delta: i32, horizontal: bool) -> Vec<Step> {
     let notches = (delta.abs() / 120).clamp(1, 10);
-    let button = match (horizontal, delta > 0) {
+    let button = match (horizontal, delta < 0) {
         (false, true) => WHEEL_UP,
         (false, false) => WHEEL_DOWN,
         (true, true) => WHEEL_LEFT,
@@ -193,25 +194,22 @@ mod tests {
 
     #[test]
     fn the_wheel_turns_both_ways() {
-        // org.kde.StatusNotifierItem: up (which is a positive delta) is X's button 4
-        assert_eq!(
-            scroll(1, 1, 120, false),
-            vec![Move(1, 1), Press(4), Release(4)]
-        );
-        assert_eq!(
-            scroll(1, 1, -120, false),
-            vec![Move(1, 1), Press(5), Release(5)]
-        );
-        assert_eq!(
-            scroll(1, 1, 120, true),
-            vec![Move(1, 1), Press(6), Release(6)]
-        );
-        assert_eq!(
-            scroll(1, 1, -120, true),
-            vec![Move(1, 1), Press(7), Release(7)]
-        );
-        // a small delta still turns once, a huge one is capped
-        assert_eq!(scroll(1, 1, 1, false).len(), 3);
+        // (measured with GNOME's AppIndicator extension: up, down, left and right)
+        for (delta, horizontal, button) in [
+            (-1, false, WHEEL_UP),
+            (1, false, WHEEL_DOWN),
+            (0, false, WHEEL_DOWN),
+            (-1, true, WHEEL_LEFT),
+            (1, true, WHEEL_RIGHT),
+            (0, true, WHEEL_RIGHT),
+        ] {
+            assert_eq!(
+                scroll(1, 1, delta, horizontal),
+                vec![Move(1, 1), Press(button), Release(button)],
+                "{delta}, horizontal: {horizontal}"
+            );
+        }
+        // a huge delta is capped
         assert_eq!(scroll(1, 1, 120 * 60, false).len(), 1 + 20);
     }
 

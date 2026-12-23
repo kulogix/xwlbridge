@@ -9,7 +9,8 @@
 #   - a GtkStatusIcon of GTK 3 and GTK 2 is shown, is activated by a click, opens its own menu where the pointer is, and
 #     can be hidden and shown again.
 # What the desktop is told is read from the icons' StatusNotifierItems on the session bus. Where the AppIndicator extension
-# is installed (/usr/share/gnome-shell/extensions/*appindicator*), it also looks at what the top bar shows, and opens the
-# icon's menu there with a pointer. Run it as run_tray_balloons.sh (python3-gi with GTK 3's typelib for the GTK 3 icon).
+# is installed (/usr/share/gnome-shell/extensions/*appindicator*), it also looks at what the top bar shows, opens the
+# icon's menu there with a pointer, and turns the wheel over it. Run it as run_tray_balloons.sh (python3-gi with GTK 3's
+# typelib for the GTK 3 icon).
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 TRAY_APP=tray_icons exec bash "$(dirname "${BASH_SOURCE[0]}")/run_tray_balloons.sh" "$@"

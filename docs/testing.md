@@ -306,8 +306,8 @@ The others:
   python3-xlib and python3-gi.
 - `run_tray_icons.sh BRIDGE [xvnc|xvfb|xwayland]`: the tray icons of X applications: Xlib icons with each kind of
   `_XEMBED_INFO`, and GtkStatusIcons of GTK 3 and GTK 2: picture, transparency, clicks, the application's own menu,
-  hiding and showing (35 checks; 42 where the AppIndicator extension is installed, with the icon and its menu in the top
-  bar). It needs python3-xlib, python3-gi and GTK 3's typelib.
+  hiding and showing (35 checks; 47 where the AppIndicator extension is installed, with the icon, its menu and the wheel
+  in the top bar). It needs python3-xlib, python3-gi and GTK 3's typelib.
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while
