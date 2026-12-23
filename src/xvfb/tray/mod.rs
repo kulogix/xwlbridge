@@ -6,8 +6,8 @@
 //! dock it. [`start`] is that owner on the engine display and a StatusNotifierItem on the session bus at
 //! the same time (what KDE's xembedsniproxy does), so an X icon shows in GNOME's top bar:
 //!
-//! - **the manager** ([`manager`]) takes `_NET_SYSTEM_TRAY_S<screen>` if nobody else has it (the X
-//!   session's own tray then keeps it), answers `SYSTEM_TRAY_REQUEST_DOCK` and follows each icon;
+//! - **the manager** ([`manager`]) takes `_NET_SYSTEM_TRAY_S<screen>`, also from another tray that has it,
+//!   answers `SYSTEM_TRAY_REQUEST_DOCK` and follows each icon;
 //! - **docking** ([`dock`]): each icon is reparented into an override-redirect container of ours, which
 //!   stays out of the way (parked off screen, behind the agent's full-screen window, and marked so that the
 //!   reverse path never shows it on the desktop);
@@ -108,8 +108,8 @@ pub fn scale() -> u32 {
     SCALE.load(std::sync::atomic::Ordering::Relaxed).max(1)
 }
 
-/// Starts the tray for `-showwindows` on the engine display: `None` (and a log line) if another tray has the
-/// selection or the X server can't be reached.
+/// Starts the tray for `-showwindows` on the engine display: `None` (and a log line) if another tray took the
+/// selection in the same moment or the X server can't be reached.
 ///
 /// `devs` is the reverse direction's master device once `-showwindows` has it: the pointer the icons are
 /// clicked with (so that a click stays on the display, see [`clicks`]).

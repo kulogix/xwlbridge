@@ -386,7 +386,7 @@ impl Manager {
 
     // ------------------------------------------------------------------ selection
 
-    /// Takes the selection and announces the tray. `Err` if another tray has it.
+    /// Takes the selection, whoever has it, and announces the tray. `Err` if another tray took it in turn.
     fn take_selection(&mut self) -> Result<(), AnyError> {
         // an earlier tray may have gone with the display this one starts on (a restarted X server keeps
         // the numbers), so every atom is interned again: x11rb interns them without waiting for the reply,
@@ -2334,7 +2334,9 @@ pub(super) mod tests {
         // gets the click, the window below the point gets nothing, and the
         // pointer is off every window again
         // (the tray's connection base is process-wide: no other test's while
-        // this one runs, and a number no client of theirs has, see `pad`)
+        // this one runs, and a number no client of theirs has, see `pad`.
+        // So is its scale, which other tests change: the click is over the
+        // window below at each, 1 to 4)
         let _one = crate::xvfb::tray::TEST_BASE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2418,8 +2420,8 @@ pub(super) mod tests {
                 tray.command(Command::Click {
                     container,
                     button: 1,
-                    x: Some(120),
-                    y: Some(130),
+                    x: Some(60),
+                    y: Some(60),
                 })
                 .unwrap();
                 tray.conn.sync().unwrap();
@@ -2436,7 +2438,14 @@ pub(super) mod tests {
                 }
                 let on = if seat.is_some() { "seat" } else { "stock" };
                 assert_eq!(clicks, ["press", "release"], "{on}, click {round}");
-                if seat.is_some() {
+                // (an Xwayland before 24.1 gives the window below an EnterNotify
+                // when the icon goes: it finds the pointer off its screen only
+                // when the seat's own device had the last input, and the click
+                // is XTest's. `away::tests::recent` has more of that)
+                let release = c.setup().release_number;
+                if seat.is_some() && release < 12_401_000 {
+                    eprintln!("not looked at below: Xwayland {release} is older than 24.1");
+                } else if seat.is_some() {
                     assert_eq!(others, [""; 0], "the window below, click {round}");
                     let at = c.xinput_xi_query_pointer(root, master).unwrap();
                     assert_eq!(at.reply().unwrap().child, 0, "off every window again");

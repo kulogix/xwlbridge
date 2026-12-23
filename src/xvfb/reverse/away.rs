@@ -24,8 +24,9 @@
 //!   tells apart. The bridge's own raises go below the cover meanwhile. When
 //!   the pointer gets into a shown window all the same (one that raises
 //!   itself, a client's warp), the cover goes back on top at the pointer
-//!   (`cover_event`); the tray's click on an X status icon, whose window is
-//!   not a shown one, keeps it.
+//!   (`cover_event`). A click of the tray's on an X status icon moves it too:
+//!   the icon goes below every window after the click, so a shown window at
+//!   that place gets the pointer, and hears an EnterNotify and a LeaveNotify.
 //!
 //! The pointer is back with the next motion the bridge sends (`fake_motion`),
 //! so an app gets one EnterNotify, at the place the pointer comes in.
