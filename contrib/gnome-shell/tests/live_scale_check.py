@@ -6,13 +6,13 @@
 For the snapshot after each live scale change (snap.N-SCALE.json) and every toolkit kind, with R = the window on
 GNOME's own Xwayland, B = the same toolkit's window on the bridge (shown since the session started at START), F = a
 window of that kind opened on the bridge at this scale:
-  - B's X size is its client's: no X window is resized by the change (xlib, xterm, Qt 5 and Qt 6 keep theirs, as
+  - B's X size is its client's: no X window is resized by the change (xlib, or, xterm, Qt 5 and Qt 6 keep theirs, as
     when the bridge starts at this scale with the window up), and GTK 3, which follows XSETTINGS' scale, has the
     size a GTK window opened at this scale has (F's);
   - B's toolkit scale is R's (the same XSETTINGS and Xft.dpi);
   - B's buffer is its X size plus the frame the bridge draws (F's), and its logical size is the buffer / S;
   - B's logical size on the desktop is F's when they have the same X size, and so is its frame's (which leaves out the
-    shadow GTK 3 draws in a window with its own title bar); and R's for xlib (no frame on either
+    shadow GTK 3 draws in a window with its own title bar); and R's for xlib and or (no frame on either
     side, no toolkit that rescales); a window whose X size is not F's is printed as a "note" line, with R's
     sizes and those of a window opened at this scale on GNOME's Xwayland (RF): Qt 6 takes the new device pixel
     ratio in its old X size, so after 1 -> 2 it is shown at about half F's logical size (cramped) and after
@@ -20,7 +20,9 @@ window of that kind opened on the bridge at this scale:
   - the desktop picks the bridge's header at its right end (where the close button is), for the framed kinds;
   - B's surface was at the new S within one frame of R's (timeline.N-SCALE.json: frames the shell painted after
     its monitors changed);
-  - the desktop's pointer on B's content is in B's X window, at the X point it maps to;
+  - the desktop's pointer on B's content is in B's X window, at the X point it maps to; a note for the
+    override-redirect window (or), whose place the bridge does not keep: the desktop moves it at the change, as any
+    toplevel, while its X window stays where its client put it, as on R;
   - every position B's X window took for the change (xwatch.B.jsonl) is one the desktop gave the window in the new
     layout, at the new S (the timeline's frame rectangles: each position-changed and each painted frame; mutter may
     move a window twice before it paints, to its place in the new layout and then by its constraints, or put it
@@ -46,10 +48,10 @@ import re
 import sys
 
 out, start, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
-KINDS = os.environ.get('KINDS', 'xlib xterm gtk3 gtk3csd qt6 qt5').split()
+KINDS = os.environ.get('KINDS', 'xlib or xterm gtk3 gtk3csd qt6 qt5').split()
 # no window manager's frame on either side and no toolkit that rescales: the surfaces are the same size (GTK's are
 # not: on GNOME's Xwayland mutter resizes a GTK window and GTK then scales it once more)
-UNFRAMED = ('xlib',)
+UNFRAMED = ('xlib', 'or')
 # toolkits that follow XSETTINGS' Gdk/WindowScalingFactor live: they resize themselves
 RESCALING = ('gtk3', 'gtk3csd')
 fails = 0
@@ -235,7 +237,10 @@ for n, s in enumerate(steps, 1):
                   f'at {sr and sr["dst"]} (X {gr[2:]}), one opened there at this scale at {srf and srf["dst"]} '
                   f'(X {grf and grf[2:]})')
         if k in UNFRAMED and sr and sr['dst']:
-            check(f'{tag}: B\'s logical size on the desktop is R\'s', sb['dst'], sr['dst'])
+            # (mutter leaves an override-redirect window's surface at the old scale until its client draws: R's size
+            # is its frame's)
+            size = sr['frame'][2:] if k == 'or' else sr['dst']
+            check(f'{tag}: B\'s logical size on the desktop is R\'s', sb['dst'], size)
         if timeline:
             pr, pb = first_at_scale(timeline, r, S), first_at_scale(timeline, b, S)
             fr = final_paint(timeline, r, (sr['buf'], sr['dst'])) if sr and sr['buf'] else None
@@ -287,6 +292,10 @@ for n, s in enumerate(steps, 1):
         # the X pointer: B's X origin + (desktop point - content origin) x S, within a pixel of S
         want = [gb[0] + (p['desk'][0] - p['content'][0]) * S, gb[1] + (p['desk'][1] - p['content'][1]) * S]
         at = p['at']
+        if k == 'or':
+            print(f'note {tag}: not checked: the X pointer is at {at} in {p.get("under")}, B\'s point is {want}; the '
+                  f'frame of B {sb["frame"]}, of R {sr and sr["frame"]}, X windows at {gb[:2]} and {gr[:2]}')
+            continue
         check(f'{tag}: the desktop pointer on B is in B\'s X window', p.get('under'), b)
         check(f'{tag}: ... at the X point the desktop point maps to (X = origin + local x S)',
               all(v is not None and abs(v - w) <= S for v, w in zip(at, want)), True)

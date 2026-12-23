@@ -5,17 +5,18 @@
 # paints (its buffer: the texture's size; its logical size on the desktop: the shaped texture's size, i.e. the
 # viewport destination or buffer / scale) and moves a virtual pointer. The bridge given as $1 runs -showwindows on
 # the engine given as $2 (xvnc by default). The same toolkits are opened on GNOME's Xwayland (R, with GNOME's
-# gsd-xsettings) and on the bridge's display (B): a plain undecorated X window (xlib), xterm, GTK 3, Qt 6 and Qt 5
+# gsd-xsettings) and on the bridge's display (B): a plain undecorated X window (xlib), an override-redirect one that
+# is its client's only window (or), xterm, GTK 3, Qt 6 and Qt 5
 # (scale_probe.py logs each one's X size and its toolkit's own scale). Then the desktop scale changes live, through
 # STEPS (default "2 1 1.25 1"), and after each change (live_scale_check.py; F is a window of the same kind opened
 # on the bridge at the new scale):
-#   - no B window is resized by the change: xlib, xterm, Qt 5 and Qt 6 keep their X size (as when the bridge starts
+#   - no B window is resized by the change: xlib, or, xterm, Qt 5 and Qt 6 keep their X size (as when the bridge starts
 #     at that scale with the window up; Qt 6 takes the new device pixel ratio in its old X size, so it is shown at
 #     half F's logical size after 1 -> 2), and GTK 3, which follows XSETTINGS' scale, resizes itself to F's X size;
 #     every B window has R's toolkit scale;
 #   - its buffer is its X size plus the frame of F, and its logical size on the desktop is the buffer / S
 #     (pixel-exact at the new S): F's when the X sizes are the same, as is its frame's (of GTK 3 with its own title bar
-#     the window without the shadow it draws), and R's for xlib; R's other X and logical sizes
+#     the window without the shadow it draws), and R's for xlib and or; R's other X and logical sizes
 #     are printed, not checked (mutter 50.1 resizes the X windows it frames, docs/hidpi.md);
 #   - it reached the new S within one frame of R's surfaces (the frames the shell painted after its monitors
 #     changed);
@@ -50,7 +51,7 @@ if gdbus call --session --dest org.freedesktop.DBus --object-path /org/freedeskt
 fi
 export HOME=$(mktemp -d) XDG_RUNTIME_DIR=$(mktemp -d); chmod 700 "$XDG_RUNTIME_DIR"
 OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; unset WAYLAND_DISPLAY DISPLAY
-START=${START:-1}; STEPS=${STEPS:-2 1 1.25 1}; KINDS=${KINDS:-xlib xterm gtk3 gtk3csd qt6 qt5}; export KINDS
+START=${START:-1}; STEPS=${STEPS:-2 1 1.25 1}; KINDS=${KINDS:-xlib or xterm gtk3 gtk3csd qt6 qt5}; export KINDS
 PIDS=""; trap 'touch "$OUT"/stop.* "$OUT/stop.xwatch" 2>/dev/null; sleep 0.5; kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
 EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
@@ -224,6 +225,7 @@ open_() {
     xterm) env -u WAYLAND_DISPLAY -u XAUTHORITY $d xterm -T "$title" -geometry 40x10 -e sh -c "while [ ! -e '$stop' ]; do sleep 0.1; done" \
              >"$OUT/$title.out" 2>&1 & ;;
     xlib) env -u WAYLAND_DISPLAY -u XAUTHORITY $d python3 "$HERE/scale_probe.py" xlib "$title" 400 300 "$log" "$stop" >"$OUT/$title.out" 2>&1 & ;;
+    or) env -u WAYLAND_DISPLAY -u XAUTHORITY $d python3 "$HERE/scale_probe.py" or "$title" 200 100 "$log" "$stop" >"$OUT/$title.out" 2>&1 & ;;
     gtk3|gtk3csd) env -u WAYLAND_DISPLAY -u XAUTHORITY $d GDK_BACKEND=x11 python3 "$HERE/scale_probe.py" $kind "$title" 300 200 "$log" "$stop" \
             >"$OUT/$title.out" 2>&1 & ;;
     qt6|qt5) env -u WAYLAND_DISPLAY -u XAUTHORITY $d QT_QPA_PLATFORM=xcb python3 "$HERE/scale_probe.py" $kind "$title" 300 200 "$log" "$stop" \

@@ -502,18 +502,22 @@ impl State {
         let g = self.x.get_geometry(w).ok()?.reply().ok()?;
         let outer = |v: u16| v.saturating_add(2 * g.border_width).max(1);
         let size = (outer(g.width), outer(g.height));
-        // what the desktop's reports made of it (`apply_x`)
-        let synced = self
-            .sync
-            .as_ref()
-            .filter(|_| self.synced_toplevel(w))
-            .and_then(|sync| sync.geo.x_rect(w))
-            .map(|r| (r.w, r.h));
         Some(ServerGeometry {
             pos: (i32::from(g.x), i32::from(g.y)),
             size,
-            clients: size != s.x_size() && synced != Some((i32::from(size.0), i32::from(size.1))),
+            clients: size != s.x_size() && self.desktop_size(w) != Some(size),
         })
+    }
+
+    /// The X size the desktop's reports gave shown window `w` last (`apply_x`),
+    /// where its geometry is synced.
+    pub(super) fn desktop_size(&self, w: Window) -> Option<(u16, u16)> {
+        let r = self
+            .sync
+            .as_ref()
+            .filter(|_| self.synced_toplevel(w))
+            .and_then(|sync| sync.geo.x_rect(w))?;
+        Some((u16::try_from(r.w).ok()?, u16::try_from(r.h).ok()?))
     }
 
     /// Shown toplevel `w`, whose client draws its own shadow, has the frame
@@ -543,14 +547,8 @@ impl State {
                 placed = true;
             }
         }
-        // the toplevel's size limits are its frame's
-        if let Some(super::Shown {
-            role: Role::Toplevel(t),
-            ..
-        }) = self.windows.get(&w)
-        {
-            self.apply_size_hints(w, t, new);
-        }
+        // (the toplevel's size limits are its frame's: made with the commit
+        // that has it, `limits`)
         let Some(s) = self.windows.get(&w) else {
             return;
         };

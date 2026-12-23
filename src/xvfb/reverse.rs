@@ -98,6 +98,7 @@ use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use commithold::CommitHold;
+use limits::Limits;
 
 use super::activation::{self, Do, Facts, Kbd, Request as ActRequest};
 use super::decor;
@@ -158,6 +159,8 @@ mod keyboard;
 pub(super) mod keymap;
 // the desktop's keyboard state for clients that asked for it too early,
 mod latekbd;
+// a shown toplevel's size limits, and the commit they go with,
+mod limits;
 // a shown surface across a live change of S,
 mod livescale;
 mod ping;
@@ -3136,6 +3139,9 @@ struct Shown {
     /// The bounded wait for the client to draw after a size/state configure
     /// (and, for a new window, for its first damage since the map).
     commit_hold: CommitHold,
+    /// A toplevel's size limits: its client's or its size, and those the
+    /// desktop has (`limits`).
+    limits: Limits,
     /// P2: mutter's check-alive state for this toplevel (`ping`).
     ping: ping::Ping,
     /// `_NET_WM_SYNC_REQUEST_COUNTER` of this window and its frame messages
@@ -6975,7 +6981,14 @@ impl State {
             self.commit_blank(p, Some(w), 0);
         }
         // WM_NORMAL_HINTS' min/max size, as a window manager honours them
-        self.apply_size_hints(w, &toplevel, frame);
+        let mut limits = Limits::new(self.client_limits(w));
+        let shows = limits::Shows {
+            size: (width, height),
+            border,
+            frame,
+            scale: self.scale(),
+        };
+        limits.send(&toplevel, &shows, (self.commit_clock)());
         // a modal dialog (_NET_WM_STATE_MODAL, or Motif's modal input mode)
         // with a parent: GNOME attaches it to the parent, as it does on X -
         // but not one P1 chose (P1.md F7: GNOME then centres it on that
@@ -7387,6 +7400,7 @@ impl State {
                 }
                 h
             },
+            limits,
             ping: ping::Ping::default(),
             frame_sync: framesync::FrameSync::default(),
             deferred_resize: None,
@@ -8280,6 +8294,7 @@ impl State {
                     }
                     h
                 },
+                limits: Limits::default(),
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,
@@ -8350,9 +8365,16 @@ impl State {
         if let Some(v) = viewport.as_ref() {
             v.set_destination(lw, lh);
         }
-        // mutter neither resizes nor tiles it: its size is the X window's
-        toplevel.set_min_size(lw, lh);
-        toplevel.set_max_size(lw, lh);
+        // mutter neither resizes nor tiles it: its size is the X window's, at
+        // every commit (`limits`)
+        let mut limits = Limits::of_its_size();
+        let shows = limits::Shows {
+            size: (width, height),
+            border,
+            frame,
+            scale: self.scale(),
+        };
+        limits.send(&toplevel, &shows, (self.commit_clock)());
         let tag_show = self.tag(&toplevel, w);
         let title = self.title(w);
         send_title(&toplevel, &title);
@@ -8532,6 +8554,7 @@ impl State {
                     }
                     h
                 },
+                limits,
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,
@@ -9029,11 +9052,14 @@ impl State {
                     .and_then(|sync| sync.geo.desk(e.window).map(|d| sync.geo.space().to_x(d)));
                 let mut restacked = false;
                 let hold_now = (self.commit_clock)();
-                let scale = self.scale();
                 let popup_old = self.windows.get(&e.window).and_then(|s| match s.role {
                     Role::Popup { parent, .. } => Some((parent, s.at, (s.width, s.height))),
                     _ => None,
                 });
+                // a size that neither a configure nor a report of the
+                // desktop's gave it is the client's own
+                let own_size = self.windows.get(&e.window).map(Shown::x_size) != Some((w, h))
+                    && self.desktop_size(e.window) != Some((w, h));
                 if let Some(s) = self.windows.get_mut(&e.window) {
                     // X's answer to a resize the compositor asked for: the
                     // commit below may ack that configure (configack.rs)
@@ -9089,13 +9115,8 @@ impl State {
                         // before it, so its hold starts here.
                         let first = s.frames == 0;
                         s.commit_hold.x_configured((w, h), hold_now, first);
-                        if s.or_toplevel
-                            && let Role::Toplevel(t) = &s.role
-                        {
-                            // its own size is now the one mutter must keep
-                            let (lw, lh) = logical_x(i32::from(w), i32::from(h), scale);
-                            t.set_min_size(lw.max(1), lh.max(1));
-                            t.set_max_size(lw.max(1), lh.max(1));
+                        if own_size {
+                            s.limits.resized((w, h), s.border, hold_now);
                         }
                         // before the commit of the new size (a popup's, or
                         // its parent's) that mutter would check
@@ -9324,6 +9345,7 @@ impl State {
             self.sync_send(w);
         }
         self.framesync_tick();
+        self.limits_tick();
         for (w, i) in std::mem::take(&mut self.released) {
             if i < 2 {
                 if let Some(b) = self.windows.get_mut(&w).and_then(|s| s.buffers.as_mut()) {
@@ -11611,43 +11633,14 @@ impl State {
         manage::modal_hints(&v, false)
     }
 
-    /// WM_NORMAL_HINTS' minimum and maximum size on the shown toplevel.
-    fn apply_size_hints(&self, w: Window, t: &xdg_toplevel::XdgToplevel, f: decor::FrameGeom) {
+    /// The size limits `w`'s client sets now (`WM_NORMAL_HINTS`).
+    fn client_limits(&self, w: Window) -> limits::Hints {
         let v = self.normal_hints(w);
         let ((minw, minh), (maxw, maxh)) = size_limits(&v);
-        // the toplevel's size limits are window-geometry sizes (xdg-shell:
-        // "in window geometry coordinates"): the X client's hint plus the
-        // header, the visible frame's only part beyond the content; the
-        // invisible margins are outside the geometry and are not added
-        // (they were, from when the geometry was the surface box: a
-        // fixed-size window's limits were the margins too large).
-        // FrameGeom is logical, so convert it to X once, add it there, then
-        // convert the sum to the compositor's logical pixels once (Space).
-        let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
-        let round = |v: i32| {
-            if v > 0 {
-                ((v + scale / 2) / scale).max(1)
-            } else {
-                0
-            }
-        };
-        let add = |v: i32, d: i32| {
-            if v > 0 {
-                round(v.saturating_add(d).min(i32::from(MAX_SIDE)))
-            } else {
-                0
-            }
-        };
-        // (a client's own shadow is in its hints and not in its geometry; a
-        // limit it leaves nothing of is 1, not 0, which is no limit)
-        let [l, r, t_, b] = f.csd;
-        let add = |v: i32, d: i32| if v > 0 { add((v + d).max(1), 0) } else { 0 };
-        let (dminw, dminh) = (-(l + r) * scale, (f.header.max(0) - t_ - b) * scale);
-        t.set_min_size(add(minw, dminw), add(minh, dminh));
-        t.set_max_size(add(maxw, dminw), add(maxh, dminh));
         if (minw, minh, maxw, maxh) != (0, 0, 0, 0) {
             crate::vlog!("-showwindows: {w:#x} size limits {minw}x{minh} .. {maxw}x{maxh}");
         }
+        limits::Hints::of(&v)
     }
 
     /// Writes shown toplevel `w`'s `_NET_WM_STATE` from the window
@@ -13814,6 +13807,18 @@ impl State {
         }
     }
 
+    /// Size limits that waited long enough for the size they leave out
+    /// (`limits`) go to the desktop with a commit of their own, which the pass
+    /// over the dirty windows makes as soon as the window may commit.
+    fn limits_tick(&mut self) {
+        let now = (self.commit_clock)();
+        for s in self.windows.values_mut() {
+            if s.limits.time_out(now) {
+                s.dirty = true;
+            }
+        }
+    }
+
     /// How long the main loop may sleep before a commit hold's bound passes:
     /// a client that never draws still gets its frame (at most 100 ms after
     /// a configure, or 250 ms for a new window's first frame), and before a
@@ -13875,6 +13880,8 @@ impl State {
                 .chain(f.frame_deadline().map(until))
                 .chain(f.odd_log_due().map(until))
         });
+        // (`limits_tick` ends these whatever else the window waits for)
+        let limits = self.windows.values().filter_map(|s| s.limits.left(now));
         // the frame-message timers of the windows the bridge does not show
         let unshown = self.unshown_deadline().map(until);
         // the invisible first commits not on screen yet, and the windows
@@ -13891,6 +13898,7 @@ impl State {
             .map(until);
         let us = holds
             .chain(frame_sync)
+            .chain(limits)
             .chain(unshown)
             .chain(untried)
             .min()?
@@ -14136,15 +14144,11 @@ impl State {
         for w in shown {
             // a client's own shadow is X pixels, as its window is (`csd`)
             self.csd_rescaled(w, old);
-            // the size limits are logical too (the X hints / S), and go with
-            // the commit below, as for a window shown at this S
-            let toplevel = self.windows.get(&w).and_then(|s| match &s.role {
-                Role::Toplevel(t) => Some((t.clone(), s.frame)),
-                _ => None,
-            });
-            if let Some((t, frame)) = toplevel {
-                self.apply_size_hints(w, &t, frame);
-            }
+            // the size limits are logical too (the X hints / S): the commit
+            // below has them at this S, as that of a window shown at it does.
+            // They are those the bridge knows, which go with the X size it
+            // commits (`limits`): read again here, they could be the ones a
+            // quick client has written for its size at the new S
             if let Some(s) = self.windows.get_mut(&w) {
                 s.dirty = true;
             }
@@ -16362,6 +16366,7 @@ impl State {
                 scales,
                 ack: configack::ConfigureAck::default(),
                 commit_hold: CommitHold::default(),
+                limits: Limits::default(),
                 ping: ping::Ping::default(),
                 frame_sync: framesync::FrameSync::default(),
                 deferred_resize: None,

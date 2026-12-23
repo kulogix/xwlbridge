@@ -13,7 +13,7 @@ use x11rb::protocol::Event;
 use x11rb::protocol::xproto::AtomEnum;
 use x11rb::protocol::xproto::ConnectionExt as _;
 
-use super::{Role, Shown, State, desktop_names_bytes};
+use super::{Role, State, desktop_names_bytes};
 use crate::xvfb::winsync::Request;
 
 impl State {
@@ -186,18 +186,13 @@ impl State {
                 if e.atom == u32::from(AtomEnum::WM_NORMAL_HINTS)
                     && self.windows.contains_key(&e.window) =>
             {
-                if let Some(Shown {
-                    role: Role::Toplevel(t),
-                    ..
-                }) = self.windows.get(&e.window)
-                {
-                    self.apply_size_hints(e.window, t, self.frame_of(e.window));
-                }
+                let hints = self.client_limits(e.window);
                 // GTK writes the limits of a new scale and resizes its window
                 // to it in one flush: committed at the old size, the new
                 // limits made mutter resize a window smaller than them, and
                 // its configure undid the client's own size. They go with
-                // the commit of that size.
+                // the commit of that size (`limits`), which nothing of the
+                // old size comes before once X has the new one.
                 let own = self
                     .server_geometry(e.window)
                     .and_then(|g| g.clients.then_some(g.size));
@@ -207,7 +202,9 @@ impl State {
                         let first = s.frames == 0;
                         s.commit_hold.hold(size, now, first);
                     }
-                    s.dirty = true;
+                    if s.limits.written(hints, (s.width, s.height), s.border, now) {
+                        s.dirty = true;
+                    }
                 }
                 self.paint(e.window);
                 // a fixed size (or a minimum larger than the work area) takes

@@ -103,9 +103,10 @@ The others:
   scale and the same pixels at the same place; texture and hotspot must be identical too wherever the image needs no
   padding. A scale change under a hovered window must rescale the bridge's cursor (33 checks).
 - `run_live_scale.sh BRIDGE [xvnc|xvfb|xwayland]`: a live change of the desktop scale (`STEPS`, default 1 -> 2 -> 1
-  -> 1.25 -> 1) under shown Xlib, xterm, GTK 3 (with and without client-side decorations), Qt 6 and Qt 5 windows,
-  against the same toolkits on GNOME's own Xwayland (with `gsd-xsettings`) and against windows of each kind opened
-  at each scale. A probe extension records every window's buffer and logical size on each frame the shell paints.
+  -> 1.25 -> 1) under shown Xlib (also override-redirect), xterm, GTK 3 (with and without client-side decorations),
+  Qt 6 and Qt 5 windows, against the same toolkits on GNOME's own Xwayland (with `gsd-xsettings`) and against windows
+  of each kind opened at each scale. A probe extension records every window's buffer and logical size on each frame
+  the shell paints.
   After each change every bridge window must keep its client's X size (GTK 3, which follows XSETTINGS, the size a
   GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size plus the
   frame a window opened at that scale gets, with the logical size the buffer / S, the desktop's frame of it must be as

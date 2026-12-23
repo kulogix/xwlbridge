@@ -137,7 +137,13 @@ pub(super) struct Commit {
     pub attached: bool,
     /// The `xdg_surface.ack_configure` serial this commit carries.
     pub acked: Option<u32>,
+    /// A toplevel's smallest and largest size in force at the commit (0: none):
+    /// `set_min_size` and `set_max_size` take effect with it.
+    pub limits: SizeLimits,
 }
+
+/// A toplevel's (smallest, largest) size, 0: no limit.
+pub(super) type SizeLimits = ((i32, i32), (i32, i32));
 
 /// A `wl_subsurface` as the fake mutter keeps it: its surface, its parent
 /// surface, and whether it is synchronized (the protocol default).
@@ -376,6 +382,10 @@ pub(super) struct Books {
     pending_attach: HashMap<u32, u32>,
     pending_destination: HashMap<u32, (i32, i32)>,
     pending_geometry: HashMap<u32, (i32, i32, i32, i32)>,
+    /// Each toplevel surface's size limits, set since its last commit and in
+    /// force.
+    pending_limits: HashMap<u32, SizeLimits>,
+    surface_limits: HashMap<u32, SizeLimits>,
     /// set_opaque_region's region rectangles as they were at the request
     /// (the region may be destroyed at once); None is the request's NULL.
     pending_opaque: HashMap<u32, Option<RegionRects>>,
@@ -486,6 +496,17 @@ fn read_string(data: &[u8], at: usize) -> (String, usize) {
 }
 
 impl Books {
+    /// Changes the size limits the surface of toplevel `id` gets with its next commit.
+    fn set_limits(&mut self, id: u32, change: impl FnOnce(&mut SizeLimits)) {
+        let surface = self.toplevels[&id].surface;
+        let now = self.surface_limits.get(&surface).copied();
+        change(
+            self.pending_limits
+                .entry(surface)
+                .or_insert(now.unwrap_or_default()),
+        );
+    }
+
     /// The live popups whose parent is the xdg_surface `xdg`.
     fn has_popups(&self, xdg: u32) -> bool {
         self.popup_parent.values().any(|p| *p == xdg)
@@ -1090,9 +1111,11 @@ impl Books {
                 (_, Some(Kind::Toplevel), 6) => self.resizes.push((id, arg(2))),
                 (_, Some(Kind::Toplevel), 7) => {
                     self.max_sizes.push((id, arg(0) as i32, arg(1) as i32));
+                    self.set_limits(id, |l| l.1 = (arg(0) as i32, arg(1) as i32));
                 }
                 (_, Some(Kind::Toplevel), 8) => {
                     self.min_sizes.push((id, arg(0) as i32, arg(1) as i32));
+                    self.set_limits(id, |l| l.0 = (arg(0) as i32, arg(1) as i32));
                 }
                 (_, Some(Kind::Toplevel), op @ 9..=12) => {
                     self.state_requests.push((id, op, self.commits.len()));
@@ -1188,6 +1211,15 @@ impl Books {
                     if let Some(geometry) = self.pending_geometry.remove(&id) {
                         self.surface_geometry.insert(id, geometry);
                     }
+                    if let Some(limits) = self.pending_limits.remove(&id) {
+                        // (is_new_size_hints_valid, meta-wayland-xdg-shell.c)
+                        let ((minw, minh), (maxw, maxh)) = limits;
+                        if (maxw != 0 && minw > maxw) || (maxh != 0 && minh > maxh) {
+                            self.errors
+                                .push(format!("wl_surface@{id}: Invalid min/max size {limits:?}"));
+                        }
+                        self.surface_limits.insert(id, limits);
+                    }
                     if let Some(opaque) = self.pending_opaque.remove(&id) {
                         self.surface_opaque.insert(id, opaque);
                     }
@@ -1212,6 +1244,7 @@ impl Books {
                     let geometry = self.surface_geometry.get(&id).copied();
                     let opaque = self.surface_opaque.get(&id).cloned().flatten();
                     let input = self.surface_input.get(&id).cloned().flatten();
+                    let limits = self.surface_limits.get(&id).copied().unwrap_or_default();
                     let commit = Commit {
                         surface: id,
                         buffer_id,
@@ -1223,6 +1256,7 @@ impl Books {
                         batch: self.batch,
                         attached,
                         acked,
+                        limits,
                     };
                     if self.is_sync_subsurface(id) {
                         // Synchronized: the commit only caches its state; the
@@ -30646,9 +30680,12 @@ pub(super) mod tests {
                 Some((toplevel, 100, 50)),
                 "S {s}: 152x102 less its shadow"
             );
-            // GTK's tiled shadow: the same limits are more of its frame
+            // GTK's tiled shadow: the same limits are more of its frame, with
+            // the commit that has that frame
             set_extents(&bed, w, [20 * s; 4]);
+            redirect(&bed, w);
             bed.settle();
+            painted(&mut bed, w);
             assert_eq!(min(&bed), Some((toplevel, 112, 62)), "S {s}: 20 all round");
         }
     }
@@ -31424,5 +31461,753 @@ pub(super) mod tests {
         assert_eq!(x_size(&bed, w), (520, 440));
         let last = content_commits(&bed, w, 0).pop().unwrap();
         assert_eq!(last.geometry, Some((20, 20, 480, 400)));
+    }
+
+    // --- v_rescalelimits: a client's size limits are committed with the size they go with (`limits`)
+
+    /// The commits of `w` after its first `from` with a buffer: (its window geometry's size, its size limits), each
+    /// once in a row; `bare`: with those that attach none.
+    fn commits_sized(
+        bed: &Bed,
+        w: Window,
+        from: usize,
+        bare: bool,
+    ) -> Vec<((i32, i32), SizeLimits)> {
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        let books = bed.mutter.books();
+        let (mut buffers, mut out) = (0, Vec::new());
+        for c in books.commits.iter().filter(|c| c.surface == surface) {
+            buffers += usize::from(c.attached);
+            if (c.attached && buffers > from) || (bare && !c.attached && buffers >= from.max(1)) {
+                let g = c.geometry.expect("a window geometry");
+                out.push(((g.2, g.3), c.limits));
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    fn sized_commits(bed: &Bed, w: Window, from: usize) -> Vec<((i32, i32), SizeLimits)> {
+        commits_sized(bed, w, from, false)
+    }
+
+    /// No commit of `w` after its first `from`, bare ones included, has a size its own limits leave out: mutter
+    /// resizes such a window at its next placement (`constrain_size_limits`), and that configure undoes the client's
+    /// size.
+    fn within_limits(bed: &Bed, w: Window, from: usize, what: &str) {
+        let commits = commits_sized(bed, w, from, true);
+        assert!(!commits.is_empty(), "{what}: no commit");
+        for (i, &((gw, gh), ((minw, minh), (maxw, maxh)))) in commits.iter().enumerate() {
+            let within = |v: i32, min: i32, max: i32| v >= min && (max == 0 || v <= max);
+            assert!(
+                within(gw, minw, maxw) && within(gh, minh, maxh),
+                "{what}: commit {i} is outside its own limits: {commits:?}"
+            );
+        }
+    }
+
+    /// What a GTK 3 window with its own title bar writes for its window scale `s`, 400x346 logical of frame
+    /// ([`shown_csd`]): `_GTK_FRAME_EXTENTS`, its size limits (as the frame's in logical pixels: a minimum of 300x200
+    /// or its size when `fixed`) and its size.
+    #[cfg(feature = "gnome")]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Writes {
+        Limits,
+        Shadow,
+        Size,
+    }
+
+    #[cfg(feature = "gnome")]
+    fn gtk_writes(bed: &Bed, w: Window, s: u32, fixed: bool, what: Writes) {
+        let with_shadow = |fw: u32, fh: u32| ((fw + 52) * s, (fh + 52) * s);
+        let size = with_shadow(400, 346);
+        match what {
+            Writes::Limits if fixed => set_size_hints(bed, w, size, size),
+            Writes::Limits => set_size_hints(bed, w, with_shadow(300, 200), (0, 0)),
+            Writes::Shadow => set_extents(bed, w, floating(s)),
+            Writes::Size => bed.resize(w, size.0, size.1),
+        }
+    }
+
+    /// v_rescalelimits R1: the desktop's scale changes and a GTK 3 window with its own title bar follows it: new
+    /// size limits, a new shadow, a new size. Whenever these come, no commit has the limits of one scale with the
+    /// size of another, and the window ends at its size with its limits. In any order; at once or each after a turn
+    /// of the bridge's; the client drawing in between or not; all of it on the X server before the bridge works the
+    /// change (`rescale_windows` read the new limits then and committed them with the old size: 404x350 for a
+    /// window of 704x598) or after it; up, down and to S = 3, which is a desktop at 250 %.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_that_follows_the_scale_has_its_limits_committed_with_its_size() {
+        use Writes::{Limits, Shadow, Size};
+        let orders = [
+            [Limits, Shadow, Size],
+            [Limits, Size, Shadow],
+            [Shadow, Limits, Size],
+            [Shadow, Size, Limits],
+            [Size, Shadow, Limits],
+            [Size, Limits, Shadow],
+        ];
+        for (from, to) in [(1u32, 2u32), (2, 1), (2, 3), (3, 1)] {
+            for fixed in [false, true] {
+                let mut bed = bed!(false, []);
+                for (order, at) in orders.iter().flat_map(|o| (0..4).map(move |at| (o, at))) {
+                    let when = [
+                        "before the bridge's work",
+                        "at once",
+                        "one by one",
+                        "one by one and drawn",
+                    ][at];
+                    let what = format!("{from} -> {to}, fixed {fixed}, {order:?}, {when}");
+                    let w = csd_at_scale(&mut bed, from);
+                    gtk_writes(&bed, w, from, fixed, Limits);
+                    bed.settle();
+                    painted(&mut bed, w);
+                    let before = content_count(&bed, w);
+                    if at != 0 {
+                        new_layout(&mut bed, to);
+                        bed.settle();
+                    }
+                    for step in order {
+                        gtk_writes(&bed, w, to, fixed, *step);
+                        match at {
+                            2 => bed.settle(),
+                            3 => {
+                                bed.settle();
+                                painted(&mut bed, w);
+                            }
+                            _ => {}
+                        }
+                    }
+                    bed.client.sync().unwrap();
+                    if at == 0 {
+                        new_layout(&mut bed, to);
+                    }
+                    bed.settle();
+                    painted(&mut bed, w);
+                    within_limits(&bed, w, before, &what);
+                    let z = to as u16;
+                    assert_eq!(x_size(&bed, w), (452 * z, 398 * z), "{what}");
+                    let limits = if fixed {
+                        ((400, 346), (400, 346))
+                    } else {
+                        ((300, 200), (0, 0))
+                    };
+                    let last = *sized_commits(&bed, w, before).last().unwrap();
+                    assert_eq!(last, ((400, 346), limits), "{what}: in the end");
+                    assert_eq!(bed.state.windows[&w].limits.left(fake_clock()), None);
+                    assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+                    bed.client.destroy_window(w).unwrap();
+                    bed.settle();
+                }
+            }
+        }
+    }
+
+    /// v_rescalelimits R2: limits must not wait for a client that writes nothing: one that does not follow the scale
+    /// has them at the new S in the commit that takes its surface there, with the bridge's title bar, with an X
+    /// border, and at S = 3 with a size that is no multiple of it.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_client_that_does_not_follow_the_scale_has_its_limits_at_it() {
+        for border in [0u16, 1] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &[]);
+            let w = shown_framed_with_border(&mut bed, border);
+            // (fixed at its 220x140, and a second time at 301x201)
+            for size in [(220u16, 140u16), (301, 201)] {
+                let (xw, xh) = (u32::from(size.0), u32::from(size.1));
+                set_size_hints(&bed, w, (xw, xh), (xw, xh));
+                bed.resize(w, xw, xh);
+                bed.settle();
+                painted(&mut bed, w);
+                for scale in [2u32, 3, 1] {
+                    let what = format!("{size:?}, border {border}, S = {scale}");
+                    let before = content_count(&bed, w);
+                    new_layout(&mut bed, scale);
+                    bed.settle();
+                    let commits = sized_commits(&bed, w, before);
+                    let (s, header) = (scale as i32, bed.state.windows[&w].frame.header);
+                    let up = |v: i32| (v + s - 1) / s;
+                    let b = 2 * i32::from(border);
+                    let g = (up(xw as i32 + b), up(xh as i32 + b + header * s));
+                    assert_eq!(commits, [(g, (g, g))], "{what}");
+                    assert_eq!(x_size(&bed, w), size, "{what}: X keeps its size");
+                }
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_rescalelimits R3: a client that writes new limits and never resizes for them gets them within the hold's
+    /// 100 ms: the main loop wakes for them once, though nothing else happens, and sleeps after it. Draws in between
+    /// go out with the limits before. Limits the window's size is within wait for nothing.
+    #[test]
+    fn limits_without_a_resize_go_within_the_holds_bound() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        assert_eq!(bed.state.commit_timeout_ms(), None);
+        let before = content_count(&bed, w);
+        set_size_hints(&bed, w, (152, 152), (0, 0));
+        bed.settle();
+        let size = (400, 346);
+        assert_eq!(
+            sized_commits(&bed, w, before),
+            [(size, ((100, 100), (0, 0)))],
+            "at once"
+        );
+        let before = content_count(&bed, w);
+        set_size_hints(&bed, w, (552, 452), (0, 0));
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before, "waiting");
+        assert_eq!(bed.state.commit_timeout_ms(), Some(100));
+        advance(40);
+        painted(&mut bed, w);
+        assert_eq!(
+            sized_commits(&bed, w, before),
+            [(size, ((100, 100), (0, 0)))],
+            "a draw meanwhile"
+        );
+        // (written again: the time is that of the first)
+        set_size_hints(&bed, w, (652, 452), (0, 0));
+        bed.settle();
+        assert_eq!(bed.state.commit_timeout_ms(), Some(60));
+        advance(59);
+        bed.settle();
+        assert_eq!(content_count(&bed, w), before + 1, "waiting");
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 10, "{turns} turns over a second");
+        assert_eq!(
+            sized_commits(&bed, w, before + 1),
+            [(size, ((600, 400), (0, 0)))],
+            "one commit has them"
+        );
+        assert_eq!(content_count(&bed, w), before + 2);
+        // the same while the window cannot commit (the compositor shows no
+        // frame of it): no busy loop, and the next commit has them
+        bed.mutter.books().hold_frames = true;
+        painted(&mut bed, w);
+        let before = content_count(&bed, w);
+        set_size_hints(&bed, w, (752, 452), (0, 0));
+        bed.settle();
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 10, "{turns} turns over a second");
+        assert_eq!(content_count(&bed, w), before, "no frame yet");
+        bed.mutter.release_frames();
+        bed.settle();
+        assert_eq!(
+            sized_commits(&bed, w, before),
+            [(size, ((700, 400), (0, 0)))]
+        );
+    }
+
+    /// v_rescalelimits R4: a client that resizes itself past its limits, draws, and writes the limits of its new size
+    /// after that (a fixed-size window that grows): no commit is outside its limits meanwhile. A size the desktop
+    /// gives the window past them (maximised) is no client's and changes nothing of them.
+    #[test]
+    fn a_size_past_the_clients_limits_goes_with_limits_it_is_within() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        set_size_hints(&bed, w, (452, 398), (452, 398));
+        bed.settle();
+        let before = content_count(&bed, w);
+        bed.resize(w, 552, 498);
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(
+            sized_commits(&bed, w, before),
+            [((500, 446), ((400, 346), (500, 446)))]
+        );
+        set_size_hints(&bed, w, (552, 498), (552, 498));
+        bed.settle();
+        assert_eq!(
+            sized_commits(&bed, w, before + 1),
+            [((500, 446), ((500, 446), (500, 446)))]
+        );
+        within_limits(&bed, w, before, "grown");
+        let before = content_count(&bed, w);
+        configure_states(&mut bed, w, (640, 480), MAXIMISED);
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (692, 532), "maximised");
+        let last = *sized_commits(&bed, w, before).last().unwrap();
+        assert_eq!(last, ((640, 480), ((500, 446), (500, 446))));
+        assert_eq!(bed.state.windows[&w].limits.left(fake_clock()), None);
+    }
+
+    /// v_rescalelimits R5: the scale changes under a window that is not on the desktop yet (shown, its first frame
+    /// still to come), and its client follows it: its first frame has its size and its limits.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_mapped_during_a_scale_change_has_the_limits_of_its_first_frame() {
+        use Writes::{Limits, Shadow, Size};
+        // the bridge shows it, then the change; the change first; the client's answer before either
+        for (shown_first, answers_first) in [(true, false), (true, true), (false, true)] {
+            let what = format!("shown first {shown_first}, the answer first {answers_first}");
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &[]);
+            bed.state.announce_wm().unwrap();
+            let w = undrawn_window(&mut bed, (0, 0, 452, 398));
+            gtk_writes(&bed, w, 1, true, Shadow);
+            gtk_writes(&bed, w, 1, true, Limits);
+            if shown_first {
+                bed.settle();
+                assert_eq!(content_count(&bed, w), 0, "{what}: not drawn yet");
+            }
+            if !answers_first {
+                new_layout(&mut bed, 2);
+                bed.settle();
+            }
+            for step in [Limits, Shadow, Size] {
+                gtk_writes(&bed, w, 2, true, step);
+            }
+            bed.client.sync().unwrap();
+            if answers_first {
+                new_layout(&mut bed, 2);
+            }
+            bed.settle();
+            draw_all(&bed, w);
+            bed.settle();
+            let size = (400, 346);
+            assert_eq!(
+                sized_commits(&bed, w, 0),
+                [(size, (size, size))],
+                "{what}: its first frame"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_rescalelimits R6: the scale changes while the client's sync counter freezes its window (odd: it draws), or
+    /// while the bridge waits for the counter to answer a resize. The client writes its new limits and thaws the
+    /// window before it resizes it, or resizes it first: neither the thaw's commit nor a later one has the new limits
+    /// with the old size.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_its_counter_holds_has_its_limits_committed_with_its_size() {
+        for resized_first in [false, true] {
+            let what = format!("resized before the thaw: {resized_first}");
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &[]);
+            let (w, c) = sync_window(&mut bed, true, 0);
+            set_size_hints(&bed, w, (200, 120), (0, 0));
+            bed.settle();
+            painted(&mut bed, w);
+            let before = content_count(&bed, w);
+            set_counter(&bed, c, 1);
+            bed.settle();
+            assert!(bed.state.windows[&w].frame_sync.frozen(), "odd");
+            new_layout(&mut bed, 2);
+            bed.settle();
+            assert_eq!(content_count(&bed, w), before, "{what}: frozen");
+            set_size_hints(&bed, w, (400, 240), (0, 0));
+            if resized_first {
+                bed.resize(w, 440, 280);
+            }
+            draw_all(&bed, w);
+            set_counter(&bed, c, 2);
+            bed.settle();
+            if !resized_first {
+                assert_eq!(
+                    sized_commits(&bed, w, before),
+                    [((110, 70), ((100, 60), (0, 0)))],
+                    "{what}: the old size with the old limits"
+                );
+                bed.resize(w, 440, 280);
+                bed.settle();
+            }
+            painted(&mut bed, w);
+            within_limits(&bed, w, before, &what);
+            let last = *sized_commits(&bed, w, before).last().unwrap();
+            assert_eq!(last, ((220, 140), ((200, 120), (0, 0))), "{what}");
+            // a drag the counter paces: the request's size waits for its
+            // answer, and the limits written meanwhile for the client's size
+            let before = content_count(&bed, w);
+            client_events(&bed, w);
+            configure_states(&mut bed, w, (230, 150), &[4, 3]);
+            assert_eq!(x_size(&bed, w), (460, 300), "{what}: the drag's step");
+            let ev = client_events(&bed, w);
+            assert_eq!(requests(&bed, &ev).len(), 1, "{what}: {ev:?}");
+            new_layout(&mut bed, 1);
+            set_size_hints(&bed, w, (200, 120), (230, 150));
+            bed.settle();
+            bed.resize(w, 230, 150);
+            draw_all(&bed, w);
+            // (its value when the request was made and mutter's 240)
+            set_counter(&bed, c, 242);
+            bed.settle();
+            painted(&mut bed, w);
+            within_limits(&bed, w, before, &what);
+            let last = *sized_commits(&bed, w, before).last().unwrap();
+            assert_eq!(last, ((230, 150), ((200, 120), (230, 150))), "{what}");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_rescalelimits R7: a client whose maximum is below its minimum: the minimum counts, as in mutter's
+    /// `meta_window_set_normal_hints`. (The toplevel got both as they were, which is a protocol error: mutter ends the
+    /// connection, and every shown window with it.)
+    #[test]
+    fn a_maximum_below_the_minimum_ends_no_connection() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(&mut bed, 1, &[]);
+        let before = content_count(&bed, w);
+        set_size_hints(&bed, w, (452, 252), (252, 452));
+        bed.settle();
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        assert_eq!(
+            sized_commits(&bed, w, before),
+            [((400, 346), ((400, 200), (400, 400)))]
+        );
+    }
+
+    /// v_rescalelimits R8: a window placed on the desktop while its counter freezes it (an invisible first commit)
+    /// gets the limits its client writes meanwhile, as mutter reads those of a frozen window, and by the same rule.
+    #[test]
+    fn a_frozen_windows_invisible_commit_has_its_limits() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        let (p, _) = frozen_at_map(&mut bed);
+        advance(33);
+        bed.settle();
+        assert_eq!(
+            sized_commits(&bed, p, 0),
+            [((220, 140), ((0, 0), (0, 0)))],
+            "placed"
+        );
+        set_size_hints(&bed, p, (200, 120), (0, 0));
+        bed.settle();
+        assert_eq!(
+            sized_commits(&bed, p, 1),
+            [((220, 140), ((200, 120), (0, 0)))]
+        );
+        set_size_hints(&bed, p, (300, 200), (0, 0));
+        bed.settle();
+        assert_eq!(content_count(&bed, p), 2, "waiting for a size");
+        bed.resize(p, 320, 240);
+        bed.settle();
+        assert_eq!(
+            sized_commits(&bed, p, 2),
+            [((320, 240), ((300, 200), (0, 0)))]
+        );
+        set_size_hints(&bed, p, (400, 200), (0, 0));
+        bed.settle();
+        let turns = loop_turns_over_a_second(&mut bed);
+        assert!(turns < 10, "{turns} turns over a second");
+        assert_eq!(
+            sized_commits(&bed, p, 3),
+            [((320, 240), ((400, 200), (0, 0)))],
+            "none came"
+        );
+        assert_eq!(content_count(&bed, p), 4);
+    }
+
+    /// An override-redirect window at (200, 60), `size` big in a border of `border`, shown as a toplevel and drawn.
+    #[cfg(feature = "gnome")]
+    fn shown_or_toplevel(bed: &mut Bed, size: (u16, u16), border: u16) -> Window {
+        let w = bed.window((200, 60, size.0, size.1), true, &[]);
+        bed.client
+            .configure_window(
+                w,
+                &ConfigureWindowAux::new().border_width(u32::from(border)),
+            )
+            .unwrap();
+        bed.settle();
+        assert!(bed.state.windows[&w].or_toplevel);
+        redirect(bed, w);
+        painted(bed, w);
+        assert!(content_count(bed, w) > 0, "its first frame");
+        w
+    }
+
+    /// v_rescalelimits R9: an override-redirect window shown as a toplevel has its own size as both limits, at every
+    /// S, though its client writes nothing. (They stayed those of the S it was shown at: mutter made a 200x100
+    /// window, 100x50 at S = 2, 200x100 again at its next placement, and the bridge its X window 400x200.) What the
+    /// client says in WM_NORMAL_HINTS counts for nothing, as in mutter.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_has_its_size_as_its_limits_at_every_scale() {
+        for (size, border) in [((200u16, 100u16), 0u16), ((200, 100), 1), ((301, 200), 0)] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &["move-resize", "initial-position"]);
+            bed.state.announce_wm().unwrap();
+            let w = shown_or_toplevel(&mut bed, size, border);
+            let outer = (size.0 + 2 * border, size.1 + 2 * border);
+            for (scale, hints) in [(2u32, false), (3, false), (1, false), (2, true)] {
+                let what = format!("{size:?}, border {border}, S = {scale}, hints {hints}");
+                if hints {
+                    set_size_hints(&bed, w, (500, 400), (600, 500));
+                    bed.settle();
+                }
+                let before = content_count(&bed, w);
+                new_layout(&mut bed, scale);
+                bed.settle();
+                let up = |v: u16| i32::from(v.div_ceil(scale as u16));
+                let g = (up(outer.0), up(outer.1));
+                let commits = commits_sized(&bed, w, before, true);
+                assert_eq!(commits.last(), Some(&(g, (g, g))), "{what}");
+                assert!(content_count(&bed, w) > before, "{what}: a commit at it");
+                for (g, limits) in &commits {
+                    assert_eq!(*limits, (*g, *g), "{what}: {commits:?}");
+                }
+                assert_eq!(x_size(&bed, w), size, "{what}: X keeps its size");
+                assert_eq!(bed.state.commit_timeout_ms(), None, "{what}");
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// v_rescalelimits R10: such a window's client resizes it and draws later. A commit in between that has nothing
+    /// of the new size (its input shape changes: a bare commit) keeps the limits of the size it shows. (They were
+    /// sent as X told of the resize, and that commit took them.)
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevels_new_size_and_limits_are_committed_together() {
+        use x11rb::protocol::shape::{ConnectionExt as _, SK, SO};
+        use x11rb::protocol::xproto::{ClipOrdering, Rectangle};
+        for scale in [1u32, 2] {
+            let mut bed = bed!(true, []);
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, scale);
+            sync_features(&mut bed, &["move-resize", "initial-position"]);
+            bed.state.announce_wm().unwrap();
+            let w = shown_or_toplevel(&mut bed, (200, 100), 0);
+            let surface = bed.state.windows[&w].surface.id().protocol_id();
+            let bare = |bed: &Bed| {
+                let books = bed.mutter.books();
+                let of_it = books.commits.iter().filter(|c| c.surface == surface);
+                of_it.filter(|c| !c.attached).count()
+            };
+            let mut old = (200u16, 100u16);
+            for (i, new) in [(320u16, 240u16), (120, 80)].into_iter().enumerate() {
+                let what = format!("S = {scale}, {old:?} to {new:?}");
+                let (before, bare_before) = (content_count(&bed, w), bare(&bed));
+                bed.resize(w, u32::from(new.0), u32::from(new.1));
+                bed.settle();
+                let rectangle = Rectangle {
+                    x: 1,
+                    y: 3,
+                    width: 40 + i as u16,
+                    height: 30,
+                };
+                bed.client
+                    .shape_rectangles(
+                        SO::SET,
+                        SK::INPUT,
+                        ClipOrdering::UNSORTED,
+                        w,
+                        0,
+                        0,
+                        &[rectangle],
+                    )
+                    .unwrap();
+                bed.settle();
+                assert_eq!(content_count(&bed, w), before, "{what}: not drawn yet");
+                assert!(bare(&bed) > bare_before, "{what}: a bare commit");
+                painted(&mut bed, w);
+                within_limits(&bed, w, before, &what);
+                let logical = |(w, h): (u16, u16)| {
+                    let s = scale as i32;
+                    (i32::from(w) / s, i32::from(h) / s)
+                };
+                let (a, b) = (logical(old), logical(new));
+                assert_eq!(
+                    commits_sized(&bed, w, before, true),
+                    [(a, (a, a)), (b, (b, b))],
+                    "{what}"
+                );
+                old = new;
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// The size limits in force on the desktop for `w`: those of its last commit, bare or not.
+    #[cfg(feature = "gnome")]
+    fn limits_in_force(bed: &Bed, w: Window) -> SizeLimits {
+        commits_sized(bed, w, 0, true).last().unwrap().1
+    }
+
+    /// `w` leaves fullscreen as in mutter: the size it had before, `saved`, cut to the limits the desktop has by now
+    /// (`meta_window_unmake_fullscreen`, core/window.c:3720-3736, with `meta_window_maybe_apply_size_hints`).
+    #[cfg(feature = "gnome")]
+    fn leaves_fullscreen(bed: &mut Bed, w: Window, saved: (i32, i32)) {
+        let ((minw, minh), (maxw, maxh)) = limits_in_force(bed, w);
+        let cut = |v: i32, min: i32, max: i32| if max > 0 { v.min(max) } else { v }.max(min);
+        let size = (cut(saved.0, minw, maxw), cut(saved.1, minh, maxh));
+        configure_states(bed, w, size, &[]);
+        painted(bed, w);
+        assert!(!bed.state.windows[&w].fullscreen);
+    }
+
+    /// No commit of `w` after its first `from`, bare ones and fullscreen ones included, has a maximum that leaves out
+    /// `frame`, the size of the window with its title bar.
+    #[cfg(feature = "gnome")]
+    fn never_below(bed: &Bed, w: Window, from: usize, frame: (i32, i32), what: &str) {
+        let commits = commits_sized(bed, w, from, true);
+        assert!(!commits.is_empty(), "{what}: no commit");
+        for (i, (_, (_, max))) in commits.iter().enumerate() {
+            assert!(
+                (max.0 == 0 || max.0 >= frame.0) && (max.1 == 0 || max.1 >= frame.1),
+                "{what}: commit {i} has a maximum below {frame:?}: {commits:?}"
+            );
+        }
+    }
+
+    /// v_rescalelimits R11: a window with the bridge's title bar whose maximum is its own size (it may be smaller,
+    /// down to 100x100) goes fullscreen and back. Its limits keep the title bar all the time, though the window has
+    /// none while it is fullscreen: mutter applies them as it leaves fullscreen, and without the title bar the X
+    /// window came back 37 px (S = 1) lower, as it does on GNOME's own Xwayland (measured: 640x480 is 640x443 then).
+    /// The same when the client writes those limits while the window is fullscreen, whether it leaves before the
+    /// 100 ms they may wait for a size or after.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_framed_windows_limits_keep_its_title_bar_while_it_is_fullscreen() {
+        for scale in [1u32, 2] {
+            for written_at in ["the map", "fullscreen", "fullscreen, 100 ms before the end"] {
+                let what = format!("S = {scale}, limits written at {written_at}");
+                let Some(mut bed) = framed_bed(true) else {
+                    return;
+                };
+                use_fake_clock(&mut bed);
+                set_sync_scale(&mut bed, scale);
+                sync_features(&mut bed, &[]);
+                let w = shown_framed(&mut bed);
+                let write = |bed: &mut Bed| {
+                    set_size_hints(bed, w, (100, 100), (220, 140));
+                    bed.settle();
+                };
+                if written_at == "the map" {
+                    write(&mut bed);
+                }
+                painted(&mut bed, w);
+                let s = scale as i32;
+                let header = bed.state.windows[&w].frame.header;
+                let frame = (220 / s, 140 / s + header);
+                let want = ((100 / s, 100 / s + header), frame);
+                let before = content_count(&bed, w);
+                configure_states(&mut bed, w, (640 / s, 480 / s), &[2]);
+                painted(&mut bed, w);
+                let state = &bed.state.windows[&w];
+                assert!(state.fullscreen && !state.frame.is_framed(), "{what}");
+                assert_eq!(x_size(&bed, w), (640, 480), "{what}");
+                if written_at != "the map" {
+                    write(&mut bed);
+                    if written_at != "fullscreen" {
+                        advance(100);
+                        bed.settle();
+                    }
+                }
+                if written_at != "fullscreen" {
+                    assert_eq!(limits_in_force(&bed, w), want, "{what}: fullscreen");
+                }
+                leaves_fullscreen(&mut bed, w, frame);
+                never_below(&bed, w, before, frame, &what);
+                assert_eq!(limits_in_force(&bed, w), want, "{what}: back");
+                assert_eq!(x_size(&bed, w), (220, 140), "{what}: its own size again");
+                assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+            }
+        }
+    }
+
+    /// v_rescalelimits R12: the desktop's scale changes, or GNOME's font gives the title bar another height, while
+    /// such a window is fullscreen: its limits are those of the new scale or title bar, with the title bar, before it
+    /// leaves. The client draws nothing meanwhile. A window whose height its client fixed gets it back under a title
+    /// bar of another height.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_fullscreen_windows_limits_follow_the_scale_and_the_title_bars_height() {
+        for (from, to) in [(1u32, 2u32), (2, 1), (2, 3)] {
+            let what = format!("S = {from} to {to}");
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, from);
+            sync_features(&mut bed, &[]);
+            let w = shown_framed(&mut bed);
+            set_size_hints(&bed, w, (100, 100), (220, 140));
+            bed.settle();
+            painted(&mut bed, w);
+            let header = bed.state.windows[&w].frame.header;
+            let at = |s: u32, v: i32| (v + s as i32 - 1) / s as i32;
+            let frame = |s: u32| (at(s, 220), at(s, 140 + header * s as i32));
+            configure_states(&mut bed, w, (640 / from as i32, 480 / from as i32), &[2]);
+            painted(&mut bed, w);
+            let before = content_count(&bed, w);
+            new_layout(&mut bed, to);
+            bed.settle();
+            assert!(content_count(&bed, w) > before, "{what}: a commit at it");
+            let min = (at(to, 100), at(to, 100 + header * to as i32));
+            assert_eq!(limits_in_force(&bed, w), (min, frame(to)), "{what}");
+            never_below(&bed, w, before, frame(to), &what);
+            // (mutter keeps the logical size of before)
+            leaves_fullscreen(&mut bed, w, frame(from));
+            never_below(&bed, w, before, frame(to), &what);
+            if to == 2 {
+                assert_eq!(x_size(&bed, w), (220, 140), "{what}: its own size");
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+        if !dejavu_here() {
+            eprintln!("skipped the title bar's height: fontconfig has no DejaVu Sans here");
+            return;
+        }
+        for (fonts, headers) in [([11, 24], [37, 45]), ([24, 11], [45, 37])] {
+            for scale in [1u32, 2] {
+                let what = format!("S = {scale}, {fonts:?} pt");
+                let Some(mut bed) = framed_bed(true) else {
+                    return;
+                };
+                use_fake_clock(&mut bed);
+                set_sync_scale(&mut bed, scale);
+                sync_features(&mut bed, &[]);
+                set_font(&mut bed, &format!("DejaVu Sans {}", fonts[0]));
+                let w = shown_framed(&mut bed);
+                // 140 X pixels high, 100 or more wide
+                set_size_hints(&bed, w, (100, 140), (0, 140));
+                bed.settle();
+                painted(&mut bed, w);
+                let s = scale as i32;
+                let limits = |header: i32| ((100 / s, 140 / s + header), (0, 140 / s + header));
+                assert_eq!(limits_in_force(&bed, w), limits(headers[0]), "{what}");
+                configure_states(&mut bed, w, (640 / s, 480 / s), &[2]);
+                painted(&mut bed, w);
+                assert_eq!(limits_in_force(&bed, w), limits(headers[0]), "{what}: full");
+                let before = content_count(&bed, w);
+                bed.state
+                    .apply_settings(&crate::xvfb::decor_settings::Settings {
+                        font_name: format!("DejaVu Sans {}", fonts[1]),
+                        gtk_theme: "Yaru".into(),
+                        ..Default::default()
+                    });
+                bed.settle();
+                let turns = loop_turns_over_a_second(&mut bed);
+                assert!(turns < 10, "{what}: {turns} turns over a second");
+                assert_eq!(
+                    limits_in_force(&bed, w),
+                    limits(headers[1]),
+                    "{what}: the new title bar's"
+                );
+                assert_eq!(content_count(&bed, w), before + 1, "{what}: one commit");
+                leaves_fullscreen(&mut bed, w, (220 / s, 140 / s + headers[0]));
+                assert_eq!(x_size(&bed, w), (220, 140), "{what}: the height it has");
+                assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+            }
+        }
     }
 }

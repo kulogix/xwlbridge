@@ -290,6 +290,36 @@ pub(super) fn attach_size(s: &super::Shown, scale: u32) -> ((i32, i32), Geometry
     }
 }
 
+/// What a commit of `s` at S `scale` shows, for its size limits (`limits`):
+/// its size, and the frame it has outside fullscreen. That is the one of its
+/// title bar, which is off while the window is fullscreen (`s.frame` is none
+/// then): mutter applies the limits it has when the window leaves fullscreen,
+/// and ones without the title bar would take its height off a window as large
+/// as its client lets it be. A window without a title bar of ours keeps its
+/// frame in every state: its client's shadow.
+pub(super) fn shows(s: &super::Shown, scale: u32) -> super::limits::Shows {
+    super::limits::Shows {
+        size: (s.width, s.height),
+        border: s.border,
+        frame: s.chrome.as_ref().map_or(s.frame, |c| c.frame),
+        scale,
+    }
+}
+
+/// Sends a toplevel its size limits for its commit of `shows`, which comes
+/// next ([`super::limits::Limits::send`]).
+fn send_limits(
+    role: &Role,
+    limits: &mut super::limits::Limits,
+    shows: &super::limits::Shows,
+    now: Instant,
+) -> bool {
+    let Role::Toplevel(t) = role else {
+        return false;
+    };
+    limits.send(t, shows, now)
+}
+
 /// More disjoint damaged rectangles than this are replaced by their bounding
 /// box: one GetImage and one `damage_buffer` per box stay cheaper than the
 /// protocol round-trips and damage records of a fragmented region.
@@ -1156,9 +1186,10 @@ impl State {
     /// (WM_TRANSIENT_FOR loops).
     ///
     /// An existing blank is committed again only for a configure waiting
-    /// for its ack (mutter resized the frozen window), or a new attach size
-    /// or S (the X resize that answered it, a new S, the client's own resize:
-    /// on R the frozen window takes them at once, window-x11.c:2957-2981),
+    /// for its ack (mutter resized the frozen window), a new attach size or
+    /// S (the X resize that answered it, a new S, the client's own resize:
+    /// on R the frozen window takes them at once, window-x11.c:2957-2981) or
+    /// other size limits (`limits`: mutter reads those of a frozen window too),
     /// and not while the window is fullscreen; `at` and `shown` stay the
     /// first commit's.
     pub(super) fn commit_blank(&mut self, p: Window, child: Option<Window>, depth: usize) -> bool {
@@ -1208,6 +1239,7 @@ impl State {
         if let Some(b) = s.blank.as_ref()
             && !s.ack.pending()
             && b.sent == (size, geometry, scale)
+            && !s.limits.due(&shows(s, scale), now)
         {
             return true;
         }
@@ -1286,6 +1318,8 @@ impl State {
         if let Some(serial) = answers {
             s.xdg_surface.ack_configure(serial);
         }
+        let shows = shows(s, scale);
+        send_limits(&s.role, &mut s.limits, &shows, now);
         s.surface.frame(&self.qh, BlankShown(p));
         // fenced as a content commit (try_paint's tail): a new S or window
         // geometry, or an answered configure (livescale.rs)
@@ -1898,18 +1932,19 @@ impl State {
             sync.geo
                 .reframe_desk(w, super::winsync::Rect::new(cx, cy, cw, ch));
         }
-        // the toplevel's size limits carry the header
-        if let Some(super::Shown {
-            role: Role::Toplevel(t),
-            ..
-        }) = self.windows.get(&w)
-        {
-            self.apply_size_hints(w, t, new_frame);
-        }
+        // (the toplevel's size limits carry the header, with the commit that
+        // has it: `limits`)
         // a fullscreen (or unframed) window has no title bar: its extents
         // stay 0,0,0,0, and the new height applies when it leaves
-        // fullscreen
+        // fullscreen. Its limits have it before that (`shows`), so it
+        // commits though nothing else of it changed
         if !new_frame.is_framed() {
+            let now = (self.commit_clock)();
+            if let Some(s) = self.windows.get_mut(&w)
+                && s.limits.due(&shows(s, scale), now)
+            {
+                s.dirty = true;
+            }
             self.publish_frame_extents(w);
             return;
         }
@@ -2462,6 +2497,8 @@ impl State {
         // the surface size and window geometry this frame attaches (an
         // invisible first commit attached the same, `commit_blank`)
         let (size, geometry) = attach_size(s, scale as u32);
+        // (and what its size limits are made for)
+        let shows = shows(s, scale as u32);
         let b = s.buffers.as_mut().expect("checked");
         s.dirty = false;
         let (cw, ch) = (s.width, s.height);
@@ -3250,10 +3287,12 @@ impl State {
             s.surface.frame(&self.qh, w);
             s.frame_pending = true;
         }
+        // its size limits as they go with this size (`limits`)
+        let limits_sent = send_limits(&s.role, &mut s.limits, &shows, now);
         if commit_child {
             // the parent is the monitor's black surface: already mapped, and
             // in sync mode it carries the child's state for this frame
-            if commit_parent {
+            if commit_parent || limits_sent {
                 s.surface.commit();
             }
             if let Some(PresentKind::Gpu { child, .. }) = s.present.as_ref().map(|p| &p.kind) {

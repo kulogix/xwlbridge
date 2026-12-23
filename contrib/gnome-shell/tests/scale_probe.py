@@ -6,13 +6,15 @@
 KIND is one of
   xlib   a plain X window of W x H X pixels (python-xlib), undecorated (_MOTIF_WM_HINTS decorations 0): no toolkit
          reacts to a scale change, so its X size never changes
+  or     the same, override-redirect, which the bridge shows as a toplevel when its client has no other window: at a
+         place of its own near the right edge, R's beside the bridge's and a fresh window's below them
   gtk3   a GTK 3 window of default size W x H application pixels (GDK_BACKEND=x11: GTK follows XSETTINGS'
          Gdk/WindowScalingFactor, live), decorated by the window manager
   gtk3csd the same with a header bar: GTK draws its own title bar and shadow (client-side decorations)
   qt6    a Qt 6 widget resized to W x H device-independent pixels (QT_QPA_PLATFORM=xcb)
   qt5    the same with Qt 5
 Every line of LOG is one JSON object: {"t": monotonic seconds, "x11": [w, h] (the X window's size), "scale": the
-toolkit's own scale (GTK's scale factor, Qt's devicePixelRatio, 1 for xlib)}, written whenever one of them
+toolkit's own scale (GTK's scale factor, Qt's devicePixelRatio, 1 for xlib and or)}, written whenever one of them
 changes. The probe exits when STOPFILE exists.
 SPDX-License-Identifier: MIT
 """
@@ -47,12 +49,15 @@ def x_size(xid):
     return [g.width, g.height]
 
 
-if kind == 'xlib':
+if kind in ('xlib', 'or'):
     from Xlib import X, Xatom, display
     d = display.Display()
     s = d.screen()
-    w = s.root.create_window(0, 0, width, height, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
-                             background_pixel=s.white_pixel, event_mask=X.StructureNotifyMask | X.ExposureMask)
+    who = title.rsplit('-', 1)[-1]
+    at = (900 if who.startswith('R') else 1200, 850 if 'F' in who else 700) if kind == 'or' else (0, 0)
+    w = s.root.create_window(*at, width, height, 0, s.root_depth, X.InputOutput, X.CopyFromParent,
+                             background_pixel=s.white_pixel, event_mask=X.StructureNotifyMask | X.ExposureMask,
+                             override_redirect=int(kind == 'or'))
     w.set_wm_name(title)
     w.change_property(d.intern_atom('_NET_WM_NAME'), d.intern_atom('UTF8_STRING'), 8, title.encode())
     w.set_wm_normal_hints(flags=0)

@@ -140,18 +140,20 @@ between the monitors keeps its X pixels and is resampled by the compositor.
 When the desktop's scale changes while windows are shown (100 % to 200 % and
 back, or to 125 %, which is S = 2 as well):
 
-- **No X window is resized.** An X window's size is its client's: the X
-  server keeps it, as in Xwayland's model, and the bridge does not change it
-  either. Its surface is committed again at once, in the frame the desktop
-  paints next: the same X-pixel buffer with the viewport destination and the
-  window geometry at X / S, and for a window the bridge frames, the header,
-  margins and shadow at the new S, and its size limits (the X hints / S). The
-  shadow a client draws in its own window (`_GTK_FRAME_EXTENTS`) is X pixels as
-  the window is, so the geometry leaves it out at the new S too: 452x398 with
-  a shadow of 26, 26, 23 and 29 is 400x346 at 1x and 200x172 at 2x.
-  That is the surface the bridge gives the same X window when it starts at
-  that scale. Pointer, touch and tablet input map through the new S from
-  then on.
+- **No X window is resized, except a fullscreen one**, which GNOME gives its
+  monitor's new size. An X window's size is its client's: the X server keeps
+  it, as in Xwayland's model, and the bridge does not change it either. Its
+  surface is committed again at once, in the frame the desktop paints next: the
+  same X-pixel buffer with the viewport destination and the window geometry at
+  X / S, and for a window the bridge frames, the header, margins and shadow at
+  the new S, and its size limits (the X hints / S; an override-redirect
+  window's are its own size / S). A fullscreen window's are those of the window
+  with its title bar, which GNOME applies when it leaves fullscreen. The shadow
+  a client draws in its own window (`_GTK_FRAME_EXTENTS`) is X pixels as the
+  window is, so the geometry leaves it out at the new S too: 452x398 with a
+  shadow of 26, 26, 23 and 29 is 400x346 at 1x and 200x172 at 2x. That is the
+  surface the bridge gives the same X window when it starts at that scale.
+  Pointer, touch and tablet input map through the new S from then on.
 - **Toolkits that follow the settings rescale themselves.** XSETTINGS and
   `Xft.dpi` change in the same step, so GTK 3 resizes its window to its size
   at the new scale (a 300x200 window is 600x400 X pixels at 2x, shown at
@@ -161,10 +163,12 @@ back, or to 125 %, which is S = 2 as well):
   the one from before the change again, in its place, and the X window has the
   size GTK gave it (904x796 for the one above), not that size with the
   difference of the shadows. A client that writes the same shadow again, as
-  GTK does with every layout, changes nothing at any S. Size limits that come
-  with a client's own resize go to the desktop with the commit of that size:
-  committed before it, a new minimum above the old size made mutter resize the
-  window, and that undid GTK's size. Toolkits that do
+  GTK does with every layout, changes nothing at any S. New size limits go to
+  the desktop with the commit of the size they belong to, in whatever order the
+  client's requests come: committed with the old size, a new minimum above it
+  made mutter resize the window, and that undid GTK's size. Until the new size
+  is there the desktop keeps the limits it has, for at most 100 ms: a client
+  that never resizes then has its new limits all the same. Toolkits that do
   not follow them live keep their X size and are shown at 1 / S: an xterm with
   its bitmap font, a plain Xlib window and a Qt 5 window are half as large at
   2x as at 1x, as when they are opened at 2x. Qt 6 takes the new device pixel
