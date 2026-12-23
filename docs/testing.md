@@ -120,6 +120,12 @@ The others:
   X size with the new device pixel ratio, is printed as a `note` line with its logical size against a window opened at
   that scale. It needs xterm, xdotool, python3-xlib, python3-dbus, GTK 3 (gi), PyQt6 and PyQt5, and gsd-xsettings for
   the settings of GNOME's own Xwayland.
+- `run_screen_change.sh BRIDGE [xvnc|xwayland]`: the pointers while the X screen gets smaller, which makes the X server
+  move its pointers itself. A monitor is unplugged on which a VNC viewer (an XTest client) left the X server's
+  pointer, with `-showwindows` and without it, and the scale goes from 1.25 to 1 under an X window over the whole
+  screen that hides its cursor: the desktop's pointer must stay where it is, its next motion must move the X pointer,
+  and the desktop's must not be locked as by a game's warp (23 checks). It needs pipewire and wireplumber for the
+  viewer's input.
 - `run_render_copy.sh BRIDGE [xvnc|xvfb|xwayland]`: the SHM/RENDER frame copy path against the CPU one and against
   GNOME's own Xwayland (R). `copy_probe.py` opens depth-24 and depth-32 windows with distinct corners and seeded
   60 fps damage that stop after 300 frames (`frozen`), the same on every path. At S=1 and 2 a shot of each window

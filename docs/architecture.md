@@ -119,7 +119,8 @@ This is an accident filter, not a security boundary.
   (a `record fact:` line) and acts on some. A keyboard grab of a shown window that mutter's rules grant takes the
   desktop's shortcuts (`src/xvfb/reverse/grabs.rs`), and a grab of the core keyboard gets the desktop's keys
   (`coreroute.rs`). A pointer grab that confines the pointer confines the desktop's (`confine.rs`), and a warp under a
-  hidden cursor locks it for relative motion (`warps.rs`). A SetInputFocus from one
+  hidden cursor locks it for relative motion (`warps.rs`; the X server's own moves of its pointers, as its screen
+  changes, are told apart by its RandR events, `src/xvfb/screenmove.rs`). A SetInputFocus from one
   shown window of a client to another moves the desktop's keyboard there (with the window extension). MIT-SCREEN-SAVER's Suspend
   becomes a global `org.freedesktop.ScreenSaver.Inhibit` on the session bus, one cookie per suspending X client,
   released when its last Suspend(False) arrives or the client goes (`src/xvfb/idle.rs`), so an X video player keeps

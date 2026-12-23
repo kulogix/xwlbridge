@@ -282,28 +282,40 @@ fn confines() -> std::sync::MutexGuard<'static, HashMap<u32, u32>> {
 /// cursor.
 pub fn confining_grab() -> bool {
     #[cfg(test)]
-    if !READS_SHARED_GRABS.with(std::cell::Cell::get) {
-        return false;
+    if let Some(held) = THREADS_GRAB.with(std::cell::Cell::get) {
+        return held;
     }
     !confines().is_empty()
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests only: whether this thread reads the process-wide grab state.
+    /// Tests only: whether a client holds a confining grab as far as this
+    /// thread knows; None: it reads the process-wide grab state.
     /// The tests run in parallel in one process, and one that records a
     /// client's confining grab (or sets the state itself) would make every
     /// hidden-cursor bed test running at that moment lock the desktop's
     /// pointer; a test that is about the shared state opts in
-    /// ([`read_shared_grabs`]).
-    static READS_SHARED_GRABS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// ([`read_shared_grabs`]), and one that needs a grab has its own
+    /// ([`with_confining_grab`]).
+    static THREADS_GRAB: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(Some(false)) };
 }
 
 /// Tests only: this thread reads the process-wide grab state (see
-/// `READS_SHARED_GRABS`).
+/// `THREADS_GRAB`).
 #[cfg(test)]
 pub fn read_shared_grabs() {
-    READS_SHARED_GRABS.with(|c| c.set(true));
+    THREADS_GRAB.with(|c| c.set(None));
+}
+
+/// Tests only: `f`, while a client holds a confining grab as far as this
+/// thread knows (see `THREADS_GRAB`).
+#[cfg(test)]
+pub fn with_confining_grab<T>(f: impl FnOnce() -> T) -> T {
+    let before = THREADS_GRAB.with(|c| c.replace(Some(true)));
+    let out = f();
+    THREADS_GRAB.with(|c| c.set(before));
+    out
 }
 
 /// Forgets every client's grab, at the start and end of a RECORD thread's

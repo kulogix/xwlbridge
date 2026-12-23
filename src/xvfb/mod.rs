@@ -121,6 +121,8 @@ mod reverse;
 pub(crate) mod sessiond;
 // Xvnc's RFB SetDesktopSize: one RandR output per desktop monitor (rfb.rs)
 mod rfb;
+// the X server's own moves of its pointers when its screen changes
+mod screenmove;
 // the HiDPI XSETTINGS manager and Xft resources (settings.rs)
 mod settings;
 // XShape's regions and the mask around a shaped shown window (reverse.rs)
@@ -1931,6 +1933,9 @@ struct Agent {
     /// A raw motion whose core event (the server's word on where the pointer
     /// went) hasn't come yet; see motion.rs.
     pending: Option<PendingMotion>,
+    /// The X screen's monitors: a move of the X server's own, as one goes
+    /// away, is no client's.
+    screens: screenmove::ScreenMoves,
     /// XTest moves RECORD saw, and the agent's pairing of them with raw motion.
     motions: Arc<motion::MotionLog>,
     pairing: motion::Pairing,
@@ -2432,6 +2437,7 @@ impl Agent {
             pos: None,
             pos_dirty: false,
             pending: None,
+            screens: screenmove::ScreenMoves::default(),
             motions,
             pairing: motion::Pairing::default(),
             ledger,
@@ -2783,6 +2789,9 @@ impl Agent {
                     | randr::NotifyMask::CRTC_CHANGE
                     | randr::NotifyMask::OUTPUT_CHANGE,
             )?;
+            self.screens = screenmove::ScreenMoves::read(&self.conn, self.root)?;
+            let at = self.conn.query_pointer(self.root)?.reply()?;
+            self.pos = Some((at.root_x, at.root_y));
         }
         self.sync_screen()?;
         self.sync_cursor()?;
@@ -2921,6 +2930,7 @@ impl Agent {
                 return;
             }
         }
+        self.screens.event(&ev, self.pos);
         match ev {
             Event::XinputRawKeyPress(e) => {
                 let sig = raw_sig(KEY_PRESS, e.detail, e.time, &[], &[], &[]);
@@ -3029,15 +3039,12 @@ impl Agent {
             // -showwindows / -reverseinput: the core pointer's motion, through
             // our grab (the shield's MotionNotify, which is down)
             Event::XinputMotion(e) if self.reverse.is_some() && e.deviceid == CORE_POINTER => {
-                let forward = match self.pending.take() {
-                    Some(p) if p.time == e.time => p.forward,
-                    _ => true,
-                };
+                let at = ((e.root_x >> 16) as i16, (e.root_y >> 16) as i16);
+                let forward = self.pointer_moved(e.time, at);
                 // the seat's moves without a raw event too (Xwayland's warp
                 // to where the desktop's pointer entered goes through
                 // miPointerMove with POINTER_NORAW): the desktop's own
                 let forward = forward && !self.seat_drops(e.sourceid);
-                self.pos = Some(((e.root_x >> 16) as i16, (e.root_y >> 16) as i16));
                 self.pos_dirty |= forward;
                 // (where the bridge's raise of a shown window may move its sprite)
                 if let (Some(_), Some((x, y))) = (&self.sprite_held, self.pos) {
@@ -3045,15 +3052,7 @@ impl Agent {
                 }
             }
             Event::MotionNotify(e) => {
-                // where the server put the pointer: settles the raw motion,
-                // and goes where it went (same server time); otherwise a
-                // client warped the pointer (no raw event), which goes to the
-                // desktop as it always did
-                let forward = match self.pending.take() {
-                    Some(p) if p.time == e.time => p.forward,
-                    _ => true,
-                };
-                self.pos = Some((e.root_x, e.root_y));
+                let forward = self.pointer_moved(e.time, (e.root_x, e.root_y));
                 self.pos_dirty |= forward;
             }
             // another client grabbed the pointer: crossing events take it away
@@ -3335,6 +3334,31 @@ impl Agent {
             self.top,
             &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE),
         );
+    }
+
+    /// The core pointer's motion of server time `time`: where the server put
+    /// the pointer. Whether it goes to the desktop: the raw motion of the
+    /// same time, which it settles, says so; without one a client warped the
+    /// pointer, which goes there as it always did, or the X server moved it
+    /// itself as its screen changed, which nobody asked of the desktop's.
+    fn pointer_moved(&mut self, time: u32, at: (i16, i16)) -> bool {
+        let last = self.pos.replace(at);
+        if let Some(p) = self.pending.take()
+            && p.time == time
+        {
+            self.screens.moved();
+            return p.forward;
+        }
+        if last.is_some_and(|last| self.screens.explain(last, at)) {
+            crate::vlog!(
+                "xvfb: the X server moved its pointer to {},{} as its screen changed: the desktop's stays",
+                at.0,
+                at.1
+            );
+            return false;
+        }
+        self.screens.moved();
+        true
     }
 
     /// A raw motion went without its core event (another client holds a
@@ -5590,6 +5614,11 @@ mod tests {
         /// Xvnc's private RFB socket (an Xvnc's only).
         pub(super) fn rfb_socket(&self) -> Option<std::path::PathBuf> {
             self._dir.as_ref().map(|d| d.0.join(super::XVNC_SOCKET))
+        }
+
+        /// -engine xwayland: what asks for its screen's size.
+        pub(super) fn resizer(&self) -> Option<super::wlhost::Resizer> {
+            self._host.as_ref().map(super::wlhost::Host::resizer)
         }
 
         /// The X server's process id.

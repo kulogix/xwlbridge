@@ -110,6 +110,7 @@ use super::gtkshell::{
     gtk_shell::{gtk_shell1, gtk_surface1},
 };
 use super::identity;
+use super::screenmove::ScreenMoves;
 use super::selfdrag;
 use super::settings;
 use super::shape;
@@ -4297,6 +4298,9 @@ struct State {
     enter_serial: u32,
     /// Where the reverse pointer was last put (root coordinates).
     last_pos: Option<(i16, i16)>,
+    /// The X screen's monitors: as one goes away the X server moves the
+    /// pointer itself (`client_moved_pointer`).
+    screens: ScreenMoves,
     /// The desktop's pointer left our windows, and the X pointer with it
     /// (`away`); the window it stands under then on the stock engines.
     away: Option<away::Away>,
@@ -4730,6 +4734,7 @@ fn new_state(
         ),
     )?;
     x.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)?;
+    let screens = ScreenMoves::follow(&x, root);
     let atom =
         |name: &[u8]| -> Result<u32, AnyError> { Ok(x.intern_atom(false, name)?.reply()?.atom) };
     let atoms = Atoms {
@@ -5012,6 +5017,7 @@ fn new_state(
         keyboard_enter_serial: 0,
         enter_serial: 0,
         last_pos: None,
+        screens,
         away: None,
         cover,
         cursor_due: false,
@@ -8848,6 +8854,9 @@ impl State {
         if self.cover_event(&ev, seq) {
             return;
         }
+        if self.screens.event(&ev, self.last_pos) {
+            self.screen_changed();
+        }
         // the reverse master's XI_Enter/XI_Leave (`crossing`)
         if self.crossing.event(&self.x, &ev, seq) {
             return;
@@ -11195,18 +11204,20 @@ impl State {
             });
             return;
         }
+        // mouse-look: a client that hid the cursor and moved the pointer
+        // itself (a warp to the centre, typically) wants relative motion
+        let hidden = |s: &Self| s.lock.is_none() && s.cursor.as_ref().is_some_and(|c| c.blank);
+        let warp = hidden(self)
+            .then(|| self.client_moved_pointer())
+            .flatten()
+            // (asked again: the X events it worked may have shown the cursor,
+            // or locked the pointer for a client's grab)
+            .filter(|_| hidden(self));
         let Some(pos) = self.to_desk(w, sx, sy) else {
             return;
         };
         let (x, y) = selfdrag::root_position(pos, self.screen, f64::from(self.scale()));
-        // mouse-look: a client that hid the cursor and moved the pointer
-        // itself (a warp to the centre, typically) wants relative motion
-        if self.lock.is_none()
-            && self.cursor.as_ref().is_some_and(|c| c.blank)
-            && let Some(last) = self.last_pos
-            && let Some(now) = self.query_pointer()
-            && now != last
-        {
+        if let Some((last, now)) = warp {
             crate::log!(
                 "-showwindows: the client moved the hidden pointer ({},{} -> {},{}): locking the desktop's pointer for relative motion",
                 last.0,
@@ -12086,6 +12097,7 @@ impl State {
     /// fixer told its request number, and a request after it, so that what
     /// the X server does after the motion has a later one (`crossing`).
     fn fake_motion(&mut self, detail: u8, x: i16, y: i16) {
+        self.screens.moved();
         // -engine xwayland: an absolute motion goes through the seat (and
         // so does mouse-look, `relative_motion`); a relative one is XTest's
         // only while XTest is the sink, after the seat's input

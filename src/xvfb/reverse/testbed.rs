@@ -315,6 +315,8 @@ pub(super) struct Books {
     pub confines: Vec<Confinement>,
     /// The live `zwp_confined_pointer_v1` objects.
     pub confined: HashSet<u32>,
+    /// The live locked and confined pointers' surfaces, by the object.
+    constrained: HashMap<u32, u32>,
     /// How many `wl_shm.create_pool` came: a resize should reuse them.
     pub pools_made: u32,
     /// Every wl_shm_pool's current size in bytes. A destroyed pool keeps
@@ -517,6 +519,17 @@ impl Books {
         self.objects.remove(&object);
         self.destroys.push(object);
         out.extend(message(1, 1, &object.to_ne_bytes()));
+    }
+
+    /// The locked or confined pointer `object` is asked for on `surface`, which may have one at a time (mutter's
+    /// `init_pointer_constraint`; the bridge has one seat).
+    fn constrain(&mut self, object: u32, surface: u32) {
+        if self.constrained.values().any(|s| *s == surface) {
+            self.errors.push(format!(
+                "zwp_pointer_constraints_v1: the pointer was already requested to be locked or confined on wl_surface@{surface}"
+            ));
+        }
+        self.constrained.insert(object, surface);
     }
 
     /// A popup's parent going while the popup is up (mutter's `on_parent_surface_unmapped`).
@@ -1158,6 +1171,8 @@ impl Books {
                     if let Some(xdg) = xdg {
                         self.parent_goes(xdg, "the wl_surface");
                     }
+                    // (its constraints go with it, their objects stay)
+                    self.constrained.retain(|_, surface| *surface != id);
                     self.destroyed(id, &mut out);
                 }
                 // wl_surface.attach(buffer, x, y)
@@ -1434,6 +1449,7 @@ impl Books {
                 (_, Some(Kind::DataSource), _) => {}
                 // zwp_pointer_constraints_v1.lock_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 1) => {
+                    self.constrain(arg(0), arg(1));
                     self.objects.insert(arg(0), Kind::LockedPointer);
                     self.locked_pointer_ids.push(arg(0));
                     self.lock_pointers.push((arg(1), arg(2), arg(4)));
@@ -1441,6 +1457,7 @@ impl Books {
                 // confine_pointer(new_id, surface, pointer, region, lifetime)
                 (_, Some(Kind::PointerConstraints), 2) => {
                     let (new, surface, region) = (arg(0), arg(1), arg(3));
+                    self.constrain(new, surface);
                     if !self
                         .objects
                         .get(&surface)
@@ -1462,12 +1479,16 @@ impl Books {
                 }
                 (_, Some(Kind::Confined), 0) => {
                     self.confined.remove(&id);
+                    self.constrained.remove(&id);
                     self.destroyed(id, &mut out);
                 }
                 (_, Some(Kind::Confined), 1) => {}
                 (_, Some(Kind::PointerConstraints), 0) => self.destroyed(id, &mut out),
                 // locked_pointer.destroy/set_cursor_position_hint/set_region
-                (_, Some(Kind::LockedPointer), 0) => self.destroyed(id, &mut out),
+                (_, Some(Kind::LockedPointer), 0) => {
+                    self.constrained.remove(&id);
+                    self.destroyed(id, &mut out);
+                }
                 (_, Some(Kind::LockedPointer), 1) => {
                     let fixed = |w: u32| f64::from(w as i32) / 256.0;
                     self.hints.push((id, fixed(arg(0)), fixed(arg(1))));
@@ -2019,7 +2040,38 @@ impl Bed {
         presentation: bool,
         viewporter: bool,
     ) -> Option<Bed> {
-        let xvfb = crate::xvfb::tests::TestXvfb::start()?;
+        let engine = crate::config::EngineType::Xvfb;
+        Self::build_on(
+            engine,
+            mutter,
+            waiting,
+            activation,
+            manager_first,
+            wm_base_version,
+            presentation,
+            viewporter,
+        )
+    }
+
+    /// [`Bed::new`] on TigerVNC's Xvnc, whose screen and monitors change as the bridge changes them
+    /// ([`Bed::monitors`]). None where it is not installed.
+    pub(super) fn on_xvnc() -> Option<Bed> {
+        let engine = crate::config::EngineType::Xvnc;
+        Self::build_on(engine, false, [], true, false, 7, false, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_on(
+        engine: crate::config::EngineType,
+        mutter: bool,
+        waiting: impl IntoIterator<Item = u32>,
+        activation: bool,
+        manager_first: bool,
+        wm_base_version: u32,
+        presentation: bool,
+        viewporter: bool,
+    ) -> Option<Bed> {
+        let xvfb = crate::xvfb::tests::TestXvfb::start_engine(engine)?;
         let x = xvfb.connect();
         x.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
         let devs = create_master(&x).expect("the reverse master");
@@ -2170,6 +2222,12 @@ impl Bed {
     /// Another connection to the bed's X server (another X client, or the reverse thread's second one).
     pub(super) fn connect(&self) -> RustConnection {
         self._xvfb.connect()
+    }
+
+    /// The X screen's monitors become `monitors`, the way the bridge changes them on this engine
+    /// (`screenmove::tests::change`). Nothing of the bridge's runs meanwhile.
+    pub(super) fn monitors(&self, monitors: &[(i16, i16, u16, u16)]) {
+        crate::xvfb::screenmove::tests::change(&self._xvfb, monitors);
     }
 
     /// The bed's X server's process id.

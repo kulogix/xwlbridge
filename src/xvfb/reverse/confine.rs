@@ -395,7 +395,7 @@ impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use wayland_client::Proxy as _;
     use x11rb::connection::Connection as _;
     use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
@@ -404,7 +404,12 @@ mod tests {
     use super::super::testbed::Bed;
     use super::*;
 
-    fn grab_fact(client: u32, window: Window, confine_to: Window, status: u8) -> Fact {
+    pub(in crate::xvfb::reverse) fn grab_fact(
+        client: u32,
+        window: Window,
+        confine_to: Window,
+        status: u8,
+    ) -> Fact {
         Fact {
             client,
             time: 1,

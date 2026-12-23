@@ -238,7 +238,7 @@ impl State {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -373,7 +373,7 @@ mod tests {
 
     /// An X cursor of the client's: `glyph` of the cursor font, or an empty
     /// one (as a game hides it).
-    fn x_cursor(bed: &Bed, glyph: Option<u16>) -> u32 {
+    pub(in crate::xvfb::reverse) fn x_cursor(bed: &Bed, glyph: Option<u16>) -> u32 {
         let (c, x) = (bed.client.generate_id().unwrap(), &bed.client);
         if let Some(glyph) = glyph {
             let font = x.generate_id().unwrap();
@@ -399,7 +399,7 @@ mod tests {
     }
 
     /// `w`'s X cursor.
-    fn set_cursor(bed: &Bed, w: Window, cursor: u32) {
+    pub(in crate::xvfb::reverse) fn set_cursor(bed: &Bed, w: Window, cursor: u32) {
         bed.client
             .change_window_attributes(w, &ChangeWindowAttributesAux::new().cursor(cursor))
             .unwrap();
