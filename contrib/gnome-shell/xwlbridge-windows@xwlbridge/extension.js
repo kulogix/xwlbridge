@@ -617,7 +617,7 @@ export default class XwlbridgeWindows extends Extension {
         if (!(pid > 0))
             return;
         const tracked = {tag, pid, ids: [], shown: false, last: null, noFocus: false, opacity: 255, opacityActorId: 0,
-            grant: false,
+            grant: false, aboveAtMap: false,
             initialMinimized: false, initialMaximizeAxes: 0, initialPlace: null, restoreWarned: false, restoreRect: null,
             restorePending: false, wasMaximized: false, restoreAfterPlacement: false, restoreTries: 0,
             // E9b: hidden from the window list by the bridge (hide_from_window_list), whether show desktop hides
@@ -680,6 +680,7 @@ export default class XwlbridgeWindows extends Extension {
             if (tracked.desktopInhibited && !this._leaving && global.display.focus_window !== win)
                 this._queueLeaveDesktop(win);
         }));
+        tracked.ids.push(win.connect('notify::mapped', () => this._makeAboveAtMap(win, tracked)));
         tracked.ids.push(win.connect('shown', () => {
             // The first show: mutter has just placed the window and not painted it yet, so a waiting initial
             // position applied here is where the first frame appears (a move before this point is undone by
@@ -859,7 +860,8 @@ export default class XwlbridgeWindows extends Extension {
             flags |= STATE_MAX_VERT;
         if (win.is_fullscreen())
             flags |= STATE_FULLSCREEN;
-        if (win.is_above())
+        const tracked = this._windows.get(win)?.tracked;
+        if (win.is_above() || tracked?.aboveAtMap)
             flags |= STATE_ABOVE;
         if (win.has_focus())
             flags |= STATE_FOCUSED;
@@ -870,7 +872,6 @@ export default class XwlbridgeWindows extends Extension {
             if (showing && win.located_on_workspace(global.workspace_manager.get_active_workspace()))
                 flags |= STATE_VISIBLE;
         }
-        const tracked = this._windows.get(win)?.tracked;
         if (tracked?.sticky)
             flags |= STATE_STICKY;
         const workspace = win.is_on_all_workspaces() ? -1 : win.get_workspace()?.index() ?? -1;
@@ -1729,6 +1730,39 @@ export default class XwlbridgeWindows extends Extension {
         }
     }
 
+    // Keep-above. mutter's own calls for it raise the window as well. It has a Wayland window in its stack from the
+    // first buffer on, and a raise before that does nothing but log a critical (meta_window_set_stack_position_no_sync):
+    // a window that is not there yet is made above when it is.
+    _setAbove(win, tracked, above) {
+        const waits = tracked && win.get_layer() === Meta.StackLayer.LAST; // (in no layer: not in the stack)
+        if (tracked)
+            tracked.aboveAtMap = waits && above;
+        if (waits)
+            return;
+        if (above)
+            win.make_above();
+        else
+            win.unmake_above();
+    }
+
+    // mutter maps a window right after it put it in its stack, and then places and shows it.
+    _makeAboveAtMap(win, tracked) {
+        if (!tracked.aboveAtMap || !win.mapped)
+            return;
+        tracked.aboveAtMap = false;
+        win.make_above();
+        // mutter showed the window before the raise in that call (meta_window_flush_calc_showing), and the raise put it
+        // over the other windows that are above. It had put it under the focus window if it does not get the focus: a
+        // palette, and any window that one of those covers (it asks for attention then). A splash screen or a menu
+        // gets none either, but stays on top. So it goes back there.
+        const {DESKTOP, DOCK, MENU, SPLASHSCREEN} = Meta.WindowType;
+        const focus = global.display.focus_window;
+        if (tracked.shown && !win.minimized && focus && focus !== win && focus.is_above() &&
+            !focus.is_ancestor_of_transient(win) &&
+            (win.demands_attention || ![DESKTOP, DOCK, MENU, SPLASHSCREEN].includes(win.get_window_type())))
+            focus.raise();
+    }
+
     _applyInitialState(win, state, tracked = null) {
         // E3: remember the map-focus hint and who had the keyboard before
         // mutter focuses this window (mutter focuses a new toplevel on map)
@@ -1749,12 +1783,8 @@ export default class XwlbridgeWindows extends Extension {
             if (state.type !== undefined)
                 tracked.mapFocus.typed = state.type === 1 || state.type === 2 || state.type === 3;
         }
-        if (state.above !== undefined) {
-            if (state.above)
-                win.make_above();
-            else
-                win.unmake_above();
-        }
+        if (state.above !== undefined)
+            this._setAbove(win, tracked, state.above);
         if (state.attention !== undefined) {
             if (state.attention)
                 win.set_demands_attention();
@@ -2362,10 +2392,7 @@ export default class XwlbridgeWindows extends Extension {
         });
         add('SetAbove', (pid, [tag, above]) => {
             const win = this._find(tag, pid);
-            if (above)
-                win.make_above();
-            else
-                win.unmake_above();
+            this._setAbove(win, this._windows.get(win)?.tracked, above);
             if (!above && this._below.has(win))
                 this._belowEnforce();
             return null;

@@ -1280,6 +1280,27 @@ def main():
     pump(wl, 2, lambda: any(n == 'WindowGone' and a_[0] == tag_s for n, a_ in ext.signals))
     ext.signals.clear()
 
+    # -- a window that opens above has the place mutter gives it beside another one that is above: over it, and a
+    # palette under the focus window. (That no raise comes before mutter has the window in its stack is seen in the
+    # shell's log: run_windows_ext.sh.)
+    tag_t, tags_w = 'xwlbridge:99:0x400026', ('xwlbridge:99:0x400027', 'xwlbridge:99:0x400028')
+    over = [Toplevel(wl, tag_t, size=(240, 160))]
+    pump(wl, 5, lambda: (s := state_of(ext, tag_t)) is not None and s['shown'])
+    ext.call('SetAbove', '(sb)', tag_t, True)
+    for tag_w, kind, what in zip(tags_w, (1, 0), ('a palette is under the focus window', 'another window over it')):
+        click(tag_t)
+        ext.call('SetInitialState', '(sa{sv})', tag_w, {'above': GLib.Variant('b', True), 'type': GLib.Variant('u', kind)})
+        over.append(Toplevel(wl, tag_w, size=(600, 450)))
+        pump(wl, 5, lambda: (s := state_of(ext, tag_w)) is not None and s['shown'])
+        s = state_of(ext, tag_w)
+        check(f'SetInitialState{{above}} beside a window that is above: {what}',
+              s['above'] and (stack_index(ext, tag_w) < stack_index(ext, tag_t)) == (kind == 1),
+              (s, state_of(ext, tag_t)))
+    for t in over:
+        t.destroy()
+    pump(wl, 3, lambda: not any(state_of(ext, t) for t in (tag_t, *tags_w)))
+    ext.signals.clear()
+
     # -- an unknown type value before the window leaves it NORMAL (0)
     tag_u = 'xwlbridge:99:0x400005'
     ext.call('SetInitialState', '(sa{sv})', tag_u, {'type': GLib.Variant('u', 99)})
@@ -1317,7 +1338,7 @@ def main():
     # -- V26 UX-07: a window asked to start minimised paints no frame, and its first report is already
     # minimised and never VISIBLE
     tag_m = 'xwlbridge:99:0x400024'
-    ext.call('SetInitialState', '(sa{sv})', tag_m, {'minimized': GLib.Variant('b', True)})
+    ext.call('SetInitialState', '(sa{sv})', tag_m, {'minimized': GLib.Variant('b', True), 'above': GLib.Variant('b', True)})
     m = Toplevel(wl, tag_m, size=(400, 300))
     # and its Changed read (GetState can answer before it)
     ok = pump(wl, 5, lambda: (s := state_of(ext, tag_m)) is not None and s['minimized'] and
@@ -1328,6 +1349,11 @@ def main():
           ok and s is not None and bool(changes) and changes[0][4] & 2, (s, changes[:3]))
     check('initial minimized: never VISIBLE (not showing), and no frame painted',
           all(not a_[4] & 128 for a_ in changes) and m.frames == 0, (changes[:3], m.frames))
+    check('initial minimized and above: above from its first report', bool(changes) and changes[0][4] & 16, changes[:3])
+    ext.call('Minimize', '(sb)', tag_m, False)
+    above = f'global.display.list_all_windows().find(w => w.get_tag() === "{tag_m}").is_above()'
+    ok = pump(wl, 5, lambda: shell_eval(above) == (True, 'true'))
+    check('  ...and in mutter once it is shown', ok, state_of(ext, tag_m))
     m.destroy()
     pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_m for n, a_ in ext.signals))
     ext.signals.clear()

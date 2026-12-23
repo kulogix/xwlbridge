@@ -80,5 +80,9 @@ fi
 if grep -q "meta_window_is_focusable: assertion '!window->unmanaging' failed" "$LOG"; then
   echo "FAIL a window being unmanaged was focused (meta_window_is_focusable critical)"; rc=1
 fi
+# a window is raised (keep-above does that too) only once mutter has it in its stack, from its first buffer on
+if n=$(grep -c "meta_window_set_stack_position_no_sync: assertion" "$LOG"); then
+  echo "FAIL a window was raised $n times before it was in mutter's stack (meta_window_set_stack_position_no_sync critical)"; rc=1
+fi
 if [ $rc -ne 0 ] || [ $VERBOSE = 1 ]; then echo "--- gnome-shell log (tail)"; tail -60 "$LOG"; fi
 exit $rc
