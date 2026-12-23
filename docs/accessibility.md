@@ -65,7 +65,7 @@ Tests ran in real sessions: Ubuntu 24.04 "Ubuntu on Xorg" (native X11, Orca 46) 
 
 ## Without the proxy
 
-An app on the engine registers on the desktop's accessibility bus, and Orca may then follow a window nobody can see. With `-a11ybus` apps register on the display's own bus instead, but for a GTK 4 app that is started neither through the proxy nor as the bridge's wrapped command.
+An app on the engine registers on the desktop's accessibility bus, and Orca may then follow a window nobody can see. With `-a11ybus` apps register on the display's own bus instead, but for a GTK 4 app that is started neither through the proxy nor as the bridge's wrapped command, and an app that looks for its bus in the display's first moments, before the bridge has named its own there.
 
 With `-showwindows` the app's windows are visible and their accessibility is Xwayland's. In the tests where the app stays entirely on the engine, Orca's words were identical to Xwayland's for Java and Qt 6. `-showwindows` is experimental. With it the bridge itself publishes GNOME's settings (theme, high contrast, fonts, text scaling, cursor size) on the display, as XSETTINGS and X resources ([hidpi.md](hidpi.md#what-apps-learn)). The proxy's mirror then stays off, so Tk and Motif apps get no high contrast there, as on GNOME's own Xwayland.
 
