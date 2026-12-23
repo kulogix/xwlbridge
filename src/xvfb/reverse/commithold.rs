@@ -194,6 +194,18 @@ impl CommitHold {
         self.hold.is_some()
     }
 
+    /// Until when a hold waits for X to have another size than `size`, the one
+    /// it has: a window's frame may be made for that size already. For a
+    /// commit that needs no draw of the client's, the invisible first commit
+    /// of a window its counter freezes (`frame::commit_blank`). The time may
+    /// have passed: nothing ends a hold while the window is frozen, as
+    /// [`CommitHold::blocked`] is not asked then.
+    pub(super) fn sized_by(&self, size: (u16, u16)) -> Option<Instant> {
+        self.hold
+            .filter(|h| h.target != size)
+            .map(|h| h.since + h.limit)
+    }
+
     /// How long until the hold gives up (for the main loop's poll timeout).
     pub(super) fn remaining(&self, now: Instant) -> Option<Duration> {
         let h = self.hold?;
@@ -345,6 +357,18 @@ mod tests {
             h.blocked(at(6), (300, 200)),
             "no draw since X has this size again"
         );
+    }
+
+    #[test]
+    fn a_commit_without_a_draw_waits_for_the_size_alone_and_not_past_the_bound() {
+        let mut h = CommitHold::default();
+        assert_eq!(h.sized_by((200, 100)), None, "no hold");
+        h.hold((300, 200), at(0), false);
+        assert_eq!(h.sized_by((200, 100)), Some(at(100)));
+        assert_eq!(h.sized_by((300, 200)), None, "X has it: no draw needed");
+        assert!(h.holding(), "and the hold is the content's still");
+        h.x_configured((400, 300), at(50), false);
+        assert_eq!(h.sized_by((400, 300)), None, "another size came instead");
     }
 
     #[test]

@@ -32210,4 +32210,109 @@ pub(super) mod tests {
             }
         }
     }
+
+    // --- v_frozensize: the invisible commit of a frozen window and an X size on its way
+
+    /// v_frozensize B1: a window with its client's own shadow, placed on the desktop while its counter freezes it.
+    /// Its client changes the shadow: the frame stays and the X window goes around it, and the invisible commit
+    /// waits for that X size (with the size before it the frame was 200x120 for one commit). An X size that does not
+    /// come (a client that writes the shadow of a new scale and does not resize itself for it) is waited for as long
+    /// as a first frame waits, and the loop sleeps until then and after.
+    #[test]
+    fn a_frozen_windows_invisible_commit_waits_for_the_size_around_its_new_shadow() {
+        let mut bed = bed!(true, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        #[cfg(feature = "gnome")]
+        {
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &[]);
+        }
+        let (p, _) = unmapped_sync_window(&bed, false, true, 1);
+        set_extents(&bed, p, [26, 26, 23, 29]);
+        bed.client.map_window(p).unwrap();
+        redirect(&bed, p);
+        bed.settle();
+        advance(33);
+        bed.settle();
+        assert_eq!(all_blank_geometries(&bed, p), [(26, 23, 168, 88)], "placed");
+        set_extents(&bed, p, [10; 4]);
+        bed.settle();
+        assert_eq!(x_size(&bed, p), (188, 108), "around the same frame");
+        assert_eq!(
+            all_blank_geometries(&bed, p),
+            [(26, 23, 168, 88), (10, 10, 168, 88)],
+            "never a frame it does not have"
+        );
+        assert_eq!(bed.state.commit_timeout_ms(), None, "nothing to wait for");
+        #[cfg(feature = "gnome")]
+        {
+            new_layout(&mut bed, 2);
+            bed.settle();
+            let placed = all_blank_geometries(&bed, p);
+            assert_eq!(placed[2..], [(5, 5, 84, 44)], "at the new scale");
+            set_extents(&bed, p, [20; 4]);
+            bed.settle();
+            assert_eq!(all_blank_geometries(&bed, p), placed, "376x216 to come");
+            assert_eq!(bed.state.commit_timeout_ms(), Some(250), "the loop wakes");
+            let turns = loop_turns_over_a_second(&mut bed);
+            assert!(turns < 10, "{turns} turns over a second");
+            let now = all_blank_geometries(&bed, p);
+            assert_eq!(now[3..], [(10, 10, 74, 34)], "it did not");
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The window geometry of every invisible commit of `w`, each once in a row.
+    fn all_blank_geometries(bed: &Bed, w: Window) -> Vec<(i32, i32, i32, i32)> {
+        let blanks = blanks_of(bed, w);
+        assert_eq!(blanks.len(), content_count(bed, w), "no frame of its own");
+        let mut out: Vec<_> = blanks.iter().map(|c| c.geometry.unwrap()).collect();
+        out.dedup();
+        out
+    }
+
+    /// v_frozensize B2: the same with the bridge's title bar, which takes another height (GNOME's font): the frame
+    /// stays, X gives or takes the difference, and no invisible commit has the new title bar on the old content.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_frozen_windows_invisible_commit_waits_for_the_size_under_its_new_title_bar() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        if !dejavu_here() {
+            eprintln!("skipped: fontconfig has no DejaVu Sans here");
+            return;
+        }
+        use_fake_clock(&mut bed);
+        set_sync_scale(&mut bed, 1);
+        set_font(&mut bed, "DejaVu Sans 11");
+        let (p, _) = frozen_at_map(&mut bed);
+        advance(33);
+        bed.settle();
+        let placed = all_blank_geometries(&bed, p);
+        let [(x, y, 220, 177)] = placed[..] else {
+            panic!("placed: {placed:?}");
+        };
+        for font in ["DejaVu Sans 24", "DejaVu Sans 11"] {
+            bed.state
+                .apply_settings(&crate::xvfb::decor_settings::Settings {
+                    font_name: font.into(),
+                    gtk_theme: "Yaru".into(),
+                    ..Default::default()
+                });
+            // (in the loop's turn that reads the setting, before X answers)
+            bed.state.after_dispatch(&bed.qh);
+            bed.settle();
+            let header = bed.state.windows[&p].frame.header;
+            assert_eq!(header, if font.ends_with("24") { 45 } else { 37 });
+            assert_eq!(x_size(&bed, p), (220, 177 - header as u16), "{font}");
+            assert_eq!(
+                all_blank_geometries(&bed, p),
+                [(x, y, 220, 177)],
+                "{font}: the frame it had"
+            );
+        }
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
 }

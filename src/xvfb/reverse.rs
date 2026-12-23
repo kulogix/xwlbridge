@@ -13855,9 +13855,10 @@ impl State {
     /// come (`frame::Blank::deadline`, v_frozendialog): the transient that
     /// waits for it goes then. So does the time a window an odd value froze
     /// before its first frame is to be placed with an invisible first commit
-    /// (`frame::place_due`, v_frozenmap).
+    /// (`frame::place_due`, v_frozenmap), and the time such a commit waits at
+    /// most for the X size its frame is made for (`frame::sized_by`).
     ///
-    /// These last two count until a pass over the dirty windows started at or
+    /// These last three count until a pass over the dirty windows started at or
     /// after them (`dirty_pass`), not until the clock read here passed them:
     /// the pass tries a window before the rest of the turn's work, and one
     /// tried just before its time would then have nothing to wake the loop
@@ -13892,8 +13893,11 @@ impl State {
             .filter_map(|s| s.blank.as_ref())
             .filter_map(frame::Blank::deadline);
         let placed = self.windows.values().filter_map(frame::place_due);
+        // and those whose invisible commit waits for X to have a size
+        let sized = self.windows.values().filter_map(frame::sized_by);
         let untried = blanks
             .chain(placed)
+            .chain(sized)
             .filter(|due| self.dirty_pass.is_none_or(|pass| pass < *due))
             .map(until);
         let us = holds

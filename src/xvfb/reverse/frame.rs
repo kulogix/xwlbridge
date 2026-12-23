@@ -1101,6 +1101,16 @@ pub(super) fn place_due(s: &super::Shown) -> Option<Instant> {
     s.frame_sync.odd_since().map(|t| t + FROZEN_PLACE_AFTER)
 }
 
+/// Until when the invisible first commit of `s`, which its counter freezes
+/// without a frame, waits for the X size its commit hold is for
+/// ([`super::commithold::CommitHold::sized_by`]).
+pub(super) fn sized_by(s: &super::Shown) -> Option<Instant> {
+    if s.frames > 0 || !s.frame_sync.frozen() {
+        return None;
+    }
+    s.commit_hold.sized_by((s.width, s.height))
+}
+
 /// Whether a transient's first frame waits for its parent `p` (try_paint's
 /// review-F4 gate): `p` has no frame yet, and no invisible first commit
 /// (`Blank`) that mutter showed or whose bound passed. The gate and the
@@ -1174,7 +1184,8 @@ impl State {
     /// Returns whether `p` has a blank after the call.
     ///
     /// Only for a toplevel that is configured, has no frame, is frozen, does
-    /// not wait for its first size or a pre-map maximise's axes, has no ack
+    /// not wait for its first size, for an X size its frame is made for
+    /// ([`sized_by`]) or a pre-map maximise's axes, has no ack
     /// held for an X resize, and is neither iconic (R hides a minimised
     /// ancestor's transients, window.c:1815-1823: the wait is R's screen),
     /// suspended, nor an emulated game's presentation (it composes itself:
@@ -1222,6 +1233,14 @@ impl State {
             && !s.suspended
             && s.present.is_none())
         {
+            return had;
+        }
+        // X is about to have another size, for which the window's frame is made
+        // already (its client's new shadow, a title bar of another height):
+        // with the size X has now it is a rectangle the window never has.
+        // X's answer makes the window dirty, and the bound wakes the loop if
+        // none comes (`commit_timeout_ms`)
+        if sized_by(s).is_some_and(|until| now < until) {
             return had;
         }
         // its own parent first: one with no frame and no blank on screen has
