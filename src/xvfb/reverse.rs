@@ -4377,6 +4377,10 @@ struct State {
     /// A `wl_pointer.leave` came with a button down and is not carried out
     /// yet (`leave_now`).
     leave_due: bool,
+    /// The desktop was asked for a grab of its own (a move, a resize, the
+    /// window menu) with the button that is down: a leave is its start then,
+    /// and an enter its end (`only_surface_changed`).
+    grab_asked: bool,
     /// The last left click on a title bar: (window, when, content x, y), for
     /// the double-click titlebar action.
     last_title_click: Option<(Window, Instant, f64, f64)>,
@@ -5050,6 +5054,7 @@ fn new_state(
         frame_buttons: Vec::new(),
         control_held: None,
         leave_due: false,
+        grab_asked: false,
         last_title_click: None,
         cursor_shape_manager: None,
         cursor_shape: None,
@@ -6134,6 +6139,7 @@ impl State {
         };
         t.resize(seat, serial, edge);
         s.dragged = DraggedSide::asked(edge);
+        self.grab_asked = true;
         true
     }
 
@@ -6302,6 +6308,7 @@ impl State {
                             );
                             self.header_press_at = Some(Instant::now());
                             t._move(seat, serial);
+                            self.grab_asked = true;
                         }
                         return true;
                     }
@@ -6349,7 +6356,7 @@ impl State {
     /// frame sends the pointer's whole root pixel (`_GTK_SHOW_WINDOW_MENU`),
     /// so the menu opens at the pointer's pixel: floored, as R's.
     fn show_window_menu(
-        &self,
+        &mut self,
         w: Window,
         t: &xdg_toplevel::XdgToplevel,
         serial: u32,
@@ -6360,7 +6367,7 @@ impl State {
 
     /// GNOME's window menu at the surface-local point `at` (logical).
     pub(super) fn show_window_menu_at(
-        &self,
+        &mut self,
         t: &xdg_toplevel::XdgToplevel,
         serial: u32,
         at: (i32, i32),
@@ -6369,6 +6376,7 @@ impl State {
             return;
         };
         t.show_window_menu(seat, serial, at.0.max(0), at.1.max(0));
+        self.grab_asked = true;
     }
 
     /// Carries out a titlebar click action. `lower` has no xdg_toplevel

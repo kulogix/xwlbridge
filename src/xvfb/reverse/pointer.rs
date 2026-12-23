@@ -80,7 +80,11 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 surface_y,
             } => {
                 let at = state.surface_point(&surface, surface_x, surface_y);
-                if at.is_none_or(|(w, _)| state.pointer_on != Some(w)) {
+                let target = surface
+                    .data::<Target>()
+                    .copied()
+                    .or_else(|| surface.data::<Window>().map(|w| Target::Content(*w)));
+                if at.is_none_or(|(w, _)| !state.only_surface_changed(w, target)) {
                     state.leave_now();
                 }
                 let Some((w, (sx, sy))) = at else {
@@ -94,10 +98,6 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 // not get the keyboard back (it never takes the focus, or
                 // another client's window has it)
                 state.resize_grab_over();
-                let target = surface
-                    .data::<Target>()
-                    .copied()
-                    .or_else(|| surface.data::<Window>().map(|w| Target::Content(*w)));
                 crate::vlog!(
                     "-showwindows: pointer entered {w:#x} {target:?} at {sx},{sy} (surface {surface_x},{surface_y})"
                 );
@@ -222,6 +222,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     // wl_pointer gives Linux BTN_* codes; the header's
                     // actions are X buttons (1/2/3), as `button()` maps them
                     let xb = x_button(button).map_or(button, u32::from);
+                    if state.buttons_down.is_empty() && state.frame_buttons.is_empty() {
+                        state.grab_asked = false;
+                    }
                     // (a button already down has the pointer, as an X grab
                     // does: the client's, or the frame's)
                     let consumed = state.buttons_down.is_empty()
@@ -422,13 +425,24 @@ impl State {
         self.apply_cursor();
     }
 
-    /// Carries out a `wl_pointer.leave` that came with a button down and was
-    /// not followed by an enter on the same window. Mutter keeps the focus of
-    /// a held button from other windows only
+    /// Whether an enter on surface `target` of `w`, right after a leave that
+    /// came with a button down, is only a change of surface under that
+    /// button. Mutter keeps the focus of a held button from other windows only
     /// (`meta_wayland_pointer_get_implicit_grab_surface`): between the
     /// surfaces of one, the content and the title bar, it sends a leave and an
-    /// enter, and nothing left then (on GNOME's own Xwayland the X client's
-    /// grab goes on).
+    /// enter, and nothing left then (on GNOME's own Xwayland, whose windows
+    /// have one surface, the X client's grab goes on). It never does so from
+    /// a surface to itself, and once the bridge asked for a grab of the
+    /// desktop's (a move, a resize, the window menu) that grab has come and
+    /// gone between the two, with the button's release: a bridge that was
+    /// busy meanwhile reads both in one turn.
+    fn only_surface_changed(&self, w: Window, target: Option<Target>) -> bool {
+        self.pointer_on == Some(w) && self.pointer_target != target && !self.grab_asked
+    }
+
+    /// Carries out a `wl_pointer.leave` that came with a button down, unless
+    /// an enter showed that only the surface changed
+    /// (`only_surface_changed`).
     pub(super) fn leave_now(&mut self) {
         if std::mem::take(&mut self.leave_due) {
             self.pointer_leave_effects();

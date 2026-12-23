@@ -127,6 +127,7 @@ impl State {
             );
             self.header_press_at = Some(Instant::now());
             t._move(seat, serial);
+            self.grab_asked = true;
         }
     }
 

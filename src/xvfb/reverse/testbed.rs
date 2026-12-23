@@ -16755,22 +16755,36 @@ pub(super) mod tests {
         assert_eq!(header_did(&mut bed, w), (vec![], 1, 0, 0), "a move");
     }
 
-    /// mutter moving the pointer's focus from `w`'s content surface to its
-    /// header (`back`: to the content again) with a button down: the leave
-    /// and the enter in one dispatch, each with its frame, then a motion, at
-    /// content-local `p`.
+    /// A surface of a framed window, and the pointer on it.
     #[cfg(feature = "gnome")]
-    fn cross_surfaces(bed: &mut Bed, w: Window, back: bool, p: (f64, f64)) {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Part {
+        Content,
+        Header,
+    }
+
+    /// The surface of `w` that `part` is, and content-local `p` on it.
+    #[cfg(feature = "gnome")]
+    fn on_part(bed: &Bed, w: Window, part: Part, p: (f64, f64)) -> (u32, (f64, f64)) {
         let s = &bed.state.windows[&w];
-        let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
-        let content = s.surface.id().protocol_id();
-        let (ox, oy) = s.frame.content_origin();
-        let (from, to, at) = if back {
-            let at = (p.0 + f64::from(ox), p.1 + f64::from(oy));
-            (header, content, at)
+        if part == Part::Header {
+            let header = s.chrome.as_ref().unwrap().surface.id().protocol_id();
+            (header, (p.0, p.1 + f64::from(s.frame.header)))
         } else {
-            (content, header, (p.0, p.1 + f64::from(s.frame.header)))
-        };
+            let (ox, oy) = s.frame.content_origin();
+            let at = (p.0 + f64::from(ox), p.1 + f64::from(oy));
+            (s.surface.id().protocol_id(), at)
+        }
+    }
+
+    /// mutter moving the pointer's focus from surface `from` of `w` to `to`:
+    /// the leave and the enter in one dispatch, each with its frame, then a
+    /// motion, at content-local `p`. Between the two of them a button is held
+    /// all the while, or a grab of the desktop's came and went.
+    #[cfg(feature = "gnome")]
+    fn cross(bed: &mut Bed, w: Window, from: Part, to: Part, p: (f64, f64)) {
+        let (from, _) = on_part(bed, w, from, p);
+        let (to, at) = on_part(bed, w, to, p);
         let pointer = wl_pointer_id(bed);
         let mut a = 950u32.to_ne_bytes().to_vec();
         a.extend_from_slice(&from.to_ne_bytes());
@@ -16791,15 +16805,35 @@ pub(super) mod tests {
         bed.settle();
     }
 
+    /// The core pointer events the client got since, with their y.
     #[cfg(feature = "gnome")]
-    #[test]
-    fn a_held_button_stays_down_from_the_content_to_the_title_bar_and_back() {
-        // a selection dragged over the window's own title bar: the client
-        // keeps the button until the user lets it go, as on R
-        use crate::xvfb::decor::Button::Close;
-        let Some((mut bed, w)) = header_bed() else {
-            return;
-        };
+    fn pointer_events(bed: &mut Bed) -> Vec<(&'static str, i16)> {
+        bed.settle();
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut out = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            match ev {
+                x11rb::protocol::Event::ButtonPress(e) => out.push(("press", e.event_y)),
+                x11rb::protocol::Event::ButtonRelease(e) => out.push(("release", e.event_y)),
+                x11rb::protocol::Event::MotionNotify(e) => out.push(("motion", e.event_y)),
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// [`pointer_events`] of the buttons alone.
+    #[cfg(feature = "gnome")]
+    fn button_events(bed: &mut Bed) -> Vec<(&'static str, i16)> {
+        let mut e = pointer_events(bed);
+        e.retain(|e| e.0 != "motion");
+        e
+    }
+
+    /// The client takes the pointer's events on its window `w`.
+    #[cfg(feature = "gnome")]
+    fn takes_pointer(bed: &Bed, w: Window) {
         bed.client
             .change_window_attributes(
                 w,
@@ -16809,62 +16843,278 @@ pub(super) mod tests {
             )
             .unwrap();
         bed.client.sync().unwrap();
-        let seen = |bed: &mut Bed| -> Vec<(&'static str, i16)> {
-            bed.settle();
-            bed.state.x.sync().unwrap();
-            bed.client.sync().unwrap();
-            let mut out = Vec::new();
-            while let Some(ev) = bed.client.poll_for_event().unwrap() {
-                match ev {
-                    x11rb::protocol::Event::ButtonPress(e) => out.push(("press", e.event_y)),
-                    x11rb::protocol::Event::ButtonRelease(e) => out.push(("release", e.event_y)),
-                    x11rb::protocol::Event::MotionNotify(e) => out.push(("motion", e.event_y)),
-                    _ => {}
-                }
-            }
-            out
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_held_button_stays_down_from_the_content_to_the_title_bar_and_back() {
+        // a selection dragged over the window's own title bar: the client
+        // keeps the button until the user lets it go, as on R
+        use crate::xvfb::decor::Button::Close;
+        let Some((mut bed, w)) = header_bed() else {
+            return;
         };
+        takes_pointer(&bed, w);
         let mut hand = Hand::on(&mut bed, w, (100.0, 60.0));
-        seen(&mut bed);
+        pointer_events(&mut bed);
         hand.press(&mut bed, LEFT);
-        assert_eq!(seen(&mut bed), [("press", 60)]);
+        assert_eq!(pointer_events(&mut bed), [("press", 60)]);
         let c = control_at(&bed, w, Close);
-        cross_surfaces(&mut bed, w, false, (c.0, -20.0));
-        assert_eq!(seen(&mut bed), [("motion", -20)], "over the title bar");
+        cross(&mut bed, w, Part::Content, Part::Header, (c.0, -20.0));
+        assert_eq!(
+            pointer_events(&mut bed),
+            [("motion", -20)],
+            "over the title bar"
+        );
         assert_eq!(hand.look(&bed), (None, None), "the client has the button");
-        cross_surfaces(&mut bed, w, true, (100.0, 30.0));
-        assert_eq!(seen(&mut bed), [("motion", 30)], "back in the content");
+        cross(&mut bed, w, Part::Header, Part::Content, (100.0, 30.0));
+        assert_eq!(
+            pointer_events(&mut bed),
+            [("motion", 30)],
+            "back in the content"
+        );
         hand.release(&mut bed, LEFT);
-        assert_eq!(seen(&mut bed), [("release", 30)]);
+        assert_eq!(pointer_events(&mut bed), [("release", 30)]);
         // a real leave with the button down (the desktop took the pointer)
         // releases it in the same dispatch, as before
         hand.press(&mut bed, LEFT);
-        seen(&mut bed);
+        pointer_events(&mut bed);
         wl_leave(&mut bed, w, 990);
-        assert_eq!(seen(&mut bed), [("release", 30)]);
+        assert_eq!(pointer_events(&mut bed), [("release", 30)]);
         assert_eq!(bed.state.pointer_on, None);
         // a control held from the title bar down over the content stays held,
         // and the frame has every button pressed until it is let go
-        let mut hand = Hand::on(&mut bed, w, c);
+        let mut hand = Hand::on(&mut bed, w, (100.0, 30.0));
+        cross(&mut bed, w, Part::Content, Part::Header, c);
         hand.press(&mut bed, MIDDLE);
-        cross_surfaces(&mut bed, w, true, (100.0, 30.0));
+        cross(&mut bed, w, Part::Header, Part::Content, (100.0, 30.0));
         assert_eq!(hand.look(&bed), (None, Some(Close)));
         hand.press(&mut bed, RIGHT);
         hand.release(&mut bed, RIGHT);
         hand.release(&mut bed, MIDDLE);
         assert_eq!(hand.look(&bed), (None, None));
         let clicks = |v: Vec<(&'static str, i16)>| v.iter().filter(|e| e.0 != "motion").count();
-        assert_eq!(clicks(seen(&mut bed)), 0, "not the client's");
+        assert_eq!(clicks(pointer_events(&mut bed)), 0, "not the client's");
         // and the client has every button pressed while it has one down, over
         // the title bar too: no window menu
         header_did(&mut bed, w);
         hand.press(&mut bed, LEFT);
-        cross_surfaces(&mut bed, w, false, (c.0, -20.0));
+        cross(&mut bed, w, Part::Content, Part::Header, (c.0, -20.0));
         hand.press(&mut bed, RIGHT);
         hand.release(&mut bed, RIGHT);
         hand.release(&mut bed, LEFT);
-        assert_eq!(clicks(seen(&mut bed)), 4, "two presses, two releases");
+        assert_eq!(
+            clicks(pointer_events(&mut bed)),
+            4,
+            "two presses, two releases"
+        );
         assert_eq!(header_did(&mut bed, w), NOTHING);
+    }
+
+    /// frame-press-turn: a press on the frame whose whole drag comes in one
+    /// turn of the bridge (it was busy meanwhile): mutter's leave and its
+    /// enter back in one dispatch, and no release, which its grab took. No
+    /// keyboard event is between them on a window that never takes the
+    /// keyboard. The next click in the content is the client's.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_click_after_a_frame_drag_of_one_turn_is_the_clients() {
+        use crate::xvfb::decor::Button::Close;
+        use crate::xvfb::decor::{Edge, Hit, TitlebarAction};
+        use Part::{Content, Header};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum From {
+            Edge,
+            Title,
+            Control,
+            Menu,
+        }
+        for (from, back) in [
+            (From::Edge, Content),
+            (From::Edge, Header),
+            (From::Title, Header),
+            (From::Title, Content),
+            (From::Control, Content),
+            (From::Menu, Content),
+        ] {
+            let name = format!("{from:?}, back on the {back:?}");
+            let Some((mut bed, w)) = header_bed() else {
+                return;
+            };
+            bed.state.right_action = TitlebarAction::Menu;
+            takes_pointer(&bed, w);
+            let (p, part, code) = match from {
+                From::Edge => ((223.0, 60.0), Content, LEFT),
+                From::Title => ((60.0, -20.0), Header, LEFT),
+                From::Control => (control_at(&bed, w, Close), Header, LEFT),
+                From::Menu => ((60.0, -20.0), Header, RIGHT),
+            };
+            let mut hand = Hand::on(&mut bed, w, (100.0, 60.0));
+            if part == Header {
+                cross(&mut bed, w, Content, Header, p);
+            } else {
+                hand.to(&mut bed, p);
+                assert_eq!(bed.state.frame_hit(w, p), Hit::Edge(Edge::East));
+            }
+            hand.press(&mut bed, code);
+            if from == From::Control {
+                // (past the drag threshold: header-local)
+                let (_, at) = on_part(&bed, w, Header, (p.0 - 9.0, p.1));
+                wl_motion(&mut bed, 1001, at);
+            }
+            assert_eq!(button_events(&mut bed), [], "{name}: the frame's");
+            let (moves, menus) = match from {
+                From::Edge => (0, 0),
+                From::Title | From::Control => (1, 0),
+                From::Menu => (0, 1),
+            };
+            assert_eq!(header_did(&mut bed, w), (vec![], moves, menus, 0), "{name}");
+            let resizes = usize::from(from == From::Edge);
+            assert_eq!(bed.mutter.books().resizes.len(), resizes, "{name}");
+            let end = if back == Header {
+                (90.0, -20.0)
+            } else {
+                (110.0, 50.0)
+            };
+            cross(&mut bed, w, part, back, end);
+            assert_eq!(button_events(&mut bed), [], "{name}: back");
+            assert_eq!(hand.look(&bed).1, None, "{name}: nothing held");
+            if back == Header {
+                cross(&mut bed, w, Header, Content, (100.0, 60.0));
+            } else {
+                hand.to(&mut bed, (100.0, 60.0));
+            }
+            hand.press(&mut bed, LEFT);
+            assert_eq!(button_events(&mut bed), [("press", 60)], "{name}");
+            // and that button is held across the window's surfaces
+            cross(&mut bed, w, Content, Header, (90.0, -20.0));
+            assert_eq!(button_events(&mut bed), [], "{name}: still down");
+            hand.release(&mut bed, LEFT);
+            assert_eq!(button_events(&mut bed), [("release", -20)], "{name}");
+            assert_eq!(header_did(&mut bed, w), NOTHING, "{name}");
+        }
+    }
+
+    /// The same for a press the client got too: one on the content for which
+    /// the client asks a move or a resize (`_NET_WM_MOVERESIZE`), and one on
+    /// the resize border of a window that draws its own title bar. The
+    /// button comes up in X when the pointer is back, and not only at the
+    /// next click, as on GNOME's own Xwayland (`pointer_handle_enter`).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_button_is_let_go_after_a_drag_of_one_turn() {
+        use Part::{Content, Header};
+        for (direction, back) in [
+            (Some(8), Content),
+            (Some(8), Header),
+            (Some(4), Content),
+            (Some(4), Header),
+            (None, Content),
+        ] {
+            let name = format!("direction {direction:?}, back on the {back:?}");
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, 1);
+            let (w, p) = if direction.is_some() {
+                (shown_framed(&mut bed), (100.0, 60.0))
+            } else {
+                // 10 px outside the visible window's left edge
+                (shown_csd(&mut bed, 1, &[]), (16.0, 60.0))
+            };
+            takes_pointer(&bed, w);
+            let mut hand = Hand::on(&mut bed, w, p);
+            button_events(&mut bed);
+            hand.press(&mut bed, LEFT);
+            assert_eq!(button_events(&mut bed), [("press", 60)], "{name}");
+            if let Some(d) = direction {
+                bed.moveresize(w, d, 1);
+                bed.settle();
+            }
+            {
+                let b = bed.mutter.books();
+                let asked = (b.moves.len(), b.resizes.len());
+                let want = if direction == Some(8) { (1, 0) } else { (0, 1) };
+                assert_eq!(asked, want, "{name}");
+            }
+            let y = if back == Header { -20.0 } else { 50.0 };
+            cross(&mut bed, w, Content, back, (110.0, y));
+            assert_eq!(button_events(&mut bed), [("release", 60)], "{name}");
+            assert!(bed.state.buttons_down.is_empty(), "{name}");
+            if back == Header {
+                cross(&mut bed, w, Header, Content, (100.0, 70.0));
+            } else {
+                hand.to(&mut bed, (100.0, 70.0));
+            }
+            hand.press(&mut bed, LEFT);
+            hand.release(&mut bed, LEFT);
+            let click = [("press", 70), ("release", 70)];
+            assert_eq!(button_events(&mut bed), click, "{name}: the next click");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new(), "{name}");
+        }
+    }
+
+    /// A whole resize by the events mutter sends for it, in one turn of the
+    /// bridge: the press on the frame's right edge (`wl_pointer.button`), the
+    /// pointer's leave as mutter's grab begins, the drag's configures, the
+    /// release's, and the pointer's enter, of a window that never gets the
+    /// keyboard. The steps have the dragged side's sizes, the side ends with
+    /// the enter, and the next click in the content is the client's.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_resize_of_one_turn_by_its_own_events_ends_with_the_enter() {
+        use super::super::Dragged;
+        use wayland_client::protocol::wl_pointer;
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        set_sync_scale(&mut bed, 1);
+        let w = shown_framed_sized(&mut bed, (400, 225), Some(gtk3_16_9()));
+        takes_pointer(&bed, w);
+        let header = bed.state.windows[&w].frame.header;
+        let mut hand = Hand::on(&mut bed, w, (403.0, 112.0));
+        hand.press(&mut bed, LEFT);
+        assert_eq!(bed.mutter.books().resizes.len(), 1, "asked at the press");
+        assert_eq!(dragged_side(&bed, w), Dragged::Width);
+        let surface = bed.state.windows[&w].surface.clone();
+        let (ox, oy) = hand.origin;
+        // (one dispatch: the configures are read in the order they were sent,
+        // between the two pointer events)
+        let leave = wl_pointer::Event::Leave {
+            serial: 910,
+            surface: surface.clone(),
+        };
+        feed_pointer(&mut bed, leave);
+        feed_pointer(&mut bed, wl_pointer::Event::Frame);
+        let toplevel = toplevel_of(&bed, w);
+        let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+        for width in [400, 440, 483, 483] {
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, width, 225 + header, &[3]);
+        }
+        bed.queue.roundtrip(&mut bed.state).unwrap();
+        assert!(bed.state.leave_due, "no turn ended the leave meanwhile");
+        let enter = wl_pointer::Event::Enter {
+            serial: 911,
+            surface,
+            surface_x: 486.0 + ox,
+            surface_y: 112.0 + oy,
+        };
+        feed_pointer(&mut bed, enter);
+        feed_pointer(&mut bed, wl_pointer::Event::Frame);
+        assert_eq!(dragged_side(&bed, w), Dragged::Corner, "the drag is over");
+        bed.settle();
+        bed.damaged(w);
+        bed.settle();
+        let want = ((483, 271), (483, 271 + header));
+        assert_eq!(x_and_committed(&bed, w), want, "the right edge's size");
+        button_events(&mut bed);
+        hand.to(&mut bed, (100.0, 60.0));
+        hand.press(&mut bed, LEFT);
+        hand.release(&mut bed, LEFT);
+        let click = [("press", 60), ("release", 60)];
+        assert_eq!(button_events(&mut bed), click, "the client's");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
     #[cfg(feature = "gnome")]

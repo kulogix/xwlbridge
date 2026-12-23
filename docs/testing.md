@@ -193,6 +193,13 @@ The others:
   wait. A start-up race needs a busy machine to show: pin the container to a few CPUs (`--cpuset-cpus 0-3`) and set
   `LOAD=8` busy loops beside it. Before 0.4.0 about 1 start in 100 to 200 stalled that way on each engine (the
   window thread asleep in a Wayland roundtrip whose answer the ping thread had read).
+- `run_tray.sh BRIDGE [xwayland|xvnc|xvfb]`: clicks on an X app's tray icon in a GNOME session. `tray_probe.py` is the
+  StatusNotifierWatcher and makes the calls that GNOME's AppIndicator extension makes for a click in the top bar (a
+  double and a middle click, the wheel, the three entries of the icon's menu), with the desktop's pointer on the top
+  bar. The icon, an XEmbed one of a python-xlib client, must get that button and no other, the window that the pointer
+  was in before must get nothing and the desktop no button, and the pointer must come back onto the window at the right
+  place and click there (38 checks). On `-engine xwayland`, the default, the click goes through the Wayland seat, which
+  is off the X screen then.
 - `run_agent_restart.sh BRIDGE [xvnc|xvfb|xwayland] [RESTARTS]`: agent restarts under `-showwindows`. The bridge's
   agent is killed RESTARTS times (20 by default and at most, 22 s apart), as a client killing it would (`xkill` on the window the
   core keyboard's focus is on), and the bridge restarts it. Before the first restart and after each one, xev, a

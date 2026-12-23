@@ -449,7 +449,7 @@ pub(super) mod tests {
         c.sync().unwrap();
     }
 
-    /// (window, "enter" or "leave" or "press", detail, x, y) of the core
+    /// (window, "enter", "leave", "press" or "release", detail, x, y) of the core
     /// events the client got, none of them a SendEvent, all in mode Normal.
     fn got(bed: &Bed) -> Vec<(Window, &'static str, u8, i16, i16)> {
         bed.client.sync().unwrap();
@@ -467,6 +467,9 @@ pub(super) mod tests {
                 }
                 Event::ButtonPress(e) => {
                     out.push((e.event, "press", e.detail, e.event_x, e.event_y));
+                }
+                Event::ButtonRelease(e) => {
+                    out.push((e.event, "release", e.detail, e.event_x, e.event_y));
                 }
                 _ => {}
             }
@@ -540,6 +543,44 @@ pub(super) mod tests {
         match on {
             On::Seat => (0, 1),
             On::Stock => (3, 4),
+        }
+    }
+
+    /// frame-press-turn: a leave and an enter on the same surface in one turn
+    /// of the bridge, with the client's button down. Mutter sends that for a
+    /// grab of its own that came and went meanwhile and took the release (a
+    /// held button's own focus change is from one surface to another), so the
+    /// button comes up at the enter, as GNOME's own Xwayland lets it go
+    /// (`pointer_handle_enter`), and the window hears of the leave.
+    #[test]
+    fn a_held_button_is_let_go_when_the_same_surface_is_left_and_entered() {
+        for on in [On::Stock, On::Seat] {
+            let Some(mut bed) = recent(on) else {
+                continue;
+            };
+            let w = shown(&mut bed, (40, 40, 200, 150));
+            let more = ChangeWindowAttributesAux::new().event_mask(
+                EventMask::ENTER_WINDOW
+                    | EventMask::LEAVE_WINDOW
+                    | EventMask::BUTTON_PRESS
+                    | EventMask::BUTTON_RELEASE,
+            );
+            bed.client.change_window_attributes(w, &more).unwrap();
+            bed.client.sync().unwrap();
+            enter(&mut bed, w, (50.0, 60.0));
+            press(&mut bed, true);
+            done(&mut bed);
+            let kinds = |bed: &Bed| got(bed).iter().map(|e| e.1).collect::<Vec<_>>();
+            assert_eq!(kinds(&bed), ["enter", "press"], "{on:?}");
+            leave(&mut bed, w);
+            enter(&mut bed, w, (70.0, 80.0));
+            assert!(bed.state.buttons_down.is_empty(), "{on:?}");
+            done(&mut bed);
+            assert_eq!(kinds(&bed), ["release", "leave", "enter"], "{on:?}");
+            press(&mut bed, true);
+            press(&mut bed, false);
+            done(&mut bed);
+            assert_eq!(kinds(&bed), ["press", "release"], "{on:?}: the next click");
         }
     }
 

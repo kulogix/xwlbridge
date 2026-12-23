@@ -350,7 +350,8 @@ impl State {
                 p.1.round() as i32
             );
             // (menu_surface_point is surface-local already)
-            self.show_window_menu_at(t, serial, (p.0.round() as i32, p.1.round() as i32));
+            let t = t.clone();
+            self.show_window_menu_at(&t, serial, (p.0.round() as i32, p.1.round() as i32));
         } else if e.type_ == a.net_wm_moveresize {
             // [x_root, y_root, direction, button, source]: an interactive move
             // or resize for the press that is down now, as the desktop does it
@@ -392,6 +393,7 @@ impl State {
                         return;
                     }
                     t._move(seat, self.press_serial);
+                    self.grab_asked = true;
                     crate::log!(
                         "-showwindows: {:#x} asks for a move: the desktop moves its window",
                         e.window
