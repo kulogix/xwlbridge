@@ -276,8 +276,7 @@ ext_enable() {  # enables the extension for the next login (and now, where the r
   gs_set_list enabled-extensions "${items[@]}" "$EXT_UUID" || return 1
   EXT_ENABLED=1
 }
-ext_disable() {  # undoes ext_enable (call it as: ext_disable || true)
-  timeout 5 gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1
+ext_disable() {  # undoes ext_enable (call it as: ext_disable || true); no gnome-extensions disable, as in uninstall.sh
   local en dis
   if en=$(gs_list enabled-extensions) && grep -qxF "$EXT_UUID" <<<"$en"; then
     mapfile -t rest < <(grep -vxF "$EXT_UUID" <<<"$en"); gs_set_list enabled-extensions "${rest[@]}"

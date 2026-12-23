@@ -67,7 +67,8 @@ gs_drop() {  # gs_drop KEY ITEM: removes ITEM from the list KEY
   timeout 5 gsettings set org.gnome.shell "$1" "[$out]" 2>/dev/null
 }
 if grep -qxF "extension-enabled $EXT_UUID" "$MANIFEST"; then
-  timeout 5 gnome-extensions disable "$EXT_UUID" >/dev/null 2>&1
+  # (a running GNOME Shell stops it when it is off the list. gnome-extensions disable is not used: it returns before
+  # GNOME Shell's own change is stored, and that puts the UUID in disabled-extensions after we looked there)
   if gs_drop enabled-extensions "$EXT_UUID" && gs_drop disabled-extensions "$EXT_UUID"; then
     say "disabled the GNOME Shell extension $EXT_UUID"
   else

@@ -230,7 +230,8 @@ case $1 in
   info) printf '%s\n  State: %s\n' "$2" "$(cat "$FAKE_DIR/ext_state" 2>/dev/null || echo ACTIVE)";;
   enable) if [ -e "$FAKE_DIR/ext_write_delay" ]; then ( sleep 0.3; move disabled-extensions enabled-extensions "$2" ) &
     else move disabled-extensions enabled-extensions "$2"; fi;;
-  disable) move enabled-extensions disabled-extensions "$2";;
+  disable) if [ -e "$FAKE_DIR/ext_write_delay" ]; then ( sleep 0.3; move enabled-extensions disabled-extensions "$2" ) &
+    else move enabled-extensions disabled-extensions "$2"; fi;;
 esac
 EOS
 cat >"$T/fakegnome/gnome-shell" <<'EOS'
@@ -868,6 +869,22 @@ out=$(xinst "$H20")
 check "  ...a later upgrade leaves it out (extension=off)" bash -c '[ ! -e "$1" ] && grep -q "not installed (extension=off" <<<"$2"' _ "$E20" "$out"
 xuninst "$H20" >/dev/null
 check "  ...uninstall keeps the user's other extensions" bash -c '[ -d "$1/.local/share/gnome-shell/extensions/someone@else" ] && [ "$(cat "$2/gsettings.d/enabled-extensions")" = "['"'"'someone@else'"'"']" ]' _ "$H20" "$FX"
+# a running GNOME Shell stores a change after gnome-extensions has returned: the UUID stays in neither list, and the
+# user's own entries in both are as they were
+HL=$T/home_lists; G=$FX/gsettings.d; EN="'b@two', 'a@one'"; : >"$FX/shell_knows_ext"; : >"$FX/ext_write_delay"
+for how in "uninstall.sh" "install.sh --no-extension" "uninstall.sh, turned off by the user before"; do
+  rm -rf "$HL"; mkdir -p "$HL"; printf '%s\n' "[$EN]" >"$G/enabled-extensions"; printf '%s\n' "['z@off', 'y@off']" >"$G/disabled-extensions"
+  xinst "$HL" >/dev/null; sleep 0.5; was=$(cat "$G/enabled-extensions")
+  case $how in
+    install*) xinst "$HL" --no-extension >/dev/null;;
+    *before) printf '%s\n' "[$EN]" >"$G/enabled-extensions"; printf '%s\n' "['z@off', '$EXT_UUID', 'y@off']" >"$G/disabled-extensions"; xuninst "$HL" >/dev/null;;
+    *) xuninst "$HL" >/dev/null;;
+  esac
+  sleep 0.5   # (what GNOME Shell was asked for is stored by now)
+  check "GNOME Shell runs, $how: the UUID in neither list, the user's entries as they were" \
+    test "$was | $(cat "$G/enabled-extensions") | $(cat "$G/disabled-extensions")" = "[$EN, '$EXT_UUID'] | [$EN] | ['z@off', 'y@off']"
+done
+rm -f "$FX/shell_knows_ext" "$FX/ext_write_delay" "$G"/*; printf '%s\n' "['someone@else']" >"$G/enabled-extensions"
 # a fresh install with --no-extension
 H21=$T/home21; mkdir -p "$H21"; before=$(cd "$H21" && find . | sort); : >"$FX/gnome.log"
 out=$(xinst "$H21" --no-extension); rc=$?

@@ -67,7 +67,9 @@ st=$(doctor); V=$(ext_version "$E")
 echo "     doctor: $st"
 check "doctor: ok, active, API v1" grep -q "^ok window extension $UUID $V is active (API v1)" <<<"$st"
 
-# 3. uninstall: disabled at once in the running shell, files and settings entries gone
+# 3. uninstall: disabled at once in the running shell, files and settings entries gone. Nothing is written to the empty
+# list of disabled extensions: GNOME Shell stores a change of its own (gnome-extensions disable) after uninstall.sh's
+gsettings monitor org.gnome.shell disabled-extensions >"$HOME/disabled.log" & MON=$!; sleep 1
 out=$(bash "$HOME/.local/share/xwlbridge/uninstall.sh" 2>&1); rc=$?
 check "uninstall.sh rc 0" test $rc -eq 0
 check "  ...said it disabled the extension" grep -q "disabled the GNOME Shell extension $UUID" <<<"$out"
@@ -76,6 +78,8 @@ check "  ...the running shell stopped it (name gone)" bash -c '! gdbus call --se
 ls -A "$HOME/.local/share/gnome-shell" 2>/dev/null | sed 's/^/     left by GNOME in ~\/.local\/share\/gnome-shell: /'
 check "  ...extension files removed (and the extensions dir the installer created)" test ! -e "$E" -a ! -e "$HOME/.local/share/gnome-shell/extensions"
 check "  ...not left in enabled-extensions or disabled-extensions" bash -c '! gsettings get org.gnome.shell enabled-extensions | grep -qF "$1" && ! gsettings get org.gnome.shell disabled-extensions | grep -qF "$1"' _ "$UUID"
+kill $MON; wait $MON 2>/dev/null
+check "  ...disabled-extensions not written at all" test ! -s "$HOME/disabled.log"
 
 # 4. an upgrade over an earlier release's extension
 if [ -n "${OLD_EXT:-}" ]; then
