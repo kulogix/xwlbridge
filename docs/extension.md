@@ -401,9 +401,10 @@ the bridge's decorations (39 checks), `sync-nodecorations` with `-nodecorations`
 `XWLBRIDGE_WINDOWS_EXTENSION=off`, and that without the extension `_NET_WM_STATE_FOCUSED` follows the desktop's
 focus, a window maximised before map opens maximised with its pre-map state replaced at map, and shown windows
 carry ICCCM `WM_STATE`, with the pre-map cases below that need no extension (30 checks); `nofit` runs the bridge on Xvfb and then plugs a second monitor in,
-so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour while `_NET_SUPPORTED`,
-`_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways, also after the extension went
-away and came back, and on a window that opened meanwhile (24 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
+so the layout no longer fits the X screen: positions keep the 0.1.2 behaviour and the work areas leave the root while
+`_NET_SUPPORTED`, `_NET_ACTIVE_WINDOW`, urgency, demands-attention and keep-above still go both ways and the
+workspaces follow the desktop, also after the extension went away and came back, and on a window that opened
+meanwhile; when the monitor goes, the work areas are back (29 checks); `state` checks that each window's `_NET_WM_STATE` is the bridge's, as mutter's is
 on GNOME's own Xwayland: FOCUSED follows the desktop's focus, a client's own write after map, HIDDEN and
 STAYS_ON_TOP requests change nothing, a desktop minimise/restore reaches X as WM_STATE Iconic/Normal with
 _NET_WM_STATE_HIDDEN set/cleared, mutter's toggle rule and order, a pre-map state read once (keep-above kept,

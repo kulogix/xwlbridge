@@ -9,8 +9,9 @@
 # runs the same checks with -nodecorations (the desktop window is the X window); off runs with
 # XWLBRIDGE_WINDOWS_EXTENSION=off and checks the 0.1.2 behaviour, and what of the window state needs no extension;
 # nofit plugs a second monitor in after the bridge started on Xvfb, whose X screen cannot grow: the layout no longer
-# fits it, so the geometry sync goes off while window state (keep-above, attention, activation) still follows the
-# desktop, also on a window that opened while the extension was away; state checks that the bridge owns each
+# fits it, so the geometry sync goes off, and the work areas leave the root, while window state (keep-above, attention,
+# activation) and the workspaces still follow the desktop, also on a window that opened while the extension was away;
+# at the end the second monitor goes again and the work areas are back; state checks that the bridge owns each
 # window's _NET_WM_STATE as mutter does on GNOME's own Xwayland (its pre-map state read once and what the compositor
 # carries out of it asked before the first frame: maximised, fullscreen, minimised, also when the client changes it
 # right after the map, each request answered by its own configure, a fullscreen asked right after a maximised map
@@ -1214,22 +1215,32 @@ elif [ "$MODE" = nofit ]; then
   check "_NET_SUPPORTED: activation, keep-above, attention" \
     "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE -e _NET_WM_STATE_DEMANDS_ATTENTION)" 3
   check "_NET_SUPPORTED: no work area (geometry is off)" "$(supported -e _NET_WORKAREA -e _GTK_WORKAREAS_D0)" 0
+  check "... and none on the root" "$(X rootcard _NET_WORKAREA _GTK_WORKAREAS_D0 _GTK_WORKAREAS_D1)" "none none none"
+  check "... but the desktop's workspaces are" \
+    "$(supported -e _NET_NUMBER_OF_DESKTOPS -e _NET_DESKTOP_NAMES) $(X rootcard _NET_NUMBER_OF_DESKTOPS | grep -cx '[1-9]')" "2 1"
   D0=$(dpos xlogo); X animate $L 300 200 0 0 10; sleep 1
   check "geometry off: a self-move stays in X (0.1.2)" "$(dpos xlogo) $(xpos $L)" "$D0 300,200"
-  # xeyes over xlogo on the desktop, with the keyboard (mutter flags attention only on a covered window)
-  cmd move xeyes $(dpos xlogo | tr , ' ')
-  X0=$(xpos $E); cmd raise xeyes
-  check "geometry off: a desktop move does not reach X (0.1.2)" "$(xpos $E)" "$X0"
-  check "the desktop's keyboard on xeyes: _NET_ACTIVE_WINDOW" "$(X rootwin _NET_ACTIVE_WINDOW)" "$E"
+  # a window that takes the keyboard (xeyes takes none) over xlogo on the desktop: mutter flags attention only on a
+  # covered window without the keyboard
+  X place keys 500 300 200 100 >"$OUT/keys.id" 2>&1 & PIDS="$PIDS $!"
+  sleep 2; K=$(head -1 "$OUT/keys.id")
+  X0=$(xpos $K); cmd move keys $(dpos xlogo | tr , ' ')
+  cmd raise keys
+  check "geometry off: a desktop move does not reach X (0.1.2)" "$(dpos keys) $(xpos $K)" "$(dpos xlogo) $X0"
+  check "the desktop's keyboard on keys: _NET_ACTIVE_WINDOW" "$(X rootwin _NET_ACTIVE_WINDOW)" "$K"
   X urgent $L; sleep 1
   check "an urgency hint: xlogo demands attention" "$(desk xlogo attention)" True
   cmd raise xlogo
   check "the desktop's keyboard on xlogo: _NET_ACTIVE_WINDOW follows" "$(X rootwin _NET_ACTIVE_WINDOW)" "$L"
-  X attention $E; sleep 1
-  check "_NET_WM_STATE_DEMANDS_ATTENTION: xeyes demands attention" "$(desk xeyes attention)" True
-  check "... and it is in xeyes' _NET_WM_STATE" "$(has_state $E _NET_WM_STATE_DEMANDS_ATTENTION)" 1
+  X attention $K; sleep 1
+  check "_NET_WM_STATE_DEMANDS_ATTENTION: keys demands attention" "$(desk keys attention)" True
+  check "... and it is in keys' _NET_WM_STATE" "$(has_state $K _NET_WM_STATE_DEMANDS_ATTENTION)" 1
+  cmd raise keys
+  check "the desktop's keyboard on keys: the attention atom goes" "$(has_state $K _NET_WM_STATE_DEMANDS_ATTENTION)" 0
+  # xeyes says it takes no keyboard input: raised, it gives the keyboard back at once, as on GNOME's own Xwayland (E14)
   cmd raise xeyes
-  check "the desktop's keyboard on xeyes: the attention atom goes" "$(has_state $E _NET_WM_STATE_DEMANDS_ATTENTION)" 0
+  check "xeyes takes no keyboard: raised by the desktop, the keyboard is on keys as before" \
+    "$(X order "$OUT/desk.jsonl" keys xeyes) $(desk keys focus) $(X rootwin _NET_ACTIVE_WINDOW)" "keys xeyes True $K"
   X activate $L; sleep 1
   check "_NET_ACTIVE_WINDOW without input: xlogo demands attention instead" "$(desk xlogo attention)" True
   X above $E; sleep 1
@@ -1255,10 +1266,17 @@ elif [ "$MODE" = nofit ]; then
   ext EnableExtension; sleep 2
   check "extension back: _NET_SUPPORTED again" "$(supported -e _NET_ACTIVE_WINDOW -e _NET_WM_STATE_ABOVE)" 2
   check "extension back: above kept" "$(desk xeyes above)" True
+  check "extension back: still no work area" "$(X rootcard _NET_WORKAREA _GTK_WORKAREAS_D0)" "none none"
   cmd above away
   check "the user's first Always on Top on a window that opened while it was away: in its _NET_WM_STATE" \
     "$(desk away above) $(has_state $AW _NET_WM_STATE_ABOVE)" "True 1"
   check "geometry off throughout: no MoveResize" "$(sends)" 0
+  env -u WAYLAND_DISPLAY python3 "$HERE/monitors.py" 1 >>"$OUT/run_monitors.log" 2>&1; sleep 2
+  # one rectangle a workspace, the same as GNOME's: the monitor less the top bar
+  N=$(X rootcard _NET_NUMBER_OF_DESKTOPS); D0=$(X rootcard _GTK_WORKAREAS_D0)
+  check "the second monitor goes: the work areas are back, one for each workspace, on the X screen" \
+    "$(supported -e _NET_WORKAREA -e _GTK_WORKAREAS_D0) $(X rootcard _NET_WORKAREA) $(echo "$D0" | grep -cE '^0,[1-9][0-9]*,1280,[1-6][0-9]{2}$')" \
+    "2 $(for i in $(seq "$N"); do echo "$D0"; done | paste -sd,) 1"
 elif [ "$MODE" = primary ]; then
   check "the bridge found the extension" "$(grep -c 'window sync with the desktop: extension version' "$OUT/bridge.log")" 1
   # X's primary as X shows it: RandR's primary output on Xvnc, whose outputs move. An engine with a single

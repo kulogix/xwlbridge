@@ -55,6 +55,11 @@ if cmd == 'rootwin':  # rootwin PROP: the root's WINDOW property PROP (none: abs
     p = root.get_full_property(d.intern_atom(sys.argv[2]), Xatom.WINDOW)
     print('%#x' % p.value[0] if p and len(p.value) else 'none')
     sys.exit(0)
+if cmd == 'rootcard':  # rootcard PROP...: the values of each CARDINAL property PROP of the root (none: absent)
+    for prop in sys.argv[2:]:
+        p = root.get_full_property(d.intern_atom(prop), Xatom.CARDINAL)
+        print(','.join(str(v) for v in p.value) if p else 'none', end='\n' if prop == sys.argv[-1] else ' ')
+    sys.exit(0)
 if cmd == 'inputfocus':  # inputfocus: the window with the X input focus, on the bridge's reverse keyboard
     # (GetInputFocus reads the core keyboard, which the agent keeps on its own focus window)
     from Xlib.protocol import rq
