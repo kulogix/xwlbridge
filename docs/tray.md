@@ -20,16 +20,16 @@ tray, and it shows what the icons do in GNOME's top bar:
 - The icon's name goes with it as its title and tooltip; the menu (left click) offers **Open** (the same as
   a left double click on the icon), **Menu** (the application's own menu) and **Middle click**, which do what a click on the icon
   does for applications that have no menu of their own.
-- A notification the application sends through the tray (a balloon message: "backup finished", "new mail")
-  becomes a GNOME notification: `SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA`
-  chunks (20 bytes each, a length that need not be a multiple of 20) are reassembled per icon. The
-  notification's summary is the icon's title and its body is the message. GNOME shows it as the application's own,
-  under the name and icon of its desktop entry, the same as for its windows, or without one under its `WM_CLASS` with
-  the tray icon's picture. A click on it brings up the application's window; if none is shown, it is a left click on
-  the tray icon. GNOME decides how long it shows: the balloon's
-  timeout is passed on, but GNOME Shell does not use it. When the application cancels a message
-  (`SYSTEM_TRAY_CANCEL_MESSAGE`, by the message's id), its notification is closed and no other one; a message
-  cancelled before it is whole shows nothing.
+- A notification the application sends through the tray (a balloon message: "backup finished", "new mail") becomes a
+  GNOME notification: `SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA` chunks (20 bytes each, a length
+  that need not be a multiple of 20) are reassembled per icon. The notification's summary is the icon's title and its
+  body is the message. GNOME shows it as the application's own, under the name and icon of its desktop entry, the same
+  as for its windows. The entry is the one the application was installed with; for an application without one, the
+  bridge writes one when it shows a window. An application with neither is shown under its `WM_CLASS`, with the tray
+  icon's picture. A click on it brings up the application's window; if none is shown, it is a left click on the tray
+  icon. GNOME decides how long it shows: the balloon's timeout is passed on, but GNOME Shell does not use it. When the
+  application cancels a message (`SYSTEM_TRAY_CANCEL_MESSAGE`, by the message's id), its notification is closed and no
+  other one; a message cancelled before it is whole shows nothing.
 - An application's own notifications (`notify-send`, `libnotify`, Qt, Java, Electron) are not the tray's
   business: the programs xwlbridge starts keep the session bus (`DBUS_SESSION_BUS_ADDRESS`), so they go to
   GNOME directly, and with `-showwindows` they behave as for any GNOME application. When the application
@@ -83,7 +83,7 @@ it is a fixed point near the top of the desktop. The desktop's pointer does not 
 - From the first balloon message on, `ps` lists a process `[tray-bus] <defunct>` of the bridge. It is meant: the
   notifications are sent in its name, so that GNOME does not take them for those of an app whose window the bridge
   shows. It uses no memory and goes with the bridge.
-- When the bridge ends, GNOME removes the notifications of applications that have a desktop entry. When only the
-  application ends, or takes its icon away, they stay, and a click on one then only closes it.
+- When the bridge ends, GNOME removes the notifications of applications that have a desktop entry, their own or the
+  bridge's. When only the application ends, or takes its icon away, they stay, and a click on one then only closes it.
 - The tray is a `-showwindows` feature: from a VNC viewer, the icons are in GNOME's top bar, not on the
   bridge's display.

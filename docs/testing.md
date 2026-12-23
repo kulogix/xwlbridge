@@ -102,25 +102,24 @@ The others:
   mutter's cursor sprite (texture, hotspot and scale, from its cursor tracker) must be drawn identically: the same
   scale and the same pixels at the same place; texture and hotspot must be identical too wherever the image needs no
   padding. A scale change under a hovered window must rescale the bridge's cursor (33 checks).
-- `run_live_scale.sh BRIDGE [xvnc|xvfb|xwayland]`: a live change of the desktop scale (`STEPS`, default 1 -> 2 -> 1
-  -> 1.25 -> 1) under shown Xlib (also override-redirect), xterm, GTK 3 (with and without client-side decorations),
-  Qt 6 and Qt 5 windows, against the same toolkits on GNOME's own Xwayland (with `gsd-xsettings`) and against windows
-  of each kind opened at each scale. A probe extension records every window's buffer and logical size on each frame
-  the shell paints.
-  After each change every bridge window must keep its client's X size (GTK 3, which follows XSETTINGS, the size a
-  GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size plus the
-  frame a window opened at that scale gets, with the logical size the buffer / S, the desktop's frame of it must be as
-  large as such a window's when their X sizes are the same (GTK 3 with its own title bar: without the shadow it
-  draws), its surface must be at the new S
-  within one frame of Xwayland's, at a change of S every position its X window took must be one the desktop gave it
-  in the new layout at the new S (no placement at the old scale; the X windows' geometry comes from their
-  ConfigureNotify events, so a move held for less than a frame counts too), the desktop's pointer on it must land in
-  its X window at the X point it maps to, and the desktop must pick the bridge's header at its right end (the close
-  button); at the end a framed window widened by another X client must take input across its whole header; no
-  protocol error, and the window sync on at the end (`START=2 STEPS="1 2 1.25 2"` starts at 2x).
-  Qt 6, which keeps its X size with the new device pixel ratio, is printed as a `note` line with its logical size
-  against a window opened at that scale. It needs xterm, xdotool, python3-xlib, python3-dbus, GTK 3 (gi), PyQt6 and
-  PyQt5, and gsd-xsettings for the settings of GNOME's own Xwayland.
+- `run_live_scale.sh BRIDGE [xvnc|xvfb|xwayland]`: a live change of the desktop scale (`STEPS`, default 1 -> 2 -> 1 ->
+  1.25 -> 1) under shown Xlib (also override-redirect), xterm, GTK 3 (with and without client-side decorations), Qt 6
+  and Qt 5 windows, against the same toolkits on GNOME's own Xwayland (with `gsd-xsettings`) and against windows of
+  each kind opened at each scale. A probe extension records every window's buffer and logical size on each frame the
+  shell paints. After each change every bridge window must keep its client's X size (GTK 3, which follows XSETTINGS,
+  the size a GTK window opened at that scale has), its toolkit scale must be Xwayland's, its buffer must be its X size
+  plus the frame a window opened at that scale gets, with the logical size the buffer / S, the desktop's frame of it
+  must be as large as such a window's when their X sizes are the same (GTK 3 with its own title bar: without the
+  shadow it draws), its surface must be at the new S within one frame of Xwayland's, at a change of S every position
+  its X window took must be one the desktop gave it in the new layout at the new S (no placement at the old scale; the
+  X windows' geometry comes from their ConfigureNotify events, so a move held for less than a frame counts too), the
+  desktop's pointer on it must land in its X window at the X point it maps to (for the override-redirect window that
+  is printed as a `note` line and not checked), and the desktop must pick the bridge's header at its right end (the
+  close button); at the end a framed window widened by another X client must take input across its whole header; no
+  protocol error, and the window sync on at the end (`START=2 STEPS="1 2 1.25 2"` starts at 2x). Qt 6, which keeps its
+  X size with the new device pixel ratio, is printed as a `note` line with its logical size against a window opened at
+  that scale. It needs xterm, xdotool, python3-xlib, python3-dbus, GTK 3 (gi), PyQt6 and PyQt5, and gsd-xsettings for
+  the settings of GNOME's own Xwayland.
 - `run_render_copy.sh BRIDGE [xvnc|xvfb|xwayland]`: the SHM/RENDER frame copy path against the CPU one and against
   GNOME's own Xwayland (R). `copy_probe.py` opens depth-24 and depth-32 windows with distinct corners and seeded
   60 fps damage that stop after 300 frames (`frozen`), the same on every path. At S=1 and 2 a shot of each window

@@ -342,8 +342,8 @@ part of it (alone: `run_windows_ext.sh showdesktop`) turns the extension off and
 workspace with no ordinary window: the bridge's windows must be hidden exactly while mutter hides a window of the
 same kind that the extension does not know, with only minimised windows, a skip-taskbar window or an empty
 workspace there and the desktop shown or unshown while the extension was away, and an activation that cannot leave
-show-desktop mode is not repeated. `run_windows_ext.sh pointer` runs the pointer's position and held button alone. The
-last part (`run_windows_ext.sh enables`) turns the extension off and on 120 times, each time with a garbage collection,
+show-desktop mode is not repeated. `run_windows_ext.sh pointer` runs the pointer's position and held button alone.
+Another part (`run_windows_ext.sh enables`) turns the extension off and on 120 times, each time with a garbage collection,
 and every method must answer after each. `contrib/gnome-shell/tests/run_install_flow.sh`
 runs a release bundle's `install.sh`, then GNOME Shell ("the next login": the extension loads by itself),
 `xwlbridge-ctl doctor` and `uninstall.sh` (the running shell stops the extension; files and settings entries

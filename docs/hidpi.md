@@ -182,12 +182,26 @@ back, or to 125 %, which is S = 2 as well):
   600x400 too). The bridge does not, because
   mutter keeps the logical size of every X window it frames, and for the
   other toolkits that is no size a new window has (the table below).
+- **A fullscreen window has the wrong size until it leaves fullscreen.** GNOME
+  gives it the monitor's new logical size before the bridge knows the new S, so
+  the X window gets that size at the old S. On a 1920x1200 monitor it is
+  960x600 X pixels after 1 -> 2, shown at 480x300 logical, a quarter of the
+  monitor; after 2 -> 1 it is twice as wide and as high as the monitor. When
+  it leaves fullscreen GNOME gives it back the logical size it had before, so
+  its X window is then twice as large as before in each direction after 1 -> 2,
+  and half as large after 2 -> 1, unless the client's size limits forbid it.
+  Leaving fullscreen and entering it again gives it the monitor's size.
 - **Positions follow at the new S.** The desktop keeps each window's place in
   its monitor, and the X window goes there in the new X space. The window
   extension sends `MonitorsChanged` before the reports of the windows the
-  change moved; the bridge takes a report sent after it only once
-  `GetMonitors` has told the new S (0.3.0 applied them at the old S, and at
-  2 -> 1 an X window landed outside the X screen until the next change).
+  change moved; the bridge takes a report sent after it only once `GetMonitors`
+  has told the new S (0.3.0 applied them at the old S, and at 2 -> 1 an X
+  window landed outside the X screen until the next change).
+- **An override-redirect window loses its place.** One that is shown as a
+  window of its own (a splash screen, an OSD) is moved by the desktop like any
+  other window, while its X window stays where its client put it. On GNOME's
+  own Xwayland both stay together, at the X position / S. Here they are apart
+  after the change, and the pointer over the window can reach another X window.
 - Until GNOME has the new surface, what it says about the old one is read in
   the old terms: positions on the surface map through the previous S, and a
   configure with a window geometry the bridge committed (the one at the new S
