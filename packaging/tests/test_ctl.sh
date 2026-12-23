@@ -517,6 +517,10 @@ conf "engine=auto" "server=$T/rvnc/vncserver-x11"
 PATH="$T/decoy_suid:$T/empty:$SYS" "$C" doctor --json >"$T/doctor.json" 2>"$T/doctor.err"
 if command -v python3 >/dev/null; then
   check "doctor --json parses" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["checks"]' "$T/doctor.json"
+  # ($SYS has no sbin directory's programs, as a Debian user's PATH)
+  libs=$(PATH=$PATH:/usr/sbin:/sbin ldconfig -p 2>/dev/null); want=warn
+  grep -q 'libcairo\.so\.2' <<<"$libs" && grep -q 'libpangocairo-1\.0\.so\.0' <<<"$libs" && want=ok
+  check "doctor: cairo and pango are looked for also when PATH has no ldconfig ($want on this machine)" python3 -c 'import json,sys; d={c["id"]:c for c in json.load(open(sys.argv[1]))["checks"]}; c=d["decor.libs"]; assert c["status"]==sys.argv[2], c' "$T/doctor.json" "$want"
   check "doctor reports the RealVNC Xvnc as never used" python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert any(c["id"]=="engine.realvnc_xvnc" and "never used" in c["summary"] for c in d["checks"])' "$T/doctor.json"
 fi
 check "doctor never executed a decoy" test ! -e "$MARK"

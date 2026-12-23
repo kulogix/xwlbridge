@@ -1107,7 +1107,7 @@ cmd_doctor() {
   if [ "${CFG[decorations]}" = off ]; then
     report info decor.config "decorations off: shown X windows have no frame (as in 0.2.0)" "Turn them on: $PROG config set decorations on"
   else
-    local bl td tm tr fn ts gt cs ac cairo pango palette spid senv xcd mfp rframes
+    local bl td tm tr fn ts gt cs ac libs palette spid senv xcd mfp rframes
     bl=${CFG[windowbuttons]:-$(t5 gsettings get org.gnome.desktop.wm.preferences button-layout 2>/dev/null)}
     bl=${bl#\'} ; bl=${bl%\'}
     td=$(t5 gsettings get org.gnome.desktop.wm.preferences action-double-click-titlebar 2>/dev/null); td=${td#\'} ; td=${td%\'}
@@ -1138,7 +1138,9 @@ cmd_doctor() {
         *) if [[ ":$xcd:" == *":GNOME:"* ]]; then rframes="libadwaita (37 px)"; else rframes="GTK's own theme (39 px, grey)"; fi ;;
       esac
     fi
-    if ldconfig -p 2>/dev/null | grep -q 'libcairo\.so\.2' && ldconfig -p 2>/dev/null | grep -q 'libpangocairo-1\.0\.so\.0'; then
+    # (Debian gives a user no sbin directory in PATH)
+    libs=$(PATH=$PATH:/usr/sbin:/sbin ldconfig -p 2>/dev/null)
+    if grep -q 'libcairo\.so\.2' <<<"$libs" && grep -q 'libpangocairo-1\.0\.so\.0' <<<"$libs"; then
       report ok decor.libs "cairo and pango present: titles and buttons are drawn"
     else
       report warn decor.libs "cairo or pango not found: frames without titles (geometry, resize and input still work)"
