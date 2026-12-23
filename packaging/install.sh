@@ -24,9 +24,9 @@
 #   --no-start     do not start (or restart) it now
 #   --no-extension do not install the GNOME Shell extension xwlbridge-windows@xwlbridge
 #                  (and remove a copy an earlier install.sh put there); sets extension=off
-#                  in the settings, so later upgrades leave it out too. Without the
-#                  extension -showwindows works as in 0.1.2. Installed (the default), it is
-#                  enabled and starts after one log-out/log-in on Wayland
+#                  in the settings, so later upgrades leave it out too. -showwindows then
+#                  works without the window sync and without HiDPI scaling. Installed (the
+#                  default), it is enabled and starts after one log-out/log-in on Wayland
 #
 # Remove with: ~/.local/share/xwlbridge/uninstall.sh
 # SPDX-License-Identifier: MIT
@@ -295,9 +295,9 @@ SHELLV=$(timeout 5 gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head 
 if [ "$EXT_WANT" = off ]; then
   if [ $EXT_ENABLED = 1 ]; then ext_disable || true; say "disabled the GNOME Shell extension $EXT_UUID"; fi
   [ -e "$EXT_DIR" ] && grep -qxF "file $EXT_DIR/extension.js" "$MANIFEST" 2>/dev/null && say "removing the GNOME Shell extension $EXT_UUID (extension=off)"
-  say "GNOME Shell extension $EXT_UUID: not installed (extension=off; -showwindows works as in 0.1.2)"
+  say "GNOME Shell extension $EXT_UUID: not installed (extension=off; -showwindows works without the window sync and HiDPI scaling)"
 elif [ -z "$EXT_SRC" ]; then
-  warn "the GNOME Shell extension $EXT_UUID is not in this package; -showwindows works as in 0.1.2"
+  warn "the GNOME Shell extension $EXT_UUID is not in this package; -showwindows works without the window sync and HiDPI scaling"
 elif [ -n "$SHELLV" ] && ! grep -qE "\"$SHELLV\"" "$EXT_SRC/metadata.json"; then
   say "GNOME Shell extension $EXT_UUID: not installed (it is for GNOME Shell 49 and 50; this is $SHELLV)"
 else

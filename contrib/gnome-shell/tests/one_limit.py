@@ -11,8 +11,9 @@ bridge (B): run_window_geometry.sh's part for them.
 
 The client is a plain X window of 240x140 (times SCALE), with GNOME's title bar or with a shadow of its own
 (_GTK_FRAME_EXTENTS), which starts the resize itself then (_NET_WM_MOVERESIZE), as GTK does. The direction without a
-limit has 16777215 in WM_NORMAL_HINTS, which Qt writes. Each edge is dragged with the pointer, 3 px outside the frame;
-where the client sets no smallest size, past the opposite edge and out again (PAST).
+limit has 16777215 in WM_NORMAL_HINTS, which Qt writes. The right edge, the bottom edge and a corner are dragged with
+the pointer, 3 px outside the frame (STEPS). Where the client sets no smallest size, the right and the bottom edge, and
+with a title bar the left one, are dragged past the opposite edge and out again (PAST). The top edge never is.
 At each step the window has to be where R's is, with the X size of R's (maximised and tiled: with the frame of R's), and
 its frame has to be its X window's with the title bar. (R's title bar has another height, as nothing here gives R's the
 desktop's font and scale.) R's own sizes are checked against what the limits allow (WANT), so that a drag that did

@@ -2,7 +2,7 @@
 
 All notable changes to xwlbridge are listed here. The format follows Keep a Changelog.
 
-## Unreleased
+## 0.4.0 (2026-12-23)
 
 On GNOME 49 and 50, log out and in once after the upgrade. The window extension changed, and GNOME loads an extension's new files at login only. Until then GNOME Shell runs the old one, and `xwlbridge-ctl doctor` says so. [docs/install.md](docs/install.md#upgrading-from-030) has the steps of the upgrade, what works until that login, and the changed defaults.
 

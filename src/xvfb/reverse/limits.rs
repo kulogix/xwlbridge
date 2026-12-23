@@ -53,8 +53,9 @@ use super::commithold::RESIZE_HOLD;
 use super::{MAX_SIDE, frame_x, logical_x};
 use crate::xvfb::decor;
 
-/// The smallest and largest size, (width, height). 0: no limit, but for a
-/// largest size next to one that is limited, which is [`FREE`].
+/// The smallest and largest size, (width, height). The smallest is at least 1.
+/// A largest size of 0x0 is no limit; next to a direction that is limited, one
+/// without a limit is [`FREE`].
 pub(super) type Pair = ((i32, i32), (i32, i32));
 
 /// A toplevel's largest width or height where its client limits only the other
