@@ -224,6 +224,17 @@ enum InputCmd {
     TouchCancel,
 }
 
+/// Whether an Xwayland of this `release_number` looks at an enter for the
+/// window at the pointer's old place first (`pointer_handle_enter`'s
+/// `CheckMotion(NULL)`, until 24.1.10): that one would hear of it, so the X
+/// pointer is warped to the new place before the enter, while it is still on
+/// the root window. By the version, as nothing tells it before the first
+/// enter that goes wrong; one that has the repair all the same gives a client
+/// with a pointer grab one motion more.
+pub fn enter_looks_back(release: u32) -> bool {
+    release < 12_401_010
+}
+
 /// A `wl_pointer` the client made, and what is kept for it.
 struct Pointer {
     id: ObjectId,
@@ -263,6 +274,11 @@ struct SeatState {
     /// their length ([`Seat::lend`]). It leaves with the last.
     entered: bool,
     lent: bool,
+    /// The last event of the X pointer may be another device's than
+    /// Xwayland's relative pointer: a motion without a relative one came
+    /// (xwayland-pointer's), or the pointer was lent (XTest's). See
+    /// [`InputCmd::Leave`]'s handling.
+    other_last: bool,
     pointers: Vec<Pointer>,
     touches: Vec<ObjectId>,
     /// gesture or relative pointer -> the wl_pointer it was made for
@@ -1160,9 +1176,25 @@ impl State {
                 InputCmd::Leave | InputCmd::TakeBack => {
                     match cmd {
                         InputCmd::Leave => seat.entered = false,
-                        _ => seat.lent = false,
+                        _ => (seat.lent, seat.other_last) = (false, true),
                     }
                     if seat.focus.is_none() || seat.entered || seat.lent {
+                        continue;
+                    }
+                    // Xwayland takes the X pointer off its windows only when
+                    // the master's last event is its relative pointer's
+                    // (`sprite_check_lost_focus`; 24.1.10 alone does without):
+                    // else one that moves nothing goes first
+                    if std::mem::take(&mut seat.other_last) && !seat.relative_pointers.is_empty() {
+                        released.push_front(InputCmd::Leave);
+                        released.push_front(InputCmd::Frame);
+                        released.push_front(InputCmd::Relative {
+                            utime: u64::from(monotonic_ms()) * 1000,
+                            dx: 0.0,
+                            dy: 0.0,
+                            dxu: 0.0,
+                            dyu: 0.0,
+                        });
                         continue;
                     }
                     // mutter's broadcast_leave: one serial for them all, and
@@ -1198,6 +1230,7 @@ impl State {
                         continue;
                     }
                     focus.sent = Some((x, y));
+                    seat.other_last = true;
                     for p in &mut targets {
                         let _ = handle.send_event(event(
                             &p.id,
@@ -1217,6 +1250,7 @@ impl State {
                     dxu,
                     dyu,
                 } => {
+                    seat.other_last = false;
                     for (id, _) in seat
                         .relative_pointers
                         .iter()
@@ -1586,6 +1620,7 @@ impl State {
             focus: None,
             entered: false,
             lent: false,
+            other_last: true,
             pointers: Vec::new(),
             touches: Vec::new(),
             swipes: Vec::new(),
@@ -3097,6 +3132,58 @@ mod tests {
             [PointerEvent::Leave, PointerEvent::Frame],
             "and left: once, at the end"
         );
+    }
+
+    /// Xwayland takes the X pointer off its windows only when its relative
+    /// pointer had the last event: a leave after a motion without a relative
+    /// one, or after the pointer was lent for XTest's clicks, has a relative
+    /// motion that moves nothing in a frame before it; one after a mouse's
+    /// motion has none.
+    #[test]
+    fn a_leave_comes_after_an_event_of_the_relative_pointer() {
+        let mut s = Seated::new(8);
+        let pointer = entered(&mut s);
+        let manager = s.t.relative_manager.clone().unwrap();
+        let _relative = manager.get_relative_pointer(&pointer, &s.qh, ());
+        s.roundtrip();
+        // how many relative motions that move nothing came with it
+        let mut left = |f: &dyn Fn(&Seat)| {
+            s.t.pointer_events.clear();
+            s.t.relative_events.clear();
+            f(&s.seat);
+            s.roundtrip();
+            let n = s.t.pointer_events.len();
+            assert_eq!(
+                s.t.pointer_events[n - 3..],
+                [
+                    PointerEvent::Frame,
+                    PointerEvent::Leave,
+                    PointerEvent::Frame
+                ]
+            );
+            let still =
+                |r: &&(u32, u32, f64, f64, f64, f64)| (r.2, r.3, r.4, r.5) == (0.0, 0.0, 0.0, 0.0);
+            s.t.relative_events.iter().filter(still).count()
+        };
+        let absolute = left(&|seat| {
+            seat.motion(1, 30.0, 40.0);
+            seat.frame();
+            seat.leave();
+        });
+        assert_eq!(absolute, 1, "an absolute device's motion");
+        let mouse = left(&|seat| {
+            seat.enter(1.0, 2.0);
+            seat.motion(2, 31.0, 40.0);
+            seat.relative(2000, 1.0, 0.0, 1.0, 0.0);
+            seat.frame();
+            seat.leave();
+        });
+        assert_eq!(mouse, 0, "a mouse's");
+        let lent = left(&|seat| {
+            seat.send(InputCmd::Lend { x: 7.0, y: 8.0 });
+            seat.send(InputCmd::TakeBack);
+        });
+        assert_eq!(lent, 1, "XTest's clicks");
     }
 
     /// The desktop's pointer left our windows: one leave, with a serial of

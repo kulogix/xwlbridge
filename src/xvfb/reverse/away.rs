@@ -14,8 +14,11 @@
 //!   but at the next change of the window tree: the bridge maps and unmaps
 //!   its own window off the screen. While the seat is away nothing that
 //!   happens under the pointer's old place reaches a client, as on GNOME, and
-//!   no XTest input on that pointer does either: the tray's clicks on X status
-//!   icons borrow the seat (`wlhost::Seat::lend`).
+//!   on 24.1.10 no XTest input on that pointer does either: the tray's clicks
+//!   on X status icons borrow the seat (`wlhost::Seat::lend`). So that the
+//!   leave holds on every Xwayland, its relative pointer has the last event
+//!   before it (`wlhost`), and on one before 24.1.10 the X pointer is at the
+//!   new place before the next enter (`wlhost::enter_looks_back`).
 //! - The stock engines (Xvfb, Xvnc) have no such state: the bridge maps the
 //!   *cover*, an InputOnly window of its own one pixel wide, under the
 //!   pointer and on top. The crossing is the X server's own, in mode Normal
@@ -251,7 +254,8 @@ pub(super) mod tests {
     use x11rb::protocol::xinput::{self, ConnectionExt as _};
     use x11rb::protocol::xproto::{
         ChangeWindowAttributesAux, ConfigureWindowAux, ConnectionExt as _, CreateGCAux,
-        CreateWindowAux, EventMask, Rectangle, StackMode, Window, WindowClass,
+        CreateWindowAux, EventMask, GrabMode, GrabStatus, Rectangle, StackMode, Window,
+        WindowClass,
     };
     use x11rb::protocol::xtest;
     use x11rb::rust_connection::RustConnection;
@@ -277,22 +281,6 @@ pub(super) mod tests {
             eprintln!("skipped: no X server for {on:?} here");
         }
         bed
-    }
-
-    /// `bed`, for the crossings that an Xwayland before 24.1 makes otherwise
-    /// on its seat (measured on Ubuntu 24.04's 23.2.6): a leave right after a
-    /// motion without a relative one in its frame, as these tests send it and
-    /// no mouse does, leaves the X pointer in its window (the motion came
-    /// from another slave than the one its lost-focus rule asks for), and an
-    /// enter gives its EnterNotify at the old place first.
-    fn recent(on: On) -> Option<Bed> {
-        let bed = bed(on)?;
-        let release = bed.client.setup().release_number;
-        if on == On::Seat && release < 12_401_000 {
-            eprintln!("skipped on the seat: Xwayland {release} is older than 24.1");
-            return None;
-        }
-        Some(bed)
     }
 
     fn pointer(bed: &mut Bed, ev: wl_pointer::Event) {
@@ -556,7 +544,7 @@ pub(super) mod tests {
     #[test]
     fn a_held_button_is_let_go_when_the_same_surface_is_left_and_entered() {
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else {
+            let Some(mut bed) = bed(on) else {
                 continue;
             };
             let w = shown(&mut bed, (40, 40, 200, 150));
@@ -592,7 +580,7 @@ pub(super) mod tests {
         // each at the place it comes back to. Neither the X pointer nor the
         // core pointer (the display clients') moves
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let w = shown(&mut bed, (40, 40, 200, 150));
             let c = child(&bed, w, (20, 20, 100, 80));
             enter(&mut bed, w, (50.0, 60.0));
@@ -635,9 +623,42 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_return_gives_a_client_with_a_grab_the_seats_motions_only() {
+        // R measured (run_grabs.sh): two, of the enter and of the motion in
+        // its frame. A warp before the enter would be a third, so it is only
+        // for the Xwaylands whose enter needs it
+        let Some(mut bed) = bed(On::Seat) else {
+            return;
+        };
+        let w = shown(&mut bed, (40, 40, 200, 150));
+        enter(&mut bed, w, (50.0, 60.0));
+        done(&mut bed);
+        let c = &bed.client;
+        c.xinput_xi_set_client_pointer(x11rb::NONE, bed.state.devs.pointer)
+            .unwrap();
+        let (mask, how) = (EventMask::POINTER_MOTION, GrabMode::ASYNC);
+        let grab = c.grab_pointer(false, w, mask, how, how, x11rb::NONE, x11rb::NONE, 0u32);
+        assert_eq!(grab.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
+        leave(&mut bed, w);
+        done(&mut bed);
+        got(&bed);
+        enter(&mut bed, w, (60.0, 70.0));
+        done(&mut bed);
+        let mut motions = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let Event::MotionNotify(e) = ev {
+                motions.push((e.event, e.event_x, e.event_y));
+            }
+        }
+        let release = bed.client.setup().release_number;
+        let warps = usize::from(release < 12_401_010);
+        assert_eq!(motions, vec![(w, 60, 70); 2 + warps], "Xwayland {release}");
+    }
+
+    #[test]
     fn xi2_clients_hear_of_the_leave_too() {
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let w = shown(&mut bed, (40, 40, 200, 150));
             enter(&mut bed, w, (50.0, 60.0));
             done(&mut bed);
@@ -674,7 +695,7 @@ pub(super) mod tests {
         // mutter's leave and enter in one dispatch: the LeaveNotify has the
         // last place in the window left, not the new one
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let a = shown(&mut bed, (40, 40, 200, 150));
             let b = shown(&mut bed, (300, 40, 200, 150));
             enter(&mut bed, a, (50.0, 60.0));
@@ -705,7 +726,7 @@ pub(super) mod tests {
         // bridge raises get nothing; one that raises itself over the cover
         // gets the pointer for a moment, and the cover is on top again
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let old = shown(&mut bed, (40, 40, 200, 150));
             let w = shown(&mut bed, (40, 40, 200, 150));
             enter(&mut bed, w, (50.0, 60.0));
@@ -741,7 +762,7 @@ pub(super) mod tests {
         // the crossing of a return that the next leave already followed is
         // read after it: it is no window over the cover
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let w = shown(&mut bed, (40, 40, 200, 150));
             enter(&mut bed, w, (50.0, 60.0));
             done(&mut bed);
@@ -773,7 +794,7 @@ pub(super) mod tests {
         // left: GNOME's Xwayland takes no warp from a window without the
         // pointer. The next enter is an ordinary one, at its own place
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let w = shown(&mut bed, (40, 40, 200, 150));
             let u = shown(&mut bed, (300, 40, 200, 150));
             enter(&mut bed, w, (50.0, 60.0));
@@ -805,7 +826,7 @@ pub(super) mod tests {
         // the lock suppresses absolute motion, so no motion brings the X
         // pointer back: it is in its window again at its own place
         for on in [On::Stock, On::Seat] {
-            let Some(mut bed) = recent(on) else { continue };
+            let Some(mut bed) = bed(on) else { continue };
             let w = shown(&mut bed, (40, 40, 200, 150));
             enter(&mut bed, w, (50.0, 60.0));
             leave(&mut bed, w);
@@ -898,7 +919,7 @@ pub(super) mod tests {
         // the enter goes to Xwayland another way than the bridge's X
         // requests: until it is read the X cursor is the root's, which would
         // show for a moment (none at all where the root's is hidden)
-        let Some(mut bed) = recent(On::Seat) else {
+        let Some(mut bed) = bed(On::Seat) else {
             return;
         };
         let a = shown(&mut bed, (40, 40, 200, 150));
@@ -940,7 +961,7 @@ pub(super) mod tests {
         // bridge keeps it. On the way back the game's cursor is hidden
         // still; the root's, which X has until Xwayland has read the enter,
         // would end the mouse-look
-        let Some(mut bed) = recent(On::Seat) else {
+        let Some(mut bed) = bed(On::Seat) else {
             return;
         };
         let w = shown(&mut bed, (40, 40, 200, 150));

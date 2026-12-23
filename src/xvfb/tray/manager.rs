@@ -1198,13 +1198,17 @@ impl Manager {
         // shown window, and Xwayland takes the click for the icon only with
         // its pointer back on the X screen (once the icon is in place there)
         let first = steps.iter().find_map(|s| match *s {
-            Step::Move(x, y) => Some((f64::from(x), f64::from(y))),
+            Step::Move(x, y) => Some((x, y)),
             _ => None,
         });
         let mut lent = match (self.seat.as_ref(), first) {
             (Some(seat), Some((x, y))) => {
+                if xvfb::wlhost::enter_looks_back(self.conn.setup().release_number) {
+                    self.conn
+                        .warp_pointer(x11rb::NONE, self.root, 0, 0, 0, 0, x, y)?;
+                }
                 self.conn.get_input_focus()?.reply()?;
-                Some(seat.lend(x, y))
+                Some(seat.lend(x.into(), y.into()))
             }
             _ => None,
         };
@@ -2380,6 +2384,7 @@ pub(super) mod tests {
                 id
             };
             let (below, icon) = (window(50, 50, 200, 200), window(0, 0, 22, 22));
+            let nudge = window(300, 300, 5, 5);
             c.map_window(below).unwrap();
             // (off the window below: the stock engine's pointer starts at the
             // screen's centre)
@@ -2417,6 +2422,20 @@ pub(super) mod tests {
             }
             let container = tray.icons[&icon].container;
             for round in 0..2 {
+                if let Some(seat) = &seat {
+                    // the desktop's pointer was on the window below and left it
+                    seat.enter(200.0, 200.0);
+                    seat.motion(1, 200.0, 200.0);
+                    seat.frame();
+                    seat.leave();
+                    assert!(seat.barrier(Duration::from_secs(10)));
+                    // (Xwayland looks where its pointer is then)
+                    c.map_window(nudge).unwrap();
+                    c.unmap_window(nudge).unwrap();
+                    let at = c.xinput_xi_query_pointer(root, master).unwrap();
+                    assert_eq!(at.reply().unwrap().child, 0, "off every window");
+                    while c.poll_for_event().unwrap().is_some() {}
+                }
                 tray.command(Command::Click {
                     container,
                     button: 1,
@@ -2438,14 +2457,7 @@ pub(super) mod tests {
                 }
                 let on = if seat.is_some() { "seat" } else { "stock" };
                 assert_eq!(clicks, ["press", "release"], "{on}, click {round}");
-                // (an Xwayland before 24.1 gives the window below an EnterNotify
-                // when the icon goes: it finds the pointer off its screen only
-                // when the seat's own device had the last input, and the click
-                // is XTest's. `away::tests::recent` has more of that)
-                let release = c.setup().release_number;
-                if seat.is_some() && release < 12_401_000 {
-                    eprintln!("not looked at below: Xwayland {release} is older than 24.1");
-                } else if seat.is_some() {
+                if seat.is_some() {
                     assert_eq!(others, [""; 0], "the window below, click {round}");
                     let at = c.xinput_xi_query_pointer(root, master).unwrap();
                     assert_eq!(at.reply().unwrap().child, 0, "off every window again");

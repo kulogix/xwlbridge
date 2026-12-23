@@ -605,6 +605,21 @@ impl State {
     /// motion is waited for until Xwayland read it, so that its crossing
     /// comes with that number.
     pub(super) fn seat_motion(&mut self, x: i16, y: i16) {
+        if self.away == Some(Away::Seat) && wlhost::enter_looks_back(self.x.setup().release_number)
+        {
+            let _ = self.x.xinput_xi_warp_pointer(
+                x11rb::NONE,
+                self.root,
+                0,
+                0,
+                0,
+                0,
+                i32::from(x) << 16,
+                i32::from(y) << 16,
+                self.devs.pointer,
+            );
+            self.x_requests_sent();
+        }
         let raise = self.crossing.raising();
         if !raise {
             self.crossing.refresh(&self.x);
