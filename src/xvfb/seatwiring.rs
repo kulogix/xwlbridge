@@ -448,6 +448,24 @@ mod tests {
         }
     }
 
+    /// Waits until Xwayland has read the enter of `seat`'s pointer, once its
+    /// devices are listed. It makes them as it asks for the wl_pointer, and
+    /// the compositor answers that with the enter: an X client may see the
+    /// devices, and move the pointer, before the enter is there. Until it is,
+    /// no window is found under the pointer, and it puts the pointer back
+    /// where the seat entered. (The bridge has no such gap: its input is on
+    /// the seat, behind the enter.) The first pong comes after the request
+    /// for the wl_pointer, so the enter is out by then; the second after
+    /// Xwayland read it.
+    fn enter_read(seat: &wlhost::Seat) {
+        // (a held seat answers no barrier; this one holds no input yet)
+        seat.set_wired(true);
+        for _ in 0..2 {
+            assert!(seat.barrier(Duration::from_secs(10)), "Xwayland answers");
+        }
+        seat.set_wired(false);
+    }
+
     /// The hierarchy events on `conn` so far, answered as the reverse
     /// thread answers them (`State::rewire`: [`on_hierarchy`], then the seat
     /// told whether all its devices are wired); each device's flags go in
@@ -1058,6 +1076,7 @@ mod tests {
             Vec::<String>::new(),
             "the seat's devices start on the core pointer"
         );
+        enter_read(&x.seat().expect("its compositor's seat"));
         let root = c.setup().roots[0].root;
         let at = |cp: u16| {
             let q = c
