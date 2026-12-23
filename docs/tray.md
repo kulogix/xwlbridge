@@ -20,6 +20,8 @@ tray, and it shows what the icons do in GNOME's top bar:
 - The icon's name goes with it as its title and tooltip; the menu (left click) offers **Open** (the same as
   a left double click on the icon), **Menu** (the application's own menu) and **Middle click**, which do what a click on the icon
   does for applications that have no menu of their own.
+- An icon that its application hides has no place in the top bar until the application shows it again. Symbolic icons
+  are drawn in white, for GNOME's dark top bar.
 - A notification the application sends through the tray (a balloon message: "backup finished", "new mail") becomes a
   GNOME notification: `SYSTEM_TRAY_BEGIN_MESSAGE`, its `_NET_SYSTEM_TRAY_MESSAGE_DATA` chunks (20 bytes each, a length
   that need not be a multiple of 20) are reassembled per icon. The notification's summary is the icon's title and its
@@ -80,6 +82,8 @@ it is a fixed point near the top of the desktop. The desktop's pointer does not 
 - The application's own menu opens where the pointer is, as on an X panel (without the window extension at a fixed
   point near the top of the desktop); the parked icon itself is not a place on the X screen. The menu of an application with no window shown needs the window extension
   ([limitations.md](limitations.md)).
+- What a click on the icon of a Wine application does was not tried, neither here nor on GNOME's own Xwayland. The icon
+  itself is shown.
 - From the first balloon message on, `ps` lists a process `[tray-bus] <defunct>` of the bridge. It is meant: the
   notifications are sent in its name, so that GNOME does not take them for those of an app whose window the bridge
   shows. It uses no memory and goes with the bridge.

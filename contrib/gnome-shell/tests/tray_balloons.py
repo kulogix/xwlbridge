@@ -128,10 +128,14 @@ class Shell:
             return self.eval('`no banner (state ${Main.messageTray._notificationState}, now "'
                              '${Main.messageTray._banner?.notification?.body}")`')
         x, y, name = banner
+        self.press(x, y)
+        return name
+
+    def press(self, x, y):
+        """The user's left click there."""
         self.pointer(f'notify_absolute_motion(now, {x}, {y})')
         self.pointer('notify_button(now, 1, Clutter.ButtonState.PRESSED)')
         self.pointer('notify_button(now, 1, Clutter.ButtonState.RELEASED)')
-        return name
 
     def focus(self):
         return self.eval('global.display.focus_window?.get_title() ?? null')

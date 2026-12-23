@@ -6,9 +6,10 @@
 //! reverse path above all: a tray icon is not a window to show on the desktop) can tell them apart; a
 //! container never has the shape of a window the desktop could show (it is `ICON_SIZE` square).
 //!
-//! An icon is shown only as far as the app shows it: an icon that had no `_XEMBED_INFO` when it docked (a
-//! plain XEMBED 0 client, or one still on its way to `XEMBED_MAPPED`) is followed when it maps and unmaps
-//! itself, one that sets `_XEMBED_MAPPED` is shown only while the flag is set.
+//! Whether an icon is shown is the app's choice, and the tray's to carry out: an XEmbed client does not map
+//! its window, it sets [`XEMBED_MAPPED`] in its `_XEMBED_INFO`, and clears it to hide the icon ([`wanted`]).
+//! An icon without the property is mapped as it docks (GNOME Shell's na-xembed.c). What the desktop is told
+//! follows the window: an app may map and unmap its icon itself as well.
 
 use x11rb::protocol::xproto::Window;
 
@@ -16,20 +17,17 @@ use x11rb::protocol::xproto::Window;
 /// screenshot of the screen is all a user could ever see of them.
 pub const PARK: (i16, i16) = (-200, -200);
 
-/// `_XEMBED_INFO`'s flags.
+/// The flag of `_XEMBED_INFO` that says that the window is to be mapped.
 pub const XEMBED_MAPPED: u32 = 1 << 0;
 
 /// The property every container carries (with its icon window as its value): this is ours, and it holds a
 /// tray icon.
 pub const CONTAINER: &str = "_XWLBridge_TRAY_CONTAINER";
 
-/// Whether an icon whose `_XEMBED_INFO` is `info` (none: the property is unset) is to be shown.
-pub fn shown(info: Option<&[u32]>) -> bool {
-    match info {
-        Some(info) => info.first().is_some_and(|f| f & XEMBED_MAPPED != 0),
-        // no _XEMBED_INFO at all: a plain XEMBED 0 client, shown once it maps itself
-        None => false,
-    }
+/// Whether an icon with this `_XEMBED_INFO` (a version, then flags) is to be mapped; `None`: the property
+/// does not say (there is none, it has another type, or it is too short).
+pub fn wanted(info: &[u32]) -> Option<bool> {
+    info.get(1).map(|flags| flags & XEMBED_MAPPED != 0)
 }
 
 /// One docked icon.
@@ -39,15 +37,12 @@ pub struct Icon {
     pub window: Window,
     /// Our container (see [`CONTAINER`]).
     pub container: Window,
-    /// The icon's `_XEMBED_INFO`, as last read.
-    pub info: Option<Vec<u32>>,
     /// The icon's DAMAGE object.
     pub damage: u32,
     /// The icon window's last size, as the desktop shows it.
     pub size: (u16, u16),
-    /// Whether the app has docked an icon without `_XEMBED_INFO` (an XEMBED 0 client): it shows itself, so
-    /// its own map state is followed.
-    pub self_managed: bool,
+    /// Whether the icon's window is mapped: the desktop shows nothing of one that is not.
+    pub mapped: bool,
 }
 
 impl Icon {
@@ -55,19 +50,10 @@ impl Icon {
         Icon {
             window,
             container,
-            info: None,
             damage,
             size: (0, 0),
-            self_managed: true,
+            mapped: true,
         }
-    }
-
-    /// Whether the icon should be on screen, given whether its window is mapped on the X side.
-    pub fn shown(&self) -> bool {
-        if self.self_managed {
-            return true;
-        }
-        shown(self.info.as_deref())
     }
 
     /// The icon's `Id` on the desktop: its class (what a task bar would group it by), or its title, or its
@@ -89,23 +75,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_mapped_xembed_icon_is_shown() {
-        assert!(!shown(None));
-        assert!(!shown(Some(&[0, 0])));
-        assert!(shown(Some(&[XEMBED_MAPPED, 0])));
-        assert!(shown(Some(&[XEMBED_MAPPED | 2, 0])));
-        assert!(!shown(Some(&[])));
-    }
-
-    #[test]
-    fn an_icon_without_xembed_info_is_followed() {
-        let mut icon = Icon::new(7, 8, 9);
-        icon.self_managed = false;
-        assert!(!icon.shown());
-        icon.info = Some(vec![XEMBED_MAPPED, 0]);
-        assert!(icon.shown());
-        icon.self_managed = true;
-        assert!(icon.shown());
+    fn the_flags_say_whether_an_icon_is_mapped() {
+        // the first word is the version, which is 1 in most clients and 0 in some
+        assert_eq!(wanted(&[1, 0]), Some(false));
+        assert_eq!(wanted(&[0, XEMBED_MAPPED]), Some(true));
+        assert_eq!(wanted(&[1, XEMBED_MAPPED | 2]), Some(true));
+        assert_eq!(wanted(&[1, 2]), Some(false));
+        assert_eq!(wanted(&[1]), None);
+        assert_eq!(wanted(&[]), None);
     }
 
     #[test]

@@ -154,6 +154,8 @@ pub struct Look {
     pub class: Option<String>,
     /// The icon's pixels, as last read.
     pub image: Option<pixels::Image>,
+    /// The app has hidden the icon (its window is not mapped): the desktop leaves no place for it.
+    pub hidden: bool,
     /// Whether the icon has a menu (a right click, or the menu of its StatusNotifierItem, is worth
     /// offering).
     pub menu: bool,

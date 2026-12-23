@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::damage;
+use x11rb::protocol::xfixes::{self, SaveSetMapping, SaveSetMode, SaveSetTarget};
 use x11rb::protocol::xinput::ConnectionExt as _;
 use x11rb::protocol::xproto::{
-    AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, CreateWindowAux,
-    EventMask, ImageFormat, MapState, PropMode, StackMode, WindowClass,
+    AtomEnum, ClientMessageEvent, ColormapAlloc, ConfigureWindowAux, ConnectionExt as _,
+    CreateWindowAux, EventMask, ImageFormat, PropMode, StackMode, WindowClass,
 };
 use x11rb::protocol::{Event as XEvent, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -28,7 +29,7 @@ use x11rb::wrapper::ConnectionExt as _;
 
 use super::balloons::Balloons;
 use super::clicks::{self, Command, Step};
-use super::dock::{CONTAINER, Icon, PARK};
+use super::dock::{self, CONTAINER, Icon, PARK};
 use super::pixels::Image;
 use super::{ICON_SIZE, Look, MAX_ICON_UPDATES, selection_name};
 use crate::bridge::input::{BUTTON_PRESS, BUTTON_RELEASE, MOTION_NOTIFY};
@@ -55,6 +56,16 @@ const READ_INTERVAL: Duration = Duration::from_millis(1000 / MAX_ICON_UPDATES as
 const REQUEST_DOCK: u32 = 0;
 const BEGIN_MESSAGE: u32 = 1;
 const CANCEL_MESSAGE: u32 = 2;
+
+/// `_NET_SYSTEM_TRAY_COLORS`, what an icon that is a symbol is drawn in (GTK's): the text colour, and those for an
+/// error, a warning and a success. These are the values of GNOME Shell's own tray, for its dark top bar.
+const COLORS: [u32; 12] = [
+    0xffff, 0xffff, 0xffff, 0xf5f5, 0x7979, 0x3e3e, 0xcccc, 0, 0, 0x4e4e, 0x9a9a, 0x0606,
+];
+
+/// The `_XEMBED` message to an icon that is in its container now, and the protocol's version.
+const XEMBED_EMBEDDED_NOTIFY: u32 = 0;
+const XEMBED_VERSION: u32 = 1;
 
 /// What the tray tells the bus thread.
 #[derive(Clone, Debug)]
@@ -188,6 +199,8 @@ struct Atoms {
     orientation: u32,
     icon_size: u32,
     visual: u32,
+    colors: u32,
+    xembed: u32,
     xembed_info: u32,
     net_wm_name: u32,
     wm_name: u32,
@@ -212,6 +225,8 @@ impl Atoms {
             orientation: atom(b"_NET_SYSTEM_TRAY_ORIENTATION")?,
             icon_size: atom(b"_NET_SYSTEM_TRAY_ICON_SIZE")?,
             visual: atom(b"_NET_SYSTEM_TRAY_VISUAL")?,
+            colors: atom(b"_NET_SYSTEM_TRAY_COLORS")?,
+            xembed: atom(b"_XEMBED")?,
             xembed_info: atom(b"_XEMBED_INFO")?,
             net_wm_name: atom(b"_NET_WM_NAME")?,
             wm_name: atom(b"WM_NAME")?,
@@ -251,8 +266,8 @@ struct Manager {
     /// How many times the loop woke up (tests).
     #[cfg(test)]
     turns: usize,
-    /// The 32-bit ARGB visual, and the screen's default one.
-    argb: Option<u32>,
+    /// The 32-bit ARGB visual with a colormap for it, and the screen's default one.
+    argb: Option<(u32, u32)>,
     default_visual: u32,
 }
 
@@ -279,6 +294,7 @@ impl Manager {
         // the server refuses every other DAMAGE request (BadRequest) of a client that has not asked for its
         // version: without this no icon ever had a DAMAGE object
         damage::query_version(&conn, 1, 1)?.reply()?;
+        xfixes::query_version(&conn, 5, 0)?.reply()?; // (as for DAMAGE)
         // Our XTest goes through the reverse master's XTest devices (as the reverse path's own does):
         // the core pointer is held by the agent's grab, and events injected on it from another client
         // reach no X window. With this connection's ClientPointer on the reverse master, the icons get
@@ -307,6 +323,14 @@ impl Manager {
                 .and_then(|d| d.visuals.first())
                 .map(|v| v.visual_id);
             (root.root_visual, argb)
+        };
+        let argb = match argb {
+            Some(visual) => {
+                let colormap = conn.generate_id()?;
+                conn.create_colormap(ColormapAlloc::NONE, colormap, root, visual)?;
+                Some((visual, colormap))
+            }
+            None => None,
         };
         Ok(Manager {
             conn,
@@ -397,7 +421,14 @@ impl Manager {
             AtomEnum::CARDINAL,
             &[u32::from(ICON_SIZE)],
         )?;
-        if let Some(visual) = self.argb {
+        self.conn.change_property32(
+            PropMode::REPLACE,
+            window,
+            self.atoms.colors,
+            AtomEnum::CARDINAL,
+            &COLORS,
+        )?;
+        if let Some((visual, _)) = self.argb {
             self.conn.change_property32(
                 PropMode::REPLACE,
                 window,
@@ -528,24 +559,13 @@ impl Manager {
                 self.message_data(e.window, &bytes);
             }
             XEvent::DestroyNotify(e) => self.undock(e.window),
-            XEvent::UnmapNotify(e) => {
-                // an XEMBED 0 client (or one that has not set _XEMBED_INFO yet) shows itself
-                if self.icons.get(&e.window).is_some_and(|i| i.self_managed) {
-                    let unmapped = self
-                        .conn
-                        .get_window_attributes(e.window)
-                        .ok()
-                        .and_then(|c| c.reply().ok())
-                        .is_some_and(|a| a.map_state == MapState::UNMAPPED);
-                    if unmapped {
-                        self.undock(e.window);
-                    }
-                }
-            }
+            XEvent::MapNotify(e) => self.mapped(e.window, true),
+            XEvent::UnmapNotify(e) => self.mapped(e.window, false),
             XEvent::ReparentNotify(e) => {
                 if let Some(icon) = self.icons.get(&e.window)
                     && e.parent != icon.container
                 {
+                    self.save(e.window, SaveSetMode::DELETE)?;
                     self.undock(e.window);
                 }
             }
@@ -559,7 +579,12 @@ impl Manager {
             XEvent::PropertyNotify(e)
                 if e.atom == self.atoms.xembed_info && self.icons.contains_key(&e.window) =>
             {
-                self.xembed_changed(e.window)?
+                // (a property that no longer says changes nothing, as in GNOME Shell's na-xembed.c)
+                match self.read_info(e.window)?.and_then(|i| dock::wanted(&i)) {
+                    Some(true) => self.conn.map_window(e.window)?.ignore_error(),
+                    Some(false) => self.conn.unmap_window(e.window)?.ignore_error(),
+                    None => {}
+                }
             }
             XEvent::DamageNotify(e) => self.damaged(e.drawable, e.damage),
             XEvent::Error(e) => crate::vlog!("-showwindows: tray: X error {e:?}"),
@@ -638,27 +663,36 @@ impl Manager {
         }
         let geometry = self.conn.get_geometry(w)?.reply()?;
         // an ARGB icon gets an ARGB container (its transparency is what makes it look right on the desktop)
-        let (depth, visual) = match (geometry.depth, self.argb) {
-            (32, Some(visual)) => (32, visual),
-            _ => (self.conn.setup().roots[0].root_depth, self.default_visual),
+        let aux = CreateWindowAux::new()
+            .override_redirect(1)
+            .background_pixel(0)
+            .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE);
+        let (depth, visual, aux) = match (geometry.depth, self.argb) {
+            // (a window of another depth than its parent's must have a border and a colormap of its own)
+            (32, Some((visual, colormap))) => (32, visual, aux.border_pixel(0).colormap(colormap)),
+            _ => (
+                self.conn.setup().roots[0].root_depth,
+                self.default_visual,
+                aux,
+            ),
         };
         let container = self.conn.generate_id()?;
-        self.conn.create_window(
-            depth,
-            container,
-            self.root,
-            PARK.0,
-            PARK.1,
-            ICON_SIZE,
-            ICON_SIZE,
-            0,
-            WindowClass::INPUT_OUTPUT,
-            visual,
-            &CreateWindowAux::new()
-                .override_redirect(1)
-                .background_pixel(0)
-                .event_mask(EventMask::SUBSTRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE),
-        )?;
+        // (without its container the icon is left alone: mapped where it is, it would be a window on the desktop)
+        self.conn
+            .create_window(
+                depth,
+                container,
+                self.root,
+                PARK.0,
+                PARK.1,
+                ICON_SIZE,
+                ICON_SIZE,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                visual,
+                &aux,
+            )?
+            .check()?;
         self.conn.change_property32(
             PropMode::REPLACE,
             container,
@@ -666,16 +700,18 @@ impl Manager {
             AtomEnum::WINDOW,
             &[w],
         )?;
-        // the window's contents (and its events) stay when we go
-        self.conn
-            .change_save_set(x11rb::protocol::xproto::SetMode::INSERT, w)
-            .ok();
-        self.conn.reparent_window(w, container, 0, 0)?;
+        self.save(w, SaveSetMode::INSERT)?;
         self.conn.change_window_attributes(
             w,
             &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
                 .event_mask(EventMask::PROPERTY_CHANGE),
         )?;
+        let info = self.read_info(w)?.unwrap_or_default();
+        let shown = dock::wanted(&info).unwrap_or(true);
+        if !shown {
+            self.conn.unmap_window(w)?;
+        }
+        self.conn.reparent_window(w, container, 0, 0)?;
         self.conn.configure_window(
             w,
             &ConfigureWindowAux::new()
@@ -689,10 +725,19 @@ impl Manager {
         damage::create(&self.conn, damage, w, damage::ReportLevel::NON_EMPTY)?;
         let mut icon = Icon::new(w, container, damage);
         icon.size = (ICON_SIZE, ICON_SIZE);
-        icon.info = self.read_info(w)?;
-        icon.self_managed = icon.info.is_none();
-        let shown = icon.shown();
+        icon.mapped = shown;
         self.icons.insert(w, icon);
+        // (Wine's and Qt's icons wait for this)
+        let version = info.first().map_or(0, |v| (*v).min(XEMBED_VERSION));
+        let data = [
+            x11rb::CURRENT_TIME,
+            XEMBED_EMBEDDED_NOTIFY,
+            0,
+            container,
+            version,
+        ];
+        let told = ClientMessageEvent::new(32, w, self.atoms.xembed, data);
+        self.conn.send_event(false, w, EventMask::NO_EVENT, told)?;
         if shown {
             self.conn.map_window(w)?;
         }
@@ -707,6 +752,15 @@ impl Manager {
         );
         self.told.insert(container, look.clone());
         self.send(Event::Docked { container, look });
+        Ok(())
+    }
+
+    /// Whether the icon `w` outlives the tray: when the tray's connection ends, the X server puts it back on
+    /// the root window, and does not map it (GNOME Shell's na-xembed.c asks for the same). The core request
+    /// would map it, also one that its app hides, and it would be a window of the desktop.
+    fn save(&self, w: u32, mode: SaveSetMode) -> Result<(), AnyError> {
+        let (root, unmapped) = (SaveSetTarget::ROOT, SaveSetMapping::UNMAP);
+        xfixes::change_save_set(&self.conn, mode, root, unmapped, w)?.ignore_error();
         Ok(())
     }
 
@@ -743,23 +797,14 @@ impl Manager {
         });
     }
 
-    fn xembed_changed(&mut self, w: u32) -> Result<(), AnyError> {
-        let info = self.read_info(w)?;
+    /// The icon `w` was mapped or unmapped, by the tray for the app or by the app itself.
+    fn mapped(&mut self, w: u32, mapped: bool) {
         let Some(icon) = self.icons.get_mut(&w) else {
-            return Ok(());
+            return;
         };
-        icon.info = info;
-        icon.self_managed = false;
-        let shown = icon.shown();
-        if shown {
-            self.conn.map_window(w)?;
-        } else {
-            self.conn.unmap_window(w)?;
-        }
-        self.conn.flush()?;
+        icon.mapped = mapped;
         let look = self.look(w);
         self.change(w, look);
-        Ok(())
     }
 
     // ------------------------------------------------------------------ looks
@@ -768,12 +813,20 @@ impl Manager {
     fn look(&self, w: u32) -> Look {
         let title = self.title(w).unwrap_or_default();
         let class = self.class(w);
-        let image = self.read_pixels(w);
+        let icon = self.icons.get(&w);
+        let hidden = icon.is_some_and(|i| !i.mapped);
+        // (a window that is not mapped has no pixels: it keeps those it had)
+        let image = if hidden {
+            icon.and_then(|i| self.told.get(&i.container)?.image.clone())
+        } else {
+            self.read_pixels(w)
+        };
         Look {
             client: self.client(w),
             title,
             class,
             image,
+            hidden,
             menu: true,
         }
     }
@@ -896,10 +949,12 @@ impl Manager {
         })
     }
 
+    /// The icon's `_XEMBED_INFO`, whose type is its own name (one of another type is none).
     fn read_info(&self, w: u32) -> Result<Option<Vec<u32>>, AnyError> {
+        let atom = self.atoms.xembed_info;
         let r = self
             .conn
-            .get_property(false, w, self.atoms.xembed_info, AtomEnum::CARDINAL, 0, 2)?
+            .get_property(false, w, atom, atom, 0, 2)?
             .reply()?;
         Ok(r.value32().map(|v| v.collect()))
     }
@@ -1258,7 +1313,7 @@ pub(super) mod tests {
     use super::*;
     use crate::xvfb::tests::TestXvfb;
     use x11rb::protocol::composite::{self, Redirect};
-    use x11rb::protocol::xproto::{ClientMessageData, CreateGCAux, Rectangle};
+    use x11rb::protocol::xproto::{ClientMessageData, CreateGCAux, MapState, Rectangle};
 
     /// How long a test waits for what must come (a loaded machine is slow, a missing event never comes).
     pub const PATIENCE: Duration = Duration::from_secs(20);
@@ -1310,6 +1365,30 @@ pub(super) mod tests {
                 }
             }
             unreachable!()
+        }
+
+        /// Waits until the desktop is told that an icon is hidden, or that it is not; the icon's container.
+        fn told(&self, hidden: bool) -> u32 {
+            let events = self.events.as_ref().unwrap();
+            loop {
+                let (container, look) = match events.recv_timeout(PATIENCE) {
+                    Ok(Event::Docked { container, look }) => (container, look),
+                    Ok(Event::Look { container, look }) => (container, *look),
+                    other => panic!("not told that hidden is {hidden}: {other:?}"),
+                };
+                if look.hidden == hidden {
+                    return container;
+                }
+            }
+        }
+
+        /// Waits until the desktop is told that an icon is gone.
+        fn undocked(&self) {
+            let events = self.events.as_ref().unwrap();
+            while !matches!(
+                events.recv_timeout(PATIENCE).expect("an icon is gone"),
+                Event::Undocked { .. }
+            ) {}
         }
 
         /// The next thing the desktop is told of a balloon: its id, and its text (`None`: it is cancelled).
@@ -1365,21 +1444,45 @@ pub(super) mod tests {
     impl TestIcon {
         /// Docks an icon in the tray that runs on `xvfb`'s display.
         pub fn dock(xvfb: &TestXvfb) -> TestIcon {
+            let icon = TestIcon::new(xvfb);
+            icon.request_dock();
+            icon
+        }
+
+        /// An icon for the tray that runs on `xvfb`'s display: a window that is not mapped.
+        fn new(xvfb: &TestXvfb) -> TestIcon {
+            TestIcon::with_visual(xvfb, false)
+        }
+
+        /// [`TestIcon::new`], with the visual that the tray offers (`argb`) or the screen's.
+        fn with_visual(xvfb: &TestXvfb, argb: bool) -> TestIcon {
             let conn = xvfb.connect();
             let screen = &conn.setup().roots[0];
-            let (root, black) = (screen.root, screen.black_pixel);
+            let aux = CreateWindowAux::new().background_pixel(screen.black_pixel);
+            let (depth, visual, aux) = if argb {
+                let deep = screen.allowed_depths.iter().find(|d| d.depth == 32);
+                let visual = deep.unwrap().visuals[0].visual_id;
+                let colormap = conn.generate_id().unwrap();
+                conn.create_colormap(ColormapAlloc::NONE, colormap, screen.root, visual)
+                    .unwrap();
+                (32, visual, aux.border_pixel(0).colormap(colormap))
+            } else {
+                (x11rb::COPY_FROM_PARENT as u8, x11rb::COPY_FROM_PARENT, aux)
+            };
+            let root = screen.root;
+            let tray = TestIcon::owner(&conn);
             // the reverse path redirects every top-level: a container parked off screen has its own pixels
             composite::query_version(&conn, 0, 4)
                 .unwrap()
                 .reply()
                 .unwrap();
-            composite::redirect_subwindows(&conn, root, Redirect::MANUAL)
+            // (one client does it for all: the X server refuses the next)
+            let _ = composite::redirect_subwindows(&conn, root, Redirect::MANUAL)
                 .unwrap()
-                .check()
-                .unwrap();
+                .check();
             let (window, gc) = (conn.generate_id().unwrap(), conn.generate_id().unwrap());
             conn.create_window(
-                x11rb::COPY_FROM_PARENT as u8,
+                depth,
                 window,
                 root,
                 0,
@@ -1388,40 +1491,75 @@ pub(super) mod tests {
                 ICON_SIZE,
                 0,
                 WindowClass::INPUT_OUTPUT,
-                x11rb::COPY_FROM_PARENT,
-                &CreateWindowAux::new().background_pixel(black),
+                visual,
+                &aux,
             )
             .unwrap();
             conn.create_gc(gc, window, &CreateGCAux::new()).unwrap();
-            let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
-            let selection = atom(selection_name(0).as_bytes());
-            let owner = conn.get_selection_owner(selection).unwrap();
-            let owner = owner.reply().unwrap().owner;
-            assert_ne!(owner, x11rb::NONE, "a tray runs");
-            let opcode = atom(b"_NET_SYSTEM_TRAY_OPCODE");
-            let data = [x11rb::CURRENT_TIME, REQUEST_DOCK, window, 0, 0];
-            let dock = ClientMessageEvent::new(32, owner, opcode, data);
-            conn.send_event(false, owner, EventMask::NO_EVENT, dock)
-                .unwrap();
-            conn.flush().unwrap();
             TestIcon {
                 conn,
                 window,
                 gc,
-                tray: owner,
+                tray,
             }
+        }
+
+        /// The window of the tray that runs.
+        fn owner(conn: &RustConnection) -> u32 {
+            let name = selection_name(0);
+            let selection = conn.intern_atom(false, name.as_bytes()).unwrap();
+            let selection = selection.reply().unwrap().atom;
+            let owner = conn.get_selection_owner(selection).unwrap();
+            let owner = owner.reply().unwrap().owner;
+            assert_ne!(owner, x11rb::NONE, "a tray runs");
+            owner
+        }
+
+        /// The window its own window is in.
+        fn parent(&self) -> u32 {
+            let tree = self.conn.query_tree(self.window).unwrap();
+            tree.reply().unwrap().parent
+        }
+
+        fn atom(&self, name: &str) -> u32 {
+            let atom = self.conn.intern_atom(false, name.as_bytes()).unwrap();
+            atom.reply().unwrap().atom
+        }
+
+        fn request_dock(&self) {
+            let opcode = self.atom("_NET_SYSTEM_TRAY_OPCODE");
+            let data = [x11rb::CURRENT_TIME, REQUEST_DOCK, self.window, 0, 0];
+            let dock = ClientMessageEvent::new(32, self.tray, opcode, data);
+            self.conn
+                .send_event(false, self.tray, EventMask::NO_EVENT, dock)
+                .unwrap();
+            self.conn.flush().unwrap();
+        }
+
+        /// Sets the icon's `_XEMBED_INFO`, with the type `type_`.
+        pub fn info(&self, type_: &str, words: &[u32]) {
+            let (name, type_) = (self.atom("_XEMBED_INFO"), self.atom(type_));
+            self.conn
+                .change_property32(PropMode::REPLACE, self.window, name, type_, words)
+                .unwrap();
+            self.conn.flush().unwrap();
+        }
+
+        /// Whether its window is mapped.
+        fn mapped(&self) -> bool {
+            let attributes = self.conn.get_window_attributes(self.window).unwrap();
+            attributes.reply().unwrap().map_state != MapState::UNMAPPED
         }
 
         /// Sends the tray a message about this icon, of the type `atom` (what GTK's and Tk's tray code does
         /// for a balloon: the message's window is the icon, and it goes to the tray's window).
         fn send(&self, atom: &str, format: u8, data: impl Into<ClientMessageData>) {
-            let atom = self.conn.intern_atom(false, atom.as_bytes()).unwrap();
             let event = ClientMessageEvent {
                 response_type: x11rb::protocol::xproto::CLIENT_MESSAGE_EVENT,
                 format,
                 sequence: 0,
                 window: self.window,
-                type_: atom.reply().unwrap().atom,
+                type_: self.atom(atom),
                 data: data.into(),
             };
             self.conn
@@ -1489,6 +1627,167 @@ pub(super) mod tests {
             icon.paint(n * 0x10_1010);
             tray.shows(n * 0x10_1010);
             std::thread::sleep(Duration::from_millis(u64::from(n % 3) * 70));
+        }
+    }
+
+    /// The type of `_XEMBED_INFO`: its own name.
+    const INFO: &str = "_XEMBED_INFO";
+
+    /// An XEmbed icon leaves it to the tray to map its window, and says so in its `_XEMBED_INFO`.
+    #[test]
+    fn an_icon_is_mapped_while_its_xembed_info_says_so() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::new(&xvfb);
+        icon.info(INFO, &[1, 1]);
+        assert!(!icon.mapped());
+        icon.request_dock();
+        let container = tray.told(false);
+        assert!(icon.mapped());
+        icon.paint(0x10_2030);
+        tray.shows(0x10_2030);
+        // it is told that it is in its container
+        let (since, xembed) = (Instant::now(), icon.atom("_XEMBED"));
+        let embedded = loop {
+            match icon.conn.poll_for_event().unwrap() {
+                Some(XEvent::ClientMessage(e)) if e.type_ == xembed => break e,
+                Some(_) => {}
+                None => std::thread::sleep(Duration::from_millis(5)),
+            }
+            assert!(since.elapsed() < PATIENCE, "no _XEMBED message");
+        };
+        assert_eq!(embedded.data.as_data32()[1..], [0, 0, container, 1]);
+
+        for hidden in [true, false] {
+            icon.info(INFO, &[1, u32::from(!hidden)]);
+            assert_eq!(tray.told(hidden), container);
+            assert_eq!(icon.mapped(), !hidden);
+        }
+        // a property that is gone, or is not one of XEmbed, says nothing
+        let name = icon.atom(INFO);
+        icon.conn.delete_property(icon.window, name).unwrap();
+        icon.info("CARDINAL", &[1, 0]);
+        icon.paint(0x40_5060);
+        tray.shows(0x40_5060);
+        assert!(icon.mapped());
+
+        // the app itself hides it, and shows it again: it stays docked
+        icon.conn.unmap_window(icon.window).unwrap();
+        icon.conn.flush().unwrap();
+        assert_eq!(tray.told(true), container);
+        icon.conn.map_window(icon.window).unwrap();
+        icon.conn.flush().unwrap();
+        assert_eq!(tray.told(false), container);
+        assert!(icon.mapped());
+    }
+
+    /// An icon with the visual that the tray offers in `_NET_SYSTEM_TRAY_VISUAL`, as GTK's and Qt's have it.
+    #[test]
+    fn an_argb_icon_is_docked() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let icon = TestIcon::with_visual(&xvfb, true);
+        icon.info(INFO, &[1, 1]);
+        icon.request_dock();
+        let container = tray.told(false);
+        assert_eq!(icon.parent(), container);
+        icon.paint(0xff10_2030);
+        tray.shows(0x10_2030);
+        icon.conn.destroy_window(icon.window).unwrap();
+        icon.conn.flush().unwrap();
+        loop {
+            let event = tray.events.as_ref().unwrap().recv_timeout(PATIENCE);
+            if let Event::Undocked { container: gone } = event.expect("the icon is gone") {
+                break assert_eq!(gone, container);
+            }
+        }
+    }
+
+    /// What an icon's `_XEMBED_INFO` makes of it when it docks.
+    #[test]
+    fn an_icon_docks_as_its_xembed_info_says() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        // (the type, the words, whether the app has mapped the window, whether the tray then has it mapped)
+        let cases: [(&str, &[u32], bool, bool); 6] = [
+            (INFO, &[1, 0], false, false),
+            (INFO, &[1, 0], true, false),
+            (INFO, &[0, 1], false, true),
+            (INFO, &[1], false, true),
+            ("CARDINAL", &[1, 0], false, true),
+            ("", &[], false, true),
+        ];
+        for (type_, words, before, after) in cases {
+            let icon = TestIcon::new(&xvfb);
+            if !type_.is_empty() {
+                icon.info(type_, words);
+            }
+            if before {
+                icon.conn.map_window(icon.window).unwrap();
+            }
+            icon.request_dock();
+            let case = format!("{type_} {words:?}, mapped before: {before}");
+            let look = loop {
+                let event = tray.events.as_ref().unwrap().recv_timeout(PATIENCE);
+                if let Event::Docked { look, .. } = event.expect(&case) {
+                    break look;
+                }
+            };
+            assert_eq!(!look.hidden, after, "{case}");
+            assert_eq!(icon.mapped(), after, "{case}");
+        }
+    }
+
+    /// The tray's connection ends and the X server does not (the agent starts again): no icon becomes a window of
+    /// the desktop, and the next tray docks them.
+    #[test]
+    fn the_icons_of_a_tray_that_ends_are_not_mapped_on_the_root_window() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let tray = Tray::start(&xvfb);
+        let mut icons = [1, 0, 1].map(|flags| {
+            let icon = TestIcon::new(&xvfb);
+            icon.info(INFO, &[1, flags]);
+            icon.request_dock();
+            tray.told(flags == 0);
+            assert_eq!(icon.mapped(), flags == 1);
+            icon
+        });
+        // the app of the last one takes it back, into a window of its own
+        let taken = &icons[2];
+        let (own, root) = (
+            taken.conn.generate_id().unwrap(),
+            taken.conn.setup().roots[0].root,
+        );
+        let (io, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+        let conn = &taken.conn;
+        conn.create_window(0, own, root, 0, 0, 9, 9, 0, io, 0, &aux)
+            .unwrap();
+        conn.reparent_window(taken.window, own, 0, 0).unwrap();
+        conn.flush().unwrap();
+        tray.undocked();
+        tray.stop();
+        let since = Instant::now();
+        while icons[..2].iter().any(|icon| icon.parent() != root) {
+            assert!(since.elapsed() < PATIENCE, "the tray's connection is there");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let places = icons.each_ref().map(|i| (i.parent(), i.mapped()));
+        assert_eq!(places, [(root, false), (root, false), (own, true)]);
+
+        let tray = Tray::start(&xvfb);
+        for (icon, hidden) in icons.iter_mut().zip([false, true]) {
+            icon.tray = TestIcon::owner(&icon.conn);
+            icon.request_dock();
+            let container = tray.told(hidden);
+            assert_eq!((icon.parent(), icon.mapped()), (container, !hidden));
         }
     }
 

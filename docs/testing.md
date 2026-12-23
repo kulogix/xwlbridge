@@ -302,6 +302,10 @@ The others:
 - `run_tray_balloons.sh BRIDGE [xvnc|xvfb|xwayland]`: the balloon messages of X tray icons as GNOME notifications, with
   and without a shown window: each one stays, is shown under its own app's name and icon, a click on it brings that app
   up, and the application's cancel closes the one it names (46 checks). It needs python3-xlib and python3-gi.
+- `run_tray_icons.sh BRIDGE [xvnc|xvfb|xwayland]`: the tray icons of X applications: Xlib icons with each kind of
+  `_XEMBED_INFO`, and GtkStatusIcons of GTK 3 and GTK 2: picture, transparency, clicks, the application's own menu,
+  hiding and showing (35 checks; 42 where the AppIndicator extension is installed, with the icon and its menu in the top
+  bar). It needs python3-xlib, python3-gi and GTK 3's typelib.
 - `run_close_cycles.sh BRIDGE [xvfb|xvnc|xwayland] [windows|screen]`: shown windows that go away, `CYCLES`
   (default 20) times each way: the client exits (xeyes), the client destroys the window and stays connected, the
   window is unmapped and mapped again while it lives (it must be drawn again), and the client destroys it while

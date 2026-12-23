@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, mpsc};
 
 use zbus::interface;
 use zbus::object_server::SignalEmitter;
+use zbus::zvariant::ObjectPath;
 
 use super::clicks::Command;
 use super::tokens;
@@ -60,6 +61,7 @@ impl Shared {
         match self.look.lock() {
             Ok(mut l) => {
                 let changed = Changed {
+                    hidden: (l.hidden != look.hidden).then_some(look.hidden),
                     icon: l.image != look.image,
                     title: l.title != look.title,
                 };
@@ -94,6 +96,8 @@ impl Shared {
 /// What a new look changes of what the desktop shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Changed {
+    /// The app hid the icon, or shows it again.
+    pub hidden: Option<bool>,
     /// The pixels.
     pub icon: bool,
     /// The name (the tooltip's text).
@@ -103,6 +107,11 @@ pub struct Changed {
 /// The item of one icon.
 pub struct Item {
     pub shared: Arc<Shared>,
+}
+
+/// The `Status` of an icon: a host shows no `Passive` one.
+fn status(hidden: bool) -> &'static str {
+    if hidden { "Passive" } else { "Active" }
 }
 
 impl Item {
@@ -124,6 +133,9 @@ impl Item {
     /// (GNOME's AppIndicator extension) reads one again only at its `New...` signal, so without these it
     /// keeps the look the icon had when it was registered.
     pub async fn tell(emitter: &SignalEmitter<'_>, changed: Changed) -> zbus::Result<()> {
+        if let Some(hidden) = changed.hidden {
+            Item::new_status(emitter, status(hidden)).await?;
+        }
         if changed.icon {
             Item::new_icon(emitter).await?;
         }
@@ -184,6 +196,10 @@ impl Item {
         });
     }
 
+    /// The icon is hidden, or shown again (`Status`).
+    #[zbus(signal)]
+    async fn new_status(emitter: &SignalEmitter<'_>, status: &str) -> zbus::Result<()>;
+
     /// The icon's pixels are new (`IconPixmap`).
     #[zbus(signal)]
     async fn new_icon(emitter: &SignalEmitter<'_>) -> zbus::Result<()>;
@@ -213,11 +229,11 @@ impl Item {
 
     #[zbus(property, name = "Status")]
     fn status(&self) -> &str {
-        "Active"
+        status(self.look().hidden)
     }
 
     #[zbus(property, name = "WindowId")]
-    fn window_id(&self) -> u32 {
+    fn window_id(&self) -> i32 {
         0
     }
 
@@ -241,9 +257,12 @@ impl Item {
         false
     }
 
+    /// The object of the icon's menu (on the icon's own connection, see [`super::session`]). It is an object
+    /// path: GNOME's AppIndicator extension drops a property of another type than the protocol's, and an
+    /// item without a menu never becomes ready there (no menu opens, and a late picture is not shown).
     #[zbus(property, name = "Menu")]
-    fn menu(&self) -> String {
-        self.menu_path()
+    fn menu(&self) -> ObjectPath<'_> {
+        ObjectPath::from_static_str_unchecked(super::session::MENU_PATH)
     }
 
     #[zbus(property, name = "IconName")]
@@ -255,13 +274,6 @@ impl Item {
     fn icon_theme_path(&self) -> String {
         // our icons come as pixels; a non-empty string, some hosts skip the pixmaps for
         String::new()
-    }
-}
-
-impl Item {
-    /// The object path of the icon's menu (on the icon's own connection, see [`super::session`]).
-    pub fn menu_path(&self) -> String {
-        super::session::MENU_PATH.to_string()
     }
 }
 
@@ -315,8 +327,11 @@ mod tests {
         let mut look = Look::default();
         assert_eq!(shared.set_look(look.clone()), Changed::default());
         look.title = "Icon".into();
-        let (icon, title) = (false, true);
-        assert_eq!(shared.set_look(look.clone()), Changed { icon, title });
+        let title = Changed {
+            title: true,
+            ..Changed::default()
+        };
+        assert_eq!(shared.set_look(look.clone()), title);
         assert_eq!(shared.look().title, "Icon");
         look.image = Some(crate::xvfb::tray::pixels::Image {
             width: 1,
@@ -324,8 +339,20 @@ mod tests {
             depth: 24,
             data: vec![1, 2, 3, 0],
         });
-        let (icon, title) = (true, false);
-        assert_eq!(shared.set_look(look.clone()), Changed { icon, title });
-        assert_eq!(shared.set_look(look), Changed::default());
+        let icon = Changed {
+            icon: true,
+            ..Changed::default()
+        };
+        assert_eq!(shared.set_look(look.clone()), icon);
+        assert_eq!(shared.set_look(look.clone()), Changed::default());
+        let item = Item::new(shared.clone());
+        assert_eq!(item.status(), "Active");
+        look.hidden = true;
+        let hidden = Changed {
+            hidden: Some(true),
+            ..Changed::default()
+        };
+        assert_eq!(shared.set_look(look), hidden);
+        assert_eq!(item.status(), "Passive");
     }
 }

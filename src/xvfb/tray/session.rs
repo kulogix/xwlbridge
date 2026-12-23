@@ -475,6 +475,42 @@ mod tests {
         assert!(owner_of(&watcher_conn, &names[1]).is_some());
     }
 
+    /// The types are those of the protocol (org.kde.StatusNotifierItem.xml): GNOME's AppIndicator extension reads
+    /// no property that has another.
+    #[test]
+    fn an_items_properties_have_the_types_of_the_protocol() {
+        let Some(bus) = bus() else { return };
+        let conn = connect(Some(&bus.address)).unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let mut tray = Bus::new(conn.clone(), Some(bus.address.clone()), tx);
+        tray.dock(0x1234, Look::default());
+        let name = tray.items[&0x1234].name.clone();
+        let properties = "org.freedesktop.DBus.Properties";
+        let item = zbus::blocking::Proxy::new(&conn, name, ITEM_PATH, properties).unwrap();
+        let all: HashMap<String, zbus::zvariant::OwnedValue> = item
+            .call("GetAll", &("org.kde.StatusNotifierItem",))
+            .unwrap();
+        let types: std::collections::BTreeMap<&str, String> = all
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.value_signature().to_string()))
+            .collect();
+        let want = [
+            ("Category", "s"),
+            ("IconName", "s"),
+            ("IconPixmap", "a(iiay)"),
+            ("IconThemePath", "s"),
+            ("Id", "s"),
+            ("ItemIsMenu", "b"),
+            ("Menu", "o"),
+            ("Status", "s"),
+            ("Title", "s"),
+            ("ToolTip", "(sa(iiay)ss)"),
+            ("WindowId", "i"),
+        ];
+        assert_eq!(types, want.map(|(name, t)| (name, t.to_string())).into());
+        assert_eq!(String::try_from(all["Status"].clone()).unwrap(), "Active");
+    }
+
     /// A cancel names one message of one icon. (GNOME closes a notification only for the connection that
     /// sent it.)
     #[test]
@@ -617,6 +653,24 @@ mod tests {
                     break;
                 }
             }
+        }
+        // the app hides the icon: a host has no place for a passive one
+        let statuses = item("org.kde.StatusNotifierItem")
+            .receive_signal("NewStatus")
+            .unwrap();
+        let (tx, new_status) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            statuses.for_each(|m| {
+                tx.send(m.body().deserialize::<String>().unwrap())
+                    .unwrap_or(())
+            })
+        });
+        for (flags, status) in [(0, "Passive"), (1, "Active")] {
+            icon.info("_XEMBED_INFO", &[1, flags]);
+            assert_eq!(new_status.recv_timeout(PATIENCE).as_deref(), Ok(status));
+            let args = ("org.kde.StatusNotifierItem", "Status");
+            let now: OwnedValue = properties.call("Get", &args).unwrap();
+            assert_eq!(String::try_from(now).unwrap(), status);
         }
     }
 }
