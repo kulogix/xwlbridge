@@ -7608,8 +7608,14 @@ impl State {
             self.is_modal(w, s.wm.modal),
             transient_for,
         );
-        let (skip_taskbar, skip_pager) =
-            wmstate::skip_hints(kind, transient_for, s.wm.skip_taskbar, s.wm.skip_pager);
+        // an override-redirect window stays out of every window list whatever
+        // type it has, as in mutter: GTK writes a menu's type and parent
+        // around its map
+        let (skip_taskbar, skip_pager) = if s.or_toplevel {
+            (true, true)
+        } else {
+            wmstate::skip_hints(kind, transient_for, s.wm.skip_taskbar, s.wm.skip_pager)
+        };
         let changed = (s.kind, s.skip_taskbar, s.skip_pager) != (kind, skip_taskbar, skip_pager);
         if changed {
             let told = self.state_synced_toplevel(w)

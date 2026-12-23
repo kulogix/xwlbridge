@@ -11916,6 +11916,40 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// It stays out of the taskbar when the client writes a type or a parent once it is mapped (GTK 2 does for a menu
+    /// it opens from a tray icon), which would give a managed window its place there.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_toplevel_stays_out_of_the_taskbar_whatever_type_it_gets() {
+        use crate::xvfb::winsync::Request;
+
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &OR_FEATURES);
+        bed.state.announce_wm().unwrap();
+        let w = bed.window((400, 30, 200, 100), true, &[]);
+        bed.settle();
+        assert!(bed.state.windows[&w].or_toplevel);
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        for types in [
+            [b"_NET_WM_WINDOW_TYPE_POPUP_MENU".as_slice()],
+            [b"_NET_WM_WINDOW_TYPE_DIALOG".as_slice()],
+            [b"_NET_WM_WINDOW_TYPE_NORMAL".as_slice()],
+        ] {
+            set_window_type(&bed, w, &types);
+            bed.settle();
+            let s = &bed.state.windows[&w];
+            assert!(s.skip_taskbar && s.skip_pager, "{types:?}");
+        }
+        let told = &bed.state.sync.as_ref().unwrap().sent;
+        assert!(
+            !told
+                .iter()
+                .any(|r| matches!(r, Request::SetSkipTaskbar { on: false, .. })),
+            "{told:?}"
+        );
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn an_override_redirect_toplevel_inside_the_top_bar_is_placed_as_a_user_move() {
