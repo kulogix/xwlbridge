@@ -140,15 +140,16 @@ between the monitors keeps its X pixels and is resampled by the compositor.
 When the desktop's scale changes while windows are shown (100 % to 200 % and
 back, or to 125 %, which is S = 2 as well):
 
-- **No X window is resized, except a fullscreen one**, which GNOME gives its
-  monitor's new size. An X window's size is its client's: the X server keeps
-  it, as in Xwayland's model, and the bridge does not change it either. Its
-  surface is committed again at once, in the frame the desktop paints next: the
-  same X-pixel buffer with the viewport destination and the window geometry at
-  X / S, and for a window the bridge frames, the header, margins and shadow at
-  the new S, and its size limits (the X hints / S; an override-redirect
-  window's are its own size / S). A fullscreen window's are those of the window
-  with its title bar, which GNOME applies when it leaves fullscreen. The shadow
+- **No X window is resized, except a fullscreen, maximised or tiled one**, which
+  GNOME fits to its monitor's new size. An X window's size is its client's: the
+  X server keeps it, as in Xwayland's model, and the bridge does not change it
+  either. Its surface is committed again at once, in the frame the desktop
+  paints next: the same X-pixel buffer with the viewport destination and the
+  window geometry at X / S, and for a window the bridge frames, the header,
+  margins and shadow at the new S, and its size limits (the X hints / S; an
+  override-redirect window's are its own size / S). A fullscreen window's are
+  those of the window with its title bar, which GNOME applies when it leaves
+  fullscreen. The shadow
   a client draws in its own window (`_GTK_FRAME_EXTENTS`) is X pixels as the
   window is, so the geometry leaves it out at the new S too: 452x398 with a
   shadow of 26, 26, 23 and 29 is 400x346 at 1x and 200x172 at 2x. That is the
