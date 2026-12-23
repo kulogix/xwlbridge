@@ -3597,6 +3597,368 @@ pub(super) mod tests {
         );
     }
 
+    /// `n` workspaces and `monitors` monitors of 1280x720 side by side, the
+    /// first with a top bar of 32, as the extension answers.
+    #[cfg(feature = "gnome")]
+    fn desktop_of(
+        monitors: i32,
+        n: usize,
+    ) -> (
+        crate::xvfb::winsync::Workspaces,
+        Vec<crate::xvfb::winsync::MonitorInfo>,
+    ) {
+        use crate::xvfb::winsync::{MonitorInfo, Rect, WorkspaceInfo, Workspaces};
+        let list: Vec<MonitorInfo> = (0..monitors)
+            .map(|i| MonitorInfo {
+                index: i,
+                rect: Rect::new(1280 * i, 0, 1280, 720),
+                work_area: if i == 0 {
+                    Rect::new(0, 32, 1280, 688)
+                } else {
+                    Rect::new(1280 * i, 0, 1280, 720)
+                },
+                scale: 1.0,
+                primary: i == 0,
+            })
+            .collect();
+        let workspace = |i| WorkspaceInfo {
+            name: format!("Workspace {}", i + 1),
+            area: Rect::new(0, 32, 1280 * monitors, 688),
+            monitors: list.iter().map(|m| m.work_area).collect(),
+        };
+        let ws = Workspaces {
+            active: 0,
+            showing_desktop: None,
+            list: (0..n).map(workspace).collect(),
+        };
+        (ws, list)
+    }
+
+    /// The extension answers what the bridge asked since the last call, in
+    /// that order, on a desktop of `monitors` monitors and `n` workspaces.
+    #[cfg(feature = "gnome")]
+    fn extension_answers(bed: &mut Bed, monitors: i32, n: usize) {
+        use crate::xvfb::winsync::{Event, Request};
+        loop {
+            let asked = std::mem::take(&mut bed.state.sync.as_mut().unwrap().sent);
+            if asked.is_empty() {
+                break;
+            }
+            for r in asked {
+                let (ws, list) = desktop_of(monitors, n);
+                let area = ws.list[0].area;
+                match r {
+                    Request::GetWorkspaces => {
+                        bed.state.sync_event_from(Event::Workspaces(ws));
+                    }
+                    Request::GetMonitors => bed.state.sync_event_from(Event::Monitors(list)),
+                    Request::GetWorkArea => bed.state.sync_event_from(Event::WorkArea(area)),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// A layout change as the bridge hears of it (watched on GNOME 50.1): the
+    /// monitors at once, and with the work areas, which mutter recalculates
+    /// before its next frame, the workspaces and the monitors again; `soon`:
+    /// before the bridge had an answer.
+    #[cfg(feature = "gnome")]
+    fn layout_change(bed: &mut Bed, monitors: i32, n: usize, soon: bool) {
+        use crate::xvfb::winsync::Event;
+        bed.state.sync_event_from(Event::MonitorsChanged(1));
+        if !soon {
+            extension_answers(bed, monitors, n);
+        }
+        bed.state.sync_event_from(Event::WorkspacesChanged(2));
+        bed.state.sync_event_from(Event::MonitorsChanged(3));
+        extension_answers(bed, monitors, n);
+    }
+
+    /// The window extension comes.
+    #[cfg(feature = "gnome")]
+    fn extension_comes(bed: &mut Bed) {
+        bed.state
+            .sync_event_from(crate::xvfb::winsync::Event::Available {
+                version: 1,
+                features: [
+                    "move-resize",
+                    "work-area",
+                    "workspaces",
+                    "workspace-requests",
+                ]
+                .map(str::to_owned)
+                .to_vec(),
+            });
+    }
+
+    /// The workspace and work-area properties the root's clients heard of
+    /// since the last call, sorted: "+NAME" written, "-NAME" deleted.
+    #[cfg(feature = "gnome")]
+    fn root_changes(bed: &Bed) -> Vec<String> {
+        use x11rb::protocol::xproto::Property;
+        bed.state.x.sync().unwrap();
+        bed.client.sync().unwrap();
+        let mut heard = Vec::new();
+        while let Some(e) = bed.client.poll_for_event().unwrap() {
+            if let x11rb::protocol::Event::PropertyNotify(e) = e
+                && e.window == bed.root
+            {
+                let name = bed.client.get_atom_name(e.atom).unwrap().reply().unwrap();
+                let name = String::from_utf8(name.name).unwrap();
+                let sign = if e.state == Property::DELETE {
+                    "-"
+                } else {
+                    "+"
+                };
+                if name.contains("WORKAREA") || name.contains("DESKTOP") {
+                    heard.push(format!("{sign}{name}"));
+                }
+            }
+        }
+        heard.sort();
+        heard
+    }
+
+    /// The workspaces' own properties, all of them.
+    #[cfg(feature = "gnome")]
+    const OWN: &[&str] = &[
+        "_NET_DESKTOP_GEOMETRY",
+        "_NET_DESKTOP_NAMES",
+        "_NET_DESKTOP_VIEWPORT",
+        "_NET_NUMBER_OF_DESKTOPS",
+    ];
+
+    /// What [`root_changes`] says when the workspaces' own properties `own`
+    /// and the work areas of `areas` workspaces changed, each once.
+    #[cfg(feature = "gnome")]
+    fn once(sign: &str, own: &[&str], areas: usize) -> Vec<String> {
+        let mut names: Vec<String> = own.iter().map(|name| format!("{sign}{name}")).collect();
+        if areas > 0 {
+            names.push(format!("{sign}_NET_WORKAREA"));
+        }
+        names.extend((0..areas).map(|i| format!("{sign}_GTK_WORKAREAS_D{i}")));
+        names.sort();
+        names
+    }
+
+    #[cfg(feature = "gnome")]
+    fn root_cardinals(bed: &Bed, name: &str) -> Option<Vec<u32>> {
+        bed.state.x.sync().unwrap();
+        let r = bed
+            .client
+            .get_property(
+                false,
+                bed.root,
+                bed.atom(name.as_bytes()),
+                AtomEnum::ANY,
+                0,
+                64,
+            )
+            .unwrap()
+            .reply()
+            .unwrap();
+        (r.type_ != 0).then(|| r.value32().map(|v| v.collect()).unwrap_or_default())
+    }
+
+    /// A bed on an X screen of one 1280x720 monitor, whose client hears the
+    /// root's property changes.
+    #[cfg(feature = "gnome")]
+    fn one_monitor_screen(bed: &mut Bed) {
+        set_sync_scale(bed, 1);
+        bed.state.screen = (1280, 720);
+        bed.state.announce_wm().unwrap();
+        bed.client
+            .change_window_attributes(
+                bed.root,
+                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+    }
+
+    /// Whether `_NET_SUPPORTED` has the work areas; it always has the
+    /// workspaces' own hints.
+    #[cfg(feature = "gnome")]
+    fn work_area_announced(bed: &Bed) -> bool {
+        bed.state.x.sync().unwrap();
+        let v = root_atoms(bed, b"_NET_SUPPORTED");
+        assert!(v.contains(&bed.atom(b"_NET_NUMBER_OF_DESKTOPS")));
+        let has = |name| v.contains(&bed.atom(name));
+        assert_eq!(has(b"_NET_WORKAREA"), has(b"_GTK_WORKAREAS_D0"));
+        has(b"_NET_WORKAREA")
+    }
+
+    /// With the geometry sync off (a monitor plugged in, and an X screen that
+    /// cannot grow) a place on the desktop is none on the X screen, so there
+    /// are no work areas; the workspaces are still the desktop's. Each change
+    /// is written once, and nothing that did not change.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_workspaces_work_areas_are_on_the_root_only_while_the_geometry_sync_is_on() {
+        use crate::xvfb::winsync::Event;
+
+        for soon in [false, true] {
+            let mut bed = bed!(false, []);
+            one_monitor_screen(&mut bed);
+            let number = "_NET_NUMBER_OF_DESKTOPS";
+            // off at the start
+            extension_comes(&mut bed);
+            extension_answers(&mut bed, 2, 2);
+            assert_eq!(root_changes(&bed), once("+", OWN, 0));
+            assert_eq!(root_cardinals(&bed, number), Some(vec![2]));
+            assert!(!work_area_announced(&bed));
+            // on: the second monitor goes
+            layout_change(&mut bed, 1, 2, soon);
+            assert_eq!(root_changes(&bed), once("+", &[], 2));
+            assert_eq!(
+                root_cardinals(&bed, "_NET_WORKAREA"),
+                Some(vec![0, 32, 1280, 688, 0, 32, 1280, 688])
+            );
+            assert_eq!(
+                root_cardinals(&bed, "_GTK_WORKAREAS_D1"),
+                Some(vec![0, 32, 1280, 688])
+            );
+            assert!(work_area_announced(&bed));
+            // off later: it comes again, and the work areas go
+            layout_change(&mut bed, 2, 2, soon);
+            assert_eq!(root_changes(&bed), once("-", &[], 2));
+            assert!(!work_area_announced(&bed));
+            // a workspace added meanwhile
+            bed.state.sync_event_from(Event::WorkspacesChanged(4));
+            extension_answers(&mut bed, 2, 3);
+            let own = ["_NET_DESKTOP_NAMES", number];
+            assert_eq!(root_changes(&bed), once("+", &own, 0));
+            assert_eq!(root_cardinals(&bed, number), Some(vec![3]));
+            // on again: the areas of all three
+            layout_change(&mut bed, 1, 3, soon);
+            assert_eq!(root_changes(&bed), once("+", &[], 3));
+            // one removed while it is off leaves nothing behind
+            layout_change(&mut bed, 2, 3, soon);
+            bed.state.sync_event_from(Event::WorkspacesChanged(5));
+            extension_answers(&mut bed, 2, 2);
+            layout_change(&mut bed, 1, 2, soon);
+            assert_eq!(root_cardinals(&bed, "_GTK_WORKAREAS_D2"), None);
+            assert_eq!(
+                root_cardinals(&bed, "_NET_WORKAREA").map(|v| v.len()),
+                Some(8)
+            );
+        }
+    }
+
+    /// The extension goes (the lock screen) and comes back to a desktop with
+    /// one workspace more: nothing of the old list is on the root again.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_returning_extensions_workspaces_are_published_once_and_from_its_answer() {
+        use crate::xvfb::winsync::Event;
+
+        let mut bed = bed!(false, []);
+        one_monitor_screen(&mut bed);
+        for monitors in [1, 2] {
+            extension_comes(&mut bed);
+            assert_eq!(root_changes(&bed), Vec::<String>::new(), "no answer yet");
+            extension_answers(&mut bed, monitors, 2);
+            assert_eq!(
+                root_cardinals(&bed, "_NET_NUMBER_OF_DESKTOPS"),
+                Some(vec![2])
+            );
+            assert_eq!(work_area_announced(&bed), monitors == 1);
+            root_changes(&bed);
+            // it goes, and with it everything
+            let areas = |n| if monitors == 1 { n } else { 0 };
+            bed.state.sync_event_from(Event::Unavailable);
+            assert_eq!(root_changes(&bed), once("-", OWN, areas(2)));
+            // and comes back to three workspaces
+            extension_comes(&mut bed);
+            extension_answers(&mut bed, monitors, 3);
+            assert_eq!(root_changes(&bed), once("+", OWN, areas(3)));
+            bed.state.sync_event_from(Event::Unavailable);
+            root_changes(&bed);
+        }
+    }
+
+    /// A client writes more names than there are workspaces: the desktop keeps
+    /// those it has, and its answer puts them on the root again, though it
+    /// says nothing new.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_workspace_names_give_way_to_the_desktops_with_its_answer() {
+        use crate::xvfb::winsync::Event;
+        use x11rb::protocol::xproto::{PROPERTY_NOTIFY_EVENT, Property, PropertyNotifyEvent};
+
+        let mut bed = bed!(false, []);
+        one_monitor_screen(&mut bed);
+        extension_comes(&mut bed);
+        extension_answers(&mut bed, 1, 2);
+        let atom = bed.atom(b"_NET_DESKTOP_NAMES");
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                bed.root,
+                atom,
+                bed.atom(b"UTF8_STRING"),
+                b"Workspace 1\0Workspace 2\0Third\0",
+            )
+            .unwrap();
+        bed.client.sync().unwrap();
+        let ev = x11rb::protocol::Event::PropertyNotify(PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window: bed.root,
+            atom,
+            time: 0,
+            state: Property::NEW_VALUE,
+        });
+        bed.state.property_notify(ev, &bed.qh);
+        bed.state.sync_event_from(Event::WorkspacesChanged(1));
+        extension_answers(&mut bed, 1, 2);
+        bed.state.x.sync().unwrap();
+        let names = bed
+            .client
+            .get_property(false, bed.root, atom, AtomEnum::ANY, 0, 64)
+            .unwrap()
+            .reply()
+            .unwrap();
+        assert_eq!(names.value, b"Workspace 1\0Workspace 2\0");
+    }
+
+    /// A panel that takes more of the desktop: its new work areas wait for the
+    /// monitors asked for with them, also when those can't be read; and the X
+    /// screen's own size is `_NET_DESKTOP_GEOMETRY` at once.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_work_area_waits_for_the_monitors_and_the_desktop_geometry_does_not() {
+        use crate::xvfb::winsync::{Event, Rect};
+
+        let mut bed = bed!(false, []);
+        one_monitor_screen(&mut bed);
+        extension_comes(&mut bed);
+        extension_answers(&mut bed, 1, 1);
+        let (mut ws, _) = desktop_of(1, 1);
+        ws.list[0].area = Rect::new(0, 32, 1280, 600);
+        bed.state.sync_event_from(Event::MonitorsChanged(3));
+        bed.state.sync_event_from(Event::Workspaces(ws.clone()));
+        assert_eq!(
+            root_cardinals(&bed, "_NET_WORKAREA"),
+            Some(vec![0, 32, 1280, 688])
+        );
+        // (asked for once more, both times with the workspaces)
+        bed.state.sync_event_from(Event::MonitorsFailed);
+        bed.state.sync_event_from(Event::MonitorsFailed);
+        bed.state.sync_event_from(Event::Workspaces(ws));
+        assert_eq!(
+            root_cardinals(&bed, "_NET_WORKAREA"),
+            Some(vec![0, 32, 1280, 600])
+        );
+        bed.state.screen = (2560, 720);
+        bed.state.resized();
+        assert_eq!(
+            root_cardinals(&bed, "_NET_DESKTOP_GEOMETRY"),
+            Some(vec![2560, 720])
+        );
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn a_hidden_report_sets_wm_state_iconic_and_hidden_and_a_visible_one_clears_them() {
@@ -13082,7 +13444,10 @@ pub(super) mod tests {
             features: Vec::new(),
             work_area_value: None,
             workspaces: None,
+            workspaces_due: false,
             workspace_slots: 0,
+            workspaces_said: None,
+            workspace_areas: None,
             workspaces_published: false,
             workspace_refused: false,
             current_desktop: false,

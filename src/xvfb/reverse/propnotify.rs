@@ -60,6 +60,11 @@ impl State {
                     names
                 );
                 if let Some(sync) = self.sync.as_mut() {
+                    // (the root has the client's: the desktop's go there with
+                    // its answer, also when they are the ones from before)
+                    if let Some(said) = sync.workspaces_said.as_mut() {
+                        said.2.clear();
+                    }
                     sync.tell(Request::SetWorkspaceNames { names });
                 }
             }

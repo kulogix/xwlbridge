@@ -3355,9 +3355,19 @@ struct Sync {
     work_area_value: Option<winsync::Rect>,
     /// The desktop's workspaces, as last reported (`GetWorkspaces`).
     workspaces: Option<winsync::Workspaces>,
+    /// They were asked for with a new layout: `workspaces` has the work
+    /// areas of the one before.
+    workspaces_due: bool,
     /// How many `_GTK_WORKAREAS_D<i>` properties were last published, so a
     /// shrinking workspace list deletes the stale ones.
     workspace_slots: usize,
+    /// The mirror as last written, so that nothing is written twice: the
+    /// number of workspaces, `_NET_CURRENT_DESKTOP` and the names (None:
+    /// nothing is on the root), ...
+    workspaces_said: Option<(u32, Option<u32>, Vec<u8>)>,
+    /// ... and the work areas, `_NET_WORKAREA` and each `_GTK_WORKAREAS_D<i>`
+    /// (None: not on the root).
+    workspace_areas: Option<(Vec<u32>, Vec<Vec<u32>>)>,
     /// The workspace mirror published the root's workspace properties, so
     /// the no-feature path retires only what the mirror wrote (and leaves
     /// the single `_NET_WORKAREA` path as it was).
@@ -3504,7 +3514,9 @@ impl Sync {
     }
 
     /// Asks for the desktop's monitors (one request at a time: the answer
-    /// to the first is as new as the layout).
+    /// to the first is as new as the layout), and for its workspaces, whose
+    /// work areas are the layout's: mutter tells of them only later
+    /// (display.c, `set_work_area_later_func`).
     fn ask_monitors(&mut self) {
         if !self.available {
             return;
@@ -3512,6 +3524,10 @@ impl Sync {
         if !self.monitors_asked {
             self.monitors_asked = true;
             self.tell(Request::GetMonitors);
+        }
+        if self.has("workspaces") {
+            self.workspaces_due = true;
+            self.tell(Request::GetWorkspaces);
         }
         if self.work_area {
             self.tell(Request::GetWorkArea);
@@ -3910,7 +3926,10 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             features: Vec::new(),
             work_area_value: None,
             workspaces: None,
+            workspaces_due: false,
             workspace_slots: 0,
+            workspaces_said: None,
+            workspace_areas: None,
             workspaces_published: false,
             workspace_refused: false,
             current_desktop: false,
@@ -14583,7 +14602,9 @@ impl State {
             E::Workspaces(ws) => {
                 if let Some(sync) = self.sync.as_mut() {
                     sync.workspaces = Some(ws);
+                    sync.workspaces_due = false;
                 }
+                self.publish_workspaces();
                 self.publish_work_area();
             }
             // taken before the guard above (sync_event)
@@ -15107,9 +15128,6 @@ impl State {
         self.state_turn(on);
         if on && let Some(sync) = self.sync.as_mut() {
             sync.ask_monitors();
-            if sync.has("workspaces") {
-                sync.tell(Request::GetWorkspaces);
-            }
         }
         self.publish_work_area();
         self.publish_client_list();
@@ -15229,6 +15247,9 @@ impl State {
             return;
         };
         self.publish_work_area();
+        if self.sync.as_ref().is_some_and(|s| s.workspaces_published) {
+            self.publish_desktop_geometry();
+        }
         if on {
             // the desktop's layout is followed, and with it the windows
             return;
@@ -15369,7 +15390,7 @@ impl State {
             .as_ref()
             .is_some_and(|s| s.available && s.has("workspaces"))
         {
-            self.publish_workspaces();
+            self.publish_workspace_areas();
             return;
         }
         // without the mirror: retire what it wrote (its own root properties
@@ -15419,25 +15440,21 @@ impl State {
     }
 
     /// The workspace mirror (feature `workspaces`): the root's workspace
-    /// count, active index, names, X screen geometry and viewport, one
-    /// `_NET_WORKAREA` rectangle per workspace and `_GTK_WORKAREAS_D<i>` per
-    /// workspace, and the stale per-workspace properties from a longer list
-    /// deleted; with `showing-desktop` also `_NET_SHOWING_DESKTOP`. Work
-    /// areas are logical in the extension and X pixels here.
+    /// count, active index, names, X screen geometry and viewport; with
+    /// `showing-desktop` also `_NET_SHOWING_DESKTOP`. None of them is a place
+    /// on the desktop, so they follow it whether or not the geometry sync is
+    /// on (the work areas: `publish_workspace_areas`).
     fn publish_workspaces(&mut self) {
-        let screen = self.screen;
-        let Some(sync) = self.sync.as_ref() else {
+        let Some(sync) = self
+            .sync
+            .as_ref()
+            .filter(|s| s.available && s.has("workspaces"))
+        else {
             return;
         };
         let Some(ws) = sync.workspaces.clone() else {
-            self.delete_workspace_properties();
-            self.announce_work_area(false);
             return;
         };
-        let space = sync.geo.space();
-        let slots = sync.workspace_slots;
-        let (areas, per_workspace) = workspace_area_properties(&ws, space);
-        let n = per_workspace.len();
         let set = |property, v: &[u32]| {
             let _ = self.x.change_property32(
                 PropMode::REPLACE,
@@ -15447,16 +15464,36 @@ impl State {
                 v,
             );
         };
-        set(self.atoms.net_number_of_desktops, &[n as u32]);
-        if sync.current_desktop {
-            set(self.atoms.net_current_desktop, &[ws.active.max(0) as u32]);
-        }
-        set(
-            self.atoms.net_desktop_geometry,
-            &[u32::from(screen.0), u32::from(screen.1)],
+        let names = ws.list.iter().map(|w| w.name.as_str()).collect::<Vec<_>>();
+        let says = (
+            ws.list.len() as u32,
+            sync.current_desktop.then_some(ws.active.max(0) as u32),
+            desktop_names_bytes(&names),
         );
-        set(self.atoms.net_desktop_viewport, &[0, 0]);
-        // the show-desktop flag only when it changes (E9/W13)
+        // each only when it changes, as mutter has a signal for each
+        let said = sync.workspaces_said.as_ref();
+        if said.is_none() {
+            self.publish_desktop_geometry();
+            set(self.atoms.net_desktop_viewport, &[0, 0]);
+        }
+        if said.is_none_or(|s| s.0 != says.0) {
+            set(self.atoms.net_number_of_desktops, &[says.0]);
+        }
+        if let Some(current) = says.1
+            && said.is_none_or(|s| s.1 != says.1)
+        {
+            set(self.atoms.net_current_desktop, &[current]);
+        }
+        if said.is_none_or(|s| s.2 != says.2) {
+            let _ = self.x.change_property8(
+                PropMode::REPLACE,
+                self.root,
+                self.atoms.net_desktop_names,
+                self.atoms.utf8_string,
+                &says.2,
+            );
+        }
+        // the show-desktop flag too (E9/W13)
         let showing = ws.showing_desktop.filter(|_| sync.has("showing-desktop"));
         if showing != sync.showing_desktop {
             match showing {
@@ -15468,31 +15505,83 @@ impl State {
                 }
             }
         }
-        set(self.atoms.net_workarea, &areas);
-        for (i, per_monitor) in per_workspace.iter().enumerate() {
-            if let Some(atom) = self.gtk_workareas_atom(i) {
-                set(atom, per_monitor);
-            }
+        if let Some(sync) = self.sync.as_mut() {
+            sync.workspaces_said = Some(says);
+            sync.workspaces_published = true;
+            sync.showing_desktop = showing;
         }
-        for i in stale_workspace_slots(n, slots) {
+    }
+
+    /// The mirror's `_NET_DESKTOP_GEOMETRY`: the X screen's size.
+    fn publish_desktop_geometry(&self) {
+        let _ = self.x.change_property32(
+            PropMode::REPLACE,
+            self.root,
+            self.atoms.net_desktop_geometry,
+            AtomEnum::CARDINAL,
+            &[u32::from(self.screen.0), u32::from(self.screen.1)],
+        );
+    }
+
+    /// The mirror's work areas: one `_NET_WORKAREA` rectangle per workspace
+    /// and `_GTK_WORKAREAS_D<i>` per workspace (the stale ones of a longer
+    /// list deleted), logical in the extension and X pixels here, while the
+    /// geometry sync is on. While it is off the X screen does not hold the
+    /// desktop's monitors and no place on it is one on the desktop: there is
+    /// no work area then, and an app takes the whole X monitor.
+    ///
+    /// A new layout's are published once both its monitors, which decide
+    /// whether the sync is on, and its work areas are known.
+    fn publish_workspace_areas(&mut self) {
+        let Some(sync) = self.sync.as_ref() else {
+            return;
+        };
+        let Some(ws) = sync.workspaces.as_ref() else {
+            self.delete_workspace_properties();
+            self.announce_work_area(false);
+            return;
+        };
+        if sync.monitors_asked || (sync.on && sync.workspaces_due) {
+            return;
+        }
+        let areas = sync
+            .on
+            .then(|| workspace_area_properties(ws, sync.geo.space()));
+        if areas == sync.workspace_areas {
+            return;
+        }
+        let set = |property, v: &[u32]| {
+            let _ = self.x.change_property32(
+                PropMode::REPLACE,
+                self.root,
+                property,
+                AtomEnum::CARDINAL,
+                v,
+            );
+        };
+        let mut n = 0;
+        if let Some((all, per_workspace)) = &areas {
+            n = per_workspace.len();
+            set(self.atoms.net_workarea, all);
+            for (i, per_monitor) in per_workspace.iter().enumerate() {
+                if let Some(atom) = self.gtk_workareas_atom(i) {
+                    set(atom, per_monitor);
+                }
+            }
+        } else {
+            let _ = self.x.delete_property(self.root, self.atoms.net_workarea);
+        }
+        for i in stale_workspace_slots(n, sync.workspace_slots) {
             if let Some(atom) = self.gtk_workareas_atom(i) {
                 let _ = self.x.delete_property(self.root, atom);
             }
         }
-        let names = ws.list.iter().map(|w| w.name.as_str()).collect::<Vec<_>>();
-        let _ = self.x.change_property8(
-            PropMode::REPLACE,
-            self.root,
-            self.atoms.net_desktop_names,
-            self.atoms.utf8_string,
-            &desktop_names_bytes(&names),
-        );
+        let on = areas.is_some();
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = n;
-            sync.workspaces_published = true;
-            sync.showing_desktop = showing;
+            sync.workspace_areas = areas;
         }
-        self.announce_work_area(true);
+        self.announce_work_area(on);
     }
 
     /// Retires the mirror's root properties when it stops being published:
@@ -15526,6 +15615,8 @@ impl State {
         }
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = 0;
+            sync.workspaces_said = None;
+            sync.workspace_areas = None;
             sync.workspaces_published = false;
             sync.showing_desktop = None;
         }
@@ -15560,6 +15651,8 @@ impl State {
         }
         if let Some(sync) = self.sync.as_mut() {
             sync.workspace_slots = 0;
+            sync.workspaces_said = None;
+            sync.workspace_areas = None;
             sync.workspaces_published = false;
             sync.showing_desktop = None;
         }
