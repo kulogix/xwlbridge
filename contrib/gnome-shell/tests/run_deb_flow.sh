@@ -9,8 +9,10 @@
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/debian":/deb:ro IMAGE \
 #     bash /src/contrib/gnome-shell/tests/run_deb_flow.sh /deb/xwlbridge_<version>-1_<arch>.deb [BUNDLE_DIR]
 #
-# BUNDLE_DIR (an unpacked release bundle, packaging/make-bundle.sh) adds a user of install.sh beside the package.
-# Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
+# BUNDLE_DIR (an unpacked release bundle, packaging/make-bundle.sh) adds a user of install.sh beside the package; it
+# must be readable for every user. Each user's part ends with a line that counts its checks, and one without that line
+# (it did not start, or stopped half way) is a failed check. Exit status: 0 when every check passed.
+# SPDX-License-Identifier: MIT
 set -u
 UUID=xwlbridge-windows@xwlbridge
 SYSEXT=/usr/share/gnome-shell/extensions/$UUID
@@ -201,23 +203,31 @@ for t in gnome-shell gnome-extensions gsettings gdbus dbus-run-session dbus-daem
   command -v $t >/dev/null || { echo "run_deb_flow.sh: $t is not installed here" >&2; exit 2; }
 done
 SYNC=$(mktemp -d); chmod 1777 "$SYNC"
+# (the users run a copy of this file: they may not be able to read it where it is)
+install -m 644 "$SELF" "$SYNC/run_deb_flow.sh" || exit 2
 as_user() {  # as_user NAME SCENARIO: a fresh user, its own scratch session
   useradd -m -s /bin/bash "$1" || return 1
   runuser -u "$1" -- env -i HOME="/home/$1" USER="$1" LOGNAME="$1" SHELL=/bin/bash PATH=/usr/local/bin:/usr/bin:/bin \
-    LANG=C.UTF-8 SYNC="$SYNC" BUNDLE="$BUNDLE" dbus-run-session -- bash "$SELF" --user "$2"
+    LANG=C.UTF-8 SYNC="$SYNC" BUNDLE="$BUNDLE" dbus-run-session -- bash "$SYNC/run_deb_flow.sh" --user "$2"
 }
-tally() { PASS=$((PASS + $(grep -c '^ok ' "$1"))); FAILN=$((FAILN + $(grep -c '^FAIL' "$1"))); }
+USERS=0 REPORTED=0
+tally() {  # tally NAME SCENARIO: the checks of that user's part, and whether it got to its end
+  local out=$SYNC/$2.out
+  PASS=$((PASS + $(grep -c '^ok ' "$out"))); FAILN=$((FAILN + $(grep -c '^FAIL' "$out"))); USERS=$((USERS + 1))
+  if grep -qE "^\[$1\] [0-9]+ passed, [0-9]+ failed\$" "$out"; then REPORTED=$((REPORTED + 1))
+  else FAILN=$((FAILN + 1)); echo "FAIL [$1] its part ($2) did not start, or not get to its end"; fi
+}
 dpkg -i "$DEB" >"$SYNC/dpkg1.log" 2>&1; rc=$?
 check "dpkg -i $(basename "$DEB") rc 0" test $rc -eq 0; [ $rc -eq 0 ] || cat "$SYNC/dpkg1.log"
 check "  ...the extension installed system-wide ($SYSEXT)" test -f "$SYSEXT/metadata.json" -a -f "$SYSEXT/extension.js"
 check "  ...the units and xwlbridge-ctl" test -x /usr/bin/xwlbridge-ctl -a -f /usr/lib/systemd/user/xwlbridge-realvnc.service -a -f /usr/lib/systemd/user/xwlbridge.service
 for s in first:debfirst extoff:deboff realvnc:debrvnc; do
   echo "--- ${s%%:*} (user ${s#*:})"
-  as_user "${s#*:}" "${s%%:*}" | tee "$SYNC/${s%%:*}.out"; tally "$SYNC/${s%%:*}.out"
+  as_user "${s#*:}" "${s%%:*}" | tee "$SYNC/${s%%:*}.out"; tally "${s#*:}" "${s%%:*}"
 done
 if [ -n "$BUNDLE" ]; then
   echo "--- installsh (user debinst)"
-  as_user debinst installsh | tee "$SYNC/installsh.out"; tally "$SYNC/installsh.out"
+  as_user debinst installsh | tee "$SYNC/installsh.out"; tally debinst installsh
 fi
 echo "--- locked (user deblock): an administrator's dconf lock on enabled-extensions, lifted during the session"
 mkdir -p /etc/dconf/profile /etc/dconf/db/local.d/locks
@@ -230,17 +240,18 @@ lp=$!
 for _ in $(seq 600); do [ -e "$SYNC/locked_up" ] && break; kill -0 $lp 2>/dev/null || break; sleep 0.2; done
 rm -f /etc/dconf/db/local.d/50-xwlbridge-test /etc/dconf/db/local.d/locks/50-xwlbridge-test; dconf update
 : >"$SYNC/unlocked"
-wait $lp; cat "$SYNC/locked.out"; tally "$SYNC/locked.out"
+wait $lp; cat "$SYNC/locked.out"; tally deblock locked
 rm -rf /etc/dconf/profile/user /etc/dconf/db/local.d /etc/dconf/db/local; dconf update 2>/dev/null
 echo "--- late (user deblate): the package installed during the session"
 dpkg -r xwlbridge >"$SYNC/dpkg2.log" 2>&1
 check "dpkg -r: the extension is gone" test ! -e "$SYSEXT/metadata.json"
 as_user deblate late >"$SYNC/late.out" 2>&1 &
 lp=$!
-for _ in $(seq 300); do [ -e "$SYNC/late_shell_up" ] && break; sleep 0.2; done
+for _ in $(seq 300); do [ -e "$SYNC/late_shell_up" ] && break; kill -0 $lp 2>/dev/null || break; sleep 0.2; done
 dpkg -i "$DEB" >"$SYNC/dpkg3.log" 2>&1; rc=$?
 check "dpkg -i during deblate's session rc 0" test $rc -eq 0
 : >"$SYNC/late_installed"
-wait $lp; cat "$SYNC/late.out"; tally "$SYNC/late.out"
-echo; echo "$PASS passed, $FAILN failed"
+wait $lp; cat "$SYNC/late.out"; tally deblate late
+echo; echo "$REPORTED of $USERS users' parts got to their end"
+echo "$PASS passed, $FAILN failed"
 [ $FAILN -eq 0 ]
