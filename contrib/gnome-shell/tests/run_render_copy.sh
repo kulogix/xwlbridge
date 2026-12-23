@@ -186,7 +186,7 @@ start_bridge() { # $1: extra env assignments, $2: log tag
   # shellcheck disable=SC2086
   env $1 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
     >"$OUT/bridge.$2.log" 2>&1 & BRIDGE_PID=$!; PIDS="$PIDS $BRIDGE_PID"; BRIDGE_LOG=$OUT/bridge.$2.log
-  for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+  bridge_up 20 "$BRIDGE_LOG"; sleep 2
   grep -m1 -- '-showwindows: frame copy path' "$BRIDGE_LOG" | sed 's/^/  bridge: /'
 }
 stop_bridge() {

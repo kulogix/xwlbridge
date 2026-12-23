@@ -85,6 +85,7 @@ use x11rb::wrapper::ConnectionExt as _;
 // GNOME's activation rules for X requests, as pure decisions (reverse.rs)
 mod a11ybus;
 mod activation;
+mod admit;
 mod attrib;
 mod clip;
 // the desktop pointer's core crossings under the core pointer's parked sprite
@@ -973,7 +974,7 @@ fn server_args(
 /// So the server requires a cookie only we hold, and then lets in, by the
 /// peer's uid as the kernel reports it, this user's clients and root's —
 /// exactly whom the built-in engine admits — so the wrapped command and the
-/// user's own X tools need no cookie.
+/// user's own X tools need no cookie, from the moment it listens on ([`admit`]).
 pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
     let geom = server.geometry();
     let dir = private_dir()?;
@@ -1022,7 +1023,7 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
     let sock_fd = wl_sock.as_ref().map(|s| s.as_raw_fd());
     let turn = xdisplay::turn();
     let mut numbers = xdisplay::Numbers::new(server.config.display, xdisplay::check_free);
-    let (child, display) = loop {
+    let (child, display, door) = loop {
         // -displayfd: the server writes its number once ready
         let mut fds = [0; 2];
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
@@ -1063,8 +1064,11 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
             io::Error::new(e.kind(), format!("can't start {}: {e}", program.display()))
         })?;
         drop(wr);
-        match read_display(rd) {
-            Ok(display) => break (child, display),
+        // our user's clients may come as soon as it listens (`admit`)
+        let socket = PathBuf::from(format!("/tmp/.X11-unix/X{n}"));
+        let mut door = admit::Door::new(child.id(), &socket, &auth.cookie);
+        match door.wait(rd) {
+            Ok(display) => break (child, display, door),
             Err(e) => {
                 stop_server(&mut child);
                 numbers.failed(n, e)?;
@@ -1081,6 +1085,24 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
         _a11y: None,
         _dir: dir,
         host,
+    };
+    // (asked now if it could not be before: the X server is not the process we
+    // started, but one that a script of the user's runs, `-xserver`)
+    let let_in = if door.let_in() {
+        Ok(())
+    } else {
+        allow_own_user(display, &auth)
+    };
+    let xauthority = match let_in {
+        Ok(()) => None,
+        Err(e) => {
+            crate::warning!(
+                "xvfb: can't let our own user's X clients in without the cookie ({e}); \
+                 they need XAUTHORITY={} (the wrapped command gets it)",
+                auth.file.display()
+            );
+            Some(auth.file.clone())
+        }
     };
     let mut a11y_bus = None;
     if server.config.a11ybus {
@@ -1100,17 +1122,6 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
             ),
         }
     }
-    let xauthority = match allow_own_user(display, &auth) {
-        Ok(()) => None,
-        Err(e) => {
-            crate::warning!(
-                "xvfb: can't let our own user's X clients in without the cookie ({e}); \
-                 they need XAUTHORITY={} (the wrapped command gets it)",
-                auth.file.display()
-            );
-            Some(auth.file.clone())
-        }
-    };
     crate::log!(
         "xvfb: {} serving display :{display} ({w}x{h}); X clients need the cookie{}",
         program.display(),
@@ -1130,22 +1141,14 @@ pub fn start(server: &Arc<Server>, program: &Path) -> io::Result<Started> {
 }
 
 /// Lets clients running as our own user, and root, in without the cookie
-/// (ServerInterpreted "localuser", what `xhost +si:localuser:NAME` adds: the
-/// server checks the connecting process's uid).
+/// ([`admit::entries`]), on a server that serves.
 fn allow_own_user(display: u32, auth: &Auth) -> Result<(), AnyError> {
     let (conn, _) = connect(display, auth)?;
-    let uid = unsafe { libc::getuid() };
-    let mut uids = vec![uid];
-    if uid != 0 {
-        uids.push(0);
-    }
-    for u in uids {
-        // a numeric uid ('#'), so no user database is needed
-        let address = format!("localuser\0#{u}");
+    for entry in admit::entries() {
         conn.change_hosts(
             HostMode::INSERT,
             Family::SERVER_INTERPRETED,
-            address.as_bytes(),
+            entry.as_bytes(),
         )?
         .check()?;
     }

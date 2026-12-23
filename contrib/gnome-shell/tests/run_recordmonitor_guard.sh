@@ -21,6 +21,7 @@
 # Exit status: 0 when every check of the mode passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_recordmonitor_guard.sh /path/to/xwlbridge [guard|force]}; MODE=${2:-guard}
 CYCLES=${CYCLES:-10}
 case $MODE in guard|force) ;; *) echo "run_recordmonitor_guard.sh: MODE is guard or force, not '$MODE'" >&2; exit 2;; esac
@@ -130,7 +131,7 @@ echo "gnome-shell $(gnome-shell --version | grep -oE '[0-9.]+$') pid $GS, layout
 "$BRIDGE" -verbose -engine builtin -display 20 -backend gnome -alwayson -recordmonitor -nowrap >"$OUT/bridge.log" 2>&1 &
 BR=$!
 unset XWLBRIDGE_RECORDMONITOR
-for _ in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+bridge_up 20
 streaming() { grep -c -- '-> Streaming' "$OUT/bridge.log"; }
 for _ in $(seq 100); do [ "$(streaming)" -ge 2 ] && break; sleep 0.1; done; sleep 1
 echo "start: X $(xshot 1280 0 1024 768), $(streaming) streams streaming"

@@ -160,8 +160,7 @@ done
 echo "GNOME's Xwayland (R) is $RDISPLAY (auth $RXAUTH)"
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 200); do x_up 20 && break; sleep 0.1; done; sleep 2
-x_up 20 || { echo "run_margins.sh: the bridge's display :20 did not start" >&2; tail -20 "$OUT/bridge.log" >&2; exit 2; }
+bridge_up 20 || { tail -20 "$OUT/bridge.log" >&2; exit 2; }; sleep 2
 export RDISPLAY RXAUTH BDISPLAY=:20
 PASS=0 FAIL=0
 for s in $SECTIONS; do

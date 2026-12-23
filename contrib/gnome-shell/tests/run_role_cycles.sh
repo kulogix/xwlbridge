@@ -31,6 +31,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_role_cycles.sh /path/to/xwlbridge [xwayland|xvnc|xvfb]}
 ENGINE=${2:-xwayland}; N=${CYCLES:-500}; SEED=${SEED:-1}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_role_cycles.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
@@ -97,7 +98,7 @@ if [ "${WLDEBUG:-0}" = 1 ]; then
 fi
 "$BRIDGE" -verbose -engine "$ENGINE" "${XSERVER[@]}" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!
 PIDS="$PIDS $BPID"; unset WAYLAND_DEBUG
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 export DISPLAY=:20; unset WAYLAND_DISPLAY
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }

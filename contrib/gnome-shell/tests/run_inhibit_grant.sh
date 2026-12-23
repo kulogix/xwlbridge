@@ -56,7 +56,7 @@ for i in $(seq 100); do [ -e "$OUT/inject.ready" ] && break; sleep 0.1; done
 echo "key 42" >&7; echo "mark $OUT/inject.key" >&7
 for i in $(seq 100); do [ -e "$OUT/inject.key" ] && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine xvnc -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done
+bridge_up 20
 for i in $(seq 100); do grep -q "mutter's rules for X keyboard grabs" "$OUT/bridge.log" && break; sleep 0.1; done
 for i in $(seq 100); do grep -q "features .*shortcuts-inhibit" "$OUT/bridge.log" && break; sleep 0.1; done
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine xvnc; R=${RX:-none}"

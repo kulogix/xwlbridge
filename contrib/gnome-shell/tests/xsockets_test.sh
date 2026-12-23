@@ -2,7 +2,7 @@
 # The suites here leave other X servers' sockets and lock files alone. With a running X server on one display, one
 # without a lock file on another (as the bridge's stock engines run theirs) and what a dead one left on a third, every run_*.sh that starts a gnome-shell is run up to that point (a stand-in for
 # gnome-shell stops the suite there; the suites prepare their X displays before it), and the X files must then be the
-# same files. Also checks xsockets.sh: only the running servers' displays count as up.
+# same files. Also checks xsockets.sh: only the running servers' displays count as up, and the bridge's once it says so.
 # TESTS=dir takes the suites from another checkout's contrib/gnome-shell/tests.
 #
 # In a container only (it makes X files at their real paths, and a suite that fails this test deletes them), with what
@@ -39,6 +39,14 @@ check "x_up: the running servers' displays" bash -c '. "$1"; x_up "$2" && x_up "
 check "  ...not the dead one's, though its socket file is there" bash -c '. "$1"; [ -S "/tmp/.X11-unix/X$2" ] && ! x_up "$2"' _ "$HERE/xsockets.sh" $DEAD
 check "  ...nor a display whose number it begins with" bash -c '. "$1"; ! x_up 9' _ "$HERE/xsockets.sh"
 check "x_listening lists the running ones alone" test "$(x_listening | tr '\n' ' ')" = "X$NOLOCK X$LIVE "
+echo "xwlbridge: xvfb: /usr/bin/Xvnc serving display :$LIVE (1920x1080); X clients need the cookie" >"$T/bridge.log"
+check "bridge_up: the display the bridge's log says it serves" bridge_up $LIVE "$T/bridge.log" 0
+echo "xwlbridge: serving X display :$LIVE" >"$T/bridge.log"
+check "  ...the built-in engine's line too" bridge_up $LIVE "$T/bridge.log" 0
+check "  ...no other, listened on or not, nor one whose number it begins with" \
+  bash -c '. "$1"; for n in "$2" 9; do bridge_up "$n" "$3" 0 2>/dev/null && exit 1; done; exit 0' _ "$HERE/xsockets.sh" $NOLOCK "$T/bridge.log"
+(sleep 1; echo "xwlbridge: serving X display :$NOLOCK" >>"$T/bridge.log") &
+check "  ...and it waits for the line" bridge_up $NOLOCK "$T/bridge.log" 20
 
 mkdir "$T/bin"; printf '#!/bin/sh\nexit 0\n' >"$T/bin/xwlbridge"
 cat >"$T/bin/gnome-shell" <<'EOS'

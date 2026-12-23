@@ -91,7 +91,7 @@ RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 # the suite's one input session; commands go to fd 7, marks come back in input.out
 mkfifo "$OUT/input.fifo"
 python3 "$HERE/ct_input.py" --serve <"$OUT/input.fifo" >"$OUT/input.out" 2>"$OUT/ct_input.log" & PIDS="$PIDS $!"

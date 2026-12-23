@@ -92,7 +92,7 @@ BD=20
 while [ -e "/tmp/.X11-unix/X$BD" ]; do BD=$((BD+1)); done
 BD=:$BD
 "$BRIDGE" -verbose -engine xvnc -display "${BD#:}" -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do x_up "${BD#:}" && break; sleep 0.1; done; sleep 2
+bridge_up "${BD#:}"; sleep 2
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); reference X display: ${RX:-none}"
 if [ -z "$RX" ]; then echo "run_workspaces.sh: GNOME's own Xwayland did not appear" >&2; exit 2; fi
 DISPLAY=$RX XAUTHORITY=$RXAUTH xlogo -geometry 200x100 >"$OUT/xlogo.r.log" 2>&1 & PIDS="$PIDS $!"

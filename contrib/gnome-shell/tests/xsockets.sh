@@ -1,4 +1,4 @@
-# Which X displays have a server, for the suites that source this file.
+# Which X displays have a server, and whether the bridge serves its own, for the suites that source this file.
 #
 # The suites run beside whatever X servers the machine has, so none of them removes a socket in /tmp/.X11-unix or a
 # lock file it did not make: those are how a live X server (a desktop's Xwayland) is found, and it does not make them
@@ -15,3 +15,13 @@ x_listening() {
 }
 # x_up N: whether a server listens on display :N.
 x_up() { x_listening | grep -qx "X$1"; }
+# bridge_up N [LOG [SECONDS]]: waits (30 s at most) until the bridge that writes LOG ("$OUT/bridge.log") serves display :N,
+# and says so if it does not. The socket of its X server is there before that, while the server still initialises.
+bridge_up() {
+  local log=${2:-$OUT/bridge.log} secs=${3:-30} i
+  for ((i = 0; i <= secs * 10; i++)); do
+    grep -qE "serving (X )?display :$1( |\$)" "$log" 2>/dev/null && return 0
+    sleep 0.1
+  done
+  echo "${0##*/}: waited $secs s for the bridge's line that it serves :$1 ($log)" >&2; return 1
+}

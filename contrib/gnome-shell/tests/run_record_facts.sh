@@ -17,6 +17,7 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_record_facts.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_record_facts.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in gnome-shell $ENGBIN python3; do
@@ -59,7 +60,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!
 PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 export DISPLAY=:20
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }

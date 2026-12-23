@@ -47,6 +47,7 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_reverse_keymap.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [de|fr|ru|us+de|de+us|us+fr|us+ru|ru+us]}
 ENGINE=${2:-xvnc} LAYOUT=${3:-de}
 EXT=${SHELL_EXTERNAL:-0} REV=${REVERSEINPUT:-0}
@@ -171,7 +172,7 @@ fi
 if [ "$REV" = 1 ]; then FLAG=-reverseinput; LOADED="-reverseinput: loaded the desktop's keymap"
 else FLAG=-showwindows; LOADED="loaded the desktop's keymap"; fi
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome $FLAG -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+bridge_up 20
 for i in $(seq 100); do grep -q 'uploaded the compositor keymap' "$OUT/bridge.log" && break; sleep 0.1; done; sleep 2
 if [ "$REV" = 1 ]; then
   # the proxy's way of typing: its own connection to the bridge's display

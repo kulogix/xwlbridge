@@ -38,6 +38,7 @@
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_buttons.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 DISPLAY_NUM=${DISPLAY_NUM:-20}
 SECTIONS=${SECTIONS:-mouse header}
@@ -210,7 +211,7 @@ else
   echo "reference X display: none (the shell's own Xwayland did not start): R skipped"
 fi
 "$BRIDGE" -verbose -engine "$ENGINE" -display "$DISPLAY_NUM" -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S "/tmp/.X11-unix/X$DISPLAY_NUM" ] && break; sleep 0.1; done; sleep 2
+bridge_up "$DISPLAY_NUM"; sleep 2
 if [[ " $SECTIONS " == *" mouse "* ]]; then
 run_probe ":$DISPLAY_NUM" "" core "8 9 10 11 12" "B-core"
 if [ "$ENGINE" = xwayland ]; then

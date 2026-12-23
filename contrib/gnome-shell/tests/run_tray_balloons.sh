@@ -25,6 +25,7 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_tray_balloons.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_tray_balloons.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in gnome-shell $ENGBIN python3; do
@@ -58,7 +59,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!
 PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+bridge_up 20
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE"
 env -u WAYLAND_DISPLAY DISPLAY=:20 python3 -B "$HERE/tray_balloons.py" $BPID 2>&1 | tee "$OUT/checks.log"; rc=${PIPESTATUS[0]}
 # (tray_balloons.py has ended the bridge) nothing that ran for it may be left

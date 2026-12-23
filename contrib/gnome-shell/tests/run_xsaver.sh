@@ -13,6 +13,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_xsaver.sh /path/to/xwlbridge xvfb|xvnc|xwayland [IDLE_SECONDS]}
 ENGINE=${2:?engine}; IDLE=${3:-660}
 for t in gnome-shell xset python3; do
@@ -54,7 +55,7 @@ else
 fi
 
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -nowrap >"$OUT/bridge.log" 2>&1 & BR=$!; PIDS="$PIDS $BR"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 export DISPLAY=:20
 XS=""; for p in $(pgrep -P $BR); do grep -qa -- -displayfd /proc/$p/cmdline 2>/dev/null && XS=$p; done
 tr '\0' ' ' </proc/$XS/cmdline >"$OUT/engine_cmdline.txt"; echo "engine: $(cat "$OUT/engine_cmdline.txt")"

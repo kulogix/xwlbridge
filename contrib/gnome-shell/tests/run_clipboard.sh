@@ -20,6 +20,7 @@
 set -u
 START=$(date +%s)
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_clipboard.sh /path/to/xwlbridge}
 for t in gnome-shell wl-copy wl-paste xclip python3 Xvfb; do
   command -v $t >/dev/null || { echo "run_clipboard.sh: $t is not installed here" >&2; exit 2; }
@@ -93,7 +94,7 @@ if [ -z "$DESK" ]; then echo "run_clipboard.sh: the desktop's Xwayland did not s
 sleep 1
 env -u DISPLAY "$BRIDGE" -verbose -cliptrace -engine xvfb -display 20 -backend gnome -showwindows -nowrap \
   -clipboard xwayland -xwayland "$DESK" >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+bridge_up 20
 for i in $(seq 100); do grep -q 'clipboard relayed with' "$OUT/bridge.log" && break; sleep 0.1; done
 if ! grep -q 'clipboard relayed with' "$OUT/bridge.log"; then
   echo "run_clipboard.sh: the clipboard relay did not start (desktop $DESK)" >&2; tail -40 "$OUT/bridge.log"; exit 2

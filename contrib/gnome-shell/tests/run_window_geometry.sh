@@ -34,6 +34,7 @@
 # OUT=dir keeps the logs and screenshots there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_window_geometry.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_window_geometry.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in gnome-shell $ENGBIN xlogo xeyes xdotool python3; do
@@ -156,7 +157,7 @@ for i in $(seq 150); do
 done
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 export DISPLAY=:20
 X() { env -u WAYLAND_DISPLAY python3 "$HERE/bridge_sync_x.py" "$@"; }
 # the bridge's log $1 without the lines an Xwayland engine writes into it: the engine inherits WAYLAND_DEBUG, and one
@@ -391,7 +392,7 @@ kill $BPID 2>/dev/null; wait $BPID 2>/dev/null; sleep 2
 echo "=== desktop scale $(st "s['scale']"); -showscreen"
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine "$ENGINE" -display 21 -backend gnome -showwindows -showscreen -nowrap \
   >"$OUT/bridge_screen.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X21 ] && break; sleep 0.1; done; sleep 2
+bridge_up 21 "$OUT/bridge_screen.log"; sleep 2
 SCREEN="X display :21 (xwlbridge)"; export DISPLAY=:21
 env -u WAYLAND_DISPLAY xlogo -geometry 300x200+100+100 >/dev/null 2>&1 & PIDS="$PIDS $!"
 shown "$SCREEN"

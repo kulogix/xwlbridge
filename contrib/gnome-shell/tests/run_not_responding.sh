@@ -258,11 +258,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
 BPID=""
 if [[ " $SIDES " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-  for i in $(seq 150); do x_up 20 && break; sleep 0.1; done
-  # the socket, then the bridge's own word that its X server serves :20 (it says so on a timeout, B only)
-  for i in $(seq 300); do grep -q ' serving display :20 ' "$OUT/bridge.log" 2>/dev/null && break; sleep 0.1; done
-  grep -q ' serving display :20 ' "$OUT/bridge.log" 2>/dev/null ||
-    echo "run_not_responding.sh: waited 30s for the bridge's own line that its X server serves :20 ($OUT/bridge.log)" >&2
+  bridge_up 20
 fi
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; sides $SIDES"
 echo "wmctrl: $(command -v wmctrl || echo 'not installed: its message (_NET_CLOSE_WINDOW, data 0 0 0 0 0) is sent instead')"

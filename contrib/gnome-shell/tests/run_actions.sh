@@ -76,7 +76,7 @@ for i in $(seq 100); do
 done
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 "$BRIDGE" -verbose -engine xvnc -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); reference X display: ${RX:-none}"
 if [ -z "$RX" ]; then echo "run_actions.sh: GNOME's own Xwayland did not appear" >&2; exit 2; fi
 PASS=0 FAIL=0

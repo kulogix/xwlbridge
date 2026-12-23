@@ -160,8 +160,9 @@ for i in $(seq 300); do grep -q '^ready' "$OUT/input.out" 2>/dev/null && break; 
 grep -q '^ready' "$OUT/input.out" || { echo "run_gtk4_mods.sh: the input session did not start: $(tail -3 "$OUT/ct_input.log")" >&2; exit 2; }
 bridge() {
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >>"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"; }
-bridge_up() {
-  for i in $(seq 300); do x_up 20 && break; sleep 0.1; done
+# (its display, and the desktop's keymap on it)
+bridge_ready() {
+  bridge_up 20
   for i in $(seq 300); do grep -q "loaded the desktop's keymap" "$OUT/bridge.log" && break; sleep 0.1; done; sleep 2; }
 
 N=0
@@ -342,7 +343,7 @@ side() { local d=$1 a b
 input move 640 700 sleep 200 key Shift_L sleep 500
 client w W; ready w.W || exit 2
 place g4-w-W 360 430
-bridge; bridge_up
+bridge; bridge_ready
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R :$RX; B :20; GTK $(grep -m1 -o '"gtk": "[0-9.]*"' "$OUT/w.W" | cut -d'"' -f4); load $(cut -d' ' -f1 /proc/loadavg)"
 echo "bridge sha256 $(sha256sum "$BRIDGE" | cut -d' ' -f1)"
 # the steps shift, fast and caps for client $1 of B as they are, against R's: $1-shift, $1-fast and $1-caps
@@ -377,7 +378,7 @@ if want early; then
   kill -STOP $GS; touch "$OUT/open"; client with B
   for n in early1 early2; do ready $n.B; done
   kill -CONT $GS; grep -q 'record facts: following' "$OUT/bridge.log" && echo "(early: the window thread was there first)"
-  bridge_up
+  bridge_ready
   for n in early1 early2 with; do ready $n.B; as_on_r $n; done
 fi
 kill $BPID 2>/dev/null

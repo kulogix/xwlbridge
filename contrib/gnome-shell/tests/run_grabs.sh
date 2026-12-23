@@ -72,7 +72,7 @@ done
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R=${RX:-none}"
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
 input() { env -u WAYLAND_DISPLAY python3 "$HERE/ct_input.py" "$@" >/dev/null 2>>"$OUT/ct.err"; }

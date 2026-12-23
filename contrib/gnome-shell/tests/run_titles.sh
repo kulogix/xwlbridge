@@ -23,6 +23,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_titles.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_titles.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in $ENGBIN python3; do
@@ -87,7 +88,7 @@ J
   RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 fi
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 if [ "${SHELL_EXTERNAL:-0}" = 1 ]; then SHELL_IS="${SHELL_DESC:-an external gnome-shell}"; else
   SHELL_IS="GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$')"; fi
 echo "$SHELL_IS; engine $ENGINE; reference X display: ${RX:-none}"

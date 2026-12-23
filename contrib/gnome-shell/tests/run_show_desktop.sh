@@ -227,7 +227,7 @@ BD=20
 while [ -e "/tmp/.X11-unix/X$BD" ]; do BD=$((BD+1)); done
 BD=:$BD
 "$BRIDGE" -verbose -engine xvnc -display "${BD#:}" -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do x_up "${BD#:}" && break; sleep 0.1; done; sleep 2
+bridge_up "${BD#:}"; sleep 2
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); reference X display: ${RX:-none}"
 if [ -z "$RX" ]; then echo "run_show_desktop.sh: GNOME's own Xwayland did not appear" >&2; exit 2; fi
 probe() { gdbus call --session -d org.xwlbridge.TestShowDesktop -o /org/xwlbridge/TestShowDesktop \

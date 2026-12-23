@@ -25,6 +25,7 @@
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/../xsockets.sh"
 TESTS=$(cd "$HERE/.." && pwd)
 BRIDGE=${1:?usage: uxsession.sh BRIDGE S light|dark OUT}; S=${2:?}; SCHEME=${3:?}; OUT=${4:?}
 UXAN=${UXAN:?UXAN=<the uxan binary>}
@@ -192,7 +193,7 @@ done
 log "the bridge's X display :$XD"
 WAYLAND_DEBUG=client "$BRIDGE" -verbose -engine xvnc -display "$XD" -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & BP=$!; PIDS="$PIDS $BP"
-for _ in $(seq 150); do [ -S "/tmp/.X11-unix/X$XD" ] && break; sleep 0.1; done
+bridge_up "$XD"
 sleep 2
 env -u WAYLAND_DISPLAY DISPLAY=":$XD" python3 -B "$HERE/uxpattern.py" --title uxpat-bri --w $((W * S)) --h $((H * S)) --x 100 --y 100 \
   --log "$OUT/bri-uxpat.log" --clicklog "$OUT/bri-clicks.jsonl" --stop "$OUT/stop" >"$OUT/bri-uxpat.out" 2>&1 & PIDS="$PIDS $!"

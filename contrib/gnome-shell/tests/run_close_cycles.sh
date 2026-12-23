@@ -20,6 +20,7 @@
 # OUT=dir keeps the logs there. Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_close_cycles.sh /path/to/xwlbridge [xvfb|xvnc|xwayland] [windows|screen]}
 ENGINE=${2:-xvfb}; MODE=${3:-windows}; N=${CYCLES:-20}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_close_cycles.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
@@ -64,7 +65,7 @@ for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/fre
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome $FLAG -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$!
 PIDS="$PIDS $BPID"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 # the X clients below are X-only; unset so that $! is the client itself, for kill
 export DISPLAY=:20; unset WAYLAND_DISPLAY
 PASS=0 FAIL=0

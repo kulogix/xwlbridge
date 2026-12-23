@@ -27,6 +27,7 @@
 # when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_tagreuse.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 TARGETS=${TARGETS:-R B}; VARIANTS=${VARIANTS:-xn xc xi rs rp or rc}; N=${N:-12}; export STALL_MS=${STALL_MS:-0} CHAIN=${CHAIN:-5}
 for t in gnome-shell python3 dbus-daemon gdbus; do
@@ -116,7 +117,7 @@ for i in $(seq 50); do RX=$(comm -13 "$OUT/x11.before" <(ls /tmp/.X11-unix 2>/de
 RA=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 if [[ " $TARGETS " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-  for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done; sleep 2
+  bridge_up 20; sleep 2
 fi
 for i in $(seq 100); do [ -s "$OUT/desk.jsonl" ] && break; sleep 0.1; done; sleep 1
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R ${RX:-none}; B :20; targets $TARGETS; variants $VARIANTS; N $N; stall $STALL_MS ms; chain $CHAIN"

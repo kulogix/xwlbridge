@@ -69,8 +69,7 @@ pipewire >"$OUT/pipewire.log" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 50); do [ -S "$XDG_RUNTIME_DIR/pipewire-0" ] && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine xvfb -display 20 -backend gnome -showwindows -nowrap \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done
-x_up 20 || { echo "run_lock_stop.sh: the bridge's Xvfb did not start" >&2; exit 2; }
+bridge_up 20 || exit 2
 export DISPLAY=:20; unset WAYLAND_DISPLAY
 sleep 2
 # One screen read is what starts a session (an app's launch does it too); keep it from stealing the display.

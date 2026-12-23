@@ -220,7 +220,7 @@ fi
 # shellcheck disable=SC2086 # BRIDGE_ARGS is a word list
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows "${DECOR[@]}" -nowrap $BRIDGE_ARGS \
   >"$OUT/bridge.log" 2>&1 & BPID=$!; PIDS="$PIDS $BPID"
-for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+bridge_up 20; sleep 2
 # nofit: the second monitor is plugged in; Xvfb's screen cannot grow to the new layout
 [ "$MODE" = nofit ] && { env -u WAYLAND_DISPLAY python3 "$HERE/monitors.py" 2 >>"$OUT/run_monitors.log" 2>&1; sleep 2; }
 export DISPLAY=:20

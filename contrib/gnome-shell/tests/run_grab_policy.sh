@@ -21,6 +21,7 @@
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+. "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_grab_policy.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [windows|screen]}; ENGINE=${2:-xvnc}; MODE=${3:-windows}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_grab_policy.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 case $MODE in windows) FLAG=-showwindows ;; screen) FLAG="-showwindows -showscreen" ;; *) echo "run_grab_policy.sh: unknown mode $MODE" >&2; exit 2 ;; esac
@@ -59,7 +60,7 @@ for i in $(seq 100); do [ -e "$OUT/inject.ready" ] && break; sleep 0.1; done
 echo "key 42" >&7; echo "mark $OUT/inject.key" >&7
 for i in $(seq 100); do [ -e "$OUT/inject.key" ] && break; sleep 0.1; done
 "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome $FLAG -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-for i in $(seq 150); do [ -S /tmp/.X11-unix/X20 ] && break; sleep 0.1; done
+bridge_up 20
 for i in $(seq 100); do grep -q "mutter's rules for X keyboard grabs" "$OUT/bridge.log" && break; sleep 0.1; done
 RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; $FLAG"

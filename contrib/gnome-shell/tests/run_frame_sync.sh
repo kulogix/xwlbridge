@@ -361,7 +361,7 @@ if [ $rc -ne 0 ] && { [ $rc -eq 3 ] || [ "$SCALE" != 1 ]; }; then
 fi
 if [[ " $TARGETS " == *" B "* ]]; then
   "$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
-  for i in $(seq 150); do x_up 20 && break; sleep 0.1; done; sleep 2
+  bridge_up 20; sleep 2
 fi
 for i in $(seq 100); do [ -s "$OUT/desk.json" ] && break; sleep 0.1; done; sleep 1
 if [ -n "${KBD:-}" ]; then
