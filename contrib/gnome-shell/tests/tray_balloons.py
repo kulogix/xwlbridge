@@ -124,6 +124,7 @@ class Shell:
         banner = until(60, lambda: self.eval('''(() => { const tray = Main.messageTray, b = tray._banner;
             if (tray._notificationState !== 2 || b?.notification?.body !== %s) return null;
             const [x, y] = b.get_transformed_position(), [w, h] = b.get_transformed_size();
+            if (!Number.isFinite(x + y + w + h)) return null;       // (it has no place before its first layout)
             return [x + w / 2, y + h / 2, b._header.get_children().flatMap(c => c.get_children())
                 .find(c => c.style_class?.includes('message-source-title')).text]; })()''' % json.dumps(text)))
         if not banner:

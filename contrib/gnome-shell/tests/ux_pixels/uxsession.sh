@@ -83,9 +83,12 @@ log() { echo "[$(date +%T)] $*" | tee -a "$OUT/session.log"; }
 die() { log "ABORT: $*"; echo "aborted=$*" >>"$OUT/scenario.txt"; exit 3; }
 py() { python3 -B "$@"; }
 desk() { py "$HERE/uxdesk.py" "$OUT/desk.json" "$@"; }
-SEQ=0
+echo 0 >"$OUT/cmd.seq"
 cmd() {  # cmd VERB ARGS...: one probe command, waits for its answer (prints it)
-  SEQ=$((SEQ + 1)); echo "$SEQ $*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"
+  # (counted in a file: in a $(cmd ...) a variable counts for that subshell only, and the next command took the last one's
+  # answer for its own)
+  local SEQ; SEQ=$(($(<"$OUT/cmd.seq") + 1)); echo "$SEQ" >"$OUT/cmd.seq"
+  echo "$SEQ $*" >"$OUT/cmd.tmp"; mv "$OUT/cmd.tmp" "$OUT/cmd"
   for _ in $(seq 200); do
     if [ -e "$OUT/cmd.done" ] && read -r s r <"$OUT/cmd.done" && [ "$s" = "$SEQ" ]; then echo "$r"; return 0; fi
     sleep 0.05
@@ -100,7 +103,7 @@ win() { desk win "$1"; }   # id x y w h max focus
 SHOTS=""
 shot() {  # shot NAME X Y W H (logical): NAME.png
   local r; r=$(cmd shot "$OUT/$1.png" "$2" "$3" "$4" "$5")
-  [ "$r" = ok ] || log "shot $1: $r"
+  [ "$r" = ok ] && [ -s "$OUT/$1.png" ] || log "shot $1: $r, and no picture"
   SHOTS="$SHOTS${SHOTS:+;}$1=$1.png@$2,$3,$4,$5"
 }
 STATES=""
