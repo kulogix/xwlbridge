@@ -22,7 +22,8 @@
 # (its window geometry leaves its shadow out, as mutter's frame rectangle does), and a plain X client that changes its
 # shadow and resizes its window in one flush must end at R's size, in both orders. Windows whose client limits their
 # largest size in one direction only (one_limit.py) are resized with the pointer, maximised, made fullscreen and tiled
-# on R and on the bridge, at scale 1 and 2, and must have R's sizes. Two more GTK 3 windows stay open on
+# on R and on the bridge, at scale 1 and 2, and must have R's sizes. Windows without a smallest size have an edge
+# dragged past the opposite one and out again, and must have R's place and size. Two more GTK 3 windows stay open on
 # the bridge while the desktop's scale goes to 2 and back to 1, one that follows it and one with GDK_SCALE=1 that does
 # not: each X window less its shadow must be the desktop's frame, the first the size of a window opened at that scale
 # and the second the size it had. Screenshots of the frame
@@ -270,7 +271,8 @@ part_count() { local p f
 csd_live() { env -u WAYLAND_DISPLAY python3 "$HERE/csd_tiles.py" live "$OUT" $S "$1" 2>&1 | tee "$OUT/csd_live.$1.txt"
   part_count "$OUT/csd_live.$1.txt"; }
 # windows that limit their size in one direction only, resized with the pointer, tiled, maximised and made fullscreen at
-# $1,$2 on R and then on the bridge (one_limit.py); the arguments after that are its cases (none: all)
+# $1,$2 on R and then on the bridge, and windows without a smallest size, resized down to it (one_limit.py); the
+# arguments after that are its cases (none: all)
 one_limit() {
   env -u WAYLAND_DISPLAY DISPLAY="$RDISPLAY" XAUTHORITY="$RXAUTH" python3 "$HERE/one_limit.py" measure R "$OUT" $S "$@"
   env -u WAYLAND_DISPLAY python3 "$HERE/one_limit.py" measure B "$OUT" $S "$@"
@@ -415,7 +417,7 @@ for i in $(seq 100); do [ "$(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = 
 done; sleep 4
 S=2
 echo "=== desktop scale $got once more: $(st "s['scale']")"
-one_limit 500 200 "fixed height" "maximum height, own shadow"
+one_limit 500 200 "fixed height" "maximum height, own shadow" "no minimum" "no minimum, own shadow"
 check "one limit: no invalid window geometry" "$(warnings)" 0
 set_scale 1 >/dev/null; sleep 4; S=1
 # --- the bridge's own protocol log

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """one_limit.py: windows whose client limits their largest size in one direction only (Qt's setFixedHeight or
-setMaximumHeight), resized by the user on GNOME's own Xwayland (R) and on the bridge (B): run_window_geometry.sh's part
-for them.
+setMaximumHeight), and windows without a smallest size, resized by the user on GNOME's own Xwayland (R) and on the
+bridge (B): run_window_geometry.sh's part for them.
 
   one_limit.py measure R|B OUT SCALE X Y [CASE...]   the steps on $DISPLAY with the window's frame at X,Y (logical),
                                                      through the suite's probe extension (OUT/cmd, OUT/desk.jsonl), into
@@ -11,7 +11,8 @@ for them.
 
 The client is a plain X window of 240x140 (times SCALE), with GNOME's title bar or with a shadow of its own
 (_GTK_FRAME_EXTENTS), which starts the resize itself then (_NET_WM_MOVERESIZE), as GTK does. The direction without a
-limit has 16777215 in WM_NORMAL_HINTS, which Qt writes. Each edge is dragged with the pointer, 3 px outside the frame.
+limit has 16777215 in WM_NORMAL_HINTS, which Qt writes. Each edge is dragged with the pointer, 3 px outside the frame;
+where the client sets no smallest size, past the opposite edge and out again (PAST).
 At each step the window has to be where R's is, with the X size of R's (maximised and tiled: with the frame of R's), and
 its frame has to be its X window's with the title bar. (R's title bar has another height, as nothing here gives R's the
 desktop's font and scale.) R's own sizes are checked against what the limits allow (WANT), so that a drag that did
@@ -34,6 +35,8 @@ CASES = {
     'maximum width': ((0, 0), (300, NONE), False),
     'fixed height': ((0, 140), (NONE, 140), False),
     'maximum height, own shadow': ((0, 0), (NONE, 200), True),
+    'no minimum': ((0, 0), (NONE, NONE), False),
+    'no minimum, own shadow': ((0, 0), (NONE, NONE), True),
     'no limit': ((0, 0), (NONE, NONE), False),  # (only when asked for)
 }
 TITLE_BAR = 37
@@ -52,15 +55,37 @@ STEPS = [
     ('tiled left', 'tile {t} Left', "R's frame"),
     ('back from the tile', 'tile {t} Left', 'R'),
 ]
+# those of a window without a smallest size, which mutter lets the user make one pixel small. (Not the top edge: R's
+# title bar has another height, so its bottom is elsewhere. Nor the left edge of a window with a shadow of its own: mutter
+# 50.1 puts R's off the monitor then, and drags after that one can do nothing)
+PAST = [
+    ('mapped', None, 'R'),
+    ('the right edge dragged past the left one', ('right', -300, 0), 'R'),
+    ('the right edge dragged out again', ('right', 100, 0), 'R'),
+    ('the bottom edge dragged past the top one', ('bottom', 0, -260), 'R'),
+    ('the bottom edge dragged out again', ('bottom', 0, 100), 'R'),
+    ('the left edge dragged past the right one', ('left', 300, 0), 'R'),
+    ('the left edge dragged out again', ('left', -100, 0), 'R'),
+    ('maximised', 'max {t}', "R's frame"),
+    ('restored', 'unmax {t}', 'R'),
+]
+SHADOW_PAST = [s for s in PAST if 'left edge' not in s[0]]
+SMALL = [(1, 140), (101, 140), (101, 1), (101, 101), (1, 101), (101, 101)]
 # the content's size after each drag, as the limits allow it
 WANT = {
     'maximum height': [(340, 140), (340, 200), (380, 200), (310, 150), (340, 150)],
     'maximum width': [(300, 140), (300, 230), (300, 260), (230, 210), (260, 210)],
     'fixed height': [(340, 140), (340, 140), (380, 140), (310, 140), (340, 140)],
     'maximum height, own shadow': [(340, 140), (340, 200), (380, 200), (310, 150), (340, 150)],
+    'no minimum': SMALL,
+    'no minimum, own shadow': SMALL[:4],
     'no limit': [(340, 140), (340, 230), (380, 260), (310, 210), (340, 210)],
 }
-DIRECTION = {'right': 3, 'corner': 4, 'bottom': 5}  # _NET_WM_MOVERESIZE's
+DIRECTION = {'right': 3, 'corner': 4, 'bottom': 5, 'left': 7}  # _NET_WM_MOVERESIZE's
+
+
+def steps_of(case):
+    return {'no minimum': PAST, 'no minimum, own shadow': SHADOW_PAST}.get(case, STEPS)
 
 
 class Window:
@@ -146,8 +171,8 @@ class Window:
 
     def drag(self, edge, dx, dy):
         x, y, w, h = self.now()['frame']
-        px = x + w + 2.5 if edge != 'bottom' else x + w // 2 + 0.5
-        py = y + h + 2.5 if edge != 'right' else y + h // 2 + 0.5
+        px = {'bottom': x + w // 2 + 0.5, 'left': x - 2.5}.get(edge, x + w + 2.5)
+        py = y + h // 2 + 0.5 if edge in ('left', 'right') else y + h + 2.5
         self.edge = edge
         self.cmd('drag %s %s %s %s %s' % (self.title, px, py, px + dx, py + dy), '/drag.done', True)
         self.edge = None
@@ -162,7 +187,7 @@ def measure(target, out, scale, at, cases):
     for case in cases:
         w = Window(target, out, scale, at, case)
         steps, v = result.setdefault(case, {}), None
-        for step, what, _ in STEPS:
+        for step, what, _ in steps_of(case):
             if isinstance(what, tuple):
                 w.drag(*what)
             elif what:
@@ -191,7 +216,7 @@ def compare(out, scale):
 
         def place(v):
             return v['frame'][:2] + v['x']
-        for step, what, like in STEPS:
+        for step, what, like in steps_of(case):
             vr, vb = steps[step], b[case][step]
             name = '%s, %s: ' % (case, step)
             if isinstance(what, tuple):

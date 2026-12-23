@@ -66,8 +66,7 @@ pub(super) type Pair = ((i32, i32), (i32, i32));
 /// takes them off again to resize the window (`get_size_limits`,
 /// core/constraints.c:762). So a 0 is a largest size of 0 for a window with our
 /// resize zones or its client's shadow: every drag, tile and restore asked it for
-/// 0 x h, which resizes nothing, and could put it off the screen. (The smallest
-/// size needs no such number: 0 is 0 again without the margins.)
+/// 0 x h, which resizes nothing, and could put it off the screen.
 ///
 /// mutter multiplies it by its geometry scale (1 to 4) in an `f32`, which has a
 /// power of two exactly, and adds the margins in an `int`. That is far below
@@ -118,7 +117,9 @@ impl Hints {
     /// window is not, and it is rounded up to logical pixels. A size within
     /// the hints is so within these at every S. A limit that the shadow leaves
     /// nothing of is 1, not 0, which is no limit. Where only one direction has
-    /// a maximum, the other one's is [`FREE`] at every S.
+    /// a maximum, the other one's is [`FREE`] at every S. A direction without a
+    /// minimum gets one of one X pixel of the window, as mutter gives its own X
+    /// windows (core/window.c:8220).
     fn logical(self, border: u16, frame: decor::FrameGeom, scale: u32) -> Pair {
         let fx = frame_x(frame, scale);
         let ([l, r, t, b], border) = (fx.csd, 2 * i32::from(border));
@@ -134,7 +135,9 @@ impl Hints {
             (w, 0) => (w, FREE),
             both => both,
         };
-        (one(self.min), max)
+        // (with a smallest size of 0 a drag past the other edge asked for 0,
+        // which resizes nothing, and moved the window)
+        (one((self.min.0.max(1), self.min.1.max(1))), max)
     }
 }
 
@@ -343,11 +346,21 @@ mod tests {
                         let what = format!("S = {scale}, {frame:?}, border {border}, {w}x{h}");
                         assert_eq!((min, max), (geometry, geometry), "{what}");
                     }
+                    // (without a minimum it is the geometry of a window of 1x1, which no window is below, and never
+                    // above the maximum)
+                    let one = 1 + 2 * border;
+                    let size = frame_x(frame, scale).window_size((one, one));
+                    let geometry = logical_x(i32::from(size.0), i32::from(size.1), scale);
+                    let of = |max| hints((0, 0), max).logical(border, frame, scale);
+                    let what = format!("S = {scale}, {frame:?}, border {border}, no minimum");
+                    assert_eq!(of((0, 0)), (geometry, (0, 0)), "{what}");
+                    assert_eq!(of((1, 1)), (geometry, geometry), "{what}, a maximum of 1x1");
                 }
             }
         }
         let none = hints((0, 0), (0, 0)).logical(1, decor::FrameGeom::ADWAITA, 2);
-        assert_eq!(none, ((0, 0), (0, 0)), "no limit stays none");
+        // (1x1 X pixels, with the border and the title bar)
+        assert_eq!(none, ((2, 39), (0, 0)), "no maximum stays none");
         let shadow = decor::FrameGeom::client_side([26, 26, 23, 29]);
         let tiny = hints((20, 20), (0, 0)).logical(0, shadow, 2);
         assert_eq!(tiny.0, (1, 1), "a limit within the shadow is still one");
@@ -375,11 +388,12 @@ mod tests {
                 let what = format!("S = {scale}, {frame:?}");
                 let of = |min, max| hints(min, max).logical(0, frame, scale);
                 let (min, both) = of((0, 260), (300, 260));
-                assert_eq!(min, (0, both.1), "{what}: no smallest width is 0");
+                let (least, _) = of((1, 1), (0, 0));
+                assert_eq!(min, (least.0, both.1), "{what}: a pixel wide");
                 let (high, wide) = (of((0, 0), (0, 260)), of((0, 0), (300, 0)));
-                assert_eq!(high, ((0, 0), (FREE, both.1)), "{what}: a maximum height");
-                assert_eq!(wide, ((0, 0), (both.0, FREE)), "{what}: a maximum width");
-                assert_eq!(of((0, 0), (0, 0)), ((0, 0), (0, 0)), "{what}: none");
+                assert_eq!(high, (least, (FREE, both.1)), "{what}: a maximum height");
+                assert_eq!(wide, (least, (both.0, FREE)), "{what}: a maximum width");
+                assert_eq!(of((0, 0), (0, 0)), (least, (0, 0)), "{what}: none");
                 // (the smallest size is never above it)
                 let side = i32::from(MAX_SIDE);
                 let ((least, _), (most, _)) = of((side, 0), (0, 260));

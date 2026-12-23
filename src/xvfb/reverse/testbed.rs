@@ -32224,7 +32224,7 @@ pub(super) mod tests {
         bed.settle();
         assert_eq!(
             sized_commits(&bed, p, 0),
-            [((220, 140), ((0, 0), (0, 0)))],
+            [((220, 140), ((1, 1), (0, 0)))],
             "placed"
         );
         set_size_hints(&bed, p, (200, 120), (0, 0));
@@ -32645,14 +32645,19 @@ pub(super) mod tests {
                 assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
             };
             let within = |(cw, ch): (i32, i32)| {
-                let high = ch.clamp(min.1 as i32, max.1 as i32);
-                (cw.clamp(min.0 as i32, max.0 as i32), high)
+                // (a window without a smallest size has one of a pixel)
+                let one = |v: i32, min: u32, max: u32| v.clamp(min.max(1) as i32, max as i32);
+                (one(cw, min.0, max.0), one(ch, min.1, max.1))
             };
             for (edge, dx, dy) in [
                 ("the right edge", 100, 0),
                 ("the bottom edge", 0, 90),
                 ("the corner", 40, 30),
                 ("the corner back", -70, -50),
+                ("the right edge past the left one", -500, 0),
+                ("the right edge out again", 200, 0),
+                ("the bottom edge past the top", 0, -500),
+                ("the bottom edge out again", 0, 170),
             ] {
                 let want = (size.0 + dx, size.1 + dy);
                 size = within(want);

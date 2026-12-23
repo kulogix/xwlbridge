@@ -226,11 +226,12 @@ The others:
   screenshot must be the same at each of its 13 steps. A plain X client then changes its shadow and resizes its window
   in one flush, in both orders, and must end where it ends on GNOME's own Xwayland. `one_limit.py` does the same for
   windows that limit their largest size in one direction only, with a title bar and with a shadow of their own: each edge
-  is dragged with the pointer, then the window is maximised, made fullscreen, tiled and restored. Two more GTK 3 windows stay open
+  is dragged with the pointer, then the window is maximised, made fullscreen, tiled and restored. The edges of windows
+  without a smallest size are dragged past the opposite ones and out again. Two more GTK 3 windows stay open
   on the bridge while the scale goes to 2 and back to 1, one that follows it and one with `GDK_SCALE=1`: after each
   change, and after each had the focus, the X window less its shadow must be the desktop's frame, the first must have
-  the X size of a window opened at that scale, and the second the one it had. Needs GTK 3 and PIL for Python (484 checks
-  on Xvnc, 478 on Xwayland).
+  the X size of a window opened at that scale, and the second the one it had. Needs GTK 3 and PIL for Python (568 checks
+  on Xvnc, 562 on Xwayland).
 - `ux_pixels/run_ux_pixels.sh BRIDGE OUT`: the pixel harness of `-showwindows`. Each cell (desktop scale 1 and 2,
   Yaru light and dark with the orange accent, as an Ubuntu GNOME session; about 35 s each, 3 minutes for the four) is
   a headless gnome-shell on a #00ff00 wallpaper, with a settings portal and a keyboard as on a GNOME desktop, showing
