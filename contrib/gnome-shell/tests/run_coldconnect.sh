@@ -5,12 +5,13 @@
 # on the session bus, org.gnome.Mutter.RemoteDesktop.CreateSession on the system bus) from before the bridge starts.
 # Then APPS times (default 10): an X app starts (`APP`, xclock, with `APP_FLAG`, -title; apps that map a window), runs
 # HOLD seconds and stops; all of them together must cost no session (phase cold). Then a viewer connects for VIEWER_S
-# seconds (phase viewer): Xvnc's private RFB listener served as our RFB reader serves it (coldconnect.py viewer), and, until the
-# bridge starts a session for it, a root GetImage every 50 ms (xwd; coldconnect.py viewer-x11) as a screen reader on the
-# engine display does. When it got its first frame, or that it got none, is printed and not checked. SKIP_VIEWER=1
-# leaves it out.
-# OUT=dir keeps the logs and the result (result.json: sessions by sender and phase, the viewer's numbers). Exit status:
-# 0 when the cold phase started no session. KEEP_APPS=1 keeps what each X app printed.
+# seconds (phase viewer): on Xvnc a VNC viewer on its private socket (coldconnect.py viewer; the other engines have no
+# VNC server, which is said), and on every engine a root GetImage every 50 ms (coldconnect.py viewer-x11) as a screen
+# reader on the engine display does. Each must get a picture that is not black; how long that took is printed.
+# SKIP_VIEWER=1 leaves both out.
+# OUT=dir keeps the logs and the result (result.json: sessions by sender and phase, the viewer's and the reader's
+# numbers). Exit status: 0 when the cold phase started no session and the viewer and the reader each got their picture.
+# KEEP_APPS=1 keeps what each X app printed.
 # SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -100,25 +101,23 @@ done
 sleep 1
 date +%s.%N >"$OUT/viewer.mark"
 
-# a viewer that connects now (through the engine's own RFB listener for xvnc: a plain TCP client that completes the
-# handshake is a viewer): the time of its first frame is reported
-VIEWER_JSON='null'
+# a viewer that connects now (through the engine's own RFB listener for xvnc) and a screen reader
+VIEWER='skipped (SKIP_VIEWER=1)' READER=$VIEWER
 if [ "${SKIP_VIEWER:-0}" != 1 ]; then
   echo "viewer start $(date +%s.%N)" >>"$OUT/apps.log"
   # both at once, as a VNC server and a screen reader would be: they connect within the same 50 ms
   if [ "$ENGINE" = xvnc ]; then
-    python3 "$HERE/coldconnect.py" viewer --display="$D" --seconds "${VIEWER_S:-6}" >"$OUT/viewer.json" 2>"$OUT/viewer.err" & V=$!
+    python3 "$HERE/coldconnect.py" viewer --seconds "${VIEWER_S:-6}" >"$OUT/viewer.json" 2>"$OUT/viewer.err" & V=$!
   fi
-  READER=1 python3 "$HERE/coldconnect.py" viewer-x11 --display="$D" --seconds "${VIEWER_S:-6}" >"$OUT/reader.json" 2>"$OUT/reader.err"
-  [ "$ENGINE" = xvnc ] && wait $V
+  python3 "$HERE/coldconnect.py" viewer-x11 --display ":$D" --seconds "${VIEWER_S:-6}" >"$OUT/reader.json" 2>"$OUT/reader.err"
+  if [ "$ENGINE" = xvnc ]; then wait $V; VIEWER=$(cat "$OUT/viewer.json"); else VIEWER="skipped ($ENGBIN has no VNC server)"; fi
+  READER=$(cat "$OUT/reader.json")
   echo "viewer end $(date +%s.%N)" >>"$OUT/apps.log"
-  VIEWER_JSON=$(cat "$OUT/viewer.json" 2>/dev/null || echo null)
-  [ "$(printf '%s' "$VIEWER_JSON" | head -c 1)" = '{' ] || VIEWER_JSON=$(cat "$OUT/reader.json" 2>/dev/null || echo null)
 fi
 kill -TERM $P 2>/dev/null; for _ in $(seq 100); do kill -0 $P 2>/dev/null || break; sleep 0.1; done; kill -KILL $P 2>/dev/null
 sleep 1
 
-python3 "$HERE/coldconnect.py" count --out="$OUT" --apps "$APPS" --viewer "$VIEWER_JSON" | tee "$OUT/summary.txt"
+python3 "$HERE/coldconnect.py" count --out="$OUT" --apps "$APPS" --viewer "$VIEWER" --reader "$READER" | tee "$OUT/summary.txt"
 rc=${PIPESTATUS[0]}
 echo "run_coldconnect.sh: logs in $OUT"
 exit $rc

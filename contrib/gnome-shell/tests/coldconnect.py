@@ -1,20 +1,16 @@
 #!/usr/bin/env python3
 # V16 (UX-08): the session counter, the viewer and the read for run_coldconnect.sh. SPDX-License-Identifier: MIT
 #
-#   coldconnect.py count --out DIR --apps N --viewer JSON   reads DIR's two dbus-monitor logs (the session bus's and the
-#       system bus's) and prints the sessions started in each phase (cold: the N app starts and stops; viewer: the
-#       viewer that connects after them), with the viewer's first-frame numbers; writes DIR/result.json. Exit: 0 when
-#       the cold phase started no session and the viewer got its first frame, 1 otherwise.
-#   coldconnect.py viewer --display N --seconds S           Xvnc's private RFB listener, served as a viewer's connection
-#       starts: the version (it answers first), then SetPixelFormat with the server's own (the default one, BGR888), so
-#       updates flow, and SetEncodings: the server's own list as Xvnc sent it (Hextile, CoRRE, ..., Raw; Open H.264
-#       removed, which a viewer without its library does) stays accepted, and an update counting the whole screen is
-#       asked for every 50 ms from the moment of connecting. Every Xvnc connection is internally a viewer: `sources` and
-#       the like know they cannot serve those without one, and busy polling is how a viewer that waits for the session
-#       sees it start. Prints JSON: screen size, ms to ServerInit, the first framebuffer update's rectangles and size,
-#       and the updates after it.
-#   coldconnect.py viewer-x11 --display N --seconds S        what a screen reader on the engine display does (DISPLAY N:
-#       a full-screen GetImage of the root every 50 ms, Xlib): prints JSON with the first non-black read and its time.
+#   coldconnect.py count --out DIR --apps N --viewer TEXT --reader TEXT   reads DIR's two dbus-monitor logs (the session
+#       bus's and the system bus's) and prints the sessions started in each phase (cold: the N app starts and stops;
+#       viewer: the viewer and the reader that connect after them), with the times to their first pictures; writes
+#       DIR/result.json. TEXT is what the two commands below print, or why one was left out ("skipped ..."). Exit: 0
+#       when the cold phase started no session and each that was not left out got a picture, 1 otherwise.
+#   coldconnect.py viewer --seconds S           a VNC viewer on Xvnc's private socket (RFB 3.8, no authentication, raw
+#       rectangles, 32-bit pixels). Prints JSON: the screen's size, the time to ServerInit, to the first update and to
+#       the first with a pixel that is not black (first_paint_s; -1: none), and the number of updates.
+#   coldconnect.py viewer-x11 --display :N --seconds S   what a screen reader on the engine display does (a
+#       full-screen GetImage of the root every 50 ms, Xlib): prints JSON with the first non-black read and its time.
 #
 # A session is counted as the CreateSession method call each of mutter's session services gets on the bus it lives on:
 # org.gnome.Mutter.ScreenCast's session is also linked to a RemoteDesktop one, which is what gnome-shell shows its
@@ -24,9 +20,7 @@ import os
 import re
 import socket
 import struct
-import subprocess
 import sys
-import tempfile
 import time
 from inspect import signature
 
@@ -69,7 +63,6 @@ def count(args):
         for sender, path, iface, t in parse_monitor(os.path.join(out, bus + '.mon')):
             # dbus-monitor prints no bus name for a method call's direction, only the interface; the bus is the log's
             sessions[bus].append({'sender': sender, 'path': path, 'time': t})
-    viewer = json.loads(args['viewer'])
 
     def in_phase(t):
         t -= app_skew
@@ -98,7 +91,13 @@ def count(args):
         res['by_kind'][kind] += 1
         res['by_sender'][s['sender']] = res['by_sender'].get(s['sender'], 0) + 1
         res['starts'].append({'phase': ph, 'kind': kind, 'sender': s['sender'], 'time': s['time']})
-    res['viewer'] = viewer
+    clients = {}
+    for who in ('viewer', 'reader'):
+        try:
+            clients[who] = json.loads(args[who])
+        except ValueError:  # why it was left out, or nothing: it died
+            clients[who] = args[who] or 'printed nothing'
+        res[who + '_result'] = clients[who]
     res['bridge_log'] = readers(os.path.join(out, 'bridge.log'))
     with open(os.path.join(out, 'result.json'), 'w') as f:
         json.dump(res, f, indent=1)
@@ -111,14 +110,16 @@ def count(args):
         bl = res['bridge_log']
         print(f'bridge log: {bl["sessions"]} session(s) started in the whole run, {bl["live"]} came live, '
               f'{bl["kept_connections"]} connection(s) served by a kept one')
-    if viewer is None:
-        print('viewer: skipped')
-    elif viewer.get('first_paint_s', -1) >= 0:
-        print(f'viewer: first frame {viewer["first_paint_s"] * 1000:.0f} ms after it asked (ServerInit '
-              f'{viewer.get("init_s", -1) * 1000:.0f} ms after connecting; {viewer.get("updates", 0)} updates in all)'
-              f'; sessions while it watched: {res["viewer"]}')
-    else:
-        print(f'viewer: no first frame ({viewer}); sessions while it watched: {res["viewer"]}')
+    for who, got in clients.items():
+        if isinstance(got, dict) and got.get('first_paint_s', -1) >= 0:
+            detail = ', '.join(f'{k} {v}' for k, v in got.items() if k != 'first_paint_s')
+            print(f'{who}: first picture after {got["first_paint_s"] * 1000:.0f} ms ({detail})')
+        elif isinstance(got, str) and got.startswith('skipped'):
+            print(f'{who}: {got}')
+        else:
+            ok = False
+            print(f'{who}: FAILED, no picture ({got})')
+    print(f'sessions while they watched: {res["viewer"]}')
     if not ok:
         for st in res['starts']:
             print(f'  session {st["phase"]}: {st["kind"]} from {st["sender"]}')
@@ -159,98 +160,80 @@ def rfb_sock():
 
 
 def rfb_handshake(sock):
-    """Version, None security, ClientInit, ServerInit; returns (screen size, the server's pixel format, the name).
-
-    From 3.8 SecurityResult is four bytes, and Xvnc writes its first one with the version exchange, the rest with
-    ClientInit (`SConnection::processSecurityMsg`, `readClientInit`): the three after it are read and dropped."""
-    sock.settimeout(10)
-    sock.sendall(b'RFB 003.008\n')  # (the server sends its version first; with one message queued so are the rest)
+    """Version, security type None, ClientInit (shared), ServerInit; returns the screen's size."""
     version = rfb_exact(sock, 12)
     if not version.startswith(b'RFB '):
         raise EOFError(f'not an RFB server: {version!r}')
-    n = rfb_byte(sock)
-    types = rfb_exact(sock, n)
-    sock.sendall(bytes([types.index(1) if 1 in types else 0]))
-    r = rfb_byte(sock)  # (part of SecurityResult: Xvnc writes its first byte with the version exchange)
-    if r != 0:
-        raise EOFError(f'security result {r}')
-    # the three after it go with ClientInit (`readClientInit`), not now
-    sock.sendall(b'\x01' + b'\x00\x00\x00')  # ClientInit: shared
+    sock.sendall(b'RFB 003.008\n')
+    types = rfb_exact(sock, rfb_byte(sock))
+    if 1 not in types:
+        raise EOFError(f'no security type None among {list(types)}')
+    sock.sendall(b'\x01')
+    result = struct.unpack('>I', rfb_exact(sock, 4))[0]
+    if result != 0:
+        raise EOFError(f'security result {result}')
+    sock.sendall(b'\x01')
     w, h = struct.unpack('>HH', rfb_exact(sock, 4))
-    pf = rfb_exact(sock, 16)
-    nl = struct.unpack('>I', rfb_exact(sock, 4))[0]
-    name = rfb_exact(sock, nl)
-    return (w, h), pf, name
+    rfb_exact(sock, 16)  # (its pixel format: the viewer sets its own)
+    rfb_exact(sock, struct.unpack('>I', rfb_exact(sock, 4))[0])  # the desktop's name
+    return w, h
 
 
 def viewer(args):
-    try:
-        mark_x_connections()
-    except Exception:
-        pass
-    sock, t_connect = rfb_sock()
+    sock, t0 = rfb_sock()
+    out = {'first_paint_s': -1, 'updates': 0}
     if sock is None:
-        print(json.dumps({'error': 'no rfb.sock under ' + str(os.environ.get('XDG_RUNTIME_DIR'))}))
+        out['error'] = 'no rfb.sock under ' + str(os.environ.get('XDG_RUNTIME_DIR'))
+        print(json.dumps(out))
         return 1
-    first = None
-    updates = 0
-    first_rects = 0
     try:
-        (w, h), pf, _name = rfb_handshake(sock)
-        t_init = time.monotonic() - t_connect
-        # a 24-bit true colour format with 8-bit colour maxima, as a viewer without a colour depth of its own offers:
-        # Xvnc accepts it (it does not refuse the format it sent itself)
-        sock.sendall(b'\x00' + struct.pack('>BBBBHHHBBB3x', 24, 24, 0, 1, 255, 255, 255, 16, 8, 0))
-        del pf
-        # the server's own encodings, minus Open H.264 (a viewer without the library refuses it), plus
-        # ContinuousUpdates (-313) as a viewer that keeps a live picture asks for
-        sock.sendall(struct.pack('>HB', 2, 2) + b'\x00' + struct.pack('>ii', -313, 5))
-        t0 = time.monotonic()
-        end = t0 + float(args.get('seconds', 6))
-        sock.settimeout(0.5)
-        sock.sendall(struct.pack('>BBHHHH', 3, 0, 1, 0, 0, w) + struct.pack('>HH', h, 1))
-        next_poll = t0
+        sock.settimeout(10)
+        w, h = rfb_handshake(sock)
+        out.update(screen=[w, h], init_s=round(time.monotonic() - t0, 3))
+        # SetPixelFormat: 32 bits, depth 24, blue in the first byte; SetEncodings: Raw alone
+        sock.sendall(struct.pack('>B3xBBBBHHHBBB3x', 0, 32, 24, 0, 1, 255, 255, 255, 16, 8, 0))
+        sock.sendall(struct.pack('>BxHi', 2, 1, 0))
+        t_ask = time.monotonic()
+        end = t_ask + float(args.get('seconds', 6))
+        sock.sendall(struct.pack('>BBHHHH', 3, 0, 0, 0, w, h))
         while time.monotonic() < end:
-            if time.monotonic() >= next_poll:
-                sock.sendall(struct.pack('>BBH', 3, 1, 1) + struct.pack('>HHHH', 0, 0, w, h))
-                next_poll += 0.05
+            sock.settimeout(max(0.01, end - time.monotonic()))
             try:
-                hdr = rfb_exact(sock, 1)[0]
-            except socket.timeout:
-                continue
-            if hdr == 1:  # ServerCutText (nothing changes the clipboard here)
+                kind = rfb_byte(sock)
+            except socket.timeout:  # nothing more changed
+                break
+            sock.settimeout(10)
+            if kind == 3:  # ServerCutText
                 rfb_exact(sock, 3)
                 rfb_exact(sock, struct.unpack('>I', rfb_exact(sock, 4))[0])
                 continue
-            if hdr != 0:
-                raise EOFError(f'server message {hdr}')
+            if kind == 2:  # Bell
+                continue
+            if kind != 0:
+                raise EOFError(f'server message {kind}')
             rfb_exact(sock, 1)
-            nrects = struct.unpack('>H', rfb_exact(sock, 2))[0]
-            if nrects:
-                updates += 1
-                if first is None:
-                    first = time.monotonic() - t0
-                    first_rects = nrects
-            for _ in range(nrects):
-                x, y, rw, rh, enc = struct.unpack('>HHHHi', rfb_exact(sock, 12))
+            picture = False
+            for _ in range(struct.unpack('>H', rfb_exact(sock, 2))[0]):
+                _x, _y, rw, rh, enc = struct.unpack('>HHHHi', rfb_exact(sock, 12))
                 if enc != 0:
                     raise EOFError(f'encoding {enc} (Raw only)')
-                rfb_exact(sock, rw * rh * 4)
+                picture = lit(rfb_exact(sock, rw * rh * 4)) or picture
+            now = round(time.monotonic() - t_ask, 3)
+            out['updates'] += 1
+            out.setdefault('first_update_s', now)
+            if picture and out['first_paint_s'] < 0:
+                out['first_paint_s'] = now
+            sock.sendall(struct.pack('>BBHHHH', 3, 1, 0, 0, w, h))
         sock.close()
-        print(json.dumps({'screen': [w, h], 'init_s': round(t_init, 3),
-                          'first_paint_s': round(first, 3) if first is not None else -1,
-                          'first_rects': first_rects, 'updates': updates}))
     except (EOFError, OSError) as e:
-        print(json.dumps({'error': repr(e), 'first_paint_s': -1, 'updates': updates}))
-        return 1
-    return 0 if first is not None else 1
+        out['error'] = repr(e)
+    print(json.dumps(out))
+    return 0 if out['first_paint_s'] >= 0 else 1
 
 
-def nonblack(path):
-    """Whether the dump of the screen has a pixel that is not black."""
-    with open(path, 'rb') as f:
-        data = f.read()
-    return len(data) > 200 and set(data[200:]) != {0}
+def lit(pixels):
+    """Whether raw 32-bit pixels, the unused byte last, have one that is not black."""
+    return any(any(pixels[c::4]) for c in range(3))
 
 
 class _WithEnv:
@@ -295,9 +278,8 @@ def open_recording(env, args_display):
 
 
 def viewer_x11(args):
-    """A screen reader on the engine display: a whole-screen GetImage of the root every 50 ms, and a second client's
-    xwd -root (a child process, nothing to do with the bridge's engine) after each: the first read that comes back after
-    xwd shows a picture with a pixel that is not black is the first current one. JSON: the reads, its time."""
+    """A screen reader on the engine display: a whole-screen GetImage of the root every 50 ms, until one has a pixel
+    that is not black (the X screen is black while nothing is captured). JSON: the reads, the time of that one."""
     try:
         mark_x_connections()
     except Exception:
@@ -308,18 +290,6 @@ def viewer_x11(args):
     real = sys.stdout
     sys.stdout = sys.stderr
 
-    def picture():
-        fd, path = tempfile.mkstemp(prefix='coldread', dir='/tmp')
-        os.close(fd)
-        try:
-            subprocess.run(['xwd', '-root', '-silent', '-out', path], env=env, timeout=5,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return nonblack(path)
-        except Exception:
-            return False
-        finally:
-            os.unlink(path)
-
     t0 = time.monotonic()
     first = None
     reads = 0
@@ -328,6 +298,7 @@ def viewer_x11(args):
         d = open_recording(env, args['display'])
         from Xlib import X
     except Exception as e:  # a display that is not there yet
+        sys.stdout = real
         print(json.dumps({'reads': 0, 'first_paint_s': -1, 'error': repr(e)}))
         return 1
     end = t0 + float(args.get('seconds', 6))
@@ -335,10 +306,9 @@ def viewer_x11(args):
         root = d.screen().root
         geo = root.get_geometry()
         while time.monotonic() < end:
-            root.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xffffffff)
+            image = root.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xffffffff)
             reads += 1
-            # the first read that came back after the session's first frame is the first current picture
-            if first is None and picture():
+            if lit(image.data):
                 first = time.monotonic() - t0
                 break
             time.sleep(0.05)
@@ -400,23 +370,9 @@ def main(argv):
     mode = argv[1]
     args = {}
     rest = argv[2:]
-    i = 0
-    while i < len(rest):
-        a = rest[i]
-        if a == '--viewer':  # the viewer's JSON, spaces and all, as the next word
-            args['viewer'] = rest[i + 1] if i + 1 < len(rest) else ''
-            i += 2
-            continue
-        if a.startswith('--viewer='):
-            args['viewer'] = a.split('=', 1)[1]
-        elif '=' in a:
-            k, v = a.lstrip('-').split('=', 1)
-            args[k] = v
-        else:
-            args[a.lstrip('-')] = '1'
-        i += 1
-    if not (args.get('viewer') or '').lstrip().startswith('{'):
-        args['viewer'] = 'null'
+    while rest:  # --NAME=VALUE or --NAME VALUE
+        name, eq, value = rest.pop(0).lstrip('-').partition('=')
+        args[name] = value if eq else rest.pop(0) if rest else ''
     if mode == 'count':
         return count(args)
     if mode == 'viewer':

@@ -398,8 +398,8 @@ The others:
   agree within 100 ms. `ONLY=name,...` picks cases.
 - `run_coldconnect.sh BRIDGE [xvnc|xvfb|xwayland] [BRIDGE OPTIONS]`: remote-desktop sessions of X apps that only start.
   Under `-showwindows`, `APPS` (default 10) starts of an X app (`APP`, default xclock) must create no session. Then a
-  client reads the screen, on Xvnc also a viewer on its private VNC socket, and the time to the first picture is
-  printed, not checked. It needs PipeWire, WirePlumber, dbus-monitor, python3-gi and python3-xlib.
+  client reads the screen, on Xvnc also a viewer on its private VNC socket: each must get a picture that is not black,
+  and the time it took is printed. It needs PipeWire, WirePlumber, dbus-monitor, python3-gi and python3-xlib.
 - `run_buttons.sh BRIDGE [xvnc|xvfb|xwayland]`: mouse buttons above 7, for core and XInput2 clients, against GNOME's
   own Xwayland, with the known differences of each engine (see [no-split.md](./no-split.md#limits-of--showwindows)).
   Then the title bar's Minimise, Maximise and Close (`header_buttons.py`): what each press, slide and release does, and
