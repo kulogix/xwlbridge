@@ -47,7 +47,9 @@ struct Fb {
 /// Milliseconds since the first call, plus one: a cheap monotonic clock for the
 /// read gate. Never 0, which means "never read": the very first read (often the
 /// first call) would otherwise not count, and capture wouldn't start for it.
-fn now_ms() -> u64 {
+/// The stock engines stamp their clients' reads and connections with it too,
+/// and the GNOME backend, which may be built without them, reads those stamps.
+pub(crate) fn now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }

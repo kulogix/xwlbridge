@@ -1052,7 +1052,7 @@ impl Backend {
         // connection: the mark never starts one (`wanted` follows
         // `last_watched`), else every app launch would cost a session again
         if fresh.take_connected(
-            crate::xvfb::now_ms(),
+            crate::bridge::capture::now_ms(),
             Duration::from_millis(CONNECT_RENEW_MS),
         ) && self.active.is_some()
         {

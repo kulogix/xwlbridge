@@ -34,6 +34,7 @@ CI runs on GitHub Actions: `cargo fmt --check`, clippy, tests, a release build, 
 cargo fmt
 cargo clippy --all-targets --features gnome,xvfb -- -D warnings
 cargo clippy --all-targets --features xvfb -- -D warnings
+cargo clippy --all-targets --features gnome -- -D warnings
 ```
 
 ## Commits

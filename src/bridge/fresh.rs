@@ -95,7 +95,7 @@ impl Freshness {
     /// again under it (xwd, 30 ms after connecting: black). See
     /// [`Freshness::take_connected`]. `now_ms` is the marking side's clock;
     /// the backend reads it back on the same one.
-    #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // kept by the gnome backend
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))] // marked by the stock engines
     pub fn set_connected(&self, now_ms: impl FnOnce() -> u64) {
         self.state().connected = Some(now_ms());
         self.wake_backend_raw();

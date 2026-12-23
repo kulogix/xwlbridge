@@ -499,7 +499,7 @@ impl Screen {
 
     /// The refresh (mHz) of the primary output's current mode (see
     /// [`primary_output`](Self::primary_output)), 0 if unknown.
-    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
     pub fn primary_refresh_mhz(&self) -> u32 {
         let id = self.primary_output();
         self.outputs

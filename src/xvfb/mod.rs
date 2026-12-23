@@ -537,12 +537,8 @@ const KEYMAP_RETRY_MAX: Duration = Duration::from_secs(60);
 /// watching (the built-in engine's read gate, likewise).
 const READ_GATE_MS: u64 = 1000;
 
-/// Milliseconds since the first call (never 0): the clock root reads are
-/// stamped with.
-pub(crate) fn now_ms() -> u64 {
-    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
-}
+// the clock root reads are stamped with
+pub(crate) use crate::bridge::capture::now_ms;
 
 /// A stopped agent is replaced after this long (the X server has dropped the
 /// old one's connection, and its Composite redirection with it, by then).
