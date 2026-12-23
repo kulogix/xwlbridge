@@ -17,11 +17,11 @@
 #                   cursors, a fixed-size window and Super+Left/Right.
 #
 # Mutter picks pointer input by the surface's box and input region, never by the xdg window geometry.  Run
-# it in a container/VM with gnome-shell, Xvnc or Xvfb, python3-gi with GTK 4, libei.so.1, libX11, python3-xlib
+# it in a container/VM with gnome-shell, Xvnc, Xvfb or Xwayland, python3-gi with GTK 4, libei.so.1, libX11, python3-xlib
 # and PIL, never inside your own session (it refuses to run where a gnome-shell already owns org.gnome.Shell):
 #
 #   docker run --rm --network none --tmpfs /tmp -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro \
-#     IMAGE dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_margins.sh /xwlbridge [xvnc|xvfb] [--full]
+#     IMAGE dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_margins.sh /xwlbridge [xvnc|xvfb|xwayland] [--full]
 #
 # Keep its run directory (OUT, by default under /tmp) off a busy disk: the probe writes its state every 40 ms and
 # the bridge runs with -verbose, and a stalled write held gnome-shell and the bridge for most of a second, so a
@@ -33,11 +33,11 @@
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
-BRIDGE=${1:?usage: run_margins.sh /path/to/xwlbridge [xvnc|xvfb] [--full]}; ENGINE=${2:-xvnc}
+BRIDGE=${1:?usage: run_margins.sh /path/to/xwlbridge [xvnc|xvfb|xwayland] [--full]}; ENGINE=${2:-xvnc}
 FULL=0; [ "${3:-}" = --full ] && FULL=1
 SECTIONS=${SECTIONS:-probes gtk tile zones}; SECTIONS=${SECTIONS//,/ }
-case $ENGINE in xvnc) XSERVER=Xvnc ;; xvfb) XSERVER=Xvfb ;;
-  *) echo "run_margins.sh: ENGINE is xvnc or xvfb" >&2; exit 2 ;; esac
+case $ENGINE in xvnc) XSERVER=Xvnc ;; xvfb) XSERVER=Xvfb ;; xwayland) XSERVER=Xwayland ;;
+  *) echo "run_margins.sh: ENGINE is xvnc, xvfb or xwayland" >&2; exit 2 ;; esac
 for t in gnome-shell "$XSERVER" python3; do
   command -v $t >/dev/null || { echo "run_margins.sh: $t is not installed here" >&2; exit 2; }
 done

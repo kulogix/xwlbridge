@@ -20,7 +20,9 @@
 # Super+Left and Super+Right, and made fullscreen, on GNOME's own Xwayland (R) and on the bridge: its
 # _GTK_EDGE_CONSTRAINTS, _GTK_FRAME_EXTENTS, X window, desktop frame and visible rectangle must be R's at every step
 # (its window geometry leaves its shadow out, as mutter's frame rectangle does), and a plain X client that changes its
-# shadow and resizes its window in one flush must end at R's size, in both orders. Two more GTK 3 windows stay open on
+# shadow and resizes its window in one flush must end at R's size, in both orders. Windows whose client limits their
+# largest size in one direction only (one_limit.py) are resized with the pointer, maximised, made fullscreen and tiled
+# on R and on the bridge, at scale 1 and 2, and must have R's sizes. Two more GTK 3 windows stay open on
 # the bridge while the desktop's scale goes to 2 and back to 1, one that follows it and one with GDK_SCALE=1 that does
 # not: each X window less its shadow must be the desktop's frame, the first the size of a window opened at that scale
 # and the second the size it had. Screenshots of the frame
@@ -65,6 +67,8 @@ export default class Probe extends Extension {
     enable() {
         this._kbd = global.stage.context.get_backend().get_default_seat()
             .create_virtual_device(Clutter.InputDeviceType.KEYBOARD_DEVICE);
+        this._ptr = global.stage.context.get_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
         // until the startup animation is over, a cover pane hides the windows
         this._started = !Main.layoutManager._startingUp;
         if (!this._started)
@@ -116,6 +120,26 @@ export default class Probe extends Extension {
             w.activate(global.get_current_time());
         if (verb === 'unfull')
             w.unmake_fullscreen();
+        // the user's pointer: button 1 pressed at n[0],n[1] and released at n[2],n[3], ten moves in between. (It moves to
+        // the start twice: from the top left corner, where it is at first, the hot corner lets it only down)
+        if (verb === 'drag') {
+            const at = i => this._ptr.notify_absolute_motion(GLib.get_monotonic_time(),
+                +n[0] + (n[2] - n[0]) * i / 10, +n[1] + (n[3] - n[1]) * i / 10);
+            const button = state => this._ptr.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, state);
+            let i = -10;
+            GLib.timeout_add(GLib.PRIORITY_DEFAULT, 30, () => {
+                if (i === -5)
+                    button(Clutter.ButtonState.PRESSED);
+                else if (i < -8 || (i > 0 && i <= 10))
+                    at(Math.max(i, 0));
+                else if (i === 15)
+                    button(Clutter.ButtonState.RELEASED);
+                if (i++ < 15)
+                    return GLib.SOURCE_CONTINUE;
+                GLib.file_set_contents('$OUT/drag.done', '');
+                return GLib.SOURCE_REMOVE;
+            });
+        }
         // mutter's own tile: Super+Left or Super+Right to the focused window
         if (verb === 'tile') {
             w.activate(global.get_current_time());
@@ -233,21 +257,28 @@ w.destroy()
 d.flush()'; }
 # the client-side-decorated window's steps at scale S, on R and then on the bridge (csd_tiles.py). GTK has the
 # desktop's scale from the bridge's XSETTINGS; nothing on this headless session gives it to R's clients
-csd_tiles() { export MONITOR_W=1920 MONITOR_H=1200
+csd_tiles() {
   env -u WAYLAND_DISPLAY DISPLAY="$RDISPLAY" XAUTHORITY="$RXAUTH" GDK_SCALE=$S python3 "$HERE/csd_tiles.py" measure R "$OUT" $S
   env -u WAYLAND_DISPLAY python3 "$HERE/csd_tiles.py" measure B "$OUT" $S
-  python3 "$HERE/csd_tiles.py" compare "$OUT" $S | tee "$OUT/csd_tiles.$S.txt"; csd_count "$OUT/csd_tiles.$S.txt"; }
-# the checks of one run of csd_tiles.py ($1: its output)
-csd_count() { local p f
-  read -r p f <<<"$(sed -n 's/^csd_tiles.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$1")"
-  [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL ${S}x client-side: csd_tiles.py did not finish ($1)"; }
+  python3 "$HERE/csd_tiles.py" compare "$OUT" $S | tee "$OUT/csd_tiles.$S.txt"; part_count "$OUT/csd_tiles.$S.txt"; }
+# the checks of one run of csd_tiles.py or one_limit.py ($1: its output)
+part_count() { local p f
+  read -r p f <<<"$(sed -n 's/^[a-z_]*\.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$1")"
+  [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL ${S}x: a part did not finish ($1)"; }
   PASS=$((PASS + p)); FAIL=$((FAIL + f)); }
 # the two client-side-decorated windows kept open through the changes of scale, after change $1 (0: as they opened)
 csd_live() { env -u WAYLAND_DISPLAY python3 "$HERE/csd_tiles.py" live "$OUT" $S "$1" 2>&1 | tee "$OUT/csd_live.$1.txt"
-  csd_count "$OUT/csd_live.$1.txt"; }
+  part_count "$OUT/csd_live.$1.txt"; }
+# windows that limit their size in one direction only, resized with the pointer, tiled, maximised and made fullscreen at
+# $1,$2 on R and then on the bridge (one_limit.py); the arguments after that are its cases (none: all)
+one_limit() {
+  env -u WAYLAND_DISPLAY DISPLAY="$RDISPLAY" XAUTHORITY="$RXAUTH" python3 "$HERE/one_limit.py" measure R "$OUT" $S "$@"
+  env -u WAYLAND_DISPLAY python3 "$HERE/one_limit.py" measure B "$OUT" $S "$@"
+  python3 "$HERE/one_limit.py" compare "$OUT" $S | tee "$OUT/one_limit.$S.txt"; part_count "$OUT/one_limit.$S.txt"; }
 # the header the bridge draws (logical px), from its log's "framed (header N logical px"
 header_of_log() { blog "$OUT/bridge.log" | grep -o 'framed (header [0-9]* logical px' | head -1 | grep -o '[0-9][0-9]*'; }
 FM=0 FH=37 S=1
+export MONITOR_W=1920 MONITOR_H=1200
 check "the shell's startup is over (no cover pane, no overview)" "$(st "s['started'] and not s['overview']")" True
 check "the bridge found the extension" "$(blog "$OUT/bridge.log" | grep -c 'window sync with the desktop: extension version')" 1
 # --- desktop scale 1
@@ -376,6 +407,17 @@ S=1
 echo "=== desktop scale $got again: $(st "s['scale']"); bridge: $(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1)"
 csd_live 2
 check "1x again: no invalid window geometry" "$(warnings)" 0
+# --- windows that limit one direction only, with no other window in the way of a dragged edge, at scale 1 and then 2
+pkill -x xlogo; pkill -x xeyes; pkill -f "$HERE/csd_tiles.py client"; sleep 1
+one_limit 500 200
+got=$(set_scale 2)
+for i in $(seq 100); do [ "$(blog "$OUT/bridge.log" | grep -o 'HiDPI: X space = logical x [0-9]*' | tail -1 | grep -o '[0-9]*$')" = 2 ] && break; sleep 0.1
+done; sleep 4
+S=2
+echo "=== desktop scale $got once more: $(st "s['scale']")"
+one_limit 500 200 "fixed height" "maximum height, own shadow"
+check "one limit: no invalid window geometry" "$(warnings)" 0
+set_scale 1 >/dev/null; sleep 4; S=1
 # --- the bridge's own protocol log
 python3 "$HERE/window_geometry_check.py" "$OUT/bridge.log" >"$OUT/geometry_check.txt" 2>&1
 sed 's/^/  /' "$OUT/geometry_check.txt" | tail -20

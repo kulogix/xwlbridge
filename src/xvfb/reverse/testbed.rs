@@ -31773,26 +31773,58 @@ pub(super) mod tests {
 
     // --- v_rescalelimits: a client's size limits are committed with the size they go with (`limits`)
 
-    /// The commits of `w` after its first `from` with a buffer: (its window geometry's size, its size limits), each
-    /// once in a row; `bare`: with those that attach none.
-    fn commits_sized(
-        bed: &Bed,
-        w: Window,
-        from: usize,
-        bare: bool,
-    ) -> Vec<((i32, i32), SizeLimits)> {
+    /// The commits of `w` after its first `from` with a buffer; `bare`: with those that attach none.
+    fn commits_after(bed: &Bed, w: Window, from: usize, bare: bool) -> Vec<Commit> {
         let surface = bed.state.windows[&w].surface.id().protocol_id();
         let books = bed.mutter.books();
         let (mut buffers, mut out) = (0, Vec::new());
         for c in books.commits.iter().filter(|c| c.surface == surface) {
             buffers += usize::from(c.attached);
             if (c.attached && buffers > from) || (bare && !c.attached && buffers >= from.max(1)) {
-                let g = c.geometry.expect("a window geometry");
-                out.push(((g.2, g.3), c.limits));
+                out.push(c.clone());
             }
         }
+        out
+    }
+
+    /// [`commits_after`]: (the window geometry's size, the size limits as they were sent), each once in a row.
+    fn commits_sized(
+        bed: &Bed,
+        w: Window,
+        from: usize,
+        bare: bool,
+    ) -> Vec<((i32, i32), SizeLimits)> {
+        let mut out: Vec<_> = commits_after(bed, w, from, bare)
+            .iter()
+            .map(|c| (geometry_size(c), c.limits))
+            .collect();
         out.dedup();
         out
+    }
+
+    fn geometry_size(c: &Commit) -> (i32, i32) {
+        let g = c.geometry.expect("a window geometry");
+        (g.2, g.3)
+    }
+
+    /// The smallest and largest frame mutter lets a window have after its commit `c` (`i32::MAX`: any). Only 0x0 is no
+    /// maximum. Otherwise the margins outside the window geometry are added to both numbers
+    /// (`meta_window_wayland_set_max_size`) and taken off again (`get_size_limits`), so that a 0 beside a limit is one
+    /// of 0, but in a window without margins, where the sum of 0 is none.
+    fn mutters_limits(c: &Commit) -> SizeLimits {
+        let (gw, gh) = geometry_size(c);
+        let (sw, sh) = c.destination.or(c.buffer).unwrap_or((gw, gh));
+        let (min, max) = c.limits;
+        let largest = |v: i32, margins: i32| match v.checked_add(margins) {
+            Some(sum) if sum > 0 && sum < i32::MAX => sum - margins,
+            _ => i32::MAX,
+        };
+        let max = if max == (0, 0) {
+            (i32::MAX, i32::MAX)
+        } else {
+            (largest(max.0, sw - gw), largest(max.1, sh - gh))
+        };
+        (min, max)
     }
 
     fn sized_commits(bed: &Bed, w: Window, from: usize) -> Vec<((i32, i32), SizeLimits)> {
@@ -31803,12 +31835,12 @@ pub(super) mod tests {
     /// resizes such a window at its next placement (`constrain_size_limits`), and that configure undoes the client's
     /// size.
     fn within_limits(bed: &Bed, w: Window, from: usize, what: &str) {
-        let commits = commits_sized(bed, w, from, true);
+        let commits = commits_after(bed, w, from, true);
         assert!(!commits.is_empty(), "{what}: no commit");
-        for (i, &((gw, gh), ((minw, minh), (maxw, maxh)))) in commits.iter().enumerate() {
-            let within = |v: i32, min: i32, max: i32| v >= min && (max == 0 || v <= max);
+        for (i, c) in commits.iter().enumerate() {
+            let ((w, h), ((minw, minh), (maxw, maxh))) = (geometry_size(c), mutters_limits(c));
             assert!(
-                within(gw, minw, maxw) && within(gh, minh, maxh),
+                (minw..=maxw).contains(&w) && (minh..=maxh).contains(&h),
                 "{what}: commit {i} is outside its own limits: {commits:?}"
             );
         }
@@ -32350,13 +32382,25 @@ pub(super) mod tests {
         commits_sized(bed, w, 0, true).last().unwrap().1
     }
 
+    /// The size mutter asks `w` for where the user's drag or the desktop wants a frame of `want`: within the limits the
+    /// window has by now (`constrain_size_limits`, and `ensure_size_hints_satisfied` in a drag and a restore). There is
+    /// no maximum in a direction (width, height) it is `maximized` in, which a tile is in its height.
+    #[cfg(feature = "gnome")]
+    fn constrained(bed: &Bed, w: Window, want: (i32, i32), maximized: (bool, bool)) -> (i32, i32) {
+        let last = commits_after(bed, w, 0, true).pop().expect("a commit");
+        let ((minw, minh), (maxw, maxh)) = mutters_limits(&last);
+        let cut = |v: i32, max: i32, whole: bool| if whole { v } else { v.min(max) };
+        (
+            cut(want.0, maxw, maximized.0).max(minw),
+            cut(want.1, maxh, maximized.1).max(minh),
+        )
+    }
+
     /// `w` leaves fullscreen as in mutter: the size it had before, `saved`, cut to the limits the desktop has by now
     /// (`meta_window_unmake_fullscreen`, core/window.c:3720-3736, with `meta_window_maybe_apply_size_hints`).
     #[cfg(feature = "gnome")]
     fn leaves_fullscreen(bed: &mut Bed, w: Window, saved: (i32, i32)) {
-        let ((minw, minh), (maxw, maxh)) = limits_in_force(bed, w);
-        let cut = |v: i32, min: i32, max: i32| if max > 0 { v.min(max) } else { v }.max(min);
-        let size = (cut(saved.0, minw, maxw), cut(saved.1, minh, maxh));
+        let size = constrained(bed, w, saved, (false, false));
         configure_states(bed, w, size, &[]);
         painted(bed, w);
         assert!(!bed.state.windows[&w].fullscreen);
@@ -32366,11 +32410,12 @@ pub(super) mod tests {
     /// `frame`, the size of the window with its title bar.
     #[cfg(feature = "gnome")]
     fn never_below(bed: &Bed, w: Window, from: usize, frame: (i32, i32), what: &str) {
-        let commits = commits_sized(bed, w, from, true);
+        let commits = commits_after(bed, w, from, true);
         assert!(!commits.is_empty(), "{what}: no commit");
-        for (i, (_, (_, max))) in commits.iter().enumerate() {
+        for (i, c) in commits.iter().enumerate() {
+            let (_, max) = mutters_limits(c);
             assert!(
-                (max.0 == 0 || max.0 >= frame.0) && (max.1 == 0 || max.1 >= frame.1),
+                max.0 >= frame.0 && max.1 >= frame.1,
                 "{what}: commit {i} has a maximum below {frame:?}: {commits:?}"
             );
         }
@@ -32491,7 +32536,8 @@ pub(super) mod tests {
                 bed.settle();
                 painted(&mut bed, w);
                 let s = scale as i32;
-                let limits = |header: i32| ((100 / s, 140 / s + header), (0, 140 / s + header));
+                let free = super::super::limits::FREE;
+                let limits = |header: i32| ((100 / s, 140 / s + header), (free, 140 / s + header));
                 assert_eq!(limits_in_force(&bed, w), limits(headers[0]), "{what}");
                 configure_states(&mut bed, w, (640 / s, 480 / s), &[2]);
                 painted(&mut bed, w);
@@ -32517,6 +32563,127 @@ pub(super) mod tests {
                 assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
             }
         }
+    }
+
+    /// maxone L2: a window that limits its largest size in one direction only (Qt's `setMaximumHeight`,
+    /// `setMaximumWidth` and `setFixedHeight`, which write 16777215 for the other direction), with the bridge's title
+    /// bar and with its client's own shadow. The user drags its right edge, its bottom edge and its corner; it is tiled
+    /// and restored, maximised and restored, made fullscreen and restored. mutter has margins of the window outside its
+    /// frame, and asks for what the limits allow in each direction (it asked for 0 in the free one, and nothing was
+    /// resized).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_that_limits_one_direction_is_resized_in_the_other() {
+        const NONE: u32 = 16_777_215;
+        // (of the content, in logical pixels: the smallest size and the largest)
+        let cases = [
+            ("a maximum height", (0, 0), (NONE, 200)),
+            ("a maximum width", (0, 0), (300, NONE)),
+            ("a fixed height", (0, 140), (NONE, 140)),
+        ];
+        let mut wrong: Vec<String> = Vec::new();
+        for ((name, min, max), shadow, scale) in cases.iter().flat_map(|c| {
+            [(false, 1u32), (false, 2), (true, 1), (true, 2)].map(|(shadow, s)| (*c, shadow, s))
+        }) {
+            let what = format!("S = {scale}, {name}, its own shadow {shadow}");
+            let mut bed = if shadow {
+                bed!(false, [])
+            } else {
+                match framed_bed(true) {
+                    Some(bed) => bed,
+                    None => return,
+                }
+            };
+            use_fake_clock(&mut bed);
+            set_sync_scale(&mut bed, scale);
+            sync_features(&mut bed, &[]);
+            let w = if shadow {
+                shown_csd(&mut bed, scale, &[])
+            } else {
+                shown_framed(&mut bed)
+            };
+            // (the X size around a content: what the client adds to its sizes and its limits)
+            let around = if shadow { (52, 52) } else { (0, 0) };
+            let x_of = |(cw, ch): (i32, i32)| {
+                let one = |v: i32, a: u32| (v as u32 + a) * scale;
+                (one(cw, around.0), one(ch, around.1))
+            };
+            let limit = |(lw, lh): (u32, u32)| {
+                let one = |v: u32, a: u32| {
+                    if v == 0 || v == NONE {
+                        v
+                    } else {
+                        (v + a) * scale
+                    }
+                };
+                (one(lw, around.0), one(lh, around.1))
+            };
+            let mut size = (240, 140);
+            let (x, y) = x_of(size);
+            bed.resize(w, x, y);
+            bed.settle();
+            set_size_hints(&bed, w, limit(min), limit(max));
+            bed.settle();
+            painted(&mut bed, w);
+            let header = bed.state.windows[&w].frame.header.max(0);
+            // the desktop wants a frame around `want`: the content it gets (every wrong one is told, at the end)
+            let mut wants = |step: &str, want: (i32, i32), states: &[u32], content: (i32, i32)| {
+                let frame = (want.0, want.1 + header);
+                // (maximised; tiled at the top and the bottom)
+                let whole = (
+                    states.contains(&1),
+                    states.iter().any(|s| [1, 7].contains(s)),
+                );
+                let asked = constrained(&bed, w, frame, whole);
+                let what = format!("{what}, {step}: mutter asks for {asked:?}");
+                configure_states(&mut bed, w, asked, states);
+                painted(&mut bed, w);
+                let (got, (x, y)) = (x_size(&bed, w), x_of(content));
+                if got != (x as u16, y as u16) {
+                    wrong.push(format!("{what}: the X window is {got:?}, not {x}x{y}"));
+                }
+                assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+            };
+            let within = |(cw, ch): (i32, i32)| {
+                let high = ch.clamp(min.1 as i32, max.1 as i32);
+                (cw.clamp(min.0 as i32, max.0 as i32), high)
+            };
+            for (edge, dx, dy) in [
+                ("the right edge", 100, 0),
+                ("the bottom edge", 0, 90),
+                ("the corner", 40, 30),
+                ("the corner back", -70, -50),
+            ] {
+                let want = (size.0 + dx, size.1 + dy);
+                size = within(want);
+                wants(edge, want, &[3, 4], size);
+            }
+            assert_ne!(size, (240, 140), "{what}: the free direction followed");
+            // (a tile is as wide as the window may be, on GNOME's own Xwayland too)
+            let tile = (480, 500);
+            let content = (within(tile).0, tile.1);
+            wants("tiled left", tile, &[4, 5, 7, 8], content);
+            wants("back from the tile", size, &[4], size);
+            wants("maximised", (960, 500), &[1, 4], (960, 500));
+            wants("restored", size, &[4], size);
+            configure_states(&mut bed, w, (960, 600), &[2, 4]);
+            painted(&mut bed, w);
+            assert!(bed.state.windows[&w].fullscreen, "{what}");
+            leaves_fullscreen(&mut bed, w, (size.0, size.1 + header));
+            let (got, (x, y)) = (x_size(&bed, w), x_of(size));
+            if got != (x as u16, y as u16) {
+                wrong.push(format!(
+                    "{what}, back from fullscreen: the X window is {got:?}, not {x}x{y}"
+                ));
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
     }
 
     // --- v_frozensize: the invisible commit of a frozen window and an X size on its way

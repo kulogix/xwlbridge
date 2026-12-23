@@ -38,6 +38,9 @@
 //! gives the window back, before a commit of ours could bring others
 //! (`meta_window_unmake_fullscreen`, core/window.c:3720).
 //!
+//! A client may limit one direction only (Qt's `setFixedHeight`). The largest
+//! size of the other one is [`FREE`] then, as 0 is not "none" to mutter there.
+//!
 //! An override-redirect toplevel has its own size as both limits, by the same
 //! rule: the size each commit shows, sent with that commit. On GNOME's own
 //! Xwayland mutter never resizes such a window; ours is any toplevel to it.
@@ -50,8 +53,26 @@ use super::commithold::RESIZE_HOLD;
 use super::{MAX_SIDE, frame_x, logical_x};
 use crate::xvfb::decor;
 
-/// The smallest and largest size, (width, height), 0: no limit.
+/// The smallest and largest size, (width, height). 0: no limit, but for a
+/// largest size next to one that is limited, which is [`FREE`].
 pub(super) type Pair = ((i32, i32), (i32, i32));
+
+/// A toplevel's largest width or height where its client limits only the other
+/// one: larger than any window.
+///
+/// xdg-shell has 0 for "no maximum" in each direction, but mutter takes only 0x0
+/// as that (`meta_window_wayland_set_max_size`, wayland/meta-window-wayland.c:1863).
+/// Otherwise it adds the margins outside the window geometry to both numbers, and
+/// takes them off again to resize the window (`get_size_limits`,
+/// core/constraints.c:762). So a 0 is a largest size of 0 for a window with our
+/// resize zones or its client's shadow: every drag, tile and restore asked it for
+/// 0 x h, which resizes nothing, and could put it off the screen. (The smallest
+/// size needs no such number: 0 is 0 again without the margins.)
+///
+/// mutter multiplies it by its geometry scale (1 to 4) in an `f32`, which has a
+/// power of two exactly, and adds the margins in an `int`. That is far below
+/// `G_MAXINT`, which is "none" to it and overflows with the margins.
+pub(super) const FREE: i32 = 1 << 24;
 
 /// A client's `WM_NORMAL_HINTS` limits: X pixels of its window, inside its
 /// border.
@@ -96,7 +117,8 @@ impl Hints {
     /// the header and the border are in it, the shadow the client draws in its
     /// window is not, and it is rounded up to logical pixels. A size within
     /// the hints is so within these at every S. A limit that the shadow leaves
-    /// nothing of is 1, not 0, which is no limit.
+    /// nothing of is 1, not 0, which is no limit. Where only one direction has
+    /// a maximum, the other one's is [`FREE`] at every S.
     fn logical(self, border: u16, frame: decor::FrameGeom, scale: u32) -> Pair {
         let fx = frame_x(frame, scale);
         let ([l, r, t, b], border) = (fx.csd, 2 * i32::from(border));
@@ -106,7 +128,13 @@ impl Hints {
             let (lw, lh) = logical_x((w + dw).clamp(1, max), (h + dh).clamp(1, max), scale);
             (if w > 0 { lw } else { 0 }, if h > 0 { lh } else { 0 })
         };
-        (one(self.min), one(self.max))
+        let max = match one(self.max) {
+            (0, 0) => (0, 0),
+            (0, h) => (FREE, h),
+            (w, 0) => (w, FREE),
+            both => both,
+        };
+        (one(self.min), max)
     }
 }
 
@@ -323,6 +351,50 @@ mod tests {
         let shadow = decor::FrameGeom::client_side([26, 26, 23, 29]);
         let tiny = hints((20, 20), (0, 0)).logical(0, shadow, 2);
         assert_eq!(tiny.0, (1, 1), "a limit within the shadow is still one");
+    }
+
+    /// maxone L1: a client that limits its largest size in one direction only. mutter's sums give the limited one
+    /// back and leave the other one larger than any window, at every S, with any margins and at each of its geometry
+    /// scales. (0 for the free one came back as 0 with margins, which no window can have.)
+    #[test]
+    fn a_direction_without_a_maximum_is_free_beside_one_that_has_one() {
+        // `scale_size`, `meta_window_wayland_set_max_size` and `get_size_limits`, for one number
+        let mutter = |v: i32, margins: i32, geometry_scale: i32| {
+            let sum = i64::from((v as f32 * geometry_scale as f32) as i32) + i64::from(margins);
+            match i32::try_from(sum) {
+                Ok(v) if v > 0 && v < i32::MAX => v - margins,
+                _ => i32::MAX,
+            }
+        };
+        for scale in 1..=4u32 {
+            for frame in [
+                decor::FrameGeom::NONE,
+                decor::FrameGeom::ADWAITA,
+                decor::FrameGeom::client_side([26, 26, 23, 29]),
+            ] {
+                let what = format!("S = {scale}, {frame:?}");
+                let of = |min, max| hints(min, max).logical(0, frame, scale);
+                let (min, both) = of((0, 260), (300, 260));
+                assert_eq!(min, (0, both.1), "{what}: no smallest width is 0");
+                let (high, wide) = (of((0, 0), (0, 260)), of((0, 0), (300, 0)));
+                assert_eq!(high, ((0, 0), (FREE, both.1)), "{what}: a maximum height");
+                assert_eq!(wide, ((0, 0), (both.0, FREE)), "{what}: a maximum width");
+                assert_eq!(of((0, 0), (0, 0)), ((0, 0), (0, 0)), "{what}: none");
+                // (the smallest size is never above it)
+                let side = i32::from(MAX_SIDE);
+                let ((least, _), (most, _)) = of((side, 0), (0, 260));
+                assert!(0 < least && least <= most, "{what}: {least} to {most}");
+                for margins in [0, 24, 52, 400] {
+                    for geometry_scale in 1..=4 {
+                        let of_mutter = |v: i32| mutter(v, margins, geometry_scale);
+                        let what = format!("{what}, margins {margins}, times {geometry_scale}");
+                        assert_eq!(of_mutter(high.1.1), both.1 * geometry_scale, "{what}");
+                        let free = of_mutter(high.1.0);
+                        assert!(free > 4 * side && free < i32::MAX, "{what}: {free}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
