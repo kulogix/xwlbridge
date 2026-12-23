@@ -134,6 +134,9 @@ gsettings set org.gnome.desktop.interface color-scheme "$([ "$SCHEME" = dark ] &
 gsettings set org.gnome.desktop.interface gtk-theme 'Yaru'
 gsettings set org.gnome.desktop.interface accent-color 'orange' 2>/dev/null
 gsettings set org.gnome.desktop.interface enable-animations false
+# no hot corner: the pointer of a headless session starts in it, and its barriers held the first motions at the screen's
+# edge, so the first press meant for a window went to the top bar
+gsettings set org.gnome.desktop.interface enable-hot-corners false
 # no banner over the windows (a headless shell without GDM announces that it cannot lock the screen)
 gsettings set org.gnome.desktop.notifications show-banners false
 gsettings set org.gnome.desktop.screensaver lock-enabled false

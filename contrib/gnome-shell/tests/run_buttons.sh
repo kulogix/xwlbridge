@@ -27,8 +27,10 @@
 # press (header_buttons.py): the same X client framed by GNOME (mutter's
 # frames client, as a GNOME session draws it) and by the bridge; what each
 # press, slide and release does, and the colours the buttons are drawn with,
-# must be the same. SECTIONS="mouse" or "header" runs one part. Exit status: 0
-# when every check passed.
+# must be the same. Last, presses that come with the pointer's entry into a
+# window or right after it (entry_press.py): each must arrive, on both.
+# SECTIONS="mouse", "header" or "entry" runs one part. Exit status: 0 when
+# every check passed.
 # Run it in a container or VM with gnome-shell, the engine and python3-xlib,
 # never inside your own desktop session:
 #
@@ -41,7 +43,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_buttons.sh /path/to/xwlbridge [xvnc|xvfb|xwayland]}; ENGINE=${2:-xvnc}
 DISPLAY_NUM=${DISPLAY_NUM:-20}
-SECTIONS=${SECTIONS:-mouse header}
+SECTIONS=${SECTIONS:-mouse header entry}
 case $ENGINE in xvnc) ENGBIN=Xvnc ;; xvfb) ENGBIN=Xvfb ;; xwayland) ENGBIN=Xwayland ;; *) echo "run_buttons.sh: unknown engine $ENGINE" >&2; exit 2 ;; esac
 for t in $ENGBIN python3 gnome-shell; do
   command -v $t >/dev/null || { echo "run_buttons.sh: $t is not installed here" >&2; exit 2; }
@@ -74,6 +76,15 @@ const row = w => { const r = w.get_frame_rect(); const b = w.get_buffer_rect();
         bx: b.x, by: b.y, bw: b.width, bh: b.height, max: w.is_maximized(), min: w.minimized}); };
 export default class Probe extends Extension {
     enable() {
+        // (a window is on the screen for the first time: entry_press.py)
+        this._new = [];
+        this._map = global.window_manager.connect('map', (_wm, actor) => this._new.push(actor.meta_window));
+        this._paint = global.stage.connect('after-paint', () => {
+            if (!this._new.length) return;
+            const f = Gio.File.new_for_path('@OUT@/maps.jsonl').append_to(Gio.FileCreateFlags.NONE, null);
+            for (const w of this._new.splice(0)) f.write_all(row(w) + '\n', null);
+            f.close(null);
+        });
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 40, () => {
             try { this._tick(); } catch (e) { if (!String(e).includes('No such file')) log('headerprobe: ' + e); }
             return GLib.SOURCE_CONTINUE;
@@ -107,7 +118,8 @@ export default class Probe extends Extension {
             });
         }
     }
-    disable() { GLib.source_remove(this._id); }
+    disable() { GLib.source_remove(this._id); global.window_manager.disconnect(this._map);
+        global.stage.disconnect(this._paint); }
 }
 J
 DBUS_SYSTEM_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address | head -1); export DBUS_SYSTEM_BUS_ADDRESS
@@ -244,6 +256,17 @@ if [[ " $SECTIONS " == *" header "* ]]; then
       python3 "$HERE/header_buttons.py" run "R B" 2>"$OUT/header.err" | tee "$OUT/header.txt"
     read -r p f <<<"$(sed -n 's/^header_buttons.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$OUT/header.txt")"
     [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL the title bar's buttons: header_buttons.py did not finish"; tail -20 "$OUT/header.err"; }
+    PASS=$((PASS + p)); FAIL=$((FAIL + f))
+  fi
+fi
+if [[ " $SECTIONS " == *" entry "* ]]; then
+  if [ -z "$RX" ]; then
+    check "a press with the pointer's entry: R is there to compare with" no yes
+  else
+    OUT="$OUT" RDISPLAY="$RX" RXAUTH="$RXAUTH" BDISPLAY=":$DISPLAY_NUM" PYTHONDONTWRITEBYTECODE=1 \
+      python3 "$HERE/entry_press.py" run "R B" 2>"$OUT/entry.err" | tee "$OUT/entry.txt"
+    read -r p f <<<"$(sed -n 's/^entry_press.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$OUT/entry.txt")"
+    [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL a press with the pointer's entry: entry_press.py did not finish"; tail -20 "$OUT/entry.err"; }
     PASS=$((PASS + p)); FAIL=$((FAIL + f))
   fi
 fi

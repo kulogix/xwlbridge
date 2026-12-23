@@ -403,8 +403,10 @@ The others:
 - `run_buttons.sh BRIDGE [xvnc|xvfb|xwayland]`: mouse buttons above 7, for core and XInput2 clients, against GNOME's
   own Xwayland, with the known differences of each engine (see [no-split.md](./no-split.md#limits-of--showwindows)).
   Then the title bar's Minimise, Maximise and Close (`header_buttons.py`): what each press, slide and release does, and
-  the colours the buttons are drawn with, must be as on the title bar GNOME draws. `SECTIONS=mouse` or `header` runs one
-  part.
+  the colours the buttons are drawn with, must be as on the title bar GNOME draws. Then presses that come together with
+  the pointer's entry into a window, or up to 20 ms after it (`entry_press.py`): from the desktop, from another X
+  window, into a window that has just appeared. Each must arrive once, at its pixel, as on GNOME's own Xwayland; `N=200`
+  presses more often than the default 20. `SECTIONS=mouse`, `header` or `entry` runs one part.
 - `run_clipboard.sh BRIDGE`: CLIPBOARD and PRIMARY relayed with the desktop's Xwayland, on Xvfb: values of 0 bytes to
   80 MiB both ways, a reader that stops early, an owner that goes away during a transfer, and the time of a copy. It
   needs wl-clipboard, xclip, python3-xlib and python3-gi.

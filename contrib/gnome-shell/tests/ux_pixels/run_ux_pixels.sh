@@ -11,7 +11,10 @@
 #
 # UXAN=<uxan binary> (default: built here with cargo, std only, into OUT/uxan-target); SCALES="1 2";
 # SCHEMES="light dark"; UX_W/UX_H the content size (360 x 240 logical px). Disk: stops before a cell when the
-# filesystem of OUT has less than 20 GB free or OUT holds more than 2 GB. About 35 s per cell.
+# filesystem of OUT has less than 20 GB free or OUT holds more than 2 GB. About 35 s per cell. Keep OUT off a busy
+# disk: the probe in the shell writes there ten times a second, and with the disk's journal behind, gnome-shell stood
+# still for up to 8 s and all clicks of a cell came too late, those on GNOME's Xwayland too. A tmpfs with a cap over
+# 20 GB (--tmpfs /tmp:exec,size=24g, OUT=/tmp/ux) holds a few MB of it per cell.
 # Exit status: 0 when every cell ran and passed every check. SPDX-License-Identifier: MIT
 set -u
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
