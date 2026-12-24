@@ -191,7 +191,10 @@ back, or to 125 %, which is S = 2 as well):
   it leaves fullscreen GNOME gives it back the logical size it had before, so
   its X window is then twice as large as before in each direction after 1 -> 2,
   and half as large after 2 -> 1, unless the client's size limits forbid it.
-  Leaving fullscreen and entering it again gives it the monitor's size.
+  Leaving fullscreen and entering it again gives it the monitor's size. A
+  maximised or tiled window can get a wrong size in the same way: 960x568 X
+  pixels in place of 1920x1136 for a maximised one on that monitor after
+  1 -> 2, and 3840x2336 in place of 1920x1168 after 2 -> 1.
 - **Positions follow at the new S.** The desktop keeps each window's place in
   its monitor, and the X window goes there in the new X space. The window
   extension sends `MonitorsChanged` before the reports of the windows the
