@@ -217,7 +217,7 @@ def run(path, kinds):
     if not wait(lambda: any(e['ev'] == 'ready' for e in events()), 30):
         print('leave_crossing.py: the client did not start', flush=True)
         return 1
-    wait(lambda: os.path.exists(f'{path}/gtk.jsonl'), 10)
+    wait(lambda: os.path.exists(f'{path}/gtk.jsonl') and '"mapped"' in open(f'{path}/gtk.jsonl').read(), 20)
     time.sleep(1)
     geo = {e['w']: e for e in events() if e['ev'] == 'geometry'}
     for e in geo.values():
