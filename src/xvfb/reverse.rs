@@ -47,6 +47,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use wayland_client::protocol::{
@@ -226,6 +227,12 @@ static CONNECTION_BASE: AtomicU32 = AtomicU32::new(0);
 
 /// Whether the reverse thread was started (it lives for the process).
 static SPAWNED: AtomicBool = AtomicBool::new(false);
+
+/// Whether the desktop holds a button down in a window of a desktop driver's
+/// own (`State::seems_driver`). The reverse thread says so before the press
+/// goes to the X server, and takes it back as the last button comes up; the
+/// agent asks (`Agent::driver_let_go`).
+pub(super) static DRIVER_PRESSED: LazyLock<Arc<AtomicBool>> = LazyLock::new(Arc::default);
 
 /// Whether `xid_base` is the reverse thread's X connection.
 pub fn is_reverse_client(xid_base: u32) -> bool {
@@ -2135,14 +2142,12 @@ fn send_activate(
 /// keyboard's state events before this reached the X server got the master
 /// for that (GTK 4, whose first window is override-redirect, always does),
 /// and is sent the events (`latekbd`).
-fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<u32, AnyError> {
-    // from the window's creation on: a client that draws before it maps (its
-    // backing store, its first frame) is seen, not missed by a Damage made
-    // at show
-    let dmg = watch_damage(x, w)?;
+///
+/// Not to a desktop driver ([`State::adopt_new`]).
+fn adopt_at_create(x: &RustConnection, w: Window, pointer: u16) -> Result<(), AnyError> {
     drop(x.xinput_xi_set_client_pointer(w, pointer)?);
     x.flush()?;
-    Ok(dmg)
+    Ok(())
 }
 
 /// Creates `w`'s DAMAGE object now, before it is shown: its id.
@@ -2164,7 +2169,8 @@ pub use early::withdraw_early_entries;
 /// do nothing. `report_group` is told the layout the desktop has active
 /// whenever the thread hears it change (`Server::desktop_group`).
 /// `xwayland`: the engine is Xwayland, which stamps its events with
-/// CLOCK_MONOTONIC ([`event_clock`]).
+/// CLOCK_MONOTONIC ([`event_clock`]). `rules`: which programs keep the core
+/// pointer and keyboard ([`State::drives_desktop`]).
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_once(
     display: u32,
@@ -2176,6 +2182,7 @@ pub fn spawn_once(
     hidpi: bool,
     desktop_files: bool,
     xwayland: bool,
+    rules: crate::bridge::injectors::Rules,
     report_group: Box<dyn Fn(u32) + Send>,
 ) {
     if SPAWNED.swap(true, Ordering::SeqCst) {
@@ -2194,6 +2201,7 @@ pub fn spawn_once(
                 hidpi,
                 desktop_files,
                 xwayland,
+                rules,
                 report_group,
             ) {
                 crate::warning!("-showwindows: stopped: {e}");
@@ -4251,6 +4259,16 @@ struct State {
     /// DAMAGE objects made at a top-level's CreateNotify, before it is
     /// shown: no early damage is missed (`adopt_at_create`).
     adopted_damage: HashMap<Window, AdoptedDamage>,
+    /// Whose XTest is the desktop's (`-xtestdrivers`).
+    rules: crate::bridge::injectors::Rules,
+    /// The top-levels whose client was looked up, and whether it is a desktop
+    /// driver ([`drives_desktop`](Self::drives_desktop)), for as long as they
+    /// are the root's.
+    drivers: HashMap<Window, bool>,
+    /// The clients' programs, as the RECORD thread has seen them.
+    programs: std::sync::Arc<super::attrib::Programs>,
+    /// [`DRIVER_PRESSED`] (the tests' own).
+    driver_pressed: Arc<AtomicBool>,
     /// The clients whose XKB state events come from the core keyboard
     /// (`latekbd`).
     late_keyboards: latekbd::LateKeyboards,
@@ -5022,6 +5040,11 @@ fn new_state(
         generated_writes: 0,
         desktop_icons: HashMap::new(),
         adopted_damage: HashMap::new(),
+        drivers: HashMap::new(),
+        // (the command line's, and the RECORD thread's, in `run`)
+        rules: Default::default(),
+        programs: Default::default(),
+        driver_pressed: Default::default(),
         late_keyboards: Default::default(),
         paint_stats: PaintStats::default(),
         paint_stats_on: std::env::var_os("XWLBRIDGE_PAINT_STATS").is_some_and(|v| !v.is_empty()),
@@ -5205,6 +5228,7 @@ fn run(
     hidpi: bool,
     desktop_files: bool,
     xwayland: bool,
+    rules: crate::bridge::injectors::Rules,
     report_group: Box<dyn Fn(u32) + Send>,
 ) -> Result<(), AnyError> {
     let (x, screen) = super::connect(display, auth)?;
@@ -5235,6 +5259,11 @@ fn run(
         report_group,
         auth.cookie,
     )?;
+    state.rules = rules;
+    state.programs = super::attrib::Programs::shared();
+    state.driver_pressed = DRIVER_PRESSED.clone();
+    // (or the first client's lookup would ask for it: `drives_desktop`)
+    let _ = (state.x).extension_information(x11rb::protocol::res::X11_EXTENSION_NAME);
     let root = state.root;
     // -engine xwayland: the wlhost seat's devices go on the reverse master,
     // now and after every hierarchy change (seatwiring.rs); until they are,
@@ -6781,10 +6810,93 @@ impl State {
         Ok(shown_origin((p.dst_x, p.dst_y), g.border_width))
     }
 
+    /// Whether the client of `w`, a top-level window, is a desktop driver by
+    /// name (`-xtestdrivers`). The bridge does not give such a program the
+    /// reverse master, whatever windows it has: not for a hidden one (a VNC
+    /// server's clipboard window), nor for one that it shows (its question
+    /// about a connection). XTest goes to the master pointer and keyboard of
+    /// the client that sends it, and with the reverse ones its viewer would
+    /// drive the shown X windows and nothing else of the desktop. Its own
+    /// windows work with the core ones: the X server delivers every master's
+    /// input.
+    ///
+    /// The X server is asked which process the client is, at its first
+    /// top-level (one round trip): it alone knows for sure, as it gives the
+    /// resource base of a client that has gone to the next one. A client that
+    /// has a top-level already is still the one it was: this connection is told
+    /// of a window's end before the next client with that base can make one.
+    fn drives_desktop(&mut self, w: Window) -> bool {
+        let client = self.client_of(w);
+        let drives = self.known_driver(client).unwrap_or_else(|| {
+            let names = super::attrib::client_pid(&self.x, client)
+                .map_or_else(Vec::new, |pid| self.programs.names(client, pid));
+            let drives = self.rules.drives_desktop(&names);
+            if drives {
+                crate::vlog!(
+                    "-showwindows: X client {client:#x} ({}) drives the desktop: it keeps the core pointer and \
+                     keyboard, whatever windows it has",
+                    names[0]
+                );
+            }
+            drives
+        });
+        self.drivers.insert(w, drives);
+        drives
+    }
+
+    /// The answer of [`drives_desktop`](Self::drives_desktop) for a client
+    /// that has a top-level it was given for.
+    fn known_driver(&self, client: u32) -> Option<bool> {
+        self.drivers
+            .iter()
+            .find(|(w, _)| self.client_of(**w) == client)
+            .map(|(_, drives)| *drives)
+    }
+
+    /// The answer of [`drives_desktop`](Self::drives_desktop) without a
+    /// question to the X server: the one given for a top-level that `client`
+    /// has, else what the RECORD thread saw as it connected.
+    fn seems_driver(&self, client: u32) -> Option<bool> {
+        self.known_driver(client).or_else(|| {
+            let names = self.programs.seen(client)?;
+            Some(self.rules.drives_desktop(&names))
+        })
+    }
+
+    /// Gives the client of the new top-level `w` the reverse master
+    /// ([`adopt_at_create`]), but not a desktop driver
+    /// ([`drives_desktop`](Self::drives_desktop)).
+    ///
+    /// No app waits for the X server's answer: what the RECORD thread saw as
+    /// the client connected says at once that it is one. That is wrong in one
+    /// case: a process that is no driver closes its connection and goes on, a
+    /// driver gets its slot, and makes a window before the RECORD thread has
+    /// read either. The X server's answer puts that right one round trip
+    /// later, long before a viewer can be connected to a server that has only
+    /// just begun.
+    fn adopt_new(&mut self, w: Window) {
+        let client = self.client_of(w);
+        let app = self.seems_driver(client) == Some(false);
+        let give = |s: &Self, pointer| {
+            if let Err(e) = adopt_at_create(&s.x, w, pointer) {
+                crate::vlog!("-showwindows: can't give {w:#x}'s client pointer {pointer}: {e}");
+            }
+        };
+        if app {
+            give(self, self.devs.pointer);
+        }
+        match (app, self.drives_desktop(w)) {
+            (false, false) => give(self, self.devs.pointer),
+            (true, true) => give(self, coreroute::CORE_POINTER),
+            _ => {}
+        }
+    }
+
     /// Gives `w`'s client the reverse master as its ClientPointer, so its
-    /// pointer grabs, warps and queries follow the desktop's input on it.
-    fn adopt_client(&self, w: Window) {
-        if self.bridge_window(w) {
+    /// pointer grabs, warps and queries follow the desktop's input on it. (Not
+    /// a desktop driver: [`drives_desktop`](Self::drives_desktop).)
+    fn adopt_client(&mut self, w: Window) {
+        if self.bridge_window(w) || self.drives_desktop(w) {
             return;
         }
         let set = self.x.xinput_xi_set_client_pointer(w, self.devs.pointer);
@@ -8950,16 +9062,17 @@ impl State {
             }
             // A new top-level window: give its client the reverse master now,
             // before the window is mapped (see `adopt_at_create`), and watch
-            // it with DAMAGE from now so no early draw is missed. An
-            // override-redirect window gets the DAMAGE (its popup is made
-            // later), not the reverse master.
+            // it with DAMAGE from now: a client that draws before it maps (its
+            // backing store, its first frame) is seen, not missed by a Damage
+            // made at show. An override-redirect window gets the DAMAGE (its
+            // popup is made later), not the reverse master, and so does a
+            // desktop driver's.
             Event::CreateNotify(e) if e.parent == self.root => {
                 self.late_keyboard_window(e.window, seq);
-                let watched = if e.override_redirect {
-                    watch_damage(&self.x, e.window)
-                } else {
-                    adopt_at_create(&self.x, e.window, self.devs.pointer)
-                };
+                let watched = watch_damage(&self.x, e.window);
+                if !e.override_redirect {
+                    self.adopt_new(e.window);
+                }
                 match watched {
                     Ok(object) => {
                         self.adopted_damage.insert(
@@ -9020,6 +9133,7 @@ impl State {
             // a confine window we watch ourselves (not a child of the root)
             Event::UnmapNotify(e) => self.confine_window_gone(e.window),
             Event::DestroyNotify(e) => {
+                self.drivers.remove(&e.window);
                 self.dismissed.retain(|d| *d != e.window);
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
                     super::destroy_damage(&self.x, a.object);
@@ -9031,6 +9145,7 @@ impl State {
                 self.late_keyboard_window_gone(e.window, seq);
             }
             Event::ReparentNotify(e) if e.parent != self.root => {
+                self.drivers.remove(&e.window);
                 if let Some(a) = self.adopted_damage.remove(&e.window) {
                     super::destroy_damage(&self.x, a.object);
                 }
@@ -12303,10 +12418,12 @@ impl State {
         // window's sync), as the crossing does on a server with one pointer
         self.crossing_settle();
         let was_held = !self.buttons_down.is_empty();
+        // the window whose client the press goes to
+        let mut client_window = self.pointer_on;
         if pressed {
             self.buttons_down.push(b);
             if self.screen_mode() {
-                self.click_to_focus();
+                client_window = self.click_to_focus();
             }
             self.input_on(self.pointer_on);
         } else {
@@ -12317,6 +12434,7 @@ impl State {
         }
         self.dnd_sync_modifiers();
         if was_held == self.buttons_down.is_empty() {
+            self.tell_driver_pressed(client_window.filter(|_| pressed));
             // the window the press went on, also when the release comes
             // over another one
             let w = if was_held {
@@ -12402,6 +12520,13 @@ impl State {
         // the click leaves at once: its focus change (and the raise with it)
         // must not wait for the loop's repaints
         let _ = self.x.flush();
+    }
+
+    /// The first button goes down in window `w`, or (None) the last came up:
+    /// [`DRIVER_PRESSED`].
+    fn tell_driver_pressed(&self, w: Option<Window>) {
+        let own = w.is_some_and(|w| self.seems_driver(self.client_of(w)) == Some(true));
+        self.driver_pressed.store(own, Ordering::SeqCst);
     }
 
     fn drop_drag_pointer(&mut self) {
@@ -12637,6 +12762,7 @@ impl State {
         self.end_move();
         self.drop_drag_pointer();
         if was_held {
+            self.tell_driver_pressed(None);
             let w = self.held_on.take();
             self.sync_held(w, false);
         }
@@ -16782,13 +16908,10 @@ impl State {
 
     /// `-showscreen`: a click gives the keyboard to (and raises) the
     /// managed window under the pointer, as a click-to-focus window manager.
-    fn click_to_focus(&mut self) {
-        let Some((px, py)) = self.last_pos.or_else(|| self.query_pointer()) else {
-            return;
-        };
-        let Some(c) = self.canvas.as_mut() else {
-            return;
-        };
+    /// Returns the window under the pointer, managed or not.
+    fn click_to_focus(&mut self) -> Option<Window> {
+        let (px, py) = self.last_pos.or_else(|| self.query_pointer())?;
+        let c = self.canvas.as_mut()?;
         let hit = c.order.iter().rev().copied().find(|w| {
             c.members.get(w).is_some_and(|m| {
                 px >= m.x
@@ -16797,12 +16920,10 @@ impl State {
                     && i32::from(py) < i32::from(m.y) + i32::from(m.height)
             })
         });
-        let Some(w) = hit else {
-            return;
-        };
+        let w = hit?;
         let m = &c.members[&w];
         if m.override_redirect || m.no_input {
-            return; // a menu, or a window that never takes the keyboard
+            return hit; // a menu, or a window that never takes the keyboard
         }
         c.focus = Some(w);
         // the click through the seat goes after the raise and the focus
@@ -16811,6 +16932,7 @@ impl State {
             .x
             .configure_window(w, &ConfigureWindowAux::new().stack_mode(StackMode::ABOVE));
         self.focus_x(w);
+        hit
     }
 }
 

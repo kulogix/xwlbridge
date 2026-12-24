@@ -3,9 +3,9 @@
 //! A client's GrabKeyboard takes the master keyboard paired with its ClientPointer (`PickKeyboard`,
 //! dix/events.c). The bridge gives a client the reverse master when it creates a top-level window that is not
 //! override-redirect (`adopt_at_create`), or asks for its keyboard's state as a toolkit does (`latekbd`); a client that
-//! grabs before that, or does neither (dmenu, rofi, a launcher with only an override-redirect window), grabs the core
-//! keyboard (3). The desktop's keys are XTest on the reverse keyboard, so such a grab used to get none of them, and
-//! they typed into the X window that had the reverse keyboard. On GNOME's own Xwayland there is one seat keyboard: the
+//! grabs before that, or does neither (dmenu, rofi, a launcher with only an override-redirect window), or is a desktop
+//! driver (`State::drives_desktop`), grabs the core keyboard (3). The desktop's keys are XTest on the reverse keyboard,
+//! so such a grab used to get none of them, and they typed into the X window that had the reverse keyboard. On GNOME's own Xwayland there is one seat keyboard: the
 //! grab gets the keys exactly while an Xwayland surface has the desktop's keyboard focus (mutter's keyboard-grab
 //! protocol only adds a focus lock for allow-listed clients, which this does not do), which here is exactly while
 //! `wl_keyboard` is on one of the bridge's surfaces, the only time this thread has keys at all. So while another client
@@ -70,7 +70,7 @@ use crate::bridge::input::{KEY_PRESS, KEY_RELEASE};
 use crate::xvfb::AnyError;
 
 /// Xorg's virtual core pointer and keyboard.
-const CORE_POINTER: u16 = 2;
+pub(super) const CORE_POINTER: u16 = 2;
 pub(super) const CORE_KEYBOARD: u16 = 3;
 
 /// Focus event modes (core and XI2 have the same values for these).

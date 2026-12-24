@@ -1181,6 +1181,18 @@ impl Input {
             .is_some_and(|h| h.keys[usize::from(x_keycode / 64)] & (1 << (x_keycode % 64)) != 0)
     }
 
+    /// Whether `client` holds X button `button` down.
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+    pub fn holds_button(&self, client: u32, button: u8) -> bool {
+        let Some(i) = BUTTON_CODES.iter().position(|&(x, _)| x == button) else {
+            return false;
+        };
+        lock(&self.state)
+            .clients
+            .get(&client)
+            .is_some_and(|h| h.buttons & (1 << i) != 0)
+    }
+
     /// Records `client`'s key press or release, returning whether the
     /// compositor should see it: a repeated press, or a release of a key this
     /// client doesn't hold (and no departed client left held, under

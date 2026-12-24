@@ -34053,4 +34053,383 @@ pub(super) mod tests {
         }
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
+
+    /// The rules under which this process, and so every client of a bed, is a desktop driver by name
+    /// (`-xtestdrivers`).
+    fn drivers_all() -> crate::bridge::injectors::Rules {
+        let names = crate::bridge::injectors::process_names(std::process::id());
+        crate::bridge::injectors::Rules::new(None, Some(&names[0]))
+    }
+
+    /// A top-level of `c`'s, not mapped.
+    fn hidden_toplevel(bed: &Bed, c: &RustConnection, or: bool) -> Window {
+        let w = c.generate_id().unwrap();
+        let aux = CreateWindowAux::new().override_redirect(u32::from(or));
+        let io = WindowClass::INPUT_OUTPUT;
+        c.create_window(0, w, bed.root, 20, 20, 200, 100, 0, io, 0, &aux)
+            .unwrap()
+            .check()
+            .unwrap();
+        w
+    }
+
+    /// The core pointer.
+    const CORE: u16 = 2;
+
+    /// The master pointer that XTest input of `c`'s goes to: the core one for a client that was given none.
+    fn pointer_of(bed: &mut Bed, c: &RustConnection) -> u16 {
+        bed.settle();
+        let p = c.xinput_xi_get_client_pointer(x11rb::NONE).unwrap();
+        let p = p.reply().unwrap();
+        if p.set { p.deviceid } else { CORE }
+    }
+
+    /// The bridge gives a client the reverse master when it creates a top-level window, before it shows it, but never
+    /// a desktop driver that is listed by name: not for a hidden window (a VNC server's clipboard), nor for one that
+    /// it shows, nor for any later one. So all its XTest input goes to the core pointer and keyboard.
+    #[test]
+    fn a_listed_driver_never_has_the_reverse_master_and_any_other_client_does() {
+        let mut bed = bed!(true, []);
+        let reverse = bed.state.devs.pointer;
+        for (rules, want) in [
+            (Default::default(), reverse),
+            (drivers_all(), CORE),
+            // (another one again: the answer is each client's own)
+            (Default::default(), reverse),
+        ] {
+            bed.state.rules = rules;
+            let c = bed.connect();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), CORE, "no window");
+            let popup = hidden_toplevel(&bed, &c, true);
+            assert_eq!(pointer_of(&mut bed, &c), CORE, "override-redirect");
+            let first = hidden_toplevel(&bed, &c, false);
+            assert_eq!(pointer_of(&mut bed, &c), want, "a hidden window");
+            c.map_window(first).unwrap().check().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), want, "shown");
+            assert!(bed.state.windows.contains_key(&first));
+            c.map_window(popup).unwrap().check().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), want, "its popup");
+            c.unmap_window(first).unwrap().check().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), want, "hidden again");
+            let next = hidden_toplevel(&bed, &c, false);
+            c.map_window(next).unwrap().check().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), want, "its next one");
+            for w in [first, popup, next] {
+                c.destroy_window(w).unwrap().check().unwrap();
+            }
+            hidden_toplevel(&bed, &c, false);
+            assert_eq!(pointer_of(&mut bed, &c), want, "one after all are gone");
+            drop(c);
+            bed.settle();
+        }
+    }
+
+    /// The X server gives the slot (the resource base) of a client that has gone to the next one, whose windows can
+    /// have the same ids: a driver after an app does not get the reverse master, and an app after a driver does. (Also
+    /// when the first one had put its window into another client's, a tray icon: nobody is told of its end then.)
+    #[test]
+    fn a_driver_and_an_app_in_the_same_slot_are_told_apart() {
+        let mut bed = bed!(true, []);
+        let reverse = bed.state.devs.pointer;
+        let host = hidden_toplevel(&bed, &bed.client, false);
+        bed.settle();
+        assert_eq!(bed.state.drivers.len(), 1);
+        let mut slot = None;
+        for (rules, want, embeds) in [
+            (Default::default(), reverse, false),
+            (drivers_all(), CORE, false),
+            (Default::default(), reverse, true),
+            (drivers_all(), CORE, true),
+            (Default::default(), reverse, false),
+        ] {
+            bed.state.rules = rules;
+            let c = bed.connect();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let w = hidden_toplevel(&bed, &c, false);
+            assert_eq!(*slot.get_or_insert(w), w, "the same slot and id");
+            assert_eq!(pointer_of(&mut bed, &c), want);
+            assert_eq!(bed.state.drivers.len(), 2, "its top-level is known");
+            if embeds {
+                c.reparent_window(w, host, 0, 0).unwrap().check().unwrap();
+                bed.settle();
+                assert_eq!(bed.state.drivers.len(), 1, "it has none now");
+            }
+            drop(c);
+            let start = Instant::now();
+            while bed.client.get_geometry(w).unwrap().reply().is_ok() {
+                assert!(start.elapsed() < Duration::from_secs(10), "it is not gone");
+            }
+            bed.settle();
+            assert_eq!(bed.state.drivers.len(), 1, "it is gone");
+        }
+    }
+
+    /// What the RECORD thread saw of a client can be of the one that had its base before, if that closed its connection
+    /// and goes on: the X server's answer counts, for a driver after an app and for an app after a driver.
+    #[test]
+    fn the_x_server_says_which_client_is_a_driver() {
+        let mut bed = bed!(true, []);
+        let mut p = crate::xvfb::attrib::tests::sleeper();
+        let reverse = bed.state.devs.pointer;
+        let sleep = crate::bridge::injectors::Rules::new(None, Some("sleep"));
+        for (rules, want) in [(drivers_all(), CORE), (sleep, reverse)] {
+            bed.state.rules = rules;
+            let c = bed.connect();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let base = c.setup().resource_id_base;
+            bed.state.programs.names(base, p.id());
+            let names = bed.state.programs.seen(base).unwrap();
+            let seen = bed.state.rules.drives_desktop(&names);
+            assert_eq!(seen, want == reverse, "it says the contrary");
+            hidden_toplevel(&bed, &c, false);
+            assert_eq!(pointer_of(&mut bed, &c), want);
+        }
+        p.kill().unwrap();
+        p.wait().unwrap();
+    }
+
+    /// No app waits for its reverse master while the bridge asks the X server what it is, if the RECORD thread has seen
+    /// it connect: the bridge's two requests at a new top-level, in the X server's order.
+    #[test]
+    fn an_apps_first_window_does_not_wait_for_the_question_who_it_is() {
+        use x11rb::protocol::record::{self, ConnectionExt as _};
+        use x11rb::protocol::{res, xinput};
+        let mut bed = bed!(true, []);
+        let (ctl, rec) = (bed.connect(), bed.connect());
+        let major = |name| ctl.extension_information(name).unwrap().unwrap();
+        let give = major(xinput::X11_EXTENSION_NAME).major_opcode;
+        let ask = major(res::X11_EXTENSION_NAME).major_opcode;
+        let range = |major, minor: std::ops::RangeInclusive<u16>| record::Range {
+            ext_requests: record::ExtRange {
+                major: record::Range8 {
+                    first: major,
+                    last: major,
+                },
+                minor: record::Range16 {
+                    first: *minor.start(),
+                    last: *minor.end(),
+                },
+            },
+            ..Default::default()
+        };
+        // (XISetClientPointer, and all of X-Resource)
+        let ranges = [range(give, 44..=44), range(ask, 0..=5)];
+        let bridge = bed.state.x.setup().resource_id_base;
+        rec.extension_information(record::X11_EXTENSION_NAME)
+            .unwrap();
+        let ctx = rec.generate_id().unwrap();
+        rec.record_create_context(ctx, 0, &[bridge], &ranges)
+            .unwrap()
+            .check()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            for r in rec.record_enable_context(ctx).unwrap() {
+                let Ok(r) = r else { return };
+                // (StartOfData; a FromClient element has one request, or more)
+                let mut data = &r.data[..];
+                if r.category == 4 {
+                    let _ = tx.send(0);
+                }
+                while r.category == 1 && data.len() >= 4 {
+                    let _ = tx.send(data[0]);
+                    let words = u16::from_ne_bytes([data[2], data[3]]);
+                    data = &data[usize::from(words) * 4..];
+                }
+            }
+        });
+        let wait = Duration::from_secs(10);
+        assert_eq!(rx.recv_timeout(wait), Ok(0), "RECORD has begun");
+        for (seen, rules, want) in [
+            (true, Default::default(), &[give, ask][..]),
+            (false, Default::default(), &[ask, give]),
+            (true, drivers_all(), &[ask]),
+            (false, drivers_all(), &[ask]),
+        ] {
+            bed.state.rules = rules;
+            let c = bed.connect();
+            if seen {
+                let base = c.setup().resource_id_base;
+                bed.state.programs.names(base, std::process::id());
+            }
+            hidden_toplevel(&bed, &c, false);
+            bed.settle();
+            let got: Vec<u8> = want
+                .iter()
+                .map_while(|_| rx.recv_timeout(wait).ok())
+                .collect();
+            assert_eq!(got, want, "seen by the RECORD thread: {seen}");
+            // its second window: nobody is asked again
+            hidden_toplevel(&bed, &c, false);
+            bed.settle();
+            if want.contains(&give) {
+                assert_eq!(rx.recv_timeout(wait), Ok(give));
+            }
+            bed.client.sync().unwrap();
+            assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+            // (the table of the RECORD thread that this bed has not)
+            bed.state.programs = Default::default();
+        }
+        ctl.record_disable_context(ctx).unwrap().check().unwrap();
+        reader.join().unwrap();
+    }
+
+    /// -showscreen gives the client of each window that it shows the reverse master, and none to a listed driver.
+    #[test]
+    fn a_listed_driver_keeps_the_core_pointer_in_the_screen_window() {
+        let mut bed = bed!(true, []);
+        let reverse = bed.state.devs.pointer;
+        bed.state
+            .show_screen(&bed.qh, 1)
+            .expect("the screen window");
+        for (rules, want) in [(Default::default(), reverse), (drivers_all(), CORE)] {
+            bed.state.rules = rules;
+            let c = bed.connect();
+            c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+            let w = hidden_toplevel(&bed, &c, false);
+            c.map_window(w).unwrap().check().unwrap();
+            assert_eq!(pointer_of(&mut bed, &c), want);
+            let canvas = bed.state.canvas.as_ref().expect("the screen window");
+            assert!(canvas.members.contains_key(&w), "it is in it");
+        }
+    }
+
+    /// A client of its own with a shown top-level at (`x`, 20), 200x100, that takes presses; under `rules`.
+    #[cfg(feature = "gnome")]
+    fn clicked_client(
+        bed: &mut Bed,
+        rules: crate::bridge::injectors::Rules,
+        x: i32,
+        or: bool,
+    ) -> (RustConnection, Window) {
+        bed.state.rules = rules;
+        let c = bed.connect();
+        let w = hidden_toplevel(bed, &c, or);
+        let press = ChangeWindowAttributesAux::new().event_mask(EventMask::BUTTON_PRESS);
+        c.change_window_attributes(w, &press).unwrap();
+        c.configure_window(w, &ConfigureWindowAux::new().x(x))
+            .unwrap();
+        c.map_window(w).unwrap().check().unwrap();
+        bed.settle();
+        (c, w)
+    }
+
+    /// Whether `c`'s XTest goes to the reverse devices now, and whether the agent is told so. (It types Shift, and
+    /// `bed.client` sees whose the key is.)
+    #[cfg(feature = "gnome")]
+    fn driver_input(bed: &mut Bed, c: &RustConnection) -> (bool, bool) {
+        use x11rb::protocol::{Event, xtest};
+        const SHIFT: u8 = 50;
+        for type_ in [super::super::KEY_PRESS, super::super::KEY_RELEASE] {
+            xtest::fake_input(c, type_, SHIFT, 0, bed.root, 0, 0, 0)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+        bed.client.sync().unwrap();
+        let mut on = Vec::new();
+        while let Some(ev) = bed.client.poll_for_event().unwrap() {
+            if let Event::XinputRawKeyRelease(e) = ev {
+                on.push(e.deviceid);
+            }
+        }
+        let core = super::super::coreroute::CORE_KEYBOARD;
+        assert!(on == [core] || on == [bed.state.devs.keyboard], "{on:?}");
+        let told = bed
+            .state
+            .driver_pressed
+            .load(super::super::Ordering::SeqCst);
+        (on != [core], told)
+    }
+
+    /// `bed.client` hears of every key that goes up, with its master keyboard.
+    #[cfg(feature = "gnome")]
+    fn hear_keys(bed: &Bed) {
+        use x11rb::protocol::xinput;
+        let c = &bed.client;
+        c.xinput_xi_query_version(2, 2).unwrap().reply().unwrap();
+        let mask = xinput::EventMask {
+            deviceid: xinput::Device::ALL_MASTER.into(),
+            mask: vec![xinput::XIEventMask::RAW_KEY_RELEASE],
+        };
+        c.xinput_xi_select_events(bed.root, &[mask])
+            .unwrap()
+            .check()
+            .unwrap();
+    }
+
+    /// A desktop driver's XTest goes to the reverse devices, and not to the core ones, exactly while the desktop holds a
+    /// button down in a window of the driver's own (the X server's implicit grab). The agent is told of just that time
+    /// (`DRIVER_PRESSED`), so that it takes no other release for the driver's: not while the button is down in an app,
+    /// wherever the pointer goes with it, nor once it is up.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_agent_is_told_while_a_drivers_own_window_has_the_button() {
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["move-resize", "initial-position"]);
+        bed.state.announce_wm().unwrap();
+        hear_keys(&bed);
+        let (app_client, app) = clicked_client(&mut bed, Default::default(), 20, false);
+        let (driver, own) = clicked_client(&mut bed, drivers_all(), 300, false);
+        // (no top-level, so nobody has asked the X server who it is: the RECORD thread knows)
+        let (menu_client, menu) = clicked_client(&mut bed, drivers_all(), 600, true);
+        let base = menu_client.setup().resource_id_base;
+        bed.state.programs.names(base, std::process::id());
+        assert_eq!(driver_input(&mut bed, &driver), (false, false));
+        for (w, c, want) in [
+            (app, &driver, false),
+            (own, &driver, true),
+            (app, &driver, false),
+            (menu, &menu_client, true),
+        ] {
+            assert!(bed.state.windows.contains_key(&w), "{w:#x} is shown");
+            for ends_by in ["a release", "leaving"] {
+                let what = format!("{w:#x}, {ends_by}");
+                wl_enter(&mut bed, w, 1, (50.0, 50.0));
+                wl_motion(&mut bed, 1, (50.0, 50.0));
+                assert_eq!(driver_input(&mut bed, c), (false, false), "over {what}");
+                wl_button(&mut bed, 2, 2, true);
+                assert_eq!(driver_input(&mut bed, c), (want, want), "down in {what}");
+                wl_motion(&mut bed, 3, (150.0, 60.0));
+                assert_eq!(driver_input(&mut bed, c), (want, want), "a drag in {what}");
+                if ends_by == "a release" {
+                    wl_button(&mut bed, 4, 4, false);
+                    assert_eq!(driver_input(&mut bed, c), (false, false), "up in {what}");
+                }
+                wl_leave(&mut bed, w, 5);
+                (bed.mutter).send_event(wl_pointer_id(&bed), 5, &[]); // (frame)
+                bed.settle();
+                assert_eq!(driver_input(&mut bed, c), (false, false), "after {what}");
+            }
+        }
+        drop(app_client);
+    }
+
+    /// The same in -showscreen, where the pointer is always on the one window of the bridge's: what counts is whose
+    /// X window is under it.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_agent_is_told_whose_window_has_the_button_in_the_screen_window() {
+        let mut bed = bed!(true, []);
+        hear_keys(&bed);
+        (bed.state.show_screen(&bed.qh, 1)).expect("the screen window");
+        let (_app, _) = clicked_client(&mut bed, Default::default(), 20, false);
+        let (driver, _) = clicked_client(&mut bed, drivers_all(), 300, false);
+        let screen = bed.root;
+        wl_enter(&mut bed, screen, 1, (5.0, 5.0));
+        for (x, want) in [
+            (100.0, false),
+            (400.0, true),
+            (100.0, false),
+            (700.0, false),
+        ] {
+            wl_motion(&mut bed, 1, (x, 60.0));
+            wl_button(&mut bed, 2, 2, true);
+            assert_eq!(driver_input(&mut bed, &driver), (want, want), "at {x}");
+            wl_button(&mut bed, 3, 3, false);
+            assert_eq!(driver_input(&mut bed, &driver), (false, false), "up");
+        }
+    }
 }

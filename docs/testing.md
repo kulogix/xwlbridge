@@ -369,6 +369,14 @@ The others:
   where the cairo/pango painter cannot be loaded (`XWLBRIDGE_TEST_NO_DECOR=1` forces that path where it can).
   The shell runs under gdb where gdb is installed (`GDB=0` turns it off): a crash of the shell leaves a backtrace in
   its log instead of a core dump on the host.
+- `run_desktop_drivers.sh BRIDGE [xvnc|xvfb|xwayland] [CASE...]`: programs on the list of desktop drivers
+  (`-xtestdrivers`) under `-showwindows`. A viewer of x11vnc and of TigerVNC's x0vncserver, a person at another X display
+  through x2x, and a test program named on the command line each click and type into a native GTK 4 window, the same as
+  an X app and xterm, and drag, turn the wheel and press Ctrl+A in the first two: at once, 15 s later (x11vnc has made
+  its hidden window by then) and after they came back. In between the desktop's own pointer and keyboard are used there
+  too. Then the test program goes to the background before it makes its window, types 200 capitals and drags right
+  after a click with 0.1 to 1 ms from one event to the next (drags to 5 ms), and shows a window of its own. What is not
+  installed is said and left out. It needs PipeWire, WirePlumber, python3-gi with GTK 4, python3-xlib and xwininfo.
 - `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see
   [architecture](./architecture.md#-showwindows--reverseinput--a11ybus)). An X client with a shown window makes
   every request the bridge reads through RECORD for the window manager: keyboard, pointer, button and key grabs and

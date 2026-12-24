@@ -67,7 +67,7 @@ With the gnome backend the remote-desktop session runs on demand. It starts whil
 Only XTest meant for the desktop is forwarded.
 
 - `-xtesthelpers names`: programs whose XTest only drives windows on the bridge display. Default `xembedsniproxy,xpra`.
-- `-xtestdrivers names`: programs whose XTest always reaches the desktop. Default: the VNC servers, the KVM clients, and TeamViewer's capture process. Stock engines.
+- `-xtestdrivers names`: programs whose XTest always reaches the desktop. Default: the VNC servers, the KVM clients, and TeamViewer's capture process ([names](troubleshooting.md)). Under `-showwindows` such a program keeps the core pointer and keyboard, whatever windows it has: XTest input goes to the master devices of the client that sends it, and the bridge gives every other client that creates a top-level window the reverse master. The `-showwindows` thread asks the X server for the client's pid (X-Resource) at its first top-level. The program's names are read from `/proc` as the client connects and kept until it is gone, because a server that goes to the background leaves the pid of a process that has ended. While the desktop's button is down in a window of the program's own, the X server sends the program's XTest to the reverse devices, where that window has the grab, so what it lets go then comes up on the core devices through the agent (`driver_let_go`). At no other time: a release on the reverse devices is then the desktop's own. Stock engines.
 - `-xtestgrace ms`: keys a one-shot client leaves held stay down this long for another client to release. Default 1000.
 - `-xtestpersist`: keep held keys like Xorg.
 

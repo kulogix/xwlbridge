@@ -379,6 +379,8 @@ struct Classifier {
     rules: Rules,
     agent_base: u32,
     known: HashMap<u32, Arc<Who>>,
+    /// Shared with the -showwindows thread.
+    programs: Arc<attrib::Programs>,
 }
 
 impl Classifier {
@@ -403,6 +405,7 @@ impl Classifier {
             rules: a.rules,
             agent_base: a.agent_base,
             known: HashMap::new(),
+            programs: attrib::Programs::shared(),
         }
     }
 
@@ -472,9 +475,7 @@ impl Classifier {
                 pid: None,
             }
         } else {
-            let names = pid
-                .map(crate::bridge::injectors::process_names)
-                .unwrap_or_default();
+            let names = pid.map_or_else(Vec::new, |pid| self.programs.names(base, pid));
             let class = self.rules.classify(&names);
             let name = match (names.first(), pid) {
                 (Some(n), Some(p)) => format!("{n}, pid {p}"),
@@ -730,7 +731,10 @@ pub fn run(
                 if active.remove(&r.xid_base) && r.xid_base != reads.agent_base {
                     reads.framebuffer.note_oneshot();
                 }
-                classifier.known.remove(&r.xid_base);
+                let who = classifier.known.remove(&r.xid_base);
+                if let Some(pid) = who.and_then(|who| who.pid) {
+                    classifier.programs.gone(r.xid_base, pid);
+                }
                 facts.own_client(r.xid_base, false);
                 // its grab went with it (see `grab_gone`)
                 grab_gone(&mut confines(), r.xid_base);
@@ -1825,6 +1829,7 @@ mod tests {
             rules: Rules::default(),
             agent_base,
             known: HashMap::new(),
+            programs: Default::default(),
         }
     }
 

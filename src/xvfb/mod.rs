@@ -1651,6 +1651,22 @@ fn raw_sig(
     }
 }
 
+/// Whether the release `sig` that the reverse master had can be a desktop
+/// driver's, of a key or button that is down on the core devices
+/// (`Agent::driver_let_go`). `in_its_window`: the desktop's button is down in
+/// a window of such a program's own.
+fn may_be_a_drivers(
+    input: &crate::bridge::input::Input,
+    in_its_window: bool,
+    sig: &attrib::Sig,
+) -> bool {
+    in_its_window
+        && match sig.type_ {
+            KEY_RELEASE => input.holds(AGENT_CLIENT, sig.detail),
+            _ => input.holds_button(AGENT_CLIENT, sig.detail),
+        }
+}
+
 /// Valuators 0 and 1 of an XI2 raw event, each if present.
 fn first_two_valuators(mask: &[u32], values: &[xinput::Fp3232]) -> (Option<i32>, Option<i32>) {
     let (mut x, mut y) = (None, None);
@@ -1754,6 +1770,7 @@ fn supervise(server: Arc<Server>, display: u32, auth: Auth) {
                     server.config.desktopfiles,
                     // the engine's event clock: Xwayland forces CLOCK_MONOTONIC
                     server.config.engine == EngineType::Xwayland,
+                    server.config.xtest_rules(),
                     Box::new(move |g| groups.desktop_group.report(g)),
                 );
             }
@@ -2935,6 +2952,15 @@ impl Agent {
                         self.reverse_ignored
                     );
                 }
+                match ev {
+                    Event::XinputRawKeyRelease(e) => {
+                        self.driver_let_go(raw_sig(KEY_RELEASE, e.detail, e.time, &[], &[], &[]))
+                    }
+                    Event::XinputRawButtonRelease(e) => {
+                        self.driver_let_go(raw_sig(BUTTON_RELEASE, e.detail, e.time, &[], &[], &[]))
+                    }
+                    _ => {}
+                }
                 return;
             }
         }
@@ -3265,6 +3291,35 @@ impl Agent {
             );
         }
         false
+    }
+
+    /// The reverse master had the release `sig` of a key or button. If a
+    /// desktop driver sent it, for one that is down on the core devices, those
+    /// let go too, and with them the desktop.
+    ///
+    /// A driver has the core pointer, but XTest goes to the devices of a
+    /// client's own active core grab first (`PickPointer`). When its viewer
+    /// clicks into a window of the driver's own, the core pointer has the
+    /// press, the desktop sends it back to that window through the reverse
+    /// master, and there it is such a grab (an implicit one) until the button
+    /// is up again. So the viewer's release comes here.
+    ///
+    /// Only while the desktop's button is down in such a window
+    /// ([`reverse::DRIVER_PRESSED`]): at any other time the release is the
+    /// desktop's own, of what the driver pressed some milliseconds ago, and
+    /// the driver may have pressed the same key again by now. (RECORD does not
+    /// report the bridge's own requests, so the ledger would give that one's
+    /// release for it: the Shift of the next capital went up too soon.)
+    fn driver_let_go(&self, sig: attrib::Sig) {
+        let in_its_window = reverse::DRIVER_PRESSED.load(Ordering::SeqCst);
+        if may_be_a_drivers(&self.server.input, in_its_window, &sig)
+            && let (Some(fake), _) = self.attribute(&sig)
+            && fake.who.class == attrib::Class::Driver
+            && xtest::fake_input(&self.conn, sig.type_, sig.detail, 0, self.root, 0, 0, 0).is_ok()
+        {
+            // (it comes back as the core device's, and goes to the desktop)
+            let _ = self.conn.flush();
+        }
     }
 
     /// The request that made `sig`: if the RECORD thread hasn't reported it
@@ -5254,6 +5309,26 @@ mod tests {
         Monitor, PrimaryFollow, PrimaryStep, primary_index, primary_moved, primary_output_for,
         primary_to_set, rfb_output_number,
     };
+
+    /// The desktop's own release of a key or button, on its way back to the shown windows, is never taken for one that
+    /// a desktop driver sent, though the driver has pressed the same one again by then (capitals typed without pauses,
+    /// each with its own Shift): the agent looks for a driver's release only while the desktop's button is down in a
+    /// window of the driver's own.
+    #[test]
+    fn the_desktops_own_release_does_not_let_go_what_a_driver_holds() {
+        use super::*;
+        const SHIFT: u8 = 50;
+        let input = crate::bridge::input::Input::new(100, 100, Default::default());
+        let _log = crate::bridge::input::recorder::install(&input);
+        let key = raw_sig(KEY_RELEASE, SHIFT.into(), 1, &[], &[], &[]);
+        let button = raw_sig(BUTTON_RELEASE, 1, 1, &[], &[], &[]);
+        for (sig, press, detail) in [(key, KEY_PRESS, SHIFT), (button, BUTTON_PRESS, 1)] {
+            assert!(!may_be_a_drivers(&input, true, &sig), "it is not down");
+            input.fake_input(AGENT_CLIENT, press, detail, 0, 0);
+            assert!(!may_be_a_drivers(&input, false, &sig), "the desktop's own");
+            assert!(may_be_a_drivers(&input, true, &sig));
+        }
+    }
 
     /// The desktop's monitors, as `sync_screen` reads them: output 0 and 1
     /// side by side, `primary` naming the one GNOME shows its top bar on.

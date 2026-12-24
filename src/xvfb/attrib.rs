@@ -30,13 +30,14 @@
 //! request (no RECORD, a source that isn't an XTest device) is forwarded, as
 //! it always was.
 
-use std::collections::VecDeque;
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use x11rb::protocol::res;
 use x11rb::rust_connection::RustConnection;
 
+use crate::bridge::injectors::process_names;
 pub use crate::bridge::injectors::{Class, Rules};
 use crate::bridge::input::MOTION_NOTIFY;
 
@@ -56,6 +57,64 @@ pub fn client_pid(conn: &RustConnection, base: u32) -> Option<u32> {
         .iter()
         .find(|v| v.spec.mask.contains(res::ClientIdMask::LOCAL_CLIENT_PID))
         .and_then(|v| v.value.first().copied())
+}
+
+/// The names of each client's program ([`process_names`]), by the client's
+/// resource base, each with the pid that they were read for ([`client_pid`]).
+///
+/// They are read once, as the client connects (the RECORD thread asks then),
+/// and kept until it goes, also through an agent restart: the pid is the one of
+/// the process that connected, and a server that went to the background
+/// (`x11vnc -bg`) is a child of that, which has ended.
+#[derive(Default)]
+pub struct Programs(Mutex<HashMap<u32, (u32, Vec<String>)>>);
+
+impl Programs {
+    /// The process's: the -showwindows thread outlives the agents and their
+    /// RECORD threads.
+    pub fn shared() -> Arc<Programs> {
+        static PROGRAMS: LazyLock<Arc<Programs>> = LazyLock::new(Arc::default);
+        PROGRAMS.clone()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<u32, (u32, Vec<String>)>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The names of the program of client `base`, whose pid is `pid`; none if
+    /// nobody can say.
+    pub fn names(&self, base: u32, pid: u32) -> Vec<String> {
+        if let Some((of, names)) = self.lock().get(&base)
+            && *of == pid
+        {
+            return names.clone();
+        }
+        let names = process_names(pid);
+        if !names.is_empty() {
+            self.lock().insert(base, (pid, names.clone()));
+        }
+        names
+    }
+
+    /// The names that client `base`'s program was last seen to have, if the
+    /// process that connected still runs, without a question to the X server.
+    /// They can be those of the client that had the base before: a process can
+    /// close its connection and go on, and the RECORD thread be late to hear
+    /// of it.
+    pub fn seen(&self, base: u32) -> Option<Vec<String>> {
+        let (pid, names) = self.lock().get(&base).cloned()?;
+        let runs = std::path::Path::new(&format!("/proc/{pid}")).exists();
+        runs.then_some(names)
+    }
+
+    /// Client `base`, whose pid was `pid`, is gone. (The X server may have
+    /// given its base to another one already.)
+    pub fn gone(&self, base: u32, pid: u32) {
+        let mut programs = self.lock();
+        if programs.get(&base).is_some_and(|(of, _)| *of == pid) {
+            programs.remove(&base);
+        }
+    }
 }
 
 /// Who an injecting client is, as far as forwarding goes.
@@ -224,10 +283,22 @@ impl Ledger {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::bridge::input::{BUTTON_PRESS, KEY_PRESS, KEY_RELEASE};
-    use std::sync::Arc;
+
+    /// A process that does nothing, with its own name.
+    pub(crate) fn sleeper() -> std::process::Child {
+        let p = std::process::Command::new("sleep").arg("60").spawn();
+        let p = p.unwrap();
+        // (between the fork and the exec it has this process's names)
+        let start = Instant::now();
+        while !process_names(p.id()).contains(&"sleep".to_string()) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        p
+    }
 
     fn who(base: u32, class: Class) -> Arc<Who> {
         Arc::new(Who {
@@ -258,6 +329,32 @@ mod tests {
             xy,
             xy_raw: None,
         }
+    }
+
+    /// A server that goes to the background leaves the X server with the pid of a process that has ended: its name is
+    /// the one read as it connected, until the client is gone.
+    #[test]
+    fn a_clients_program_is_known_after_its_process_has_ended() {
+        const BASE: u32 = 0x20_0000;
+        let programs = Programs::default();
+        assert_eq!(programs.seen(BASE), None);
+        let mut p = sleeper();
+        let (pid, own) = (p.id(), std::process::id());
+        let names = programs.names(BASE, pid);
+        assert_eq!(names[0], "sleep");
+        assert_eq!(programs.seen(BASE).as_ref(), Some(&names));
+        p.kill().unwrap();
+        p.wait().unwrap();
+        assert_eq!(programs.names(BASE, pid), names, "its process has ended");
+        assert_eq!(programs.seen(BASE), None, "it may be another client's");
+        // another client with that base, and the end of the first, told late
+        let ours = programs.names(BASE, own);
+        assert!(!ours.is_empty() && ours != names);
+        programs.gone(BASE, pid);
+        assert_eq!(programs.seen(BASE), Some(ours));
+        assert_eq!(programs.names(BASE, pid), Vec::<String>::new());
+        programs.gone(BASE, own);
+        assert_eq!(programs.seen(BASE), None, "the client is gone");
     }
 
     #[test]

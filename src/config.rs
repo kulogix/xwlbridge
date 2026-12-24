@@ -69,7 +69,7 @@ define_config! {
         pointerowner: Option<u32> = value("secs"),
         /// programs whose XTest drives windows on this display and never reaches the desktop, comma-separated ("default": xembedsniproxy,xpra; "none")
         xtesthelpers: Option<String> = value("names"),
-        /// programs whose XTest always reaches the desktop, even while a window on this display has the X focus or a grab, comma-separated ("default": the VNC servers and KVM clients; "none"; "all": everyone's; xvfb/xvnc engines)
+        /// programs whose XTest always reaches the desktop, even while a window on this display has the X focus or a grab and, with -showwindows, whatever windows they have themselves, comma-separated ("default": the VNC servers and KVM clients; "none"; "all": everyone's; xvfb/xvnc engines)
         xtestdrivers: Option<String> = value("names"),
         /// stock engines (xvfb, xvnc, xwayland): give the display a private accessibility (AT-SPI) bus, so its apps' trees stay off the desktop's screen reader and reach a proxy (tools/x11-a11y-proxy) instead; the wrapped command gets AT_SPI_BUS_ADDRESS, and the root window the AT_SPI_BUS property
         a11ybus: bool = flag,

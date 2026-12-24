@@ -11,7 +11,10 @@ pub const DEFAULT_HELPERS: &[&str] = &["xembedsniproxy", "xpra"];
 
 /// Programs whose XTest is the desktop's, whatever the X server does with it:
 /// VNC servers (RealVNC's agent and cores, x11vnc, TigerVNC's scraping server,
-/// GNOME's old Vino, KDE's krfb), keyboard/mouse-sharing clients, and
+/// which is X0tigervnc on Debian and Ubuntu, behind a script named
+/// x0vncserver, GNOME's old Vino, KDE's krfb), keyboard/mouse-sharing clients
+/// (Deskflow's is deskflow-core or, as in Debian 13, deskflow-client; x2x
+/// shares them between two X displays), and
 /// remote-support tools such as TeamViewer's capture process
 /// (`TeamViewer_Desktop`, whose kernel `comm` is truncated to
 /// `TeamViewer_Desk`, so it is recognised by its executable or `argv[0]`).
@@ -21,14 +24,17 @@ pub const DEFAULT_DRIVERS: &[&str] = &[
     "vncserver-x11-core",
     "x11vnc",
     "x0vncserver",
+    "X0tigervnc",
     "vino-server",
     "krfb",
     "TeamViewer_Desktop",
     "barrierc",
     "input-leapc",
     "deskflow-core",
+    "deskflow-client",
     "synergyc",
     "synergy-core",
+    "x2x",
 ];
 
 /// What kind of injector an X client is (see the module docs).
@@ -99,6 +105,16 @@ impl Rules {
         program
             .split('/')
             .any(|n| self.drivers.iter().any(|d| d == n))
+    }
+
+    /// Whether a process going by any of `names` is made to drive the desktop:
+    /// it is a desktop driver, and by name. It keeps the core pointer and
+    /// keyboard under -showwindows, whatever windows it has. (Under
+    /// `-xtestdrivers all` that is still true of the listed ones only: any
+    /// other program's windows need the shown windows' devices.)
+    #[cfg_attr(not(feature = "xvfb"), allow(dead_code))]
+    pub fn drives_desktop(&self, names: &[String]) -> bool {
+        self.classify(names) == Class::Driver && self.names_driver(&names.join("/"))
     }
 
     /// The class of a process going by any of `names` (see [`process_names`]).
@@ -212,6 +228,34 @@ mod tests {
         assert_eq!(r.classify(&["x11vnc".into()]), Class::Driver);
         let r = Rules::new(None, Some("none"));
         assert_eq!(r.classify(&names), Class::Other);
+    }
+
+    #[test]
+    fn debians_x0vncserver_and_deskflow_client_and_x2x_are_default_drivers() {
+        // (Debian's x0vncserver is a script that runs X0tigervnc)
+        for name in ["X0tigervnc", "deskflow-client", "x2x"] {
+            let names = [name.to_string()];
+            assert!(Rules::default().drives_desktop(&names), "{name}");
+            assert!(!Rules::new(None, Some("none")).drives_desktop(&names));
+        }
+    }
+
+    #[test]
+    fn a_program_drives_the_desktop_by_name_only() {
+        let names = |n: &str| ["python3".to_string(), n.to_string()];
+        let r = Rules::new(None, Some("default,mine"));
+        assert!(r.drives_desktop(&names("mine")));
+        assert!(r.drives_desktop(&names("x11vnc")));
+        assert!(!r.drives_desktop(&names("app")));
+        assert!(!r.drives_desktop(&[]), "a process nobody could find");
+        // "all" is about whose input counts, not about what the programs are
+        let r = Rules::new(None, Some("all,mine"));
+        assert!(!r.drives_desktop(&names("app")));
+        assert!(r.drives_desktop(&names("mine")));
+        assert!(r.drives_desktop(&names("x11vnc")));
+        // an engine helper is none, listed or not
+        let r = Rules::new(Some("x11vnc"), None);
+        assert!(!r.drives_desktop(&names("x11vnc")));
     }
 
     #[test]
