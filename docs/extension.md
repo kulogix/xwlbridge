@@ -241,7 +241,8 @@ The bridge accepts the name `org.xwlbridge.Windows` only from gnome-shell's own 
   states (64 per process; each expires after 60 s).
 - **Lock screen.** GNOME disables extensions while the screen is locked; the service then goes away and comes
   back at unlock, and the bridge resyncs. Just before it goes, `Disabling` names the session mode, so a close of
-  the bridge's remote-desktop session next to it is known to be a lock, not the local user's Stop.
+  the bridge's remote-desktop session next to it is known to be a lock, not the local user's Stop. The bridge asks
+  mutter first and uses this only when it gets no answer.
 
 **The bridge itself wedged.** The shell's own check-alive pings for the bridge's Wayland windows (also the ones
 the extension's `CloseDialog` sends every 5000 ms) are answered by the bridge's ping thread (`reverse.rs`
@@ -311,7 +312,7 @@ rectangle.
 | `WorkspaceSwitched()` | Another workspace became active (`workspaces` feature). It comes before that switch's `WorkspacesChanged`; the bridge publishes `_NET_CURRENT_DESKTOP` from then on, as mutter leaves it unset until the first switch. |
 | `WorkspacesChanged()` | A workspace was added, removed or reordered, another one became active, the workspace names changed, work areas changed, or the active workspace started or stopped showing the desktop (`showing-desktop`): call `GetWorkspaces` (`workspaces` feature). A show-desktop change also reports every tracked window again (its HIDDEN/VISIBLE bits) and the stacking order. Coalesced like `MonitorsChanged`; after a removal or reorder every tracked window is also reported again. |
 | `AppsChanged()` | GNOME Shell rescanned its application directories (`Shell.AppSystem`'s `installed-changed`), for example because a generated `.desktop` entry was picked up. The bridge sends the app id of each shown window whose entry is generated, or that matched no installed app, so `Shell.WindowTracker` does not keep a fallback app. Coalesced to at most one signal per 500 ms (`Features` lists `apps-changed`). |
-| `Disabling(s mode)` | The extension is being disabled, with `Main.sessionMode.currentMode` (`unlock-dialog` or `lock-screen` on a lock). Emitted before it unowns its name, so the bridge can tell a screen lock from the local user's Stop at once (`Features` lists `session-mode`). |
+| `Disabling(s mode)` | The extension is being disabled, with `Main.sessionMode.currentMode` (`unlock-dialog` or `lock-screen` on a lock). Emitted before it unowns its name, so a screen lock can be told from the local user's Stop at once (`Features` lists `session-mode`). The bridge uses it only when mutter doesn't say which of the two it was. |
 | `WindowGone(s tag)` | The window was closed or lost its tag. |
 | `CloseDialogResponse(s tag, u response)` | The shell's "not responding" dialog answered for the window, and hid itself: `0` WAIT, `1` FORCE_CLOSE (`Meta.CloseDialogResponse`). Sent only to the window's owner (`not-responding` feature). The bridge takes it only while it shows a dialog for that window, so a stale answer (after a pong, an extension restart, or for an XID a new client took) kills nothing. WAIT shows the dialog again `check-alive-timeout` ms later if the window still does not answer (an armed re-show is kept, and a ping still in flight shows it at its own timeout), as mutter's `meta_window_ensure_close_dialog_timeout`. FORCE_CLOSE kills that X client alone. |
 

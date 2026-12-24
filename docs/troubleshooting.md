@@ -164,12 +164,12 @@ With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland
   resumes once every viewer has been gone for 10 s (`-warm`) and, if an X client that read the screen disconnected,
   30 s have passed since then (`-linger`), whichever is later; the bridge then logs `viewers gone; sharing will
   resume for the next one` (`-reclaim` takes it back at once; with `-warm always` it resumes only when the bridge
-  restarts). When gnome-shell closes the session (`closed by gnome-shell`), the bridge
-  decides what it meant: with the bundled window extension, its `Disabling(session-mode)` next to the close is a
-  lock at once, and the extension still owning its name 500 ms later is the user's Stop at once (`-reclaim` takes
-  it back); without the extension, or without its `session-mode` feature, it decides within 3 s: the screen shield
-  coming up is a lock (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and
-  viewers see a padlock meanwhile), and anything else is the user's Stop. A Stop also holds right after or right
+  restarts). It stays off when the screen is locked and unlocked meanwhile. When gnome-shell closes the session
+  (`closed by gnome-shell`), the bridge asks mutter what it was: on the lock screen mutter refuses new sessions
+  (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and viewers see a padlock
+  meanwhile), after the user's Stop it doesn't. With `-verbose` the answer is logged (`asked mutter about the
+  close`). If mutter can't say, the window extension's `Disabling(session-mode)` next to the close or the screen
+  shield coming up within 3 s is a lock, and anything else is the user's Stop. A Stop also holds right after or right
   before a monitor change: GNOME never closes a
   remote-desktop session for a monitor change (the bridge restarts its own session when the layout it serves
   changes, which is logged as `the monitor layout changed ...; restarting the session`).

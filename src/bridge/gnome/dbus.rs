@@ -722,6 +722,65 @@ pub fn is_inhibited(e: &zbus::Error) -> bool {
     e.to_string().contains("inhibited")
 }
 
+/// Asks mutter whether remote access is inhibited now, which is whether the
+/// screen is locked: a lock raises the inhibition and closes every session in
+/// one go (`meta_dbus_session_manager_inhibit`), a Stop on the sharing
+/// indicator only closes. The answer comes on the returned channel, with a
+/// wake: `Some(true)` for "Session creation inhibited", `Some(false)` when
+/// mutter made a session, `None` for any other error.
+///
+/// The question is a ScreenCast `CreateSession`. A screen-cast session that
+/// was never started has no remote-access handle, so gnome-shell shows
+/// nothing for it, and unlike a remote-desktop one it can be stopped, which is
+/// done at once. (No argument makes the call fail after the inhibition's check
+/// and before a session is made: an unknown `remote-desktop-session-id` is
+/// refused before that check.)
+///
+/// It is sent before this returns, and a thread waits for the reply with no
+/// time limit: a session made by a late reply is still given back.
+pub fn ask_inhibited(
+    conn: &Connection,
+    wake: Arc<Wake>,
+) -> zbus::Result<std::sync::mpsc::Receiver<Option<bool>>> {
+    let ask = zbus::Message::method_call("/org/gnome/Mutter/ScreenCast", "CreateSession")?
+        .destination(SC)?
+        .interface(SC)?
+        .build(&(HashMap::<&str, Value>::new(),))?;
+    let serial = ask.primary_header().serial_num();
+    let messages = MessageIterator::from(conn);
+    conn.send(&ask)?;
+    let conn = conn.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("gnome-ask".into())
+        .spawn(move || {
+            let reply = messages
+                .map_while(Result::ok)
+                .find(|m| m.header().reply_serial() == Some(serial));
+            let (inhibited, made) = match reply {
+                Some(m) if m.message_type() == MsgType::Error => {
+                    let e = zbus::Error::from(m);
+                    let inhibited = is_inhibited(&e);
+                    if !inhibited {
+                        crate::vlog!("gnome: mutter didn't say whether the screen is locked: {e}");
+                    }
+                    (inhibited.then_some(true), None)
+                }
+                Some(m) => (Some(false), m.body().deserialize::<OwnedObjectPath>().ok()),
+                // the connection is gone, and any session with it
+                None => (None, None),
+            };
+            let _ = tx.send(inhibited);
+            wake.wake();
+            if let Some(path) = made {
+                // (an error: a lock just closed it)
+                let _ = conn.call_method(Some(SC), path, Some(SC_SESSION), "Stop", &());
+            }
+        })
+        .map_err(|e| zbus::Error::Failure(e.to_string()))?;
+    Ok(rx)
+}
+
 /// Whether `e` says our connection to the bus itself is gone (the bus closed
 /// it, or it broke), as opposed to a call that failed or took longer than the
 /// connection's method timeout: zbus reports that timeout as an I/O error too

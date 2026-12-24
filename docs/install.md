@@ -131,7 +131,7 @@ From a release before 0.3.0 the steps are the same. [CHANGELOG.md](../CHANGELOG.
 
 ### Log out and in once for the window extension
 
-GNOME Shell loads the files of an extension at login only. After the upgrade the new extension `xwlbridge-windows@xwlbridge` is installed, but GNOME Shell keeps running the old one until you log out and in. This matters for `-showwindows`, and for how fast the bridge tells a screen lock from *Stop sharing*. The doctor, which `install.sh` runs at its end, shows it under "GNOME integration":
+GNOME Shell loads the files of an extension at login only. After the upgrade the new extension `xwlbridge-windows@xwlbridge` is installed, but GNOME Shell keeps running the old one until you log out and in. This matters for `-showwindows`. The doctor, which `install.sh` runs at its end, shows it under "GNOME integration":
 
 ```
 [WARN] window extension xwlbridge-windows@xwlbridge 0.4.0 is installed (...), but GNOME Shell still runs version 1.0: log out and in once
@@ -157,8 +157,7 @@ These new features, among others, need the new extension, so the next login:
 - GNOME's "not responding" dialog for a hung X app;
 - X apps hear of workspaces, of *Show Desktop* and of being minimised, and can ask for a workspace or for all of them;
 - keep-below, opacity, maximising on one axis, opening minimised without showing first, and staying out of the dash and Alt+Tab;
-- GNOME's shortcuts for an app that grabs the keyboard, without a question from GNOME first;
-- telling a screen lock from *Stop sharing* at once. Until then the bridge needs up to 3 s, as 0.3.0 did.
+- GNOME's shortcuts for an app that grabs the keyboard, without a question from GNOME first.
 
 ### Changed defaults
 

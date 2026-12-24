@@ -17,10 +17,11 @@
 //! - gnome-shell closes the session on the lock screen (it inhibits remote
 //!   access there: we wait for unlock and resume) and from the indicator's stop
 //!   button (the local user's say: we don't resume until the viewers using it
-//!   have gone, unless `-reclaim`). Which of the two it was shows within a few
-//!   seconds: the screen shield coming up (asked of org.gnome.ScreenSaver
-//!   until then, since its state trails an animated lock by up to a second) is
-//!   a lock, anything else is the user's stop. A monitor change never closes
+//!   have gone, unless `-reclaim`). Which of the two it was, mutter says when
+//!   asked right after the close: on the lock screen it refuses new sessions,
+//!   after a stop it doesn't. Without an answer a lock is told by the screen
+//!   shield coming up within a few seconds. A stop stays one, also when the
+//!   screen locks after it. A monitor change never closes
 //!   the session (mutter keeps a remote-desktop session across them), so it
 //!   is no part of that decision: a stop right after or right before one is
 //!   still final. While locked the X side shows a padlock, not the last frame
@@ -96,10 +97,11 @@ const CONNECT_KEEP_MAX_MS: u64 = 1500;
 /// refuses until unlock).
 const RETRY_LOCKED: Duration = Duration::from_secs(1);
 /// How long after gnome-shell closes our session we look for the screen
-/// shield before taking the close for the local user's "stop sharing". A
-/// lock closes the session first and reports the shield only after its
-/// animation (Super+L: a 300 ms fade, then the slide), so the first answer
-/// right after the close is often still "not locked" (review S3).
+/// shield, when mutter can't say what the close was ([`Asked::Unknown`]),
+/// before taking it for the local user's "stop sharing". A lock closes the
+/// session first and reports the shield only after its animation (Super+L: a
+/// 300 ms fade, then the slide), so the shield is often still "not locked"
+/// right after the close (review S3).
 const CLOSE_CLASSIFY: Duration = Duration::from_secs(3);
 /// How often the lock state is polled meanwhile (`ActiveChanged` usually
 /// answers first).
@@ -111,10 +113,12 @@ const LOCK_DISABLING: Duration = Duration::from_millis(500);
 /// How long after `Closed` the window extension must still own its name
 /// (and offer `session-mode`) for the close to be the user's Stop at once.
 const EXTENSION_STOP: Duration = Duration::from_millis(500);
-/// A screen shield up this soon after a Stop taken by the timer (not by the
-/// extension's declared fact) is that lock, late enough that the timer beat
-/// its `ActiveChanged`; resume after unlock.
-const LATE_LOCK: Duration = Duration::from_secs(10);
+/// How long mutter's answer about a close is waited for (nothing is held up
+/// meanwhile, and nothing is shared). gnome-shell answers a Stop within some
+/// ms, but after a lock it is busy with that first: 0.4 s, and on a loaded
+/// host over 10 s. Asking it for the shield instead would tell nothing sooner,
+/// as it takes calls in order.
+const ASK_LIMIT: Duration = Duration::from_secs(60);
 
 /// What a close of our session by gnome-shell meant, as far as is known
 /// [`CLOSE_CLASSIFY`] after it.
@@ -131,13 +135,28 @@ enum CloseVerdict {
     Reclaim,
 }
 
-/// What the bundled window extension declared about a close: it emits
-/// `Disabling(mode)` from `disable()`, before it unowns its name, so on a
-/// lock gnome-shell's `Closed` and this signal arrive back to back.
+/// What mutter says when asked, right after a close, whether it refuses new
+/// sessions ([`dbus::ask_inhibited`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Asked {
+    /// No answer yet.
+    Waiting,
+    /// It does: the screen is locked.
+    Inhibited,
+    /// It doesn't: the close was no lock.
+    Open,
+    /// It can't be asked, or answered with an error of another kind.
+    Unknown,
+}
+
+/// What is known about a close. The bundled window extension declares a lock:
+/// it emits `Disabling(mode)` from `disable()`, before it unowns its name, so
+/// gnome-shell's `Closed` and this signal arrive back to back.
 #[derive(Clone, Copy, Debug)]
 struct CloseFacts<'a> {
     /// How long ago gnome-shell closed our session.
     since_close: Duration,
+    asked: Asked,
     /// When `Disabling` came, in milliseconds from the close: negative
     /// before it, positive after; `None` when none was seen.
     disabling_at: Option<i64>,
@@ -150,13 +169,26 @@ struct CloseFacts<'a> {
     session_mode_feature: bool,
     /// The screen shield is up now.
     locked: bool,
-    /// A shield came up within [`LATE_LOCK`] after a Stop the timer took.
-    late_lock_after_timer_stop: bool,
     /// `-reclaim` was given.
     reclaim: bool,
 }
 
 /// Decides what a close by gnome-shell meant from [`CloseFacts`].
+///
+/// mutter's answer decides, whatever else is known. A lock raises mutter's
+/// inhibition and closes the sessions in one go (gnome-shell's
+/// `_sessionUpdated`, `meta_dbus_session_manager_inhibit`), a Stop only closes
+/// them. So a question that mutter gets after its `Closed` is refused after a
+/// lock and not after a Stop, also when a lock follows the Stop: that one
+/// comes long after the question. (Only one that came before the question,
+/// which is out a few ms after `Closed`, would be mistaken.)
+///
+/// Only when mutter can't say (another error, or nothing within
+/// [`ASK_LIMIT`]) do the extension and the shield decide, within
+/// [`CLOSE_CLASSIFY`]. If nothing says "lock" by then it is a Stop, and a Stop
+/// stays one, whatever the screen does later: a screen that is not shared by
+/// mistake costs a viewer a reconnect, one that is shared by mistake shows
+/// what its user meant to hide.
 ///
 /// A monitor change is deliberately not an input (F9, SE8). mutter 46 to
 /// 50.1 never closes a remote-desktop session for one: a RecordArea stream
@@ -170,22 +202,29 @@ struct CloseFacts<'a> {
 /// any monitor change for that change's doing and recreated the session,
 /// which overrode the user's Stop.)
 fn close_verdict(facts: CloseFacts<'_>) -> CloseVerdict {
+    let stop = if facts.reclaim {
+        CloseVerdict::Reclaim
+    } else {
+        CloseVerdict::Stopped
+    };
+    match facts.asked {
+        Asked::Inhibited => return CloseVerdict::Locked,
+        Asked::Open => return stop,
+        Asked::Waiting if facts.since_close < ASK_LIMIT => return CloseVerdict::Wait,
+        Asked::Waiting | Asked::Unknown => {}
+    }
     let declared_lock = facts.disabling_at.is_some_and(|at| {
         at.unsigned_abs() <= LOCK_DISABLING.as_millis() as u64
             && matches!(facts.disabling_mode, Some("lock-screen" | "unlock-dialog"))
     });
-    if declared_lock || facts.late_lock_after_timer_stop || facts.locked {
+    if declared_lock || facts.locked {
         return CloseVerdict::Locked;
     }
     let declared_stop = facts.session_mode_feature
         && facts.owner_alive_after_500ms
         && facts.since_close >= EXTENSION_STOP;
     if declared_stop || facts.since_close >= CLOSE_CLASSIFY {
-        if facts.reclaim {
-            CloseVerdict::Reclaim
-        } else {
-            CloseVerdict::Stopped
-        }
+        stop
     } else {
         CloseVerdict::Wait
     }
@@ -490,12 +529,14 @@ struct Backend {
     /// gnome-shell closed our session at this time and it isn't known yet
     /// whether the screen was locked or the local user stopped sharing.
     closed_pending: Option<Instant>,
+    /// mutter's answer about that close, and where it comes in.
+    asked: Asked,
+    answer: Option<Receiver<Option<bool>>>,
+    /// The screen shield came up since that close (`ActiveChanged`).
+    shield_up: bool,
     last_lock_poll: Option<Instant>,
     /// The last `Disabling(mode)` from the window extension and when it came.
     disabling: Option<(Instant, String)>,
-    /// When a close was taken for the user's Stop by the timer, not by the
-    /// extension's declared fact: a late shield may still turn it into a lock.
-    timer_stopped_at: Option<Instant>,
     /// A `MonitorsChanged` waiting for its burst to end, and when it
     /// arrived.
     monitors_pending: Option<Instant>,
@@ -842,9 +883,11 @@ impl Backend {
             failed_starts: 0,
             stopped_by_user: false,
             closed_pending: None,
+            asked: Asked::Unknown,
+            answer: None,
+            shield_up: false,
             last_lock_poll: None,
             disabling: None,
-            timer_stopped_at: None,
             monitors_pending: None,
             session_layout: None,
             refresh_retry: None,
@@ -1105,7 +1148,6 @@ impl Backend {
             }
             crate::log!("gnome: viewers gone; sharing will resume for the next one");
             self.stopped_by_user = false;
-            self.timer_stopped_at = None;
             self.server.input.accept_pending();
         }
         if let Some((at, why)) = self.active.as_ref().and_then(|a| a.broken)
@@ -1541,41 +1583,18 @@ impl Backend {
             }
             Signal::ScreenLocked(true) => {
                 crate::vlog!("gnome: screen shield up");
-                if self.closed_pending.take().is_some() {
-                    self.on_locked();
-                } else if let Some(at) = self.timer_stopped_at
-                    && close_verdict(CloseFacts {
-                        since_close: at.elapsed(),
-                        disabling_at: None,
-                        disabling_mode: None,
-                        owner_alive_after_500ms: false,
-                        session_mode_feature: false,
-                        // the shield being up is what makes this a late lock
-                        // after the timer's Stop; the field says so
-                        locked: false,
-                        late_lock_after_timer_stop: at.elapsed() <= LATE_LOCK,
-                        reclaim: self.server.config.reclaim,
-                    }) == CloseVerdict::Locked
-                {
-                    // The timer beat the shield's ActiveChanged: this close was
-                    // a lock after all, so resume after unlock.
-                    crate::log!(
-                        "gnome: screen shield up after a close taken for the user's Stop: \
-                         it was the screen locking; resuming after unlock"
-                    );
-                    self.stopped_by_user = false;
-                    self.timer_stopped_at = None;
-                    self.disabling = None;
-                    self.on_locked();
-                } else if self.active.is_none() {
+                if self.closed_pending.is_some() {
+                    self.shield_up = true;
+                    self.classify_close();
+                } else if self.active.is_none() && !self.stopped_by_user {
                     // nobody watching: don't keep the pre-lock desktop for the
-                    // next viewer to see
+                    // next viewer to see (after a Stop that picture stays: the
+                    // unlock doesn't bring the desktop back)
                     self.show_locked_placeholder();
                 }
             }
             Signal::ScreenLocked(false) => {
                 crate::vlog!("gnome: screen shield down");
-                self.timer_stopped_at = None;
                 if self.active.is_none() && !self.stopped_by_user {
                     self.retry_at = Instant::now();
                 }
@@ -1938,34 +1957,68 @@ impl Backend {
         self.server.input.drop_pending();
         // gnome-shell closes sessions when the screen locks (we wait for
         // unlock and resume) and when the local user clicks "stop" on the
-        // sharing indicator (which we honour); which of the two is only clear
-        // a moment later
-        self.stop_session("closed by gnome-shell");
+        // sharing indicator (which we honour); mutter knows which of the two,
+        // and is asked before anything else here takes time (`close_verdict`)
+        (self.asked, self.answer) = match dbus::ask_inhibited(&self.conn, self.wake.clone()) {
+            Ok(answer) => (Asked::Waiting, Some(answer)),
+            Err(e) => {
+                crate::vlog!("gnome: can't ask mutter whether the screen is locked: {e}");
+                (Asked::Unknown, None)
+            }
+        };
         self.closed_pending = Some(Instant::now());
+        self.shield_up = false;
         self.last_lock_poll = None;
-        self.timer_stopped_at = None;
+        self.stop_session("closed by gnome-shell");
         self.classify_close();
     }
 
-    /// Decides what a close by gnome-shell meant (see [`CLOSE_CLASSIFY`],
-    /// [`LOCK_DISABLING`], [`EXTENSION_STOP`] and [`close_verdict`]): the
-    /// extension's `Disabling` or the screen shield coming up within their
-    /// windows is a lock; the extension still owning its name after
-    /// [`EXTENSION_STOP`] is the local user's "stop" at once; without it the
-    /// old [`CLOSE_CLASSIFY`] poll decides.
+    /// Takes mutter's answer about a close, if it has come.
+    fn take_answer(&mut self) {
+        use std::sync::mpsc::TryRecvError::Empty;
+        let Some(answer) = self
+            .answer
+            .as_ref()
+            .filter(|_| self.asked == Asked::Waiting)
+        else {
+            return;
+        };
+        self.asked = match answer.try_recv() {
+            Err(Empty) => return,
+            Ok(Some(true)) => Asked::Inhibited,
+            Ok(Some(false)) => Asked::Open,
+            Ok(None) | Err(_) => Asked::Unknown,
+        };
+        if let Some(at) = self.closed_pending {
+            crate::vlog!(
+                "gnome: asked mutter about the close: {:?} after {:.1} ms",
+                self.asked,
+                at.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+
+    /// Decides what a close by gnome-shell meant ([`close_verdict`]): mutter's
+    /// answer does. If it has none, the extension's `Disabling` or the screen
+    /// shield coming up within their windows ([`LOCK_DISABLING`],
+    /// [`CLOSE_CLASSIFY`]) is a lock, the extension still owning its name after
+    /// [`EXTENSION_STOP`] the local user's "stop", and so is nothing of these
+    /// at [`CLOSE_CLASSIFY`].
     fn classify_close(&mut self) {
         let Some(at) = self.closed_pending else {
             return;
         };
         let now = Instant::now();
         let since_close = now - at;
-        // the shield is asked for at most every LOCK_POLL (ActiveChanged
-        // usually answers first, see on_signal)
-        let poll = self.last_lock_poll.is_none_or(|t| now - t >= LOCK_POLL);
+        self.take_answer();
+        // the shield is asked for only when mutter can't say, and at most
+        // every LOCK_POLL (ActiveChanged usually answers first, see on_signal)
+        let poll = self.asked == Asked::Unknown
+            && self.last_lock_poll.is_none_or(|t| now - t >= LOCK_POLL);
         if poll {
             self.last_lock_poll = Some(now);
         }
-        let locked = poll && self.screen_locked();
+        let locked = (poll && self.screen_locked()) || self.shield_up;
         let disabling_at = self.disabling.as_ref().map(|(when, _)| {
             if *when >= at {
                 (*when - at).as_millis() as i64
@@ -1986,16 +2039,14 @@ impl Backend {
             };
         let facts = CloseFacts {
             since_close,
+            asked: self.asked,
             disabling_at,
             disabling_mode,
             owner_alive_after_500ms,
             session_mode_feature,
             locked,
-            late_lock_after_timer_stop: false,
             reclaim: self.server.config.reclaim,
         };
-        let declared_stop =
-            session_mode_feature && owner_alive_after_500ms && since_close >= EXTENSION_STOP;
         let verdict = close_verdict(facts);
         if verdict != CloseVerdict::Wait {
             // the close it was about is decided: it must never classify a
@@ -2022,9 +2073,6 @@ impl Backend {
                      the current viewers disconnect (-reclaim overrides)"
                 );
                 self.stopped_by_user = true;
-                if !declared_stop {
-                    self.timer_stopped_at = Some(now);
-                }
                 if self.active.is_none() {
                     crate::bridge::placeholder::paint(
                         &self.server,
@@ -2040,7 +2088,6 @@ impl Backend {
     /// access until someone unlocks at the computer (unless the lock-screen
     /// extension keeps it open, in which case the session isn't closed at all).
     fn on_locked(&mut self) {
-        self.timer_stopped_at = None;
         // The extension can be switched off behind our back after we started:
         // GNOME turns every user extension off when gnome-shell fails soon
         // after it starts (org.gnome.Shell-disable-extensions.service), and the
@@ -2729,7 +2776,7 @@ impl Backend {
 #[cfg(test)]
 mod close_tests {
     use super::{
-        CLOSE_CLASSIFY, CloseFacts, CloseVerdict, EXTENSION_STOP, LATE_LOCK, LOCK_DISABLING,
+        ASK_LIMIT, Asked, CLOSE_CLASSIFY, CloseFacts, CloseVerdict, EXTENSION_STOP, LOCK_DISABLING,
         close_verdict,
     };
     use std::time::Duration;
@@ -2740,15 +2787,16 @@ mod close_tests {
         Duration::from_millis(n)
     }
 
+    /// A close about which mutter had no usable answer.
     fn facts(since_close: Duration) -> CloseFacts<'static> {
         CloseFacts {
             since_close,
+            asked: Asked::Unknown,
             disabling_at: None,
             disabling_mode: None,
             owner_alive_after_500ms: false,
             session_mode_feature: false,
             locked: false,
-            late_lock_after_timer_stop: false,
             reclaim: false,
         }
     }
@@ -2880,18 +2928,39 @@ mod close_tests {
         );
     }
 
-    /// A shield up within [`LATE_LOCK`] of a Stop the timer took is that
-    /// lock, late enough that the timer beat its `ActiveChanged`.
+    /// mutter's answer decides at once and alone: neither the shield nor the
+    /// extension nor the timer turns "inhibited" into a Stop, or "not
+    /// inhibited" into a lock (a Stop with a lock after it).
     #[test]
-    fn a_late_shield_turns_a_timer_stop_into_a_lock() {
-        assert_eq!(LATE_LOCK, Duration::from_secs(10));
-        assert_eq!(
-            close_verdict(CloseFacts {
-                late_lock_after_timer_stop: true,
-                ..facts(CLOSE_CLASSIFY)
-            }),
-            Locked
-        );
+    fn mutters_answer_decides_alone() {
+        for since_close in [ms(0), ms(2000), CLOSE_CLASSIFY, ms(22000), ASK_LIMIT] {
+            for other in [
+                facts(since_close),
+                extension(since_close),
+                disabling(0, "unlock-dialog", since_close),
+                CloseFacts {
+                    locked: true,
+                    ..facts(since_close)
+                },
+            ] {
+                let verdict = |asked, reclaim| {
+                    close_verdict(CloseFacts {
+                        asked,
+                        reclaim,
+                        ..other
+                    })
+                };
+                assert_eq!(verdict(Asked::Inhibited, false), Locked, "{other:?}");
+                assert_eq!(verdict(Asked::Inhibited, true), Locked, "{other:?}");
+                assert_eq!(verdict(Asked::Open, false), Stopped, "{other:?}");
+                assert_eq!(verdict(Asked::Open, true), Reclaim, "{other:?}");
+                // while it is awaited nothing else decides, and at the end of
+                // the wait everything else does
+                let old = verdict(Asked::Unknown, false);
+                let want = if since_close < ASK_LIMIT { Wait } else { old };
+                assert_eq!(verdict(Asked::Waiting, false), want, "{other:?}");
+            }
+        }
     }
 
     /// F9 / SE8: what a close meant is decided from [`CloseFacts`] alone
@@ -2910,12 +2979,18 @@ mod close_tests {
 /// test plays a part of it.
 #[cfg(test)]
 mod backend_tests {
-    use super::{Backend, CLOSE_CLASSIFY, MONITORS_DEBOUNCE, RECORDMONITOR_ENV, Signal, Wake};
+    use super::{
+        ASK_LIMIT, Asked, Backend, CLOSE_CLASSIFY, MONITORS_DEBOUNCE, RECORDMONITOR_ENV, Signal,
+        Wake,
+    };
     use crate::bridge::Server;
     use crate::bridge::placeholder::Kind;
     use crate::util::testbus::{TestBus, bus};
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
+    use zbus::zvariant::{OwnedObjectPath, OwnedValue};
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -2971,14 +3046,16 @@ mod backend_tests {
         conn
     }
 
-    /// Takes signals from the pump into the backend, until `done` or the
-    /// timeout: how long that took.
+    /// Takes signals from the pump into the backend and lets it decide a
+    /// pending close, as its run loop does, until `done` or the timeout: how
+    /// long that took.
     fn drive(b: &mut Backend, timeout: Duration, done: impl Fn(&Backend) -> bool) -> Duration {
         let t0 = Instant::now();
         while !done(b) && t0.elapsed() < timeout {
             while let Ok(sig) = b.signals.try_recv() {
                 b.on_signal(sig);
             }
+            b.classify_close();
             std::thread::sleep(ms(5));
         }
         t0.elapsed()
@@ -3094,7 +3171,9 @@ mod backend_tests {
         let before = drive(&mut b, ms(600), |b| b.disabling.is_some());
         assert!(before < ms(600), "Disabling not heard: {before:?}");
         b.closed_by_shell();
-        assert!(b.closed_pending.is_none());
+        // (decided once the bus has said that there is no mutter to ask)
+        let took = drive(&mut b, ms(600), |b| b.closed_pending.is_none());
+        assert!(took < ms(600), "not locked within 600 ms: {took:?}");
         assert!(!b.stopped_by_user);
         assert!(b.placeholder == Some(Kind::Locked));
         // Closed first
@@ -3131,10 +3210,6 @@ mod backend_tests {
         assert!(b.closed_pending.is_none());
         assert!(b.stopped_by_user);
         assert!(b.placeholder == Some(Kind::Stopped));
-        assert!(
-            b.timer_stopped_at.is_none(),
-            "taken by the timer, not the fact"
-        );
     }
 
     /// Without the extension the old 3 s poll still decides.
@@ -3146,58 +3221,290 @@ mod backend_tests {
         let took = classify(&mut b);
         assert_stopped(&b, took);
         assert!(took >= super::CLOSE_CLASSIFY, "classed too early: {took:?}");
-        assert!(b.timer_stopped_at.is_some());
     }
 
-    fn emit_shield_up(conn: &zbus::blocking::Connection) {
+    fn emit_shield(conn: &zbus::blocking::Connection, up: bool) {
         conn.emit_signal(
             None::<&str>,
             "/org/gnome/ScreenSaver",
             "org.gnome.ScreenSaver",
             "ActiveChanged",
-            &(true,),
+            &(up,),
         )
         .unwrap();
     }
 
-    /// A shield that comes up 2 s after a Stop the timer took (no extension)
-    /// is that lock, late enough that the timer beat its `ActiveChanged`:
-    /// resume after unlock.
+    /// Without an answer and the extension the timer takes a close for the
+    /// user's Stop. A shield after that leaves it one (within 10 s it made it
+    /// a lock, but a Stop followed by a lock looks the same).
     #[test]
-    fn a_late_shield_after_the_timers_stop_resumes_after_unlock() {
+    fn a_shield_after_the_timers_stop_leaves_it_stopped() {
         let Some(bus) = bus() else { return };
         let shell = connect(&bus);
         let mut b = backend_with_pump(&bus, &[]);
         b.closed_by_shell();
         classify(&mut b);
         assert!(b.stopped_by_user);
-        assert!(b.timer_stopped_at.is_some());
-        std::thread::sleep(ms(2000));
-        emit_shield_up(&shell);
-        let took = drive(&mut b, ms(600), |b| !b.stopped_by_user);
-        assert!(took < ms(600), "late shield not taken as a lock: {took:?}");
-        assert!(!b.stopped_by_user);
-        assert!(b.timer_stopped_at.is_none());
-        assert!(b.placeholder == Some(Kind::Locked));
+        lock_and_unlock(&mut b, &shell);
     }
 
-    /// The same shield 11 s after the timer's Stop is past [`super::LATE_LOCK`]:
-    /// the Stop stands.
+    /// The shield comes up and goes away again: a Stop stays a Stop, and the
+    /// viewer keeps the picture that says so.
+    fn lock_and_unlock(b: &mut Backend, shell: &zbus::blocking::Connection) {
+        let retry_at = b.retry_at;
+        emit_shield(shell, true);
+        drive(b, ms(300), |_| false);
+        assert!(b.stopped_by_user, "a later lock undid the Stop");
+        assert!(b.placeholder == Some(Kind::Stopped));
+        emit_shield(shell, false);
+        drive(b, ms(300), |_| false);
+        assert!(b.stopped_by_user, "the unlock undid the Stop");
+        assert!(b.retry_at == retry_at, "a session was asked for");
+    }
+
+    /// What a [`FakeMutter`] says to `CreateSession`.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Says {
+        /// "Session creation inhibited", as on the lock screen.
+        Inhibited,
+        /// A session.
+        Session,
+        /// An error of another kind.
+        OtherError,
+    }
+
+    /// mutter's ScreenCast service, as far as a close needs it.
+    #[derive(Clone)]
+    struct FakeMutter {
+        says: Says,
+        /// It answers once this is set (a busy gnome-shell).
+        ready: Arc<AtomicBool>,
+        /// Sessions made, and given back with `Stop`.
+        made: Arc<AtomicUsize>,
+        stopped: Arc<AtomicUsize>,
+    }
+
+    struct FakeCast(Arc<AtomicUsize>);
+
+    #[zbus::interface(name = "org.gnome.Mutter.ScreenCast.Session")]
+    impl FakeCast {
+        fn stop(&self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[zbus::interface(name = "org.gnome.Mutter.ScreenCast")]
+    impl FakeMutter {
+        async fn create_session(
+            &self,
+            #[zbus(object_server)] server: &zbus::ObjectServer,
+            _properties: HashMap<String, OwnedValue>,
+        ) -> zbus::fdo::Result<OwnedObjectPath> {
+            while !self.ready.load(Ordering::SeqCst) {
+                std::thread::sleep(ms(5));
+            }
+            let fail = |text: &str| Err(zbus::fdo::Error::Failed(text.into()));
+            match self.says {
+                Says::Session => {}
+                Says::OtherError => return fail("Remote desktop session already started"),
+                Says::Inhibited => return fail("Session creation inhibited"),
+            }
+            let n = self.made.fetch_add(1, Ordering::SeqCst) + 1;
+            let path = format!("/org/gnome/Mutter/ScreenCast/Session/u{n}");
+            let path = OwnedObjectPath::try_from(path).unwrap();
+            server.at(&path, FakeCast(self.stopped.clone())).await?;
+            Ok(path)
+        }
+    }
+
+    /// The fake on the bus, while the returned connection lives.
+    fn fake_mutter(
+        bus: &TestBus,
+        says: Says,
+        ready: bool,
+    ) -> (zbus::blocking::Connection, FakeMutter) {
+        let conn = connect(bus);
+        let fake = FakeMutter {
+            says,
+            ready: Arc::new(ready.into()),
+            made: Arc::default(),
+            stopped: Arc::default(),
+        };
+        conn.object_server()
+            .at("/org/gnome/Mutter/ScreenCast", fake.clone())
+            .unwrap();
+        conn.request_name(super::dbus::SC).unwrap();
+        (conn, fake)
+    }
+
+    /// Any time counted from the close, `by` longer ago.
+    fn age(b: &mut Backend, by: Duration) {
+        b.closed_pending = b
+            .closed_pending
+            .map(|at| at.checked_sub(by).expect("a clock that ran this long"));
+    }
+
+    /// mutter refuses a session right after `Closed`: a lock, at once, with
+    /// neither the shield nor the extension saying so.
     #[test]
-    fn a_shield_11_s_after_the_timers_stop_leaves_it_stopped() {
+    fn a_session_refused_as_inhibited_after_closed_is_a_lock_at_once() {
         let Some(bus) = bus() else { return };
+        let (_conn, mutter) = fake_mutter(&bus, Says::Inhibited, true);
+        let mut b = backend(&bus, &[]);
+        b.closed_by_shell();
+        let took = classify(&mut b);
+        assert!(took < CLOSE_CLASSIFY, "not decided at once: {took:?}");
+        assert!(b.closed_pending.is_none());
+        assert!(!b.stopped_by_user, "a lock taken for the user's Stop");
+        assert!(b.placeholder == Some(Kind::Locked));
+        assert_eq!(mutter.made.load(Ordering::SeqCst), 0);
+    }
+
+    /// mutter would make a session right after `Closed`: the user's Stop, at
+    /// once, and the session made to find out is given back.
+    #[test]
+    fn a_session_not_refused_after_closed_is_the_users_stop_at_once() {
+        let Some(bus) = bus() else { return };
+        let (_conn, mutter) = fake_mutter(&bus, Says::Session, true);
+        let (made, stopped) = (&mutter.made, &mutter.stopped);
+        for (args, reclaim) in [(&[][..], false), (&["-reclaim"][..], true)] {
+            let mut b = backend(&bus, args);
+            let t0 = Instant::now();
+            b.closed_by_shell();
+            let took = classify(&mut b);
+            assert!(took < CLOSE_CLASSIFY, "not decided at once: {took:?}");
+            assert!(b.closed_pending.is_none());
+            assert_eq!(b.stopped_by_user, !reclaim);
+            assert_eq!(b.placeholder == Some(Kind::Stopped), !reclaim);
+            assert!(
+                b.retry_at >= t0 || !reclaim,
+                "-reclaim doesn't take it back"
+            );
+            drive(&mut b, ms(5000), |_| {
+                stopped.load(Ordering::SeqCst) == made.load(Ordering::SeqCst)
+            });
+            assert_eq!(
+                made.load(Ordering::SeqCst),
+                1 + usize::from(reclaim),
+                "one question per close"
+            );
+            assert_eq!(
+                stopped.load(Ordering::SeqCst),
+                made.load(Ordering::SeqCst),
+                "a session was left behind"
+            );
+        }
+    }
+
+    /// V8: the user stops sharing, locks the screen 1 to 9 s later and
+    /// unlocks it again: still stopped, whatever the shield and the extension
+    /// say by then.
+    #[test]
+    fn a_lock_after_the_users_stop_leaves_it_stopped() {
+        let Some(bus) = bus() else { return };
+        let _mutter = fake_mutter(&bus, Says::Session, true);
+        let shell = fake_extension(&bus);
+        for after in [1000, 2000, 4000, 9000] {
+            let mut b = backend_with_pump(&bus, &[]);
+            b.closed_by_shell();
+            drive(&mut b, ms(900), |b| b.closed_pending.is_none());
+            // (a close that is decided keeps no time to set back)
+            age(&mut b, ms(after));
+            shell
+                .emit_signal(
+                    None::<&str>,
+                    "/org/xwlbridge/Windows",
+                    "org.xwlbridge.Windows1",
+                    "Disabling",
+                    &("unlock-dialog",),
+                )
+                .unwrap();
+            lock_and_unlock(&mut b, &shell);
+        }
+    }
+
+    /// An error of another kind says nothing: the shield within
+    /// [`CLOSE_CLASSIFY`] is a lock, none by then a Stop, and that one stays.
+    #[test]
+    fn an_error_of_another_kind_leaves_it_to_the_shield_and_the_timer() {
+        let Some(bus) = bus() else { return };
+        let _mutter = fake_mutter(&bus, Says::OtherError, true);
         let shell = connect(&bus);
+        let known = |b: &Backend| b.asked != Asked::Waiting;
         let mut b = backend_with_pump(&bus, &[]);
         b.closed_by_shell();
-        classify(&mut b);
+        drive(&mut b, ms(2000), known);
+        assert!(b.asked == Asked::Unknown);
+        assert!(b.closed_pending.is_some(), "decided without a reason");
+        emit_shield(&shell, true);
+        drive(&mut b, ms(2000), |b| b.closed_pending.is_none());
+        assert!(!b.stopped_by_user);
+        assert!(b.placeholder == Some(Kind::Locked));
+
+        let mut b = backend_with_pump(&bus, &[]);
+        b.closed_by_shell();
+        drive(&mut b, ms(2000), known);
+        assert!(b.closed_pending.is_some(), "decided without a reason");
+        age(&mut b, CLOSE_CLASSIFY);
+        drive(&mut b, ms(1000), |b| b.closed_pending.is_none());
         assert!(b.stopped_by_user);
-        // 11 s after the Stop without sleeping through them
-        b.timer_stopped_at = Instant::now().checked_sub(ms(11000));
-        assert!(b.timer_stopped_at.is_some());
-        emit_shield_up(&shell);
-        drive(&mut b, ms(300), |_| false);
-        assert!(b.stopped_by_user, "a late shield undid the Stop");
-        assert!(b.placeholder.is_some());
+        lock_and_unlock(&mut b, &shell);
+    }
+
+    /// No answer at all (the service's name is owned, and nobody replies):
+    /// what else there is waits for [`ASK_LIMIT`], then decides.
+    #[test]
+    fn no_answer_leaves_it_to_the_shield_after_the_limit() {
+        let Some(bus) = bus() else { return };
+        let shell = connect(&bus);
+        shell.request_name(super::dbus::SC).unwrap();
+        for lock in [true, false] {
+            let mut b = backend_with_pump(&bus, &[]);
+            b.closed_by_shell();
+            if lock {
+                emit_shield(&shell, true);
+            }
+            drive(&mut b, ms(300), |_| false);
+            assert!(b.asked == Asked::Waiting);
+            assert!(b.closed_pending.is_some(), "decided without the answer");
+            age(&mut b, ASK_LIMIT);
+            drive(&mut b, ms(1000), |b| b.closed_pending.is_none());
+            assert_eq!(b.stopped_by_user, !lock);
+            let want = if lock { Kind::Locked } else { Kind::Stopped };
+            assert!(b.placeholder == Some(want));
+            if !lock {
+                lock_and_unlock(&mut b, &shell);
+            }
+        }
+    }
+
+    /// A gnome-shell that is busy for 22 s (seen in a lock on a loaded
+    /// host): its answer still decides, and until then nothing does. The
+    /// backend isn't held up by it.
+    #[test]
+    fn an_answer_that_takes_22_s_still_decides() {
+        for (says, locked) in [(Says::Inhibited, true), (Says::Session, false)] {
+            let Some(bus) = bus() else { return };
+            let (_conn, mutter) = fake_mutter(&bus, says, false);
+            // (asked for its shield it wouldn't answer either)
+            let shield = connect(&bus);
+            shield.request_name("org.gnome.ScreenSaver").unwrap();
+            let mut b = backend(&bus, &[]);
+            b.closed_by_shell();
+            for _ in 0..11 {
+                age(&mut b, ms(2000));
+                let t0 = Instant::now();
+                b.classify_close();
+                assert!(t0.elapsed() < ms(1000), "held up: {:?}", t0.elapsed());
+                assert!(b.closed_pending.is_some(), "decided without the answer");
+            }
+            mutter.ready.store(true, Ordering::SeqCst);
+            drive(&mut b, ms(5000), |b| b.closed_pending.is_none());
+            assert!(b.closed_pending.is_none());
+            assert_eq!(b.stopped_by_user, !locked);
+            let want = if locked { Kind::Locked } else { Kind::Stopped };
+            assert!(b.placeholder == Some(want));
+        }
     }
 
     /// A `Disabling` decides the close it came with and is cleared; it must
@@ -3219,11 +3526,14 @@ mod backend_tests {
         drive(&mut b, ms(600), |b| b.disabling.is_some());
         assert!(b.disabling.is_some(), "Disabling not heard");
         b.closed_by_shell();
+        drive(&mut b, ms(600), |b| b.closed_pending.is_none());
         assert!(b.closed_pending.is_none());
         assert!(!b.stopped_by_user);
         assert!(b.disabling.is_none(), "the decision did not clear it");
         // a later close has no declared fact: it waits for the shield/timer
         b.closed_by_shell();
+        drive(&mut b, ms(300), |b| b.asked != Asked::Waiting);
+        assert!(b.asked == Asked::Unknown);
         assert!(
             b.closed_pending.is_some(),
             "the stale Disabling classified a later close"
