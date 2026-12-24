@@ -9988,6 +9988,95 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// The commits of the specks (`frame::Speck`): of the surfaces that had the
+    /// shared 1x1 buffer and are no window's content.
+    fn speck_commits(bed: &Bed) -> Vec<Commit> {
+        let content: Vec<u32> = bed
+            .state
+            .windows
+            .values()
+            .map(|s| s.surface.id().protocol_id())
+            .collect();
+        let books = bed.mutter.books();
+        let speck = |n: u32| {
+            books
+                .commits
+                .iter()
+                .any(|c| c.surface == n && c.buffer == Some((1, 1)) && !content.contains(&n))
+        };
+        books
+            .commits
+            .iter()
+            .filter(|c| speck(c.surface))
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn mutter_looks_for_the_pointer_again_with_the_first_frame_after_an_invisible_commit() {
+        // firstclick: the invisible commit takes no input and the first frame
+        // does, but mutter does not look again for what is under a resting
+        // pointer because an input region changed: the click went to the window
+        // behind. A subsurface of one transparent pixel, mapped by the
+        // invisible commit and unmapped by the very commit of the first frame,
+        // has it look. It takes no input itself, there is one however often
+        // the invisible commit goes again, and nothing of it stays; the window
+        // has no commit more than before.
+        for framed in [false, true] {
+            let bed = if framed {
+                framed_bed(true)
+            } else {
+                Bed::new(true, [])
+            };
+            let Some(mut bed) = bed else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            use_fake_clock(&mut bed);
+            let (w, c) = frozen_at_map(&mut bed);
+            assert_eq!(bed.state.windows[&w].frame.is_framed(), framed);
+            draw_all(&bed, w);
+            bed.settle();
+            assert!(speck_commits(&bed).is_empty(), "none before it is placed");
+            advance(33);
+            bed.settle();
+            configure_states(&mut bed, w, (0, 0), &[4]);
+            let blanks = blanks_of(&bed, w);
+            assert_eq!(blanks.len(), 2, "placed, and again for the configure");
+            let specks = speck_commits(&bed);
+            assert_eq!(specks.len(), 1, "one, once: {specks:?}");
+            assert_eq!(specks[0].batch, blanks[0].batch, "mapped with it");
+            assert_eq!(specks[0].input, Some(Vec::new()), "it takes no input");
+            let sub = {
+                let books = bed.mutter.books();
+                let content = bed.state.windows[&w].surface.id().protocol_id();
+                let of = |e: &SubsurfaceEntry| e.surface == specks[0].surface && e.sync;
+                let (id, e) = books.subsurfaces.iter().find(|(_, e)| of(e)).unwrap();
+                assert_eq!(e.parent, content, "a subsurface of the window");
+                *id
+            };
+            set_counter(&bed, c, 2);
+            bed.settle();
+            let all = content_commits(&bed, w, 0);
+            assert_eq!(all.len(), 3, "the invisible ones and the first frame");
+            let first = &all[2];
+            assert!(first.input != Some(Vec::new()), "it takes input");
+            let specks = speck_commits(&bed);
+            assert_eq!(specks.len(), 2, "{specks:?}");
+            assert!(
+                specks[1].attached && specks[1].buffer_id.is_none(),
+                "unmapped: {:?}",
+                specks[1]
+            );
+            assert_eq!(specks[1].batch, first.batch, "with the first frame");
+            let books = bed.mutter.books();
+            for object in [sub, specks[0].surface] {
+                assert!(books.destroys.contains(&object), "{object} stays");
+            }
+            assert_eq!(books.errors, Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn a_window_that_thaws_within_two_refreshes_of_its_map_goes_with_its_first_frame_only() {
         // v_frozenmap: a client that draws at once (GTK 3: odd, draw, even
@@ -10990,6 +11079,7 @@ pub(super) mod tests {
         assert_eq!(b.len(), 1, "the blank");
         let buffer = b[0].buffer_id.expect("its own buffer");
         let pool = bed.mutter.books().buffer_pools[&buffer].0;
+        let speck = speck_commits(&bed)[0].surface;
         // the client withdraws the parent while it is still odd
         bed.client.unmap_window(p).unwrap();
         bed.settle();
@@ -10997,6 +11087,7 @@ pub(super) mod tests {
         let books = bed.mutter.books();
         assert!(books.destroys.contains(&buffer), "its buffer destroyed");
         assert!(books.destroys.contains(&pool), "and its pool");
+        assert!(books.destroys.contains(&speck), "and its speck");
         assert_eq!(books.errors, Vec::<String>::new());
     }
 

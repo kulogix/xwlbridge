@@ -366,9 +366,16 @@ placed on the desktop with an invisible first commit (a transparent buffer
 with the window geometry of its first frame and no input region), so it takes
 the focus, the keyboard and its place in the stack while it draws, as on R,
 where mutter manages an X window at its map whether or not it drew; its first
-frame then replaces that in place, as soon as the counter is even. A window
-that draws within the 33 ms gets no such commit, nor does one that is slow to
-draw without an odd counter (the bounded damage wait shows it within 250 ms).
+frame then replaces that in place, as soon as the counter is even. A click in
+the meantime goes to the window behind (as on R for a window with GNOME's
+title bar and for a GTK 4 one; a GTK 3 window with its own title bar, or one
+with none, takes it there). The first click after that frame is the new
+window's, though the pointer rests. For that the invisible commit brings a
+subsurface of one transparent pixel, which the first frame's commit takes
+away: mutter then looks again for what is under the pointer, as it does not
+when only an input region changes. A window that draws within the 33 ms gets
+no such commit, nor does one that is slow to draw without an odd counter (the
+bounded damage wait shows it within 250 ms).
 Neither does a fullscreen one, unless a dialog of it is to be shown, and a
 window that goes fullscreen after that commit answers the desktop only with
 its first frame: mutter paints the whole monitor black behind a window that

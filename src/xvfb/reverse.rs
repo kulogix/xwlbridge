@@ -2665,6 +2665,7 @@ enum Target {
     Content(Window),
     Header(Window),
     /// The drop shadow below the content: visual only, empty input region.
+    /// An invisible first commit's speck too (`frame::Speck`).
     Shadow(Window),
 }
 
@@ -8920,11 +8921,9 @@ impl State {
         if let Some(p) = s.present.take() {
             destroy_present(p);
         }
-        // the buffer of its invisible first commit, if it had its own (no
-        // viewport; the shared one stays)
-        if let Some((buffer, pool)) = s.blank.take().and_then(|b| b.own) {
-            buffer.destroy();
-            pool.destroy();
+        // what is left of its invisible first commit (the shared buffer stays)
+        if let Some(b) = s.blank.take() {
+            b.destroy();
         }
         // A transient that had the keyboard and goes away gives it back to its
         // parent, as an X window manager does; GNOME alone leaves it nowhere

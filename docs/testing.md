@@ -431,6 +431,12 @@ The others:
   (other than after the 1 s timeout), and when mutter paints a black fullscreen background behind a window of the
   bridge. The cases that type into or click on a window that is frozen, or slow to draw, when it is mapped need `KBD=1`. `fsdrag.sh LOG...` prints the drag
   cases of a run, and `fs_vs_base.sh BASE_LOG LOG` compares them with those of another build.
+- `run_first_click.sh BRIDGE [xvnc|xvfb|xwayland]`: a click where a window has just opened under the resting pointer, over
+  a native window that fills the desktop. X windows whose sync counter freezes them for 0 to 1000 ms before their first
+  frame, GTK 3 and GTK 4 windows and one with a dialog open there; then comes a click with the pointer at rest, after a
+  move of 3 or of 150 pixels inside the window, a double click on the title bar, and a click during the freeze. It fails
+  when the new window misses more of them than on GNOME's own Xwayland (`N` windows for each case, 5 by default). It
+  runs on GNOME 46 too, and needs python3-xlib and python3-gi with GTK 3 and GTK 4.
 - `run_recordmonitor_guard.sh BRIDGE [guard|force]`: `-recordmonitor` while a second monitor is disabled and enabled
   again, `CYCLES` (default 10) times. On mutter older than 51 the bridge must refuse RecordMonitor and the shell must
   survive; `force` overrides the refusal and only reports whether the shell survives (see

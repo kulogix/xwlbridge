@@ -246,9 +246,50 @@ pub(super) struct Blank {
     /// Without a viewport the blank is a full-size zeroed buffer of its own
     /// (replaced, and the old one destroyed, when the size changes).
     pub(super) own: Option<(wl_buffer::WlBuffer, wl_shm_pool::WlShmPool)>,
+    /// None without a wl_subcompositor.
+    pub(super) speck: Option<Speck>,
+}
+
+/// A subsurface of one transparent pixel, without input, that the first blank
+/// commit maps and the window's first real frame unmaps in its own commit. It
+/// has mutter look again for what is under the pointer as that frame is shown.
+///
+/// A blank takes no input and the first frame does, but mutter does not look
+/// again because an input region changed (`meta_surface_actor_set_input_region`
+/// only stores it), and a pointer that moves inside the area of its last look
+/// is not looked up either (`clutter_stage_pick_and_update_sprite`). So a click
+/// into a window that had opened under the resting pointer went to the one
+/// behind it. It does look when a surface is unmapped: that lays the window
+/// out again (`clutter_actor_real_unmap`, `clutter_stage_maybe_relayout`). On
+/// R the frozen window's first frame gives its surface another size, with the
+/// same effect; here that would leave the window's actor and its size limits
+/// a pixel off, as mutter has the margins in both.
+pub(super) struct Speck {
+    surface: wl_surface::WlSurface,
+    sub: wl_subsurface::WlSubsurface,
+}
+
+impl Speck {
+    /// Unmaps it with its window's next commit.
+    fn unmap(&self) {
+        self.surface.attach(None, 0, 0);
+        self.surface.commit();
+    }
 }
 
 impl Blank {
+    /// Its window has its first frame, or is gone.
+    pub(super) fn destroy(self) {
+        if let Some(speck) = self.speck {
+            speck.sub.destroy();
+            speck.surface.destroy();
+        }
+        if let Some((buffer, pool)) = self.own {
+            buffer.destroy();
+            pool.destroy();
+        }
+    }
+
     /// Whether mutter has shown the parent (its callback came, or the bound
     /// passed): `at` and `shown` are the first commit's, kept by a re-commit.
     pub(super) fn ready(&self, now: Instant) -> bool {
@@ -1147,6 +1188,25 @@ impl State {
         Ok(buffer)
     }
 
+    /// The [`Speck`] of `p`'s first blank, mapped by the commit that follows.
+    fn make_speck(&mut self, p: Window) -> Option<Speck> {
+        let buffer = self.shared_blank_buffer().ok()?;
+        let (compositor, subs) = (self.compositor.as_ref()?, self.subcompositor.as_ref()?);
+        let parent = &self.windows.get(&p)?.surface;
+        let surface = self
+            .surfaces
+            .create(compositor, &self.qh, Target::Shadow(p));
+        // (a new subsurface is synchronized: its commits wait for the parent's)
+        let sub = subs.get_subsurface(&surface, parent, &self.qh, ());
+        let region = compositor.create_region(&self.qh, ());
+        surface.set_input_region(Some(&region));
+        region.destroy();
+        surface.attach(Some(&buffer), 0, 0);
+        surface.damage_buffer(0, 0, 1, 1);
+        surface.commit();
+        Some(Speck { surface, sub })
+    }
+
     /// A zero-filled (transparent) ARGB8888 buffer of `size` buffer pixels
     /// and its pool, for the invisible first commit of a surface without a
     /// viewport (no wp_viewporter: the surface is its buffer, as the first
@@ -1295,6 +1355,7 @@ impl State {
         };
         let bsize = buffer.data::<BlankBuffer>().map_or((1, 1), |d| d.0);
         let compositor = self.compositor.clone().expect("checked at start");
+        let new_speck = if had { None } else { self.make_speck(p) };
         let Some(s) = self.windows.get_mut(&p) else {
             return had;
         };
@@ -1321,7 +1382,8 @@ impl State {
         // committed before mutter froze it (measured: a click on the
         // invisible parent, title band or client area, reaches nothing and
         // leaves the dialog focused). The first frame's region comes back by
-        // itself (`input_for` is None: `follow_input_region`).
+        // itself (`input_for` is None: `follow_input_region`), and the pointer
+        // with it (`Speck`).
         let region = compositor.create_region(&self.qh, ());
         s.surface.set_input_region(Some(&region));
         region.destroy();
@@ -1358,12 +1420,16 @@ impl State {
             );
         }
         s.surface.commit();
-        let (at, shown) = s.blank.as_ref().map_or((now, false), |b| (b.at, b.shown));
+        let (at, shown, speck) = s
+            .blank
+            .take()
+            .map_or((now, false, new_speck), |b| (b.at, b.shown, b.speck));
         s.blank = Some(Blank {
             at,
             shown,
             sent: (size, geometry, scale),
             own,
+            speck,
         });
         if let Some((b, pool)) = replaced {
             b.destroy();
@@ -3307,6 +3373,10 @@ impl State {
             s.surface.frame(&self.qh, w);
             s.frame_pending = true;
         }
+        // the pointer is looked up again as this frame is shown
+        if let Some(speck) = s.blank.as_ref().and_then(|b| b.speck.as_ref()) {
+            speck.unmap();
+        }
         // its size limits as they go with this size (`limits`)
         let limits_sent = send_limits(&s.role, &mut s.limits, &shows, now);
         if commit_child {
@@ -3354,14 +3424,11 @@ impl State {
         s.committed_at = Some(std::time::Instant::now());
         s.frames += 1;
         // the real first frame replaces the invisible one (v_frozendialog):
-        // its own buffer goes, the input region comes back by itself
+        // its objects go, the input region comes back by itself
         // (follow_input_region) and the chrome the blank took off is staged
         // again (it is dirty) with this commit
         if let Some(b) = s.blank.take() {
-            if let Some((buffer, pool)) = b.own {
-                buffer.destroy();
-                pool.destroy();
-            }
+            b.destroy();
             crate::vlog!("-showwindows: first frame of {w:#x} replaces its invisible first commit");
         }
         self.paint_stats.paint_ns += paint_started.elapsed().as_nanos() as u64;
