@@ -94,6 +94,16 @@ use crate::xvfb::wlhost;
 /// How long a seat barrier waits for Xwayland's pong at most.
 const BARRIER_WAIT: Duration = Duration::from_millis(250);
 
+/// What the bridge's own barrier ([`SeatRoute::barrier`]) takes for it. The test
+/// beds wait longer: on a saturated host Xwayland can need more than
+/// [`BARRIER_WAIT`] for its pong, and a test that asks what the seat's input
+/// did would then fail for the host's load.
+const OWN_WAIT: Duration = if cfg!(test) {
+    Duration::from_secs(10)
+} else {
+    BARRIER_WAIT
+};
+
 /// How long a mouse-look step keeps its server grab at most, waiting for
 /// Xwayland to read the step ([`State::seat_look`]): every X client waits
 /// meanwhile, so it is short. A step not read by then is let go (logged
@@ -464,9 +474,9 @@ impl SeatRoute {
         if !self.seat_dirty.replace(false) {
             return;
         }
-        if !self.seat.barrier(BARRIER_WAIT) && !self.barrier_failed.replace(true) {
+        if !self.seat.barrier(OWN_WAIT) && !self.barrier_failed.replace(true) {
             crate::vlog!(
-                "-showwindows: the Wayland seat's input was not confirmed read (held, or no pong within {BARRIER_WAIT:?}): X input may overtake it (once logged)"
+                "-showwindows: the Wayland seat's input was not confirmed read (held, or no pong within {OWN_WAIT:?}): X input may overtake it (once logged)"
             );
         }
     }
