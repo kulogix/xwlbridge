@@ -36,14 +36,16 @@
 #      is printed;
 #   h. a GTK 4 window maximised and restored by the desktop ten times has its size and place from before each time; an
 #      idle one too, also tiled left (Super+Left), with the focus and without it; and when it gives itself another size
-#      and another shadow at once, it has that size, in its place.
+#      and another shadow at once, it has that size, in its place;
+#   i. a window that opens maximised and asked for no place (a plain one, a GTK 4 one) goes at its first restore where
+#      mutter puts it on R.
 # The probe reports the desktop's frame, maximized_horizontally/vertically and
 # the stacking order.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_max_axes.sh /xwlbridge
 #
-# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdefgh runs only those parts (c needs b).
+# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdefghi runs only those parts (c needs b).
 # Exit status: 0 when every check passed.
 # SPDX-License-Identifier: MIT
 set -u
@@ -51,7 +53,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_max_axes.sh /path/to/xwlbridge}
 LOOPS=${LOOPS:-1}
-ONLY=${ONLY:-abcdefgh}
+ONLY=${ONLY:-abcdefghi}
 part() { case $ONLY in *$1*) return 0 ;; esac; return 1; }
 for t in gnome-shell Xvnc python3; do
   command -v $t >/dev/null || { echo "run_max_axes.sh: $t is not installed here" >&2; exit 2; }
@@ -699,6 +701,26 @@ for s in b r; do
   done
   if [ $s = b ]; then check "GTK 4, gives itself another size and another shadow at once: that size, in its place" "$got" "540x330; 500x300; 540x330; 500x300; "
   else echo "     R, the same: $got"; fi
+done
+fi
+kill $LAST 2>/dev/null; LAST=""
+# i. the first restore of a window that opened maximised and asked for no place: one window at a time (mutter places a
+# window beside the others)
+if part i; then
+declare -A PLACE
+for kind in plain gtk4; do
+  for s in b r; do
+    t=pl$kind$s
+    if [ $kind = gtk4 ]; then gtk4 $s "$t" maximized
+    elif [ $s = b ]; then spawn :20 "" "$OUT/$t.id" firstmap "$t" 200 150 500 300 $V_ $H_ nodeco nohints
+    else spawn "$RX" "$RXAUTH" "$OUT/$t.id" firstmap "$t" 200 150 500 300 $V_ $H_ nodeco nohints; fi
+    for i in $(seq 100); do desk "$t" | grep -q 'mv=True' && break; sleep 0.1; done
+    sleep 1; echo "     $kind, $s: opens $(desk "$t")"
+    cmd "unmaximize $t"; sleep 1.2
+    PLACE[$kind$s]=$(desk "$t"); echo "     $kind, $s: restored $(desk "$t")"
+    kill $LAST 2>/dev/null; LAST=""; sleep 0.6
+  done
+  check "$kind, opened maximised with no place of its own: restored where R's is" "${PLACE[${kind}b]}" "${PLACE[${kind}r]}"
 done
 fi
 kill $LAST 2>/dev/null; LAST=""

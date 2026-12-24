@@ -4372,32 +4372,61 @@ pub(super) mod tests {
         // V26, UX-06: mutter saves the rectangle it places a toplevel at
         // before maximising it. The bridge sends the window's own requested
         // rectangle with the initial state, so the desktop can place it
-        // there first and the first unmaximise restores to it.
+        // there first and the first unmaximise restores to it. A window that
+        // asked for no place gets none: mutter chooses it at the first
+        // unmaximise (R: in the middle; run_max_axes.sh part i)
         let mut bed = bed!(false, []);
         set_sync_scale(&mut bed, 1);
         sync_features(&mut bed, &["initial-state", "initial-restore"]);
         bed.state.announce_wm().unwrap();
         let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
         let horz = bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ");
-        let w = bed.window((200, 150, 400, 300), false, &[vert, horz]);
-        bed.settle();
-        assert_eq!(
-            bed.state.sync.as_ref().unwrap().sent,
-            [Request::SetInitialState {
-                xid: w,
-                workspace: None,
-                above: false,
-                attention: false,
-                type_: 0,
-                skip_taskbar: None,
-                user_time: None,
-                no_input: None,
-                restore_rect: Some(Rect::new(200, 150, 400, 300)),
-                minimized: None,
-                maximize_axes: None,
-            }],
-            "the window's own rectangle goes with the initial state"
-        );
+        for (flags, rect) in [
+            (1, Some(Rect::new(200, 150, 400, 300))), // USPosition
+            (4, Some(Rect::new(200, 150, 400, 300))), // PPosition
+            (0, None),
+        ] {
+            bed.state.sync.as_mut().unwrap().sent.clear();
+            let w = ff_window(
+                &bed,
+                (200, 150, 400, 300),
+                false,
+                &[vert, horz],
+                EventMask::NO_EVENT,
+            );
+            let mut hints = [0u32; 18];
+            hints[0] = flags;
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            let mut sent = bed.state.sync.as_ref().unwrap().sent.clone();
+            sent.retain(|r| !matches!(r, Request::SetInitialPosition { .. }));
+            assert_eq!(
+                sent,
+                [Request::SetInitialState {
+                    xid: w,
+                    workspace: None,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: None,
+                    user_time: None,
+                    no_input: None,
+                    restore_rect: rect,
+                    minimized: None,
+                    maximize_axes: None,
+                }],
+                "hints {flags}: the window's own rectangle goes with the initial state"
+            );
+        }
     }
 
     #[cfg(feature = "gnome")]

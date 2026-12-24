@@ -7132,8 +7132,11 @@ impl State {
                     i32::from(frame_size.0),
                     i32::from(frame_size.1),
                 ));
+                // (a maximised window that asked for no place has none to
+                // come back to: mutter chooses one at its first restore, as
+                // it does for its own X windows, window.c:3486-3496)
                 let restore_rect = (has_initial_restore
-                    && (asks.maximize || maximize_axes.is_some())
+                    && (asks.maximize && hinted.is_some() || maximize_axes.is_some())
                     && !asks.fullscreen)
                     .then_some(desk);
                 sync.tell(Request::SetInitialState {

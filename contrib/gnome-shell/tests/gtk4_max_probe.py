@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""gtk4_max_probe.py TITLE [idle]: a GTK 4 window with its own title bar and shadow (500x300), for run_max_axes.sh part
-h, which has the desktop maximise and restore it (`idle`: it has no blinking text cursor, so it draws nothing while it is
-left alone). What it does not say itself: it asks for its size again, at a restore, from what it takes for its normal
-size (gdk_toplevel_present's layout), which is right only when it knew that it was maximised while it had the maximised
-size.
+"""gtk4_max_probe.py TITLE [idle|maximized]: a GTK 4 window with its own title bar and shadow (500x300), for
+run_max_axes.sh parts h and i, which have the desktop maximise and restore it (`idle`: it has no blinking text cursor, so
+it draws nothing while it is left alone; `maximized`: the same, and it opens maximised). What it does not say itself: it
+asks for its size again, at a restore, from what it takes for its normal size (gdk_toplevel_present's layout), which is
+right only when it knew that it was maximised while it had the maximised size.
 At each SIGUSR1 it gives itself another size and another shadow, 540x330 with a wide one and 500x300 with its own in turn:
 GTK sends the two in one flush, and then draws.
 Prints a line for each thing its GdkToplevel says: `state NAMES @MS` and `size WxH @MS` (logical, without the shadow).
@@ -57,5 +57,7 @@ Gtk.StyleContext.add_provider_for_display(win.get_display(), css, Gtk.STYLE_PROV
 GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, another_size)
 if sys.argv[2:]:
     text.set_cursor_visible(False)
+if 'maximized' in sys.argv[2:]:
+    win.maximize()
 win.present()
 loop.run()
