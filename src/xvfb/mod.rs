@@ -951,6 +951,9 @@ fn server_args(
                 // give X one RandR output per desktop monitor (rfb.rs); its
                 // socket is private to us.
                 "-AcceptSetDesktopSize=1",
+                // (that client asks for no picture: no copy of the screen to
+                // compare one with)
+                "-CompareFB=0",
             ]));
         }
         EngineType::Xvfb | EngineType::Builtin => {
@@ -1982,6 +1985,9 @@ struct Agent {
     /// Xvnc's private RFB socket (the one `start` gave it), for the layout
     /// requests in [`rfb`].
     rfb_socket: PathBuf,
+    /// The connection the last layout was asked on: Xvnc's frame clock, which
+    /// the clients' Present waits for, runs for it ([`rfb::Viewer`]).
+    rfb_viewer: Option<rfb::Viewer>,
     /// The desktop monitor each RandR output carries (set with the RandR 1.5
     /// monitors; used to tell an emulated output from a real one).
     monitor_outputs: Vec<u32>,
@@ -2464,6 +2470,7 @@ impl Agent {
             rfb_layout: false,
             layout_ours: false,
             rfb_socket,
+            rfb_viewer: None,
             monitor_outputs: Vec::new(),
             monitor_rects: Vec::new(),
             monitor_names: Vec::new(),
@@ -3715,7 +3722,7 @@ impl Agent {
 
     /// Gives Xvnc one RandR output and CRTC per desktop monitor through its
     /// private RFB socket (`SetDesktopSize`), with the X screen the bounding
-    /// box. The server keeps the layout after this short connection closes.
+    /// box. The connection stays open for Xvnc's frame clock.
     /// A refusal falls back to the old one-output model (and is logged once).
     fn apply_rfb_layout(&mut self, monitors: &[Monitor], w: u16, h: u16) {
         let rects: Vec<(i16, i16, u16, u16)> = monitors
@@ -3727,7 +3734,8 @@ impl Agent {
             return;
         }
         let layout = rfb::Layout::from_rects(w, h, &rects);
-        if let Err(e) = rfb::set_desktop_size(&self.rfb_socket, &layout) {
+        let viewer = rfb::set_desktop_size(&self.rfb_socket, &layout);
+        if let Err(e) = viewer.map(|v| self.rfb_viewer = Some(v)) {
             if self.rfb_layout || self.monitors.is_empty() {
                 crate::warning!(
                     "xvfb: can't ask Xvnc for the one-output-per-monitor layout ({e}); \
@@ -6430,6 +6438,7 @@ mod server_args_tests {
                 "-AcceptCutText=0",
                 "-SendCutText=0",
                 "-AcceptSetDesktopSize=1",
+                "-CompareFB=0",
             ])
         );
         assert_eq!(

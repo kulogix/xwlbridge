@@ -7,14 +7,23 @@
 //! `vncRandRCreateOutputs`). The bridge lays the desktop's monitors out as
 //! those screens, so X clients see one output and CRTC per monitor, exactly as
 //! Xwayland does. The layout is server state: it survives the client that set
-//! it, so this connection is short-lived.
+//! it.
+//!
+//! The connection stays open all the same ([`Viewer`]): Xvnc's Present
+//! extension counts vertical blanks with its frame clock, which runs at 60 Hz
+//! while a viewer is connected and at 1 Hz while none is
+//! (`VNCServerST::startFrameClock`). At 1 Hz an X client that waits for its
+//! frames to be shown draws one a second (Vulkan and OpenGL with vsync), and a
+//! GTK 4 window on Mesa's software Vulkan hangs in its frames for up to a
+//! second and crashes when it is resized meanwhile.
 //!
 //! The socket is the private one `xvfb::start` gives Xvnc (`-rfbunixpath`,
 //! mode 0600), and Xvnc runs with `-SecurityTypes None` there. Only the
-//! `ExtendedDesktopSize` pseudo-encoding (-308) is asked for, so no pixel data
-//! is ever sent.
+//! `ExtendedDesktopSize` pseudo-encoding (-308) is asked for, and never an
+//! update, so no pixel data is ever sent.
 
 use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
@@ -64,9 +73,33 @@ impl Layout {
 
 const EXTENDED_DESKTOP_SIZE: i32 = -308;
 
-/// Sends `layout` to the Xvnc listening on `path`, and waits for its answer.
-/// `Ok(())` only if the server applied it (result 0).
-pub fn set_desktop_size(path: &Path, layout: &Layout) -> io::Result<()> {
+/// A connection to Xvnc as its viewer, until it is dropped (or Xvnc ends). It
+/// asks for no picture; what Xvnc says of its own accord (a bell) is read and
+/// dropped on a thread of its own.
+#[derive(Debug)]
+pub struct Viewer(UnixStream);
+
+impl Viewer {
+    fn stay(s: UnixStream) -> io::Result<Viewer> {
+        s.set_read_timeout(None)?;
+        let mut from = s.try_clone()?;
+        std::thread::Builder::new()
+            .name("xvnc-viewer".into())
+            .spawn(move || io::copy(&mut from, &mut io::sink()))?;
+        Ok(Viewer(s))
+    }
+}
+
+impl Drop for Viewer {
+    fn drop(&mut self) {
+        // (the thread's read ends with it)
+        let _ = self.0.shutdown(Shutdown::Both);
+    }
+}
+
+/// Sends `layout` to the Xvnc listening on `path`, and stays connected: the
+/// layout is its own from then on, the frame clock runs while this is.
+pub fn set_desktop_size(path: &Path, layout: &Layout) -> io::Result<Viewer> {
     if layout.screens.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -82,8 +115,8 @@ pub fn set_desktop_size(path: &Path, layout: &Layout) -> io::Result<()> {
     s.flush()?;
     // Xvnc applies the layout and answers in its next update writer flush; the
     // caller checks the X server's actual outputs (which is the only answer
-    // that matters), so closing here is enough and never waits on a reply
-    Ok(())
+    // that matters), so nothing here waits for a reply
+    Viewer::stay(s)
 }
 
 fn handshake(s: &mut UnixStream) -> io::Result<()> {
@@ -369,6 +402,71 @@ mod tests {
                 height: 800
             }
         );
+    }
+
+    /// Xvnc's vertical blanks (`PresentNotifyMSC`) come at its frame rate while
+    /// the bridge is connected, not once a second.
+    #[test]
+    fn the_present_clock_runs_while_the_viewer_is_connected() {
+        use crate::config::EngineType;
+        use crate::xvfb::tests::TestXvfb;
+        use std::io::IoSlice;
+        use std::time::Instant;
+        use x11rb::connection::{Connection as _, RequestConnection as _};
+        use x11rb::protocol::Event;
+        use x11rb::protocol::xproto::ConnectionExt as _;
+
+        let Some(x) = TestXvfb::start_engine(EngineType::Xvnc) else {
+            eprintln!("skipped: no Xvnc here");
+            return;
+        };
+        let c = x.connect();
+        let root = c.setup().roots[0].root;
+        let Some(present) = (c.query_extension(b"Present").ok())
+            .and_then(|q| q.reply().ok())
+            .filter(|q| q.present)
+            .map(|q| q.major_opcode)
+        else {
+            eprintln!("skipped: this Xvnc has no Present");
+            return;
+        };
+        let layout = Layout::from_rects(640, 480, &[(0, 0, 640, 480)]);
+        let viewer = set_desktop_size(&x.rfb_socket().unwrap(), &layout).unwrap();
+        // (request `op` of Present with these words after its header)
+        let send = |op: u8, words: &[u32]| {
+            let mut r = vec![present, op];
+            r.extend_from_slice(&(words.len() as u16 + 1).to_ne_bytes());
+            words
+                .iter()
+                .for_each(|w| r.extend_from_slice(&w.to_ne_bytes()));
+            let sent = c.send_request_without_reply(&[IoSlice::new(&r)], Vec::new());
+            sent.unwrap();
+            c.flush().unwrap();
+        };
+        // SelectInput(eid, window, CompleteNotify), then NotifyMSC(window,
+        // serial, pad, target_msc, divisor, remainder)
+        send(3, &[c.generate_id().unwrap(), root, 2]);
+        let blank_after = |msc: u64| {
+            send(2, &[root, 0, 0, msc as u32, (msc >> 32) as u32, 0, 0, 0, 0]);
+            loop {
+                if let Event::Unknown(e) = c.wait_for_event().unwrap()
+                    && (e[0] & 0x7f, e[1]) == (35, present)
+                {
+                    return u64::from_ne_bytes(e[32..40].try_into().unwrap());
+                }
+            }
+        };
+        let mut msc = blank_after(0);
+        let start = Instant::now();
+        for _ in 0..10 {
+            msc = blank_after(msc + 1);
+        }
+        let took = start.elapsed();
+        assert!(
+            took < Duration::from_secs(3),
+            "10 blanks took {took:?}: the frame clock of a server without a viewer"
+        );
+        drop(viewer);
     }
 
     #[test]
