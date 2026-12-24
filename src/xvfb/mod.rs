@@ -1557,6 +1557,11 @@ impl BellKeyboards {
 /// keyboard and, with -showwindows or -reverseinput, on the reverse master's
 /// `reverse` (see [`BellKeyboards`]). Returns the keyboards that were
 /// selected. Without XKB (every stock engine has it) bells stay silent.
+///
+/// Changed keysyms are selected with them: from a client's first XKB request
+/// on, the X server tells it of a changed mapping (the core `MappingNotify`
+/// that [`Agent::read_mapping`] waits for, too) only if it asked, so without
+/// this a keysym that a client puts on a spare keycode was never typed.
 fn select_bells(conn: &RustConnection, reverse: Option<u16>) -> BellKeyboards {
     use x11rb::protocol::xkb::ConnectionExt as _;
     let supported = conn
@@ -1596,9 +1601,9 @@ fn select_bells(conn: &RustConnection, reverse: Option<u16>) -> BellKeyboards {
             .xkb_select_events(
                 keyboard.into(),
                 xkb::EventType::from(0u16),
-                xkb::EventType::BELL_NOTIFY,
-                xkb::MapPart::from(0u16),
-                xkb::MapPart::from(0u16),
+                xkb::EventType::BELL_NOTIFY | xkb::EventType::MAP_NOTIFY,
+                xkb::MapPart::KEY_SYMS,
+                xkb::MapPart::KEY_SYMS,
                 &xkb::SelectEventsAux::new(),
             )
             .map_err(AnyError::from)
@@ -5769,6 +5774,35 @@ mod tests {
                 (core, true),
             ]
         );
+    }
+
+    /// xdotool, x11vnc and RealVNC put a keysym that no key has on a spare
+    /// keycode right before they press it. The agent, an XKB client for its
+    /// bells, must still be told.
+    #[test]
+    fn a_real_x_server_tells_the_agent_of_a_keysym_on_a_spare_keycode() {
+        use super::Event;
+        use x11rb::connection::Connection as _;
+        use x11rb::protocol::xproto::{ConnectionExt as _, Mapping};
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let agent = xvfb.connect();
+        super::select_bells(&agent, None);
+        let client = xvfb.connect();
+        client
+            .change_keyboard_mapping(1, 248, 2, &[0x63, 0x63])
+            .unwrap()
+            .check()
+            .unwrap();
+        agent.get_input_focus().unwrap().reply().unwrap();
+        let mut told = Vec::new();
+        while let Some(ev) = agent.poll_for_event().unwrap() {
+            if let Event::MappingNotify(e) = ev {
+                told.push((e.request, e.first_keycode, e.count));
+            }
+        }
+        assert_eq!(told, [(Mapping::KEYBOARD, 248, 1)]);
     }
 
     /// The title of a shown window as mutter makes it, read from a real X

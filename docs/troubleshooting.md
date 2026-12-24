@@ -381,8 +381,9 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   the current layout has it, at any level: the bridge presses that key with the modifiers its level needs (Shift,
   ISO_Level3_Shift for AltGr), and lets the modifiers go before the client's next key. A keysym the active layout
   cannot produce is not typed (see below). An AltGr latch from the client (`ISO_Level3_Shift`) presses the keymap's
-  own level-3 key. The stock engines (`-engine xvfb`/`xvnc`) do the same with the keysyms their X server shows on
-  those keycodes.
+  own level-3 key. The stock engines (`-engine xvnc`, `xvfb`, `xwayland`) do the same with the keysyms their X server
+  shows on those keycodes when the bridge gets to the key. On a busy machine that can be too late for a program that
+  takes the keysym back, or puts the next one there, right after the key: the key is lost, or typed as the next one.
 - **Shortcuts with a non-Latin layout active** (Ctrl+C, Ctrl+V, Ctrl+Z, ... with `ru`, `uk`, `el`, `he`, `ar`):
   with Control, Alt or Super held, a keysym the current layout lacks but another layout of the compositor's
   keymap has is typed on that layout's key, pressed as it is. The compositor applies its current layout there
@@ -392,11 +393,11 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
 - **Characters that the current layout does not have**: `xdotool type 'é'` on a `us` layout types nothing, while
   still **exiting 0**. mutter types a keysym only through a key of the layout in effect, also one it is given as a
   keysym (RemoteDesktop's `NotifyKeyboardKeysym`). It does not help that another input source has the character:
-  switch to that one, or paste the text. The built-in engine's log names each such keysym once: `keysym 0xe9 is on no
-  key of the desktop's keyboard layouts, so it is not typed`. Keys that GNOME's keymap has but X has no keycode for
-  are typed with the built-in engine on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a client that asks for the
-  keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels reachable only through a locking modifier (keypad
-  digits with NumLock off) are not typed either.
+  switch to that one, or paste the text. The log names each such keysym once: `keysym 0xe9 is on no key of the
+  desktop's keyboard layouts, so it is not typed` (a stock engine can miss it for `xdotool type`, which takes the
+  keysym back at once). Keys that GNOME's keymap has but X has no keycode for are typed on GNOME 46+ (`xdotool key
+  XF86Fn`; `€` too, for a client that asks for the keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels
+  reachable only through a locking modifier (keypad digits with NumLock off) are not typed either.
 - The core keyboard mapping (`GetKeyboardMapping`, `xmodmap -pke`) is laid out as Xorg's: levels 1 and 2 in
   columns 0 and 1, AltGr levels in columns 4 and 5 (7 keysyms per keycode), so tools that pick modifiers by column
   (xte, x11vnc) press ISO_Level3_Shift for AltGr characters. Unlike Xorg, columns 2 and 3 (group 2) are left empty
