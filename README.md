@@ -232,8 +232,8 @@ xwlbridge run -- java -jar my-robot-tests.jar
 
 xdotool typing and a click were tested on Ubuntu 26.04. Java's `Robot` uses the RemoteDesktop/ScreenCast portal on
 Wayland unless `-Dawt.robot.screenshotMethod=x11` keeps it on X11; `xwlbridge run` sets that option through
-`JAVA_TOOL_OPTIONS`. On GNOME, characters outside the current keyboard layout are typed too; on the wlr backend they are
-not.
+`JAVA_TOOL_OPTIONS`. Tools can type the characters that the desktop's current keyboard layout has (see
+[Limitations](#limitations)).
 
 ### Screenshot tools
 
@@ -299,7 +299,7 @@ Report vulnerabilities privately through GitHub's private vulnerability reportin
 
 - X clients do not see what the local user types and clicks in GNOME and in Wayland apps (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work. With `-showwindows` they see the input on the X windows it shows.
 - Stock engines do not follow GNOME's pointer position.
-- On the wlr backend, characters outside the current keyboard layout are not typed. On GNOME they are.
+- Characters that the desktop's current keyboard layout does not have (`é` under a US layout) are not typed, whether a VNC viewer or `xdotool type` sends them. Paste them, or add a layout that has them and switch to it.
 - GNOME's Wayland windows are not X windows: wmctrl and `xdotool search` see only the windows `-showwindows` shows (through `_NET_CLIENT_LIST`), never native Wayland ones.
 - Xvnc gets one RandR output per monitor. Xvfb has a fixed screen and Xwayland follows the desktop's size, both with one output for the whole desktop.
 - Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock, unless the lock-screen extension in [contrib/gnome-shell](contrib/gnome-shell/README.md) is enabled.

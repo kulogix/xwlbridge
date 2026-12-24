@@ -46,7 +46,9 @@ xwlbridge sh -c 'xkbcomp -xkb "$DISPLAY" - | head'
 xwlbridge -engine xvnc -showwindows sh -c 'sleep 2; xkbcomp -xkb -i "$(xinput list --id-only "xwlbridge-reverse keyboard")" "$DISPLAY" - | head'
 
 # test typing through XKB (xdotool needs it)
-xwlbridge xdotool sleep 1 type 'Hello World!'
+# note: the bridge stops with the command, and input still on its way is lost, so a command that types or clicks needs a
+#       wait at its end (--args 1: xdotool would type the "sleep 1" too)
+xwlbridge xdotool sleep 1 type --args 1 'Hello World!' sleep 1
 
 # test shifted keys
 # note: you can run wev to see events
@@ -362,7 +364,8 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   group. XTest keycodes are interpreted by the compositor in whatever group *it* is in, and the bridge cannot
   switch that, so the X side follows it instead. GNOME switches between up to four input sources by locking a
   group of one keymap (no new keymap); with the GNOME backend the bridge follows that switch while it has a
-  session (mutter reports the group to its input connection), and, on a stock engine with `-showwindows`, while a
+  session (mutter reports the group to its input connection, from GNOME 49 on; 46 to 48 don't, and the first input
+  source counts there whichever is in use), and, on a stock engine with `-showwindows`, while a
   shown window has the keyboard (mutter reports it to that window too); X clients are told about the new keyboard
   as for a new keymap. Between sessions the last known group is kept, and input typed while no session runs is
   replayed on the keys that have its keysyms in the layout the next session reports (a switch made meanwhile is
@@ -377,20 +380,23 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   pynput and RealVNC Server do for a keysym they find nowhere else. Pressing such a keycode types its keysym where
   the current layout has it, at any level: the bridge presses that key with the modifiers its level needs (Shift,
   ISO_Level3_Shift for AltGr), and lets the modifiers go before the client's next key. A keysym the active layout
-  cannot produce is injected with mutter RemoteDesktop's `NotifyKeyboardKeysym` (GNOME 46+), and released as that
-  keysym even if the keymap changed meanwhile; an older mutter still drops it. An AltGr latch from the client
-  (`ISO_Level3_Shift`) presses the keymap's own level-3 key. The stock engines (`-engine xvfb`/`xvnc`) do the
-  same with the keysyms their X server shows on those keycodes.
+  cannot produce is not typed (see below). An AltGr latch from the client (`ISO_Level3_Shift`) presses the keymap's
+  own level-3 key. The stock engines (`-engine xvfb`/`xvnc`) do the same with the keysyms their X server shows on
+  those keycodes.
 - **Shortcuts with a non-Latin layout active** (Ctrl+C, Ctrl+V, Ctrl+Z, ... with `ru`, `uk`, `el`, `he`, `ar`):
   with Control, Alt or Super held, a keysym the current layout lacks but another layout of the compositor's
   keymap has is typed on that layout's key, pressed as it is. The compositor applies its current layout there
   (Ctrl + Cyrillic_es), and GTK, Qt and GNOME match the shortcut on that key, exactly as for a local user. GNOME
-  keeps a Latin layout in every keymap for this. Without such a modifier the keysym is injected as a keysym
-  (GNOME 46+), so it types that character rather than the current layout's character on its key.
-- **Characters that the current layout does not have**: `xdotool type 'é'` on a `us` layout is injected with
-  `NotifyKeyboardKeysym` on GNOME 46+ (and types nothing on an older mutter, while still **exiting 0**; the bridge
-  logs the keysym once per client). Levels reachable only through a locking modifier (keypad digits with NumLock
-  off) are not typed either.
+  keeps a Latin layout in every keymap for this. Without such a modifier the keysym is a character the current
+  layout does not have, and types nothing rather than the current layout's character on its key.
+- **Characters that the current layout does not have**: `xdotool type 'é'` on a `us` layout types nothing, while
+  still **exiting 0**. mutter types a keysym only through a key of the layout in effect, also one it is given as a
+  keysym (RemoteDesktop's `NotifyKeyboardKeysym`). It does not help that another input source has the character:
+  switch to that one, or paste the text. The built-in engine's log names each such keysym once: `keysym 0xe9 is on no
+  key of the desktop's keyboard layouts, so it is not typed`. Keys that GNOME's keymap has but X has no keycode for
+  are typed with the built-in engine on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a client that asks for the
+  keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels reachable only through a locking modifier (keypad
+  digits with NumLock off) are not typed either.
 - The core keyboard mapping (`GetKeyboardMapping`, `xmodmap -pke`) is laid out as Xorg's: levels 1 and 2 in
   columns 0 and 1, AltGr levels in columns 4 and 5 (7 keysyms per keycode), so tools that pick modifiers by column
   (xte, x11vnc) press ISO_Level3_Shift for AltGr characters. Unlike Xorg, columns 2 and 3 (group 2) are left empty

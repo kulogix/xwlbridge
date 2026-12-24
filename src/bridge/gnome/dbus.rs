@@ -23,8 +23,9 @@ pub const SC: &str = "org.gnome.Mutter.ScreenCast";
 pub const DC: &str = "org.gnome.Mutter.DisplayConfig";
 const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 
-/// Injects a keysym the desktop keymap can't produce (`NotifyKeyboardKeysym`,
-/// mutter 46+): `(keysym, press)`, returning whether the call landed.
+/// Sends a keysym the bridge has no key for (`NotifyKeyboardKeysym`, mutter
+/// 46+): `(keysym, press)`, returning whether the call landed, which says
+/// nothing about typing: mutter drops a keysym that its layout in effect lacks.
 pub type KeysymInjector = Arc<dyn Fn(u32, bool) -> bool + Send + Sync>;
 const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";

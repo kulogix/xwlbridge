@@ -216,9 +216,9 @@ rm -rf ~/.local/share/xwlbridge/used ~/.local/share/xwlbridge/early-entries.*
 | 51 (Arch 51.0) | container smoke 9/9 on builtin, xvnc, xvfb | works |
 | 50 (Ubuntu 26.04: 50.1; openSUSE Tumbleweed: 50.5) | real desktops, VMs, containers | primary platform |
 | 49 (Fedora 43: 49.8; AlmaLinux 10.2: 49.4) | real sessions in VMs, container smoke | works |
-| 48 (Debian 13: 48.7) | real session in a VM, multi-monitor and scaling, container smoke 9/9 | works |
-| 47 (Fedora 41) | real session in a VM | works |
-| 46 (Ubuntu 24.04: 46.2) | real session in a VM, container smoke 9/9 | works; the cursor is drawn into the picture (cursor metadata can crash mutter 46) |
+| 48 (Debian 13: 48.7) | real session in a VM, multi-monitor and scaling, container smoke 9/9 | works; typing does not follow a switch of the input source ([limitations.md](limitations.md)) |
+| 47 (Fedora 41) | real session in a VM | works; typing does not follow a switch of the input source, as on 48 |
+| 46 (Ubuntu 24.04: 46.2) | real session in a VM, container smoke 9/9 | works; the cursor is drawn into the picture (cursor metadata can crash mutter 46); typing does not follow a switch of the input source, as on 48 |
 | 45 and older (RHEL 9: mutter 40) | package inspection | not supported: no ConnectToEIS, picture without input; use GNOME on Xorg there |
 | labwc 0.9 (Raspberry Pi OS, Debian 13, aarch64, Raspberry Pi 5) | native build and headless labwc tests | wlr backend + builtin works (input, clipboard, picture exact); `-engine xwayland` 17-18 of 18 checks per run in a labwc container |
 | sway and other wlroots compositors | upstream backend | not re-tested in this fork beyond labwc |

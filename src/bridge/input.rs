@@ -81,8 +81,9 @@ pub trait VirtualKeyboard: Send + Sync {
     fn keymap(&self, format: u32, fd: BorrowedFd, size: u32);
     fn key(&self, time: u32, key: u32, state: u32);
     fn modifiers(&self, depressed: u32, latched: u32, locked: u32, group: u32);
-    /// Injects a keysym the keymap cannot produce (`mutter`'s
-    /// `NotifyKeyboardKeysym`). Returns whether the backend has it; the
+    /// Sends a keysym the bridge has no key for (mutter's
+    /// `NotifyKeyboardKeysym`, which types it only if a key of the layout in
+    /// effect has it). Returns whether the backend has such a call; the
     /// default (Wayland virtual keyboards, wlr) does not, so callers fall
     /// back to dropping the key as before.
     fn keysym(&self, _keysym: u32, _state: u32) -> bool {
@@ -106,6 +107,26 @@ const BTN_EXTRA: u32 = 0x114;
 
 /// Wayland axis units per wheel notch, matching wlroots/libinput.
 const WHEEL_NOTCH: f64 = 15.0;
+
+/// At most this many distinct keysyms are logged ([`Input::log_keysym`]): a
+/// client cycling through keysyms can't grow the log or the set.
+const KEYSYM_LOG_MAX: usize = 32;
+
+/// Every keysym `keymap` has on a key: in any layout, at any level and on any
+/// keycode, also those above 255, which X has no number for.
+fn keymap_keysyms(keymap: &Keymap) -> HashSet<u32> {
+    let mut out = HashSet::new();
+    for &kc in keymap.iter_keycodes() {
+        for layout in 0..keymap.num_layouts_for_key(kc).unwrap_or(0) {
+            for level in 0..keymap.num_levels_for_key(kc, layout) {
+                if let Ok(syms) = keymap.key_get_syms_by_level(kc, layout, level) {
+                    out.extend(syms.iter().map(|s| s.raw()));
+                }
+            }
+        }
+    }
+    out
+}
 
 pub struct Input {
     width: AtomicI32,
@@ -132,6 +153,12 @@ pub struct Input {
     state: Mutex<InputState>,
     /// X buttons that were not mapped to a BTN_* code and logged already.
     unsupported_buttons: Mutex<HashSet<u8>>,
+    /// Every keysym on the compositor's keymap ([`keymap_keysyms`]); `None`
+    /// until one is known.
+    keysyms: Mutex<Option<HashSet<u32>>>,
+    /// Keysyms outside the layout in effect that were logged already
+    /// ([`log_keysym`](Self::log_keysym)).
+    logged_keysyms: Mutex<HashSet<u32>>,
     policy: InputPolicy,
     /// Input waiting for devices an on-demand backend is creating.
     on_demand: Mutex<OnDemand>,
@@ -473,6 +500,8 @@ impl Input {
             layout: Mutex::new(None),
             state: Mutex::new(InputState::default()),
             unsupported_buttons: Mutex::new(HashSet::new()),
+            keysyms: Mutex::new(None),
+            logged_keysyms: Mutex::new(HashSet::new()),
             policy,
             on_demand: Mutex::new(OnDemand::default()),
             last_demand_ms: AtomicU64::new(0),
@@ -999,6 +1028,7 @@ impl Input {
             .ok()
             .and_then(|ctx| Keymap::new_from_string(ctx, text, KeymapFormat::TextV1, 0).ok())
             .map(State::new);
+        *lock(&self.keysyms) = state.as_ref().map(|s| keymap_keysyms(s.get_keymap()));
         let Some(mut state) = state else { return };
         // replay held keys so a keymap change doesn't drop modifiers that are
         // still down
@@ -1407,8 +1437,8 @@ impl Input {
         self.inject(client, type_, detail, x, y);
     }
 
-    /// Injects a keysym the compositor keymap can't produce (a character
-    /// outside the layout, or an AltGr character when the layout has one).
+    /// Handles a keysym the bridge has no key for in the layout in effect (see
+    /// [`inject_keysym`](Self::inject_keysym) for what is typed).
     /// Used by [`keymap::Synth`](crate::bridge::keymap::Synth).
     #[allow(dead_code)] // only the gnome backend's keyboard can inject keysyms
     pub fn fake_keysym(&self, client: u32, press: bool, sym: u32) {
@@ -1426,11 +1456,31 @@ impl Input {
         self.inject_keysym(client, press, sym);
     }
 
-    /// Handles a keysym the compositor's keymap can't produce: its virtual
-    /// keyboard may inject it directly (`NotifyKeyboardKeysym`); a backend
-    /// without that drops it, as before. Presses and releases are paired by
-    /// the caller (keymap::Synth), so a keymap change can't mismatch them.
+    /// Handles a keysym the bridge has no key for in the layout in effect: the
+    /// virtual keyboard may take it as a keysym (`NotifyKeyboardKeysym`); a
+    /// backend without that drops it, as before. mutter types a keysym only
+    /// through a key of *its* layout in effect, and otherwise warns and drops
+    /// it, while the call succeeds. So one that is nowhere on the keymap isn't
+    /// sent: the call would type nothing, and all other input waits for its
+    /// answer. The rest is sent, because mutter can have a key where the
+    /// bridge has none: above keycode 255 (XF86Fn, and € in every layout), or
+    /// (GNOME 46 to 48, which don't report a switch of the input source) in
+    /// the layout it switched to.
+    /// Presses and releases are paired by the caller (keymap::Synth), so a
+    /// keymap change can't mismatch them; the release of a press that wasn't
+    /// sent is dropped as nobody's.
     fn inject_keysym(&self, client: u32, press: bool, sym: u32) {
+        if press
+            && lock(&self.keysyms)
+                .as_ref()
+                .is_some_and(|k| !k.contains(&sym))
+        {
+            self.log_keysym(
+                sym,
+                "on no key of the desktop's keyboard layouts, so it is not typed",
+            );
+            return;
+        }
         let send = {
             let mut st = lock(&self.state);
             let st = &mut *st;
@@ -1469,8 +1519,33 @@ impl Input {
         }
         let guard = self.backend.read().unwrap_or_else(PoisonError::into_inner);
         let Some(b) = guard.as_ref() else { return };
-        if b.keyboard.keysym(sym, press as u32) {
+        let sent = b.keyboard.keysym(sym, press as u32);
+        if sent {
             (b.flush)();
+        }
+        if press {
+            self.log_keysym(
+                sym,
+                if sent {
+                    "not in the desktop's current keyboard layout as the bridge knows it; \
+                     GNOME types it only if it finds a key for it"
+                } else {
+                    "not in the desktop's current keyboard layout, so it is not typed"
+                },
+            );
+        }
+    }
+
+    /// Logs what becomes of a keysym outside the layout in effect: one line per
+    /// keysym, for at most [`KEYSYM_LOG_MAX`] of them.
+    fn log_keysym(&self, sym: u32, what: &str) {
+        let mut logged = lock(&self.logged_keysyms);
+        if logged.len() < KEYSYM_LOG_MAX && logged.insert(sym) {
+            let last = logged.len() == KEYSYM_LOG_MAX;
+            crate::log!(
+                "keysym {sym:#x} is {what}{}",
+                if last { " (no more such lines)" } else { "" }
+            );
         }
     }
 
@@ -1831,6 +1906,67 @@ mod tests {
         i.fake_keysym(A, true, 0xe9);
         i.fake_keysym(A, false, 0xe9);
         assert!(log.take().is_empty(), "dropped, as before the fix");
+    }
+
+    /// mutter drops a keysym that no key has, but only after the bridge has
+    /// waited for its answer (up to 5 s) with all other input behind it: it
+    /// isn't sent, and logged once. What mutter may have a key for still goes.
+    #[test]
+    fn a_keysym_on_no_key_of_the_keymap_is_not_sent_and_logged_once() {
+        let (i, log) = input(InputPolicy::default());
+        let press = |sym| {
+            i.fake_keysym(A, true, sym);
+            i.fake_keysym(A, false, sym);
+        };
+        i.set_modifier_keymap(include_str!("testdata/mutter50_us.xkb"));
+        let ((), lines) = crate::logcap::capture(|| {
+            for _ in 0..3 {
+                press(0xe9); // é
+            }
+            press(0xdf); // ß
+        });
+        assert_eq!(log.take(), Vec::<String>::new(), "no call for é and ß");
+        let lines: Vec<_> = lines.iter().filter(|(_, l)| l.contains("keysym")).collect();
+        assert_eq!(lines.len(), 2, "one line per character: {lines:?}");
+        assert!(lines[0].1.contains("0xe9") && lines[1].1.contains("0xdf"));
+        // on keys X has no number for (keycodes 472 and 443), but mutter has
+        press(0x100811d0); // XF86Fn
+        press(0x20ac); // €
+        assert_eq!(
+            log.take(),
+            vec!["s100811d0+", "s100811d0-", "s20ac+", "s20ac-"]
+        );
+        // us and de: GNOME 46 to 48 may be in de without the bridge knowing
+        i.set_modifier_keymap(include_str!("testdata/xkbcommon113_us_de.xkb"));
+        press(0xf6); // ö
+        press(0x436); // ж
+        assert_eq!(log.take(), vec!["sf6+", "sf6-"]);
+        // a keymap that can't be read says nothing about a keysym
+        i.set_modifier_keymap("no keymap");
+        press(0xe9);
+        assert_eq!(log.take(), vec!["se9+", "se9-"]);
+    }
+
+    /// A press sent before the keymap changed is released all the same, and one
+    /// that waited for the session is judged by the keymap the session brings.
+    #[test]
+    fn keysyms_and_a_keymap_change() {
+        let us = include_str!("testdata/mutter50_us.xkb");
+        let us_de = include_str!("testdata/xkbcommon113_us_de.xkb");
+        let (i, log) = input(InputPolicy::default());
+        i.set_modifier_keymap(us_de);
+        i.fake_keysym(A, true, 0xf6);
+        i.set_modifier_keymap(us);
+        i.fake_keysym(A, false, 0xf6);
+        assert_eq!(log.take(), vec!["sf6+", "sf6-"]);
+        let (i, log, _) = on_demand();
+        i.set_modifier_keymap(us);
+        i.fake_keysym(A, true, 0xf6);
+        i.fake_keysym(A, false, 0xf6);
+        i.set_modifier_keymap(us_de);
+        install(&i, &log);
+        i.replay_pending();
+        assert_eq!(log.take(), vec!["sf6+", "sf6-"]);
     }
 
     #[test]

@@ -262,11 +262,11 @@ impl KeyTable {
 /// xdotool, x11vnc, pynput and RealVNC's server do for a keysym they find on
 /// no key): the keysym's key, pressed through [`KeyTable::plan`] with the
 /// modifiers its level needs held around it. A keysym the active layout
-/// cannot produce at all is injected as a keysym instead
-/// (`NotifyKeyboardKeysym`), so characters outside the layout (é, €, ß on
-/// "us") are typed rather than lost. Kept per X client (on a stock engine,
-/// per X server). Shared by the built-in engine's XTest and the stock
-/// engines' agent, so both type such keysyms the same way.
+/// cannot produce goes on as a keysym; [`Input`](crate::bridge::input::Input)
+/// says what comes of it (a character that no layout of the desktop has, é on
+/// "us", is not typed). Kept per X client (on a stock engine, per X server).
+/// Shared by the built-in engine's XTest and the stock engines' agent, so both
+/// type such keysyms the same way.
 ///
 /// The modifiers are only for that key: they go up before any other key of
 /// the client's goes down, and the whole thing is released by a release of
@@ -430,7 +430,7 @@ impl Synth {
             None => {
                 if sym != 0 {
                     crate::vlog!(
-                        "{log} spare keycode {kc} (keysym {sym:#x}) down: injecting the keysym"
+                        "{log} spare keycode {kc} (keysym {sym:#x}) down: no key has it, on as a keysym"
                     );
                     out.push(KeyEvent::Keysym { press: true, sym });
                     self.held.insert(kc, Held::Keysym { sym });

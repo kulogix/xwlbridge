@@ -185,9 +185,8 @@ AlmaLinux 10.2: it worked through the bridge with `-engine xwayland`, unattended
 The helper files were renamed for 0.1.0 and were not re-run with TeamViewer after the renaming.
 
 Known gaps on the bridge side:
-- Characters that the desktop's keyboard layout does not have are injected as keysyms, which needs GNOME 46 or newer;
-  an older mutter drops them. AltGr (level-3) characters that TeamViewer types with an XKB latch arrive as that
-  character.
+- Characters that the desktop's current keyboard layout does not have are not typed ([limitations.md](limitations.md)).
+  AltGr (level-3) characters that TeamViewer types with an XKB latch arrive as that character.
 - With `-engine xwayland` all monitors are one output. With `-engine xvnc` each monitor is an output of its own since
   0.3.0; TeamViewer was tested before that.
 - A bridge restart ends the vendor's session. Reconnecting works once its processes restart.
