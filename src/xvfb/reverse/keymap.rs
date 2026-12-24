@@ -499,6 +499,8 @@ pub(super) struct Keymaps {
 
 impl Keymaps {
     /// Initialises XKB on the reverse thread's X connection (XkbUseExtension: every other XKB request needs it).
+    /// From then on the X server tells it of a changed modifier map, with the core MappingNotify too
+    /// (`State::refresh_modmap`), only if it asks for that part, so it does.
     pub fn new(x: &RustConnection, xauthority: PathBuf) -> Keymaps {
         let xkb = match x.xkb_use_extension(1, 0).map(|c| c.reply()) {
             Ok(Ok(r)) if r.supported => Ok(()),
@@ -510,6 +512,15 @@ impl Keymaps {
             crate::warning!(
                 "-showwindows: no XKB 1.0 on the X server ({e}): shown windows type with its default keymap"
             );
+        } else if let Ok(c) = x.xkb_select_events(
+            xkb::ID::USE_CORE_KBD.into(),
+            xkb::EventType::from(0u16),
+            xkb::EventType::MAP_NOTIFY,
+            xkb::MapPart::MODIFIER_MAP,
+            xkb::MapPart::MODIFIER_MAP,
+            &xkb::SelectEventsAux::new(),
+        ) {
+            c.ignore_error();
         }
         Keymaps {
             xkb: xkb.is_ok(),

@@ -12496,8 +12496,8 @@ impl State {
     /// needs it then reads the cache, no round trip. The cache follows the
     /// bridge's own keymap loads (startup, `desktop_keymap`, which puts the
     /// desktop's keymap on the reverse keyboard and every keyboard attached
-    /// to it, so a slave switch changes nothing) and core MappingNotify; the
-    /// bridge selects no XKB events.
+    /// to it, so a slave switch changes nothing) and core MappingNotify, for
+    /// a client's change (`Keymaps::new` asks for those).
     fn refresh_modmap(&mut self) {
         self.modmap = kbdstate::modifier_map(&self.x, self.devs.keyboard).unwrap_or_default();
     }

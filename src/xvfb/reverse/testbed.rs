@@ -26664,6 +26664,36 @@ pub(super) mod tests {
         assert!(bed.mutter.books().errors.is_empty());
     }
 
+    /// A client whose keyboard is the reverse master's (one with a shown
+    /// window) changes its modifier map, as xmodmap does: the bridge, an XKB
+    /// client, is told and its cached map follows.
+    #[test]
+    fn the_cached_modifier_map_follows_a_client_that_changes_it() {
+        use crate::xvfb::reverse::kbdstate::modifier_keycode_in;
+        let mut bed = bed!(true, []);
+        bed.client
+            .xinput_xi_set_client_pointer(x11rb::NONE, bed.state.devs.pointer)
+            .unwrap()
+            .check()
+            .unwrap();
+        bed.settle();
+        assert_eq!(modifier_keycode_in(&bed.state.modmap, 8), Some(64));
+        // Mod1 on the Super key alone
+        let map = bed.client.get_modifier_mapping().unwrap().reply().unwrap();
+        let per = usize::from(map.keycodes_per_modifier());
+        let mut codes = map.keycodes;
+        codes.iter_mut().filter(|c| **c == 133).for_each(|c| *c = 0);
+        codes[3 * per..4 * per].fill(0);
+        codes[3 * per] = 133;
+        let set = bed.client.set_modifier_mapping(&codes).unwrap();
+        assert_eq!(
+            set.reply().unwrap().status,
+            x11rb::protocol::xproto::MappingStatus::SUCCESS
+        );
+        bed.settle();
+        assert_eq!(modifier_keycode_in(&bed.state.modmap, 8), Some(133));
+    }
+
     /// K: a drag that ends without a keyboard enter applies the deferred
     /// leave as before.
     #[test]
