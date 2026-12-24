@@ -1550,8 +1550,11 @@ impl Connection {
                 // once per client and request: an app that keeps sending one
                 // (663 ListFonts from one client in a stored log) adds no lines
                 if self.fixme_logged.insert(fixme_key(major, minor)) {
+                    // its name alone: it can hold a text that the app draws
+                    let request = format!("{other:?}");
+                    let name = request.split('(').next().unwrap_or_default();
                     crate::fixme!(
-                        "[c{}] request {major}.{minor} ({other:?}) is unhandled and needs a stub or \
+                        "[c{}] request {major}.{minor} ({name}) is unhandled and needs a stub or \
                          implementation, sent error{} (not logged again for this client)",
                         self.id,
                         if replied {
@@ -1692,11 +1695,12 @@ impl Connection {
             Err(crate::bridge::keymap::MappingRefused::InUse(kc)) => {
                 if !std::mem::replace(&mut self.mapping_refusal_logged, true) {
                     crate::warning!(
-                        "[c{}] client asked to change keycode {kc}, which the compositor keyboard \
-                         uses; it can't be changed from X, sent BadImplementation (not logged again \
-                         for this client)",
+                        "[c{}] client asked to change a keycode that the compositor keyboard uses; \
+                         it can't be changed from X, sent BadImplementation (not logged again for \
+                         this client)",
                         self.id
                     );
+                    crate::vlog!("[c{}] the keycode it asked to change is {kc}", self.id);
                 }
                 self.send_error(xproto::IMPLEMENTATION_ERROR, major, 0)
             }
@@ -3091,7 +3095,7 @@ mod tests {
         assert_eq!(fixme.len(), 2, "one line per client: {fixme:?}");
         for (min, line) in &fixme {
             assert_eq!(*min, 1, "shown unless -quiet: {line}");
-            assert!(line.contains("request 49.0"), "{line}");
+            assert!(line.contains("request 49.0 (ListFonts) is"), "{line}");
             assert!(
                 line.ends_with("(not logged again for this client)"),
                 "{line}"

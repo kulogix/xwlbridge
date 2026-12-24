@@ -435,7 +435,7 @@ impl Synth {
                     out.push(KeyEvent::Keysym { press: true, sym });
                     self.held.insert(kc, Held::Keysym { sym });
                 } else if self.warned.len() < SYNTH_WARN_MAX && self.warned.insert(sym) {
-                    crate::warning!("{log} spare keycode {kc} has no keysym");
+                    crate::warning!("{log} pressed a spare keycode that has no keysym");
                 }
             }
         }

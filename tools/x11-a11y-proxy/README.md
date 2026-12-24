@@ -74,7 +74,7 @@ tools/x11-a11y-proxy/x11-a11y-proxy --display :20
 
 Options: `--match REGEX` (titles), `--inferred auto|off|only`, `--a11y-wait S` (default 4), `--uidet "CMD"` or
 `--uidet-fifo DIR` (OCR + detector sidecar), `--no-settings`, `--settings-only`, `--no-modsync`, `--title-prefix`,
-`--log FILE`, `-v` (with it the log has every GTK focus change); `X11_A11Y_PROXY_READER_TRACE=FILE` writes every
+`--log FILE`, `-v` (with it the log has every GTK focus change and every key typed); `X11_A11Y_PROXY_READER_TRACE=FILE` writes every
 AT-SPI event the reader receives. With a bridge built without `-a11ybus` the proxy starts the private bus itself (and
 sets the root property); without `-reverseinput` keys go through the core keyboard (the bridge's per-client XTest
 attribution keeps them off the desktop while the app has the X focus) and clicks are refused (the agent's input

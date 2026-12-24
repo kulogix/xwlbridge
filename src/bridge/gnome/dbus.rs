@@ -23,10 +23,12 @@ pub const SC: &str = "org.gnome.Mutter.ScreenCast";
 pub const DC: &str = "org.gnome.Mutter.DisplayConfig";
 const RD_SESSION: &str = "org.gnome.Mutter.RemoteDesktop.Session";
 
-/// Sends a keysym the bridge has no key for (`NotifyKeyboardKeysym`, mutter
-/// 46+): `(keysym, press)`, returning whether the call landed, which says
-/// nothing about typing: mutter drops a keysym that its layout in effect lacks.
-pub type KeysymInjector = Arc<dyn Fn(u32, bool) -> bool + Send + Sync>;
+/// Types what the X keyboard has no key for, on the session's own virtual
+/// keyboard: `(method, code, press)`, a keysym with `NotifyKeyboardKeysym`
+/// (mutter 46+) or a key's evdev code with `NotifyKeyboardKeycode`. Returns
+/// whether the call landed, which says nothing about typing: mutter drops a
+/// keysym that its layout in effect lacks, and names it in its log.
+pub type KeysymInjector = Arc<dyn Fn(&'static str, u32, bool) -> bool + Send + Sync>;
 const SC_SESSION: &str = "org.gnome.Mutter.ScreenCast.Session";
 const SC_STREAM: &str = "org.gnome.Mutter.ScreenCast.Stream";
 
@@ -676,12 +678,12 @@ impl Session {
         }
         let conn = self.conn.clone();
         let path = self.rd_path.clone();
-        Some(Arc::new(move |keysym, press| {
+        Some(Arc::new(move |method, code, press| {
             let Ok(rds) = Proxy::new(&conn, RD, path.clone(), RD_SESSION) else {
                 return false;
             };
-            let args: KeysymArgs = (keysym, press);
-            rds.call_method("NotifyKeyboardKeysym", &args).is_ok()
+            let args: KeysymArgs = (code, press);
+            rds.call_method(method, &args).is_ok()
         }))
     }
 

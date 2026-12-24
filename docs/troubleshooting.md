@@ -24,7 +24,7 @@ GNOME is supported through mutter's own D-Bus APIs (`-backend gnome`), without t
 
 ### Ensuring the X server works with Xlib
 
-This is the second thing you should check if you have issues. You can add `-verbose -xtrace` after `xwlbridge` for debug output.
+This is the second thing you should check if you have issues. You can add `-verbose -xtrace` after `xwlbridge` for debug output. A log made with either of them holds what was typed (as keys and characters), so type no password while you make one, and look through it before you give it to somebody.
 
 ```bash
 # test handshake, extensions, props
@@ -110,7 +110,7 @@ If you're using `ext_image_copy_capture_v1` and see a mesage like `ext capture f
 
 If you see a warning about `client selected events we don't deliver`, it's usually harmless unless your problem is directly related to a listed event.
 
-`fixme: [cN] request M.m (...) is unhandled and needs a stub or implementation` (built-in engine): client N sent a
+`fixme: [cN] request M.m (NAME) is unhandled and needs a stub or implementation` (built-in engine): client N sent a
 request the built-in engine does not implement (it has no windows or fonts; `ListFonts` is the usual one), and got
 a BadImplementation error for it. It is logged once per client and request, however often the client sends it, and
 `-quiet` hides it. If an app you need sends it, use a stock engine (`-engine xvnc`, `xvfb` or `xwayland`), or the
@@ -391,13 +391,17 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   keeps a Latin layout in every keymap for this. Without such a modifier the keysym is a character the current
   layout does not have, and types nothing rather than the current layout's character on its key.
 - **Characters that the current layout does not have**: `xdotool type 'é'` on a `us` layout types nothing, while
-  still **exiting 0**. mutter types a keysym only through a key of the layout in effect, also one it is given as a
-  keysym (RemoteDesktop's `NotifyKeyboardKeysym`). It does not help that another input source has the character:
-  switch to that one, or paste the text. The log names each such keysym once: `keysym 0xe9 is on no key of the
-  desktop's keyboard layouts, so it is not typed` (a stock engine can miss it for `xdotool type`, which takes the
-  keysym back at once). Keys that GNOME's keymap has but X has no keycode for are typed on GNOME 46+ (`xdotool key
-  XF86Fn`; `€` too, for a client that asks for the keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels
-  reachable only through a locking modifier (keypad digits with NumLock off) are not typed either.
+  still **exiting 0**. mutter types a character only through a key of the layout in effect. It does not help that
+  another input source has it: switch to that one, or paste the text. The log says once `an X client typed a
+  character that the desktop's current keyboard layout does not have`. It does not name the character, because such
+  lines in a row are what somebody typed; `-verbose` names each (a stock engine can miss it for `xdotool type`, which
+  takes the keysym back at once). On GNOME 49 and later such a character is not sent to GNOME. GNOME 46 to 48 don't
+  say which layout is in use, so there the bridge sends a character that any of the input sources has
+  (RemoteDesktop's `NotifyKeyboardKeysym`); if the one in use lacks it, GNOME writes it to its own log
+  (`journalctl --user -b`, `No keycode found for keyval`). Keys that GNOME's keymap has but X has no keycode for are
+  typed on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a client that asks for the keysym `EuroSign`, which
+  `xdotool type '€'` doesn't). Levels reachable only through a locking modifier (keypad digits with NumLock off) are
+  not typed either.
 - The core keyboard mapping (`GetKeyboardMapping`, `xmodmap -pke`) is laid out as Xorg's: levels 1 and 2 in
   columns 0 and 1, AltGr levels in columns 4 and 5 (7 keysyms per keycode), so tools that pick modifiers by column
   (xte, x11vnc) press ISO_Level3_Shift for AltGr characters. Unlike Xorg, columns 2 and 3 (group 2) are left empty

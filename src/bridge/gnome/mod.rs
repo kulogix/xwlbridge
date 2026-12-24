@@ -1756,14 +1756,27 @@ impl Backend {
         if let Some(group) = up.group {
             self.set_group(group);
         }
+        self.tell_active_layout();
         self.install_input();
         self.replay_input();
     }
 
+    /// Tells `Input` which layout is in effect, if this mutter reports it. (A
+    /// layout known from a shown window alone is that of the last time one had
+    /// the keyboard.)
+    fn tell_active_layout(&self) {
+        let eis = self.active.as_ref().and_then(|a| a.eis.as_ref());
+        let reported = eis.and_then(|e| e.reports_layout()) == Some(true);
+        self.server
+            .input
+            .set_active_layout(reported.then_some(self.group));
+    }
+
     /// Hands the session's EIS devices to the X side once one is ready to
-    /// emulate and the compositor's seat has had a keyboard for
-    /// [`KEYBOARD_SETTLE`] (or for [`REPLAY_WAIT`] at most). Until then X
-    /// clients' input waits for them, in order.
+    /// emulate, the compositor's seat has had a keyboard for
+    /// [`KEYBOARD_SETTLE`] and it is known whether mutter reports its layout
+    /// (or after [`REPLAY_WAIT`] at most). Until then X clients' input waits
+    /// for them, in order.
     fn install_input(&mut self) {
         let Some(active) = self.active.as_mut() else {
             return;
@@ -1787,7 +1800,8 @@ impl Backend {
             // can't see the seat: give apps the same time from our devices
             None => ready_at.elapsed() >= KEYBOARD_SETTLE,
         };
-        if !settled && ready_at.elapsed() < REPLAY_WAIT {
+        let layout_known = eis.reports_layout().is_some();
+        if !(settled && layout_known) && ready_at.elapsed() < REPLAY_WAIT {
             return;
         }
         let (flush, pointer, keyboard) = eis.handles();
@@ -1868,6 +1882,9 @@ impl Backend {
             return;
         }
         self.group = group;
+        // first: a key that the old X keyboard turns into a keysym is then
+        // judged by the layout it is typed in
+        self.tell_active_layout();
         self.load_x_keymap(&format!("keyboard layout {group} is active"), false);
     }
 

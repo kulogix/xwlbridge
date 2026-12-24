@@ -15,9 +15,11 @@
 //! that never overfill the socket (see `outbox.rs`: mutter's libeis can lose
 //! input, or hang, on a message split across reads).
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -252,7 +254,8 @@ pub struct Shared {
     origin: Mutex<(i32, i32)>,
     /// The session's recorded streams, for matching regions to the layout.
     areas: Vec<StreamArea>,
-    /// `NotifyKeyboardKeysym`, when this mutter has it.
+    /// `NotifyKeyboardKeysym` and `NotifyKeyboardKeycode`, when this mutter
+    /// has the first.
     keysym: Option<super::dbus::KeysymInjector>,
     /// Events on their way out (lock order: `devices` before `out`).
     out: Mutex<Outbox<Device>>,
@@ -274,6 +277,11 @@ pub struct Eis {
     devices: Vec<Dev>,
     sequence: u32,
     pub shared: Arc<Shared>,
+    /// Whether mutter says which layout its keyboard is in; `None` until that
+    /// is known (see [`dispatch`](Self::dispatch)).
+    reports_layout: Option<bool>,
+    /// The sync that decides it: `None` until asked, then whether answered.
+    layout_sync: Option<Rc<Cell<bool>>>,
     /// Protocol problems logged so far (logged sparingly).
     problems: u64,
 }
@@ -309,6 +317,8 @@ impl Eis {
                 invalid: AtomicU64::new(0),
             }),
             ctx,
+            reports_layout: None,
+            layout_sync: None,
             problems: 0,
         })
     }
@@ -331,6 +341,12 @@ impl Eis {
     pub fn complete(&self) -> bool {
         let d = lock(&self.shared.devices);
         d.kbd.is_some() && (!d.abs.is_empty() || d.rel.is_some())
+    }
+
+    /// Whether mutter reports the layout in effect (GNOME 49 and later do),
+    /// `None` until that is known.
+    pub fn reports_layout(&self) -> Option<bool> {
+        self.reports_layout
     }
 
     /// Reads and handles whatever the socket has.
@@ -419,6 +435,18 @@ impl Eis {
                         });
                     }
                     EiEvent::DeviceResumed(e) => {
+                        // a mutter that reports the layout does so in the same
+                        // go as it makes the keyboard (meta-eis-client.c,
+                        // EIS_EVENT_SEAT_BIND), so before it answers this:
+                        // with the answer here and no layout, it doesn't
+                        if self.layout_sync.is_none()
+                            && e.device.has_capability(DeviceCapability::Keyboard)
+                        {
+                            let answered = Rc::new(Cell::new(false));
+                            self.layout_sync = Some(answered.clone());
+                            let sync = conv.connection().connection().sync(1);
+                            conv.add_callback_handler(sync, move |_| answered.set(true));
+                        }
                         if let Some(d) = self.devices.iter_mut().find(|d| d.dev == e.device) {
                             d.dev.device().start_emulating(e.serial, self.sequence);
                             self.sequence = self.sequence.wrapping_add(1);
@@ -437,7 +465,7 @@ impl Eis {
                         up.devices_changed = true;
                     }
                     // the layout in effect: sent once the keyboard exists,
-                    // and on every input-source switch
+                    // and on every input-source switch (GNOME 49 and later)
                     EiEvent::KeyboardModifiers(m) => up.group = Some(m.group),
                     EiEvent::Disconnected(d) => {
                         crate::vlog!("gnome: EIS disconnected: {d:?}");
@@ -450,10 +478,18 @@ impl Eis {
                 .serial
                 .store(conv.connection().serial(), Ordering::Release);
         }
+        if up.group.is_some() {
+            self.reports_layout = Some(true);
+        } else if self.reports_layout.is_none()
+            && self.layout_sync.as_ref().is_some_and(|a| a.get())
+        {
+            crate::vlog!("gnome: this mutter does not say which keyboard layout is in use");
+            self.reports_layout = Some(false);
+        }
         if up.devices_changed {
             self.publish_devices();
         }
-        // our replies (handshake, pongs, start_emulating), with any input
+        // our replies (handshake, pongs, start_emulating, sync), with any input
         self.shared.pump();
         up
     }
@@ -823,10 +859,13 @@ impl VirtualKeyboard for GnomeKeyboard {
     }
 
     fn keysym(&self, keysym: u32, state: u32) -> bool {
-        self.0
-            .keysym
-            .as_ref()
-            .is_some_and(|inject| inject(keysym, state != 0))
+        let inject = self.0.keysym.as_ref();
+        inject.is_some_and(|f| f("NotifyKeyboardKeysym", keysym, state != 0))
+    }
+
+    fn keysym_key(&self, key: u32, state: u32) -> bool {
+        let inject = self.0.keysym.as_ref();
+        inject.is_some_and(|f| f("NotifyKeyboardKeycode", key, state != 0))
     }
 }
 
@@ -969,5 +1008,108 @@ mod tests {
             dev(&[(rect(0.0, 0.0, 1280.0, 720.0), Some("a"))], &areas),
         ];
         assert_eq!(route(&devs, 5.0, 5.0), Some((1, 5.0, 5.0)));
+    }
+
+    /// mutter's side of the socket, in miniature: a seat, and a keyboard once
+    /// that is bound.
+    struct Mutter {
+        ctx: reis::eis::Context,
+        handshaker: Option<reis::handshake::EisHandshaker>,
+        conv: Option<reis::request::EisRequestConverter>,
+        seat: Option<reis::request::Seat>,
+        kbd: Option<reis::request::Device>,
+    }
+
+    impl Mutter {
+        /// Answers what the bridge sent.
+        fn turn(&mut self) {
+            use reis::PendingRequestResult::Request;
+            self.ctx.read().unwrap();
+            while let Some(Request(r)) = self.ctx.pending_request() {
+                if let Some(conv) = self.conv.as_mut() {
+                    conv.handle_request(r).unwrap();
+                    while let Some(r) = conv.next_request() {
+                        if let reis::request::EisRequest::Bind(b) = r {
+                            self.seat = Some(b.seat);
+                        }
+                    }
+                } else if let Some(resp) =
+                    self.handshaker.as_mut().unwrap().handle_request(r).unwrap()
+                {
+                    let conv = reis::request::EisRequestConverter::new(&self.ctx, resp, 1);
+                    let caps = DeviceCapability::Pointer
+                        | DeviceCapability::PointerAbsolute
+                        | DeviceCapability::Keyboard
+                        | DeviceCapability::Button
+                        | DeviceCapability::Scroll;
+                    let _ = conv.handle().add_seat(Some("seat"), caps);
+                    self.conv = Some(conv);
+                }
+            }
+            self.ctx.flush().unwrap();
+        }
+
+        /// Makes a keyboard, in place of the one it had.
+        fn new_keyboard(&mut self) {
+            if let Some(old) = self.kbd.take() {
+                old.remove();
+            }
+            let kbd = self.seat.as_ref().unwrap().add_device(
+                Some("virtual keyboard"),
+                reis::eis::device::DeviceType::Virtual,
+                DeviceCapability::Keyboard.into(),
+                |_| {},
+            );
+            kbd.resumed();
+            self.kbd = Some(kbd);
+            self.ctx.flush().unwrap();
+        }
+
+        fn say_layout(&self, group: u32) {
+            let kbd = self.kbd.as_ref().unwrap();
+            let kbd = kbd.interface::<reis::eis::Keyboard>().unwrap();
+            let conn = self.conv.as_ref().unwrap().handle();
+            conn.with_next_serial(|serial| kbd.modifiers(serial, 0, 0, 0, group));
+            self.ctx.flush().unwrap();
+        }
+    }
+
+    /// GNOME 49 and later say the layout right after they make the keyboard,
+    /// 46 to 48 never do. Which it is is open until the first says it or the
+    /// other has answered, however the socket's reads fall, and what is known
+    /// holds for a new keyboard, of which the layout isn't said again.
+    #[test]
+    fn a_mutter_that_reports_the_layout_is_told_from_one_that_does_not() {
+        for group in [Some(1), None] {
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            let ctx = reis::eis::Context::new(theirs).unwrap();
+            let mut mutter = Mutter {
+                handshaker: Some(reis::handshake::EisHandshaker::new(&ctx, 1)),
+                ctx,
+                conv: None,
+                seat: None,
+                kbd: None,
+            };
+            let wake = Arc::new(Wake::new().unwrap());
+            let mut eis = Eis::new(ours.into(), (0, 0), Vec::new(), None, wake).unwrap();
+            for _ in 0..10 {
+                eis.dispatch();
+                mutter.turn();
+            }
+            assert_eq!((eis.ready(), eis.reports_layout()), (false, None));
+            mutter.new_keyboard();
+            eis.dispatch();
+            assert_eq!((eis.ready(), eis.reports_layout()), (true, None), "open");
+            if let Some(g) = group {
+                mutter.say_layout(g);
+            }
+            mutter.turn();
+            assert_eq!(eis.dispatch().group, group);
+            assert_eq!(eis.reports_layout(), Some(group.is_some()));
+            mutter.new_keyboard();
+            mutter.turn();
+            assert_eq!(eis.dispatch().group, None);
+            assert_eq!(eis.reports_layout(), Some(group.is_some()));
+        }
     }
 }
