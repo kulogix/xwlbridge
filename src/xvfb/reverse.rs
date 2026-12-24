@@ -3113,6 +3113,9 @@ struct Shown {
     /// S changed under this client-side-decorated window and its client has
     /// not answered it (`csd`).
     rescaled: Option<csd::Rescaled>,
+    /// Its client changed its shadow for a frame it is making: when it is
+    /// worked without that frame's end (`csd::State::shadow_changed`).
+    shadow_due: Option<Instant>,
     /// The serial of the last wl_pointer button press on this window's
     /// surface: `_GTK_SHOW_WINDOW_MENU` needs the press's input serial.
     press_serial: u32,
@@ -7031,6 +7034,7 @@ impl State {
             size: (width, height),
             border,
             frame,
+            shadow_waits: false,
             scale: self.scale(),
         };
         limits.send(&toplevel, &shows, (self.commit_clock)());
@@ -7427,6 +7431,7 @@ impl State {
             decision,
             csd,
             rescaled: None,
+            shadow_due: None,
             press_serial: 0,
             chrome,
             window_geometry: None,
@@ -8331,6 +8336,7 @@ impl State {
                 decision: decor::Decision::NONE,
                 csd: None,
                 rescaled: None,
+                shadow_due: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,
@@ -8427,6 +8433,7 @@ impl State {
             size: (width, height),
             border,
             frame,
+            shadow_waits: false,
             scale: self.scale(),
         };
         limits.send(&toplevel, &shows, (self.commit_clock)());
@@ -8593,6 +8600,7 @@ impl State {
                 decision,
                 csd: None,
                 rescaled: None,
+                shadow_due: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,
@@ -9098,6 +9106,9 @@ impl State {
                 } else {
                     (e.x, e.y)
                 };
+                // (before anything below takes the new geometry with the
+                // shadow the window had)
+                self.shadow_first(e.window, pos, (w, h), seq);
                 let synced = self.synced_toplevel(e.window);
                 let toplevel = self
                     .windows
@@ -13100,6 +13111,8 @@ impl State {
         };
         if let Some(s) = self.windows.get_mut(&w) {
             s.p2_moves += 1;
+            // (its ConfigureNotify is not the client's: `shadow_first`)
+            s.at = (nx as i16, ny as i16);
         }
         crate::log!(
             "-showwindows: {w:#x} at {x},{y} {}x{} reaches past the {sw}x{sh} X screen: moved to {nx},{ny}",
@@ -13605,6 +13618,8 @@ impl State {
             return;
         };
         let now = (self.commit_clock)();
+        // (before the paint below: the frame is drawn with the new shadow)
+        self.shadow_due(w);
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
@@ -13822,6 +13837,7 @@ impl State {
         }
         let now = (self.commit_clock)();
         self.unshown_tick(now);
+        self.shadows_due();
         let due: Vec<Window> = self
             .windows
             .iter()
@@ -13908,8 +13924,9 @@ impl State {
     /// child waiting for that first frame is painted with the dirty windows
     /// after it. The frame-sync deadlines below count for every window,
     /// frozen and suspended ones included: the request's 1 s bound, the
-    /// frame-message timer and the odd freeze's log are what end a freeze
-    /// or are due during one. So does the frame-message timer of each window
+    /// frame-message timer, the odd freeze's log and a changed shadow that
+    /// waits for its client's frame are what end a freeze or are due during
+    /// one. So does the frame-message timer of each window
     /// the bridge does not show (`unshown`), which has nothing else, and the
     /// 50 ms bound of an invisible first commit whose frame callback has not
     /// come (`frame::Blank::deadline`, v_frozendialog): the transient that
@@ -13940,6 +13957,7 @@ impl State {
                 .into_iter()
                 .chain(f.frame_deadline().map(until))
                 .chain(f.odd_log_due().map(until))
+                .chain(s.shadow_due.map(until))
         });
         // (`limits_tick` ends these whatever else the window waits for)
         let limits = self.windows.values().filter_map(|s| s.limits.left(now));
@@ -16502,6 +16520,7 @@ impl State {
                 decision: decor::Decision::NONE,
                 csd: None,
                 rescaled: None,
+                shadow_due: None,
                 press_serial: 0,
                 chrome: None,
                 window_geometry: None,

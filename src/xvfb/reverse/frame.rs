@@ -302,6 +302,7 @@ pub(super) fn shows(s: &super::Shown, scale: u32) -> super::limits::Shows {
         size: (s.width, s.height),
         border: s.border,
         frame: s.chrome.as_ref().map_or(s.frame, |c| c.frame),
+        shadow_waits: s.shadow_due.is_some(),
         scale,
     }
 }

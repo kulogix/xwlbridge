@@ -6257,6 +6257,415 @@ pub(super) mod tests {
         }
     }
 
+    /// `csd::State::shadow_changed`: GTK 4 changes its shadow for the frame it is
+    /// about to draw, and says so by its counter only at that frame's end: its
+    /// X window is resized then, not under the frame (its Vulkan images have the
+    /// X window's size and its drawing the one it knows: without a GPU it crashed).
+    /// Not when it waits for the `FRAME_DRAWN` of its last frame (it hears of the
+    /// size before it draws the next), nor for a client without such a
+    /// counter; and at most 1 s for one that draws no frame.
+    #[test]
+    fn a_changed_shadow_resizes_x_at_the_end_of_the_clients_frame() {
+        let mut bed = bed!(false, []);
+        use_fake_clock(&mut bed);
+        bed.state.announce_wm().unwrap();
+        let (w, c) = sync_window(&mut bed, true, 2);
+        let no_frame_waits = |bed: &mut Bed| {
+            advance(200);
+            bed.settle();
+            assert!(!bed.state.windows[&w].frame_sync.undrawn());
+        };
+        painted(&mut bed, w);
+        no_frame_waits(&mut bed);
+        let size = |bed: &Bed| bed.state.windows[&w].x_size();
+        let own = size(&bed);
+        let with = |e: u16| (own.0 + 2 * e, own.1 + 2 * e);
+        // the frame's end: its odd and even value come in one write
+        set_extents(&bed, w, [10; 4]);
+        bed.settle();
+        assert_eq!(size(&bed), own, "while it may be drawing");
+        set_counter(&bed, c, 3);
+        set_counter(&bed, c, 4);
+        bed.settle();
+        assert_eq!(size(&bed), with(10), "at the end of its frame");
+        // it waits for the FRAME_DRAWN of that frame now
+        assert!(bed.state.windows[&w].frame_sync.undrawn());
+        set_extents(&bed, w, [20; 4]);
+        bed.settle();
+        assert_eq!(size(&bed), with(20), "before its next frame");
+        // no frame comes: after 1 s, for which the main loop wakes
+        painted(&mut bed, w);
+        no_frame_waits(&mut bed);
+        set_extents(&bed, w, [30; 4]);
+        bed.settle();
+        assert_eq!(size(&bed), with(20));
+        let left = bed.state.commit_timeout_ms().expect("a timeout");
+        assert!((1..=1000).contains(&left), "{left}");
+        advance(999);
+        bed.settle();
+        assert_eq!(size(&bed), with(20));
+        advance(1);
+        bed.settle();
+        assert_eq!(size(&bed), with(30), "the bound");
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// The client of the shown window `w` paces its frames with an extended counter, at 2 now, from here on.
+    fn extended_counter(bed: &Bed, w: Window) -> u32 {
+        let (basic, c) = (sync_counter(bed, 0), sync_counter(bed, 2));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"_NET_WM_SYNC_REQUEST_COUNTER"),
+                AtomEnum::CARDINAL,
+                &[basic, c],
+            )
+            .unwrap();
+        c
+    }
+
+    /// [`shown_csd`]'s window with its frame at 100,60 where the desktop has it (`synced`; else X at 0,0), and for
+    /// `paced` an extended counter at 2, as an idle GTK 4 window has it, which is returned.
+    #[cfg(feature = "gnome")]
+    fn idle_csd(bed: &mut Bed, synced: bool, paced: bool) -> (Window, Option<u32>) {
+        use crate::xvfb::winsync::Rect;
+        use_fake_clock(bed);
+        if synced {
+            set_sync_scale(bed, 1);
+            sync_features(bed, &[]);
+        }
+        bed.state.announce_wm().unwrap();
+        let w = shown_csd(bed, 1, &[]);
+        let counter = paced.then(|| extended_counter(bed, w));
+        bed.settle();
+        if synced {
+            let frame = Rect::new(100, 60, 400, 346);
+            bed.state.desktop_geometry(w, frame, 0, 1);
+            bed.settle();
+            assert_eq!(x_at(bed, w), (74, 37));
+            frames_asked(bed, w);
+        }
+        assert_eq!(bed.state.windows[&w].frame_sync.may_be_drawing(), paced);
+        client_events(bed, w);
+        (w, counter)
+    }
+
+    /// `csd::State::shadow_first`: a client that gives its window another size or place in one flush with a new
+    /// shadow (GTK 4 at a restore) has what it asked for, with the new shadow in it, also when that shadow waits for
+    /// the end of its frame, and the desktop hears of that frame alone. A size it asked for before the shadow changes
+    /// by the difference of the two. The same as for a client whose shadow waits for nothing.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_own_size_or_place_ends_the_wait_of_its_shadow() {
+        use crate::xvfb::winsync::Rect;
+        let size = || ConfigureWindowAux::new().width(500).height(450);
+        let place = || ConfigureWindowAux::new().x(30).y(40);
+        let both = || size().x(30).y(40);
+        // (X's place without the desktop's sync, and with it: the window's frame is at 26,23 and at 100,60)
+        for (what, shadow_first, asks, x_size_, at, frame) in [
+            (
+                "the shadow, then a size",
+                true,
+                size(),
+                (500, 450),
+                [(6, 3), (80, 40)],
+                Rect::new(100, 60, 460, 410),
+            ),
+            (
+                "the shadow, then a place",
+                true,
+                place(),
+                (440, 386),
+                [(30, 40); 2],
+                Rect::new(50, 60, 400, 346),
+            ),
+            (
+                "the shadow, then both",
+                true,
+                both(),
+                (500, 450),
+                [(30, 40); 2],
+                Rect::new(50, 60, 460, 410),
+            ),
+            (
+                "a size, then the shadow",
+                false,
+                size(),
+                (488, 438),
+                [(6, 3), (80, 40)],
+                Rect::new(100, 60, 448, 398),
+            ),
+        ] {
+            for (synced, paced) in [(false, false), (false, true), (true, false), (true, true)] {
+                let what = format!("{what} (synced: {synced}, paced: {paced})");
+                let mut bed = bed!(false, []);
+                let (w, counter) = idle_csd(&mut bed, synced, paced);
+                let before = content_count(&bed, w);
+                if shadow_first {
+                    set_extents(&bed, w, [20; 4]);
+                }
+                bed.client.configure_window(w, &asks).unwrap();
+                if !shadow_first {
+                    set_extents(&bed, w, [20; 4]);
+                }
+                bed.settle();
+                let at = at[usize::from(synced)];
+                if shadow_first {
+                    assert_eq!(x_size(&bed, w), x_size_, "{what}: at once");
+                    assert_eq!(x_at(&bed, w), at, "{what}: at once");
+                }
+                // the client draws, and then its frame ends
+                painted(&mut bed, w);
+                if let Some(c) = counter {
+                    set_counter(&bed, c, 3);
+                    set_counter(&bed, c, 4);
+                }
+                bed.settle();
+                painted(&mut bed, w);
+                assert_eq!(x_size(&bed, w), x_size_, "{what}: its size");
+                assert_eq!(x_at(&bed, w), at, "{what}: its place");
+                let mut sizes = configures(&client_events(&bed, w));
+                sizes.dedup();
+                assert!(sizes.len() <= 2, "{what}: {sizes:?}");
+                if x_size_ == (500, 450) {
+                    assert_eq!(sizes, [(500, 450)], "{what}: nothing resized it");
+                }
+                if synced {
+                    let asked = frames_asked(&mut bed, w);
+                    assert_eq!(asked, [frame], "{what}: what the desktop hears");
+                }
+                let seen = geometries(&bed, w, before);
+                assert_eq!(seen.last(), Some(&(20, 20, frame.w, frame.h)), "{what}");
+                assert!(
+                    (seen.iter()).all(|g| [(frame.w, frame.h), (400, 346)].contains(&(g.2, g.3))),
+                    "{what}: no other frame: {seen:?}"
+                );
+                assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+            }
+        }
+    }
+
+    /// `csd::State::shadow_changed`: other things that come with a shadow that waits. Of two shadows the last one is
+    /// worked, in one resize; the one the window has, written back, resizes nothing. A window withdrawn with it keeps
+    /// the size X has, as mutter drops the resize it queued (`meta_window_unmanage`, core/window.c:1646), and is shown
+    /// again with the new one.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_waiting_shadow_beside_another_one_or_a_withdraw() {
+        for (shadows, size) in [
+            (&[[20; 4], [10; 4]][..], Some((420, 366))),
+            (&[[20; 4], [26, 26, 23, 29]][..], None),
+        ] {
+            let mut bed = bed!(false, []);
+            let (w, counter) = idle_csd(&mut bed, true, true);
+            for ext in shadows {
+                set_extents(&bed, w, *ext);
+                bed.settle();
+                assert_eq!(x_size(&bed, w), (452, 398), "{shadows:?}: it waits");
+            }
+            set_counter(&bed, counter.unwrap(), 4);
+            bed.settle();
+            assert_eq!(x_size(&bed, w), size.unwrap_or((452, 398)), "{shadows:?}");
+            let resizes = configures(&client_events(&bed, w));
+            assert_eq!(resizes, Vec::from_iter(size), "{shadows:?}");
+            assert!(bed.state.windows[&w].shadow_due.is_none(), "{shadows:?}");
+        }
+        let mut bed = bed!(false, []);
+        let (w, _) = idle_csd(&mut bed, true, true);
+        set_extents(&bed, w, [20; 4]);
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w));
+        assert_eq!(x_size(&bed, w), (452, 398));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        painted(&mut bed, w);
+        assert_eq!(x_size(&bed, w), (452, 398));
+        let last = content_commits(&bed, w, 0).pop().expect("a commit");
+        assert_eq!(last.geometry, Some((20, 20, 412, 358)));
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// `csd::State::shadow_changed`: extents that a window with the bridge's title bar has are not read, so nothing
+    /// waits for its client's frame.
+    #[test]
+    fn a_shadow_in_the_bridges_frame_waits_for_nothing() {
+        let Some(mut bed) = framed_bed(true) else {
+            return;
+        };
+        bed.state.announce_wm().unwrap();
+        let w = shown_framed(&mut bed);
+        extended_counter(&bed, w);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.may_be_drawing());
+        set_extents(&bed, w, [10; 4]);
+        bed.settle();
+        assert!(bed.state.windows[&w].shadow_due.is_none());
+        assert_eq!(x_size(&bed, w), (220, 140));
+    }
+
+    /// `csd::State::shadow_first`: what the bridge asked X for itself ends no wait, as the client may be drawing: the
+    /// resize of a maximise, moves to where the desktop has the window (one that a later one replaced too), the size
+    /// the desktop answers a MoveResize with, the move back on the X screen, and a size of the client's that the
+    /// desktop's replaced.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_bridges_own_configures_do_not_end_the_wait_of_a_shadow() {
+        use crate::xvfb::winsync::{Event, Rect};
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Asked {
+            Maximise,
+            Moves,
+            Answer,
+            MaximiseOverTheClients,
+        }
+        for (synced, asked, held, at_the_end) in [
+            // (with the shadow of 26, 26, 23, 29 until the end)
+            (false, Asked::Maximise, (1332, 740), (1280, 688)),
+            (true, Asked::Maximise, (1332, 740), (1280, 688)),
+            (true, Asked::Moves, (452, 398), (400, 346)),
+            (true, Asked::Answer, (532, 452), (480, 400)),
+            (
+                false,
+                Asked::MaximiseOverTheClients,
+                (1332, 740),
+                (1280, 688),
+            ),
+            (
+                true,
+                Asked::MaximiseOverTheClients,
+                (1332, 740),
+                (1280, 688),
+            ),
+        ] {
+            let what = format!("{asked:?}, synced: {synced}");
+            let mut bed = bed!(false, []);
+            let (w, counter) = idle_csd(&mut bed, synced, true);
+            let mut requested = Vec::new();
+            if asked == Asked::Answer {
+                bed.resize(w, 560, 480);
+                bed.settle();
+                requested = frames_asked(&mut bed, w);
+            }
+            set_extents(&bed, w, [0; 4]);
+            if asked == Asked::MaximiseOverTheClients {
+                bed.resize(w, 500, 450);
+            }
+            bed.client.sync().unwrap();
+            // (X has the shadow, and the bridge reads of it with its own ConfigureNotify, or right before)
+            if asked == Asked::Moves {
+                for (x, y, wire) in [(120, 70, 2), (140, 80, 3)] {
+                    let to = Rect::new(x, y, 400, 346);
+                    bed.state.desktop_geometry(w, to, 0, wire);
+                }
+            } else if asked == Asked::Answer {
+                let show = show_of(&bed, w);
+                bed.state.sync_event_from(Event::Applied {
+                    xid: w,
+                    show,
+                    requested: requested[0],
+                    applied: Rect::new(100, 60, 480, 400),
+                    wire: 2,
+                });
+            } else {
+                let toplevel = toplevel_of(&bed, w);
+                let xdg = bed.state.windows[&w].xdg_surface.id().protocol_id();
+                bed.mutter
+                    .toplevel_configure(toplevel, xdg, 1280, 688, MAXIMISED);
+                bed.queue.roundtrip(&mut bed.state).unwrap();
+                bed.state.after_dispatch(&bed.qh);
+            }
+            bed.settle();
+            assert!(bed.state.windows[&w].shadow_due.is_some(), "{what}");
+            assert_eq!(x_size(&bed, w), held, "{what}: under its frame");
+            let place = x_at(&bed, w);
+            let c = counter.unwrap();
+            set_counter(&bed, c, 3);
+            set_counter(&bed, c, 4);
+            bed.settle();
+            assert_eq!(x_size(&bed, w), at_the_end, "{what}: at its end");
+            let around = (place.0 + 26, place.1 + 23);
+            assert_eq!(x_at(&bed, w), around, "{what}: around the same frame");
+        }
+    }
+
+    /// `limits`: size limits that a client writes in one flush with a new shadow (GTK 4 does with every layout) are
+    /// for the frame with that shadow: no commit has them before (they left the old frame less than the client's
+    /// least size, or more).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn size_limits_wait_with_the_shadow_they_were_written_for() {
+        let mut bed = bed!(false, []);
+        let (w, counter) = idle_csd(&mut bed, true, true);
+        let write = |bed: &Bed, shadow: [u32; 4]| {
+            let mut hints = [0u32; 18];
+            hints[0] = 16; // PMinSize: 100x50 inside of the shadow
+            hints[5] = 100 + shadow[0] + shadow[1];
+            hints[6] = 50 + shadow[2] + shadow[3];
+            set_extents(bed, w, shadow);
+            bed.client
+                .change_property32(
+                    PropMode::REPLACE,
+                    w,
+                    AtomEnum::WM_NORMAL_HINTS,
+                    AtomEnum::WM_SIZE_HINTS,
+                    &hints,
+                )
+                .unwrap();
+        };
+        write(&bed, [26, 26, 23, 29]);
+        bed.settle();
+        painted(&mut bed, w);
+        advance(200);
+        bed.settle();
+        assert!(bed.state.windows[&w].frame_sync.may_be_drawing());
+        let toplevel = toplevel_of(&bed, w);
+        let told = |bed: &Bed| -> Vec<(i32, i32)> {
+            (bed.mutter.books().min_sizes.iter())
+                .filter(|m| m.0 == toplevel)
+                .map(|m| (m.1, m.2))
+                .collect()
+        };
+        let before = told(&bed);
+        assert_eq!(before.last(), Some(&(100, 50)));
+        let commits = content_count(&bed, w);
+        for shadow in [[40; 4], [4; 4]] {
+            write(&bed, shadow);
+            bed.settle();
+            // (what it drew last is committed again meanwhile, also past the time the limits wait for a size)
+            painted(&mut bed, w);
+            advance(200);
+            bed.settle();
+            assert!(bed.state.windows[&w].shadow_due.is_some());
+            let c = counter.unwrap();
+            let v = query_counter(&bed, c);
+            set_counter(&bed, c, v + 1);
+            set_counter(&bed, c, v + 2);
+            bed.settle();
+            painted(&mut bed, w);
+            advance(200);
+            bed.settle();
+        }
+        assert!(content_count(&bed, w) > commits + 2);
+        assert_eq!(told(&bed), before, "the same least frame all the time");
+        // and other ones for the shadow it has go at once (the same shadow, written again, is no new one)
+        let mut hints = [0u32; 18];
+        (hints[0], hints[5], hints[6]) = (16, 208, 108);
+        set_extents(&bed, w, [4; 4]);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .unwrap();
+        bed.settle();
+        assert_eq!(told(&bed).last(), Some(&(200, 100)));
+    }
+
     /// `told`: a fullscreen request that waits for the extension's answer to a
     /// maximise (`Shown::fullscreen_after`) and is taken back meanwhile never
     /// goes to the desktop, so no configure takes it out of the property: the

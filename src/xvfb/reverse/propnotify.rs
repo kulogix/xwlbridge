@@ -234,7 +234,7 @@ impl State {
                 if e.atom == self.atoms.gtk_frame_extents
                     && self.windows.contains_key(&e.window) =>
             {
-                self.csd_extents_changed(e.window)
+                self.shadow_changed(e.window)
             }
             // a mode emulated for this fullscreen window (the agent set the
             // property): present it scaled on its monitor

@@ -267,9 +267,13 @@ tiles by what the user sees: tiled left on a 1280 px desktop it covers columns
 0-639, and its X window is larger than the tile by the shadow, which lies
 outside it. When the client changes its shadow (GTK 3 has another one tiled,
 and none maximised) the visible window stays and its X window is resized
-around it, as mutter does it; a client that resizes its window in the same
-flush gets the size mutter would give it (the one it asked for after the new
-shadow, or that one with the shadow's difference when it asked before). At a
+around it, as mutter does it. For a client that paces its frames and may be
+drawing one (GTK 4 changes its shadow right before a frame) this waits for the
+end of that frame: GTK 4 draws with Vulkan into images of the X window's size,
+and on Mesa's software Vulkan it crashes when that size changes under it. A
+client that resizes its window in the same flush gets the size mutter would
+give it (the one it asked for after the new shadow, or that one with the
+shadow's difference when it asked before). At a
 new desktop scale the shadow keeps its X pixels, as the window does
 ([hidpi.md](hidpi.md#a-live-change-of-scale)). `_GTK_EDGE_CONSTRAINTS`, listed in
 `_NET_SUPPORTED`, tells GTK which edges are tiled and which can be resized,

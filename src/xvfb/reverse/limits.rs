@@ -150,6 +150,10 @@ pub(super) struct Shows {
     pub border: u16,
     /// The frame its limits are for: the one it has outside fullscreen.
     pub frame: decor::FrameGeom,
+    /// Its client has another shadow already, which the frame gets at the end
+    /// of the client's frame (`csd`): the limits it wrote with that shadow are
+    /// not for this frame.
+    pub shadow_waits: bool,
     pub scale: u32,
 }
 
@@ -234,6 +238,9 @@ impl Limits {
     /// The limits that go with a commit of `shows`: what to send before it,
     /// if they are not those sent last.
     pub fn at_commit(&mut self, shows: &Shows, now: Instant) -> Option<Pair> {
+        if shows.shadow_waits {
+            return None;
+        }
         let size = shows.inner();
         match self.from {
             Source::Nothing => return None,
@@ -309,6 +316,7 @@ mod tests {
             size,
             border: 0,
             frame: decor::FrameGeom::NONE,
+            shadow_waits: false,
             scale,
         }
     }

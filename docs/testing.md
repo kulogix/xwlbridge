@@ -391,7 +391,8 @@ The others:
   first frame must be the same. The first restore of a window mapped with one axis maximised is checked
   against the client's own rectangle, because mutter gives that window no size on that axis. A client also notes in
   which order it hears its state and its size, for every way into and out of a state, also fullscreen and minimised.
-  A GTK 4 window maximised and restored ten times must have its size and place back each time (319 checks).
+  A GTK 4 window that is maximised or tiled and restored, with the focus or without it, must have its size and place
+  back each time, and the size it gives itself together with another shadow (324 checks).
   `ONLY=ab` runs parts a and b (of a to h), and `LOOPS=N` repeats part a.
 - `run_not_responding.sh BRIDGE [xvnc|xvfb]`: an X client that stops answering `_NET_WM_PING`, on GNOME's own Xwayland
   and on the bridge, with real input. It compares when a ping is sent and what it carries, GNOME's "not responding"

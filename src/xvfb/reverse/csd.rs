@@ -18,7 +18,9 @@
 //! extents it has then: a resize after the property is the size it asked for,
 //! one before it changes by the shadow's difference. No client's resize
 //! waits for the bridge here, so it reads what the server has
-//! ([`State::csd_reframe`]).
+//! ([`State::csd_reframe`]). A shadow that waits for the client's frame
+//! ([`State::shadow_changed`]) is worked before a resize or a move that came
+//! after it ([`State::shadow_first`]).
 //!
 //! **At a new S** (a live change of the desktop's scale) the X window keeps its
 //! size and its shadow its X pixels, so the frame is made again from them
@@ -69,7 +71,7 @@ use x11rb::protocol::xproto::{
 };
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{Role, State, TopStates, carries_axes, frame_x, synthetic_configure};
+use super::{Role, State, TopStates, carries_axes, frame_x, framesync, synthetic_configure};
 use crate::xvfb::{decor, winsync};
 
 /// No edge tiled, every edge resizable (170): a window that is not
@@ -448,6 +450,87 @@ impl State {
         });
     }
 
+    /// `w`'s client changed its `_GTK_FRAME_EXTENTS`. GTK 4 does it when it lays
+    /// its window out for a new state, right before it makes its images and
+    /// draws the frame, and hears of no new size until that is done. It draws
+    /// with Vulkan where the images have the size X says and the drawing the
+    /// size GTK knows: a resize in between makes it draw past their end, and
+    /// on Mesa's software Vulkan (no GPU) the app crashes. mutter answers from
+    /// a main loop that is busy with the maximise itself, usually later than
+    /// that. So the X window goes around the frame at the end of the client's
+    /// frame, which its counter says (`framesync_alarm`), at the latest after
+    /// [`framesync::TIMEOUT`]. The client could not have used the size sooner.
+    /// A size or a place it gives its window itself ends the wait too
+    /// ([`State::shadow_first`]).
+    pub(super) fn shadow_changed(&mut self, w: Window) {
+        let now = (self.commit_clock)();
+        let ext = self.gtk_frame_extents(w);
+        // (the same extents again, and those of a window the bridge frames,
+        // resize nothing)
+        if let Some(s) = self.windows.get_mut(&w)
+            && s.chrome.is_none()
+            && s.csd != ext
+            && s.frames > 0
+            && s.frame_sync.may_be_drawing()
+        {
+            s.shadow_due.get_or_insert(now + framesync::TIMEOUT);
+            return;
+        }
+        self.csd_extents_changed(w, ext);
+    }
+
+    /// The shadow of `w` that waited for its client's frame is worked now.
+    pub(super) fn shadow_due(&mut self, w: Window) {
+        if (self.windows.get(&w)).is_some_and(|s| s.shadow_due.is_some()) {
+            let ext = self.gtk_frame_extents(w);
+            self.csd_extents_changed(w, ext);
+        }
+    }
+
+    /// X has window `w` at `pos` with `size` now: a ConfigureNotify, of
+    /// sequence number `seq`, that is not worked yet. If its client did that,
+    /// it did it after it changed the shadow that waits here, and that shadow
+    /// goes first: GTK 4 can ask for its size again when a window is
+    /// restored, in one flush with the shadow. Read with the shadow before,
+    /// its size would go to the desktop as another frame, and at the end of
+    /// the wait X would be resized around that one. Like this it is the
+    /// client's own to `csd_reframe`, which leaves it as it is, so nothing is
+    /// resized under the client's frame. What the bridge asked X for itself
+    /// (the resize of a maximise, a move to where the desktop has the window)
+    /// ends no wait: the client is drawing then.
+    pub(super) fn shadow_first(&mut self, w: Window, pos: (i16, i16), size: (u16, u16), seq: u64) {
+        let Some(s) = self.windows.get(&w).filter(|s| s.shadow_due.is_some()) else {
+            return;
+        };
+        let geo = (self.sync.as_ref())
+            .filter(|_| self.synced_toplevel(w))
+            .map(|sync| &sync.geo);
+        // what is older than a request of the bridge's, that request replaced
+        if geo.is_some_and(|geo| geo.x_overtaken(w, seq)) {
+            return;
+        }
+        let resized = size != s.x_size()
+            && self.desktop_size(w) != Some(size)
+            && s.resized.is_none_or(|(_, sent)| seq >= sent);
+        let at = (geo.and_then(|geo| geo.x_rect(w)))
+            .map_or((i32::from(s.at.0), i32::from(s.at.1)), |r| (r.x, r.y));
+        if resized || (i32::from(pos.0), i32::from(pos.1)) != at {
+            self.shadow_due(w);
+        }
+    }
+
+    /// The same of the windows whose clients drew no frame for it in time.
+    pub(super) fn shadows_due(&mut self) {
+        let now = (self.commit_clock)();
+        let due: Vec<Window> = (self.windows.iter())
+            .filter(|(_, s)| s.shadow_due.is_some_and(|at| now >= at))
+            .map(|(w, _)| *w)
+            .collect();
+        for w in due {
+            self.shadow_due(w);
+        }
+    }
+
     /// The `_GTK_FRAME_EXTENTS` of shown window `w` changed: the shadow its
     /// client draws inside its X window has another width. A toplevel's frame
     /// (the visible window, its xdg window geometry) stays where and as large
@@ -455,13 +538,13 @@ impl State {
     /// does it (`meta_window_set_custom_frame_extents` queues a move-resize
     /// to the same frame rectangle), unless this is the client's answer to a
     /// change of S.
-    pub(super) fn csd_extents_changed(&mut self, w: Window) {
-        let ext = self.gtk_frame_extents(w);
+    fn csd_extents_changed(&mut self, w: Window, ext: Option<[i32; 4]>) {
         let scale = self.scale();
         let new = client_side_frame(ext, scale);
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
+        s.shadow_due = None;
         // a framed window's (its header may be hidden: fullscreen) are not
         // read: the bridge's frame is its frame
         let framed = s.frame.is_framed() || s.chrome.is_some();
@@ -613,6 +696,8 @@ impl State {
                 to.0,
                 to.1
             );
+            // (the desktop hears of a place of the client's own too)
+            let clients = clients || (why == Reframe::Shadow && pos != at);
             if size == has && to == pos {
                 return Some((size, to, None, clients));
             }

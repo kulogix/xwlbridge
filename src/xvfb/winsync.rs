@@ -593,6 +593,12 @@ impl Geometry {
         }
     }
 
+    /// Whether the bridge has configured the X window since `seq`, the
+    /// sequence number a ConfigureNotify came with (`x_sent`).
+    pub fn x_overtaken(&self, xid: Xid, seq: u64) -> bool {
+        (self.wins.get(&xid).and_then(|w| w.x_echo)).is_some_and(|(sent, _)| seq < sent)
+    }
+
     /// A ConfigureNotify for the X window (`seq`: the sequence number it
     /// came with, as x11rb's `poll_for_event_with_sequence` gives it).
     pub fn x_configured(&mut self, xid: Xid, rect: Rect, seq: u64, now: Instant) -> Option<Rect> {

@@ -21,6 +21,7 @@ These are the known limits of xwlbridge 0.4.0.
 | A Wayland window cannot be fullscreen across several monitors: a fullscreen window covers one monitor, and `_NET_WM_FULLSCREEN_MONITORS` is not supported. | Games and `-showwindows` across monitors | Use one monitor for fullscreen, a borderless window, or `-showscreen`. |
 | HDR reaches a VNC viewer tone-mapped to SDR; Night Light and ICC colour profiles are not visible remotely. | HDR displays, VNC viewers | The local desktop keeps its HDR/colour; the remote picture is SDR. |
 | Wine chooses its own DPI at 2x; it reads neither `Xft.dpi` nor XSETTINGS. | Wine under `-showwindows` at 2x | Set `HKCU\Control Panel\Desktop\LogPixels` in the Wine prefix to pin its DPI. |
+| On a machine without a GPU a GTK 4 app can crash while its window is resized: it draws with Mesa's software Vulkan there. This happens on GNOME's own Xwayland too. | GTK 4 apps under `-showwindows` in a virtual machine or on a server | Start the app with `GSK_RENDERER=gl`. |
 | The GPU presentation path for games is opt-in. | Games on `-showwindows` | Set `XWLBRIDGE_GAME_PRESENT=gpu` (or `gpu-sync`/`gpu-async`); the default CPU composition is the measured path. |
 | Runs only inside a logged-in GNOME session, not at the login screen (GDM). While the screen is locked GNOME closes remote access. | All | Viewers see a padlock unless the lock-screen extension in `contrib/gnome-shell` is enabled. |
 | A restart of the bridge or its engine ends every X client on its display. | All | Restart the clients. |

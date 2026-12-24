@@ -378,6 +378,14 @@ impl FrameSync {
         self.odd_since
     }
 
+    /// The client may be making a frame that its counter does not say yet: it
+    /// has an extended counter, at an even value, and no frame of its own to
+    /// wait for the `FRAME_DRAWN` of (it begins no other before that). GTK 4
+    /// writes the odd value of a frame together with what it drew.
+    pub(super) fn may_be_drawing(&self) -> bool {
+        self.mode == Some(Mode::Extended) && !odd(self.serial) && !self.undrawn()
+    }
+
     /// An odd value has frozen the window for longer than [`TIMEOUT`] (or
     /// since `show`), not logged yet: the caller logs it once.
     pub(super) fn odd_freeze_to_log(&mut self, now: Instant, show: bool) -> bool {

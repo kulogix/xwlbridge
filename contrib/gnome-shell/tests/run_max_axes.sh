@@ -34,7 +34,9 @@
 #      the map; without decorations (B) and with them (D). It is R's (a GTK 4 window that
 #      has the maximised size and does not know that it is maximised takes it for its own); how far apart the two come
 #      is printed;
-#   h. a GTK 4 window maximised and restored by the desktop ten times has its size and place from before each time.
+#   h. a GTK 4 window maximised and restored by the desktop ten times has its size and place from before each time; an
+#      idle one too, also tiled left (Super+Left), with the focus and without it; and when it gives itself another size
+#      and another shadow at once, it has that size, in its place.
 # The probe reports the desktop's frame, maximized_horizontally/vertically and
 # the stacking order.
 #
@@ -530,6 +532,8 @@ check "decorated runtime ADD HORZ: the property's timeline" "$(timeline "$OUT/dn
 check "decorated runtime ADD HORZ: the frame rectangle is R's" "$(desk dnd)" "$(desk dnr)"
 fi
 kill $LAST 2>/dev/null; LAST=""
+# $1: the key chord (rd_keys.py), typed on window $2
+press() { cmd "normalmode x"; cmd "activate $2"; sleep 0.3; env -u WAYLAND_DISPLAY python3 "$HERE/rd_keys.py" "$1" >/dev/null 2>&1; }
 # g. the order of state and size. A step's line in $OUT/order.txt has both sides' whole account (heard).
 if part g; then
 # what a client heard ($1, its output) after its first $2 lines: the states and sizes in their order, a value it had
@@ -583,7 +587,6 @@ client_asks() { # $1 ACTION:ATOM[:ATOM2], $2 the window's title
   local d=$RX a=$RXAUTH; case $2 in gb*) d=:20 a="" ;; gd*) d=:21 a="" ;; esac
   X "$d" "$a" requests "$(sid "$OUT/$2.id")" "$1"
 }
-press() { cmd "normalmode x"; cmd "activate $2"; sleep 0.3; env -u WAYLAND_DISPLAY python3 "$HERE/rd_keys.py" "$1" >/dev/null 2>&1; }
 F_=_NET_WM_STATE_FULLSCREEN
 for deco in nodeco deco; do
   if [ $deco = nodeco ]; then b=gb r=gr d=:20 pre="plain"; else b=gd r=gf d=:21 pre="decorated"; fi
@@ -650,23 +653,52 @@ fi
 gtk4() { # $1 b|r, $2 title [maximized]
   local d=:20 a=""; [ "$1" = r ] && { d=$RX; a=$RXAUTH; }; shift
   env -u WAYLAND_DISPLAY DISPLAY="$d" XAUTHORITY="$a" GDK_BACKEND=x11 GSK_RENDERER="${GTK4_RENDERER:-gl}" \
-    python3 "$HERE/gtk4_max_probe.py" "$@" >"$OUT/$1.out" 2>&1 & PIDS="$PIDS $!"; LAST="$LAST $!"
+    python3 "$HERE/gtk4_max_probe.py" "$@" >"$OUT/$1.out" 2>&1 & PIDS="$PIDS $!"; LAST="$LAST $!"; GTK4=$!
 }
-# h. GTK 4: ten times maximised and restored
+# h. GTK 4: ten times maximised and restored; the same of a window that draws nothing while it is left alone (no text
+# cursor blinks), and tiled, focused and not
 if part h; then
-gtk4 b gtk4b; gtk4 r gtk4r
-for i in $(seq 100); do [ "$(desksize gtk4b)" != 0x0 ] && [ "$(desksize gtk4r)" != 0x0 ] && break; sleep 0.1; done
+comes_back() { # $1 title, $2 how often, $3 max|tile, $4 the window that has the focus at the restore (none: this one)
+  local before state back="" i
+  before=$(desk "$1")
+  for i in $(seq "$2"); do
+    if [ "$3" = tile ]; then press 125+105 "$1"; else cmd "maximize $1"; fi
+    sleep 0.6; state=$(desk "$1")
+    [ -n "${4:-}" ] && { cmd "activate $4"; sleep 0.6; }
+    cmd "unmaximize $1"; sleep 0.6; [ -n "${4:-}" ] && sleep 0.6
+    back="$back$(case $3$state in max*"mh=True mv=True"|tile*"mh=False mv=True") echo + ;; *) echo "[not $3: $state]" ;; esac)"
+    back="$back$([ "$(desk "$1")" = "$before" ] && echo ok || echo "[$(desk "$1")]") "
+  done
+  echo "$back"
+}
+declare -A OWN4
+for s in b r; do gtk4 $s gtk4$s; gtk4 $s gtk4idle$s idle; OWN4[$s]=$GTK4; done
+for t in gtk4b gtk4r gtk4idleb gtk4idler; do for i in $(seq 100); do [ "$(desksize $t)" != 0x0 ] && break; sleep 0.1; done; done
 sleep 1.5
 for s in b r; do
-  before=$(desk gtk4$s) back="" want=""
-  for i in $(seq 10); do
-    cmd "maximize gtk4$s"; sleep 0.6; max=$(desk gtk4$s)
-    cmd "unmaximize gtk4$s"; sleep 0.6
-    back="$back$(case $max in *"mh=True mv=True") echo + ;; *) echo "[not maximised: $max]" ;; esac)$([ "$(desk gtk4$s)" = "$before" ] && echo ok || echo "[$(desk gtk4$s)]") "
-    want="$want+ok "
+  while read -r t n how focus what; do
+    if [ "$focus" = other ]; then focus=gtk4$s; else focus=""; cmd "activate $t$s"; sleep 0.6; fi
+    was=$(desk $t$s); back=$(comes_back $t$s "$n" "$how" $focus)
+    if [ $s = b ]; then check "$what $n times: back at $was each time" "$back" "$(for i in $(seq "$n"); do printf '+ok '; done)"
+    else echo "     R, $what $n times: $back(from $was)"; fi
+  done <<S
+gtk4 10 max - GTK 4, maximised and restored
+gtk4idle 4 max - GTK 4, idle, maximised and restored
+gtk4idle 4 tile - GTK 4, idle, tiled left and restored
+gtk4idle 4 max other GTK 4, idle, not focused, maximised and restored
+gtk4idle 4 tile other GTK 4, idle, tiled left, then without the focus, restored
+S
+done
+# and another size of its own with another shadow, sent in one flush (GTK 4 does that at a restore too, now and then). R
+# moves the window by the shadows' difference: GTK asks for its X window's old place with the size, which X says to nobody
+# where no window manager redirects the request
+for s in b r; do
+  cmd "activate gtk4idle$s"; sleep 0.6; was=$(desk gtk4idle$s) got=""
+  for i in 1 2 3 4; do
+    kill -USR1 "${OWN4[$s]}"; sleep 0.6; got="$got$(desk gtk4idle$s | sed "s/ mh=.*//; s/^${was%% *} //"); "
   done
-  if [ $s = b ]; then check "GTK 4, maximised and restored 10 times: back at $before each time" "$back" "$want"
-  else echo "     R, the same: $back(from $before)"; fi
+  if [ $s = b ]; then check "GTK 4, gives itself another size and another shadow at once: that size, in its place" "$got" "540x330; 500x300; 540x330; 500x300; "
+  else echo "     R, the same: $got"; fi
 done
 fi
 kill $LAST 2>/dev/null; LAST=""
