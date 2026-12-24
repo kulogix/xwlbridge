@@ -4588,6 +4588,14 @@ pub(super) mod tests {
             .collect()
     }
 
+    /// The maximised axes the window manager has for `w`, (horizontal,
+    /// vertical): what was asked, before the property says it (`told`).
+    #[cfg(feature = "gnome")]
+    fn asked_max(bed: &Bed, w: Window) -> (bool, bool) {
+        let wm = bed.state.windows[&w].wm;
+        (wm.max_horz, wm.max_vert)
+    }
+
     /// Every `_NET_WM_STATE` the bridge wrote on `w`, in order.
     #[cfg(feature = "gnome")]
     fn writes(bed: &Bed, w: Window) -> Vec<Vec<u32>> {
@@ -4711,6 +4719,11 @@ pub(super) mod tests {
                 buffer_commits(&bed, w),
                 vec![(220, 140)],
                 "at the bound: its own size, without a new damage"
+            );
+            assert_eq!(
+                writes(&bed, w),
+                [vec![vert], vec![]],
+                "and the property says so"
             );
             advance(1000);
             bed.settle();
@@ -4892,26 +4905,29 @@ pub(super) mod tests {
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
         report(&mut bed, w, 0, 2);
-        bed.state.x.sync().unwrap();
+        bed.settle();
+        assert_eq!(asked_max(&bed, w), (false, true), "asked");
+        configure_states(&mut bed, w, (220, 688), &[7, 8]);
         report(&mut bed, w, st::MAX_VERT, 3);
-        bed.state.x.sync().unwrap();
-        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "never []");
+        bed.settle();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "once");
         // ADD HORZ, which the desktop never carries out
         bed.ask_state(w, ADD, horz, 0);
         bed.settle();
         report(&mut bed, w, st::MAX_VERT, 4);
-        bed.state.x.sync().unwrap();
-        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "asked");
+        bed.settle();
+        assert_eq!(asked_max(&bed, w), (true, true), "asked");
         advance(499);
         bed.settle();
-        assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "in bound");
+        assert_eq!(asked_max(&bed, w), (true, true), "in bound");
         advance(1);
         bed.settle();
         assert_eq!(
-            window_state_atoms(&bed, w),
-            vec![vert],
+            asked_max(&bed, w),
+            (false, true),
             "at the bound: the last report's axes"
         );
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "and no write of it");
     }
 
     #[cfg(feature = "gnome")]
@@ -4922,7 +4938,8 @@ pub(super) mod tests {
 
         // E10: a SetMaximized the extension answered with an error did
         // nothing: the asked axis gives way to the desktop's last report at
-        // once (no Changed comes for a state that did not change)
+        // once (no Changed comes for a state that did not change), and the
+        // property never said it
         let mut bed = bed!(false, []);
         set_sync_scale(&mut bed, 1);
         sync_features(&mut bed, &["state", "maximize-axes"]);
@@ -4933,6 +4950,7 @@ pub(super) mod tests {
         // up: its first frame is out (these are requests at run time)
         bed.painted(w);
         report(&mut bed, w, 0, 1);
+        let from = writes(&bed, w).len();
         bed.state.sync.as_mut().unwrap().sent.clear();
         bed.ask_state(w, ADD, vert, 0);
         bed.settle();
@@ -4944,7 +4962,8 @@ pub(super) mod tests {
                 on: true
             }]
         );
-        assert_eq!(window_state_atoms(&bed, w), vec![vert], "at once");
+        assert_eq!(asked_max(&bed, w), (false, true), "asked");
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "not done");
         bed.state.sync_event(Event::Failed {
             xid: w,
             show: show_of(&bed, w),
@@ -4952,8 +4971,7 @@ pub(super) mod tests {
             error: "org.freedesktop.DBus.Error.Failed: refused".into(),
             answered: true,
         });
-        bed.state.x.sync().unwrap();
-        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "undone");
+        assert_eq!(asked_max(&bed, w), (false, false), "undone");
         // NoSuchWindow on a window the desktop reported already: told again
         // once (its reply can come after the report: other thread); a
         // second one undoes it, without a loop
@@ -4978,11 +4996,14 @@ pub(super) mod tests {
             }],
             "told again"
         );
-        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        assert_eq!(asked_max(&bed, w), (false, true), "kept");
         bed.state.sync_event(no_window(show_of(&bed, w)));
-        bed.state.x.sync().unwrap();
         assert_eq!(bed.state.sync.as_ref().unwrap().sent.len(), 1, "once");
-        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "undone");
+        assert_eq!(asked_max(&bed, w), (false, false), "undone");
+        // the client heard of none of it, as mutter writes nothing for a
+        // request it refuses
+        bed.settle();
+        assert_eq!(writes(&bed, w)[from..], Vec::<Vec<u32>>::new());
     }
 
     #[cfg(feature = "gnome")]
@@ -5032,12 +5053,13 @@ pub(super) mod tests {
             );
             // a report the extension flushed before it handled the request
             report(&mut bed, w, st::MAX_VERT, 3);
-            bed.state.x.sync().unwrap();
-            let reported = if tiled {
-                st::MAX_HORZ
+            bed.settle();
+            let (reported, configured) = if tiled {
+                (st::MAX_HORZ, &[5, 6][..])
             } else {
-                st::MAX_HORZ | st::MAX_VERT
+                (st::MAX_HORZ | st::MAX_VERT, &[1, 5, 6, 7, 8][..])
             };
+            configure_states(&mut bed, w, (1280, 688), configured);
             report(&mut bed, w, reported, 4);
             bed.state.x.sync().unwrap();
             assert_eq!(
@@ -5265,8 +5287,8 @@ pub(super) mod tests {
         use crate::xvfb::wmstate::ADD;
 
         // E10, verifier F2: a SetMaximized told before the desktop knew the
-        // window got NoSuchWindow. Its axis stays in the property (no bound
-        // while it waits) and it is told again once: after one Wayland
+        // window got NoSuchWindow. Its axis stays asked (no bound while it
+        // waits) and it is told again once: after one Wayland
         // roundtrip (mutter has the window's tag by its done, review item 3),
         // or at the desktop's first report if that comes first, which
         // predates it and so does not undo it; the report that carries it
@@ -5301,7 +5323,7 @@ pub(super) mod tests {
         assert_eq!(sent(&bed), [], "not before mutter has the tag");
         bed.settle();
         assert_eq!(sent(&bed), [vert_on(w)], "told again after one roundtrip");
-        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        assert_eq!(asked_max(&bed, w), (false, true), "kept");
         // the first report comes first: told again there, and not again at
         // the roundtrip
         let w = bed.window((80, 80, 220, 140), false, &[]);
@@ -5315,20 +5337,17 @@ pub(super) mod tests {
         advance(2000);
         bed.state.axes_due();
         bed.state.x.sync().unwrap();
-        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept, unbounded");
+        assert_eq!(asked_max(&bed, w), (false, true), "kept, unbounded");
         assert_eq!(sent(&bed), [], "not yet");
         report(&mut bed, w, 0, 1);
         bed.state.x.sync().unwrap();
         assert_eq!(sent(&bed), [vert_on(w)], "told again at the first report");
-        assert_eq!(
-            window_state_atoms(&bed, w),
-            vec![vert],
-            "the report predates it"
-        );
+        assert_eq!(asked_max(&bed, w), (false, true), "the report predates it");
         bed.settle();
         assert_eq!(sent(&bed), [vert_on(w)], "once");
+        configure_states(&mut bed, w, (220, 688), &[7, 8]);
         report(&mut bed, w, st::MAX_VERT, 2);
-        bed.state.x.sync().unwrap();
+        bed.settle();
         assert_eq!(writes(&bed, w)[from..], [vec![vert]], "one write");
     }
 
@@ -5464,7 +5483,7 @@ pub(super) mod tests {
             Vec::<(i32, i32)>::new(),
             "before any buffer"
         );
-        assert_eq!(window_state_atoms(&bed, w), vec![vert], "kept");
+        assert_eq!(asked_max(&bed, w), (false, true), "kept");
         // the extension carries it out: mutter's tiled configure, its answer
         let (toplevel, xdg) = toplevel_ids(&bed, w);
         bed.mutter
@@ -5481,6 +5500,7 @@ pub(super) mod tests {
             vec![(220, 688)],
             "the first buffer is the axis asked for"
         );
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "and the property");
         // pre-map both (xdg-shell, in the map's batch), REMOVE HORZ in the
         // map's flush
         let w = bed.window((40, 40, 220, 140), false, &[vert, horz]);
@@ -5779,7 +5799,8 @@ pub(super) mod tests {
                     on: false
                 })
         );
-        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "at once");
+        assert_eq!(asked_max(&bed, w), (false, false), "asked");
+        assert_eq!(window_state_atoms(&bed, w), vec![vert], "not done yet");
         bed.damaged(w);
         bed.settle();
         let (toplevel, xdg) = toplevel_ids(&bed, w);
@@ -5820,6 +5841,11 @@ pub(super) mod tests {
         assert!(
             !commits.is_empty() && commits.iter().all(|c| *c == (220, 140)),
             "only its own size: {commits:?}"
+        );
+        assert_eq!(
+            writes(&bed, w),
+            [vec![vert], vec![]],
+            "the property: at the map, and restored"
         );
     }
 
@@ -5905,6 +5931,359 @@ pub(super) mod tests {
         report(&mut bed, w, st::MAX_VERT, 3);
         bed.state.x.sync().unwrap();
         assert_eq!(writes(&bed, w)[from..], [vec![vert]], "[H V] -> [V]");
+    }
+
+    /// The order in which `w`'s client heard `_NET_WM_STATE` ('s') and its
+    /// size ('c') since the last call (`csd_order` less the edges).
+    #[cfg(feature = "gnome")]
+    fn state_and_size(bed: &Bed, w: Window) -> String {
+        csd_order(bed, w).replace('e', "")
+    }
+
+    /// `told`: every way into a state and out of it, by the desktop, in the
+    /// order GNOME's own Xwayland has (R, measured on GNOME 50.1:
+    /// run_max_axes.sh part g; the source: `told`'s header). The configure says both
+    /// halves; the window extension's report of the change writes nothing,
+    /// whether it is read before the configure or after it. A client that has
+    /// the maximised size first takes it for its own (GTK 4).
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_state_is_told_with_its_size_in_mutters_order() {
+        use crate::xvfb::winsync::st;
+
+        const BOTH: u32 = st::MAXIMIZED | st::MAX_HORZ | st::MAX_VERT;
+        const FULL: &[u32] = &[2];
+        const MAX_FULL: &[u32] = &[1, 2, 7, 6, 8, 5, 12, 11, 13, 10];
+        let normal = (400, 346);
+        // (what, size, states, the report's flags, the property, the order)
+        let ways = [
+            ("maximised", (1280, 688), MAXIMISED, BOTH, "HV", "sc"),
+            ("restored", normal, &[][..], 0, "", "cs"),
+            ("vertically", (400, 688), VERT_ONLY, st::MAX_VERT, "V", "sc"),
+            ("restored", normal, &[], 0, "", "cs"),
+            (
+                "horizontally",
+                (1280, 346),
+                HORZ_ONLY,
+                st::MAX_HORZ,
+                "H",
+                "sc",
+            ),
+            ("and vertically", (1280, 688), MAXIMISED, BOTH, "HV", "sc"),
+            ("less that", (1280, 346), HORZ_ONLY, st::MAX_HORZ, "H", "cs"),
+            ("restored", normal, &[], 0, "", "cs"),
+            (
+                "tiled",
+                (640, 688),
+                TILED_LEFT_ALONE,
+                st::MAX_VERT,
+                "V",
+                "sc",
+            ),
+            (
+                "to the right",
+                (600, 688),
+                TILED_RIGHT_MATCHED,
+                st::MAX_VERT,
+                "V",
+                "c",
+            ),
+            (
+                "maximised from it",
+                (1280, 688),
+                MAXIMISED,
+                BOTH,
+                "HV",
+                "sc",
+            ),
+            (
+                "tiled from that",
+                (640, 688),
+                TILED_LEFT_ALONE,
+                st::MAX_VERT,
+                "V",
+                "sc",
+            ),
+            ("restored", normal, &[], 0, "", "cs"),
+            ("fullscreen", (1280, 720), FULL, 0, "F", "sc"),
+            ("back from it", normal, &[], 0, "", "sc"),
+            ("maximised", (1280, 688), MAXIMISED, BOTH, "HV", "sc"),
+            (
+                "fullscreen from it",
+                (1280, 720),
+                MAX_FULL,
+                BOTH,
+                "HVF",
+                "sc",
+            ),
+            ("maximised again", (1280, 688), MAXIMISED, BOTH, "HV", "sc"),
+            ("restored", normal, &[], 0, "", "cs"),
+        ];
+        // without the extension the configures say it all, but a tile and one
+        // axis are no state there
+        for (extension, report_first) in [(true, false), (true, true), (false, false)] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, 1);
+            if extension {
+                sync_features(&mut bed, &["state", "maximize-axes"]);
+            }
+            bed.state.announce_wm().unwrap();
+            let (h, v, f) = (
+                bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                bed.atom(b"_NET_WM_STATE_FULLSCREEN"),
+            );
+            let w = shown_csd(&mut bed, 1, &[]);
+            let mut wire = 1;
+            if extension {
+                report(&mut bed, w, 0, wire);
+            }
+            state_and_size(&bed, w);
+            let mut was = "";
+            for (what, size, states, flags, says, order) in ways {
+                let what = format!("{what} (extension {extension}, report first {report_first})");
+                let (says, order) = match (extension, says) {
+                    (false, "H" | "V") => ("", if was.is_empty() { "c" } else { "cs" }),
+                    (false, "") if was.is_empty() => ("", "c"),
+                    _ => (says, order),
+                };
+                // (a side tile of a maximised window goes first: `told`)
+                let order = if !extension && what.starts_with("tiled from") {
+                    "sc"
+                } else {
+                    order
+                };
+                let from = writes(&bed, w).len();
+                wire += 1;
+                if report_first {
+                    report(&mut bed, w, flags, wire);
+                }
+                configure_states(&mut bed, w, size, states);
+                if extension && !report_first {
+                    report(&mut bed, w, flags, wire);
+                    bed.settle();
+                }
+                assert_eq!(state_and_size(&bed, w), order, "{what}");
+                let want: Vec<u32> = [('F', f), ('H', h), ('V', v)]
+                    .into_iter()
+                    .filter_map(|(c, a)| says.contains(c).then_some(a))
+                    .collect();
+                let mut has = window_state_atoms(&bed, w);
+                has.sort_by_key(|a| [f, h, v].iter().position(|x| x == a));
+                assert_eq!(has, want, "{what}");
+                let once = usize::from(order.contains('s'));
+                assert_eq!(writes(&bed, w).len() - from, once, "{what}: one write");
+                painted(&mut bed, w);
+                state_and_size(&bed, w);
+                was = says;
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
+    /// `told`: a client's own request is told when the desktop did it, with
+    /// the size, as mutter handles the two in one go: nothing at the request
+    /// (a restore told ahead of its size leaves GTK 4 with the maximised size
+    /// and no maximised state). Its fullscreen request alone is told at once,
+    /// ahead of the size, as mutter's: a game sets its RandR mode right after
+    /// it, and the mode emulation looks for the atom. (The configures here are
+    /// sent before the fake has read the request: the user did the same just
+    /// before, and no other configure changes the state.)
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_own_request_is_told_with_its_size() {
+        use crate::xvfb::winsync::Event;
+        use crate::xvfb::wmstate::ADD;
+
+        for extension in [true, false] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, 1);
+            if extension {
+                sync_features(&mut bed, &["state", "maximize-axes"]);
+            }
+            bed.state.announce_wm().unwrap();
+            let (h, v, f) = (
+                bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+                bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+                bed.atom(b"_NET_WM_STATE_FULLSCREEN"),
+            );
+            let w = shown_csd(&mut bed, 1, &[]);
+            if extension {
+                report(&mut bed, w, 0, 1);
+            }
+            // (the fake answers xdg-shell's requests itself, a restore with
+            // no size: X keeps its own then)
+            let restored = if extension { "cs" } else { "s" };
+            for (what, action, atoms, size, states, asked, order) in [
+                ("maximise", ADD, (h, v), (1280, 688), MAXIMISED, "", "sc"),
+                ("restore", 0, (h, v), (400, 346), &[][..], "", restored),
+                ("fullscreen", ADD, (f, 0), (1280, 720), &[2], "s", "c"),
+                ("leave it", 0, (f, 0), (400, 346), &[], "", "s"),
+            ] {
+                let what = format!("{what} (extension {extension})");
+                state_and_size(&bed, w);
+                bed.ask_state(w, action, atoms.0, atoms.1);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.x_events_only();
+                assert_eq!(state_and_size(&bed, w), asked, "{what}: at the request");
+                if extension && atoms.1 != 0 {
+                    // (its SetMaximized is carried out: a fullscreen request
+                    // after it need not wait)
+                    bed.state.sync_event(Event::Maximized {
+                        xid: w,
+                        show: show_of(&bed, w),
+                    });
+                }
+                configure_states(&mut bed, w, size, states);
+                assert_eq!(state_and_size(&bed, w), order, "{what}: once it is done");
+                painted(&mut bed, w);
+            }
+        }
+    }
+
+    /// `told`: mutter answers the first restore of a window that opened
+    /// maximised with two configures (one leaves the size to the client, the
+    /// next is the window extension's restore rectangle). Read together, only
+    /// the second sizes X: the state comes after that size, not between.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_restore_in_two_configures_is_told_after_its_size() {
+        for extension in [true, false] {
+            let mut bed = bed!(false, []);
+            set_sync_scale(&mut bed, 1);
+            if extension {
+                sync_features(&mut bed, &["state", "maximize-axes"]);
+            }
+            bed.state.announce_wm().unwrap();
+            let w = shown_csd(&mut bed, 1, &[]);
+            if extension {
+                report(&mut bed, w, 0, 1);
+            }
+            configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+            painted(&mut bed, w);
+            state_and_size(&bed, w);
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[]);
+            bed.mutter.toplevel_configure(toplevel, xdg, 420, 340, &[]);
+            bed.settle();
+            assert_eq!(state_and_size(&bed, w), "cs", "extension {extension}");
+            assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+            // a state between the two is told: the restore first, then it
+            configure_states(&mut bed, w, (1280, 688), MAXIMISED);
+            painted(&mut bed, w);
+            let from = writes(&bed, w).len();
+            bed.mutter.toplevel_configure(toplevel, xdg, 0, 0, &[]);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 1280, 720, &[2]);
+            bed.settle();
+            let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+            assert_eq!(writes(&bed, w)[from..], [vec![], vec![full]]);
+        }
+    }
+
+    /// `told`: a report of the desktop that says other axes than the property
+    /// is taken once the configures sent before it are in, and only when none
+    /// of them changed the property. So a report read ahead of them writes
+    /// nothing, and one no configure came with (the extension was off when
+    /// the user tiled the window) is told a roundtrip later.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_report_waits_for_the_configures_sent_before_it() {
+        use crate::xvfb::winsync::st;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let vert = bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT");
+        let w = shown_csd(&mut bed, 1, &[]);
+        // tiled while the extension was off: a configure, and no state of it
+        configure_states(&mut bed, w, (640, 688), TILED_LEFT_ALONE);
+        painted(&mut bed, w);
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
+        let from = writes(&bed, w).len();
+        report(&mut bed, w, st::MAX_VERT, 1);
+        bed.state.x.sync().unwrap();
+        assert_eq!(writes(&bed, w).len(), from, "not at the report itself");
+        bed.settle();
+        assert_eq!(writes(&bed, w)[from..], [vec![vert]], "a roundtrip later");
+        // restored and tiled again before the bridge reads any of it: the last
+        // report first, then the configures of both changes
+        painted(&mut bed, w);
+        let from = writes(&bed, w).len();
+        report(&mut bed, w, 0, 2);
+        assert!(bed.state.windows[&w].told_due.is_some());
+        let (toplevel, xdg) = toplevel_ids(&bed, w);
+        bed.mutter.toplevel_configure(toplevel, xdg, 400, 346, &[]);
+        bed.mutter
+            .toplevel_configure(toplevel, xdg, 640, 688, TILED_LEFT_ALONE);
+        bed.settle();
+        assert_eq!(
+            writes(&bed, w)[from..],
+            [vec![], vec![vert]],
+            "as the configures say it: the report was older than the second"
+        );
+        assert!(bed.state.windows[&w].told_due.is_none());
+    }
+
+    /// `told`: the unset the bridge itself asks for before a presentation (an
+    /// emulated RandR mode) enters fullscreen again is not told, nor is the
+    /// set after it: the mode emulation ends for a window that says it left
+    /// fullscreen. A client that asked to leave meanwhile is told so.
+    #[test]
+    fn the_bridges_own_unset_before_a_presentation_is_not_told() {
+        for asked_to_leave in [false, true] {
+            let mut bed = bed!(false, []);
+            bed.state.announce_wm().unwrap();
+            let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+            let w = shown_csd(&mut bed, 1, &[]);
+            configure_states(&mut bed, w, (1280, 720), &[2]);
+            let written = bed.state.windows[&w].property.written.len();
+            bed.state.present_entering = Some((w, Instant::now()));
+            if asked_to_leave {
+                bed.ask_state(w, 0, full, 0);
+                bed.client.sync().unwrap();
+                bed.state.x.sync().unwrap();
+                bed.x_events_only();
+            }
+            configure_states(&mut bed, w, (400, 346), &[]);
+            let writes = bed.state.windows[&w].property.written[written..].to_vec();
+            if asked_to_leave {
+                assert_eq!(writes, [vec![]], "the client's own");
+            } else {
+                assert_eq!(writes, Vec::<Vec<u32>>::new(), "the bridge's");
+            }
+        }
+    }
+
+    /// `told`: a fullscreen request that waits for the extension's answer to a
+    /// maximise (`Shown::fullscreen_after`) and is taken back meanwhile never
+    /// goes to the desktop, so no configure takes it out of the property: the
+    /// request itself does.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_fullscreen_taken_back_before_it_went_out_leaves_the_property() {
+        use crate::xvfb::wmstate::ADD;
+
+        let mut bed = bed!(false, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, &["state", "maximize-axes"]);
+        bed.state.announce_wm().unwrap();
+        let (h, v, f) = (
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_HORZ"),
+            bed.atom(b"_NET_WM_STATE_MAXIMIZED_VERT"),
+            bed.atom(b"_NET_WM_STATE_FULLSCREEN"),
+        );
+        let w = shown_csd(&mut bed, 1, &[]);
+        report(&mut bed, w, 0, 1);
+        bed.ask_state(w, ADD, h, v);
+        bed.ask_state(w, ADD, f, 0);
+        bed.settle();
+        assert_eq!(window_state_atoms(&bed, w), vec![f], "at once");
+        bed.ask_state(w, 0, f, 0);
+        bed.settle();
+        assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new());
     }
 
     #[cfg(feature = "gnome")]
@@ -6009,9 +6388,23 @@ pub(super) mod tests {
         bed.painted(w);
         let step = |bed: &mut Bed, action, atom, sent: Request, atoms: Vec<u32>| {
             bed.state.sync.as_mut().unwrap().sent.clear();
+            let before = window_state_atoms(bed, w);
             bed.ask_state(w, action, atom, 0);
             bed.settle();
             assert_eq!(bed.state.sync.as_ref().unwrap().sent, [sent]);
+            assert_eq!(
+                asked_max(bed, w),
+                (atoms.contains(&horz), atoms.contains(&vert))
+            );
+            assert_eq!(window_state_atoms(bed, w), before, "not done yet");
+            // (mutter's configure for it)
+            let (size, states): (_, &[u32]) = match asked_max(bed, w) {
+                (true, true) => ((1280, 688), &[1, 5, 6, 7, 8]),
+                (true, false) => ((1280, 150), &[5, 6]),
+                (false, true) => ((200, 688), &[7, 8]),
+                (false, false) => ((200, 150), &[]),
+            };
+            configure_states(bed, w, size, states);
             assert_eq!(window_state_atoms(bed, w), atoms);
         };
         step(
@@ -6068,7 +6461,9 @@ pub(super) mod tests {
 
         // E10: each Changed bit maps to its own atom, so the property mirrors
         // the desktop exactly (a half tile reports only VERT), and a desktop
-        // without the feature changes nothing
+        // without the feature changes nothing. No configure comes with these
+        // reports (the extension came after the change), so the property has
+        // them one roundtrip later (`told`)
         let mut bed = bed!(false, []);
         set_sync_scale(&mut bed, 1);
         sync_features(&mut bed, &["state", "maximize-axes"]);
@@ -6079,16 +6474,16 @@ pub(super) mod tests {
         bed.settle();
         bed.painted(w);
         report(&mut bed, w, st::MAX_VERT, 1);
-        bed.state.x.sync().unwrap();
+        bed.settle();
         assert_eq!(window_state_atoms(&bed, w), vec![vert], "VERT only");
         report(&mut bed, w, st::MAX_HORZ, 2);
-        bed.state.x.sync().unwrap();
+        bed.settle();
         assert_eq!(window_state_atoms(&bed, w), vec![horz], "HORZ only");
         report(&mut bed, w, st::MAX_HORZ | st::MAX_VERT, 3);
-        bed.state.x.sync().unwrap();
+        bed.settle();
         assert_eq!(window_state_atoms(&bed, w), vec![horz, vert], "both axes");
         report(&mut bed, w, 0, 4);
-        bed.state.x.sync().unwrap();
+        bed.settle();
         assert_eq!(window_state_atoms(&bed, w), Vec::<u32>::new(), "neither");
 
         let mut old = bed!(false, []);
@@ -31143,7 +31538,7 @@ pub(super) mod tests {
 
     /// v_tiledcsd T3: `_GTK_EDGE_CONSTRAINTS` has mutter's value for each of its states (R's values, measured on
     /// GNOME 50.1), and against the resize mutter's order: a maximise or a tile writes it before the ConfigureNotify,
-    /// a restore after it (without the window extension: the configures alone say the state).
+    /// after the state, a restore after it (without the window extension: a tile is no state then).
     #[test]
     fn the_edge_constraints_follow_the_configures_in_mutters_order() {
         let mut bed = bed!(false, []);
@@ -31168,13 +31563,13 @@ pub(super) mod tests {
                 213,
                 "ec",
             ),
-            ("maximised", (1280, 688), MAXIMISED, 85, "ecs"),
+            ("maximised", (1280, 688), MAXIMISED, 85, "sec"),
             (
                 "a tile of a maximised window",
                 (640, 688),
                 TILED_LEFT_ALONE,
                 89,
-                "ecs",
+                "sec",
             ),
             ("restored", (400, 346), &[][..], 170, "ce"),
             ("vertically", (400, 688), VERT_ONLY, 153, "ec"),
@@ -31191,10 +31586,9 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
-    /// v_tiledcsd T4: with the window extension the maximised axes come with its reports, before or after the
-    /// configure. The edges they decide go with them, as mutter writes the two together: after the state a maximise
-    /// sets, before the one a restore leaves. A configure that maximises before its report writes no edges of its own
-    /// (GTK would lay out tiled first, then maximised).
+    /// v_tiledcsd T4: the edges the maximised axes decide go with them, as mutter writes the two together: after the
+    /// state a maximise sets, before the one a restore leaves. The configure says both, whether the window extension's
+    /// report of the same change comes before it or after it, and the report writes nothing (GTK would lay out twice).
     #[cfg(feature = "gnome")]
     #[test]
     fn the_edges_of_a_maximise_go_with_its_state() {
@@ -31227,19 +31621,16 @@ pub(super) mod tests {
                 configured + "|" + &csd_order(bed, w)
             };
             let max = change(&mut bed, BOTH, (1280, 688), MAXIMISED);
-            let want = if report_first { "sec|" } else { "c|se" };
-            assert_eq!(max, want, "{what}: a maximise");
+            assert_eq!(max, "sec|", "{what}: a maximise");
             assert_eq!(edges_of(&bed, w), Some(vec![85]), "{what}");
             painted(&mut bed, w);
-            // GNOME's half tile of it: VERT and the tile's edges, which only the configure says
+            // GNOME's half tile of it: VERT and the tile's edges
             let tile = change(&mut bed, st::MAX_VERT, (640, 688), TILED_LEFT_ALONE);
-            let want = if report_first { "sec|" } else { "ec|s" };
-            assert_eq!(tile, want, "{what}: a tile");
+            assert_eq!(tile, "sec|", "{what}: a tile");
             assert_eq!(edges_of(&bed, w), Some(vec![89]), "{what}");
             painted(&mut bed, w);
             let restored = change(&mut bed, 0, (400, 346), &[]);
-            let want = if report_first { "esc|" } else { "c|es" };
-            assert_eq!(restored, want, "{what}: a restore");
+            assert_eq!(restored, "ces|", "{what}: a restore");
             assert_eq!(edges_of(&bed, w), Some(vec![170]), "{what}");
             painted(&mut bed, w);
         }

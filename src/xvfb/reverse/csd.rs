@@ -208,6 +208,11 @@ impl EdgeHint {
         self.seen.constrained
     }
 
+    /// The compositor's edges as last configured.
+    pub fn configured_edges(&self) -> Edges {
+        self.seen
+    }
+
     /// `_NET_WM_STATE` says the maximised axes `axes` from now on (`owned`:
     /// they are the desktop's reports' and the client's requests', not the
     /// configures'): what they make of the property, if it changes, and
@@ -373,16 +378,22 @@ impl State {
         }
     }
 
+    /// The edges of a configure in the states `st` ([`Edges::of`]).
+    pub(super) fn edges_of(&self, st: TopStates) -> Edges {
+        use wayland_client::Proxy as _;
+        Edges::of(
+            st,
+            self.wm_base.as_ref().is_some_and(|wm| wm.version() >= 7),
+        )
+    }
+
     /// The edges of a configure of shown toplevel `w` in the states `st`:
     /// `_GTK_EDGE_CONSTRAINTS` follows them, before or after the resize the
     /// configure asks for as mutter orders the two (`Edges::restored_from`).
     /// Called at both moments; it writes at the one that is right.
     pub(super) fn edges_configured(&mut self, w: Window, st: TopStates, when: When) {
         let owned = self.axes_owned(w);
-        let known = self.wm_base.as_ref().is_some_and(|wm| {
-            use wayland_client::Proxy as _;
-            wm.version() >= 7
-        });
+        let new = self.edges_of(st);
         if !self.wm_announced {
             return;
         }
@@ -392,7 +403,6 @@ impl State {
         if !matches!(s.role, Role::Toplevel(_)) || s.or_toplevel {
             return;
         }
-        let new = Edges::of(st, known);
         if new.restored_from(s.edges.seen) != (when == When::After) {
             return;
         }

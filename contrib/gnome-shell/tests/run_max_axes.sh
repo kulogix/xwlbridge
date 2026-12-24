@@ -28,14 +28,20 @@
 #      the work area's on the maximised one; the shell runs as a GNOME session
 #      (XDG_CURRENT_DESKTOP=GNOME: mutter's frames load libadwaita, a 37 px
 #      title bar, the one the bridge draws), so D's frame rectangles and X
-#      sizes are compared with R's exactly.
+#      sizes are compared with R's exactly;
+#   g. the order in which the client hears its state and its size, in every way into and out of a state: maximised, on
+#      one axis, tiled, fullscreen, minimised, one after the other; asked for by the desktop, by the client and before
+#      the map; without decorations (B) and with them (D). It is R's (a GTK 4 window that
+#      has the maximised size and does not know that it is maximised takes it for its own); how far apart the two come
+#      is printed;
+#   h. a GTK 4 window maximised and restored by the desktop ten times has its size and place from before each time.
 # The probe reports the desktop's frame, maximized_horizontally/vertically and
 # the stacking order.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_max_axes.sh /xwlbridge
 #
-# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdef runs only those parts (c needs b).
+# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdefgh runs only those parts (c needs b).
 # Exit status: 0 when every check passed.
 # SPDX-License-Identifier: MIT
 set -u
@@ -43,7 +49,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_max_axes.sh /path/to/xwlbridge}
 LOOPS=${LOOPS:-1}
-ONLY=${ONLY:-abcdef}
+ONLY=${ONLY:-abcdefgh}
 part() { case $ONLY in *$1*) return 0 ;; esac; return 1; }
 for t in gnome-shell Xvnc python3; do
   command -v $t >/dev/null || { echo "run_max_axes.sh: $t is not installed here" >&2; exit 2; }
@@ -143,8 +149,14 @@ export default class Probe extends Extension {
                     w.unmaximize();
                     w.move_resize_frame(true, 80, 80, 220, 140);
                 }
-                if (w && verb === 'maximize')
-                    w.maximize();
+                const H = Meta.MaximizeFlags.HORIZONTAL, V = Meta.MaximizeFlags.VERTICAL;
+                const act = {maximize: () => w.maximize(), unmaximize: () => w.unmaximize(),
+                    maxvert: () => w.set_maximize_flags(V), unmaxvert: () => w.set_unmaximize_flags(V),
+                    maxhorz: () => w.set_maximize_flags(H), unmaxhorz: () => w.set_unmaximize_flags(H),
+                    fullscreen: () => w.make_fullscreen(), unfullscreen: () => w.unmake_fullscreen(),
+                    minimize: () => w.minimize(), unminimize: () => w.unminimize()}[verb];
+                if (w && act)
+                    act();
                 if (w && verb === 'activate')
                     w.activate(global.get_current_time());
             } catch (e) { /* no cmd */ }
@@ -517,5 +529,146 @@ check "decorated runtime ADD HORZ: the X content" "$(xsize :21 "" "$DN")" "$(xsi
 check "decorated runtime ADD HORZ: the property's timeline" "$(timeline "$OUT/dnd.id" "$nb")" "$(timeline "$OUT/dnr.id" "$nr")"
 check "decorated runtime ADD HORZ: the frame rectangle is R's" "$(desk dnd)" "$(desk dnr)"
 fi
+kill $LAST 2>/dev/null; LAST=""
+# g. the order of state and size. A step's line in $OUT/order.txt has both sides' whole account (heard).
+if part g; then
+# what a client heard ($1, its output) after its first $2 lines: the states and sizes in their order, a value it had
+# already dropped, of sizes with no state between them the last (mutter's frame gives a window two when it goes
+# fullscreen and when it comes back); with $3 = gap, how far the state and the size next to it are apart: `together`
+# (one read), or in ms; with $3 = all, every line of it
+heard() { python3 - "$1" "$2" "${3:-}" <<'P'
+import sys
+lines = [l.split() for l in open(sys.argv[1], errors='replace') if l.startswith(('state ', 'size ', 'edges ', 'wm '))]
+lines, start = [l for l in lines if len(l) == 4], int(sys.argv[2])
+if sys.argv[3] == 'all':
+    print(' | '.join('%s %s %s%s' % tuple(l) for l in lines[start:]))
+    sys.exit()
+last, out = {l[0]: l[1] for l in lines[:start]}, []
+for kind, value, at, read in lines[start:]:
+    if kind in ('state', 'size') and last.get(kind) != value:
+        last[kind] = value
+        if out and out[-1][0] == kind == 'size':
+            out[-1] = (kind, value) + out[-1][2:]
+        else:
+            out.append((kind, value.replace('MAXIMIZED_', ''), float(at[1:]), read))
+if sys.argv[3] == 'gap':
+    if len(out) < 2:
+        print('-')
+    else:
+        a, b = out[:2]
+        print('together' if a[3] == b[3] else '%.1f ms' % abs(a[2] - b[2]))
+else:
+    print(' '.join(o[1] for o in out) or 'nothing')
+P
+}
+nheard() { grep -c -E '^(state|size|edges|wm) ' "$1" 2>/dev/null || true; }
+in_order() { # $1 label, $2 the bridge's window, $3 R's, then a command for one window (its title added)
+  local label=$1 b=$2 r=$3 nb nr gap; shift 3
+  nb=$(nheard "$OUT/$b.id"); nr=$(nheard "$OUT/$r.id")
+  "$@" "$b"; "$@" "$r"
+  sleep 0.9
+  printf '%s\n  bridge %s\n  R      %s\n' "$label" "$(heard "$OUT/$b.id" "$nb" all)" "$(heard "$OUT/$r.id" "$nr" all)" >>"$OUT/order.txt"
+  # (OWN: what the bridge's window is to hear where R's own result is degenerate, part d)
+  if [ -n "${OWN:-}" ]; then
+    echo "     $label: R (degenerate): $(heard "$OUT/$r.id" "$nr")"
+    check "$label: the client's own size, in mutter's order" "$(heard "$OUT/$b.id" "$nb")" "$OWN"
+  else
+    check "$label: state and size in R's order" "$(heard "$OUT/$b.id" "$nb")" "$(heard "$OUT/$r.id" "$nr")"
+  fi
+  # (printed only: how long an event takes to a client hangs on the machine)
+  gap=$(heard "$OUT/$b.id" "$nb" gap)
+  echo "     $label: apart on B $gap, on R $(heard "$OUT/$r.id" "$nr" gap)"
+}
+client_asks() { # $1 ACTION:ATOM[:ATOM2], $2 the window's title
+  local d=$RX a=$RXAUTH; case $2 in gb*) d=:20 a="" ;; gd*) d=:21 a="" ;; esac
+  X "$d" "$a" requests "$(sid "$OUT/$2.id")" "$1"
+}
+press() { cmd "normalmode x"; cmd "activate $2"; sleep 0.3; env -u WAYLAND_DISPLAY python3 "$HERE/rd_keys.py" "$1" >/dev/null 2>&1; }
+F_=_NET_WM_STATE_FULLSCREEN
+for deco in nodeco deco; do
+  if [ $deco = nodeco ]; then b=gb r=gr d=:20 pre="plain"; else b=gd r=gf d=:21 pre="decorated"; fi
+  spawn $d "" "$OUT/$b.id" firstmap $b 80 80 400 240 order $([ $deco = nodeco ] && echo nodeco)
+  spawn "$RX" "$RXAUTH" "$OUT/$r.id" firstmap $r 80 80 400 240 order $([ $deco = nodeco ] && echo nodeco)
+  sid "$OUT/$b.id" >/dev/null; sid "$OUT/$r.id" >/dev/null; sleep 1.5
+  while read -r how step label; do
+    case $how in
+      desktop) in_order "$pre, the desktop: $label" $b $r cmd "$step" ;;
+      keys) in_order "$pre, the user: $label" $b $r press "$step" ;;
+      client) in_order "$pre, the client: $label" $b $r client_asks "$(echo "$step" | sed "s/V/$V_/; s/H/$H_/; s/F/$F_/")" ;;
+    esac
+  done <<S
+desktop maximize maximise
+desktop unmaximize restore
+desktop maxvert maximise vertically
+desktop unmaxvert restore vertically
+desktop maxhorz maximise horizontally
+desktop unmaxhorz restore horizontally
+keys 125+105 Super+Left
+keys 125+105 Super+Left again
+keys 125+106 Super+Right
+keys 125+103 Super+Up from the tile
+desktop unmaximize restore after it
+desktop fullscreen fullscreen
+desktop unfullscreen leave fullscreen
+desktop maximize maximise again
+desktop fullscreen maximised to fullscreen
+desktop unfullscreen back to maximised
+desktop minimize minimise while maximised
+desktop unminimize and back
+desktop unmaximize restore at last
+client 1:V:H maximise
+client 0:V:H restore
+client 1:V maximise vertically
+client 0:V restore vertically
+client 1:H maximise horizontally
+client 0:H restore horizontally
+client 1:F fullscreen
+client 0:F back from the whole screen
+client 1:V:H maximise again
+client 1:F maximised to fullscreen
+client 0:F back to maximised
+client 0:V:H restore at last
+S
+  kill $LAST 2>/dev/null; LAST=""
+  # asked for before the map: the state is there from the map on, on both, and the size follows
+  for c in V H V:H F V:H:F; do
+    t=${b}p$(echo $c | tr -d :); u=${r}p$(echo $c | tr -d :)
+    atoms=$(echo "$c" | tr ':' '\n' | sed "s/V/$V_/; s/H/$H_/; s/F/$F_/")
+    # shellcheck disable=SC2086
+    spawn $d "" "$OUT/$t.id" firstmap $t 80 80 400 240 order $atoms $([ $deco = nodeco ] && echo nodeco)
+    # shellcheck disable=SC2086
+    spawn "$RX" "$RXAUTH" "$OUT/$u.id" firstmap $u 80 80 400 240 order $atoms $([ $deco = nodeco ] && echo nodeco)
+    sid "$OUT/$t.id" >/dev/null; sid "$OUT/$u.id" >/dev/null; sleep 1.5
+    printf '%s\n  bridge %s\n  R      %s\n' "$pre, before the map: $c" "$(heard "$OUT/$t.id" 0 all)" "$(heard "$OUT/$u.id" 0 all)" >>"$OUT/order.txt"
+    check "$pre, before the map $c: state and size in R's order" "$(heard "$OUT/$t.id" 0)" "$(heard "$OUT/$u.id" 0)"
+    OWN=$(case $deco$c in *V|*[!:]H) echo "400x240 -" ;; decoF) echo "- 400x240" ;; esac) in_order "$pre, before the map $c: the first restore" $t $u \
+      client_asks "0:$(case $c in *F) echo "$F_" ;; *) echo "$c" | sed "s/V/$V_/; s/H/$H_/" ;; esac)"
+    kill $LAST 2>/dev/null; LAST=""; sleep 0.3
+  done
+done
+fi
+gtk4() { # $1 b|r, $2 title [maximized]
+  local d=:20 a=""; [ "$1" = r ] && { d=$RX; a=$RXAUTH; }; shift
+  env -u WAYLAND_DISPLAY DISPLAY="$d" XAUTHORITY="$a" GDK_BACKEND=x11 GSK_RENDERER="${GTK4_RENDERER:-gl}" \
+    python3 "$HERE/gtk4_max_probe.py" "$@" >"$OUT/$1.out" 2>&1 & PIDS="$PIDS $!"; LAST="$LAST $!"
+}
+# h. GTK 4: ten times maximised and restored
+if part h; then
+gtk4 b gtk4b; gtk4 r gtk4r
+for i in $(seq 100); do [ "$(desksize gtk4b)" != 0x0 ] && [ "$(desksize gtk4r)" != 0x0 ] && break; sleep 0.1; done
+sleep 1.5
+for s in b r; do
+  before=$(desk gtk4$s) back="" want=""
+  for i in $(seq 10); do
+    cmd "maximize gtk4$s"; sleep 0.6; max=$(desk gtk4$s)
+    cmd "unmaximize gtk4$s"; sleep 0.6
+    back="$back$(case $max in *"mh=True mv=True") echo + ;; *) echo "[not maximised: $max]" ;; esac)$([ "$(desk gtk4$s)" = "$before" ] && echo ok || echo "[$(desk gtk4$s)]") "
+    want="$want+ok "
+  done
+  if [ $s = b ]; then check "GTK 4, maximised and restored 10 times: back at $before each time" "$back" "$want"
+  else echo "     R, the same: $back(from $before)"; fi
+done
+fi
+kill $LAST 2>/dev/null; LAST=""
 echo "run_max_axes.sh: $PASS passed, $FAIL failed (logs in $OUT)"
 [ "$FAIL" = 0 ]

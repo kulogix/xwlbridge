@@ -186,8 +186,9 @@ impl State {
                             on: m.on,
                         });
                     }
-                    // the property follows the request at once, as mutter
-                    // sets its own state; the desktop's report confirms it.
+                    // the state has it from here on, as mutter sets its own
+                    // (the property: with its size, `told`); the desktop's
+                    // report confirms it.
                     // mutter's maximise of a window tiled to a side drops the
                     // tile and its vertical axis first (window.c:2912-2920
                     // `set_maximize_flags`): ADD HORZ leaves HORZ alone, in
@@ -254,6 +255,15 @@ impl State {
                 }
                 if let Some(full) = asks.fullscreen {
                     s.asked.1 = full;
+                }
+                // (the property's other states change with their size: `told`)
+                match asks.fullscreen {
+                    Some(true) => s.told.fullscreen = true,
+                    // the one this request takes back never went out
+                    Some(false) if s.fullscreen_after == Some(true) => {
+                        s.told.fullscreen = false;
+                    }
+                    _ => {}
                 }
                 s.fullscreen_due.extend(mark);
                 if fullscreen_after.is_some() {

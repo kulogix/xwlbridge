@@ -178,6 +178,8 @@ mod registry;
 mod seatroute;
 // the rules of mutter's that the shown windows' surfaces keep,
 mod surfaces;
+// what `_NET_WM_STATE` says of the states that come with a size, and when,
+mod told;
 // the sync counters of the X windows the bridge does not show (S8),
 mod unshown;
 // a client's warp of the reverse pointer, from the RECORD facts,
@@ -2997,6 +2999,12 @@ struct Shown {
     desktop_hides: Option<bool>,
     /// The property as last written (`publish_state`).
     property: wmstate::Property,
+    /// What it says of the maximised axes and of fullscreen: `wm`'s only
+    /// from the configure on that carries them (`told`).
+    told: told::Told,
+    /// The roundtrip a report of the desktop that says other axes waits for
+    /// (`told::ToldMark`).
+    told_due: Option<wl_callback::WlCallback>,
     /// `_GTK_EDGE_CONSTRAINTS` as last written, and the compositor's edges.
     edges: csd::EdgeHint,
     /// `_NET_WM_ALLOWED_ACTIONS`: when mutter writes it and what it holds
@@ -3022,7 +3030,7 @@ struct Shown {
     /// extension answered every one (`axes_answered`), so mutter reads it
     /// after it carried them out, in the order the client asked, as its own
     /// `_NET_WM_STATE` handler does (a fullscreen window cannot be maximised:
-    /// window.c:6001-6006 `recalc_features`). The property has it at once;
+    /// window.c:6001-6006 `recalc_features`). The property has `on` at once;
     /// configures meanwhile do not undo it (`Configured::before`).
     fullscreen_after: Option<bool>,
     /// The first frame waits for the X window to have the size the
@@ -4378,6 +4386,9 @@ struct State {
     /// E10's roundtrips (`AxesMark`) that came back, worked after the
     /// configures that came before them (`axes_fences_done`).
     axes_fenced: Vec<AxesMark>,
+    /// The same of the reports' roundtrips (`told::ToldMark`,
+    /// `told_reports_due`).
+    told_back: Vec<(Window, wl_callback::WlCallback)>,
     /// The next `xdg_popup.reposition` token (xdg-shell v3).
     next_reposition_token: u32,
     /// Popups the compositor dismissed.
@@ -5065,6 +5076,7 @@ fn new_state(
         close: Vec::new(),
         configures: Vec::new(),
         axes_fenced: Vec::new(),
+        told_back: Vec::new(),
         next_reposition_token: 1,
         popup_done: Vec::new(),
         lock_events: Vec::new(),
@@ -7380,6 +7392,8 @@ impl State {
             asked: (asks.maximize, asks.fullscreen),
             fullscreen_due: Vec::new(),
             fullscreen_after: None,
+            told: told::Told::of(&managed_wm),
+            told_due: None,
             first_size: false,
             // a fullscreen first frame is the monitor's whatever the axis
             first_axes: maximize_axes
@@ -8296,6 +8310,8 @@ impl State {
                 asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
+                told: told::Told::default(),
+                told_due: None,
                 first_size: false,
                 first_axes: None,
                 axes: wmstate::AskedAxes::default(),
@@ -8556,6 +8572,8 @@ impl State {
                 asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
+                told: told::Told::default(),
+                told_due: None,
                 first_size: false,
                 first_axes: None,
                 axes: wmstate::AskedAxes::default(),
@@ -9419,14 +9437,19 @@ impl State {
         // ack waits for X's answer when X was resized (configack.rs).
         let configures = std::mem::take(&mut self.configures);
         let decides = decides_size(&configures, self.root);
+        let mut restores = told::Restores::default();
         for (c, &newest) in configures.iter().zip(&decides) {
             if c.window == self.root {
                 self.rescale(c.size.0, c.size.1);
                 continue;
             }
+            // `_NET_WM_STATE`, then `_GTK_EDGE_CONSTRAINTS`, before the
+            // resize or after it, as mutter orders them (`told`)
+            self.tell_before_size(c, &mut restores);
             self.edges_configured(c.window, c.states, csd::When::Before);
             let resized = self.configure_size(c, newest);
             self.edges_configured(c.window, c.states, csd::When::After);
+            self.tell_after_size(c.window, newest, &mut restores);
             if let Some(s) = self.windows.get_mut(&c.window) {
                 match resized {
                     Some(seq) => s.ack.resizing(seq),
@@ -9439,6 +9462,7 @@ impl State {
         }
         // (after the configures that came before them)
         self.axes_fences_done();
+        self.told_reports_due();
         // X was resized for a configure: its ack goes with the commit of X's
         // answer (configack.rs). One reply puts every ConfigureNotify of
         // those resizes in the queue; each one frees its window, whose
@@ -9947,14 +9971,8 @@ impl State {
         // The deliberate unset before a presentation re-enters fullscreen
         // produces a `fullscreen false` configure; it is not the client
         // leaving its mode (the emulated-mode property is still there).
-        if !fullscreen
-            && self
-                .present_entering
-                .is_some_and(|(pw, at)| pw == w && at.elapsed() < Duration::from_millis(250))
-        {
-            if self.windows.get(&w).is_some_and(|s| s.wm != wm_before) {
-                self.publish_state(w);
-            }
+        if self.unset_to_present(w, fullscreen) {
+            self.publish_state(w);
             return;
         }
         // While fullscreen the header is detached and the surface must be
@@ -10120,16 +10138,13 @@ impl State {
             );
             // E10: with the extension's `maximize-axes` the axes are the
             // bridge's requests' and the desktop's reports' (mutter's own
-            // state), as mutter writes the property once per change
-            // (window.c:2874), never a configure's. mutter's configure says
-            // MAXIMIZED only for both axes (meta-wayland-xdg-shell.c:721)
-            // and one axis as tiled edges, which do not name axes (a half
-            // tile next to a partner has all four); and a configure can be
+            // state), never a configure's, which can be
             // older than a report already taken (the main loop takes the
             // desktop's reports before the compositor's events, and a
             // maximise and a restore asked back to back are answered by a
             // maximised configure after the report that says restored), so
-            // it can neither set nor clear an axis (verifier V1). An axis
+            // it can neither set nor clear an axis (verifier V1). (What the
+            // property says follows the configures: `told`.) An axis
             // asked and not reported yet stays as asked. A maximise asked at
             // map that its own configure refused leaves the property, as
             // before (`wmstate::Answers`)
@@ -10154,9 +10169,7 @@ impl State {
                 }
             );
         }
-        if self.windows.get(&w).is_some_and(|s| s.wm != wm_before) {
-            self.publish_state(w);
-        }
+        self.publish_state(w);
         if old_fullscreen != Some(fullscreen) {
             // a fullscreen window loses move, resize and maximise, and gets
             // them back when it leaves fullscreen (measured on GNOME 50.1);
@@ -11689,7 +11702,8 @@ impl State {
 
     /// Writes shown toplevel `w`'s `_NET_WM_STATE` from the window
     /// manager's state (`Shown::wm`, mutter's order: `wmstate`) when it
-    /// differs from what was written last. The first write, at map, replaces
+    /// differs from what was written last, its maximised axes and fullscreen as
+    /// `Shown::told` has them. The first write, at map, replaces
     /// the client's pre-map property even when nothing is set; after that a
     /// client's own write is not read, as mutter does not read it. Only while
     /// the bridge is the display's window manager: with another one running,
@@ -11712,7 +11726,8 @@ impl State {
         // skip-pager is native-equivalent because GNOME Shell reads only
         // skip-taskbar (the value written at the map is the same:
         // `at_manage`)
-        let published = wmstate::published_with_skips(&s.wm, carried, s.skip_taskbar, s.skip_pager);
+        let wm = s.told.publish(s.wm);
+        let published = wmstate::published_with_skips(&wm, carried, s.skip_taskbar, s.skip_pager);
         let v = wmstate::net_wm_state(&published, &atoms);
         // the edges its maximised axes make go with it, as mutter writes the
         // two (`csd`)
@@ -14703,9 +14718,10 @@ impl State {
     }
 
     /// The desktop's maximise axes of shown toplevel `xid` (the window
-    /// extension's `maximize-axes` feature): `_NET_WM_STATE_MAXIMIZED_HORZ`
-    /// and `_VERT` follow the HORZ and VERT bits separately, as mutter writes
-    /// them — also for its left/right half tiling, which reports VERT. An
+    /// extension's `maximize-axes` feature): the window manager's follow the
+    /// HORZ and VERT bits separately, as mutter has them, also for its
+    /// left/right half tiling, which reports VERT (the property says them
+    /// from their configure on: `told`). An
     /// axis the bridge asked for and no report carried yet stays as asked: a
     /// report the extension flushed before it handled the request does not
     /// undo it (`wmstate::AskedAxes`). Returns whether the window manager's
@@ -14725,12 +14741,13 @@ impl State {
         let [h, v] = s.axes.report(reported, now);
         let changed = (s.wm.max_horz, s.wm.max_vert) != (h, v);
         (s.wm.max_horz, s.wm.max_vert) = (h, v);
+        self.told_reported(xid);
         changed
     }
 
-    /// E10: the maximise axes of shown toplevel `w` are the bridge's
-    /// requests' and the desktop's reports' (`desktop_max_axes`), not its
-    /// configures': the extension has `maximize-axes`, window state syncs,
+    /// E10: the maximise axes the window manager has for shown toplevel `w`
+    /// (`Shown::wm`) are the bridge's requests' and the desktop's reports'
+    /// (`desktop_max_axes`), not its configures': the extension has `maximize-axes`, window state syncs,
     /// and the desktop reported the window already or a request of the
     /// bridge's waits for its report (a window the extension never reports
     /// keeps today's configure-driven axes).
@@ -14768,8 +14785,8 @@ impl State {
     /// E10: the maximise axes of `w` that a `SetMaximized` asked and that did
     /// not reach the desktop (NoSuchWindow: the call overtook the window's
     /// tag, winstate audit C2) are told again, once: at the desktop's first
-    /// report of the window, or at once when it came already. The property
-    /// kept them meanwhile (`wmstate::AskedAxes::wait`).
+    /// report of the window, or at once when it came already. They stay asked
+    /// meanwhile (`wmstate::AskedAxes::wait`).
     fn retell_axes(&mut self, w: Window) {
         let now = (self.commit_clock)();
         let (Some(s), Some(sync)) = (self.windows.get_mut(&w), self.sync.as_mut()) else {
@@ -14889,6 +14906,7 @@ impl State {
     fn axes_due(&mut self) {
         let now = (self.commit_clock)();
         let mut changed = Vec::new();
+        let mut released = Vec::new();
         for (w, s) in &mut self.windows {
             if let Some((_, at)) = s.first_axes
                 && now.saturating_duration_since(at) >= FIRST_AXES_HOLD
@@ -14899,6 +14917,7 @@ impl State {
                     "-showwindows: {w:#x}'s maximise before its first frame was not configured within {} ms: showing it as it is",
                     FIRST_AXES_HOLD.as_millis()
                 );
+                released.push(*w);
             }
             if let Some([h, v]) = s.axes.expire(now) {
                 crate::vlog!(
@@ -14913,6 +14932,9 @@ impl State {
         }
         for w in changed {
             self.publish_state(w);
+        }
+        for w in released {
+            self.tell_configured_axes(w);
         }
     }
 
@@ -16459,6 +16481,8 @@ impl State {
                 asked: (false, false),
                 fullscreen_due: Vec::new(),
                 fullscreen_after: None,
+                told: told::Told::default(),
+                told_due: None,
                 first_size: false,
                 first_axes: None,
                 axes: wmstate::AskedAxes::default(),
@@ -17307,6 +17331,22 @@ impl Dispatch<wl_callback::WlCallback, AxesMark> for State {
         // (`after_dispatch` works them: `State::axes_fences_done`)
         if let wl_callback::Event::Done { .. } = event {
             state.axes_fenced.push(*mark);
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, told::ToldMark> for State {
+    fn event(
+        state: &mut Self,
+        callback: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        mark: &told::ToldMark,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        // (worked after the configures, as `AxesMark`: `told_reports_due`)
+        if let wl_callback::Event::Done { .. } = event {
+            state.told_back.push((mark.0, callback.clone()));
         }
     }
 }

@@ -1146,9 +1146,10 @@ pub const AXES_ASKED_FOR: Duration = Duration::from_millis(500);
 /// bridge asked the desktop for, `SetMaximized` after map or
 /// `SetInitialState`'s `maximize_axes` before it, that no report of the
 /// desktop has carried yet. mutter's `_NET_WM_STATE` handler sets the axes
-/// in its own state when it handles the request (`maximize_internal` and
-/// `set_net_wm_state`, window.c:2830-2882), so the property follows the
-/// request at once; from then on the desktop's reports (the `Changed` bits
+/// in its own state when it handles the request (`maximize_internal`,
+/// window.c:2830-2882), so the window manager's state has them from the
+/// request on (what the next TOGGLE tests; the property says them with their
+/// size: `reverse/told.rs`); from then on the desktop's reports (the `Changed` bits
 /// MAX_HORZ and MAX_VERT, mutter's own state) say the axes. A report the
 /// extension flushed before it handled the request (in flight when the
 /// client asked: it reads the window's state at its idle flush) still has
@@ -1201,6 +1202,11 @@ impl AskedAxes {
             }
         }
         self.since = since;
+    }
+
+    /// The axes of the desktop's last report (horizontal, vertical).
+    pub fn reported(&self) -> Option<(bool, bool)> {
+        self.reported.map(|[h, v]| (h, v))
     }
 
     /// Whether an asked axis waits for a report that carries it.

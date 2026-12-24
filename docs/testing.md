@@ -388,9 +388,11 @@ The others:
 - `run_max_axes.sh BRIDGE`: windows maximised on one axis or on both, on Xvnc, against GNOME's own Xwayland: asked for
   before the window is mapped, together with the map and at run time, half tiled and untiled (also with a real
   Super+Left), and with the bridge's decorations. The `_NET_WM_STATE` atoms, each change of them, the geometry and the
-  first frame must be the same (236 checks). The first restore of a window mapped with one axis maximised is checked
-  against the client's own rectangle, because mutter gives that window no size on that axis. `ONLY=ab` runs
-  parts a and b (of a to f), and `LOOPS=N` repeats part a.
+  first frame must be the same. The first restore of a window mapped with one axis maximised is checked
+  against the client's own rectangle, because mutter gives that window no size on that axis. A client also notes in
+  which order it hears its state and its size, for every way into and out of a state, also fullscreen and minimised.
+  A GTK 4 window maximised and restored ten times must have its size and place back each time (319 checks).
+  `ONLY=ab` runs parts a and b (of a to h), and `LOOPS=N` repeats part a.
 - `run_not_responding.sh BRIDGE [xvnc|xvfb]`: an X client that stops answering `_NET_WM_PING`, on GNOME's own Xwayland
   and on the bridge, with real input. It compares when a ping is sent and what it carries, GNOME's "not responding"
   dialog and its timing, Wait, Force Quit (which must end only that client), closing the window, and the input and the

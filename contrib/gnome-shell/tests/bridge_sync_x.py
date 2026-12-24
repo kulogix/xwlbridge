@@ -22,6 +22,31 @@ def state_msg(w, action, atom):
     root.send_event(ev, event_mask=X.SubstructureRedirectMask | X.SubstructureNotifyMask)
     d.flush()
 
+def heard_in_order(w, size, t0):
+    """One line for each thing window w hears, in its order: `state NAMES` (_NET_WM_STATE's MAXIMIZED_*, FULLSCREEN and
+    HIDDEN, `-` for none), `size WxH` (a ConfigureNotify with another size), `edges N` (_GTK_EDGE_CONSTRAINTS) and
+    `wm N` (WM_STATE), then `@MS` since t0 and `#N`, the read it came with."""
+    props = {d.intern_atom(a): n for a, n in (('_NET_WM_STATE', 'state'), ('_GTK_EDGE_CONSTRAINTS', 'edges'),
+                                              ('WM_STATE', 'wm'))}
+    reads = 0
+    while True:
+        events = [d.next_event()]
+        events += [d.next_event() for _ in range(d.pending_events())]
+        at = '@%.1f #%d' % ((time.monotonic() - t0) * 1000, reads)
+        reads += 1
+        for e in events:
+            if e.type == X.ConfigureNotify and (e.width, e.height) != tuple(size):
+                size = (e.width, e.height)
+                print('size %dx%d %s' % (*size, at), flush=True)
+            elif e.type == X.PropertyNotify and e.atom in props:
+                p = w.get_full_property(e.atom, X.AnyPropertyType)
+                v = list(p.value) if p else []
+                if props[e.atom] == 'state':
+                    names = [d.get_atom_name(a).replace('_NET_WM_STATE_', '') for a in v]
+                    v = ['+'.join(sorted(n for n in names if n in ('MAXIMIZED_HORZ', 'MAXIMIZED_VERT', 'FULLSCREEN',
+                                                                   'HIDDEN'))) or '-']
+                print('%s %s %s' % (props[e.atom], v[0] if v else 'none', at), flush=True)
+
 cmd = sys.argv[1]
 if cmd == 'desk':  # desk FILE TITLE KEY...: the probe's report of the desktop window titled TITLE
     import json
@@ -193,6 +218,8 @@ if cmd in ('premap', 'place', 'firstmap'):
     # firstmap TITLE X Y W H [ATOM...]: place, and the client watches its window (as `watch` does)
     # Among the atoms, `watch` makes the client print `first WxH` (its X size at its MapNotify) and a
     # `state ATOM... @MS` line for each _NET_WM_STATE PropertyNotify (the property timeline, MS since the map),
+    # `order` makes it print what it hears of its state and of its size in the order it hears it instead
+    # (heard_in_order below: run_max_axes.sh part g),
     # `nohints` drops place's USPosition/USSize (an X window at its own position, unhinted: premap's case) and
     # `nodeco` asks for no decorations (_MOTIF_WM_HINTS).
     # Among the atoms, border:N gives the window an X border of N, type:NAME writes NAME as its
@@ -209,10 +236,11 @@ if cmd in ('premap', 'place', 'firstmap'):
     noinput = 'input:false' in atoms
     iconic = 'iconic' in atoms
     nodeco = 'nodeco' in atoms
+    order = 'order' in atoms
     watch = cmd == 'firstmap' or 'watch' in atoms
     nohints = 'nohints' in atoms
     bw = sum(int(a[len('border:'):]) for a in atoms if a.startswith('border:'))
-    atoms = [a for a in atoms if a not in ('iconic', 'nodeco', 'watch', 'nohints') and
+    atoms = [a for a in atoms if a not in ('iconic', 'nodeco', 'watch', 'nohints', 'order') and
              not a.startswith(('then:', 'border:', 'type:', 'usertime:', 'input:'))]
     s = d.screen()
     w = root.create_window(*geo, bw, s.root_depth, X.InputOutput, X.CopyFromParent,
@@ -247,6 +275,8 @@ if cmd in ('premap', 'place', 'firstmap'):
     if cmd == 'firstmap':
         # when it mapped (CLOCK_MONOTONIC us, as GLib.get_monotonic_time()): run_max_axes.sh times the first frame
         print('map %d' % (t0 * 1e6), flush=True)
+    if order:
+        heard_in_order(w, geo[2:], t0)
     if not watch:
         while True:
             d.next_event()
