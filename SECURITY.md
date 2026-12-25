@@ -26,7 +26,7 @@ Do not open a public issue for a vulnerability.
 
 - The bridge display is your desktop. Any client that can connect sees the whole screen, types and clicks anywhere, and reads and writes the clipboard, with no portal prompt. Treat access to it like access to your logged-in session.
 - The builtin engine admits only your user and root. The stock engines get a fresh MIT-MAGIC-COOKIE plus localuser entries for your uid and root only. Never run `xhost +` on it.
-- GNOME's screen-sharing indicator is on whenever the desktop is mirrored. Stopping it there ends the mirror. It starts again only for a new viewer once the current ones have gone, or at once with `-reclaim`.
+- GNOME's screen-sharing indicator is on whenever the desktop is mirrored. Stopping it there ends the mirror. It starts again only for a new viewer once the current ones have gone, when the bridge itself is started again, or at once with `-reclaim`. Locking and unlocking the screen after the stop does not start it, with the window extension or without it, unless the lock comes within milliseconds of the stop or while the bridge hangs.
 - VNC servers on top are reachable from the network unless you restrict them. Use `-localhost` with SSH tunnels, or a password and encryption (RealVNC: `Encryption=AlwaysOn`).
 - With `-uidisplay`, RealVNC runs without its set-uid root helper. xwlbridge refuses set-uid X servers and RealVNC's Xvnc.
 - xwlbridge needs no root, and `install.sh` installs nothing system-wide (the optional Debian package does). It stops what it started when it exits.

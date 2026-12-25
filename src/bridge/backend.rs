@@ -185,7 +185,7 @@ fn spawn_gnome(server: Arc<Server>) {
     let _ = (server.config.reclaim, server.config.recordmonitor); // gnome-backend options
     crate::warning!(
         "-backend gnome needs xwlbridge built with the \"gnome\" feature \
-         (cargo install xwlbridge --features gnome); falling back to the wayland backend"
+         (cargo build --release --features gnome,xvfb); falling back to the wayland backend"
     );
     crate::bridge::wayland::spawn(server)
 }

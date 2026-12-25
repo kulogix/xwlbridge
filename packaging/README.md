@@ -153,9 +153,9 @@ the effective values). Change with `xwlbridge-ctl config set KEY VALUE`, then
 | `uidisplay` | `auto` | where RealVNC's windows appear: `auto` = the GNOME desktop (Xwayland), `none` = hidden (not with engine `builtin`), or an X display |
 | `rfb_port` | `5900` | TCP port (`-RfbPort`); `realvnc` or empty = RealVNC's own `RfbPort` setting |
 | `server` | `vncserver-x11` | the RealVNC Server program |
-| `server_log` | `30` | RealVNC log level sent to the journal; empty = RealVNC's own logging |
+| `server_log` | `30` | RealVNC log level sent to the journal; empty = RealVNC's own logging. From 30 on RealVNC names there each character that a viewer types and the desktop's keyboard layout lacks; 20 stops that |
 | `server_args` | | more RealVNC parameters, e.g. `-Authentication=VncAuth -Encryption=AlwaysOn` |
-| `log` | `normal` | bridge logging: `quiet`, `normal`, `verbose` |
+| `log` | `normal` | bridge logging: `quiet`, `normal`, `verbose` (names the keys that are typed) |
 | `bridge_args` | | more `xwlbridge` options (`xwlbridge -help`) |
 | `xvnc`, `xvfb` | `auto` | engine binaries; auto = found on PATH (`Xtigervnc` first) |
 | `backend` | `gnome` | `gnome`, `wlr` or `auto` |
@@ -175,10 +175,11 @@ engine other than `builtin` ([docs/no-split.md](../docs/no-split.md)).
 RealVNC's own settings (authentication, encryption, permissions, ...) stay in
 RealVNC's files and its Options dialog (status window > menu > Options), e.g. a
 VNC password: `vncpasswd -user` and `Authentication=VncAuth` in
-`~/.vnc/config.d/vncserver-x11`.
+`~/.vnc/config.d/vncserver-x11`. A viewer of another maker needs another form of
+the password ([docs/realvnc-server-6.md](../docs/realvnc-server-6.md#authentication)).
 
-**`rfb_port` and `server_args` go on RealVNC's command line, and RealVNC forgets
-its command line when it reloads its settings** (Options > Apply,
+**`rfb_port`, `server_log` and `server_args` go on RealVNC's command line, and
+RealVNC forgets its command line when it reloads its settings** (Options > Apply,
 `vncserver-x11 -reload`): measured, `rfb_port=5901` went back to the file's 5900
 after a reload. Prefer `rfb_port=realvnc`, an empty `server_args`, and RealVNC's
 parameters in its file (next section). This is not changed in this release.

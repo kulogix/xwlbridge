@@ -168,7 +168,8 @@ With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland
   (`closed by gnome-shell`), the bridge asks mutter what it was: on the lock screen mutter refuses new sessions
   (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and viewers see a padlock
   meanwhile), after the user's Stop it doesn't. With `-verbose` the answer is logged (`asked mutter about the
-  close`). If mutter can't say, the window extension's `Disabling(session-mode)` next to the close or the screen
+  close`). Only a lock that reaches GNOME before this question, some milliseconds after the Stop or while the bridge
+  hangs, is taken for the cause of the close. If mutter can't say, the window extension's `Disabling(session-mode)` next to the close or the screen
   shield coming up within 3 s is a lock, and anything else is the user's Stop. A Stop also holds right after or right
   before a monitor change: GNOME never closes a
   remote-desktop session for a monitor change (the bridge restarts its own session when the layout it serves
@@ -208,7 +209,8 @@ With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland
   1), and shown windows type that layout now. Like GNOME's own Xwayland, the bridge hears of a switch, and of the
   Caps Lock and Num Lock state, while a shown window has the desktop's keyboard and when one gets it. With the
   GNOME backend, `gnome: keyboard layout 1 is active` follows: the core keyboard takes that layout too (engine-side
-  tools type with it, see [no-split](no-split.md)). With `-verbose`, `the desktop's locked modifiers 0x12` gives
+  tools type with it, see [no-split](no-split.md)), but not on GNOME 46, whose keymaps name no components: there X
+  clients see the first layout, and the log says so. With `-verbose`, `the desktop's locked modifiers 0x12` gives
   the lock state that came with it (0x02 Caps Lock, 0x10 Num Lock). `can't put the desktop's layout and lock state
   onto the reverse keyboard` means shown windows keep the X server's own layout group and lock state, which follow
   only the keys typed into them.
@@ -244,7 +246,7 @@ never runs RealVNC's Xvnc. If you use RealVNC's virtual mode, put it back with `
 vncserver /usr/bin/tigervncserver && sudo ln -sfn vncserver-virtual /usr/bin/vncserver`, or use `-engine xvfb`
 (`sudo apt install xvfb`, no alternatives involved; a fixed screen size) instead.
 
-To get more verbose logs, add the `-Log *:stderr:100` RealVNC parameter. You can also filter the logs (`-Log` is comma-separated), see `vncserver-x11 -help all`.
+To get more verbose logs, add the `-Log *:stderr:100` RealVNC parameter (with the service: `xwlbridge-ctl config set server_log 100`, then `xwlbridge-ctl restart`). You can also filter the logs (`-Log` is comma-separated), see `vncserver-x11 -help all`. From level 30 on, the service's default, such a log names the characters that a viewer types and the desktop's keyboard layout lacks ([realvnc-server-6.md](realvnc-server-6.md#the-service)); look through it before you give it to somebody.
 
 ### Exit status (for service managers)
 
@@ -380,7 +382,9 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   pynput and RealVNC Server do for a keysym they find nowhere else. Pressing such a keycode types its keysym where
   the current layout has it, at any level: the bridge presses that key with the modifiers its level needs (Shift,
   ISO_Level3_Shift for AltGr), and lets the modifiers go before the client's next key. A keysym the active layout
-  cannot produce is not typed (see below). An AltGr latch from the client (`ISO_Level3_Shift`) presses the keymap's
+  cannot produce is not typed (see below), nor is one in its Unicode form (`U0432` for `в`) if the layout has the older
+  one (`Cyrillic_ve`); xdotool asks for the first while its X keyboard still shows another layout.
+  An AltGr latch from the client (`ISO_Level3_Shift`) presses the keymap's
   own level-3 key. The stock engines (`-engine xvnc`, `xvfb`, `xwayland`) do the same with the keysyms their X server
   shows on those keycodes when the bridge gets to the key. On a busy machine that can be too late for a program that
   takes the keysym back, or puts the next one there, right after the key: the key is lost, or typed as the next one.
@@ -396,8 +400,10 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   character that the desktop's current keyboard layout does not have`. It does not name the character, because such
   lines in a row are what somebody typed; `-verbose` names each (a stock engine can miss it for `xdotool type`, which
   takes the keysym back at once). Such a character is not sent to GNOME either, which would write it to its own log.
-  GNOME 46 to 48 don't say which layout is in use. There the bridge types by the first input source, and a character
-  that this one lacks is not typed, also when the one in use has it: put the layout you type with first in the list.
+  GNOME 46 to 48 don't say which layout is in use. There the bridge types by the first input source, and a
+  character that this one lacks is not typed, also when the one in use has it: put the layout you type with first in
+  the list. With `-showwindows` on GNOME 47 and 48 it can also be the one that a shown window used last; give such a
+  window the keyboard once with the layout you want.
   The log then says once `an X client typed a character that only some of the desktop's keyboard layouts have`.
   Keys that GNOME's keymap has but X has no keycode for are typed on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a
   client that asks for the keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels reachable only through a

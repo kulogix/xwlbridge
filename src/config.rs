@@ -69,7 +69,7 @@ define_config! {
         pointerowner: Option<u32> = value("secs"),
         /// programs whose XTest drives windows on this display and never reaches the desktop, comma-separated ("default": xembedsniproxy,xpra; "none")
         xtesthelpers: Option<String> = value("names"),
-        /// programs whose XTest always reaches the desktop, even while a window on this display has the X focus or a grab and, with -showwindows, whatever windows they have themselves, comma-separated ("default": the VNC servers and KVM clients; "none"; "all": everyone's; xvfb/xvnc engines)
+        /// programs whose XTest always reaches the desktop, even while a window on this display has the X focus or a grab and, with -showwindows, whatever windows they have themselves, comma-separated ("default": the VNC servers and KVM clients; "none"; "all": everyone's; stock engines: xvfb, xvnc, xwayland)
         xtestdrivers: Option<String> = value("names"),
         /// stock engines (xvfb, xvnc, xwayland): give the display a private accessibility (AT-SPI) bus, so its apps' trees stay off the desktop's screen reader and reach a proxy (tools/x11-a11y-proxy) instead; the wrapped command gets AT_SPI_BUS_ADDRESS, and the root window the AT_SPI_BUS property
         a11ybus: bool = flag,
@@ -83,11 +83,11 @@ define_config! {
         linger: Option<u32> = value("secs"),
         /// GNOME backend: run the remote desktop session from start to stop, for hosts that need instant one-shot captures (the sharing indicator stays up); the same as -warm always
         alwayson: bool = flag,
-        /// GNOME backend, xvfb/xvnc engines: what an X client connecting while the session is stopped does: "none" (only its screen reads and input start the session; X apps that just start cost nothing, and as with -showwindows every app is only ever seen through its windows, no window or input waits for capture) or "start" (start it at once, so a client that reads a little later gets the current desktop, not black) (default none with -showwindows, else start; GNOME's own Xwayland starts none)
+        /// GNOME backend, stock engines (xvfb, xvnc, xwayland): what an X client connecting while the session is stopped does: "none" (only its screen reads and input start the session; X apps that just start cost nothing, and as with -showwindows every app is only ever seen through its windows, no window or input waits for capture) or "start" (start it at once, so a client that reads a little later gets the current desktop, not black) (default none with -showwindows, else start; GNOME's own Xwayland starts none)
         coldconnect: Option<ColdConnect> = value("none|start"),
         /// GNOME backend, built-in engine: milliseconds a client's screen read may wait while the session starts, so a one-shot reader gets the current desktop (default 2000; 0: never)
         coldwait: Option<u32> = value("ms"),
-        /// GNOME backend, xvfb/xvnc engines: the desktop's Xwayland display that -clipboard xwayland relays selections through ("auto": the DISPLAY xwlbridge was started with)
+        /// stock engines (xvfb, xvnc, xwayland): the desktop's Xwayland display that -clipboard xwayland relays selections through ("auto": the DISPLAY xwlbridge was started with)
         xwayland: Option<String> = value("display|auto"),
         /// capture GNOME monitors with RecordMonitor (damage metadata) instead of RecordArea; honoured on mutter >= 51 only: before 51 disabling a recorded monitor crashes the session (mutter#2718), so there (and when mutter's version can't be read) it is refused and RecordArea is used (XWLBRIDGE_RECORDMONITOR=force overrides that, for a mutter with the fix, mutter!5316)
         recordmonitor: bool = flag,

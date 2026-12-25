@@ -206,6 +206,11 @@ back, or to 125 %, which is S = 2 as well):
   other window, while its X window stays where its client put it. On GNOME's
   own Xwayland both stay together, at the X position / S. Here they are apart
   after the change, and the pointer over the window can reach another X window.
+- **A GTK 3 menu can be partly black.** GTK 3 paints a menu that was open once
+  at 100 % only in its upper left quarter after a change to 200 %, on GNOME's
+  own Xwayland too. The rest is transparent there and black here. A menu first
+  opened at 200 % is right, and so are all of them back at 100 % (seen with
+  Geany).
 - Until GNOME has the new surface, what it says about the old one is read in
   the old terms: positions on the surface map through the previous S, and a
   configure with a window geometry the bridge committed (the one at the new S

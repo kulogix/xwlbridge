@@ -80,9 +80,9 @@ Only XTest meant for the desktop is forwarded. `-xtesthelpers` and `-xtestdriver
 | 51 (Arch 51.0) | container smoke 9/9 on builtin, xvnc, xvfb | works |
 | 50 (Ubuntu 26.04: 50.1; openSUSE Tumbleweed: 50.5) | real desktops, VMs, containers | primary platform |
 | 49 (Fedora 43: 49.8; AlmaLinux 10.2: 49.4) | real sessions in VMs, container smoke | works |
-| 48 (Debian 13: 48.7) | real session in a VM, multi-monitor and scaling, container smoke 9/9 | works |
-| 47 (Fedora 41) | real session in a VM | works |
-| 46 (Ubuntu 24.04: 46.2) | real session in a VM, container smoke 9/9 | works; the cursor is drawn into the picture (cursor metadata can crash mutter 46) |
+| 48 (Debian 13: 48.7) | real session in a VM, multi-monitor and scaling, container smoke 9/9 | works; VNC viewers and tools type by the first input source in GNOME's list, also after a switch ([docs/limitations.md](docs/limitations.md)) |
+| 47 (Fedora 41) | real session in a VM | works; typing as on 48 |
+| 46 (Ubuntu 24.04: 46.2) | real session in a VM, container smoke 9/9 | works; the cursor is drawn into the picture (cursor metadata can crash mutter 46); typing as on 48 |
 | 45 and older (RHEL 9: mutter 40) | package inspection | not supported: no ConnectToEIS, picture without input; use GNOME on Xorg there |
 | labwc 0.9 (Raspberry Pi OS, Debian 13, aarch64, Pi 5) | native build, headless labwc tests | wlr backend + builtin works; `-engine xwayland` 17-18 of 18 checks per run in a labwc container |
 | sway and other wlroots compositors | upstream backend | not re-tested in this fork beyond labwc |
@@ -299,7 +299,7 @@ Report vulnerabilities privately through GitHub's private vulnerability reportin
 
 - X clients do not see what the local user types and clicks in GNOME and in Wayland apps (no RECORD, XInput2 raw events, passive key grabs, idle time): global hotkeys, key display tools and an Input Leap/Barrier server do not work. With `-showwindows` they see the input on the X windows it shows.
 - Stock engines do not follow GNOME's pointer position.
-- Characters that the desktop's current keyboard layout does not have (`é` under a US layout) are not typed, whether a VNC viewer or `xdotool type` sends them. Paste them, or add a layout that has them and switch to it.
+- Characters that the desktop's current keyboard layout does not have (`é` under a US layout) are not typed, whether a VNC viewer or `xdotool type` sends them. Paste them, or add a layout that has them and switch to it. On GNOME 46 to 48 also put that layout first in GNOME's list of input sources: there the bridge cannot see which one is in use, and viewers and tools type by the first.
 - GNOME's Wayland windows are not X windows: wmctrl and `xdotool search` see only the windows `-showwindows` shows (through `_NET_CLIENT_LIST`), never native Wayland ones.
 - Xvnc gets one RandR output per monitor. Xvfb has a fixed screen and Xwayland follows the desktop's size, both with one output for the whole desktop.
 - Runs inside a logged-in GNOME session only, not at the login screen. While the screen is locked, viewers see a padlock, unless the lock-screen extension in [contrib/gnome-shell](contrib/gnome-shell/README.md) is enabled.

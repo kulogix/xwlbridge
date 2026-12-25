@@ -53,7 +53,7 @@ RealVNC is licensed.
 
    ```sh
    mkdir -p ~/.vnc/config.d
-   vncpasswd -user                         # asks for a VNC password; writes it to ~/.vnc/config.d/vncserver-x11
+   vncpasswd -user                         # asks for a VNC password; writes a hash of it to ~/.vnc/config.d/vncserver-x11
    chmod 600 ~/.vnc/config.d/vncserver-x11 # vncpasswd creates it readable by others
    cat >> ~/.vnc/config.d/vncserver-x11 <<'EOF'
    Authentication=VncAuth
@@ -61,6 +61,8 @@ RealVNC is licensed.
    RfbPort=5900
    EOF
    ```
+
+   This lets RealVNC's own viewers in. For a viewer of another maker see [Authentication](#authentication).
 
 2. **Install xwlbridge with the release bundle** (or `packaging/install.sh` from a source build). With RealVNC Server
    installed, `install.sh` enables and starts `xwlbridge-realvnc.service`, which runs RealVNC on the bridge every
@@ -96,7 +98,13 @@ GNOME and stops when you log out. It runs `xwlbridge-ctl run`, which reads `~/.c
   (Settings > System > Users > Automatic Login).
 - If you stop RealVNC from its own menu (Stop VNC Server), it stays stopped until `xwlbridge-ctl start` or your next
   login.
-- `xwlbridge-ctl logs` shows the bridge's and RealVNC's log (RealVNC's level: setting `server_log`).
+- `xwlbridge-ctl logs` shows the bridge's and RealVNC's log (RealVNC's level: setting `server_log`, 30 by default).
+- At that level RealVNC names in its log each character that a viewer types and the desktop's keyboard layout lacks,
+  once until RealVNC is started again (`SKeyboardX11: Added unknown keysym 0xf6 to keycode 248` for `ö` under a US
+  layout). So text that is typed while the wrong layout is in use, a password too, can be read there in part.
+  `xwlbridge-ctl config set server_log 20` and `xwlbridge-ctl restart` stop that. RealVNC then logs less in general,
+  and `xwlbridge-ctl doctor` can no longer say which plan the running server uses. Characters that the layout has were
+  not in the log, at level 100 either.
 
 ### Engines
 
@@ -123,9 +131,9 @@ server only. The first time the Options dialog applies a change (or `vncserver-x
 its settings from its files and **the command-line values are gone**: measured, a port given on the command line
 (5901) went back to the file's value (5900), and `-Authentication=VncAuth` fell back to system authentication.
 
-`xwlbridge-ctl` passes its `rfb_port` and `server_args` settings on RealVNC's command line, so they have the same
-problem. Keep RealVNC's parameters in `~/.vnc/config.d/vncserver-x11` (the file the Options dialog edits) and set
-`rfb_port=realvnc` and an empty `server_args`:
+`xwlbridge-ctl` passes its `rfb_port`, `server_log` and `server_args` settings on RealVNC's command line, so they have
+the same problem. Keep RealVNC's parameters in `~/.vnc/config.d/vncserver-x11` (the file the Options dialog edits) and
+set `rfb_port=realvnc` and an empty `server_args`:
 
 ```
 # ~/.vnc/config.d/vncserver-x11 (mode 0600)
@@ -147,7 +155,13 @@ xwlbridge-ctl realvnc-get RfbPort         # what the files and `server_args` say
 ## Authentication
 
 - **VNC password (recommended)**: `vncpasswd -user` and `Authentication=VncAuth`. No root is involved and RealVNC
-  Viewer logs in with the password. The stored value is an obfuscation, not a hash: keep the file mode 0600.
+  Viewer logs in with the password. The file has a salted hash of it; keep it mode 0600.
+- **A viewer of another maker** that uses the standard VNC password check cannot log in then: with the hash the server
+  does not offer that check (measured with Server 6.11, even with `Encryption=PreferOff`). `vncpasswd -legacy -user`
+  stores the password in the older form, which lets such viewers and RealVNC's in. Such a viewer also needs
+  `Encryption=PreferOff` in the file, in place of `AlwaysOn` (tested so). Its session is not encrypted, so use it
+  through an SSH tunnel. Take the older form only if you need such a viewer: it is the password itself, only disguised,
+  so whoever can read the file has it, and RealVNC's own help says "Not recommended".
 - **System authentication** (`Authentication=SystemAuth`): with `-uidisplay` only your own account can log in (next
   section).
 - `Encryption=AlwaysOn` refuses viewers that cannot encrypt.
@@ -252,6 +266,7 @@ configuration files and their order are the same as 6.x. Whether 6.x licence key
 | nothing listens on the port | `ss -ltnp \| grep vnc`; `vncserver-x11 -getconfig RfbPort`; RealVNC's system service may hold 5900; on RHEL 10 check firewalld; an unlicensed server listens on nothing |
 | the port changed back after Options > Apply | it came from the command line (`rfb_port`): put `RfbPort=` in `~/.vnc/config.d/vncserver-x11` and set `rfb_port=realvnc` |
 | the viewer asks for a user name instead of a password | `Authentication=VncAuth` is not in effect: put it in `~/.vnc/config.d/vncserver-x11` |
+| a viewer of another maker cannot log in, RealVNC Viewer can | the password is stored as a hash, or `Encryption=AlwaysOn` is set: see [Authentication](#authentication) |
 | `-uidisplay auto: ... no DISPLAY` | xwlbridge was started outside the GNOME session: use the service, a terminal in the session, or `-uidisplay :0` |
 | `-engine xvnc needs TigerVNC's Xvnc (Xtigervnc); refused /usr/bin/Xvnc ...`, or from the service `engine=xvnc but no usable TigerVNC Xvnc` | only RealVNC's `/usr/bin/Xvnc` was found: install TigerVNC (`Xtigervnc`). If it is installed outside PATH, name it: `-xserver PATH` for a bridge started by hand, the setting `xvnc=PATH` for the service |
 | no tray icon | check GTK 2 and the extension (`gnome-extensions list --enabled`); `xwlbridge-ctl show` |

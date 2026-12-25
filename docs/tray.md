@@ -85,6 +85,8 @@ it is a fixed point near the top of the desktop. The desktop's pointer does not 
   ([limitations.md](limitations.md)).
 - What a click on the icon of a Wine application does is not known. It was made with Wine's `taskmgr`, here and on
   GNOME's own Xwayland, but what the application did then was not seen. The icon itself is shown.
+- A screen reader can get the name of another X app for an icon: RealVNC's was called "XTerm" while an xterm was shown
+  beside it. The icon's title is right.
 - From the first balloon message on, `ps` lists a process `[tray-bus] <defunct>` of the bridge. It is meant: the
   notifications are sent in its name, so that GNOME does not take them for those of an app whose window the bridge
   shows. It uses no memory and goes with the bridge.

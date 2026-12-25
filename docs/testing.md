@@ -376,7 +376,7 @@ The others:
   its hidden window by then) and after they came back. In between the desktop's own pointer and keyboard are used there
   too. Then the test program goes to the background before it makes its window, types 200 capitals and drags right
   after a click with 0.1 to 1 ms from one event to the next (drags to 5 ms), and shows a window of its own. What is not
-  installed is said and left out. It needs PipeWire, WirePlumber, python3-gi with GTK 4, python3-xlib and xwininfo.
+  installed is said and left out (235 checks with everything installed). It needs PipeWire, WirePlumber, python3-gi with GTK 4, python3-xlib and xwininfo.
 - `run_record_facts.sh BRIDGE [xvnc|xvfb|xwayland]`: the window manager's facts (see
   [architecture](./architecture.md#-showwindows--reverseinput--a11ybus)). An X client with a shown window makes
   every request the bridge reads through RECORD for the window manager: keyboard, pointer, button and key grabs and

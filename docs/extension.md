@@ -337,7 +337,7 @@ Wayland client that tags its toplevels and calls the API from the same process: 
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
 lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (205 checks; only the scale-up row tells
+`MonitorsChanged` must come before the `Changed` of the window it moved (209 checks; only the scale-up row tells
 the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). A
 part of it (alone: `run_windows_ext.sh showdesktop`) turns the extension off and on around Super+D (real key input) on a
 workspace with no ordinary window: the bridge's windows must be hidden exactly while mutter hides a window of the
