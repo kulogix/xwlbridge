@@ -26,16 +26,27 @@
 //! 0-length chunk ends it; an aborted stream is never terminated.
 //!
 //! Our own ownership comes back from each display as an owner change naming
-//! our window, which is how the relay tells it from a real one (no loop).
+//! a window of ours, which is how the relay tells it from a real one (no loop).
+//!
+//! Clients of the two displays can take the same selection at nearly the same
+//! time, so that our request to own it for the one is on its way while the
+//! other takes it. The selection then goes to who took it last, on both
+//! displays, as on one X server: we own it as of the time the real owner took
+//! it (the two servers stamp with one clock), so a server ignores our request
+//! when a client there took it later, and the sequence number of that client's
+//! event says that our request came after it ([`Relay::displaced`]). Without
+//! that both displays could end up with us as the owner, and nobody with the
+//! value. (A server also ignores a request that is ahead of its clock, which
+//! can be a tick behind the other's: see [`reached`].)
 
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use x11rb::connection::{Connection, RequestConnection};
+use x11rb::connection::{Connection, RequestConnection, SequenceNumber};
 use x11rb::protocol::Event;
-use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEventMask};
+use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEvent, SelectionEventMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
     PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
@@ -48,6 +59,7 @@ use x11rb::{CURRENT_TIME, NONE};
 use super::AnyError;
 use crate::bridge::Server;
 use crate::bridge::clipboard::MAX_SELECTION_BYTES;
+use crate::bridge::event::time_cmp;
 use crate::uidisplay::UiDisplay;
 
 const ENGINE: usize = 0;
@@ -88,6 +100,13 @@ fn other(side: usize) -> usize {
 struct Side {
     conn: RustConnection,
     win: Window,
+    /// The window we own each selection with, a child of `win` (so no
+    /// top-level comes and goes): a selection is let go by destroying it,
+    /// which cannot take it from a client that has it by then.
+    owners: Vec<Window>,
+    /// The display's time when we connected, if its server stamps with this
+    /// host's monotonic clock as X servers do ([`host_time`]).
+    connected: Option<u32>,
     /// The selections, by index into [`Relay::sels`].
     sel_atoms: Vec<Atom>,
     ring: Vec<Atom>,
@@ -121,6 +140,11 @@ impl Side {
         let intern = |n: &str| -> Result<Atom, AnyError> {
             Ok(conn.intern_atom(false, n.as_bytes())?.reply()?.atom)
         };
+        let connected = host_time(&conn, win, intern("_XWLBRIDGE_RELAY_TIME")?)?;
+        let mut owners = Vec::new();
+        for _ in sels {
+            owners.push(owner_window(&conn, win)?);
+        }
         let mut sel_atoms = Vec::new();
         for s in sels {
             sel_atoms.push(intern(s)?);
@@ -149,6 +173,8 @@ impl Side {
         Ok(Side {
             conn,
             win,
+            owners,
+            connected,
             sel_atoms,
             ring,
             targets,
@@ -184,6 +210,91 @@ impl Side {
     fn sel_index(&self, atom: Atom) -> Option<usize> {
         self.sel_atoms.iter().position(|&a| a == atom)
     }
+
+    /// Whether `w` is a window of ours, also one that is destroyed by now.
+    fn is_ours(&self, w: Window) -> bool {
+        let s = self.conn.setup();
+        w & !s.resource_id_mask == s.resource_id_base
+    }
+
+    /// Lets go of selection `i` if it is still ours when the server gets to
+    /// it, and tells the display's clients that its owner went away.
+    fn renounce(&mut self, i: usize) -> Result<(), AnyError> {
+        let new = owner_window(&self.conn, self.win)?;
+        let old = std::mem::replace(&mut self.owners[i], new);
+        self.conn.destroy_window(old)?;
+        Ok(())
+    }
+}
+
+/// A window to own a selection with.
+fn owner_window(conn: &RustConnection, parent: Window) -> Result<Window, AnyError> {
+    let w = conn.generate_id()?;
+    conn.create_window(
+        0,
+        w,
+        parent,
+        0,
+        0,
+        1,
+        1,
+        0,
+        WindowClass::INPUT_ONLY,
+        0,
+        &CreateWindowAux::new(),
+    )?;
+    Ok(w)
+}
+
+/// The time as an X server on this host has it, in ms: the monotonic clock, of
+/// which the server may read the coarse kind if that ticks once a millisecond
+/// or more often (`GetTimeInMillis`). This is the one that is behind.
+fn clock_ms() -> u32 {
+    // SAFETY: an all-zero timespec is valid, and the calls only write it
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    unsafe {
+        let coarse = libc::CLOCK_MONOTONIC_COARSE;
+        let c = if libc::clock_getres(coarse, &mut t) == 0 && t.tv_nsec <= 1_000_999 {
+            coarse
+        } else {
+            libc::CLOCK_MONOTONIC
+        };
+        libc::clock_gettime(c, &mut t);
+    }
+    (t.tv_sec as u64 * 1000 + t.tv_nsec as u64 / 1_000_000) as u32
+}
+
+/// Waits until every X server on this host has reached `time`, which another
+/// one's clock has shown: a server ignores a request ahead of its own. That
+/// takes a tick at most, 1 ms; `false` if it takes much longer.
+fn reached(time: u32) -> bool {
+    let start = Instant::now();
+    while time_cmp(clock_ms(), time).is_lt() {
+        if start.elapsed() > Duration::from_millis(20) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    true
+}
+
+/// The time of the display's server, `None` if it is not this host's
+/// monotonic clock in ms: only then can the times of two servers be compared.
+/// `win` has to report its property changes, and nothing else yet.
+fn host_time(conn: &RustConnection, win: Window, prop: Atom) -> Result<Option<u32>, AnyError> {
+    let before = clock_ms();
+    conn.change_property8(PropMode::APPEND, win, prop, AtomEnum::STRING, &[])?;
+    conn.flush()?;
+    let at = loop {
+        match conn.wait_for_event()? {
+            Event::PropertyNotify(e) if e.window == win && e.atom == prop => break e.time,
+            Event::Error(e) => return Err(format!("{:?}", e.error_kind).into()),
+            _ => {}
+        }
+    };
+    // (the precise clock is up to a tick ahead of ours)
+    let ours = time_cmp(at, before).is_ge() && time_cmp(at, clock_ms().wrapping_add(2)).is_le();
+    Ok(ours.then_some(at))
 }
 
 /// Translates `atom` of display `from` to the same-named atom of `to`.
@@ -200,6 +311,9 @@ fn translate(sides: &mut [Side; 2], from: usize, atom: Atom) -> Result<Atom, Any
 struct Forward {
     sel: usize,
     src: usize,
+    /// [`SelState::owners`] when it was asked first: once another client has
+    /// taken the selection, the answer is the previous owner's.
+    owner: u64,
     /// The property of the latest ask (and of the attempt that answered).
     prop: Atom,
     /// Every property this conversion has been asked on: a retry uses a
@@ -253,16 +367,37 @@ struct Outgoing {
     header_done: bool,
 }
 
+/// A request of ours to own a selection on a display.
+#[derive(Clone, Copy)]
+struct Ask {
+    /// Its number on that connection: an event with a smaller one was sent
+    /// before the server got to it.
+    seq: SequenceNumber,
+    /// The time it named, or `None` for the server's own (`CURRENT_TIME`)
+    /// until the event of our ownership tells it.
+    time: Option<u32>,
+}
+
 #[derive(Default, Clone, Copy)]
 struct SelState {
     /// The display whose client really owns it; we own it on the other.
     source: Option<usize>,
     /// When (each display's X time) we became the owner there, for TIMESTAMP.
     since: [Option<u32>; 2],
+    /// Our last request to own it on each display.
+    asked: [Option<Ask>; 2],
+    /// The selection's last change on a display where nobody has it now: a
+    /// server ignores a request to own it that names an earlier time.
+    free_since: [Option<u32>; 2],
+    /// How many owners it has had.
+    owners: u64,
 }
 
 struct Relay {
     sides: [Side; 2],
+    /// Both servers stamp with the same clock, so a time of one can be named
+    /// to the other.
+    one_clock: bool,
     sels: Vec<SelState>,
     sel_names: Vec<&'static str>,
     forwards: Vec<Forward>,
@@ -330,8 +465,14 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                     );
                     delay = RETRY_MIN;
                     warned = false;
+                    let e = engine.take().expect("kept between runs");
+                    let one_clock = e.connected.is_some() && d.connected.is_some();
+                    if !one_clock {
+                        crate::cliplog!("relay: the X servers' clocks differ; their times are not compared");
+                    }
                     let mut relay = Relay {
-                        sides: [engine.take().expect("kept between runs"), d],
+                        sides: [e, d],
+                        one_clock,
                         sels: vec![SelState::default(); sels.len()],
                         sel_names: sels.clone(),
                         forwards: Vec::new(),
@@ -345,7 +486,7 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                         refusal: std::cell::Cell::new(None),
                     };
                     let err = relay.run();
-                    let [e, _] = relay.sides;
+                    let [mut e, _] = relay.sides;
                     match err {
                         Failed::Engine(err) => {
                             crate::warning!("xvfb: clipboard relay: lost the engine display: {err}");
@@ -355,12 +496,8 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                             crate::warning!("xvfb: clipboard relay: lost Xwayland ({err}); reconnecting");
                             // nothing on the engine side may keep pointing at a
                             // desktop owner we can no longer reach
-                            for &a in &e.sel_atoms {
-                                if e.conn.get_selection_owner(a).ok().and_then(|c| c.reply().ok()).map(|r| r.owner)
-                                    == Some(e.win)
-                                {
-                                    let _ = e.conn.set_selection_owner(NONE, a, CURRENT_TIME);
-                                }
+                            for i in 0..e.owners.len() {
+                                let _ = e.renounce(i);
                             }
                             let _ = e.conn.flush();
                             engine = Some(e);
@@ -483,12 +620,12 @@ impl Relay {
         loop {
             for side in [ENGINE, DESK] {
                 loop {
-                    let ev = match self.sides[side].conn.poll_for_event() {
+                    let (ev, seq) = match self.sides[side].conn.poll_for_event_with_sequence() {
                         Ok(Some(ev)) => ev,
                         Ok(None) => break,
                         Err(e) => return fail(side, e.into()),
                     };
-                    if let Err(e) = self.handle(side, ev) {
+                    if let Err(e) = self.handle(side, ev, seq) {
                         // a reply error names the display it came from; any
                         // other failure is a lost connection: tell them apart
                         // by which connection still answers
@@ -549,14 +686,16 @@ impl Relay {
     }
 
     /// Whoever owns a selection now (the desktop first: that is what the
-    /// person copied last) gets proxied on the other display.
+    /// person copied last) gets proxied on the other display, unless a client
+    /// took it there since we connected.
     fn initial_sync(&mut self) -> Result<(), AnyError> {
+        let time = self.sides[DESK].connected;
         for i in 0..self.sels.len() {
             for side in [DESK, ENGINE] {
                 let s = &self.sides[side];
                 let owner = s.conn.get_selection_owner(s.sel_atoms[i])?.reply()?.owner;
-                if owner != NONE && owner != s.win {
-                    self.took(side, i)?;
+                if owner != NONE && !s.is_ours(owner) {
+                    self.took(side, i, time)?;
                     break;
                 }
             }
@@ -564,16 +703,25 @@ impl Relay {
         Ok(())
     }
 
-    fn handle(&mut self, side: usize, ev: Event) -> Result<(), AnyError> {
+    /// Handles an event of display `side`; `seq` is the number of our last
+    /// request that its server had carried out when it sent it.
+    fn handle(&mut self, side: usize, ev: Event, seq: SequenceNumber) -> Result<(), AnyError> {
         match ev {
             Event::XfixesSelectionNotify(e) => {
                 let Some(i) = self.sides[side].sel_index(e.selection) else {
                     return Ok(());
                 };
-                if e.owner == self.sides[side].win {
+                let time = e.selection_timestamp;
+                if self.sides[side].is_ours(e.owner) {
                     // our own proxy ownership coming back
-                    self.sels[i].since[side] = Some(e.selection_timestamp);
+                    let s = &mut self.sels[i];
+                    s.since[side] = Some(time);
+                    s.free_since[side] = None;
+                    if let Some(a) = s.asked[side].as_mut().filter(|a| a.seq == seq) {
+                        a.time = Some(time);
+                    }
                 } else if e.owner == NONE {
+                    self.sels[i].free_since[side] = Some(time);
                     if self.sels[i].source == Some(side) {
                         crate::cliplog!(
                             "relay: {} {}: owner gone",
@@ -582,8 +730,21 @@ impl Relay {
                         );
                         self.owner_gone(side, i);
                         self.sels[i].source = None;
-                        self.disown(other(side), i)?;
+                        let released = e.subtype == SelectionEvent::SET_SELECTION_OWNER;
+                        self.disown(other(side), i, released)?;
+                    } else if self.sels[i].source.is_some() && self.ignored(side, i, time, seq) {
+                        // the client that had it let it go before the server
+                        // got to our request, and later than that one said
+                        self.own(side, i, Some(time))?;
                     }
+                } else if self.displaced(side, i, time, seq) {
+                    crate::cliplog!(
+                        "relay: {} {}: taken by window {:#x}, and then by {}'s owner",
+                        SIDE_NAMES[side],
+                        self.sel_names[i],
+                        e.owner,
+                        SIDE_NAMES[other(side)]
+                    );
                 } else {
                     crate::cliplog!(
                         "relay: {} {}: taken by window {:#x}",
@@ -591,10 +752,11 @@ impl Relay {
                         self.sel_names[i],
                         e.owner
                     );
-                    self.took(side, i)?;
+                    self.sels[i].free_since[side] = None;
+                    self.took(side, i, Some(time))?;
                 }
             }
-            Event::SelectionRequest(e) if e.owner == self.sides[side].win => {
+            Event::SelectionRequest(e) if self.sides[side].is_ours(e.owner) => {
                 self.request(side, e)?
             }
             Event::SelectionNotify(e) if e.requestor == self.sides[side].win => {
@@ -615,14 +777,57 @@ impl Relay {
         Ok(())
     }
 
-    /// A client on `side` took selection `i`: own it on the other display.
-    fn took(&mut self, side: usize, i: usize) -> Result<(), AnyError> {
+    /// A client on `side` took selection `i` at `time`: own it on the other
+    /// display.
+    fn took(&mut self, side: usize, i: usize, time: Option<u32>) -> Result<(), AnyError> {
         self.sels[i].source = Some(side);
+        self.sels[i].owners += 1;
         self.cache.retain(|c| c.sel != i);
-        let o = &self.sides[other(side)];
-        o.conn
-            .set_selection_owner(o.win, o.sel_atoms[i], CURRENT_TIME)?;
+        self.own(other(side), i, time)
+    }
+
+    /// Asks to own selection `i` on `side` as of `time`, when the real owner
+    /// took it on the other display: a client that took it here later keeps
+    /// it, and its event makes it the real owner.
+    fn own(&mut self, side: usize, i: usize, time: Option<u32>) -> Result<(), AnyError> {
+        let time = time.filter(|_| self.one_clock).map(|t| {
+            // never before the last change that we know of, our own included
+            // (its owner's time may lie before it, as when we connected)
+            let s = &self.sels[i];
+            let known = [s.asked[side].and_then(|a| a.time), s.free_since[side]];
+            known
+                .into_iter()
+                .flatten()
+                .fold(t, |t, k| if time_cmp(k, t).is_gt() { k } else { t })
+        });
+        let time = time.filter(|&t| reached(t));
+        let o = &self.sides[side];
+        let at = time.unwrap_or(CURRENT_TIME);
+        let c = o
+            .conn
+            .set_selection_owner(o.owners[i], o.sel_atoms[i], at)?;
+        self.sels[i].asked[side] = Some(Ask {
+            seq: c.sequence_number(),
+            time,
+        });
         Ok(())
+    }
+
+    /// A client took selection `i` on `side` at `time`: whether our last
+    /// request to own it there took it from that client again. It did if the
+    /// server got to it after the event (`seq`) and did not ignore it as
+    /// older than the client's.
+    fn displaced(&self, side: usize, i: usize, time: u32, seq: SequenceNumber) -> bool {
+        self.sels[i].asked[side]
+            .is_some_and(|a| a.seq > seq && a.time.is_none_or(|t| time_cmp(t, time).is_ge()))
+    }
+
+    /// Selection `i` changed on `side` at `time`: whether the server ignored
+    /// our last request to own it there, which it got to after that (`seq`),
+    /// as older than this change.
+    fn ignored(&self, side: usize, i: usize, time: u32, seq: SequenceNumber) -> bool {
+        self.sels[i].asked[side]
+            .is_some_and(|a| a.seq > seq && a.time.is_some_and(|t| time_cmp(t, time).is_lt()))
     }
 
     /// The real owner of selection `i` on `side` went away: every conversion
@@ -674,15 +879,25 @@ impl Relay {
         }
     }
 
-    /// Gives up our proxy ownership of selection `i` on `side`, if we still hold it.
-    fn disown(&mut self, side: usize, i: usize) -> Result<(), AnyError> {
-        let s = &self.sides[side];
-        let owner = s.conn.get_selection_owner(s.sel_atoms[i])?.reply()?.owner;
-        if owner == s.win {
-            s.conn
-                .set_selection_owner(NONE, s.sel_atoms[i], CURRENT_TIME)?;
+    /// Gives up our proxy ownership of selection `i` on `side`, if we still
+    /// hold it when the server gets to it. `released`: the real owner gave the
+    /// selection up, rather than going away with it. mutter makes a difference:
+    /// it empties the desktop's clipboard for the one, and keeps the text of a
+    /// program that has ended for the other.
+    fn disown(&mut self, side: usize, i: usize, released: bool) -> Result<(), AnyError> {
+        let Some(ask) = self.sels[i].asked[side] else {
+            return Ok(());
+        };
+        match ask.time.filter(|_| released) {
+            // as of the time we took it, as ICCCM has it: the server ignores
+            // that when a client has taken the selection since
+            Some(t) => {
+                let s = &self.sides[side];
+                s.conn.set_selection_owner(NONE, s.sel_atoms[i], t)?;
+                Ok(())
+            }
+            None => self.sides[side].renounce(i),
         }
-        Ok(())
     }
 
     /// A requestor on `side` converts a selection we proxy there.
@@ -747,6 +962,7 @@ impl Relay {
             let f = Forward {
                 sel: i,
                 src,
+                owner: self.sels[i].owners,
                 prop: 0,
                 props: Vec::new(),
                 target,
@@ -779,6 +995,7 @@ impl Relay {
         self.forwards.push(Forward {
             sel: i,
             src,
+            owner: self.sels[i].owners,
             prop,
             props: vec![prop],
             target,
@@ -924,7 +1141,7 @@ impl Relay {
         let f = self.forwards.remove(pos);
         let type_ = r.type_;
         let format = r.format;
-        let data = self.remember(f.src, f.sel, f.target, type_, format, r.value);
+        let data = self.remember(&f, type_, format, r.value);
         self.deliver_shared(f, type_, format, data)
     }
 
@@ -993,7 +1210,7 @@ impl Relay {
         if r.value.is_empty() {
             let mut f = self.forwards.remove(pos);
             let (type_, format, data) = f.incr.take().expect("checked above");
-            let data = self.remember(f.src, f.sel, f.target, type_, format, data);
+            let data = self.remember(&f, type_, format, data);
             return self.deliver_shared(f, type_, format, data);
         }
         if held + r.value.len() > INFLIGHT_CAP {
@@ -1014,18 +1231,13 @@ impl Relay {
     }
 
     /// Records a fetched value so later requestors are served from it, and
-    /// returns it for the requestor that fetched it.
-    fn remember(
-        &mut self,
-        src: usize,
-        sel: usize,
-        target: Atom,
-        type_: Atom,
-        format: u8,
-        data: Vec<u8>,
-    ) -> Arc<[u8]> {
+    /// returns it for the requestor that fetched it (`f`). Not when another
+    /// client took the selection while it was fetched: it is the previous
+    /// owner's, and later requestors want the new one's.
+    fn remember(&mut self, f: &Forward, type_: Atom, format: u8, data: Vec<u8>) -> Arc<[u8]> {
+        let (src, sel, target) = (f.src, f.sel, f.target);
         let data: Arc<[u8]> = Arc::from(data);
-        if data.len() > self.value_cap() {
+        if data.len() > self.value_cap() || f.owner != self.sels[sel].owners {
             return data;
         }
         self.cache
@@ -2190,11 +2402,13 @@ mod tests {
         let a = TestXvfb::start()?;
         let b = TestXvfb::start()?;
         let sels = ["CLIPBOARD"];
+        let sides = [
+            Side::new(a.connect(), 0, &sels).unwrap(),
+            Side::new(b.connect(), 0, &sels).unwrap(),
+        ];
         let mut relay = Relay {
-            sides: [
-                Side::new(a.connect(), 0, &sels).unwrap(),
-                Side::new(b.connect(), 0, &sels).unwrap(),
-            ],
+            one_clock: sides.iter().all(|s| s.connected.is_some()),
+            sides,
             sels: vec![SelState::default()],
             sel_names: sels.to_vec(),
             forwards: Vec::new(),
@@ -2213,10 +2427,10 @@ mod tests {
         for side in [ENGINE, DESK] {
             let events: Vec<_> = {
                 let conn = &relay.sides[side].conn;
-                std::iter::from_fn(|| conn.poll_for_event().unwrap()).collect()
+                std::iter::from_fn(|| conn.poll_for_event_with_sequence().unwrap()).collect()
             };
-            for ev in events {
-                relay.handle(side, ev).unwrap();
+            for (ev, seq) in events {
+                relay.handle(side, ev, seq).unwrap();
             }
             relay.sides[side].conn.flush().unwrap();
         }
@@ -2249,7 +2463,7 @@ mod tests {
                     .reply()
                     .unwrap()
                     .owner
-                    == relay.sides[dst].win
+                    == relay.sides[dst].owners[0]
             {
                 return;
             }
@@ -2922,6 +3136,469 @@ mod tests {
             relay.forwards.iter().all(|f| f.stream.is_none()),
             "a value at the cap uses the buffered path"
         );
+    }
+
+    /// A program that copies: it takes a selection, answers with its text and
+    /// notes the last change of the selection's owner that it hears of.
+    struct Program {
+        conn: RustConnection,
+        win: Window,
+        text: Vec<u8>,
+        /// Answers only once told to (`answer`).
+        busy: bool,
+        asked: Vec<SelectionRequestEvent>,
+        heard: Option<(Window, SelectionEvent)>,
+    }
+
+    impl Program {
+        fn new(x: &TestXvfb, text: &str) -> Program {
+            let conn = x.connect();
+            let win = window(&conn);
+            conn.xfixes_query_version(5, 0).unwrap().reply().unwrap();
+            let all = SelectionEventMask::SET_SELECTION_OWNER
+                | SelectionEventMask::SELECTION_WINDOW_DESTROY
+                | SelectionEventMask::SELECTION_CLIENT_CLOSE;
+            conn.xfixes_select_selection_input(win, intern(&conn, "CLIPBOARD"), all)
+                .unwrap()
+                .check()
+                .unwrap();
+            Program {
+                conn,
+                win,
+                text: text.into(),
+                busy: false,
+                asked: Vec::new(),
+                heard: None,
+            }
+        }
+
+        /// The server's time, a new millisecond each time.
+        fn now(&self) -> u32 {
+            std::thread::sleep(Duration::from_millis(3));
+            let prop = intern(&self.conn, "_XWLBRIDGE_TEST_TIME");
+            host_time(&self.conn, self.win, prop)
+                .unwrap()
+                .expect("the test server's clock")
+        }
+
+        /// Copies (or, with NONE, lets the selection go) as of `time`.
+        fn set(&self, win: Window, time: u32) {
+            let sel = intern(&self.conn, "CLIPBOARD");
+            self.conn
+                .set_selection_owner(win, sel, time)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        fn copy(&self) {
+            self.set(self.win, self.now());
+        }
+
+        fn let_go(&self) {
+            self.set(NONE, self.now());
+        }
+
+        fn has_it(&self) -> bool {
+            let sel = intern(&self.conn, "CLIPBOARD");
+            self.conn
+                .get_selection_owner(sel)
+                .unwrap()
+                .reply()
+                .unwrap()
+                .owner
+                == self.win
+        }
+
+        fn answer(&mut self) {
+            for e in std::mem::take(&mut self.asked) {
+                self.conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        e.requestor,
+                        e.property,
+                        e.target,
+                        &self.text,
+                    )
+                    .unwrap();
+                notify(&self.conn, &e, e.property).unwrap();
+            }
+            self.conn.sync().unwrap();
+        }
+
+        fn step(&mut self) {
+            while let Some(ev) = self.conn.poll_for_event().unwrap() {
+                match ev {
+                    Event::SelectionRequest(e) => self.asked.push(e),
+                    Event::XfixesSelectionNotify(e) => self.heard = Some((e.owner, e.subtype)),
+                    _ => {}
+                }
+            }
+            if !self.busy && !self.asked.is_empty() {
+                self.answer();
+            }
+        }
+    }
+
+    /// The relay reads what `side`'s server has sent it so far.
+    fn hear(relay: &mut Relay, side: usize) -> bool {
+        relay.sides[side].conn.sync().unwrap();
+        let mut any = false;
+        while let Some((ev, seq)) = relay.sides[side]
+            .conn
+            .poll_for_event_with_sequence()
+            .unwrap()
+        {
+            relay.handle(side, ev, seq).unwrap();
+            any = true;
+        }
+        relay.sides[ENGINE].conn.sync().unwrap();
+        relay.sides[DESK].conn.sync().unwrap();
+        any
+    }
+
+    /// Until nothing is on its way between the relay and the two servers.
+    fn quiet(relay: &mut Relay, programs: &mut [&mut Program]) {
+        loop {
+            programs.iter_mut().for_each(|p| p.step());
+            let (e, d) = (hear(relay, ENGINE), hear(relay, DESK));
+            if !e && !d {
+                return;
+            }
+        }
+    }
+
+    /// What a paste on `x` gets, `None` if it is refused.
+    fn paste(relay: &mut Relay, programs: &mut [&mut Program], x: &TestXvfb) -> Option<String> {
+        let mut r = ask(x);
+        let start = Instant::now();
+        while !r.done {
+            quiet(relay, programs);
+            while let Some(ev) = r.conn.poll_for_event().unwrap() {
+                r.on_event(&ev);
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer");
+        }
+        (!r.refused).then(|| String::from_utf8(r.got).unwrap())
+    }
+
+    /// Asks for the text of CLIPBOARD on `x`.
+    fn ask(x: &TestXvfb) -> Requester {
+        let conn = x.connect();
+        let win = window(&conn);
+        let a = |n| intern(&conn, n);
+        let (sel, text, prop, incr) = (
+            a("CLIPBOARD"),
+            a("UTF8_STRING"),
+            a("_XWLBRIDGE_TEST"),
+            a("INCR"),
+        );
+        conn.convert_selection(win, sel, text, prop, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        Requester::new(conn, win, incr)
+    }
+
+    /// Programs on the two displays copy before the relay has heard of either:
+    /// the later one has the selection on both, whichever the relay hears of
+    /// first, and also when the earlier one lets go of it or ends meanwhile.
+    #[test]
+    fn of_two_programs_that_copy_at_once_the_later_one_has_the_selection() {
+        for later in [ENGINE, DESK] {
+            for heard_first in [ENGINE, DESK] {
+                for then in ["", "lets go", "ends"] {
+                    let Some((a, b, mut relay)) = relay_pair() else {
+                        return;
+                    };
+                    let x = [&a, &b];
+                    let case = format!(
+                        "the later one on {}, {} heard first, the earlier one {then}",
+                        SIDE_NAMES[later], SIDE_NAMES[heard_first]
+                    );
+                    let first = Program::new(x[other(later)], "first");
+                    let mut second = Program::new(x[later], "second");
+                    first.copy();
+                    second.copy();
+                    match then {
+                        "lets go" => first.let_go(),
+                        "ends" => {
+                            first
+                                .conn
+                                .destroy_window(first.win)
+                                .unwrap()
+                                .check()
+                                .unwrap();
+                        }
+                        _ => {}
+                    }
+                    hear(&mut relay, heard_first);
+                    quiet(&mut relay, &mut [&mut second]);
+                    assert!(second.has_it(), "{case}: it was taken away");
+                    for side in [ENGINE, DESK] {
+                        assert_eq!(
+                            paste(&mut relay, &mut [&mut second], x[side]).as_deref(),
+                            Some("second"),
+                            "{case}: pasted on {}",
+                            SIDE_NAMES[side]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The clock of one server may be a tick behind the other's, and a server
+    /// ignores a request ahead of its time: ours waits for the clock.
+    #[test]
+    fn a_time_ahead_of_the_servers_clock_is_waited_for() {
+        for side in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let mut p = Program::new([&a, &b][side], "");
+            let ahead = p.now().wrapping_add(8);
+            relay.own(side, 0, Some(ahead)).unwrap();
+            quiet(&mut relay, &mut [&mut p]);
+            assert_eq!(relay.sels[0].since[side], Some(ahead));
+            assert!(p.heard.is_some_and(|(owner, _)| owner != NONE));
+        }
+        // a time that no clock of this host has shown is not waited for
+        assert!(!reached(clock_ms().wrapping_add(60_000)));
+    }
+
+    /// The relay starts (or finds the desktop's Xwayland again) with a
+    /// selection on both displays: the desktop's counts, but not against a
+    /// program that copied since the relay connected.
+    #[test]
+    fn a_copy_made_while_the_relay_starts_is_kept() {
+        for since in [false, true] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let mut app = Program::new(&a, "engine");
+            let mut desktop = Program::new(&b, "desktop");
+            let connected = relay.sides[DESK].connected.expect("this host's clock");
+            desktop.set(desktop.win, connected.wrapping_sub(5));
+            app.set(
+                app.win,
+                if since {
+                    app.now()
+                } else {
+                    connected.wrapping_sub(2)
+                },
+            );
+            relay.initial_sync().unwrap();
+            quiet(&mut relay, &mut [&mut app, &mut desktop]);
+            for x in [&a, &b] {
+                assert_eq!(
+                    paste(&mut relay, &mut [&mut app, &mut desktop], x).as_deref(),
+                    Some(if since { "engine" } else { "desktop" })
+                );
+            }
+        }
+    }
+
+    /// Two programs that copy at once where the times of the two servers
+    /// cannot be compared: one of them has it, on both displays.
+    #[test]
+    fn of_two_programs_that_copy_at_once_one_has_it_without_a_common_clock() {
+        for heard_first in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            relay.one_clock = false;
+            let mut p = [Program::new(&a, "engine"), Program::new(&b, "desktop")];
+            p[ENGINE].copy();
+            p[DESK].copy();
+            hear(&mut relay, heard_first);
+            let [e, d] = &mut p;
+            quiet(&mut relay, &mut [e, d]);
+            assert_eq!(usize::from(e.has_it()) + usize::from(d.has_it()), 1);
+            let on_engine = paste(&mut relay, &mut [e, d], &a);
+            assert!(
+                on_engine.is_some(),
+                "{} heard first",
+                SIDE_NAMES[heard_first]
+            );
+            assert_eq!(on_engine, paste(&mut relay, &mut [e, d], &b));
+        }
+    }
+
+    /// A program lets go of the selection, or ends, just when one on the other
+    /// display has taken it: that one keeps it.
+    #[test]
+    fn letting_go_does_not_take_it_from_a_program_that_has_it_since() {
+        for side in [ENGINE, DESK] {
+            for ends in [false, true] {
+                let Some((a, b, mut relay)) = relay_pair() else {
+                    return;
+                };
+                let x = [&a, &b];
+                let mut old = Program::new(x[side], "old");
+                let mut new = Program::new(x[other(side)], "new");
+                old.copy();
+                quiet(&mut relay, &mut [&mut old]);
+                // (the relay has it on the other display now)
+                if ends {
+                    old.conn.destroy_window(old.win).unwrap().check().unwrap();
+                } else {
+                    old.let_go();
+                }
+                new.copy();
+                hear(&mut relay, side);
+                assert!(new.has_it(), "{} ends {ends}: taken away", SIDE_NAMES[side]);
+                quiet(&mut relay, &mut [&mut new]);
+                for on in [ENGINE, DESK] {
+                    assert_eq!(
+                        paste(&mut relay, &mut [&mut new], x[on]).as_deref(),
+                        Some("new"),
+                        "{} ends {ends}: pasted on {}",
+                        SIDE_NAMES[side],
+                        SIDE_NAMES[on]
+                    );
+                }
+            }
+        }
+    }
+
+    /// A program copies just after the relay took the selection on its display,
+    /// in the same millisecond: the event's number tells that it came later.
+    #[test]
+    fn a_copy_in_the_millisecond_after_ours_counts() {
+        for side in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let x = [&a, &b];
+            let mut first = Program::new(x[other(side)], "first");
+            let mut second = Program::new(x[side], "second");
+            first.copy();
+            quiet(&mut relay, &mut [&mut first]);
+            let ours = relay.sels[0].since[side].expect("the relay has it");
+            second.set(second.win, ours);
+            quiet(&mut relay, &mut [&mut first, &mut second]);
+            for on in [ENGINE, DESK] {
+                assert_eq!(
+                    paste(&mut relay, &mut [&mut first, &mut second], x[on]).as_deref(),
+                    Some("second"),
+                    "copied on {}, pasted on {}",
+                    SIDE_NAMES[side],
+                    SIDE_NAMES[on]
+                );
+            }
+        }
+    }
+
+    /// A display where the selection was let go of after the time at which a
+    /// program on the other one takes it (a click's, which is older than the
+    /// request) hears of it all the same, whether the relay knows of the
+    /// letting go by then or not.
+    #[test]
+    fn an_older_time_than_the_last_change_is_relayed() {
+        for side in [ENGINE, DESK] {
+            for known in [true, false] {
+                let Some((a, b, mut relay)) = relay_pair() else {
+                    return;
+                };
+                let x = [&a, &b];
+                let mut old = Program::new(x[side], "old");
+                let mut new = Program::new(x[other(side)], "new");
+                old.copy();
+                quiet(&mut relay, &mut [&mut old]);
+                let click = new.now();
+                old.let_go();
+                if known {
+                    quiet(&mut relay, &mut [&mut old]);
+                }
+                new.set(new.win, click);
+                hear(&mut relay, other(side));
+                quiet(&mut relay, &mut [&mut new]);
+                assert!(new.has_it());
+                assert_eq!(
+                    paste(&mut relay, &mut [&mut new], x[side]).as_deref(),
+                    Some("new"),
+                    "pasted on {}, known {known}",
+                    SIDE_NAMES[side]
+                );
+            }
+        }
+    }
+
+    /// A program copies while the one before it still answers a reader: that
+    /// reader gets the old text it asked for, the next one the new.
+    #[test]
+    fn a_late_answer_of_the_previous_owner_is_not_kept_for_the_new_one() {
+        for side in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let x = [&a, &b];
+            let mut old = Program::new(x[side], "old");
+            let mut new = Program::new(x[side], "new");
+            old.busy = true;
+            old.copy();
+            quiet(&mut relay, &mut [&mut old]);
+            let mut reader = ask(x[other(side)]);
+            quiet(&mut relay, &mut [&mut old]);
+            assert_eq!(
+                old.asked.len(),
+                1,
+                "the relay asked the program that has it"
+            );
+            new.copy();
+            quiet(&mut relay, &mut [&mut old]);
+            old.answer();
+            quiet(&mut relay, &mut [&mut old]);
+            reader.conn.sync().unwrap();
+            while let Some(ev) = reader.conn.poll_for_event().unwrap() {
+                reader.on_event(&ev);
+            }
+            assert_eq!(
+                reader.got, b"old",
+                "who asked before gets what it asked for"
+            );
+            assert_eq!(
+                paste(&mut relay, &mut [&mut old, &mut new], x[other(side)]).as_deref(),
+                Some("new"),
+                "{}",
+                SIDE_NAMES[side]
+            );
+        }
+    }
+
+    /// The other display is told why nobody has the selection any more, which
+    /// mutter goes by: a program that let go of it empties the clipboard, one
+    /// that ended leaves its text to mutter's clipboard manager.
+    #[test]
+    fn a_program_that_ends_is_told_from_one_that_lets_go() {
+        for side in [ENGINE, DESK] {
+            for ends in [false, true] {
+                let Some((a, b, mut relay)) = relay_pair() else {
+                    return;
+                };
+                let x = [&a, &b];
+                let mut p = Program::new(x[side], "text");
+                let mut watcher = Program::new(x[other(side)], "");
+                p.copy();
+                quiet(&mut relay, &mut [&mut p, &mut watcher]);
+                assert!(watcher.heard.is_some_and(|(w, _)| w != NONE));
+                if ends {
+                    p.conn.destroy_window(p.win).unwrap().check().unwrap();
+                } else {
+                    p.let_go();
+                }
+                quiet(&mut relay, &mut [&mut p, &mut watcher]);
+                let (owner, how) = watcher.heard.unwrap();
+                assert_eq!(owner, NONE);
+                assert_eq!(
+                    how != SelectionEvent::SET_SELECTION_OWNER,
+                    ends,
+                    "{}: {how:?}",
+                    SIDE_NAMES[side]
+                );
+            }
+        }
     }
 
     fn entry(family: u16, number: &str, name: &str, data: &[u8]) -> Vec<u8> {

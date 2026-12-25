@@ -58,6 +58,8 @@ struct Side {
     seen: u64,
     /// When (X time) we became its owner, while we are.
     ours_since: Option<u32>,
+    /// How many of our requests to own it have not shown their event yet.
+    asked: u32,
     fetch: Option<Fetch>,
 }
 
@@ -122,6 +124,7 @@ impl Clip {
             prop: intern(conn, "_XWLBRIDGE_CLIPBOARD")?,
             seen: u64::MAX,
             ours_since: None,
+            asked: 0,
             fetch: None,
         }];
         if !server.config.noprimary {
@@ -131,6 +134,7 @@ impl Clip {
                 prop: intern(conn, "_XWLBRIDGE_PRIMARY")?,
                 seen: u64::MAX,
                 ours_since: None,
+                asked: 0,
                 fetch: None,
             });
         }
@@ -178,10 +182,14 @@ impl Clip {
                         s.sel
                     );
                     conn.set_selection_owner(self.win, s.atom, CURRENT_TIME)?;
+                    s.asked += 1;
                 }
-                None if s.ours_since.is_some() => {
-                    conn.set_selection_owner(NONE, s.atom, CURRENT_TIME)?;
-                    s.ours_since = None;
+                None => {
+                    // as of the time we took it, as ICCCM has it: the server
+                    // ignores that when an X client has taken it since
+                    if let Some(since) = s.ours_since.take() {
+                        conn.set_selection_owner(NONE, s.atom, since)?;
+                    }
                 }
                 _ => {}
             }
@@ -210,6 +218,19 @@ impl Clip {
                 };
                 if e.owner == win {
                     s.ours_since = Some(e.selection_timestamp);
+                    s.asked = s.asked.saturating_sub(1);
+                    return Ok(true);
+                }
+                if s.asked > 0 {
+                    // the server got to our request after this change: the
+                    // wayland app has the selection, which it took from that
+                    // client again (to go by the client instead would leave
+                    // us as the owner with nobody to ask for the value)
+                    crate::cliplog!(
+                        "xvfb: {:?}: taken by window {:#x}, and then by the wayland app",
+                        s.sel,
+                        e.owner
+                    );
                     return Ok(true);
                 }
                 s.ours_since = None;
@@ -471,4 +492,168 @@ fn notify(
 
 fn refuse(conn: &RustConnection, e: &SelectionRequestEvent) -> Result<(), AnyError> {
     notify(conn, e, NONE)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::clipboard::DataOffer;
+    use crate::xvfb::tests::TestXvfb;
+
+    /// The bridge's side of an X server's selections, with a desktop whose
+    /// app offers "desktop", and an X program that answers with "program".
+    struct Bed {
+        x: TestXvfb,
+        server: Arc<Server>,
+        conn: RustConnection,
+        clip: Clip,
+        program: RustConnection,
+        win: Window,
+    }
+
+    fn a_window(conn: &RustConnection) -> Window {
+        let w = conn.generate_id().unwrap();
+        let root = conn.setup().roots[0].root;
+        let aux = CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE);
+        let (class, visual) = (WindowClass::INPUT_ONLY, 0);
+        conn.create_window(0, w, root, 0, 0, 1, 1, 0, class, visual, &aux)
+            .unwrap()
+            .check()
+            .unwrap();
+        w
+    }
+
+    impl Bed {
+        fn new() -> Option<Bed> {
+            let x = TestXvfb::start()?;
+            let server = Server::for_test(&["-engine", "xvfb"]);
+            server.clipboard.jobs().set_running(true);
+            let conn = x.connect();
+            let root = conn.setup().roots[0].root;
+            let clip = Clip::new(&conn, root, &server, Arc::new(|| {})).unwrap();
+            let program = x.connect();
+            let win = a_window(&program);
+            Some(Bed {
+                server,
+                conn,
+                clip,
+                program,
+                win,
+                x,
+            })
+        }
+
+        /// A desktop app takes `sel`, or (`None`) nobody has it there now.
+        fn desktop(&mut self, sel: Sel, offer: Option<u64>) {
+            let mimes = offer.map_or(Vec::new(), |_| vec![MIME_PREFERENCE[0].to_string()]);
+            self.server
+                .clipboard
+                .wayland_announced(sel, offer.map(DataOffer::Token), mimes)
+                .apply(&self.server, sel);
+        }
+
+        fn program_takes(&self, atom: Atom) {
+            // (a millisecond the server has not used yet)
+            std::thread::sleep(std::time::Duration::from_millis(3));
+            self.program
+                .set_selection_owner(self.win, atom, CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+        }
+
+        /// Everybody does what there is to do, until there is nothing.
+        fn settle(&mut self) {
+            loop {
+                self.clip.poll(&self.conn, &self.server).unwrap();
+                self.conn.sync().unwrap();
+                let mut any = false;
+                while let Some(ev) = self.conn.poll_for_event().unwrap() {
+                    self.clip.handle(&self.conn, &self.server, &ev).unwrap();
+                    any = true;
+                }
+                for job in self.server.clipboard.jobs().take() {
+                    if let Job::Receive { conversion, .. } = job {
+                        conversion.finish(Some(b"desktop".to_vec()));
+                        any = true;
+                    }
+                }
+                self.conn.sync().unwrap();
+                self.program.sync().unwrap();
+                while let Some(ev) = self.program.poll_for_event().unwrap() {
+                    if let x11rb::protocol::Event::SelectionRequest(e) = ev {
+                        let (to, prop) = (e.requestor, e.property);
+                        self.program
+                            .change_property8(PropMode::REPLACE, to, prop, e.target, b"program")
+                            .unwrap();
+                        notify(&self.program, &e, prop).unwrap();
+                        self.program.sync().unwrap();
+                        any = true;
+                    }
+                }
+                if !any {
+                    return;
+                }
+            }
+        }
+
+        /// What an X client pastes, `None` if it is refused.
+        fn paste(&mut self, atom: Atom) -> Option<String> {
+            let conn = self.x.connect();
+            let win = a_window(&conn);
+            let prop = intern(&conn, "_XWLBRIDGE_TEST").unwrap();
+            let utf8 = intern(&conn, "UTF8_STRING").unwrap();
+            conn.convert_selection(win, atom, utf8, prop, CURRENT_TIME)
+                .unwrap()
+                .check()
+                .unwrap();
+            self.settle();
+            conn.sync().unwrap();
+            loop {
+                let ev = conn.poll_for_event().unwrap().expect("an answer");
+                if let x11rb::protocol::Event::SelectionNotify(e) = ev {
+                    if e.property == NONE {
+                        return None;
+                    }
+                    let r = conn.get_property(false, win, prop, AtomEnum::ANY, 0, 100);
+                    return Some(String::from_utf8(r.unwrap().reply().unwrap().value).unwrap());
+                }
+            }
+        }
+    }
+
+    /// An X program copies just before the bridge takes the X selection for
+    /// a desktop app: the app has it then, and X clients get its text.
+    #[test]
+    fn a_program_that_copies_just_before_a_desktop_app_leaves_the_apps_text() {
+        for sel in [Sel::Clipboard, Sel::Primary] {
+            let Some(mut b) = Bed::new() else { return };
+            b.settle();
+            let atom = b.clip.sides.iter().find(|s| s.sel == sel).unwrap().atom;
+            b.program_takes(atom);
+            b.desktop(sel, Some(1));
+            // (the bridge reads the program's event after it asked)
+            b.settle();
+            assert_eq!(b.paste(atom).as_deref(), Some("desktop"), "{sel:?}");
+        }
+    }
+
+    /// The desktop app lets go of the selection just after an X program has
+    /// taken it: the program keeps it, and the desktop gets its text.
+    #[test]
+    fn a_desktop_app_that_lets_go_does_not_take_it_from_a_program() {
+        for sel in [Sel::Clipboard, Sel::Primary] {
+            let Some(mut b) = Bed::new() else { return };
+            let atom = b.clip.sides.iter().find(|s| s.sel == sel).unwrap().atom;
+            b.desktop(sel, Some(1));
+            b.settle();
+            assert_eq!(b.paste(atom).as_deref(), Some("desktop"), "{sel:?}");
+            b.program_takes(atom);
+            b.desktop(sel, None);
+            b.settle();
+            assert_eq!(b.paste(atom).as_deref(), Some("program"), "{sel:?}");
+            let text = b.server.clipboard.value(sel);
+            assert!(matches!(text, Value::Here(t) if t == b"program"), "{sel:?}");
+        }
+    }
 }

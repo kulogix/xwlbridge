@@ -1,6 +1,6 @@
 #!/bin/bash
 # The clipboard and primary-selection relay end to end: a headless gnome-shell (GNOME 49/50) with a private
-# session, the bridge given as $1 with -showwindows on Xvfb and -clipboard xwayland, and the desktop's own
+# session, the bridge given as $1 with -showwindows on the engine $2 (Xvfb) and -clipboard xwayland, and the desktop's own
 # Xwayland as the relay's other end. Both directions are fed by real clients: wl-copy/wl-paste (Wayland) and
 # bridge_clip_x.py, an Xlib owner on the bridge's display (X). Cell 1: Wayland -> X for CLIPBOARD and PRIMARY,
 # 0 B to 64 MiB + 1 (text and image/png), read with xclip (TARGETS too), sha256 compared. Cell 2: X -> Wayland,
@@ -9,19 +9,22 @@
 # destroys its window after the first INCR chunk; wl-paste must fail, not end cleanly with no data. Cell 5: a
 # 0-byte Wayland value must be answered to X at once (under 2 s), not time out. Cell 6: p50/p95 of a 1 KiB copy
 # each way over 20 copies. Cell 7: an 80 MiB value over the relay's cap each way, CLIPBOARD and PRIMARY,
-# byte-exact within 60 s each (streamed, not refused).
+# byte-exact within 60 s each (streamed, not refused). Cell 8: a program on the bridge's display and one on the
+# desktop's Xwayland copy right after each other: the later one's text is pasted on both. Cell 9: a program that
+# copied and ended: the desktop still has its text, as with one on its own Xwayland. Cell 10: a program copies while the
+# one before it still hands over its text: the desktop gets the new one. (8 to 10: copy_race.py.)
 # Run it in a container or VM with gnome-shell 50.1, wl-clipboard, xclip, python3-xlib, Xvfb and (for the
 # keyboard a headless seat lacks) python3-gi, never inside your own desktop session:
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
-#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_clipboard.sh /xwlbridge
+#     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_clipboard.sh /xwlbridge [xvfb|xvnc|xwayland]
 #
 # Exit status: 0 when every check passed. SPDX-License-Identifier: MIT
 set -u
 START=$(date +%s)
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
-BRIDGE=${1:?usage: run_clipboard.sh /path/to/xwlbridge}
+BRIDGE=${1:?usage: run_clipboard.sh /path/to/xwlbridge [xvfb|xvnc|xwayland]}; ENGINE=${2:-xvfb}
 for t in gnome-shell wl-copy wl-paste xclip python3 Xvfb; do
   command -v $t >/dev/null || { echo "run_clipboard.sh: $t is not installed here" >&2; exit 2; }
 done
@@ -92,14 +95,14 @@ for i in $(seq 100); do
 done
 if [ -z "$DESK" ]; then echo "run_clipboard.sh: the desktop's Xwayland did not start" >&2; tail -30 "$OUT/shell.log"; exit 2; fi
 sleep 1
-env -u DISPLAY "$BRIDGE" -verbose -cliptrace -engine xvfb -display 20 -backend gnome -showwindows -nowrap \
+env -u DISPLAY "$BRIDGE" -verbose -cliptrace -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap \
   -clipboard xwayland -xwayland "$DESK" >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
 bridge_up 20
 for i in $(seq 100); do grep -q 'clipboard relayed with' "$OUT/bridge.log" && break; sleep 0.1; done
 if ! grep -q 'clipboard relayed with' "$OUT/bridge.log"; then
   echo "run_clipboard.sh: the clipboard relay did not start (desktop $DESK)" >&2; tail -40 "$OUT/bridge.log"; exit 2
 fi
-echo "desktop Xwayland $DESK, bridge on :20, relay: $(grep -m1 'clipboard relayed with' "$OUT/bridge.log")"
+echo "desktop Xwayland $DESK, bridge ($ENGINE) on :20, relay: $(grep -m1 'clipboard relayed with' "$OUT/bridge.log")"
 export DISPLAY=:20
 PASS=0 FAIL=0
 check() { if [ "$2" = "$3" ]; then PASS=$((PASS+1)); echo "ok   $1"; else FAIL=$((FAIL+1)); echo "FAIL $1: got [$2], want [$3]"; fi; }
@@ -297,6 +300,31 @@ for sel in clipboard primary; do
   check "over-cap X owner -> wl-paste $sel under 60 s" "$([ "$ms" -lt 60000 ] && echo yes || echo no)" yes
   report "  80 MiB X -> Wayland $sel in ${ms} ms"
 done
+
+xowner_stop
+for sel in clipboard primary; do kill "${WLOWNER[$sel]:-}" 2>/dev/null; done
+RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+racer() { env -u WAYLAND_DISPLAY XAUTHORITY="$RAUTH" python3 -B "$HERE/copy_race.py" "$@"; }
+echo "== 8. a program on the bridge's display and one on the desktop's Xwayland copy at once"
+for sel in CLIPBOARD PRIMARY; do
+  racer race :20 "$DESK" "$sel" "${RACES:-40}" >"$OUT/race-$sel" 2>&1; head -5 "$OUT/race-$sel"
+  check "$sel, two programs at once: the later one's text on both displays" "$(tail -1 "$OUT/race-$sel")" \
+    "race $sel: ${RACES:-40} of ${RACES:-40} right"
+done
+
+echo "== 9. a program that ends after it copied"
+for d in "$DESK" :20; do
+  racer ends "$d" "copied on $d"; sleep 0.5
+  wlread "$OUT/ended" clipboard "$TXT" >/dev/null
+  check "the text of a program that has ended, on the desktop (its display: $d)" "$(cat "$OUT/ended")" "copied on $d"
+  check "and on the bridge's display" "$(timeout 5 xclip -selection clipboard -o -t UTF8_STRING 2>/dev/null)" "copied on $d"
+done
+
+echo "== 10. a program copies while the one before it still hands over its text"
+racer slow :20 >"$OUT/slow" 2>&1 & PIDS="$PIDS $!"
+for i in $(seq 200); do grep -q READY "$OUT/slow" && break; sleep 0.1; done
+wlread "$OUT/slow-read" clipboard "$TXT" >/dev/null
+check "the desktop pastes the text that was copied last" "$(cat "$OUT/slow-read")" "new text"
 
 ELAPSED=$(( $(date +%s) - START ))
 echo
