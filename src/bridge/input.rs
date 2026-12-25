@@ -125,6 +125,8 @@ struct Keysyms {
     layouts: Option<Vec<LayoutKeys>>,
     /// The layout in effect, where the compositor reports it.
     active: Option<u32>,
+    /// The backend has said that it doesn't (GNOME 46 to 48).
+    unsaid: bool,
 }
 
 /// How a keysym that the X keyboard has no key for gets to the compositor.
@@ -138,7 +140,8 @@ enum Way {
 
 impl Keysyms {
     /// How to type `sym`: with the key of the layout in effect, where that is
-    /// known; else as a keysym if any layout has it; else not at all.
+    /// known; else as a keysym if every layout has it, so that mutter finds a
+    /// key whichever is in effect; else not at all.
     fn way(&self, sym: u32) -> Option<Way> {
         match (&self.layouts, self.active) {
             (Some(l), Some(a)) if !l.is_empty() => {
@@ -153,9 +156,7 @@ impl Keysyms {
                 let modifier = modifier.map(|&(kc, _)| kc);
                 Some(Way::Keys(modifier.into_iter().chain([kc]).collect()))
             }
-            (Some(l), _) => l
-                .iter()
-                .any(|keys| keys.contains_key(&sym))
+            (Some(l), _) => (!l.is_empty() && l.iter().all(|keys| keys.contains_key(&sym)))
                 .then_some(Way::Keysym),
             (None, active) => active.is_none().then_some(Way::Keysym),
         }
@@ -211,8 +212,8 @@ pub struct Input {
     /// X buttons that were not mapped to a BTN_* code and logged already.
     unsupported_buttons: Mutex<HashSet<u8>>,
     keysyms: Mutex<Keysyms>,
-    /// Whether [`log_untyped`](Self::log_untyped) and
-    /// [`log_unsure`](Self::log_unsure) have said theirs.
+    /// Whether [`log_untyped`](Self::log_untyped) has said its line, and the
+    /// one for a layout that isn't known.
     untyped_logged: AtomicBool,
     unsure_logged: AtomicBool,
     policy: InputPolicy,
@@ -1107,7 +1108,9 @@ impl Input {
     /// changes too.
     #[allow(dead_code)] // only the gnome backend's keyboard can inject keysyms
     pub fn set_active_layout(&self, layout: Option<u32>) {
-        lock(&self.keysyms).active = layout;
+        let mut keysyms = lock(&self.keysyms);
+        keysyms.active = layout;
+        keysyms.unsaid = layout.is_none();
     }
 
     /// Whether a modifier that makes keys shortcuts rather than text is in
@@ -1550,9 +1553,9 @@ impl Input {
     /// presses the key that mutter would, and nothing for a keysym that this
     /// layout lacks. The X keyboard can lack that key: one above keycode 255
     /// (XF86Fn, and € in every layout), or one of a layout switched to just
-    /// now. GNOME 46 to 48 don't report the layout. There a keysym that any
-    /// layout of the keymap has is sent, as the user may have switched to that
-    /// one, and mutter's log can still get it.
+    /// now. GNOME 46 to 48 don't report the layout. There a keysym that every
+    /// layout of the keymap has is sent, as mutter then has a key for it. One
+    /// that only some have is not: the user may be in one that lacks it.
     ///
     /// Presses and releases are paired by the caller (keymap::Synth), so a
     /// keymap change can't mismatch them; the release of a press that wasn't
@@ -1613,9 +1616,7 @@ impl Input {
                 }
             }
             Some(Way::Keysym) => {
-                if b.keyboard.keysym(sym, 1) {
-                    self.log_unsure(sym);
-                } else {
+                if !b.keyboard.keysym(sym, 1) {
                     self.log_untyped(sym);
                 }
             }
@@ -1661,31 +1662,38 @@ impl Input {
         }
     }
 
-    /// Logs that a keysym is not typed: once, and without naming it, because
-    /// these lines in a row are what somebody typed. Only `-verbose` names it.
+    /// Logs that a keysym is not typed: once per reason, and without naming it,
+    /// because these lines in a row are what somebody typed. Only `-verbose`
+    /// names it.
     fn log_untyped(&self, sym: u32) {
-        if !self.untyped_logged.swap(true, Ordering::Relaxed) {
-            crate::log!(
-                "an X client typed a character that the desktop's current keyboard layout does not \
-                 have, so it is not typed: paste the text, or switch to a layout that has it \
-                 (docs/troubleshooting.md, \"Characters that the current layout does not have\"; \
-                 not logged again)"
-            );
-        }
-        crate::vlog!("keysym {sym:#x} is not typed: no key of the desktop's layout has it");
-    }
-
-    /// The same for a keysym that is sent without knowing the layout in effect.
-    fn log_unsure(&self, sym: u32) {
-        if !self.unsure_logged.swap(true, Ordering::Relaxed) {
-            crate::log!(
-                "an X client typed a character that the bridge finds on no key of the desktop's \
-                 first keyboard layout: this GNOME does not say which layout is in use, and types \
-                 it only if that one has it (docs/limitations.md, \"GNOME 46 to 48\"; not logged \
-                 again)"
-            );
-        }
-        crate::vlog!("keysym {sym:#x} is sent to GNOME, which types it if its layout has it");
+        let elsewhere = {
+            let k = lock(&self.keysyms);
+            let mut layouts = k.layouts.iter().flatten();
+            k.unsaid && layouts.any(|keys| keys.contains_key(&sym))
+        };
+        let why = if elsewhere {
+            if !self.unsure_logged.swap(true, Ordering::Relaxed) {
+                crate::log!(
+                    "an X client typed a character that only some of the desktop's keyboard \
+                     layouts have. This GNOME does not say which one is in use, so it is not \
+                     typed: paste the text, or put a layout that has it first in GNOME's list of \
+                     input sources and switch to it (docs/limitations.md, \"GNOME 46 to 48\"; not \
+                     logged again)"
+                );
+            }
+            "GNOME does not say whether the layout in use has it"
+        } else {
+            if !self.untyped_logged.swap(true, Ordering::Relaxed) {
+                crate::log!(
+                    "an X client typed a character that the desktop's current keyboard layout does \
+                     not have, so it is not typed: paste the text, or switch to a layout that has \
+                     it (docs/troubleshooting.md, \"Characters that the current layout does not \
+                     have\"; not logged again)"
+                );
+            }
+            "no key of the desktop's layout has it"
+        };
+        crate::vlog!("keysym {sym:#x} is not typed: {why}");
     }
 
     fn inject(&self, client: u32, type_: u8, detail: u8, x: i16, y: i16) {
@@ -2069,11 +2077,12 @@ mod tests {
         assert_eq!([0x62, 0x6c2].map(typed), ["", "y51+ y51-"], "ru in use");
         i.set_active_layout(Some(0));
         assert_eq!([0x62, 0x6c2].map(typed), ["y48+ y48-", ""], "us in use");
-        // GNOME 46 to 48 don't say which layout is in use: any may be
+        // GNOME 46 to 48 don't say which layout is in use: only what every
+        // layout has (the 1) is sure to be typed and not logged
         i.set_active_layout(None);
         assert_eq!(
-            [0x62, 0x6c2, 0xe9].map(typed),
-            ["s62+ s62-", "s6c2+ s6c2-", ""]
+            [0x31, 0x62, 0x6c2, 0xe9].map(typed),
+            ["s31+ s31-", "", "", ""]
         );
         // on keys that X has no number for (472 and 443) and that have one
         // layout only, which every layout of the keymap uses. (de has € on
@@ -2093,11 +2102,10 @@ mod tests {
             // on the highest keycode, where mutter doesn't look
             assert_eq!(typed(0x100812bc), "");
         }
-        // (GNOME 46 to 48 may be in de without the bridge knowing)
         i.set_active_layout(None);
         assert_eq!(
             [0x100811d0, 0x20ac, 0xf6, 0x6d6].map(typed),
-            ["s100811d0+ s100811d0-", "s20ac+ s20ac-", "sf6+ sf6-", ""]
+            ["s100811d0+ s100811d0-", "s20ac+ s20ac-", "", ""]
         );
         i.set_active_layout(Some(1));
         // with the modifier for its level, as mutter does it: Ö and [ on de
@@ -2105,7 +2113,13 @@ mod tests {
             [0xd6, 0x5b].map(typed),
             ["y42+ y39+ y39- y42-", "y84+ y9+ y9- y84-"]
         );
-        // a keymap that can't be read has no key to go by
+        // a keymap without layouts has nothing, one that can't be read no key
+        // to go by
+        let none = Keysyms {
+            layouts: Some(Vec::new()),
+            ..Keysyms::default()
+        };
+        assert!(none.way(0x62).is_none());
         i.set_modifier_keymap("no keymap");
         assert_eq!(typed(0xe9), "");
         i.set_active_layout(None);
@@ -2158,11 +2172,12 @@ mod tests {
             });
             lines
         };
-        // not sent; sent without knowing the layout; no call for keysyms
+        // the layout in use lacks it; GNOME 46 to 48 don't say which that is;
+        // a backend that says nothing at all and has no call for keysyms
         for (layout, keysyms, says) in [
-            (Some(1), true, "not typed"),
-            (None, true, "which layout is in use"),
-            (None, false, "not typed"),
+            (Some(Some(1)), true, "switch to a layout that has it"),
+            (Some(None), true, "does not say which one is in use"),
+            (None, false, "switch to a layout that has it"),
         ] {
             let (i, log) = input(InputPolicy::default());
             if !keysyms {
@@ -2173,11 +2188,14 @@ mod tests {
                 );
             }
             i.set_modifier_keymap(us_ru);
-            i.set_active_layout(layout);
+            if let Some(layout) = layout {
+                i.set_active_layout(layout);
+            }
             let lines = type_word(&i);
             let shown: Vec<_> = lines.iter().filter(|(min, _)| *min < 2).collect();
             assert_eq!(shown.len(), 1, "one line: {shown:?}");
             assert!(shown[0].1.contains(says) && shown[0].1.contains("docs/"));
+            assert!(shown[0].1.contains("not typed") && log.take().is_empty());
             assert!(!shown[0].1.contains("0x"), "{shown:?}");
             // (-verbose names each)
             let named = |c: char| format!("keysym {:#x} ", c as u32);
@@ -2193,26 +2211,28 @@ mod tests {
         assert_eq!(type_word(&i), Vec::new());
     }
 
-    /// A press sent before the keymap changed is released all the same, and one that waited for the
-    /// session is judged by the keymap and the layout the session brings.
+    /// A press sent before the keymap changed is released all the same, and one
+    /// that waited for the session is judged by the keymap and the layout the
+    /// session brings.
     #[test]
     fn keysyms_and_a_keymap_change() {
         let us = include_str!("testdata/mutter50_us.xkb");
+        let us_ru = include_str!("testdata/xkbcomp_us_ru_us.xkb");
         let us_de = include_str!("testdata/xkbcommon113_us_de.xkb");
         let (i, log) = input(InputPolicy::default());
-        i.set_modifier_keymap(us_de);
-        i.fake_keysym(A, true, 0xf6);
         i.set_modifier_keymap(us);
-        i.fake_keysym(A, false, 0xf6);
-        assert_eq!(log.take(), vec!["sf6+", "sf6-"]);
+        i.fake_keysym(A, true, 0x62); // b, which ru lacks
+        i.set_modifier_keymap(us_ru);
+        i.fake_keysym(A, false, 0x62);
+        assert_eq!(log.take(), vec!["s62+", "s62-"]);
         let (i, log, _) = on_demand();
+        i.set_modifier_keymap(us_ru);
+        i.fake_keysym(A, true, 0x62);
+        i.fake_keysym(A, false, 0x62);
         i.set_modifier_keymap(us);
-        i.fake_keysym(A, true, 0xf6);
-        i.fake_keysym(A, false, 0xf6);
-        i.set_modifier_keymap(us_de);
         install(&i, &log);
         i.replay_pending();
-        assert_eq!(log.take(), vec!["sf6+", "sf6-"]);
+        assert_eq!(log.take(), vec!["s62+", "s62-"]);
         let (i, log, _) = on_demand();
         i.set_modifier_keymap(us_de);
         i.set_active_layout(Some(0));

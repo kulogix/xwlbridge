@@ -395,13 +395,13 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   another input source has it: switch to that one, or paste the text. The log says once `an X client typed a
   character that the desktop's current keyboard layout does not have`. It does not name the character, because such
   lines in a row are what somebody typed; `-verbose` names each (a stock engine can miss it for `xdotool type`, which
-  takes the keysym back at once). On GNOME 49 and later such a character is not sent to GNOME. GNOME 46 to 48 don't
-  say which layout is in use, so there the bridge sends a character that any of the input sources has
-  (RemoteDesktop's `NotifyKeyboardKeysym`); if the one in use lacks it, GNOME writes it to its own log
-  (`journalctl --user -b`, `No keycode found for keyval`). Keys that GNOME's keymap has but X has no keycode for are
-  typed on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a client that asks for the keysym `EuroSign`, which
-  `xdotool type '€'` doesn't). Levels reachable only through a locking modifier (keypad digits with NumLock off) are
-  not typed either.
+  takes the keysym back at once). Such a character is not sent to GNOME either, which would write it to its own log.
+  GNOME 46 to 48 don't say which layout is in use. There the bridge types by the first input source, and a character
+  that this one lacks is not typed, also when the one in use has it: put the layout you type with first in the list.
+  The log then says once `an X client typed a character that only some of the desktop's keyboard layouts have`.
+  Keys that GNOME's keymap has but X has no keycode for are typed on GNOME 46+ (`xdotool key XF86Fn`; `€` too, for a
+  client that asks for the keysym `EuroSign`, which `xdotool type '€'` doesn't). Levels reachable only through a
+  locking modifier (keypad digits with NumLock off) are not typed either.
 - The core keyboard mapping (`GetKeyboardMapping`, `xmodmap -pke`) is laid out as Xorg's: levels 1 and 2 in
   columns 0 and 1, AltGr levels in columns 4 and 5 (7 keysyms per keycode), so tools that pick modifiers by column
   (xte, x11vnc) press ISO_Level3_Shift for AltGr characters. Unlike Xorg, columns 2 and 3 (group 2) are left empty
