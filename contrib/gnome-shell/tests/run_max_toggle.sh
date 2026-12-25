@@ -161,7 +161,7 @@ check "the bridge found the extension" "$(grep -c 'window sync with the desktop:
 desk() { st "' '.join(str(v) for w in s['wins'] if w['title'] == '$1' for v in (w['frame'][2], w['frame'][3], w['max']))"; }
 # one case: kind $1, gap $2 ms, repeat $3 (with DRAW=alt the even repeats draw)
 case_() {
-  local kind=$1 gap=$2 t=mt-$1-$2-$3 before now same=0 draw=idle n=$3
+  local kind=$1 gap=$2 t=mt-$1-$2-$3 before="" now same=0 draw=idle n=$3
   { [ "$DRAW" = 1 ] || { [ "$DRAW" = alt ] && [ $(($3 % 2)) = 0 ]; }; } && { draw=draw; n="$3, drawing"; }
   local log=$OUT/$t.json
   rm -f "$log" "$OUT/go.$t" "$OUT/done.$t"
