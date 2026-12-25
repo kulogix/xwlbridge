@@ -429,6 +429,11 @@ xid = sys.argv[2]
 w = win(xid)
 if cmd == 'geom':
     print('%d,%d,%dx%d' % geom(w))
+elif cmd == 'frame':  # the window less the shadow its client draws in it (_GTK_FRAME_EXTENTS), mutter's frame: X,Y WxH
+    x, y, ww, hh = geom(w)
+    p = w.get_full_property(d.intern_atom('_GTK_FRAME_EXTENTS'), Xatom.CARDINAL)
+    left, right, top, bottom = p.value if p and len(p.value) == 4 else (0, 0, 0, 0)
+    print('%d,%d %dx%d' % (x + left, y + top, ww - left - right, hh - top - bottom))
 elif cmd == 'fill':  # fill RRGGBB: the client redraws its whole window in that colour (background + clear, so an
     # expose after it is shown again keeps the new colour)
     w.change_attributes(background_pixel=int(sys.argv[3], 16))

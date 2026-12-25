@@ -65,6 +65,8 @@
 //! property only when its value changes, as it does for `_NET_WM_STATE`
 //! (`wmstate::Property`): such a write makes GTK read it back and do nothing.
 
+use std::time::Instant;
+
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, Window,
@@ -678,7 +680,12 @@ impl State {
                 with_shadow(without_shadow(has, old, scale), new, scale)
             };
             let (o, n) = (old_x.csd, new_x.csd);
-            let to = if stays || pos != at {
+            // (but for the place it had before a restore, which GTK 4 asks for
+            // again with its size: that moves nothing)
+            let moved = pos != at
+                && !(self.sync.as_ref())
+                    .is_some_and(|sync| synced && sync.geo.left_place(w, pos, Instant::now()));
+            let to = if stays || moved {
                 pos
             } else {
                 (at.0 + o[0] - n[0], at.1 + o[2] - n[2])
@@ -697,7 +704,7 @@ impl State {
                 to.1
             );
             // (the desktop hears of a place of the client's own too)
-            let clients = clients || (why == Reframe::Shadow && pos != at);
+            let clients = clients || (why == Reframe::Shadow && moved);
             if size == has && to == pos {
                 return Some((size, to, None, clients));
             }
@@ -756,10 +763,13 @@ impl State {
         {
             let r = winsync::Rect::new(to.0, to.1, i32::from(size.0), i32::from(size.1));
             sync.geo.x_sent(w, r, seq);
+            if why == Reframe::Shadow {
+                sync.geo.shadow_moved(w, at, Instant::now());
+            }
             // but the size it has may be: the desktop hears of it, and keeps
             // the window on its screen
             if clients || why == Reframe::Size {
-                sync.geo.resized_by_client(w);
+                sync.geo.resized_by_client(w, Instant::now());
                 self.sync_kick(w);
             }
         }

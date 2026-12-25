@@ -10246,7 +10246,8 @@ impl State {
         if old_state != Some((maximized, fullscreen, tiles)) {
             let expected = self.sync.as_ref().and_then(|s| s.geo.x_rect(w));
             if let (Some(expected), Some(sync)) = (expected, self.sync.as_mut()) {
-                sync.geo.settle(w, expected, Instant::now());
+                let restored = !maximized && !fullscreen;
+                sync.geo.settle(w, expected, restored, Instant::now());
             }
         }
         // the window manager's state follows the compositor's; each request

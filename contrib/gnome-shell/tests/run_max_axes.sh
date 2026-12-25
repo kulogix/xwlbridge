@@ -39,13 +39,18 @@
 #      and another shadow at once, it has that size, in its place;
 #   i. a window that opens maximised and asked for no place (a plain one, a GTK 4 one) goes at its first restore where
 #      mutter puts it on R.
+#   j. a GTK 4 window maximised and restored by double clicks on its own title bar, let go 5, 30, 60 or 120 ms after the
+#      second press (HOLD_MS; CLICKS=N of each, default 8), or, 16 times, after the window heard its new state and before
+#      its next frame: the work area each time it is maximised, its size and place from before each time
+#      it is restored, on the desktop and in X; and it stays in its place when it gives itself another size after a
+#      restore while the button is still down, or asks for its size again at the place it had before the restore.
 # The probe reports the desktop's frame, maximized_horizontally/vertically and
 # the stacking order.
 #
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_max_axes.sh /xwlbridge
 #
-# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdefghi runs only those parts (c needs b).
+# OUT=dir keeps the logs there; LOOPS=N (default 1) repeats part a; ONLY=abcdefghij runs only those parts (c needs b).
 # Exit status: 0 when every check passed.
 # SPDX-License-Identifier: MIT
 set -u
@@ -53,7 +58,7 @@ HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 . "$HERE/xsockets.sh"
 BRIDGE=${1:?usage: run_max_axes.sh /path/to/xwlbridge}
 LOOPS=${LOOPS:-1}
-ONLY=${ONLY:-abcdefghi}
+ONLY=${ONLY:-abcdefghij}
 part() { case $ONLY in *$1*) return 0 ;; esac; return 1; }
 for t in gnome-shell Xvnc python3; do
   command -v $t >/dev/null || { echo "run_max_axes.sh: $t is not installed here" >&2; exit 2; }
@@ -72,6 +77,7 @@ EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/probe@test"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
 echo '{"uuid": "probe@test", "name": "probe", "description": "test probe", "shell-version": ["49", "50"]}' >"$EX/probe@test/metadata.json"
 cat >"$EX/probe@test/extension.js" <<J
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Meta from 'gi://Meta';
 import Shell from 'gi://Shell';
@@ -79,6 +85,13 @@ import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 export default class Probe extends Extension {
     enable() {
+        // (part j's: there from the start, or no click of it reaches an X window, button_inject.py)
+        this._ptr = global.stage.context.get_backend().get_default_seat()
+            .create_virtual_device(Clutter.InputDeviceType.POINTER_DEVICE);
+        // until the startup animation is over, a cover pane takes the pointer; closing the overview earlier kept it there
+        this._started = !Main.layoutManager._startingUp;
+        if (!this._started)
+            Main.layoutManager.connectObject('startup-complete', () => (this._started = true), this);
         // firstframe.json: each window's first mapped sample (every 4 ms), the first frame mutter puts on the
         // desktop. A sample before the map (frame 0x0) and an unmapped window are skipped, so a normal-sized
         // frame painted before a one-axis configure is caught. The first frame's size must be the settled size.
@@ -113,7 +126,10 @@ export default class Probe extends Extension {
             return GLib.SOURCE_CONTINUE;
         });
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 50, () => {
-            try { if (Main.overview.visible && !Main.overview.animationInProgress) Main.overview.hide(); } catch (e) {}
+            try {
+                if (this._started && Main.overview.visible && !Main.overview.animationInProgress)
+                    Main.overview.hide();
+            } catch (e) {}
             try {
                 const wins = global.get_window_actors().map(a => a.meta_window);
                 const data = {};
@@ -126,13 +142,13 @@ export default class Probe extends Extension {
                 // what a keybinding acts on: the focus window, and the shell's action mode (1: NORMAL)
                 const f = global.display.focus_window;
                 data['__focus'] = {title: f ? f.get_title() : null, mode: Main.actionMode,
-                    overview: Main.overview.visible, modal: Main.modalCount};
+                    overview: Main.overview.visible, modal: Main.modalCount, started: this._started};
                 GLib.file_set_contents('$OUT/desk.json', JSON.stringify(data));
             } catch (e) { /* not ready */ }
             try {
                 const [, c] = GLib.file_get_contents('$OUT/cmd');
                 GLib.unlink('$OUT/cmd');
-                const [verb, title] = new TextDecoder().decode(c).trim().split(' ');
+                const [verb, title, hold] = new TextDecoder().decode(c).trim().split(' ');
                 // a headless shell can stay in action mode NONE (its startup never completes; measured: mode 0,
                 // no modal, after part a), which filters every keybinding: a modal pushed and popped leaves
                 // NORMAL, as a real session is (main.js popModal)
@@ -163,11 +179,46 @@ export default class Probe extends Extension {
                     act();
                 if (w && verb === 'activate')
                     w.activate(global.get_current_time());
+                if (w && verb === 'dblclick')
+                    this._dblclick(w, hold);
             } catch (e) { /* no cmd */ }
             return GLib.SOURCE_CONTINUE;
         });
     }
-    disable() { GLib.source_remove(this._id); GLib.source_remove(this._firstId); }
+    // the user's double click on the title bar that a window draws itself. The second press is let go hold ms later, or,
+    // for "heard", when the window's client has written $OUT/heard (gtk4_max_probe.py, heard=FILE)
+    // (the pointer comes from the top bar: one that rests where a window opens is another matter)
+    _dblclick(w, hold) {
+        const r = w.get_frame_rect(), {PRESSED, RELEASED} = Clutter.ButtonState;
+        const at = (x, y) => this._ptr.notify_absolute_motion(GLib.get_monotonic_time(), x, y);
+        const button = state => this._ptr.notify_button(GLib.get_monotonic_time(), Clutter.BUTTON_PRIMARY, state);
+        const done = () => { button(RELEASED); GLib.file_set_contents('$OUT/dblclick.done', ''); };
+        const steps = [[60, () => at(300, 5)], [60, () => at(r.x + 90, r.y + 18)], [60, () => at(r.x + 100, r.y + 18)],
+            [150, () => button(PRESSED)], [30, () => button(RELEASED)], [80, () => button(PRESSED)]];
+        if (hold !== 'heard')
+            steps.push([+hold, done]);
+        const next = () => {
+            const step = steps.shift();
+            if (step) {
+                GLib.timeout_add(GLib.PRIORITY_HIGH, step[0], () => { step[1](); next(); return GLib.SOURCE_REMOVE; });
+                return;
+            }
+            let ms = 0;
+            if (hold === 'heard')
+                GLib.timeout_add(GLib.PRIORITY_HIGH, 2, () => {
+                    if ((ms += 2) < 1000 && !GLib.file_test('$OUT/heard', GLib.FileTest.EXISTS))
+                        return GLib.SOURCE_CONTINUE;
+                    done();
+                    return GLib.SOURCE_REMOVE;
+                });
+        };
+        next();
+    }
+    disable() {
+        GLib.source_remove(this._id);
+        GLib.source_remove(this._firstId);
+        Main.layoutManager.disconnectObject(this);
+    }
 }
 J
 DBUS_SYSTEM_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address | head -1); export DBUS_SYSTEM_BUS_ADDRESS
@@ -175,6 +226,8 @@ dbus-update-activation-environment HOME XDG_RUNTIME_DIR
 gsettings set org.gnome.shell disable-user-extensions false
 gsettings set org.gnome.shell welcome-dialog-last-shown-version '999'
 gsettings set org.gnome.shell enabled-extensions "['probe@test', 'xwlbridge-windows@xwlbridge']"
+# (the pointer's first move is out of the corner: it opened the overview)
+gsettings set org.gnome.desktop.interface enable-hot-corners false
 x_listening >"$OUT/x11.before"
 # a GNOME session's shell: mutter's X11 frames load libadwaita (src/frames/main.c), as on the user's desktop
 XDG_CURRENT_DESKTOP=GNOME gnome-shell --headless --wayland --virtual-monitor 1280x720 >"$OUT/shell.log" 2>&1 & PIDS="$PIDS $!"
@@ -182,6 +235,12 @@ for i in $(seq 100); do [ -S "$XDG_RUNTIME_DIR/wayland-0" ] && break; sleep 0.1;
 export WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
+# the shell's startup is over and its overview closed
+for i in $(seq 300); do
+  python3 -c "import json, sys; f = json.load(open('$OUT/desk.json'))['__focus']; sys.exit(not f['started'] or f['overview'])" \
+    2>/dev/null && break
+  sleep 0.1
+done
 RX=""
 for i in $(seq 100); do
   RX=$(comm -13 "$OUT/x11.before" <(x_listening) | grep -oE '^X[0-9]+$' | head -1 | tr -d X)
@@ -721,6 +780,91 @@ for kind in plain gtk4; do
     kill $LAST 2>/dev/null; LAST=""; sleep 0.6
   done
   check "$kind, opened maximised with no place of its own: restored where R's is" "${PLACE[${kind}b]}" "${PLACE[${kind}r]}"
+done
+fi
+kill $LAST 2>/dev/null; LAST=""
+# j. double clicks on the window's own title bar. GTK asks for the state at the second press, so the button is down when
+# the desktop configures the new size, and it is let go before the desktop has seen a frame of that size, or after it. The
+# last 16 are let go in between for sure: the client says that it heard its state and then draws nothing for 80 ms (the
+# bridge holds the window's commits for 100 ms at most). After a wrong one the window is started again: its size from
+# before would be the wrong one.
+if part j; then
+AREA="0,32 1280x688"
+in_x() { # $1 b|r, $2 the X window: its rectangle there less its own shadow, as the desktop's frame
+  if [ "$1" = b ]; then X :20 "" frame "$2"; else X "$RX" "$RXAUTH" frame "$2"; fi 2>/dev/null
+}
+DBLS=0
+dbl_window() { # $1 b|r, [heard=FILE|again|asks=MS]: a new window ($DBL, $DBLX in X), where it opens ($DBLAT) and all of it ($GOT)
+  kill $LAST 2>/dev/null; LAST=""; sleep 0.4; DBLS=$((DBLS + 1)); DBL=dbl$1$DBLS
+  gtk4 "$1" $DBL idle ${2:+"$2"}
+  for i in $(seq 100); do [ "$(desksize $DBL)" != 0x0 ] && grep -q '^xid ' "$OUT/$DBL.out" && break; sleep 0.1; done
+  sleep 1.2; cmd "activate $DBL"; sleep 0.6
+  DBLX=$(sed -n 's/^xid //p' "$OUT/$DBL.out"); DBLAT=$(desk $DBL); GOT="$DBLAT; X $(in_x "$1" "$DBLX")"; DBLAT=${DBLAT%% mh=*}
+}
+dbl_click() { # $1 b|r, $2 when it is let go (ms, or heard), $3 what is right: what the window is then, at most 2 s later ($GOT)
+  # (one that changes nothing at all was none to the app, now and then on R too: again, twice at most)
+  local i was=$GOT try
+  for try in 1 2 3; do
+    rm -f "$OUT/heard" "$OUT/dblclick.done"; cmd "dblclick $DBL $2"
+    for i in $(seq 100); do [ -e "$OUT/dblclick.done" ] && break; sleep 0.02; done
+    sleep 0.7
+    for i in $(seq 13); do GOT="$(desk $DBL); X $(in_x "$1" "$DBLX")"; [ "$GOT" = "$3" ] && break; sleep 0.1; done
+    [ "$GOT" = "$was" ] || return
+    MISSED=$((MISSED + 1))
+  done
+}
+double_clicks() { # $1 b|r, $2 how often for each of $3 (ms, or heard): maximise and restore in turn
+  local hold n want slow="" up
+  [ "$3" = heard ] && slow="heard=$OUT/heard"
+  dbl_window "$1" $slow
+  for hold in $3; do
+    up=1
+    for n in $(seq "$2"); do
+      if [ $up = 1 ]; then want="$AREA mh=True mv=True; X $AREA"; else want="$DBLAT mh=False mv=False; X $DBLAT"; fi
+      dbl_click "$1" "$hold" "$want"
+      if [ "$GOT" = "$want" ]; then BACK="${BACK}ok "; up=$((1 - up))
+      else BACK="$BACK[$hold, $([ $up = 1 ] && echo maximised || echo restored): $GOT] "; dbl_window "$1" $slow; up=1; fi
+    done
+    [ $up = 1 ] || dbl_window "$1" $slow
+  done
+}
+for s in b r; do
+  BACK="" MISSED=0; n=${CLICKS:-8}; [ $s = r ] && n=2
+  double_clicks $s "$n" "${HOLD_MS-5 30 60 120}"; double_clicks $s $((2 * n)) heard
+  if [ $s = b ]; then
+    check "GTK 4, double clicks on its own title bar: the work area, and back at its size and place, each time" \
+      "$BACK" "$(for i in $BACK; do case $i in ok|'['*) printf 'ok ' ;; esac; done)"
+  else echo "     R, the same: $BACK"; fi
+  # and one that gives itself another size (540x330) after its restore, with the button still down: that size, in the
+  # place it was restored to (R moves the window by the shadows' difference, part h)
+  dbl_window $s again; want=${DBLAT% *}
+  dbl_click $s 30 "$AREA mh=True mv=True; X $AREA"; dbl_click $s 400 "$want 540x330 mh=False mv=False; X $want 540x330"
+  if [ $s = b ]; then
+    check "GTK 4, another size of its own after a restore by a double click, the button still down: it stays in its place" \
+      "$GOT" "$want 540x330 mh=False mv=False; X $want 540x330"
+  else echo "     R, the same: $GOT (restored to $want)"; fi
+  # and one that asks for its size again, 10 or 40 ms after it heard of its restore, at the place it had then. GTK does it
+  # itself now and then, and on the bridge that is the place from before the restore: the window went back there, its
+  # shadow further in (on R it is the restored place, and the window moves by the shadow alone). Restored by a double
+  # click, and by the desktop
+  BACK=""
+  for ms in 10 40; do
+    dbl_window $s asks=$ms
+    for how in 80 200 desktop; do
+      if [ $how = desktop ]; then
+        cmd "maximize $DBL"; sleep 1; cmd "unmaximize $DBL"; sleep 1.2; GOT="$(desk $DBL); X $(in_x $s "$DBLX")"
+      else
+        dbl_click $s 30 "$AREA mh=True mv=True; X $AREA"; dbl_click $s $how "$DBLAT mh=False mv=False; X $DBLAT"
+      fi
+      if [ "$GOT" = "$DBLAT mh=False mv=False; X $DBLAT" ]; then BACK="${BACK}ok "
+      else BACK="$BACK[$ms ms, $how: $GOT] "; dbl_window $s asks=$ms; fi
+    done
+  done
+  if [ $s = b ]; then
+    check "GTK 4, its size asked for again at its old place after a restore: back at its size and place each time" \
+      "$BACK" "ok ok ok ok ok ok "
+  else echo "     R, the same: $BACK"; fi
+  echo "     $s: double clicks that the app did not take as one, made again: $MISSED"
 done
 fi
 kill $LAST 2>/dev/null; LAST=""

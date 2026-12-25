@@ -369,6 +369,11 @@ struct Win {
     x_echo: Option<(u64, Rect)>,
     /// A button is held on the window: X is authoritative for it.
     held: bool,
+    /// The client moved its window itself since a button went down on it
+    /// last (its own drag loop), or since the desktop changed the window's
+    /// state. A place it only asks for again, the one it had then, is no
+    /// move of its (GTK 4 gives it with its size when it is restored).
+    dragged: bool,
     /// An override-redirect toplevel: mutter never constrains it to the work
     /// area, so its X -> desktop moves carry no clamp.
     free: bool,
@@ -380,6 +385,14 @@ struct Win {
     /// A maximise/restore state change: the X rectangle the compositor just
     /// configured, and until when the desktop may still report the old one.
     settle: Option<(Rect, Instant)>,
+    /// The desktop restored the window, or tiled it: the place X had then,
+    /// and until when its client may still take that for the window's place
+    /// (the new one comes with a later report, `settle`).
+    left: Option<((i32, i32), Instant)>,
+    /// The client changed its shadow, and the bridge moved X around the
+    /// window: the places it may ask for again with its size, in the flush
+    /// of that shadow, and until when (`Geometry::shadow_moved`).
+    again: Option<([(i32, i32); 2], Instant)>,
     /// A user-initiated desktop change that came while a MoveResize was in
     /// flight.
     overridden: Option<Rect>,
@@ -397,7 +410,8 @@ struct Win {
 ///    (older order stamps, X events generated before our ConfigureWindow)
 ///    too;
 /// 2. while a button is held on a window, X is authoritative for it (the
-///    client's own drag loop); otherwise the desktop is;
+///    client's own drag loop), but not for the place of a new state that the
+///    desktop gives it meanwhile; otherwise the desktop is;
 /// 3. a user-initiated desktop change cancels a pending X -> desktop move,
 ///    and the client's own moves while the user has the window are put back
 ///    (position only, at most `PUT_BACKS` per desktop report);
@@ -423,6 +437,14 @@ fn fresh(w: &Win, stamp: Option<u32>) -> bool {
         (Some(s), Some(cur)) => serial_newer(s, cur),
         _ => true,
     }
+}
+
+/// Whether the desktop has restored `w` and not said yet where to, and its
+/// client has not moved it since: a size the client gives it says nothing
+/// about its place, and goes with its next frame. A request with X's place
+/// took the window back to the place it had before.
+fn place_awaited(w: &Win, now: Instant) -> bool {
+    !w.dragged && w.settle.is_some() && w.left.is_some_and(|(_, until)| now < until)
 }
 
 /// `desk`'s position with `x`'s size.
@@ -487,6 +509,8 @@ impl Geometry {
             w.desk = None;
             w.serial = None;
             w.settle = None;
+            w.left = None;
+            w.again = None;
             w.overridden = None;
         }
     }
@@ -557,9 +581,34 @@ impl Geometry {
     /// The client resized its X window, and the bridge has moved it since
     /// (`x_sent`), so the ConfigureNotify that says so is stale: the desktop
     /// is told of the rectangle X has now, as of any resize of a client's.
-    pub fn resized_by_client(&mut self, xid: Xid) {
-        if let Some(w) = self.wins.get_mut(&xid) {
+    pub fn resized_by_client(&mut self, xid: Xid, now: Instant) {
+        if let Some(w) = self.wins.get_mut(&xid)
+            && !place_awaited(w, now)
+        {
             w.pending = Some(w.x);
+        }
+    }
+
+    /// Whether `at` is the place X had when the desktop restored the window a
+    /// moment ago, and not one its client has moved it to. GTK 4 asks for its
+    /// size again when it is restored, with its shadow and at the place it
+    /// knows, which can be that one: it moves nothing.
+    pub fn left_place(&self, xid: Xid, at: (i32, i32), now: Instant) -> bool {
+        self.wins.get(&xid).is_some_and(|w| {
+            !w.dragged
+                && w.left
+                    .is_some_and(|(left, until)| at == left && now < until)
+        })
+    }
+
+    /// The client changed its shadow, and the bridge moves X around the
+    /// window, away from `from`. GTK 4 can ask for the same size itself in
+    /// the flush of that shadow, at the place it knows: `from`, or the one X
+    /// had before a restore. That is no move of the window.
+    pub fn shadow_moved(&mut self, xid: Xid, from: (i32, i32), now: Instant) {
+        if let Some(w) = self.wins.get_mut(&xid) {
+            let left = w.left.filter(|(_, until)| now < *until);
+            w.again = Some(([from, left.map_or(from, |(at, _)| at)], now + SETTLE));
         }
     }
 
@@ -567,10 +616,15 @@ impl Geometry {
     /// just configured the X window to `expected`, and for [`SETTLE`] a
     /// desktop report at the position it already had is the surface of the
     /// state it is leaving, not a move. A report at another position (the
-    /// restored place) ends it.
-    pub fn settle(&mut self, xid: Xid, expected: Rect, now: Instant) {
+    /// restored place) ends it. `restored`: the window can be moved in its
+    /// new state (it is not maximised or fullscreen).
+    pub fn settle(&mut self, xid: Xid, expected: Rect, restored: bool, now: Instant) {
         if let Some(w) = self.wins.get_mut(&xid) {
             w.settle = Some((expected, now + SETTLE));
+            w.left = restored.then_some(((expected.x, expected.y), now + SETTLE));
+            // (what the client did with its window before counts no more, but
+            // for a drag of its that is on, and a move that is on its way)
+            w.dragged &= w.held || w.pending.is_some() || w.in_flight.is_some();
         }
     }
 
@@ -616,6 +670,20 @@ impl Geometry {
         if rect == w.x {
             return None; // no geometry change (a restack, a border width)
         }
+        let at = (rect.x, rect.y);
+        let moved = at != (w.x.x, w.x.y);
+        if !w.dragged
+            && (rect.w, rect.h) == (w.x.w, w.x.h)
+            && w.again
+                .is_some_and(|(places, until)| now < until && places.contains(&at))
+            && w.put_backs < PUT_BACKS
+        {
+            // the size X has, asked for again with the shadow that it is for,
+            // at an old place (`shadow_moved`): X keeps its place
+            w.put_backs += 1;
+            return Some(std::mem::replace(&mut w.x, rect));
+        }
+        w.dragged |= moved && w.settle.is_none_or(|(had, _)| at != (had.x, had.y));
         w.x = rect;
         if w.in_flight.is_none() && w.desk.map(|d| space.to_x(d)) == Some(rect) {
             w.pending = None; // the desktop is there already
@@ -646,6 +714,11 @@ impl Geometry {
             // during the grab, its end (a report) settles it
             return None;
         }
+        let old_place = !moved || w.left.is_some_and(|(left, _)| at == left);
+        if old_place && place_awaited(w, now) {
+            w.pending = None; // (one from before the restore has it too)
+            return None;
+        }
         w.pending = Some(rect);
         None
     }
@@ -656,6 +729,9 @@ impl Geometry {
         let space = self.space;
         let w = self.wins.get_mut(&xid)?;
         let was = std::mem::replace(&mut w.held, held);
+        if held && !was {
+            w.dragged = false;
+        }
         if held || !was || w.pending.is_some() || w.in_flight.is_some() {
             return None;
         }
@@ -663,8 +739,14 @@ impl Geometry {
             return None; // never moved by the desktop
         }
         // released with X's last move landed: the desktop is authoritative
-        // again, and a change it made meanwhile stands
-        w.desk.map(|d| follow(space, d, w.x)).filter(|d| *d != w.x)
+        // again, and a place it gave the window meanwhile stands. Only the
+        // place: the size in `desk` is the one X had at the last report
+        // (`desktop_position`), and the compositor may have configured
+        // another one since (a window maximised or restored by the press of
+        // a double click went back to its old size here)
+        w.desk
+            .map(|d| at_desk(space.to_x(d), w.x))
+            .filter(|d| *d != w.x)
     }
 
     /// The window's frame callback: the coalesced X -> desktop move to send
@@ -798,8 +880,14 @@ impl Geometry {
         if w.free {
             return None; // its position is the client's X position, not the desktop's
         }
-        if w.held {
-            return None; // X is authoritative while a button is held
+        // X is authoritative while a button is held, for the client's own
+        // drag loop. The new place of a window whose state the desktop
+        // changed meanwhile (GTK maximises and restores at the press of a
+        // double click) is the desktop's: left for the release, a resize of
+        // the client's own took the old place back to the desktop.
+        let placed = prev.is_some_and(|p| (p.x, p.y) != (rect.x, rect.y));
+        if w.held && (w.dragged || !placed || w.settle.is_none()) {
+            return None;
         }
         if w.grab {
             w.user_at = Some(now);
@@ -3661,6 +3749,432 @@ mod tests {
         );
     }
 
+    // ---- the desktop changes the window's state while a button is held ----
+
+    /// Several turns of reverse.rs around one `Geometry`, for the orders of
+    /// events the traces of a double click on GTK's own title bar have (GTK
+    /// maximises and restores at the press).
+    struct Turns {
+        g: Geometry,
+        seq: u64,
+        serial: u32,
+        t: Instant,
+    }
+
+    impl Turns {
+        fn new(rect: Rect) -> Turns {
+            Turns {
+                g: synced(rect),
+                seq: 0,
+                serial: 10,
+                t: t0(),
+            }
+        }
+
+        fn x(&self) -> Rect {
+            self.g.x_rect(XID).unwrap()
+        }
+
+        /// The bridge configures X (`apply_x`, `configure_size`, `csd_reframe`)
+        /// and hears its own ConfigureNotify.
+        fn sent(&mut self, r: Rect) {
+            self.seq += 1;
+            self.g.x_sent(XID, r, self.seq);
+            assert_eq!(self.g.x_configured(XID, r, self.seq, self.t), None);
+        }
+
+        /// The compositor's configure of another state: a size, at X's place.
+        /// (Only the work area's is a maximise here.)
+        fn configure(&mut self, w: i32, h: i32) {
+            let r = Rect { w, h, ..self.x() };
+            self.sent(r);
+            self.g.settle(XID, r, w < 1000, self.t);
+        }
+
+        /// The client's shadow changed: X and what the desktop has are
+        /// `around` the same frame.
+        fn shadow(&mut self, around: impl Fn(Rect) -> Rect) {
+            let desk = around(self.g.desk(XID).unwrap());
+            self.g.reframe_desk(XID, desk);
+            let from = self.x();
+            self.sent(around(from));
+            self.g.shadow_moved(XID, (from.x, from.y), self.t);
+        }
+
+        /// The client configures its own window: whether X is put back.
+        fn asks(&mut self, r: Rect) -> bool {
+            self.seq += 1;
+            let to = self.g.x_configured(XID, r, self.seq, self.t);
+            to.into_iter().for_each(|r| self.sent(r));
+            to.is_some()
+        }
+
+        fn client(&mut self, r: Rect) {
+            assert!(!self.asks(r));
+            assert_eq!(self.x(), r);
+        }
+
+        /// The place and size that go to the desktop now, if any.
+        fn told(&mut self) -> Option<Rect> {
+            let told = self.g.frame(XID).map(|m| m.rect)?;
+            assert_eq!(self.g.reply(XID, told), None);
+            Some(told)
+        }
+
+        /// The desktop's report, in content coordinates, with the size of the
+        /// last frame the compositor saw; X follows. Whether it had to.
+        fn report(&mut self, desk: Rect, flags: u32) -> bool {
+            self.serial += 1;
+            let rect = desktop_position(desk, self.x(), self.g.space());
+            let to = self.g.changed(XID, rect, flags, self.serial, self.t);
+            to.into_iter().for_each(|r| self.sent(r));
+            to.is_some()
+        }
+
+        /// The button goes down (or up); X follows what comes of it. Whether
+        /// it had to.
+        fn held(&mut self, held: bool) -> bool {
+            let to = self.g.button(XID, held);
+            to.into_iter().for_each(|r| self.sent(r));
+            to.is_some()
+        }
+    }
+
+    /// gtk4-demo of 800x600 at 273,116, its shadow 14, 14, 12, 17 (l, r, t, b);
+    /// the work area is 1213x768 at 67,32.
+    const NORMAL: Rect = Rect::new(259, 104, 828, 629);
+    const AREA: Rect = Rect::new(67, 32, 1213, 768);
+    fn bare(r: Rect) -> Rect {
+        Rect::new(r.x + 14, r.y + 12, r.w - 28, r.h - 29)
+    }
+    fn shadowed(r: Rect) -> Rect {
+        Rect::new(r.x - 14, r.y - 12, r.w + 28, r.h + 29)
+    }
+
+    /// The trace of gtk4-demo at 12:22:52: the release comes after the
+    /// configure and before the desktop has seen a frame of the new size.
+    #[test]
+    fn a_window_maximised_by_a_press_keeps_its_size_at_the_release() {
+        let mut d = Turns::new(NORMAL);
+        assert!(!d.held(true)); // .470
+        assert!(!d.report(NORMAL, 0)); // .497, the frame of the press
+        d.configure(1241, 797); // .497
+        d.shadow(bare); // .511
+        assert_eq!(d.x(), Rect::new(273, 116, 1213, 768));
+        assert!(!d.held(false), "the desktop's last report is older"); // .529
+        assert_eq!(d.x(), Rect::new(273, 116, 1213, 768));
+        // .548: the new place, with the size of the frame it had seen: X
+        // moves and keeps its size
+        assert!(d.report(Rect::new(67, 32, 800, 600), st::MAXIMIZED));
+        assert_eq!(d.x(), AREA);
+        assert!(!d.report(AREA, st::MAXIMIZED), "and stays");
+        assert_eq!(d.g.frame(XID), None, "nothing goes to the desktop");
+    }
+
+    /// The trace at 14:22:44, the same at a restore.
+    #[test]
+    fn a_window_restored_by_a_press_keeps_its_size_at_the_release() {
+        let mut d = Turns::new(AREA);
+        assert!(!d.held(true)); // .282
+        assert!(!d.report(AREA, st::MAXIMIZED)); // .328
+        d.configure(800, 600); // .328
+        assert!(!d.held(false), "the desktop's last report is older"); // .352
+        assert_eq!(d.x(), Rect::new(67, 32, 800, 600));
+        assert!(d.report(Rect::new(273, 116, 800, 600), 0)); // .393
+        d.shadow(shadowed); // .453
+        assert_eq!(d.x(), NORMAL);
+        assert_eq!(d.g.frame(XID), None, "nothing goes to the desktop");
+    }
+
+    /// The trace of gtk3-demo at 11:12:44: the reports come before the
+    /// release. The place is the desktop's at once, not at the release.
+    #[test]
+    fn a_place_a_new_state_brings_is_taken_with_the_button_down() {
+        let mut d = Turns::new(NORMAL);
+        d.held(true);
+        d.configure(1241, 797);
+        d.t = ms(d.t, 2 * SETTLE.as_millis() as u64); // (however slow the app is)
+        assert!(!d.report(NORMAL, st::MAXIMIZED), "the frame before");
+        assert!(d.report(shadowed(AREA), st::MAXIMIZED));
+        assert_eq!(d.x(), shadowed(AREA));
+        d.shadow(bare);
+        assert_eq!(d.x(), AREA);
+        assert!(!d.held(false), "nothing is left for the release");
+        // a client that gave itself another size before has moved nothing
+        let mut d = Turns::new(NORMAL);
+        d.held(true);
+        d.client(Rect { w: 900, ..NORMAL });
+        d.g.frame(XID);
+        d.g.reply(XID, d.x());
+        d.configure(1241, 797);
+        assert!(d.report(shadowed(AREA), st::MAXIMIZED));
+        assert_eq!(d.x(), shadowed(AREA));
+    }
+
+    /// A video player made fullscreen by a double click, in the bridge's own
+    /// frame (a title bar of 37), which goes with it: the same content is at
+    /// another place then, and its size stays the screen's.
+    #[test]
+    fn a_window_made_fullscreen_by_a_press_has_the_screens_size() {
+        let mut d = Turns::new(Rect::new(100, 137, 400, 300));
+        d.held(true);
+        d.configure(1280, 720);
+        d.g.reframe_desk(XID, Rect::new(100, 100, 400, 337));
+        d.held(false);
+        assert_eq!((d.x().w, d.x().h), (1280, 720));
+        assert!(d.report(Rect::new(0, 0, 400, 337), st::FULLSCREEN));
+        assert_eq!(d.x(), Rect::new(0, 0, 1280, 720));
+    }
+
+    /// GTK 4 asks for its size again when it is restored, with its shadow and
+    /// at the place it had: left with the old place until the release, that
+    /// went to the desktop as a move back to it (a window restored at 67,32,
+    /// or at 81,44, its shadow further in).
+    #[test]
+    fn a_restored_client_that_asks_for_its_size_again_moves_nothing() {
+        // the desktop's place comes before the client's request
+        let mut d = Turns::new(AREA);
+        d.held(true);
+        d.configure(800, 600);
+        assert!(d.report(Rect::new(273, 116, 800, 600), 0));
+        d.shadow(shadowed);
+        d.client(Rect { h: 640, ..NORMAL });
+        let asked = d.g.frame(XID).map(|m| m.rect);
+        assert_eq!(asked, Some(Rect { h: 640, ..NORMAL }), "in its new place");
+        // the client's request comes first: at the place X had when the
+        // state changed, though X is a shadow further out by now
+        let mut d = Turns::new(AREA);
+        d.held(true);
+        d.configure(800, 600);
+        d.shadow(shadowed);
+        d.client(Rect::new(67, 32, 828, 640));
+        assert_eq!(d.told(), None);
+        assert!(d.report(Rect { h: 640, ..NORMAL }, 0));
+        assert_eq!(d.x(), Rect { h: 640, ..NORMAL });
+        assert_eq!(d.g.frame(XID), None, "the old place goes nowhere");
+        assert!(!d.held(false));
+    }
+
+    /// A client gives its window a size after a restore and before the
+    /// desktop has said where it restored it to: the size goes there with the
+    /// client's next frame, X's old place does not.
+    #[test]
+    fn a_size_given_before_the_restored_place_is_known_takes_no_place_along() {
+        for by_shadow in [false, true] {
+            let mut d = Turns::new(AREA);
+            d.configure(800, 600);
+            let own = Rect::new(67, 32, 640, 480);
+            d.client(own);
+            if by_shadow {
+                // (`csd_reframe` has moved X for the shadow it came with)
+                d.g.resized_by_client(XID, d.t);
+            }
+            assert_eq!(d.told(), None);
+            assert!(d.report(Rect::new(273, 116, 640, 480), 0));
+            assert_eq!(d.x(), Rect::new(273, 116, 640, 480));
+            // from then on it goes, in the right place
+            d.client(Rect::new(273, 116, 700, 500));
+            assert_eq!(d.told(), Some(Rect::new(273, 116, 700, 500)));
+        }
+        // one that moved its window too says where it is to be
+        let mut d = Turns::new(AREA);
+        d.configure(800, 600);
+        d.client(Rect::new(300, 40, 640, 480));
+        d.client(Rect::new(300, 40, 700, 500));
+        assert_eq!(d.told(), Some(Rect::new(300, 40, 700, 500)));
+        // also when it did so right before the configure, which the bridge
+        // then leaves to the client's own move (`configure_size`)
+        for sent in [false, true] {
+            let mut d = Turns::new(AREA);
+            d.client(Rect::new(300, 40, 1213, 768));
+            if sent {
+                assert!(d.g.frame(XID).is_some());
+            }
+            d.g.settle(XID, d.x(), true, d.t);
+            d.client(Rect::new(300, 40, 800, 600));
+            if sent {
+                assert_eq!(d.g.reply(XID, Rect::new(300, 40, 1213, 768)), None);
+            }
+            assert_eq!(d.told(), Some(Rect::new(300, 40, 800, 600)));
+        }
+        // but not a size it gave its window before, in the old place
+        let mut d = Turns::new(AREA);
+        d.client(Rect::new(67, 32, 1000, 700));
+        d.g.settle(XID, d.x(), true, d.t);
+        d.client(Rect::new(67, 32, 800, 600));
+        assert_eq!(d.told(), None);
+        // a window that stays where it is has no report: only for a moment
+        let mut d = Turns::new(AREA);
+        d.configure(800, 600);
+        d.t = ms(d.t, SETTLE.as_millis() as u64);
+        d.client(Rect::new(67, 32, 640, 480));
+        assert_eq!(d.told(), Some(Rect::new(67, 32, 640, 480)));
+        // and the desktop answers a maximised one with the size it has there
+        let mut d = Turns::new(NORMAL);
+        d.configure(1241, 797);
+        d.client(Rect { w: 900, ..NORMAL });
+        assert_eq!(d.told(), Some(Rect { w: 900, ..NORMAL }));
+    }
+
+    /// GTK 4 asks for its size again when it is restored, in one flush with
+    /// its shadow, at the place it knows. The bridge may have moved X around
+    /// the frame for that shadow by then, and the desktop may have said where
+    /// the window is: that request moved it back (to 81,44 on a desktop whose
+    /// work area begins at 67,32).
+    #[test]
+    fn a_place_asked_for_again_with_a_new_shadow_moves_nothing() {
+        let old = Rect::new(67, 32, 828, 629);
+        // before the desktop's report, and after it
+        for reported in [false, true] {
+            let mut d = Turns::new(AREA);
+            d.configure(800, 600);
+            if reported {
+                assert!(d.report(Rect::new(273, 116, 800, 600), 0));
+            }
+            d.shadow(shadowed);
+            let x = d.x();
+            assert!(d.g.left_place(XID, (67, 32), d.t));
+            assert!(d.asks(old));
+            assert_eq!(d.x(), x, "X stays");
+            assert_eq!(d.told(), None);
+            if !reported {
+                assert!(d.report(NORMAL, 0));
+            }
+            assert_eq!(d.x(), NORMAL);
+            // it is asked for at the place before the shadow, too
+            assert!(d.asks(Rect::new(x.x + 14, x.y + 12, 828, 629)));
+            assert_eq!(d.x(), NORMAL);
+            // a client that insists has it: no fight
+            let puts = (0..9).take_while(|_| d.asks(old)).count();
+            assert!(puts <= usize::from(PUT_BACKS), "{puts}");
+            assert_eq!(d.told(), Some(old));
+        }
+        // (nor does it when the client placed its window itself, before)
+        let mut d = Turns::new(AREA);
+        d.client(Rect::new(300, 40, 1213, 768));
+        assert_eq!(d.told(), Some(Rect::new(300, 40, 1213, 768)));
+        d.configure(800, 600);
+        d.shadow(shadowed);
+        assert!(d.asks(Rect::new(300, 40, 828, 629)));
+        assert_eq!(d.told(), None);
+        // another place is the client's own, and so is the old one: later, of
+        // a window that has no new shadow, and in a drag of the client's
+        let mut d = Turns::new(AREA);
+        d.configure(800, 600);
+        d.shadow(shadowed);
+        d.client(Rect::new(300, 40, 828, 629));
+        assert_eq!(d.told(), Some(Rect::new(300, 40, 828, 629)));
+        assert!(!d.g.left_place(XID, (67, 32), d.t));
+        d.client(old);
+        assert_eq!(d.told(), Some(old));
+        let mut d = Turns::new(AREA);
+        d.configure(800, 600);
+        d.shadow(shadowed);
+        d.report(NORMAL, 0);
+        d.t = ms(d.t, SETTLE.as_millis() as u64);
+        assert!(!d.g.left_place(XID, (67, 32), d.t));
+        d.client(old);
+        assert_eq!(d.told(), Some(old));
+        let mut d = Turns::new(AREA);
+        d.configure(800, 600);
+        d.report(Rect::new(273, 116, 800, 600), 0);
+        d.client(Rect::new(67, 32, 800, 600));
+        assert_eq!(d.told(), Some(Rect::new(67, 32, 800, 600)));
+    }
+
+    /// A client that restores its window and drags it on with a loop of its
+    /// own keeps it: the restored place comes back from the desktop later.
+    #[test]
+    fn a_client_that_drags_its_window_out_of_a_maximise_keeps_it() {
+        let mut d = Turns::new(AREA);
+        d.held(true);
+        d.configure(400, 300);
+        d.client(Rect::new(300, 40, 400, 300));
+        assert!(!d.report(Rect::new(500, 200, 400, 300), 0));
+        assert_eq!(d.x(), Rect::new(300, 40, 400, 300));
+        let sent = d.g.frame(XID).map(|m| (m.rect, m.flags));
+        assert_eq!(sent, Some((Rect::new(300, 40, 400, 300), mr::USER)));
+        // the same when its first move is there before the configure, on its
+        // way to the desktop or landed there
+        for landed in [false, true] {
+            let mut d = Turns::new(AREA);
+            d.held(true);
+            d.client(Rect::new(300, 40, 1213, 768));
+            if landed {
+                assert!(d.told().is_some());
+            }
+            d.g.settle(XID, d.x(), true, d.t);
+            assert!(!d.report(Rect::new(500, 200, 1213, 768), 0));
+            assert_eq!(d.x(), Rect::new(300, 40, 1213, 768));
+            // the next press is another matter: the client has moved nothing
+            // yet
+            d.told();
+            d.held(false);
+            d.held(true);
+            d.configure(1213, 768);
+            assert!(d.report(AREA, st::MAXIMIZED));
+            assert_eq!(d.x(), AREA);
+        }
+    }
+
+    /// Without a new state X keeps its place while the button is held, and
+    /// takes the desktop's at the release, with the size it has then: its
+    /// client's own resize with the button down is not undone.
+    #[test]
+    fn a_release_takes_the_desktops_place_and_never_its_size() {
+        let mut d = Turns::new(R0);
+        d.held(true);
+        assert!(!d.report(r(500, 500), 0), "X's place, for now");
+        assert_eq!(d.x(), R0);
+        assert!(d.held(false));
+        assert_eq!(d.x(), r(500, 500));
+        // the client resized itself; the desktop's answer is the frame it had
+        let mut d = Turns::new(R0);
+        d.held(true);
+        let grown = Rect::new(100, 100, 600, 500);
+        d.client(grown);
+        let m = d.g.frame(XID).unwrap();
+        assert_eq!(m.rect, grown);
+        d.g.failed(XID, true);
+        assert!(!d.held(false));
+        assert_eq!(d.x(), grown);
+        // at S = 2 an odd size stays, too
+        let mut d = Turns::new(R0);
+        d.g.set_scale(2);
+        let odd = Rect::new(100, 100, 299, 201);
+        d.sent(odd);
+        d.g.resync(XID, Rect::new(50, 50, 150, 101), 0, 11);
+        d.serial = 11;
+        d.held(true);
+        assert!(!d.report(Rect::new(70, 80, 150, 101), 0));
+        assert!(d.held(false));
+        assert_eq!(d.x(), Rect::new(140, 160, 299, 201));
+    }
+
+    /// A tile at the end of a drag that the app gave to the desktop: the
+    /// button is let go for X when the desktop takes the pointer, and the
+    /// place is the desktop's all along, the size its configure's.
+    #[test]
+    fn a_window_dropped_on_a_tile_has_the_tiles_size_and_place() {
+        for late in [false, true] {
+            let mut d = Turns::new(R0);
+            d.held(true);
+            // (the desktop's reports may overtake the pointer's leave)
+            if !late {
+                assert!(!d.held(false));
+            }
+            assert_eq!(d.report(r(20, 60), st::USER), !late);
+            if late {
+                assert!(d.held(false));
+            }
+            assert_eq!(d.x(), r(20, 60));
+            d.configure(640, 688);
+            assert!(!d.report(r(20, 60), st::MAX_VERT), "the frame before");
+            assert!(d.report(Rect::new(0, 32, 640, 688), st::MAX_VERT));
+            assert_eq!(d.x(), Rect::new(0, 32, 640, 688));
+        }
+    }
+
     #[test]
     fn a_user_change_cancels_a_pending_x_move() {
         let mut g = synced(R0);
@@ -3911,7 +4425,7 @@ mod tests {
         let sized = Rect::new(67, 32, 366, 266);
         g.x_sent(XID, sized, 20);
         assert_eq!(g.x_configured(XID, sized, 20, t), None);
-        g.settle(XID, sized, t);
+        g.settle(XID, sized, true, t);
         // the header came back: the same maximised surface is now
         // (67,32,1853,1168) -> content (73,78,1841,1116). Its position is
         // the one the desktop already had: the stale state surface, no move.
@@ -3938,7 +4452,7 @@ mod tests {
         let t = t0();
         let expected = Rect::new(0, 0, 400, 300);
         let mut g = synced(expected);
-        g.settle(XID, expected, t);
+        g.settle(XID, expected, true, t);
         // the same position, another size: a stale state surface while
         // settling, a real desktop resize once the window has passed
         let other = Rect::new(0, 0, 500, 400);

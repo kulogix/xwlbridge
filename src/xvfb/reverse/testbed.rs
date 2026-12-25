@@ -6475,6 +6475,76 @@ pub(super) mod tests {
         }
     }
 
+    /// `winsync::Geometry::left_place`: a client that is restored and asks for its size again, in one flush with its
+    /// shadow and at the place it had while it was maximised (GTK 4 does now and then), moves nothing: it is where the
+    /// desktop restored it to, and the desktop hears of no other place. Whether the desktop has said where that is
+    /// before the client asks or after it, and whether the bridge reads the shadow alone first.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_restored_client_that_asks_at_its_old_place_stays_where_the_desktop_has_it() {
+        use crate::xvfb::winsync::{Rect, st};
+        const SHADOW: [u32; 4] = [26, 26, 23, 29];
+        for (reported, alone, paced) in (0..8).map(|i| (i & 1 != 0, i & 2 != 0, i & 4 != 0)) {
+            let what = format!("reported: {reported}, the shadow alone: {alone}, paced: {paced}");
+            let mut bed = bed!(false, []);
+            let (w, counter) = idle_csd(&mut bed, true, paced);
+            let mut value = 2;
+            // the client draws, and its frame ends
+            let mut drawn = |bed: &mut Bed| {
+                painted(bed, w);
+                if let Some(c) = counter {
+                    set_counter(bed, c, value + 1);
+                    set_counter(bed, c, value + 2);
+                    value += 2;
+                }
+                bed.settle();
+            };
+            let (toplevel, xdg) = toplevel_ids(&bed, w);
+            bed.mutter
+                .toplevel_configure(toplevel, xdg, 1280, 688, MAXIMISED);
+            bed.settle();
+            set_extents(&bed, w, [0; 4]);
+            bed.settle();
+            drawn(&mut bed);
+            let area = Rect::new(0, 32, 1280, 688);
+            bed.state.desktop_geometry(w, area, st::MAXIMIZED, 2);
+            bed.settle();
+            assert_eq!((x_at(&bed, w), x_size(&bed, w)), ((0, 32), (1280, 688)));
+            frames_asked(&mut bed, w);
+            bed.mutter.toplevel_configure(toplevel, xdg, 400, 346, &[]);
+            bed.settle();
+            assert_eq!((x_at(&bed, w), x_size(&bed, w)), ((0, 32), (400, 346)));
+            let frame = Rect::new(100, 60, 400, 346);
+            if reported {
+                bed.state.desktop_geometry(w, frame, 0, 3);
+                bed.settle();
+            }
+            set_extents(&bed, w, SHADOW);
+            if alone {
+                bed.settle();
+                drawn(&mut bed);
+            }
+            let asks = ConfigureWindowAux::new().x(0).y(32).width(452).height(398);
+            bed.client.configure_window(w, &asks).unwrap();
+            bed.settle();
+            drawn(&mut bed);
+            let mut asked = frames_asked(&mut bed, w);
+            if !reported {
+                assert_eq!(asked, [], "{what}: nothing before the desktop's place");
+                bed.state.desktop_geometry(w, frame, 0, 3);
+                bed.settle();
+                asked = frames_asked(&mut bed, w);
+            }
+            assert!(asked.iter().all(|r| *r == frame), "{what}: {asked:?}");
+            assert_eq!(
+                (x_at(&bed, w), x_size(&bed, w)),
+                ((74, 37), (452, 398)),
+                "{what}"
+            );
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
     /// `csd::State::shadow_changed`: other things that come with a shadow that waits. Of two shadows the last one is
     /// worked, in one resize; the one the window has, written back, resizes nothing. A window withdrawn with it keeps
     /// the size X has, as mutter drops the resize it queued (`meta_window_unmanage`, core/window.c:1646), and is shown

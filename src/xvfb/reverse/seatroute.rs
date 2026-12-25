@@ -3239,10 +3239,31 @@ mod bed_tests {
         );
     }
 
+    /// The compositor resizes `w` (200x200 at 400,50) while a button is held
+    /// on it, and the desktop then reports another place: X keeps its own
+    /// until the release. The bridge has not read of X's new size yet, so
+    /// what the release brings is a move with a size (`apply_x`'s resize),
+    /// without a server grab or a round trip.
+    #[cfg(feature = "gnome")]
+    fn placed_while_held(bed: &mut Bed, w: Window) {
+        use crate::xvfb::winsync::Rect;
+        use x11rb::protocol::xproto::ConfigureWindowAux;
+        let size = ConfigureWindowAux::new().width(240).height(220);
+        let cookie = bed.state.x.configure_window(w, &size).unwrap();
+        let seq = cookie.sequence_number();
+        cookie.check().unwrap();
+        let geo = &mut bed.state.sync.as_mut().unwrap().geo;
+        geo.x_sent(w, Rect::new(400, 50, 240, 220), seq);
+        let place = Rect::new(420, 60, 240, 220);
+        let held = geo.changed(w, place, 0, 1, Instant::now());
+        assert_eq!(held, None, "held: X is authoritative");
+        assert_eq!(bed.state.windows[&w].x_size(), (200, 200), "not read yet");
+    }
+
     /// The verifier's M4: the last button's release brings the window
-    /// sync's configure of the held window (the desktop resized it while
+    /// sync's configure of the held window (the desktop placed it while
     /// the button was held), sent without a server grab or round trip
-    /// (`apply_x`'s resize); the release through the seat must still come
+    /// (`placed_while_held`); the release through the seat must still come
     /// after it, as XTest's release did on the same connection. Xwayland is
     /// stopped meanwhile, so that it would work the seat's release first if
     /// the bridge had not waited: the client gets its ConfigureNotify before
@@ -3270,20 +3291,13 @@ mod bed_tests {
         enter(&mut bed, c, (20.0, 20.0));
         button(&mut bed, 110, 0x110, true);
         bed.settle();
-        // the desktop's report while the button is held: X keeps the
-        // client's geometry until the release
-        let held = bed.state.sync.as_mut().unwrap().geo.changed(
-            c,
-            crate::xvfb::winsync::Rect::new(400, 50, 240, 220),
-            0,
-            1,
-            Instant::now(),
-        );
-        assert_eq!(held, None, "held: X is authoritative");
+        placed_while_held(&mut bed, c);
         // (the press read: `sync_held`'s barrier before the configure then
         // waits for nothing while Xwayland is stopped)
         bed.state.seat_barrier();
-        let _ = events_until(&core, |_| true);
+        let _ = events_until(&core, |e| {
+            e.iter().any(|e| matches!(e, Event::ConfigureNotify(_)))
+        });
         let resume = stop_xwayland(&bed, 200);
         button(&mut bed, 111, 0x110, false);
         resume.join().unwrap();
@@ -3337,16 +3351,11 @@ mod bed_tests {
         enter(&mut bed, c, (20.0, 20.0));
         button(&mut bed, 120, 0x110, true);
         bed.settle();
-        let held = bed.state.sync.as_mut().unwrap().geo.changed(
-            c,
-            crate::xvfb::winsync::Rect::new(400, 50, 240, 220),
-            0,
-            1,
-            Instant::now(),
-        );
-        assert_eq!(held, None, "held: X is authoritative");
+        placed_while_held(&mut bed, c);
         bed.state.seat_barrier();
-        let _ = events_until(&core, |_| true);
+        let _ = events_until(&core, |e| {
+            e.iter().any(|e| matches!(e, Event::ConfigureNotify(_)))
+        });
         stall(&bed, 100);
         let surface = bed.state.windows[&c].surface.clone();
         pointer(
