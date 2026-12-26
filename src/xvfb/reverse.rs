@@ -4548,6 +4548,9 @@ struct State {
     drag_icon: Option<dragicon::DragIcon>,
     /// The icon surface of the bridge's last `start_drag`.
     desk_icon: Option<dragicon::DeskIcon>,
+    /// An enter came with `start_drag` on its way and raised nothing: made up
+    /// at the answer, if no drag runs.
+    raise_due: bool,
     /// Conversions of `XdndSelection` streaming out of a Wayland offer.
     xsel: super::xsel::Engine,
     /// The SelectionRequests waiting for their `Cmd::Receive`, by request key.
@@ -5169,6 +5172,7 @@ fn new_state(
         dnd_surface: None,
         drag_icon: None,
         desk_icon: None,
+        raise_due: false,
         xsel,
         dnd_requests: HashMap::new(),
         dnd_transfers: HashMap::new(),
@@ -8058,6 +8062,10 @@ impl State {
                 return;
             }
         }
+        // (a drag's icon on its way to the desktop's drag needs no window)
+        if self.drag_icon_waits(w) {
+            return;
+        }
         // the parent changed, or the compositor has no reposition: hide and
         // show it again where it now fits
         self.rehome.begin();
@@ -8303,6 +8311,9 @@ impl State {
             }
         }
         let Some((parent, origin, rel)) = parent else {
+            if self.drag_icon_outside(w, &kind, at) {
+                return Ok(());
+            }
             if toplevel_ok {
                 return self.show_or_toplevel(w, qh, &kind);
             }
@@ -9379,6 +9390,7 @@ impl State {
             }
             Event::DamageNotify(e) => {
                 let rects = super::take_damage(&self.x, e.damage);
+                self.drag_icon_drawn(e.drawable);
                 if self
                     .canvas
                     .as_ref()
@@ -17498,10 +17510,15 @@ impl Dispatch<wl_callback::WlCallback, DndStarted> for State {
         _: &QueueHandle<Self>,
     ) {
         if let wl_callback::Event::Done { .. } = event {
-            let (refused, cmds) = state.dnd.start_read(mark.0);
+            let (_, cmds) = state.dnd.start_read(mark.0);
             state.dnd_apply(cmds);
-            // the enter that came meanwhile raised nothing over P
-            if refused && let Some(w) = state.pointer_on.filter(|w| *w != state.root) {
+            // the enter that came meanwhile raised nothing over P, and no
+            // drag runs: it was refused, or the button was let go before
+            if !state.dnd.start_asked()
+                && std::mem::take(&mut state.raise_due)
+                && !state.dnd.drag_runs()
+                && let Some(w) = state.pointer_on.filter(|w| *w != state.root)
+            {
                 state.raise_for_pointer(w);
             }
         }
@@ -18291,6 +18308,7 @@ impl State {
                     if let Some(object) = self.dnd_sources.remove(&source) {
                         object.destroy();
                     }
+                    self.desk_icon_source_gone();
                 }
                 Cmd::MapProxy => {
                     let _ = self.x.configure_window(
@@ -18919,6 +18937,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
                     "-showwindows: dispatch {} wl_data_source cancelled",
                     state.dispatch_tag()
                 );
+                state.desk_icon_ended();
                 let cmds = state.dnd.source_cancelled(id, monotonic_millis());
                 state.dnd_apply(cmds);
             }
@@ -18927,6 +18946,7 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for State {
                     "-showwindows: dispatch {} wl_data_source dnd_drop_performed",
                     state.dispatch_tag()
                 );
+                state.desk_icon_ended();
                 let cmds = state.dnd.source_drop_performed(id, monotonic_millis());
                 state.dnd_apply(cmds);
             }

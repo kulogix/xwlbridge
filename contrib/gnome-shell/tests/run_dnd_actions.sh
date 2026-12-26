@@ -15,7 +15,9 @@
 #
 # The rows x4-... drag out of a GTK 4 X app's window, whose icon is right under the pointer: a selected word and a row
 # that is its own icon, into the same window, into another X app's and into a native one, three times each and each time
-# faster.  Every drag must arrive, with the icon at the pointer over the target.
+# faster.  Every drag must arrive, with the icon at the pointer over the target and in every frame painted on the way.
+# x4-word-wl-escape: Escape over the native window: the drag is cancelled and its icon goes, nothing is dropped or stays
+# down.  (GTK 4 itself hears no Escape on GNOME's own Xwayland and drops: B is held against what is wanted.)
 #
 # OUT=dir keeps the logs (each side's peer logs, the bridge log's slice of each B run).  ONLY=a,b runs the
 # named rows.  REPEAT=n then runs x-x-escape n more times on B and counts, from the bridge's -verbose log,
@@ -51,6 +53,7 @@ cat >"$EX/probe@test/metadata.json" <<'J'
 {"uuid": "probe@test", "name": "probe", "description": "dnd placement", "shell-version": ["49", "50"]}
 J
 cat >"$EX/probe@test/extension.js" <<J
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const row = w => { const r = w.get_frame_rect();
@@ -59,18 +62,12 @@ export default class Probe extends Extension {
     enable() {
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
             const wins = global.get_window_actors().map(a => a.meta_window);
-            // a drag's icon: a small window without a title of the peers', or the compositor's own actor for it
-            const icons = global.get_window_actors().filter(a => a.mapped && !(a.meta_window.get_title() ?? '').startsWith('dnd-'))
-                .map(a => { const r = a.meta_window.get_buffer_rect(); return [r.x, r.y, r.width, r.height]; });
-            for (const a of global.compositor.get_feedback_group().get_children()) {
-                const c = a.mapped && a.get_first_child();
-                if (c) icons.push([...c.get_transformed_position(), c.width, c.height].map(Math.round));
-            }
+            const icons = this._icons();
             const [px, py] = global.get_pointer();
-            const at = icons.some(([x, y, w, h]) => w > 8 && w < 500 && h < 200 &&
+            const at = icons.some(([x, y, w, h]) =>
                 px >= x - 3 && px <= x + w + 3 && py >= y - 3 && py <= y + h + 3);
             GLib.file_set_contents('$OUT/desk.jsonl', wins.map(row).join('\n') +
-                '\n' + JSON.stringify({pointer: [Math.round(px), Math.round(py)], icon: at}) + '\n');
+                '\n' + JSON.stringify({pointer: [Math.round(px), Math.round(py)], icon: at, icons: icons.length, missing: this._missing}) + '\n');
             try {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
                 if (ok) {
@@ -82,8 +79,25 @@ export default class Probe extends Extension {
             } catch (e) {}
             return GLib.SOURCE_CONTINUE;
         });
+        // the painted frames without the icon between two with it, one button press
+        this._missing = 0; let gap = -1;
+        this._paint = global.stage.connect('after-paint', () => {
+            if (!(global.get_pointer()[2] & Clutter.ModifierType.BUTTON1_MASK)) gap = -1;
+            else if (this._icons().length) { this._missing += Math.max(gap, 0); gap = 0; }
+            else if (gap >= 0) gap++;
+        });
     }
-    disable() { GLib.source_remove(this._id); }
+    // a drag's icon: a small window without a title of the peers', or the compositor's own actor for it
+    _icons() {
+        const icons = global.get_window_actors().filter(a => a.mapped && !(a.meta_window.get_title() ?? '').startsWith('dnd-'))
+            .map(a => { const r = a.meta_window.get_buffer_rect(); return [r.x, r.y, r.width, r.height]; });
+        for (const a of global.compositor.get_feedback_group().get_children()) {
+            const c = a.mapped && a.get_first_child();
+            if (c) icons.push([...c.get_transformed_position(), c.width, c.height].map(Math.round));
+        }
+        return icons.filter(([, , w, h]) => w > 8 && w < 500 && h < 200);
+    }
+    disable() { GLib.source_remove(this._id); global.stage.disconnect(this._paint); }
 }
 J
 DBUS_SYSTEM_BUS_ADDRESS=$(dbus-daemon --session --fork --print-address | head -1); export DBUS_SYSTEM_BUS_ADDRESS
@@ -376,11 +390,12 @@ run_case() { # name srole trole keys [prefer] [source args]
   row "$name" "$r" "$b"
 }
 
-# x4_side NAME SIDE PART TARGET: three drags of PART (word, row) out of a GTK 4 X window into TARGET: self (the same
-# window), x (another X app's), wl (a native one); the facts: how many arrived, and how many had the icon at the pointer
-# over the target
+# x4_side NAME SIDE PART TARGET [KEY]: three drags of PART (word, row) out of a GTK 4 X window into TARGET: self (the same
+# window), x (another X app's), wl (a native one); the facts: how many arrived, how many had the icon at the pointer
+# over the target, and how many painted frames on the way had no icon.  With KEY that key is pressed over the target,
+# and the facts say how many icons went before the button was let go
 x4_side() {
-  local name=$1 side=$2 part=$3 target=$4 disp auth="" p1 p2="" dst=dnd-x4 to=entry n o arrived='' icons='' yes log
+  local name=$1 side=$2 part=$3 target=$4 key=${5:-} went='' lost disp auth="" p1 p2="" dst=dnd-x4 to=entry n o arrived='' icons='' yes log
   if [ "$side" = B ]; then disp=:20; else
     [ -n "$RX" ] || { echo "no-R"; return; }
     disp=$RX; auth=$RXAUTH
@@ -397,8 +412,7 @@ x4_side() {
   if ! wait_ready "$dir/source" || ! wait_ready "$log"; then
     kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null; echo "no-peer ($(tail -c 300 "$dir/source.log" | tr '\n' ' '))"; return
   fi
-  cmd "move	dnd-x4	100	120"
-  [ -z "$p2" ] || cmd "move	dnd-to	700	160"
+  place dnd-x4 100 120; [ -z "$p2" ] || place dnd-to 700 160
   local start=0; [ "$side" = B ] && start=$(stat -c %s "$OUT/bridge.log")
   local sx sy tx ty i step dx dy
   read -r sx sy <<<"$(spot "$dir/source" dnd-x4 "$part")"
@@ -406,6 +420,7 @@ x4_side() {
   echo "$sx $sy | $tx $ty" >"$dir/rects"
   # the first 12 pixels towards the target, past GTK's drag threshold
   dx=$(( tx - sx > 12 ? 12 : tx - sx < -12 ? -12 : tx - sx )) dy=$(( ty - sy > 12 ? 12 : ty - sy < -12 ? -12 : ty - sy ))
+  lost=$(missing)
   for step in 25 12 6; do
     [ -z "$p2" ] || { n=$(count "$log" reset); kill -USR1 $p2; more "$log" reset "$n"; }
     n=$(count "$dir/source" reset); kill -USR1 $p1; more "$dir/source" reset "$n"
@@ -425,15 +440,21 @@ x4_side() {
     # and the app has moved its icon there
     if more "$log" over "$o"; then o=$(count "$log" over); input "$name.$side.$step.on" move $((tx + 1)) "$ty"; more "$log" over "$o"; fi
     yes=0; icon_at $((tx + 1)) "$ty" && yes=1; icons+=$yes
+    [ -z "$key" ] || { input "$name.$side.$step.key" key "$key"; yes=0; no_icon && yes=1; went+=$yes; }
     input "$name.$side.$step" release
-    yes=0; more "$log" got "$n" && yes=1; arrived+=$yes
+    yes=0; more "$log" got "$n" ${key:+20} && yes=1; arrived+=$yes
   done
+  sleep 0.2; lost=$(( $(missing) - lost ))
   kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
   [ "$side" = B ] && tail -c +$((start + 1)) "$OUT/bridge.log" >"$dir/bridge.slice"
-  echo "begin=yes arrived=$arrived icon-at-the-pointer=$icons down=$(left_down "$disp" "$auth" "$side") ## places=$(tr ' ' , <"$dir/rects")"
+  echo "begin=yes arrived=$arrived icon-at-the-pointer=$icons ${key:+gone-at-$key=$went }frames-without-it=$lost down=$(left_down "$disp" "$auth" "$side") ## places=$(tr ' ' , <"$dir/rects")"
 }
+# place TITLE X Y: moves a window there and sees it there (a move right after the map can be lost, and take a while)
+place() { local i; for i in $(seq 8); do cmd "move	$1	$2	$3"; [[ "$(rect "$1")" = "$2 $3 "* ]] && return 0; done; return 1; }
 # icon_at X Y: until the desktop's pointer is at X Y with a drag's icon beside it, 2 s at most
 icon_at() { local i; for i in $(seq 40); do grep -q "\"pointer\":\[$1,$2\],\"icon\":true" "$OUT/desk.jsonl" && return 0; sleep 0.05; done; return 1; }
+no_icon() { local i; for i in $(seq 20); do grep -q '"icons":0,' "$OUT/desk.jsonl" && return 0; sleep 0.05; done; return 1; }
+missing() { local n; n=$(grep -o '"missing":[0-9]*' "$OUT/desk.jsonl"); echo "${n#*:}"; }
 # spot LOG TITLE PART: where a part of a g4-window peer is on the desktop
 spot() {
   python3 - "$1" "$(rect "$2")" "$3" <<'P'
@@ -460,6 +481,11 @@ x4_case x4-row-self row self
 x4_case x4-word-x word x
 x4_case x4-word-wl word wl
 x4_case x4-row-wl row wl
+if [ -z "${ONLY:-}" ] || echo ",$ONLY," | grep -q ",x4-word-wl-escape,"; then
+  r=$(x4_side x4-word-wl-escape R word wl Escape)
+  row x4-word-wl-escape "begin=yes arrived=000 icon-at-the-pointer=111 gone-at-Escape=111 frames-without-it=0 down=none ## wanted; GNOME's own Xwayland: $r" \
+    "$(x4_side x4-word-wl-escape B word wl Escape)"
+fi
 for k in plain shift-before shift-before-letgo shift-mid shift-letgo ctrl-mid alt-mid escape ctrl-before-shift-tap; do
   run_case "x-x-$k" x-source x-target "$k"
 done

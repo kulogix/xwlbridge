@@ -84,9 +84,17 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     .data::<Target>()
                     .copied()
                     .or_else(|| surface.data::<Window>().map(|w| Target::Content(*w)));
+                let same = at.is_some_and(|(w, _)| state.same_surface(w, target));
                 if at.is_none_or(|(w, _)| {
-                    !state.only_surface_changed(w, target) && !state.drag_stays_in(w)
+                    !state.only_surface_changed(w, target) && (same || !state.drag_stays_in(w))
                 }) {
+                    if same && state.leave_due && state.dnd.in_window() {
+                        // a grab of the shell's came and went, and had the
+                        // button's release: the X source's drag is over, not
+                        // on its way out of its window
+                        let (_, cmds) = state.dnd.button_released();
+                        state.dnd_apply(cmds);
+                    }
                     state.leave_now();
                 }
                 let Some((w, (sx, sy))) = at else {
@@ -409,7 +417,8 @@ impl State {
         // (`start_drag` on its way: P stays above every window, for the X
         // source to go on with it until the compositor has said where the
         // drag is)
-        if w != self.root && !self.dnd.start_asked() {
+        self.raise_due = self.dnd.start_asked();
+        if w != self.root && !self.raise_due {
             // the reverse pointer must hit this window, not one stacked
             // above it on the X screen
             self.raise_for_pointer(w);
@@ -451,12 +460,18 @@ impl State {
         self.pointer_on == Some(w) && self.pointer_target != target && !self.grab_asked
     }
 
+    /// Whether surface `target` of `w` is the one the pointer is on.
+    fn same_surface(&self, w: Window, target: Option<Target>) -> bool {
+        self.pointer_on == Some(w) && self.pointer_target == target
+    }
+
     /// Whether an X app's drag that is still in the window it started in stays
     /// inside X as the pointer goes to `w`: that window, or one on the same
     /// toplevel (a popup of it, a menu the drag opened). Mutter gives a held
     /// button's pointer to the surfaces of its toplevel, each with a leave and
     /// an enter; on GNOME's own Xwayland nothing leaves the window then, and
-    /// the X source finds the popup by the X pointer.
+    /// the X source finds the popup by the X pointer. (It never does so from a
+    /// surface to itself: `only_surface_changed`.)
     fn drag_stays_in(&self, w: Window) -> bool {
         !self.buttons_down.is_empty()
             && !self.grab_asked

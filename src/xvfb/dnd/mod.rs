@@ -534,6 +534,11 @@ impl Dnd {
         self.outbound.in_window()
     }
 
+    /// See [`outbound::Outbound::leaves`].
+    pub fn leaves(&self) -> bool {
+        self.outbound.leaves()
+    }
+
     /// See [`outbound::Outbound::drag_runs`].
     pub fn drag_runs(&self) -> bool {
         self.outbound.drag_runs()

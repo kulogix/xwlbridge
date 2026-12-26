@@ -554,6 +554,17 @@ impl Outbound {
         matches!(self.phase, Phase::Armed { .. } | Phase::Declined { .. })
     }
 
+    /// The X source's drag is on its way out of X, or out: the probe is out,
+    /// or the compositor was asked for the drag and did not refuse it (one it
+    /// took has told the source so by the time it has read `start_drag`).
+    pub fn leaves(&self) -> bool {
+        match &self.phase {
+            Phase::Probing { .. } => true,
+            Phase::Drag(d) => Self::open(d) && (d.asked || d.confirmed),
+            _ => false,
+        }
+    }
+
     /// The compositor runs the bridge's drag: it has said so, and the button
     /// is held.
     pub fn drag_runs(&self) -> bool {

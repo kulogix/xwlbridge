@@ -19,9 +19,12 @@
 //! Outside the X windows the bridge does not hear where the pointer is, and
 //! an icon the app moves by the X pointer would stand still at the edge of
 //! its window. So **the desktop's drag has the icon** once it runs: the
-//! surface `start_drag` names gets the icon's picture, at the place from the
-//! pointer the app gave it, and the compositor moves it. The app's own window
-//! is not shown any more then.
+//! surface `start_drag` names gets the icon's picture (again when the app
+//! draws in it), at the place from the pointer the app gave it, and the
+//! compositor moves it. The app's own window is not shown any more then.
+//! Until then it stays where it last was on its app's window. Made again as a
+//! window of its own it was missing for the frame or two that takes; on
+//! GNOME's own Xwayland a drag has its icon in every frame.
 //!
 //! An icon says nothing that tells it from a menu: GTK 4's has no window type,
 //! is `XdndAware` as every window of GTK's, asks for the keyboard and has no
@@ -36,11 +39,12 @@ use wayland_client::protocol::{wl_buffer, wl_shm, wl_shm_pool, wl_surface};
 use wayland_client::{Proxy as _, QueueHandle};
 use x11rb::connection::Connection as _;
 use x11rb::protocol::composite;
+use x11rb::protocol::damage::Damage;
 use x11rb::protocol::xproto::{ConnectionExt as _, ImageFormat, Window};
 
 use super::{AnyError, State, cursorimg, memfd};
 use crate::xvfb::dnd::Millis;
-use crate::xvfb::shape;
+use crate::xvfb::{shape, wmstate};
 
 /// How long an icon stays one once the button is let go. The app takes it
 /// down then, or lets it fly back to where the drag began (half a second in
@@ -48,7 +52,8 @@ use crate::xvfb::shape;
 /// meanwhile. A window that stays is an ordinary one again.
 pub(super) const AFTER: Millis = 1000;
 
-/// How long until an icon that had nothing drawn yet is looked at again.
+/// How long until an icon that had nothing drawn yet, or is drawn again, is
+/// looked at again.
 const LOOK: Millis = 16;
 
 /// The largest icon whose picture the desktop's drag gets, in pixels.
@@ -64,10 +69,20 @@ pub(super) struct DragIcon {
     /// moves its icon by a motion, then says where the drag is), or where the
     /// app put it for the X pointer that rests on P.
     from_pointer: Option<(i32, i32)>,
+    /// It is on none of its app's windows any more, and the drag is on its
+    /// way out of X: it is shown where it last was (not at all, if it came
+    /// up there) until the desktop's drag has it.
+    out: bool,
     /// The desktop's drag has its picture, and its window is not shown.
     handed: bool,
-    /// Its picture is looked for again then.
+    /// Its picture is looked for again then: nothing was drawn yet, or the
+    /// app has drawn since.
     look: Option<Millis>,
+    /// When its picture was last read.
+    read: Millis,
+    /// Says that the app draws in it once `handed` (its window's own went
+    /// with the window).
+    damage: Option<Damage>,
     /// The drag is over: an ordinary window again then.
     until: Option<Millis>,
 }
@@ -81,9 +96,20 @@ pub(super) struct DeskIcon {
     size: (i32, i32),
     /// Where it is from the pointer, logical.
     at: (i32, i32),
+    /// What it shows.
+    picture: Option<cursorimg::XCursor>,
+    /// The compositor ended the drag, by a drop or by itself: the surface is
+    /// left as it is, for the icon to fly back.
+    ended: bool,
 }
 
 impl DeskIcon {
+    /// What it shows (for the tests).
+    #[cfg(test)]
+    pub(super) fn picture(&self) -> Option<&cursorimg::XCursor> {
+        self.picture.as_ref()
+    }
+
     fn destroy(self) {
         self.surface.destroy();
         if let Some((pool, buffer)) = self.buffer {
@@ -186,11 +212,57 @@ impl State {
             window: w,
             at,
             from_pointer: None,
+            out: false,
             handed: false,
             look: None,
+            read: 0,
+            damage: None,
             until: None,
         });
         true
+    }
+
+    /// Icon `w`, a popup, touches its parent no more: whether it stays where
+    /// it is, for the desktop's drag that is on its way to take it.
+    pub(super) fn drag_icon_waits(&mut self, w: Window) -> bool {
+        let leaves = self.dnd.leaves();
+        let Some(icon) = self
+            .drag_icon
+            .as_mut()
+            .filter(|i| leaves && i.window == w && !i.handed)
+        else {
+            return false;
+        };
+        icon.out = true;
+        true
+    }
+
+    /// Override-redirect window `w` of type `kind`, at `at` on the X screen,
+    /// touches no window it could be shown on: whether it is the icon of a
+    /// drag on its way out of X, which takes it from there.
+    pub(super) fn drag_icon_outside(&mut self, w: Window, kind: &str, at: (i32, i32)) -> bool {
+        self.dnd.leaves() && self.takes_drag_icon(w, kind, at) && self.drag_icon_waits(w)
+    }
+
+    /// The app has drawn in `w`, which is not shown: if that is the icon the
+    /// desktop's drag has, its picture is read again.
+    pub(super) fn drag_icon_drawn(&mut self, w: Window) {
+        if let Some(icon) = self
+            .drag_icon
+            .as_mut()
+            .filter(|i| i.window == w && i.handed)
+        {
+            icon.look = Some(icon.read + LOOK);
+        }
+    }
+
+    /// `w`, no drag's icon now, is shown where it is.
+    fn drag_icon_home(&mut self, w: Window, qh: &QueueHandle<State>) {
+        if self.windows.contains_key(&w) {
+            self.popup_moved(w, qh);
+        } else {
+            self.consider(w, qh);
+        }
     }
 
     /// The app moved its icon to `at` on the X screen (in the X server's
@@ -222,14 +294,41 @@ impl State {
         if !self.drag_icon(w) {
             return;
         }
-        self.drag_icon = None;
-        if let Some(desk) = self.desk_icon.as_mut()
+        self.forget_drag_icon();
+        // (nothing is committed once the drag is over: the picture stays for
+        // the icon to fly back)
+        if let Some(desk) = self.desk_icon.as_mut().filter(|d| !d.ended)
             && let Some((pool, buffer)) = desk.buffer.take()
         {
+            desk.picture = None;
             desk.surface.attach(None, 0, 0);
             desk.surface.commit();
             buffer.destroy();
             pool.destroy();
+        }
+    }
+
+    /// No icon, and no Damage of it.
+    fn forget_drag_icon(&mut self) {
+        if let Some(damage) = self.drag_icon.take().and_then(|i| i.damage) {
+            crate::xvfb::destroy_damage(&self.x, damage);
+        }
+    }
+
+    /// The compositor ended the bridge's drag (a drop, or `cancelled`).
+    pub(super) fn desk_icon_ended(&mut self) {
+        if let Some(desk) = self.desk_icon.as_mut() {
+            desk.ended = true;
+        }
+    }
+
+    /// The bridge destroyed the source of its drag. If the drag still ran,
+    /// mutter let go of the icon's surface with it
+    /// (`data_device_end_drag_grab`), and any commit on it would be an error
+    /// in the shell's log (`dnd_subsurface_sync_actor_state`): it goes too.
+    pub(super) fn desk_icon_source_gone(&mut self) {
+        if let Some(desk) = self.desk_icon.take_if(|d| !d.ended) {
+            desk.destroy();
         }
     }
 
@@ -246,6 +345,8 @@ impl State {
             buffer: None,
             size: (0, 0),
             at: (0, 0),
+            picture: None,
+            ended: false,
         });
         if let Some(old) = old {
             old.destroy();
@@ -258,17 +359,26 @@ impl State {
     pub(super) fn drag_icon_tick(&mut self, now: Millis, qh: &QueueHandle<State>) {
         self.icon_to_desktop(now, qh);
         let over = self.dnd.dragging().is_none();
+        let leaves = self.dnd.leaves();
         match self.drag_icon.as_mut() {
             Some(icon) if over && icon.until.is_none() => icon.until = Some(now + AFTER),
             Some(icon) if icon.until.is_some_and(|t| now >= t) => {
-                let (w, handed) = (icon.window, icon.handed);
-                self.drag_icon = None;
-                if handed {
-                    self.dismissed.retain(|d| *d != w);
-                    self.consider(w, qh);
+                let icon = *icon;
+                self.forget_drag_icon();
+                if icon.handed {
+                    self.dismissed.retain(|d| *d != icon.window);
                 } else {
-                    self.refresh_input_region(w, qh);
+                    self.refresh_input_region(icon.window, qh);
                 }
+                if icon.handed || icon.out {
+                    self.drag_icon_home(icon.window, qh);
+                }
+            }
+            // the drag does not leave X after all
+            Some(icon) if icon.out && !icon.handed && !leaves && !over => {
+                icon.out = false;
+                let w = icon.window;
+                self.drag_icon_home(w, qh);
             }
             _ => {}
         }
@@ -300,8 +410,18 @@ impl State {
         let s = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let at = (from.0.div_euclid(s), from.1.div_euclid(s));
         if icon.handed {
-            if at != desk.at {
-                self.commit_desk_icon(None, at);
+            let mut image = None;
+            if icon.look.is_some_and(|t| now >= t) {
+                // (one that cannot be read keeps the picture it has)
+                image = self.icon_image(icon.window).ok().flatten();
+                image = image.filter(|i| desk.picture.as_ref() != Some(i));
+                if let Some(icon) = self.drag_icon.as_mut() {
+                    (icon.look, icon.read) = (None, now);
+                }
+            }
+            let moved = self.desk_icon.as_ref().is_some_and(|d| d.at != at);
+            if moved || image.is_some() {
+                self.commit_desk_icon(image.as_ref(), at);
             }
             return;
         }
@@ -327,6 +447,7 @@ impl State {
         if let Some(icon) = self.drag_icon.as_mut() {
             icon.handed = taken;
             icon.look = (!taken).then_some(now + LOOK);
+            icon.read = now;
         }
         if !taken {
             return;
@@ -340,6 +461,10 @@ impl State {
         self.hide(w, qh);
         self.dismissed.push(w);
         self.unshown_follow(w);
+        // (the app may draw in it again: a count, a picture for the target)
+        if let Some(icon) = self.drag_icon.as_mut() {
+            icon.damage = super::watch_damage(&self.x, w).ok();
+        }
     }
 
     /// The picture of X window `w`; `None` if nothing is drawn in it.
@@ -356,7 +481,7 @@ impl State {
             .get_image(ImageFormat::Z_PIXMAP, pixmap, 0, 0, width, height, !0)?;
         self.x.free_pixmap(pixmap)?.ignore_error();
         let image = image.reply()?;
-        let opacity = self.windows.get(&w).map_or(255, |s| s.opacity);
+        let opacity = wmstate::opacity_u8(self.window_opacity(w));
         let shape = self.window_shape(w, (width, height), g.border_width);
         let size = (width, height);
         let pixels = picture(&image.data, size, image.depth, opacity, shape.as_ref());
@@ -403,6 +528,7 @@ impl State {
             }
             old = desk.buffer.replace((pool, buffer));
             desk.size = (w, h);
+            desk.picture = Some(image.clone());
         }
         let Some((_, buffer)) = desk.buffer.as_ref() else {
             return false;

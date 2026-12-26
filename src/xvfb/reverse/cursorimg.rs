@@ -76,6 +76,7 @@ pub(super) fn layout(width: u16, height: u16, xhot: u16, yhot: u16, scale: u32) 
 }
 
 /// An X cursor image (XFixes GetCursorImage), in X pixels.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct XCursor {
     pub width: u16,
     pub height: u16,

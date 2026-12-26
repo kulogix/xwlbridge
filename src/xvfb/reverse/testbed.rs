@@ -367,6 +367,13 @@ pub(super) struct Books {
     pub live_sources: HashSet<u32>,
     /// The source of the one `start_drag` that runs, if any.
     started_source: Option<u32>,
+    /// The source of a drag the compositor itself ended (a drop, `cancelled`):
+    /// mutter freezes its icon then.
+    ended_source: Option<u32>,
+    /// The icon surfaces of drags whose source the bridge destroyed while
+    /// they ran: mutter took their actor out of the drag's, and a commit on
+    /// one is an error in the shell's log (`dnd_subsurface_sync_actor_state`).
+    orphan_icons: HashSet<u32>,
     /// The next id the fake gives an object it makes.
     next_server_id: u32,
     /// Announce `wl_data_device_manager` before `wl_seat` (otherwise after).
@@ -1175,6 +1182,7 @@ impl Books {
                     }
                     // (its constraints go with it, their objects stay)
                     self.constrained.retain(|_, surface| *surface != id);
+                    self.orphan_icons.remove(&id);
                     self.destroyed(id, &mut out);
                 }
                 // wl_surface.attach(buffer, x, y)
@@ -1215,6 +1223,11 @@ impl Books {
                 }
                 // wl_surface.commit: a toplevel's first commit is answered
                 (_, Some(Kind::Surface), 6) => {
+                    if self.orphan_icons.contains(&id) {
+                        self.errors.push(format!(
+                            "wl_surface@{id}: a commit on the icon of a drag that is gone"
+                        ));
+                    }
                     let attached = self.pending_attach.contains_key(&id);
                     let acked = self.pending_ack.remove(&id);
                     let (fed, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_feedback)
@@ -1446,6 +1459,10 @@ impl Books {
                     self.source_destroys.push(id);
                     if self.started_source == Some(id) {
                         self.started_source = None;
+                        if self.ended_source != Some(id) {
+                            self.orphan_icons
+                                .extend(self.start_drags.last().and_then(|d| d.2));
+                        }
                     }
                     self.destroyed(id, &mut out);
                 }
@@ -1927,12 +1944,14 @@ impl FakeMutter {
 
     /// `wl_data_source.cancelled`.
     pub(super) fn source_cancelled(&self, source: u32) {
+        self.books().ended_source = Some(source);
         self.send_event(source, 2, &[]);
     }
 
     /// `wl_data_source.dnd_drop_performed`.
     #[allow(dead_code)]
     pub(super) fn source_drop_performed(&self, source: u32) {
+        self.books().ended_source = Some(source);
         self.send_event(source, 3, &[]);
     }
 
@@ -27617,37 +27636,257 @@ pub(super) mod tests {
         assert_ne!(x_buttons(&bed) & 0x100, 0);
     }
 
-    /// Without the window extension an icon that has left its app's windows is
-    /// not shown. The desktop's drag gets it all the same, however fast the
-    /// pointer left.
+    /// The icon of an X drag leaves its app's window before the desktop's drag
+    /// runs, however fast the pointer goes: it stays shown where it last was
+    /// until that drag has its picture, and goes in the same breath. (Shown
+    /// again as a window of its own it was missing for a frame or two.) One
+    /// that comes up outside is not shown before. It is no window of its own
+    /// with the window extension either.
+    #[cfg(feature = "gnome")]
     #[test]
-    fn the_desktops_drag_has_an_icon_that_left_its_window_before() {
+    fn the_icon_of_an_x_drag_is_shown_until_the_desktops_drag_has_it() {
+        for (extension, inside) in [(false, true), (true, true), (false, false), (true, false)] {
+            let what = format!("extension {extension}, up inside the window {inside}");
+            let mut bed = bed!(true, []);
+            if extension {
+                set_sync_scale(&mut bed, 1);
+                sync_features(&mut bed, &["move-resize", "initial-position"]);
+            }
+            let w = aware_window(&bed, (20, 20, 300, 200), 5);
+            bed.settle();
+            bed.painted(w);
+            arm_x_source(&mut bed, w, 77);
+            let up = |bed: &mut Bed, x, y| {
+                let icon = bed.window((x, y, 45, 17), true, &[]);
+                redirect(bed, icon);
+                bed.settle();
+                icon
+            };
+            let shown = inside.then(|| {
+                let icon = up(&mut bed, 120, 120);
+                bed.painted(icon);
+                icon
+            });
+            let surface_of = |bed: &Bed, w: Window| bed.state.windows[&w].surface.id();
+            let popup = shown.map(|icon| surface_of(&bed, icon).protocol_id());
+            bed.state.dnd_origin_left();
+            bed.settle();
+            let icon = shown.unwrap_or_else(|| up(&mut bed, 400, 300));
+            bed.client
+                .configure_window(icon, &ConfigureWindowAux::new().x(500).y(400))
+                .unwrap();
+            bed.settle();
+            let parent = inside.then(|| bed.parent_of(icon));
+            assert_eq!(parent, inside.then_some(Some(w)), "{what}: where it was");
+            assert_eq!(bed.state.windows.contains_key(&icon), inside, "{what}");
+            let p = bed.state.dnd_proxy;
+            xdnd_enter(&bed, p, w, 5, &[b"text/uri-list"]);
+            xdnd_position(&bed, p, w); // at 20,20
+            bed.client.sync().unwrap();
+            bed.state.x.sync().unwrap();
+            bed.x_events_only();
+            assert!(bed.state.dnd.start_asked());
+            assert_eq!(bed.state.windows.contains_key(&icon), inside, "{what}");
+            // (mutter tells the source before it answers the sync)
+            let source = bed.state.dnd_sources.values().next().unwrap().id();
+            bed.mutter.source_target(source.protocol_id(), None);
+            bed.settle();
+            let surface = bed.mutter.books().start_drags[0].2;
+            let surface = surface.expect("a surface for the icon");
+            assert_eq!(buffer_commit(&bed, surface).buffer, Some((45, 17)));
+            assert!(!bed.state.windows.contains_key(&icon), "{what}: twice");
+            let books = bed.mutter.books();
+            assert_eq!(books.moved, [(surface, 480, 380)], "{what}");
+            assert_eq!(books.toplevels.len(), 1, "{what}: a window of its own");
+            // the popup's last commit is the one that takes it down
+            let last = |s: u32| books.commits.iter().rposition(|c| c.surface == s);
+            if let Some(popup) = popup {
+                assert!(last(popup) > last(surface), "{what}: gone before");
+            }
+            assert!(books.errors.is_empty(), "{what}: {:?}", books.errors);
+        }
+    }
+
+    /// The icon of a drag that stays in X after all (it has no type a Wayland
+    /// client could take, or mutter refuses the `start_drag`) follows its app
+    /// outside the window, as before.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_icon_of_a_drag_that_stays_in_x_is_shown_outside_its_window() {
+        for types in [&[][..], &[&b"text/uri-list"[..]][..]] {
+            let mut bed = bed!(true, []);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &["move-resize", "initial-position"]);
+            let w = aware_window(&bed, (20, 20, 300, 200), 5);
+            bed.settle();
+            bed.painted(w);
+            arm_x_source(&mut bed, w, 77);
+            let icon = bed.window((120, 120, 45, 17), true, &[]);
+            bed.settle();
+            bed.painted(icon);
+            bed.state.dnd_origin_left();
+            bed.client
+                .configure_window(icon, &ConfigureWindowAux::new().x(500).y(400))
+                .unwrap();
+            bed.settle();
+            assert_eq!(bed.parent_of(icon), Some(w), "the drag is on its way out");
+            xdnd_enter(&bed, bed.state.dnd_proxy, w, 5, types);
+            bed.settle();
+            assert_eq!(bed.mutter.books().start_drags.len(), types.len());
+            assert!(bed.state.dnd.dragging().is_some() && !bed.state.dnd.drag_runs());
+            assert_eq!(bed.parent_of(icon), None, "a window of its own");
+            assert_eq!(committed_input(&bed, icon), Some(Vec::new()));
+            assert!(bed.mutter.books().errors.is_empty());
+        }
+    }
+
+    /// What the app draws in its icon while the desktop's drag has it is
+    /// shown, as on GNOME's own Xwayland: a picture at a time, and none when
+    /// nothing changed.
+    #[test]
+    fn an_icon_drawn_again_is_shown_by_the_desktops_drag() {
+        use crate::xvfb::reverse::monotonic_millis;
+
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        bed.painted(w);
+        bed.mutter.source_target(source, None);
+        bed.settle();
+        let icon = bed.window((500, 400, 45, 17), true, &[]);
+        redirect(&bed, icon);
+        xdnd_position(&bed, bed.state.dnd_proxy, w);
+        bed.settle();
+        let surface = bed.mutter.books().start_drags[0].2.unwrap();
+        let pictures = |bed: &Bed| {
+            let books = bed.mutter.books();
+            let of_it = books.commits.iter().filter(|c| c.surface == surface);
+            of_it.filter(|c| c.attached).count()
+        };
+        let mut now = monotonic_millis();
+        let mut later = |bed: &mut Bed| {
+            bed.settle();
+            let qh = bed.qh.clone();
+            now += 1000;
+            bed.state.drag_icon_tick(now, &qh);
+            bed.settle();
+        };
+        later(&mut bed);
+        let before = pictures(&bed);
+        assert!(before > 0, "handed");
+        assert_eq!(bed.state.drag_icon_deadline(), None);
+        for (colour, more) in [(0x00ff00, 1), (0x00ff00, 0), (0x0000ff, 1)] {
+            let was = pictures(&bed);
+            let gc = bed.client.generate_id().unwrap();
+            let aux = CreateGCAux::new().foreground(colour);
+            bed.client.create_gc(gc, icon, &aux).unwrap();
+            fill_rects(&bed, icon, gc, &[(0, 0, 20, 17)]);
+            later(&mut bed);
+            assert_eq!(pictures(&bed), was + more, "{colour:#x}");
+        }
+        let shown = bed.state.desk_icon.as_ref().unwrap().picture().unwrap();
+        assert_eq!(shown.pixels[0], 0xff00_00ff);
+        assert_eq!(bed.state.drag_icon_deadline(), None);
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// The drag's window goes away in mid-drag (its app is killed, or closes
+    /// it): the bridge destroys the source, and mutter lets go of the icon's
+    /// surface with it. Nothing is committed on that any more, also when the
+    /// app then takes its icon down: mutter said so in the shell's log.
+    #[test]
+    fn the_icon_surface_goes_with_a_drag_the_bridge_ends() {
+        let mut bed = bed!(true, []);
+        let (w, source) = started_x_drag(&mut bed);
+        bed.painted(w);
+        bed.mutter.source_target(source, None);
+        bed.settle();
+        let icon = bed.window((500, 400, 45, 17), true, &[]);
+        redirect(&bed, icon);
+        xdnd_position(&bed, bed.state.dnd_proxy, w);
+        bed.settle();
+        let surface = bed.mutter.books().start_drags[0].2.unwrap();
+        assert_eq!(buffer_commit(&bed, surface).buffer, Some((45, 17)));
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert_eq!(bed.mutter.books().source_destroys, [source]);
+        assert!(bed.state.desk_icon.is_none());
+        bed.client.unmap_window(icon).unwrap();
+        bed.settle();
+        let books = bed.mutter.books();
+        assert!(books.destroys.contains(&surface));
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    /// A leave and an enter on the same surface of the drag's window in one
+    /// turn are no change of surface: mutter makes none, so a grab of the
+    /// shell's came and went between them, and had the button's release. The
+    /// button goes up in X, and the drag with it.
+    #[test]
+    fn an_x_drag_whose_surface_left_and_came_back_is_over() {
+        use wayland_client::protocol::wl_pointer::Event;
+
         let mut bed = bed!(true, []);
         let w = aware_window(&bed, (20, 20, 300, 200), 5);
         bed.settle();
         bed.painted(w);
-        arm_x_source(&mut bed, w, 77);
-        let icon = bed.window((120, 120, 45, 17), true, &[]);
-        redirect(&bed, icon);
+        let surface = bed.state.windows[&w].surface.clone();
+        let enter = |serial| Event::Enter {
+            serial,
+            surface: surface.clone(),
+            surface_x: 100.0,
+            surface_y: 100.0,
+        };
+        feed_pointer(&mut bed, enter(60));
+        arm_x_source_pressed(&mut bed, w, 77);
+        assert!(bed.state.dnd.armed());
+        assert_ne!(x_buttons(&bed) & 0x100, 0, "button 1 is down in X");
+        let left = Event::Leave {
+            serial: 61,
+            surface: surface.clone(),
+        };
+        feed_pointer(&mut bed, left);
+        feed_pointer(&mut bed, enter(62));
         bed.settle();
+        assert_eq!(x_buttons(&bed) & 0x100, 0, "and up");
+        assert!(!bed.state.dnd.armed() && !proxy_mapped(&bed));
+        assert!(bed.mutter.books().start_drags.is_empty());
+        assert_eq!(bed.state.pointer_on, Some(w));
+    }
+
+    /// The pointer enters a window while `start_drag` is on its way, which
+    /// raises nothing in X, and the button is let go before the answer: no
+    /// drag runs, and the raise is made up at the answer.
+    #[test]
+    fn a_raise_that_start_drag_put_off_is_made_up() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        let other = aware_window(&bed, (40, 40, 300, 200), 5);
+        bed.settle();
+        let above = |bed: &Bed| {
+            let tree = bed.client.query_tree(bed.root).unwrap().reply().unwrap();
+            let at = |w| tree.children.iter().position(|c| *c == w).unwrap();
+            at(w) > at(other)
+        };
+        arm_x_source_pressed(&mut bed, w, 77);
         bed.state.dnd_origin_left();
         bed.settle();
-        bed.client
-            .configure_window(icon, &ConfigureWindowAux::new().x(500).y(400))
-            .unwrap();
+        xdnd_enter(&bed, bed.state.dnd_proxy, w, 5, &[b"text/uri-list"]);
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        bed.x_events_only();
+        assert!(bed.state.dnd.start_asked());
+        let target = Some(super::super::Target::Content(w));
+        bed.state.pointer_enter_effects(w, 50.0, 60.0, 61, target);
+        bed.client.sync().unwrap();
+        assert!(!above(&bed), "not over P");
+        let (forward, cmds) = bed.state.dnd.button_released();
+        assert!(forward);
+        bed.state.dnd_apply(cmds);
+        bed.state.button(0x110, false);
         bed.settle();
-        assert!(!bed.state.windows.contains_key(&icon), "on no window");
-        let p = bed.state.dnd_proxy;
-        xdnd_enter(&bed, p, w, 5, &[b"text/uri-list"]);
-        xdnd_position(&bed, p, w); // at 20,20
-        bed.settle();
-        let (source, _, surface, _) = bed.mutter.books().start_drags[0];
-        bed.mutter.source_target(source, None);
-        bed.settle();
-        let surface = surface.expect("a surface for the icon");
-        assert_eq!(buffer_commit(&bed, surface).buffer, Some((45, 17)));
-        assert_eq!(bed.mutter.books().moved, [(surface, 480, 380)]);
-        assert!(bed.mutter.books().errors.is_empty());
+        assert!(above(&bed), "the X pointer hits the window it entered");
+        assert!(!bed.state.raise_due);
     }
 
     /// A pointer enter that was on its way when the bridge asked for the drag
