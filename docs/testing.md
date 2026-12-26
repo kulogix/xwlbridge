@@ -153,6 +153,13 @@ The others:
   X input for SECONDS (default 660, past the stock servers' 600 s) the saver must never turn On and no
   ScreenSaverNotify arrive; a client's `xset s 3 3` must still turn it On (with its ScreenSaverNotify), and
   `xset s default` must restore 0/0 (13 checks). `XSAVER_OUT=DIR` keeps its logs.
+- `run_settings_portal.sh BRIDGE [xvnc|xvfb|xwayland]`: a settings portal that hangs, that the bus cannot start, that
+  refuses, or that ends and comes back (`settings_portal.py`, which says other values than GSettings), and one that
+  hangs with a `gsettings` command that hangs too. The first X window must come as soon as with a portal that answers
+  (at most `SLACK` ms later, default 3000), and its title bar must have the user's settings from its first frame on. An
+  app that reads XSETTINGS and the X resources only at its start, and a GTK 3 app, must have GSettings' theme, font,
+  text scale and cursor size meanwhile, at the desktop's scale (`SCALE`, default 2), and the portal's when it answers.
+  The same values a second time must publish nothing. It needs python3-xlib, python3-dbus and GTK 3 (gi).
 - `run_titles.sh BRIDGE [xvnc|xvfb|xwayland]`: titles of shown windows. X clients set `_NET_WM_NAME`/`WM_NAME` byte
   for byte (a 4096-byte Latin-1 WM_NAME, a `_NET_WM_NAME` over 4096 bytes, titles mutter cuts to 512 characters
   and titles it keeps whole, COMPOUND_TEXT, NULs, invalid UTF-8, a wrong type, an empty one, live changes), on the bridge and on

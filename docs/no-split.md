@@ -238,7 +238,8 @@ the bridge on GNOME:
   age 2 re-composites the previous frame's damaged rectangles into the slot
   being reused first, so a partially updated buffer never shows a stale tile;
 - GNOME's live settings are followed through `org.freedesktop.portal.Settings`
-  (`Read` and `SettingChanged`) with dconf as the fallback: `button-layout`,
+  (`ReadAll` and `SettingChanged`), with GSettings' values while the portal
+  does not answer or where there is none: `button-layout`,
   `action-double/middle/right-click-titlebar`, `font-name`,
   `text-scaling-factor`, `gtk-theme`, `color-scheme` and `accent-color`
   (`titlebar-font` is not used: GNOME's own Xwayland ignores it). Of the click

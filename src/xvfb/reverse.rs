@@ -103,7 +103,6 @@ use limits::Limits;
 
 use super::activation::{self, Do, Facts, Kbd, Request as ActRequest};
 use super::decor;
-#[cfg(feature = "gnome")]
 use super::decor_settings;
 use super::grabpolicy;
 use super::gtkshell::{
@@ -4569,8 +4568,8 @@ struct State {
     event_clock: libc::clockid_t,
     /// The window sync with the desktop (per-window mode only).
     sync: Option<Sync>,
-    /// The bridge's XSETTINGS manager and Xft.dpi (M3); None when another
-    /// manager owns `_XSETTINGS_S0` or it could not be installed.
+    /// The bridge's XSETTINGS manager and Xft.dpi (M3), and the title bars'
+    /// settings; None when it could not be installed.
     settings: Option<settings::Settings>,
     /// This thread announced itself as the engine's window manager (EWMH).
     wm_announced: bool,
@@ -4629,16 +4628,10 @@ struct State {
     /// for its frame decision (`blank_header_height`).
     blank_header: Option<(String, f64, i32)>,
     /// GNOME's accent colour name (doctor/table; Adwaita headerbars do not
-    /// paint it). Only `apply_settings` gives it a value, and the settings it
-    /// applies come from D-Bus (the `gnome` feature's).
-    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
+    /// paint it).
     accent: String,
-    /// The live settings' origin, as last logged (as `accent`).
-    #[cfg_attr(not(feature = "gnome"), allow(dead_code))]
+    /// The live settings' origin, as last logged.
     settings_origin: Option<&'static str>,
-    /// GNOME's live settings, when the gnome build can watch them.
-    #[cfg(feature = "gnome")]
-    settings_rx: Option<std::sync::mpsc::Receiver<decor_settings::Settings>>,
     /// mutter's rules for keyboard grabs (`grabpolicy`): the latest the
     /// watcher sent, and the watcher.
     grab_rules: Option<grabpolicy::Rules>,
@@ -5206,8 +5199,6 @@ fn new_state(
         blank_header: None,
         accent: "blue".into(),
         settings_origin: None,
-        #[cfg(feature = "gnome")]
-        settings_rx: None,
         grab_rules: None,
         grab_rules_rx: None,
         check_alive_ms: ping::DEFAULT_MS,
@@ -5401,7 +5392,7 @@ fn run(
         },
         if state.tags.is_some() { "yes" } else { "no" },
     );
-    match settings::Settings::install(&state.x, state.root) {
+    match settings::Settings::install(&state.x, state.root, decorations && !screen_mode) {
         Ok(s) => {
             if s.scale != 0 {
                 crate::log!(
@@ -5463,12 +5454,9 @@ fn run(
             }
         }
     }
-    #[cfg(feature = "gnome")]
-    if decorations && !screen_mode {
-        let (tx, rx) = std::sync::mpsc::channel();
-        decor_settings::watch(tx);
-        state.settings_rx = Some(rx);
-    }
+    // the title bars' settings, before any window is considered: its first
+    // frame has the look and the header height they give
+    state.poll_settings();
     // mutter's keyboard grab rules, live (both modes: a grab of a window on
     // the screen window is decided the same way)
     {
@@ -6028,10 +6016,7 @@ impl State {
     }
 
     /// Applies a GNOME settings snapshot: layout, actions, font, scheme and
-    /// accent, then repaints the headers once (not per client frame). The
-    /// snapshots come from `decor_settings`'s watcher, which is the `gnome`
-    /// feature's (D-Bus): without it [`State::poll_settings`] has none.
-    #[cfg(feature = "gnome")]
+    /// accent, then repaints the headers once (not per client frame).
     fn apply_settings(&mut self, s: &decor_settings::Settings) {
         self.dark = s.dark;
         self.yaru = decor::yaru_theme(&s.gtk_theme);
@@ -6165,22 +6150,13 @@ impl State {
         }
     }
 
-    /// Applies the settings snapshots that arrived since the last dispatch.
-    #[cfg(feature = "gnome")]
+    /// Applies the title bars' settings when they are new.
     fn poll_settings(&mut self) {
-        let mut last = None;
-        if let Some(rx) = self.settings_rx.as_ref() {
-            while let Ok(s) = rx.try_recv() {
-                last = Some(s);
-            }
-        }
-        if let Some(s) = last {
+        let settings = self.settings.as_mut();
+        if let Some(s) = settings.and_then(settings::Settings::title_bars) {
             self.apply_settings(&s);
         }
     }
-
-    #[cfg(not(feature = "gnome"))]
-    fn poll_settings(&mut self) {}
 
     /// The resize border of a client-side-decorated (CSD) window: the
     /// `_GTK_FRAME_EXTENTS` shadow margins around its content are the frame's

@@ -97,8 +97,7 @@ mod decor;
 // reverse thread and the dnd thread drive it once they are wired up
 #[cfg_attr(not(test), allow(dead_code))]
 mod dnd;
-// GNOME's live settings for the decorations (settings portal, dconf fallback)
-#[cfg(feature = "gnome")]
+// GNOME's live settings for the decorations, out of settings.rs
 mod decor_settings;
 // which X keyboard grabs may take the desktop's shortcuts (mutter's policy)
 mod grabpolicy;
@@ -115,6 +114,9 @@ pub(crate) mod gtkshell;
 mod motion;
 // a generated desktop entry's icon as a PNG, with no extra crates (identity.rs)
 mod pngout;
+// GNOME's settings portal, read beside the window thread (settings.rs)
+#[cfg(feature = "gnome")]
+mod portal;
 mod record;
 mod reverse;
 // the distribution's Xwayland-session.d scripts for the engine display (-showwindows)

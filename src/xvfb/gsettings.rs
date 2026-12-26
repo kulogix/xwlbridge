@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// How long `gsettings get` may take.
-const GET_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long `gsettings` may take.
+pub const GET_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `gsettings get SCHEMA KEY`: the value in GVariant text form, or why
 /// there is none (no `gsettings`, no such schema, no answer in time).
@@ -22,7 +22,7 @@ pub fn get(schema: &str, key: &str) -> Result<String, String> {
 
 /// `program args`: what it printed (trimmed) when it succeeds in time;
 /// else what it printed on stderr, or how it ended.
-fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
+pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<String, String> {
     let what = || format!("{program} {}", args.join(" "));
     let mut child = Command::new(program)
         .args(args)

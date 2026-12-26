@@ -78,10 +78,13 @@ the desktop's logical size again.
 - The values are read from the settings portal
   (`org.freedesktop.portal.Settings`, live `SettingChanged`) and, when that is
   not available, from GSettings through `gsettings`/`dconf` (a 1.5 s dconf
-  poll, since `gsettings monitor` block-buffers on a pipe). A change bumps the
-  XSETTINGS serial (each key carries the serial at which it last changed) and
-  is republished at once. The key set is the same at 1x and 2x; only the
-  S-derived DPI/cursor-size values differ.
+  poll, since `gsettings monitor` block-buffers on a pipe). No window waits
+  longer than half a second for the portal, which can take minutes to answer
+  after a login: the apps and the title bars get GSettings' values meanwhile,
+  and the portal's when it answers. S does not come from either. A change
+  bumps the XSETTINGS serial (each key carries the serial at which it last
+  changed) and is republished at once. The key set is the same at 1x and 2x;
+  only the S-derived DPI/cursor-size values differ.
 - `Xft.dpi`, `Xft.antialias`, `Xft.hinting`, `Xft.hintstyle`, `Xft.rgba`,
   `Xcursor.size`, `Xcursor.theme` and `*customization` (unless the
   distribution's `00-xrdb` session script ran, which sets it) in the root's

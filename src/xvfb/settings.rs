@@ -13,7 +13,10 @@
 //! fixed GTK keys (palette, toolbar style, module list, session bus id...).
 //! Values come from the settings portal (`org.freedesktop.portal.Settings`,
 //! live `SettingChanged`) and fall back to GSettings through `gsettings`
-//! (`gsettings monitor` for live changes). An S change re-derives the DPI and
+//! (a poll of dconf for live changes), also while the portal does not answer:
+//! no window waits for it longer than [`PORTAL_WAIT`], and its values are
+//! taken when they come. The title bars of shown windows have the same source
+//! (`decor_settings.rs`). An S change re-derives the DPI and
 //! cursor-size keys; `Xft.dpi`/`Xft.*`/`Xcursor.*` in the root's
 //! `RESOURCE_MANAGER` are kept in step, preserving other resources.
 //!
@@ -21,7 +24,9 @@
 //! for the engine display. XSETTINGS wire format: freedesktop.org "XSETTINGS".
 
 use std::collections::BTreeMap;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{
@@ -31,7 +36,7 @@ use x11rb::protocol::xproto::{
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::AnyError;
+use super::{AnyError, decor_settings, gsettings};
 
 /// One XSETTINGS value (an XSETTINGS integer is also how booleans travel).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,16 +69,57 @@ struct Change {
     value: Option<Setting>,
 }
 
-/// GNOME's settings and the thread that follows them.
-struct GnomeSettings {
+/// All the values a source has; an empty map is no answer.
+#[derive(Default)]
+struct All {
+    map: BTreeMap<String, Setting>,
+    bus_id: Option<String>,
+    animations: Option<bool>,
+}
+
+/// What the thread of a source says: first all its values, then each change.
+enum News {
+    All(All),
+    Change(Change),
+    /// gnome-shell has said late whether animations are on.
+    #[cfg(feature = "gnome")]
+    Animations(bool),
+}
+
+/// The thread that reads and polls GSettings; it ends once `_wanted` is gone.
+struct GsettingsWatch {
+    rx: Receiver<News>,
+    _wanted: Arc<()>,
+}
+
+/// The enabled and the disabled GTK modules of GSettings.
+type ModuleLists = (Vec<String>, Vec<String>);
+
+/// GNOME's settings and the threads that follow them.
+pub struct GnomeSettings {
     map: BTreeMap<String, Setting>,
     bus_id: String,
     animations: bool,
     enabled_modules: Vec<String>,
     disabled_modules: Vec<String>,
-    rx: Option<Receiver<Change>>,
+    /// The settings portal, also while it has not answered.
+    portal: Option<Receiver<News>>,
+    /// GSettings, for as long as the portal has not answered.
+    gsettings: Option<GsettingsWatch>,
     source: &'static str,
 }
+
+/// How long the first window waits for the settings portal. GNOME 50's took
+/// 7 to 13 ms to answer, and 400 to 460 ms when the call had to start it (on a
+/// machine under heavy load); after a login it can take minutes. GSettings,
+/// read instead, has the same values, so a longer wait would only delay the
+/// windows.
+const PORTAL_WAIT: Duration = Duration::from_millis(500);
+
+/// How long the first window then waits for GSettings (ten short processes,
+/// 0.1 to 0.2 s in all), and in all for the GTK module lists, which come from
+/// GSettings with either source.
+const GSETTINGS_WAIT: Duration = Duration::from_secs(3);
 
 const SCHEMAS: &[&str] = &[
     "org.gnome.desktop.interface",
@@ -86,88 +132,144 @@ const SCHEMAS: &[&str] = &[
     "org.gnome.desktop.background",
 ];
 
-/// The namespaces `ReadAll` is asked for: only [`portal_load`] asks (D-Bus).
-#[cfg(feature = "gnome")]
-const PORTAL_NAMESPACES: &[&str] = SCHEMAS;
-
 impl GnomeSettings {
     fn load() -> Self {
+        #[cfg(feature = "gnome")]
+        let portal = spawn_portal_watch(None);
+        #[cfg(not(feature = "gnome"))]
+        let portal = None;
+        // (beside the wait for the portal: two processes, some 30 ms)
+        let (tx, modules) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("gtk-modules".into())
+            .spawn(move || {
+                let list = |key| gsettings_strv("org.gnome.settings-daemon.plugins.xsettings", key);
+                let _ = tx.send((list("enabled-gtk-modules"), list("disabled-gtk-modules")));
+            });
+        Self::first(portal, PORTAL_WAIT, spawn_gsettings_watch, &modules)
+    }
+
+    /// The first values: the portal's if it answers within `wait`, else
+    /// GSettings'.
+    fn first(
+        portal: Option<Receiver<News>>,
+        wait: Duration,
+        fallback: impl FnOnce() -> GsettingsWatch,
+        modules: &Receiver<ModuleLists>,
+    ) -> GnomeSettings {
+        let start = Instant::now();
         let mut me = Self {
             map: BTreeMap::new(),
             bus_id: String::new(),
             animations: false,
             enabled_modules: Vec::new(),
             disabled_modules: Vec::new(),
-            rx: None,
+            portal: None,
+            gsettings: None,
             source: "none",
         };
-        #[cfg(feature = "gnome")]
-        if let Some((map, bus_id, animations)) = portal_load() {
-            me.map = map;
-            me.bus_id = bus_id;
-            me.animations = animations;
-            me.source = "portal";
-            let (tx, rx) = std::sync::mpsc::channel();
-            spawn_portal_watch(tx);
-            me.rx = Some(rx);
+        if let Some(rx) = portal {
+            match rx.recv_timeout(wait) {
+                Ok(news) => {
+                    me.hear("portal", news);
+                }
+                Err(RecvTimeoutError::Timeout) => crate::log!(
+                    "settings: the settings portal did not answer in {} ms: GSettings' values until it does",
+                    wait.as_millis()
+                ),
+                Err(RecvTimeoutError::Disconnected) => {}
+            }
+            me.portal = Some(rx);
         }
         if me.source == "none" {
-            me.map = gsettings_read_all();
-            me.bus_id = gsettings_bus_id().unwrap_or_default();
-            // gsd-xsettings takes the animation state from gnome-shell, not a
-            // GSettings key; without the portal, ask the shell the same way
-            // through `gdbus` when it is there.
-            me.animations = gsettings_animations();
+            let watch = fallback();
             me.source = "gsettings";
-            let (tx, rx) = std::sync::mpsc::channel();
-            spawn_gsettings_watch(tx);
-            me.rx = Some(rx);
+            if let Ok(news) = watch.rx.recv_timeout(GSETTINGS_WAIT) {
+                me.hear("gsettings", news);
+            }
+            me.gsettings = Some(watch);
+            // (the portal may have answered by now)
+            me.poll();
         }
-        me.enabled_modules = gsettings_strv(
-            "org.gnome.settings-daemon.plugins.xsettings",
-            "enabled-gtk-modules",
-        );
-        me.disabled_modules = gsettings_strv(
-            "org.gnome.settings-daemon.plugins.xsettings",
-            "disabled-gtk-modules",
-        );
+        // (not there in time: none, as when they cannot be read)
+        (me.enabled_modules, me.disabled_modules) = modules
+            .recv_timeout(GSETTINGS_WAIT.saturating_sub(start.elapsed()))
+            .unwrap_or_default();
         me
     }
 
-    /// Applies every queued live change; true when anything changed.
+    /// Applies everything the sources said since; true when anything changed.
     fn poll(&mut self) -> bool {
-        let Some(rx) = self.rx.as_ref() else {
-            return false;
-        };
+        let mut heard = Vec::new();
+        if let Some(watch) = self.gsettings.as_ref() {
+            heard.extend(watch.rx.try_iter().map(|news| ("gsettings", news)));
+        }
+        if let Some(rx) = self.portal.as_ref() {
+            heard.extend(rx.try_iter().map(|news| ("portal", news)));
+        }
         let mut changed = false;
-        loop {
-            match rx.try_recv() {
-                Ok(Change { key, value }) => {
-                    match value {
-                        Some(value) => {
-                            self.map.insert(key, value);
-                        }
-                        None => {
-                            self.map.remove(&key);
-                        }
-                    }
-                    changed = true;
-                }
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => {
-                    self.rx = None;
-                    break;
-                }
-            }
+        for (source, news) in heard {
+            changed |= self.hear(source, news);
         }
         changed
+    }
+
+    /// Takes what `source` said; true when it is news.
+    fn hear(&mut self, source: &'static str, news: News) -> bool {
+        let all = match news {
+            News::Change(Change { key, value }) => {
+                match value {
+                    Some(value) => self.map.insert(key, value),
+                    None => self.map.remove(&key),
+                };
+                return true;
+            }
+            #[cfg(feature = "gnome")]
+            News::Animations(on) => return std::mem::replace(&mut self.animations, on) != on,
+            News::All(all) if all.map.is_empty() => return false,
+            News::All(all) => all,
+        };
+        if source == "portal" && self.gsettings.take().is_some() {
+            crate::log!(
+                "settings: the settings portal has answered ({} keys): its values from now on",
+                all.map.len()
+            );
+        }
+        self.source = source;
+        // over what is there: a key that this source does not have keeps the
+        // value another one gave
+        let mut changed = false;
+        for (key, value) in all.map {
+            if self.map.get(&key) != Some(&value) {
+                self.map.insert(key, value);
+                changed = true;
+            }
+        }
+        if let Some(id) = all.bus_id.filter(|id| *id != self.bus_id) {
+            self.bus_id = id;
+            changed = true;
+        }
+        if let Some(on) = all.animations.filter(|on| *on != self.animations) {
+            self.animations = on;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Where the values come from, for the title bars' log line.
+    pub fn origin(&self) -> &'static str {
+        match self.source {
+            "portal" => "settings portal",
+            _ if self.map.is_empty() => "defaults",
+            _ => "GSettings",
+        }
     }
 
     fn get(&self, schema: &str, key: &str) -> Option<&Setting> {
         self.map.get(&format!("{schema}:{key}"))
     }
 
-    fn string(&self, schema: &str, key: &str, default: &str) -> String {
+    pub fn string(&self, schema: &str, key: &str, default: &str) -> String {
         match self.get(schema, key) {
             Some(Setting::Str(s)) => s.clone(),
             _ => default.to_owned(),
@@ -181,7 +283,7 @@ impl GnomeSettings {
         }
     }
 
-    fn double(&self, schema: &str, key: &str, default: f64) -> f64 {
+    pub fn double(&self, schema: &str, key: &str, default: f64) -> f64 {
         match self.get(schema, key) {
             Some(Setting::Double(n)) => *n,
             Some(Setting::Int(n)) => *n as f64,
@@ -630,12 +732,32 @@ pub struct Settings {
     gnome: Option<GnomeSettings>,
     current: BTreeMap<String, Value>,
     last_change: BTreeMap<String, u32>,
+    /// There are title bars, which take their settings from here too.
+    title_bars: bool,
+    /// What they have, and whether GNOME's settings changed since.
+    bars: Option<decor_settings::Settings>,
+    bars_due: bool,
 }
 
 impl Settings {
     /// Takes `_XSETTINGS_S0` if no other manager owns it and publishes S = 1.
     /// A selection held by someone else is left alone (`active` false).
-    pub fn install(conn: &RustConnection, root: Window) -> Result<Settings, AnyError> {
+    /// GNOME's settings are read here, for the apps and, with `title_bars`
+    /// also where another manager has the apps, for [`Settings::title_bars`].
+    pub fn install(
+        conn: &RustConnection,
+        root: Window,
+        title_bars: bool,
+    ) -> Result<Settings, AnyError> {
+        Self::install_with(conn, root, title_bars, GnomeSettings::load)
+    }
+
+    fn install_with(
+        conn: &RustConnection,
+        root: Window,
+        title_bars: bool,
+        load: impl FnOnce() -> GnomeSettings,
+    ) -> Result<Settings, AnyError> {
         let atom = |name: &[u8]| -> Result<u32, AnyError> {
             Ok(conn.intern_atom(false, name)?.reply()?.atom)
         };
@@ -668,13 +790,38 @@ impl Settings {
             gnome: None,
             current: BTreeMap::new(),
             last_change: BTreeMap::new(),
+            title_bars,
+            bars: None,
+            bars_due: title_bars,
         };
+        me.active = me.take_selection(conn)?;
+        if !me.active && !title_bars {
+            return Ok(me);
+        }
+        let gnome = load();
+        if me.active {
+            crate::log!(
+                "settings: mirroring GNOME's settings ({} keys) as XSETTINGS, source {}",
+                gnome.map.len(),
+                gnome.source
+            );
+        }
+        me.gnome = Some(gnome);
+        if me.active {
+            me.publish(conn, 1)?;
+        }
+        Ok(me)
+    }
+
+    /// Whether the XSETTINGS manager's selection is ours now.
+    fn take_selection(&self, conn: &RustConnection) -> Result<bool, AnyError> {
+        let (owner, selection) = (self.owner, self.selection);
         let current = conn.get_selection_owner(selection)?.reply()?.owner;
         if current != x11rb::NONE && current != owner {
             crate::log!(
                 "settings: _XSETTINGS_S0 is owned by 0x{current:x}; leaving that manager in charge (no bridge XSETTINGS)"
             );
-            return Ok(me);
+            return Ok(false);
         }
         // CurrentTime: the server takes the request's time (a selection
         // owner with no competing manager does not need a real timestamp)
@@ -682,18 +829,23 @@ impl Settings {
         conn.sync()?;
         if conn.get_selection_owner(selection)?.reply()?.owner != owner {
             crate::log!("settings: another XSETTINGS manager took _XSETTINGS_S0; not publishing");
-            return Ok(me);
+            return Ok(false);
         }
-        me.active = true;
-        let gnome = GnomeSettings::load();
-        crate::log!(
-            "settings: mirroring GNOME's settings ({} keys) as XSETTINGS, source {}",
-            gnome.map.len(),
-            gnome.source
-        );
-        me.gnome = Some(gnome);
-        me.publish(conn, 1)?;
-        Ok(me)
+        Ok(true)
+    }
+
+    /// The title bars' settings when they are new: from [`Settings::install`]
+    /// on, which has waited for them, so before the first window.
+    pub fn title_bars(&mut self) -> Option<decor_settings::Settings> {
+        if !std::mem::take(&mut self.bars_due) {
+            return None;
+        }
+        let bars = decor_settings::Settings::from(self.gnome.as_ref()?);
+        if self.bars.as_ref() == Some(&bars) {
+            return None;
+        }
+        self.bars = Some(bars);
+        self.bars.clone()
     }
 
     /// Tells every client that there is an XSETTINGS manager now (the spec's `MANAGER`
@@ -726,14 +878,9 @@ impl Settings {
     /// changes. Called from the reverse event loop, which is also the only
     /// place the X connection is used.
     pub fn update(&mut self, conn: &RustConnection, scale: u32) -> Result<(), AnyError> {
-        if !self.active {
-            return Ok(());
-        }
-        let mut republish = scale.max(1) != self.scale;
-        if self.gnome.as_mut().is_some_and(GnomeSettings::poll) {
-            republish = true;
-        }
-        if republish {
+        let news = self.gnome.as_mut().is_some_and(GnomeSettings::poll);
+        self.bars_due |= news && self.title_bars;
+        if self.active && (news || scale.max(1) != self.scale) {
             self.publish(conn, scale.max(1))?;
         }
         Ok(())
@@ -847,103 +994,100 @@ fn setting_from_zv(v: &zbus::zvariant::OwnedValue) -> Option<Setting> {
     }
 }
 
+/// The settings portal's news, from a thread of its own; None: no thread.
 #[cfg(feature = "gnome")]
-fn portal_connection() -> Option<zbus::blocking::Connection> {
-    zbus::blocking::Connection::session().ok()
+fn spawn_portal_watch(address: Option<String>) -> Option<Receiver<News>> {
+    use super::portal;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("gnome-settings".into())
+        .spawn(move || {
+            portal::follow(address.as_deref(), SCHEMAS, |news| {
+                let news = match news {
+                    portal::News::All(values, bus) => {
+                        let animations = animations_enabled(&bus);
+                        let busy = matches!(&animations, Err(zbus::Error::InputOutput(e))
+                            if e.kind() == std::io::ErrorKind::TimedOut);
+                        let all = News::All(portal_all(&values, &bus, animations.ok()));
+                        if busy {
+                            // (gnome-shell at a login: once more, now that
+                            // the values are on their way)
+                            if tx.send(all).is_err() {
+                                return false;
+                            }
+                            match animations_enabled(&bus) {
+                                Ok(on) => News::Animations(on),
+                                Err(_) => return true,
+                            }
+                        } else {
+                            all
+                        }
+                    }
+                    portal::News::Changed(schema, key, value) => match setting_from_zv(&value) {
+                        Some(value) => News::Change(Change {
+                            key: format!("{schema}:{key}"),
+                            value: Some(value),
+                        }),
+                        None => return true,
+                    },
+                    portal::News::Nothing(why) => {
+                        crate::vlog!("settings: nothing from the settings portal: {why}");
+                        News::All(All::default())
+                    }
+                };
+                tx.send(news).is_ok()
+            });
+        })
+        .ok()?;
+    Some(rx)
 }
 
+/// Whether gnome-shell's animations are on, where gsd-xsettings has it from.
 #[cfg(feature = "gnome")]
-fn portal_load() -> Option<(BTreeMap<String, Setting>, String, bool)> {
-    use zbus::blocking::Proxy;
-    use zbus::zvariant::OwnedValue;
+fn animations_enabled(bus: &zbus::blocking::Connection) -> zbus::Result<bool> {
+    // (asked by its name, not through a Proxy: that has no limit on properties)
+    let reply = bus.call_method(
+        Some("org.gnome.Shell.Introspect"),
+        "/org/gnome/Shell/Introspect",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.gnome.Shell.Introspect", "AnimationsEnabled"),
+    )?;
+    let value: zbus::zvariant::OwnedValue = reply.body().deserialize()?;
+    Ok(bool::try_from(value)?)
+}
 
-    let conn = portal_connection()?;
-    let proxy = Proxy::new(
-        &conn,
-        "org.freedesktop.portal.Desktop",
-        "/org/freedesktop/portal/desktop",
-        "org.freedesktop.portal.Settings",
-    )
-    .ok()?;
-    let namespaces: Vec<String> = PORTAL_NAMESPACES.iter().map(|s| (*s).to_owned()).collect();
-    let reply: std::collections::HashMap<String, std::collections::HashMap<String, OwnedValue>> =
-        proxy.call("ReadAll", &(namespaces,)).ok()?;
+/// The portal's values, with the session bus's id and gnome-shell's
+/// `animations`.
+#[cfg(feature = "gnome")]
+fn portal_all(
+    values: &super::portal::Values,
+    bus: &zbus::blocking::Connection,
+    animations: Option<bool>,
+) -> All {
     let mut map = BTreeMap::new();
-    for (schema, keys) in reply {
+    for (schema, keys) in values {
         for (key, value) in keys {
-            if let Some(v) = setting_from_zv(&value) {
+            if let Some(v) = setting_from_zv(value) {
                 map.insert(format!("{schema}:{key}"), v);
             }
         }
     }
-    if map.is_empty() {
-        return None;
+    let bus_id = bus
+        .call_method(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            Some("org.freedesktop.DBus"),
+            "GetId",
+            &(),
+        )
+        .and_then(|m| m.body().deserialize::<String>());
+    All {
+        map,
+        bus_id: bus_id.ok(),
+        animations,
     }
-    let bus_id = Proxy::new(
-        &conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .ok()
-    .and_then(|p| p.call::<_, _, String>("GetId", &()).ok())
-    .unwrap_or_default();
-    let animations = Proxy::new(
-        &conn,
-        "org.gnome.Shell.Introspect",
-        "/org/gnome/Shell/Introspect",
-        "org.gnome.Shell.Introspect",
-    )
-    .ok()
-    .and_then(|p| p.get_property::<bool>("AnimationsEnabled").ok())
-    .unwrap_or(false);
-    Some((map, bus_id, animations))
-}
-
-#[cfg(feature = "gnome")]
-fn spawn_portal_watch(tx: std::sync::mpsc::Sender<Change>) {
-    use zbus::message::Type as MsgType;
-    use zbus::zvariant::OwnedValue;
-
-    let rule = match zbus::MatchRule::builder()
-        .msg_type(MsgType::Signal)
-        .interface("org.freedesktop.portal.Settings")
-        .map(|b| b.member("SettingChanged"))
-    {
-        Ok(Ok(b)) => b.build(),
-        _ => return,
-    };
-    let _ = std::thread::Builder::new()
-        .name("gnome-settings".into())
-        .spawn(move || {
-            let Ok(conn) = zbus::blocking::Connection::session() else {
-                return;
-            };
-            let Ok(iter) = zbus::blocking::MessageIterator::for_match_rule(rule, &conn, Some(64))
-            else {
-                return;
-            };
-            for msg in iter {
-                let Ok(msg) = msg else { continue };
-                let Ok((schema, key, value)) =
-                    msg.body().deserialize::<(String, String, OwnedValue)>()
-                else {
-                    continue;
-                };
-                let Some(value) = setting_from_zv(&value) else {
-                    continue;
-                };
-                if tx
-                    .send(Change {
-                        key: format!("{schema}:{key}"),
-                        value: Some(value),
-                    })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-        });
 }
 
 fn parse_gvariant(text: &str) -> Option<Setting> {
@@ -986,14 +1130,13 @@ fn parse_gvariant(text: &str) -> Option<Setting> {
 }
 
 fn gsettings_output(args: &[&str]) -> Option<String> {
-    let out = std::process::Command::new("gsettings")
-        .args(args)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    gsettings::run("gsettings", args, gsettings::GET_TIMEOUT).ok()
+}
+
+/// `gdbus call --session ...`: a second is long for the bus or gnome-shell.
+fn gdbus_output(args: &[&str]) -> Option<String> {
+    let args = [&["call", "--session"], args].concat();
+    gsettings::run("gdbus", &args, Duration::from_secs(1)).ok()
 }
 
 fn gsettings_read_all() -> BTreeMap<String, Setting> {
@@ -1046,68 +1189,74 @@ fn parse_bus_id(text: &str) -> Option<String> {
 }
 
 fn gsettings_bus_id() -> Option<String> {
-    let out = std::process::Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.freedesktop.DBus",
-            "--object-path",
-            "/org/freedesktop/DBus",
-            "--method",
-            "org.freedesktop.DBus.GetId",
-        ])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    parse_bus_id(&String::from_utf8_lossy(&out.stdout))
+    let out = gdbus_output(&[
+        "--dest",
+        "org.freedesktop.DBus",
+        "--object-path",
+        "/org/freedesktop/DBus",
+        "--method",
+        "org.freedesktop.DBus.GetId",
+    ])?;
+    parse_bus_id(&out)
 }
 
-fn gsettings_animations() -> bool {
-    let out = std::process::Command::new("gdbus")
-        .args([
-            "call",
-            "--session",
-            "--dest",
-            "org.gnome.Shell.Introspect",
-            "--object-path",
-            "/org/gnome/Shell/Introspect",
-            "--method",
-            "org.freedesktop.DBus.Properties.Get",
-            "org.gnome.Shell.Introspect",
-            "AnimationsEnabled",
-        ])
-        .output();
-    match out {
-        Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).contains("true"),
-        _ => false,
-    }
+fn gsettings_animations() -> Option<bool> {
+    let out = gdbus_output(&[
+        "--dest",
+        "org.gnome.Shell.Introspect",
+        "--object-path",
+        "/org/gnome/Shell/Introspect",
+        "--method",
+        "org.freedesktop.DBus.Properties.Get",
+        "org.gnome.Shell.Introspect",
+        "AnimationsEnabled",
+    ])?;
+    Some(out.contains("true"))
 }
 
 fn dconf_dump() -> Option<String> {
-    let out = std::process::Command::new("dconf")
-        .args(["dump", "/org/gnome/desktop/"])
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    gsettings::run(
+        "dconf",
+        &["dump", "/org/gnome/desktop/"],
+        gsettings::GET_TIMEOUT,
+    )
+    .ok()
 }
 
-/// The GSettings fallback's live changes: poll dconf's dump of the desktop
-/// schemas (one cheap process), and on any change re-read the settings with
-/// `gsettings` and send what differs. `gsettings monitor` is line-buffered
-/// only on a terminal, so a pipe would never see a change in a daemon.
-fn spawn_gsettings_watch(tx: std::sync::mpsc::Sender<Change>) {
+/// The GSettings fallback: all its values, then its live changes: poll
+/// dconf's dump of the desktop schemas (one cheap process), and on any change
+/// re-read the settings with `gsettings` and send what differs. `gsettings
+/// monitor` is line-buffered only on a terminal, so a pipe would never see a
+/// change in a daemon.
+fn spawn_gsettings_watch() -> GsettingsWatch {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let wanted = Arc::new(());
+    let still = Arc::downgrade(&wanted);
     let _ = std::thread::Builder::new()
         .name("gsettings-watch".into())
         .spawn(move || {
             let mut known = gsettings_read_all();
+            // gsd-xsettings takes the animation state from gnome-shell, not a
+            // GSettings key; without the portal, ask the shell the same way
+            // through `gdbus` when it is there.
+            let all = All {
+                map: known.clone(),
+                bus_id: gsettings_bus_id(),
+                animations: gsettings_animations(),
+            };
+            if tx.send(News::All(all)).is_err() {
+                return;
+            }
+            let send = |key: &str, value: Option<Setting>| {
+                let key = key.to_owned();
+                tx.send(News::Change(Change { key, value })).is_ok()
+            };
             let mut last = dconf_dump().unwrap_or_default();
             loop {
-                std::thread::sleep(std::time::Duration::from_millis(1500));
+                std::thread::sleep(Duration::from_millis(1500));
+                if still.strong_count() == 0 {
+                    return;
+                }
                 let now = dconf_dump().unwrap_or_default();
                 if now == last {
                     continue;
@@ -1115,32 +1264,22 @@ fn spawn_gsettings_watch(tx: std::sync::mpsc::Sender<Change>) {
                 last = now;
                 let fresh = gsettings_read_all();
                 for (key, value) in &fresh {
-                    if known.get(key) != Some(value)
-                        && tx
-                            .send(Change {
-                                key: key.clone(),
-                                value: Some(value.clone()),
-                            })
-                            .is_err()
-                    {
+                    if known.get(key) != Some(value) && !send(key, Some(value.clone())) {
                         return;
                     }
                 }
                 for key in known.keys() {
-                    if !fresh.contains_key(key)
-                        && tx
-                            .send(Change {
-                                key: key.clone(),
-                                value: None,
-                            })
-                            .is_err()
-                    {
+                    if !fresh.contains_key(key) && !send(key, None) {
                         return;
                     }
                 }
                 known = fresh;
             }
         });
+    GsettingsWatch {
+        rx,
+        _wanted: wanted,
+    }
 }
 
 #[cfg(test)]
@@ -1310,7 +1449,8 @@ mod tests {
             animations: false,
             enabled_modules: Vec::new(),
             disabled_modules: Vec::new(),
-            rx: None,
+            portal: None,
+            gsettings: None,
             source: "test",
         }
     }
@@ -1569,5 +1709,353 @@ mod tests {
         assert_eq!(parse_gvariant("-1"), Some(Setting::Int(-1)));
         assert_eq!(parse_gvariant("1.25"), Some(Setting::Double(1.25)));
         assert_eq!(parse_gvariant("@as []"), None);
+    }
+
+    #[test]
+    fn an_answer_with_the_same_values_is_no_news() {
+        let mut g = gnome50();
+        let same = |g: &GnomeSettings| All {
+            map: g.map.clone(),
+            bus_id: Some(g.bus_id.clone()),
+            animations: Some(g.animations),
+        };
+        let mut all = same(&g);
+        all.map.remove("org.gnome.desktop.sound:theme-name");
+        assert!(!g.hear("portal", News::All(all)), "published for nothing");
+        assert_eq!(table(&g, 1)["Net/SoundThemeName"], Value::str("Yaru"));
+        let mut all = same(&g);
+        all.animations = Some(true);
+        assert!(g.hear("portal", News::All(all)));
+        assert_eq!(table(&g, 1)["Gtk/EnableAnimations"], Value::Int(1));
+    }
+
+    /// [`GnomeSettings::first`], which fails here where it would wait for ever.
+    fn first_in_time(
+        portal: Option<Receiver<News>>,
+        watch: GsettingsWatch,
+        modules: Receiver<ModuleLists>,
+    ) -> GnomeSettings {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(GnomeSettings::first(
+                portal,
+                PORTAL_WAIT,
+                || watch,
+                &modules,
+            ));
+        });
+        rx.recv_timeout(Duration::from_secs(20))
+            .expect("the window thread still waits")
+    }
+
+    #[test]
+    fn gsettings_that_does_not_answer_holds_no_window_either() {
+        let (_tx, rx) = std::sync::mpsc::channel();
+        let (_modules_tx, modules) = std::sync::mpsc::channel();
+        let watch = GsettingsWatch {
+            rx,
+            _wanted: Arc::new(()),
+        };
+        let start = Instant::now();
+        let g = first_in_time(None, watch, modules);
+        // (one limit for both, not one after the other)
+        let took = start.elapsed();
+        assert!(took < 2 * GSETTINGS_WAIT, "{took:?}");
+        // nothing to be had: the defaults, at the scale the desktop has
+        assert_eq!(table(&g, 2)["Net/ThemeName"], Value::str("Adwaita"));
+        assert_eq!(table(&g, 2)["Xft/DPI"], Value::Int(196608));
+        assert_eq!(bars(&g), decor_settings::Settings::default());
+    }
+
+    fn bars(g: &GnomeSettings) -> decor_settings::Settings {
+        decor_settings::Settings::from(g)
+    }
+
+    #[test]
+    fn the_title_bars_have_the_settings_that_the_apps_have() {
+        use crate::xvfb::decor::TitlebarAction as Action;
+        let mut g = gnome50();
+        g.source = "portal";
+        let s = bars(&g);
+        assert_eq!(
+            (s.button_layout.as_str(), s.font_name.as_str(), s.text_scale),
+            (":minimize,maximize,close", "Ubuntu Sans 11", 1.0)
+        );
+        assert_eq!(
+            (s.double_click, s.middle_click, s.right_click),
+            (Action::ToggleMaximize, Action::Lower, Action::Menu)
+        );
+        assert_eq!(
+            (s.gtk_theme.as_str(), s.dark, s.origin),
+            ("Yaru", false, "settings portal")
+        );
+        let wm = "org.gnome.desktop.wm.preferences";
+        let iface = "org.gnome.desktop.interface";
+        for (schema, key, value) in [
+            (wm, "button-layout", "close:"),
+            (wm, "action-double-click-titlebar", "none"),
+            (wm, "action-middle-click-titlebar", "minimize"),
+            (wm, "action-right-click-titlebar", "a new one"),
+            (iface, "color-scheme", "prefer-dark"),
+            (iface, "accent-color", "teal"),
+        ] {
+            g.map
+                .insert(format!("{schema}:{key}"), Setting::Str(value.into()));
+        }
+        g.map
+            .insert(format!("{iface}:text-scaling-factor"), Setting::Double(9.0));
+        g.source = "gsettings";
+        let s = bars(&g);
+        assert_eq!(
+            (s.button_layout.as_str(), s.dark, s.accent.as_str()),
+            ("close:", true, "teal")
+        );
+        assert_eq!(
+            (s.double_click, s.middle_click, s.right_click),
+            (Action::None, Action::Minimize, Action::Menu)
+        );
+        assert_eq!((s.text_scale, s.origin), (3.0, "GSettings"));
+    }
+
+    /// GNOME's settings of `gnome50`, and the sender of what comes later.
+    fn gnome50_live() -> (std::sync::mpsc::Sender<News>, GnomeSettings) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut g = gnome50();
+        g.portal = Some(rx);
+        (tx, g)
+    }
+
+    #[test]
+    fn title_bars_have_their_settings_also_beside_another_xsettings_manager() {
+        let Some(xvfb) = crate::xvfb::tests::TestXvfb::start() else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let (other, x) = (xvfb.connect(), xvfb.connect());
+        let root = x.setup().roots[0].root;
+        let selection = other.intern_atom(false, b"_XSETTINGS_S0").unwrap();
+        let selection = selection.reply().unwrap().atom;
+        let manager = other.generate_id().unwrap();
+        let aux = CreateWindowAux::new();
+        let class = WindowClass::INPUT_ONLY;
+        other
+            .create_window(0, manager, root, 0, 0, 1, 1, 0, class, 0, &aux)
+            .unwrap();
+        other
+            .set_selection_owner(manager, selection, x11rb::CURRENT_TIME)
+            .unwrap();
+        other.sync().unwrap();
+        // no title bars: nobody wants GNOME's settings
+        let mut s =
+            Settings::install_with(&x, root, false, || panic!("GSettings was read")).unwrap();
+        s.update(&x, 2).unwrap();
+        assert_eq!(s.title_bars(), None);
+        // with them: there from the start, then what changes, and once each
+        let (tx, g) = gnome50_live();
+        let mut s = Settings::install_with(&x, root, true, || g).unwrap();
+        assert_eq!(s.title_bars().unwrap().font_name, "Ubuntu Sans 11");
+        s.update(&x, 2).unwrap();
+        assert_eq!(s.title_bars(), None);
+        let change = |key: &str, value: &str| {
+            let news = Change {
+                key: format!("org.gnome.desktop.interface:{key}"),
+                value: Some(Setting::Str(value.into())),
+            };
+            tx.send(News::Change(news)).unwrap();
+        };
+        change("cursor-theme", "Other");
+        s.update(&x, 2).unwrap();
+        assert_eq!(s.title_bars(), None, "nothing of theirs");
+        change("font-name", "Sans 20");
+        s.update(&x, 2).unwrap();
+        assert_eq!(s.title_bars().unwrap().font_name, "Sans 20");
+        // the apps' settings stay the other manager's
+        let owner = x.get_selection_owner(selection).unwrap();
+        assert_eq!(owner.reply().unwrap().owner, manager);
+        assert_eq!((s.serial, s.scale), (0, 0), "published");
+    }
+
+    #[cfg(feature = "gnome")]
+    mod portal {
+        use super::super::super::portal::fake::{Mode, Portal};
+        use super::*;
+        use crate::util::testbus::{TestBus, bus};
+        use std::sync::atomic::Ordering;
+        use std::time::Instant;
+
+        /// GSettings with `values` of the interface schema, as its watcher sends
+        /// them; the sender, for what comes later.
+        fn gsettings_with(
+            values: &[(&str, Setting)],
+        ) -> (std::sync::mpsc::Sender<News>, GsettingsWatch) {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(News::All(All {
+                map: values
+                    .iter()
+                    .map(|(k, v)| (format!("org.gnome.desktop.interface:{k}"), v.clone()))
+                    .collect(),
+                bus_id: Some("id".into()),
+                animations: Some(true),
+            }))
+            .unwrap();
+            let _wanted = Arc::new(());
+            (tx, GsettingsWatch { rx, _wanted })
+        }
+
+        /// The GTK module lists where there are none to have.
+        fn no_modules() -> Receiver<ModuleLists> {
+            std::sync::mpsc::channel().1
+        }
+
+        /// (a portal that answers may take its time on a busy machine)
+        fn load(bus: &TestBus, fallback: impl FnOnce() -> GsettingsWatch) -> GnomeSettings {
+            let portal = spawn_portal_watch(Some(bus.address.clone()));
+            GnomeSettings::first(portal, Duration::from_secs(20), fallback, &no_modules())
+        }
+
+        fn yaru() -> [(&'static str, Setting); 2] {
+            [
+                ("gtk-theme", Setting::Str("Yaru".into())),
+                ("cursor-size", Setting::Int(32)),
+            ]
+        }
+
+        /// Polls as the window thread does, until something changed.
+        fn news(g: &mut GnomeSettings) {
+            let t = Instant::now();
+            while !g.poll() {
+                assert!(t.elapsed() < Duration::from_secs(20), "no news");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn theme(g: &GnomeSettings) -> Value {
+            table(g, 1)["Net/ThemeName"].clone()
+        }
+
+        fn theme_of_bars(g: &GnomeSettings) -> (&'static str, String) {
+            (bars(g).origin, bars(g).gtk_theme)
+        }
+
+        #[test]
+        fn a_busy_gnome_shell_is_asked_once_more_for_its_animations() {
+            let Some(bus) = bus() else { return };
+            // it does not answer the first call, and the second at once
+            let shell = zbus::blocking::connection::Builder::address(bus.address.as_str())
+                .and_then(|b| b.build())
+                .unwrap();
+            let calls = zbus::blocking::MessageIterator::from(&shell);
+            shell.request_name("org.gnome.Shell.Introspect").unwrap();
+            std::thread::spawn(move || {
+                let gets = calls.map_while(Result::ok).filter(|m| {
+                    let header = m.header();
+                    header.member().is_some_and(|n| n.as_str() == "Get")
+                });
+                for m in gets.skip(1) {
+                    let on = zbus::zvariant::Value::from(true);
+                    let _ = shell.reply(&m.header(), &on);
+                }
+            });
+            let _p = Portal::start(&bus.address, Mode::Theme("Portal"));
+            let mut g = load(&bus, || panic!("GSettings was read"));
+            assert_eq!(theme(&g), Value::str("Portal"));
+            assert!(!table(&g, 1).contains_key("Gtk/EnableAnimations"));
+            news(&mut g);
+            assert_eq!(table(&g, 1)["Gtk/EnableAnimations"], Value::Int(1));
+        }
+
+        #[test]
+        fn a_portal_that_answers_is_the_only_source() {
+            let Some(bus) = bus() else { return };
+            let p = Portal::start(&bus.address, Mode::Theme("Portal"));
+            let mut g = load(&bus, || panic!("GSettings was read"));
+            assert_eq!((g.source, theme(&g)), ("portal", Value::str("Portal")));
+            assert_eq!(table(&g, 1)["Xft/DPI"], Value::Int(122880));
+            assert_eq!(g.bus_id.len(), 32, "{:?}", g.bus_id);
+            assert!(!g.poll(), "the first values are not published twice");
+            p.changed("gtk-theme", "Changed");
+            news(&mut g);
+            assert_eq!(theme(&g), Value::str("Changed"));
+            assert_eq!(p.asked.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn a_portal_that_does_not_answer_holds_no_window_and_its_late_answer_counts() {
+            let Some(bus) = bus() else { return };
+            let p = Portal::start(&bus.address, Mode::Hang);
+            let (gs, watch) = gsettings_with(&yaru());
+            let wanted = Arc::downgrade(&watch._wanted);
+            let portal = spawn_portal_watch(Some(bus.address.clone()));
+            let mut g = first_in_time(portal, watch, no_modules());
+            // meanwhile GSettings' values, followed live
+            assert_eq!((g.source, theme(&g)), ("gsettings", Value::str("Yaru")));
+            assert_eq!(table(&g, 2)["Gtk/CursorThemeSize"], Value::Int(64));
+            assert_eq!(table(&g, 1)["Gtk/EnableAnimations"], Value::Int(1));
+            assert_eq!(theme_of_bars(&g), ("GSettings", "Yaru".into()));
+            assert!(!g.poll());
+            let change = |theme: &str| {
+                News::Change(Change {
+                    key: "org.gnome.desktop.interface:gtk-theme".into(),
+                    value: Some(Setting::Str(theme.into())),
+                })
+            };
+            gs.send(change("Yaru-dark")).unwrap();
+            assert!(g.poll());
+            assert_eq!(theme(&g), Value::str("Yaru-dark"));
+            // the late answer: the portal's values, over GSettings' for the
+            // rest; GSettings is no longer polled
+            // (3 s is more than a call with a limit waits)
+            std::thread::sleep(Duration::from_secs(3));
+            p.answer("Portal");
+            news(&mut g);
+            assert_eq!((g.source, theme(&g)), ("portal", Value::str("Portal")));
+            assert_eq!(table(&g, 1)["Xft/DPI"], Value::Int(122880));
+            assert_eq!(table(&g, 1)["Gtk/CursorThemeSize"], Value::Int(32));
+            assert_eq!(table(&g, 1)["Gtk/EnableAnimations"], Value::Int(1));
+            assert_eq!(wanted.strong_count(), 0, "GSettings is still polled");
+            assert_eq!(theme_of_bars(&g), ("settings portal", "Portal".into()));
+            assert_eq!(bars(&g).text_scale, 1.25);
+            p.changed("gtk-theme", "Changed");
+            news(&mut g);
+            assert_eq!(theme(&g), Value::str("Changed"));
+        }
+
+        #[test]
+        fn a_portal_that_refuses_leaves_gsettings_until_another_one_comes() {
+            let Some(bus) = bus() else { return };
+            let p = Portal::start(&bus.address, Mode::Refuse);
+            let mut g = load(&bus, || gsettings_with(&yaru()).1);
+            assert_eq!((g.source, theme(&g)), ("gsettings", Value::str("Yaru")));
+            assert_eq!(p.asked.load(Ordering::SeqCst), 1);
+            drop(p);
+            let _p = Portal::start(&bus.address, Mode::Theme("Portal"));
+            news(&mut g);
+            assert_eq!((g.source, theme(&g)), ("portal", Value::str("Portal")));
+        }
+
+        #[test]
+        fn a_portal_that_comes_back_is_read_again() {
+            let Some(bus) = bus() else { return };
+            // it answers, ends, and comes back with other values
+            let p = Portal::start(&bus.address, Mode::Theme("One"));
+            let mut g = load(&bus, || panic!("GSettings was read"));
+            drop(p);
+            let p = Portal::start(&bus.address, Mode::Theme("Two"));
+            news(&mut g);
+            assert_eq!(theme(&g), Value::str("Two"));
+            // it ends, and one that hangs is ended too, while it is asked
+            drop(p);
+            let hung = Portal::start(&bus.address, Mode::Hang);
+            let t = Instant::now();
+            while hung.asked.load(Ordering::SeqCst) == 0 {
+                assert!(t.elapsed() < Duration::from_secs(20), "not asked");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(!g.poll());
+            drop(hung);
+            let _p = Portal::start(&bus.address, Mode::Theme("Three"));
+            news(&mut g);
+            assert_eq!(theme(&g), Value::str("Three"));
+        }
     }
 }
