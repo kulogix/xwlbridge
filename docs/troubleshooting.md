@@ -249,7 +249,7 @@ never runs RealVNC's Xvnc. If you use RealVNC's virtual mode, put it back with `
 vncserver /usr/bin/tigervncserver && sudo ln -sfn vncserver-virtual /usr/bin/vncserver`, or use `-engine xvfb`
 (`sudo apt install xvfb`, no alternatives involved; a fixed screen size) instead.
 
-To get more verbose logs, add the `-Log *:stderr:100` RealVNC parameter (with the service: `xwlbridge-ctl config set server_log 100`, then `xwlbridge-ctl restart`). You can also filter the logs (`-Log` is comma-separated), see `vncserver-x11 -help all`. From level 30 on, the service's default, such a log names the characters that a viewer types and the desktop's keyboard layout lacks ([realvnc-server-6.md](realvnc-server-6.md#the-service)); look through it before you give it to somebody.
+To get more verbose logs, add the `-Log *:stderr:100` RealVNC parameter (with the service: `xwlbridge-ctl config set server_log 100`, then `xwlbridge-ctl restart`). You can also filter the logs (`-Log` is comma-separated), see `vncserver-x11 -help all`. From level 30 on, the service's default, such a log names the characters that a viewer types and the desktop's keyboard layout lacks ([realvnc-server-6.md](realvnc-server-6.md#the-service)), and at each start RealVNC writes the first group of its licence key there; look through it before you give it to somebody.
 
 ### Exit status (for service managers)
 

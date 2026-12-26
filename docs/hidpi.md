@@ -150,7 +150,8 @@ back, or to 125 %, which is S = 2 as well):
   GNOME fits to its monitor's new size. An X window's size is its client's: the
   X server keeps it, as in Xwayland's model, and the bridge does not change it
   either. Its surface is committed again at once, in the frame the desktop
-  paints next: the same X-pixel buffer with the viewport destination and the
+  paints next (that of a window that is completely covered: when the window can
+  be seen again): the same X-pixel buffer with the viewport destination and the
   window geometry at X / S, and for a window the bridge frames, the header,
   margins and shadow at the new S, and its size limits (the X hints / S; an
   override-redirect window's are its own size / S). A fullscreen window's are

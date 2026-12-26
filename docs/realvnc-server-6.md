@@ -105,6 +105,8 @@ GNOME and stops when you log out. It runs `xwlbridge-ctl run`, which reads `~/.c
   `xwlbridge-ctl config set server_log 20` and `xwlbridge-ctl restart` stop that. RealVNC then logs less in general,
   and `xwlbridge-ctl doctor` can no longer say which plan the running server uses. Characters that the layout has were
   not in the log, at level 100 either.
+- RealVNC writes the first group of its licence key into its log at each start (`PlanKeys`). Take it out before you give
+  the log to somebody.
 
 ### Engines
 
@@ -161,7 +163,8 @@ xwlbridge-ctl realvnc-get RfbPort         # what the files and `server_args` say
   stores the password in the older form, which lets such viewers and RealVNC's in. Such a viewer also needs
   `Encryption=PreferOff` in the file, in place of `AlwaysOn` (tested so). Its session is not encrypted, so use it
   through an SSH tunnel. Take the older form only if you need such a viewer: it is the password itself, only disguised,
-  so whoever can read the file has it, and RealVNC's own help says "Not recommended".
+  so whoever can read the file has it, and RealVNC's own help says "Not recommended". RealVNC replaces it by the hash
+  when it runs with `Encryption=AlwaysOn`, so set it again after you go back to `PreferOff`.
 - **System authentication** (`Authentication=SystemAuth`): with `-uidisplay` only your own account can log in (next
   section).
 - `Encryption=AlwaysOn` refuses viewers that cannot encrypt.
