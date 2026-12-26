@@ -2747,6 +2747,12 @@ impl Backend {
             return; // someone else has set it since
         }
         match display::idle_time(&self.conn) {
+            // gnome-shell ends right after us. What it drew while the screen was off
+            // mutter 49 and later let go of only after the context it was drawn in,
+            // and crash (mutter#5103). The login screen turns the screen on anyway.
+            Some(idle) if idle >= at.elapsed() && display::session_ending(&self.conn) => {
+                crate::log!("gnome: the session is ending; leaving the screen on ({why})");
+            }
             Some(idle) if idle >= at.elapsed() => {
                 match display::set_power_save_mode(&self.conn, mode) {
                     Ok(()) => crate::log!(
@@ -2987,7 +2993,7 @@ mod backend_tests {
     use crate::bridge::placeholder::Kind;
     use crate::util::testbus::{TestBus, bus};
     use std::collections::HashMap;
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
     use zbus::zvariant::{OwnedObjectPath, OwnedValue};
@@ -3118,6 +3124,133 @@ mod backend_tests {
         b.on_signal(Signal::MonitorsChanged);
         classify(&mut b);
         assert_stopped(&b, t0.elapsed());
+    }
+
+    // ---- the power save the screen was woken from, when the bridge ends
+    // (`tick_dynres` answering `Dynres::finish`, `restore_power_save`)
+
+    /// mutter's `PowerSaveMode`, and an idle monitor that has seen no input.
+    struct Screen(Arc<AtomicI32>);
+
+    #[zbus::interface(name = "org.gnome.Mutter.DisplayConfig")]
+    impl Screen {
+        #[zbus(property)]
+        fn power_save_mode(&self) -> i32 {
+            self.0.load(Ordering::SeqCst)
+        }
+        #[zbus(property)]
+        fn set_power_save_mode(&self, mode: i32) {
+            self.0.store(mode, Ordering::SeqCst);
+        }
+    }
+
+    struct NoInput;
+
+    #[zbus::interface(name = "org.gnome.Mutter.IdleMonitor")]
+    impl NoInput {
+        fn get_idletime(&self) -> u64 {
+            3_600_000
+        }
+    }
+
+    /// systemd's user manager with one unit, `graphical-session.target`: the
+    /// job it has for it, if any, and the state it is in.
+    struct Manager;
+    struct Target(u32, &'static str);
+    struct Job(&'static str);
+    const SYSTEMD: &str = "/org/freedesktop/systemd1";
+    const TARGET: &str = "/org/freedesktop/systemd1/unit/graphical_2dsession_2etarget";
+    const JOB: &str = "/org/freedesktop/systemd1/job/7";
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Manager")]
+    impl Manager {
+        fn load_unit(&self, name: &str) -> zbus::fdo::Result<OwnedObjectPath> {
+            match name {
+                "graphical-session.target" => Ok(OwnedObjectPath::try_from(TARGET).unwrap()),
+                _ => Err(zbus::fdo::Error::Failed(format!("no unit {name}"))),
+            }
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Unit")]
+    impl Target {
+        #[zbus(property)]
+        fn job(&self) -> (u32, OwnedObjectPath) {
+            let path = if self.0 == 0 { "/" } else { JOB };
+            (self.0, OwnedObjectPath::try_from(path).unwrap())
+        }
+        #[zbus(property)]
+        fn active_state(&self) -> &str {
+            self.1
+        }
+    }
+
+    #[zbus::interface(name = "org.freedesktop.systemd1.Job")]
+    impl Job {
+        #[zbus(property)]
+        fn job_type(&self) -> &str {
+            self.0
+        }
+    }
+
+    /// The screen was woken from mode 3 for a viewer and nobody has used the
+    /// desktop since; the bridge ends while systemd has this job for the
+    /// session's target, which is in this state (`None`: no user manager at
+    /// all): the mode after it.
+    fn mode_after_the_end(bus: &TestBus, target: Option<(&'static str, &'static str)>) -> i32 {
+        let mode = Arc::new(AtomicI32::new(0));
+        let shell = connect(bus);
+        let at = shell.object_server();
+        at.at("/org/gnome/Mutter/DisplayConfig", Screen(mode.clone()))
+            .unwrap();
+        at.at("/org/gnome/Mutter/IdleMonitor/Core", NoInput)
+            .unwrap();
+        shell
+            .request_name("org.gnome.Mutter.DisplayConfig")
+            .unwrap();
+        shell.request_name("org.gnome.Mutter.IdleMonitor").unwrap();
+        let systemd = connect(bus);
+        if let Some((job, state)) = target {
+            let at = systemd.object_server();
+            at.at(SYSTEMD, Manager).unwrap();
+            at.at(TARGET, Target(if job.is_empty() { 0 } else { 7 }, state))
+                .unwrap();
+            at.at(JOB, Job(job)).unwrap();
+            systemd.request_name("org.freedesktop.systemd1").unwrap();
+        }
+        let mut b = backend(bus, &[]);
+        b.woke = Some((3, Instant::now()));
+        b.sync_undo_pending();
+        let server = b.server.clone();
+        let main = std::thread::spawn(move || server.dynres.finish(Duration::from_secs(10)));
+        while !main.is_finished() {
+            b.tick_dynres();
+            std::thread::sleep(ms(5));
+        }
+        main.join().unwrap();
+        assert!(b.exiting && b.woke.is_none(), "the end was not answered");
+        mode.load(Ordering::SeqCst)
+    }
+
+    /// A logout: gnome-shell ends next, and mutter crashes when it ends with
+    /// the screen off. The bridge's service is stopped before the target, a
+    /// bridge that was started by hand may be ended after it.
+    #[test]
+    fn at_a_logout_the_screen_is_not_put_back_into_power_save() {
+        for target in [("stop", "active"), ("", "deactivating"), ("", "inactive")] {
+            let Some(bus) = bus() else { return };
+            assert_eq!(mode_after_the_end(&bus, Some(target)), 0, "{target:?}");
+        }
+    }
+
+    /// Only the bridge ends (a stop or restart of its service, or no service
+    /// at all), or the session is still starting: as the user had it.
+    #[test]
+    fn when_only_the_bridge_ends_the_screen_goes_back_into_power_save() {
+        for target in [Some(("", "active")), Some(("start", "activating")), None] {
+            let Some(bus) = bus() else { return };
+            assert_eq!(mode_after_the_end(&bus, target), 3, "{target:?}");
+        }
     }
 
     /// gnome-shell's screen shield, up.

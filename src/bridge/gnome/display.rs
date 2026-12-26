@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use zbus::blocking::{Connection, Proxy};
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
 
 use super::dbus::{DC, LogicalInfo, MonitorInfo, flag};
 
@@ -504,6 +504,59 @@ pub fn idle_time(conn: &Connection) -> Option<Duration> {
     p.call::<_, _, u64>("GetIdletime", &())
         .ok()
         .map(Duration::from_millis)
+}
+
+/// Whether the desktop session is ending (a logout, a restart or a shutdown):
+/// systemd's user manager has a job to stop `graphical-session.target`, or has
+/// stopped it. It queues that job before it stops anything, and stops a unit
+/// that is ordered after the target, as our service is, before the target. A
+/// stop or restart of our unit alone does not touch the target. `false`
+/// without a user manager on this bus.
+pub fn session_ending(conn: &Connection) -> bool {
+    stopping_or_stopped(conn, "graphical-session.target").unwrap_or(false)
+}
+
+/// Whether systemd's user manager is to stop `unit`, or it is not running;
+/// `None`: it doesn't say, or isn't there.
+fn stopping_or_stopped(conn: &Connection, unit: &str) -> Option<bool> {
+    const SYSTEMD: &str = "org.freedesktop.systemd1";
+    const UNIT: &str = "org.freedesktop.systemd1.Unit";
+    let get = |path: &ObjectPath<'_>, iface: &str, name: &str| {
+        conn.call_method(
+            Some(SYSTEMD),
+            path,
+            Some("org.freedesktop.DBus.Properties"),
+            "Get",
+            &(iface, name),
+        )
+        .ok()?
+        .body()
+        .deserialize::<OwnedValue>()
+        .ok()
+    };
+    // LoadUnit, not GetUnit: systemd forgets a stopped unit nothing refers to
+    let unit: OwnedObjectPath = conn
+        .call_method(
+            Some(SYSTEMD),
+            "/org/freedesktop/systemd1",
+            Some("org.freedesktop.systemd1.Manager"),
+            "LoadUnit",
+            &(unit,),
+        )
+        .ok()?
+        .body()
+        .deserialize()
+        .ok()?;
+    // the job before the state: a stop that finishes in between shows in the state
+    let (id, job) = <(u32, OwnedObjectPath)>::try_from(get(&unit, UNIT, "Job")?).ok()?;
+    if id != 0
+        && let Some(kind) = get(&job, "org.freedesktop.systemd1.Job", "JobType")
+        && String::try_from(kind).ok()? == "stop"
+    {
+        return Some(true);
+    }
+    let state = String::try_from(get(&unit, UNIT, "ActiveState")?).ok()?;
+    Some(state == "deactivating" || state == "inactive")
 }
 
 /// Reads one property without a caching proxy (whose cache would follow
