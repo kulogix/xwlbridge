@@ -18,9 +18,21 @@
 // is sharing the screen), and a remote desktop client that already had a session can type into the
 // password prompt. Nothing is captured that the lock screen does not show; notifications on the lock screen
 // follow GNOME's "Lock Screen Notifications" setting. Disable the extension to get GNOME's default back.
+//
+// gnome-shell also takes this extension down and up again for a moment while another one, enabled before it, is
+// disabled (js/ui/extensionSystem.js _callExtensionDisable, "rebase"), and at a lock it disables every extension
+// that isn't for the lock screen. Sessions stay open through that; a real disable on a locked screen inhibits
+// remote access at once (disable() below).
+
+import GLib from 'gi://GLib';
 
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+import {ExtensionState} from 'resource:///org/gnome/shell/misc/extensionUtils.js';
+
+/** How long the sessions stay open, at most, when gnome-shell takes the extension down in a rebase and the enable()
+ * that belongs to it doesn't come (another extension's enable(), which goes first, hangs). */
+const REBASE_LIMIT_MS = 5000;
 
 /** The session modes where gnome-shell inhibits remote access and this extension lifts that. */
 function keepRemoteAccess(mode) {
@@ -31,6 +43,13 @@ function keepRemoteAccess(mode) {
 
 export default class RemoteDesktopOnLockScreen extends Extension {
     enable() {
+        if (!this._info()?.enabled)
+            return; // turned off by the user while gnome-shell waited for another extension's enable()
+        if (this._controller) {
+            // back from a rebase: nothing was let go
+            this._endRebase();
+            return;
+        }
         const controller = global.backend.get_remote_access_controller?.();
         if (!controller) {
             console.warn(`${this.uuid}: this mutter has no remote access controller; nothing to do`);
@@ -69,9 +88,35 @@ export default class RemoteDesktopOnLockScreen extends Extension {
     }
 
     disable() {
-        const controller = this._controller;
-        if (!controller)
+        if (!this._controller)
             return;
+        // A real disable has the state DEACTIVATING; in a rebase it stays ACTIVE, and enable() follows, as a rule
+        // at once. Only what a locked screen skipped is kept through it.
+        if (this._skipped && this._info()?.state === ExtensionState.ACTIVE) {
+            this._rebaseId ||= GLib.timeout_add(GLib.PRIORITY_DEFAULT, REBASE_LIMIT_MS, () => {
+                this._rebaseId = 0;
+                this._release();
+                return GLib.SOURCE_REMOVE;
+            });
+            return;
+        }
+        this._release();
+    }
+
+    /** What gnome-shell knows about this extension: its state, and whether it is enabled in the settings. */
+    _info() {
+        return Main.extensionManager.lookup(this.uuid);
+    }
+
+    _endRebase() {
+        if (this._rebaseId)
+            GLib.source_remove(this._rebaseId);
+        this._rebaseId = 0;
+    }
+
+    _release() {
+        this._endRebase();
+        const controller = this._controller;
         delete controller.inhibit_remote_access;
         delete controller.uninhibit_remote_access;
         if (this._skipped) {

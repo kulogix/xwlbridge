@@ -167,7 +167,10 @@ With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland
   restarts). It stays off when the screen is locked and unlocked meanwhile. When gnome-shell closes the session
   (`closed by gnome-shell`), the bridge asks mutter what it was: on the lock screen mutter refuses new sessions
   (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and viewers see a padlock
-  meanwhile), after the user's Stop it doesn't. With `-verbose` the answer is logged (`asked mutter about the
+  meanwhile), after the user's Stop it doesn't. Version 1.0 of the lock-screen extension (from xwlbridge 0.3.0 or
+  before), turned on in the running session, can make a lock look like a Stop, as GNOME then closes the session but
+  allows new ones: copy the new version over it and log out and in once
+  ([contrib/gnome-shell](../contrib/gnome-shell/README.md)). With `-verbose` the answer is logged (`asked mutter about the
   close`). Only a lock that reaches GNOME before this question, some milliseconds after the Stop or while the bridge
   hangs, is taken for the cause of the close. If mutter can't say, the window extension's `Disabling(session-mode)` next to the close or the screen
   shield coming up within 3 s is a lock, and anything else is the user's Stop. A Stop also holds right after or right

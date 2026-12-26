@@ -5,5 +5,5 @@
   "shell-version": ["46", "47", "48", "49", "50"],
   "session-modes": ["user", "unlock-dialog", "gdm"],
   "url": "https://github.com/kulogix/xwlbridge",
-  "version-name": "1.0"
+  "version-name": "1.1"
 }

@@ -21,6 +21,9 @@ session.
 
 It skips that one inhibition while the user's session is locked and undoes the skip at unlock (gnome-shell's
 inhibit/uninhibit calls stay balanced). Enabled while the screen is already locked, it lifts the inhibition then.
+Disabled on a locked screen, it inhibits remote access at once: every session closes and no new one starts until the
+unlock. (When GNOME disables another extension, it takes the ones enabled after it down and up again, at every lock too.
+Sessions stay open through that. Should GNOME not bring this one up again, they are closed after 5 seconds.)
 The login screen is a different gnome-shell process that loads only extensions installed system-wide and enabled
 for GDM, so a per-user install leaves it unaffected (see "Login screen" below).
 
@@ -45,6 +48,15 @@ gsettings set org.gnome.shell enabled-extensions "$(python3 -c 'import ast,subpr
 
 Then log out and in once. Check with `gnome-extensions info xwlbridge-lockscreen@xwlbridge` (State: ACTIVE);
 xwlbridge also logs at start which lock-screen behaviour viewers will get.
+
+To update it, copy the new version over the old one in the same way, and log out and in once: GNOME loads an
+extension's files only once in a session. `gnome-extensions info` shows the loaded version.
+
+Do update version 1.0 (xwlbridge 0.3.0 and before). When it was turned on in the running session, after other
+extensions, GNOME closes the sessions at the next lock but allows new ones right after it. xwlbridge takes that for a
+click on Stop in GNOME's sharing indicator: viewers see a pause sign instead of the lock screen, and the screen stays
+unshared, also after the unlock, until every viewer has disconnected (see `screen sharing was stopped from GNOME` in
+[docs/troubleshooting.md](../../docs/troubleshooting.md)). Turned on at the login, it doesn't do this.
 
 GNOME turns all user extensions off when gnome-shell crashes shortly after it started
 (`org.gnome.Shell-disable-extensions.service`). If remote unlock stops working after such a crash, check
@@ -87,9 +99,10 @@ intent; the per-user install (above) does not do this.
 GNOME Shell 50.1 (Ubuntu 26.04, real Wayland session in a KVM VM) with RealVNC Server 6.11 through xwlbridge and
 the real RealVNC Viewer: locking with `loginctl lock-session`, `org.gnome.ScreenSaver.Lock` and Super+L typed in
 the viewer; connecting to an already locked screen; unlocking with the password typed in the viewer; idle
-lock and display blanking (a VM test of the session lifecycle). GNOME Shell 46 and 48
-use the same remote-access code (`js/ui/main.js` `_sessionUpdated`, checked in 46.0 and 48.7) but the
-extension was not run there.
+lock and display blanking (a VM test of the session lifecycle). `tests/run_lock_extension.sh` runs it in a
+headless gnome-shell, with other extensions before and after it: on 50.1, and without a bridge on 46.0. GNOME Shell
+48 uses the same remote-access code (`js/ui/main.js` `_sessionUpdated`, checked in 48.7) but the extension was not run
+there.
 
 ## The other extension here: xwlbridge-windows@xwlbridge
 

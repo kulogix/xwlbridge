@@ -368,6 +368,14 @@ The others:
   shield, and mutter answers `AccessDenied` to an outside Stop). Only what the session supports is run: Lock must
   log the bridge's Locked verdict within 600 ms of `Closed`, Stop its Stopped verdict within 600 ms; unsupported
   checks are reported and skipped, never faked by closing the bridge's own session. The exit status is then 2.
+- `run_lock_extension.sh BRIDGE [ext|mode|new|none ...]`: the lock-screen extension `xwlbridge-lockscreen@xwlbridge`
+  in a headless shell. The session modes are pushed and popped as at a lock, so gnome-shell's own code inhibits remote
+  access and disables extensions; only the screen shield's signal is played. `ext`: with other extensions before and
+  after it, one of them slow to enable, a session stays open at every lock; disabled on the lock screen it closes and
+  refuses sessions at once; gnome-shell's count is balanced afterwards. `mode`: the same locks where the others are
+  on through the session mode, as Ubuntu's own extensions are. `new` and `none`: the bridge with it and without it:
+  locks with a viewer, a viewer that connects on the lock screen, and a Stop on the desktop and (`new`) on the lock
+  screen.
 - `run_role_cycles.sh BRIDGE [xwayland|xvnc|xvfb]`: the surface roles of shown windows. `CYCLES` (default 500)
   maps and unmaps, after random delays (`SEED`), of new clients' top-levels (which reuse the last one's XID), framed
   and unframed ones, a top-level unmapped and mapped again, its decorations flipped while unmapped, dialogs,
