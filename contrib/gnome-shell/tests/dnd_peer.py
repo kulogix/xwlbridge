@@ -5,6 +5,7 @@
   dnd_peer.py x-target  --out FILE
   dnd_peer.py wl-target --out FILE --prefer copy|move
   dnd_peer.py wl-source --out FILE
+  dnd_peer.py g4-window --out FILE --title TITLE
 
 Each signal that decides a row is one JSON line in FILE (and on stdout), with
 `t`, the CLOCK_MONOTONIC time (`time.monotonic()`, the clock ct_input.py's
@@ -29,6 +30,13 @@ marks use):
   drag-leave.
 - wl-source (GTK4 DragSource, copy, move and ask): drag-begin; drag-end with
   the drag's selected action and delete_data; drag-cancel with the reason.
+- g4-window (GTK4 on the display that GDK_BACKEND says): an entry, a row that
+  is dragged with itself as the icon and the pointer inside it, a label that
+  takes texts, and a text with the word `bravo`.  ready has `parts`: the middle
+  of each (entry, row, label, word) from the window's corner, and the window's
+  size.  selected: the word is; over: a drag moves over the entry or the label;
+  got: a text was dropped there.  SIGUSR1 empties the entry and
+  takes the selection away: reset.
 
 Action and modifier names come from the toolkit's own Gdk.DragAction and
 Gdk.ModifierType flags (introspected: GTK3 has DEFAULT 1, COPY 2, MOVE 4,
@@ -344,8 +352,101 @@ def wl_source():
     app.run([])
 
 
+def g4_window():
+    import signal
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Gdk', '4.0')
+    from gi.repository import Gtk, Gdk, GLib, GObject, Graphene
+
+    title = opt('--title')
+    win = Gtk.Window(title=title, default_width=340, default_height=300)
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+    entry = Gtk.Entry()
+    row = Gtk.Label(label='a row that can be dragged', height_request=40)
+    label = Gtk.Label(label='texts can be dropped here', height_request=40)
+    view = Gtk.TextView(editable=False, monospace=True, vexpand=True)
+    text = view.get_buffer()
+    text.set_text('\n'.join(['alpha bravo charlie'] * 4))
+    for part in (entry, row, label, view):
+        box.append(part)
+    win.set_child(box)
+    grabbed = {'at': (0, 0)}
+    source = Gtk.DragSource(actions=Gdk.DragAction.COPY)
+
+    def prepare(source, x, y):
+        grabbed['at'] = (int(x), int(y))
+        return Gdk.ContentProvider.new_for_value('bravo')
+
+    source.connect('prepare', prepare)
+    source.connect('drag-begin', lambda source, drag: source.set_icon(
+        Gtk.WidgetPaintable.new(row), *grabbed['at']))
+    row.add_controller(source)
+    target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
+    target.connect('drop', lambda t, value, x, y:
+                   log(peer=title, event='got', part='label', text=value) or True)
+    label.add_controller(target)
+    for part, widget in (('entry', entry), ('label', label)):
+        over = Gtk.DropControllerMotion()
+        over.connect('motion', lambda c, x, y, part=part: log(peer=title, event='over', part=part))
+        widget.add_controller(over)
+
+    def changed(entry):
+        if entry.get_text():
+            log(peer=title, event='got', part='entry', text=entry.get_text())
+
+    entry.connect('changed', changed)
+
+    def word():
+        start = text.get_iter_at_line_offset(2, 6)[1]
+        end = start.copy()
+        end.forward_chars(5)
+        return start, end
+
+    marked = {'word': False}
+
+    def selection(*_):
+        bounds = text.get_selection_bounds()
+        now = bool(bounds) and text.get_text(*bounds, False) == 'bravo'
+        if now and not marked['word']:
+            log(peer=title, event='selected')
+        marked['word'] = now
+
+    text.connect('mark-set', selection)
+
+    def reset(*_):
+        entry.set_text('')
+        text.place_cursor(text.get_start_iter())
+        marked['word'] = False
+        log(peer=title, event='reset')
+        return True
+
+    def at(widget, x, y):
+        point = widget.compute_point(win, Graphene.Point().init(x, y))[1]
+        return [round(point.x), round(point.y)]
+
+    def ready():
+        if win.get_width() < 2 or view.get_height() < 40:
+            return True
+        parts = {name: at(w, w.get_width() / 2, w.get_height() / 2)
+                 for name, w in (('entry', entry), ('row', row), ('label', label))}
+        start, end = (view.get_iter_location(i) for i in word())
+        x, y = view.buffer_to_window_coords(
+            Gtk.TextWindowType.WIDGET, (start.x + end.x) // 2, start.y + start.height // 2)
+        parts['word'] = at(view, x, y)
+        log(peer=title, event='ready', parts=parts, size=[win.get_width(), win.get_height()])
+        return False
+
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, reset)
+    loop = GLib.MainLoop()
+    win.connect('close-request', lambda *_: loop.quit())
+    win.connect('map', lambda *_: GLib.timeout_add(30, ready))
+    win.present()
+    loop.run()
+
+
 ROLES = {'x-source': x_source, 'x-target': x_target,
-         'wl-target': wl_target, 'wl-source': wl_source}
+         'wl-target': wl_target, 'wl-source': wl_source, 'g4-window': g4_window}
 if ROLE not in ROLES:
     sys.exit(f'dnd_peer.py: unknown role {ROLE!r}')
 ROLES[ROLE]()

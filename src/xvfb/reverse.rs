@@ -138,6 +138,8 @@ mod commithold;
 mod framesync;
 // X cursor images as the desktop's cursor at S,
 mod cursorimg;
+// the icon of an X app's drag, which the desktop's pointer goes through,
+mod dragicon;
 // a generated .desktop entry written before its window maps (V36),
 mod early;
 // the file I/O of the generated entries, on a writer thread (v_entryio),
@@ -647,8 +649,10 @@ fn shown_input_region(
 
 /// Gives a shown window's content surface the input region its shapes and
 /// frame make (`shown_input_region`) at S, and records what it was made for.
+/// `click_through`: none at all, whatever its shapes say (a drag's icon).
 fn apply_input_region(
     s: &mut Shown,
+    click_through: bool,
     compositor: &wl_compositor::WlCompositor,
     qh: &QueueHandle<State>,
     scale: u32,
@@ -656,8 +660,8 @@ fn apply_input_region(
     let region = shown_input_region(
         s.shape.as_ref(),
         s.input.as_ref(),
-        s.input_shaped,
-        s.auto_empty,
+        s.input_shaped && !click_through,
+        s.auto_empty || click_through,
         s.frame,
         (s.width, s.height),
         scale,
@@ -4540,6 +4544,10 @@ struct State {
     dnd_offer_objects: HashMap<super::dnd::OfferId, wl_data_offer::WlDataOffer>,
     /// The surface the current drag's `enter` named.
     dnd_surface: Option<wl_surface::WlSurface>,
+    /// The icon of an X app's drag (`dragicon`).
+    drag_icon: Option<dragicon::DragIcon>,
+    /// The icon surface of the bridge's last `start_drag`.
+    desk_icon: Option<dragicon::DeskIcon>,
     /// Conversions of `XdndSelection` streaming out of a Wayland offer.
     xsel: super::xsel::Engine,
     /// The SelectionRequests waiting for their `Cmd::Receive`, by request key.
@@ -5159,6 +5167,8 @@ fn new_state(
         dnd_source_owned_at: 0,
         dnd_offer_objects: HashMap::new(),
         dnd_surface: None,
+        drag_icon: None,
+        desk_icon: None,
         xsel,
         dnd_requests: HashMap::new(),
         dnd_transfers: HashMap::new(),
@@ -5542,6 +5552,7 @@ fn run(
         // the X sizes the first configures asked for are known now
         state.first_frames_sized();
         state.dnd_tick();
+        state.drag_icon_tick(monotonic_millis(), &qh);
         if state.sync.is_some() {
             state.sync_poll();
         }
@@ -5640,7 +5651,13 @@ fn run(
             .chain(state.late_keyboards_timeout_ms())
             .min()
             .unwrap_or(1000);
-        if let Some(deadline) = state.dnd.deadline() {
+        if let Some(deadline) = state
+            .dnd
+            .deadline()
+            .into_iter()
+            .chain(state.drag_icon_deadline())
+            .min()
+        {
             let wait = deadline
                 .saturating_sub(monotonic_millis())
                 .min(u64::try_from(timeout.max(0)).unwrap_or(1000));
@@ -6753,6 +6770,7 @@ impl State {
             return;
         };
         let declared = self.window_input_shape(w, (ow, oh), border);
+        let click_through = self.drag_icon(w);
         let compositor = self.compositor.clone();
         let Some(s) = self.windows.get_mut(&w) else {
             return;
@@ -6762,7 +6780,7 @@ impl State {
         let Some(compositor) = compositor.as_ref() else {
             return;
         };
-        apply_input_region(s, compositor, qh, scale);
+        apply_input_region(s, click_through, compositor, qh, scale);
         if s.frames > 0 {
             s.surface.commit();
         }
@@ -6780,13 +6798,14 @@ impl State {
         let (Some(compositor), qh) = (self.compositor.clone(), self.qh.clone()) else {
             return;
         };
+        let click_through = self.drag_icon(w);
         let Some(s) = self.windows.get_mut(&w) else {
             return;
         };
         if s.input_for == Some((s.frame, (s.width, s.height), scale)) {
             return;
         }
-        apply_input_region(s, &compositor, &qh, scale);
+        apply_input_region(s, click_through, &compositor, &qh, scale);
     }
 
     /// Query rather than use a ConfigureNotify that may still be queued (for
@@ -8202,10 +8221,10 @@ impl State {
             );
             return Ok(());
         }
-        // a drag-and-drop icon sits under the pointer: as a popup it would take
-        // the pointer from the window the drag started in (the pointer leaves
-        // it, its buttons are released, and the drag ends at once); the
-        // desktop's cursor shows the drag (the X cursor is shown) instead
+        // a drag-and-drop icon that says it is one is not shown: the desktop's
+        // cursor shows the drag (the X cursor is shown) instead. (One without
+        // that type, GTK 4's, is, and the pointer goes through it:
+        // `dragicon`)
         let kind = self.window_type(w);
         if kind == "dnd" {
             crate::vlog!("-showwindows: {w:#x} is a drag-and-drop icon: not shown");
@@ -8296,6 +8315,7 @@ impl State {
         };
         let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
         let shape = self.window_shape(w, (width, height), border);
+        let icon = self.takes_drag_icon(w, &kind, (i32::from(x), i32::from(y)));
         let scale = i32::try_from(self.scale()).unwrap_or(1).max(1);
         let (dx, dy) = (
             (i32::from(x) - origin.0).div_euclid(scale),
@@ -8323,7 +8343,7 @@ impl State {
         if let Some(v) = viewport.as_ref() {
             v.set_destination(size_lw.max(1), size_lh.max(1));
         }
-        if kind == "tooltip" || kind == "notification" {
+        if kind == "tooltip" || kind == "notification" || icon {
             let region = compositor.create_region(qh, ());
             surface.set_input_region(Some(&region));
             region.destroy();
@@ -8488,6 +8508,7 @@ impl State {
         let frame = decor::FrameGeom::NONE;
         let decision = self.frame_decision(w, true);
         let auto_empty = kind == "tooltip" || kind == "notification";
+        let icon = self.takes_drag_icon(w, kind, (i32::from(x), i32::from(y)));
         let declared = self.declared_kind(w);
         let type_ = declared.map_or(0, wmstate::initial_type);
         let (has_state, has_type, has_skip, has_focus, has_stick, has_unconstrained, has_workspace) =
@@ -8542,7 +8563,7 @@ impl State {
         let tag_show = self.tag(&toplevel, w);
         let title = self.title(w);
         send_title(&toplevel, &title);
-        if auto_empty {
+        if auto_empty || icon {
             let region = compositor.create_region(qh, ());
             surface.set_input_region(Some(&region));
             region.destroy();
@@ -9109,6 +9130,7 @@ impl State {
                     self.withdraw_to_frame(e.window);
                 }
                 self.hide(e.window, qh);
+                self.drag_icon_gone(e.window);
                 self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
                 if withdrawn {
@@ -9124,6 +9146,7 @@ impl State {
                     super::destroy_damage(&self.x, a.object);
                 }
                 self.hide(e.window, qh);
+                self.drag_icon_gone(e.window);
                 self.unshown_drop(e.window);
                 self.confine_window_gone(e.window);
                 self.early_gone(e.window);
@@ -9158,6 +9181,7 @@ impl State {
             Event::ConfigureNotify(e) if e.event == self.root => {
                 let (w, h) = (e.width + 2 * e.border_width, e.height + 2 * e.border_width);
                 self.unshown_configured(e.window, (e.x, e.y, w, h));
+                self.drag_icon_moved(e.window, (i32::from(e.x), i32::from(e.y)));
                 if let Some(c) = self.canvas.as_mut() {
                     c.restacked = true;
                     if let Some(m) = c.members.get_mut(&e.window) {
@@ -17460,6 +17484,30 @@ impl Dispatch<wl_callback::WlCallback, DragMark> for State {
     }
 }
 
+/// A `wl_display.sync` sent right after the `start_drag` of this source: when
+/// it comes back, the compositor has read it (`dnd::Dnd::start_read`).
+struct DndStarted(super::dnd::SourceId);
+
+impl Dispatch<wl_callback::WlCallback, DndStarted> for State {
+    fn event(
+        state: &mut Self,
+        _: &wl_callback::WlCallback,
+        event: wl_callback::Event,
+        mark: &DndStarted,
+        _: &WlConnection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_callback::Event::Done { .. } = event {
+            let (refused, cmds) = state.dnd.start_read(mark.0);
+            state.dnd_apply(cmds);
+            // the enter that came meanwhile raised nothing over P
+            if refused && let Some(w) = state.pointer_on.filter(|w| *w != state.root) {
+                state.raise_for_pointer(w);
+            }
+        }
+    }
+}
+
 impl Dispatch<wl_callback::WlCallback, FullscreenMark> for State {
     fn event(
         state: &mut Self,
@@ -18081,7 +18129,8 @@ impl State {
                 let cmds = self.dnd.p_enter(source, version, names);
                 self.dnd_apply(cmds);
             }
-            Some(Xdnd::Position { source, .. }) => {
+            Some(Xdnd::Position { source, root, .. }) => {
+                self.drag_icon_pointed(root);
                 let cmds = self.dnd.p_position(source, monotonic_millis());
                 self.dnd_apply(cmds);
             }
@@ -18229,11 +18278,14 @@ impl State {
                         crate::warning!("dnd: start_drag from unknown surface {origin}");
                         return;
                     };
-                    let Some(device) = self.data_device.as_ref() else {
+                    let object = object.clone();
+                    let Some(device) = self.data_device.clone() else {
                         crate::warning!("dnd: no wl_data_device for start_drag");
                         return;
                     };
-                    device.start_drag(Some(object), &surface, None, serial);
+                    let icon = self.new_desk_icon();
+                    device.start_drag(Some(&object), &surface, icon.as_ref(), serial);
+                    self.wl.display().sync(&self.qh, DndStarted(source));
                 }
                 Cmd::DestroySource { source } => {
                     if let Some(object) = self.dnd_sources.remove(&source) {

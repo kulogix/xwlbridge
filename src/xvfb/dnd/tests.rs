@@ -1043,6 +1043,9 @@ fn a_start_drag_mutter_ignored_after_a_leave_ends_at_the_first_sign() {
         assert_eq!(dnd.pointer_left(), (false, Vec::new()));
         assert!(dnd.holds_buttons() && !dnd.parks_pointer());
         assert_eq!(dnd.deadline(), None);
+        // the compositor has read the start_drag, and said nothing
+        assert_eq!(dnd.start_read(SRC), (false, Vec::new()));
+        assert!(dnd.holds_buttons());
         let end = [
             Cmd::DestroySource { source: SRC },
             status(false, XAction::None),
@@ -1082,6 +1085,62 @@ fn a_start_drag_mutter_ignored_after_a_leave_ends_at_the_first_sign() {
         assert!(dnd.p_leave(XS, 9).is_empty());
         assert!(dnd.idle(), "{dnd:?}");
     }
+}
+
+/// A pointer enter the compositor sent before it read the start_drag says
+/// nothing about the drag: the X buttons stay down, and the drag goes on once
+/// the compositor says that it runs. The icon of a GTK 4 drag made such
+/// enters (the pointer went onto it and back within some 10 ms), the buttons
+/// were released, and GTK ended its drag.
+#[test]
+fn an_enter_sent_before_start_drag_was_read_does_not_end_the_drag() {
+    let started = || {
+        let mut dnd = Dnd::new(D, false);
+        dnd.selection_owner(Some(XS), Some(held()));
+        assert_eq!(dnd.dragging(), Some(XS));
+        dnd.left_origin(0);
+        assert!(
+            !dnd.start_asked(),
+            "nothing asked before the types are known"
+        );
+        dnd.p_enter(XS, 5, strings(&[URIS]));
+        assert!(dnd.start_asked());
+        assert!(dnd.pointer_entered().is_empty(), "on its way");
+        assert!(dnd.holds_buttons() && dnd.start_asked());
+        dnd
+    };
+    // taken: the compositor says so before the answer to the sync
+    let mut dnd = started();
+    assert_eq!(dnd.pointer_left(), (false, Vec::new()));
+    dnd.source_target(SRC, None);
+    assert!(!dnd.start_asked());
+    assert_eq!(dnd.start_read(SRC), (false, Vec::new()));
+    assert!(dnd.holds_buttons());
+    assert_eq!(dnd.dragging(), Some(XS));
+    // an enter after that is a sign as before
+    assert!(dnd.pointer_entered().contains(&Cmd::ReleaseButtons));
+    assert_eq!(dnd.dragging(), None);
+    // refused: that enter counts once the start_drag is read
+    let mut dnd = started();
+    assert_eq!(
+        dnd.start_read(SRC),
+        (
+            true,
+            vec![
+                Cmd::DestroySource { source: SRC },
+                status(false, XAction::None),
+                Cmd::ReleaseButtons,
+                Cmd::UnmapProxy,
+            ]
+        )
+    );
+    assert!(!dnd.holds_buttons());
+    // the button let go on the way: the release is the pointer's, no drag
+    // can start any more
+    let mut dnd = started();
+    let (forward, _) = dnd.button_released();
+    assert!(forward && !dnd.holds_buttons());
+    assert_eq!(dnd.start_read(SRC), (false, Vec::new()), "of no drag now");
 }
 
 /// The origin window going away: nothing starts from it before the drag,
@@ -2435,6 +2494,7 @@ fn budget(b: [u8; 16]) -> Budget {
         modal: b[13],
         drags: b[14],
         x_drags: b[15],
+        popups: 0,
     }
 }
 
@@ -2569,6 +2629,28 @@ fn no_event_order_of_a_shell_grab_or_a_window_going_away_makes_a_wrong_request()
         ],
         3_000_000,
     );
+}
+
+/// The X drag with the held button's pointer on popups of the origin window
+/// and back at any time (each an enter with no drag running yet), with the
+/// foreign target's answers, RECORD's view and a shell grab: an enter that
+/// crosses the start_drag ends no drag the compositor runs.
+#[test]
+fn no_event_order_of_a_popup_under_the_held_pointer_ends_a_running_drag() {
+    for ((scenario, record), b) in [
+        (OUT, [1, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 1, 0, 0, 1]),
+        (OUT_RECORD, [1, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 0, 1, 0, 0, 1]),
+        (OUT, [1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 1, 0, 1]),
+    ] {
+        let popups = Budget {
+            popups: 2,
+            ..budget(b)
+        };
+        let n = model::explore(World::new(scenario, record, popups), 3_000_000)
+            .unwrap_or_else(|e| panic!("{scenario:?} record {record} budget {b:?}: {e}"));
+        eprintln!("{scenario:?} record {record} budget {b:?}, popups: {n} states");
+        assert!(n > 1000, "{n} states");
+    }
 }
 
 /// Applies `steps`, each one enabled where it is taken, and between them
@@ -2836,7 +2918,10 @@ fn deep_exploration_of_both_directions() {
 }
 
 fn big_budget() -> Budget {
-    budget([12, 12, 6, 12, 4, 2, 6, 2, 12, 12, 8, 1, 8, 1, 2, 2])
+    Budget {
+        popups: 3,
+        ..budget([12, 12, 6, 12, 4, 2, 6, 2, 12, 12, 8, 1, 8, 1, 2, 2])
+    }
 }
 
 /// Deeper than the exhaustive runs: long random paths with large budgets,

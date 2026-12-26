@@ -112,6 +112,9 @@ pub enum Ev {
     /// X button).
     ButtonPress(u32),
     ButtonRelease,
+    /// The `wl_display.sync` sent with a `start_drag` came back: the
+    /// compositor has read it.
+    StartRead(SourceId),
 }
 
 /// A drag's data source in the compositor (`MetaWaylandDataSource`).
@@ -220,6 +223,13 @@ impl Comp {
 
     pub fn dragging(&self) -> bool {
         self.grab.is_some()
+    }
+
+    /// The drag of the bridge's `source` runs.
+    fn runs(&self, source: SourceId) -> bool {
+        self.grab
+            .as_ref()
+            .is_some_and(|g| self.srcs[g.src].ours == Some(source))
     }
 
     /// The surface exists (its shown window was not destroyed).
@@ -534,6 +544,17 @@ impl Comp {
             g.focus = Surf::Nothing;
             g.focus_offer = None;
         }
+    }
+
+    /// The pointer of a held button goes onto a popup of W1's and back:
+    /// mutter keeps a held button's focus from other windows only, not from
+    /// surfaces of the same one
+    /// (`meta_wayland_pointer_get_implicit_grab_surface`), so the bridge gets
+    /// a leave and an enter each way. The leaves say nothing to its drag (the
+    /// buttons stay down in the probe and for the drag, `State`); the enter
+    /// back on W1 is what is modelled.
+    pub fn over_a_popup(&mut self) {
+        self.out.push_back(Ev::PointerEnter(Surf::Content(W1)));
     }
 
     /// Pointer motion within the focus.
@@ -903,26 +924,8 @@ impl Comp {
                     return Err("used_source: start_drag twice".into());
                 }
                 self.ours.insert(*source, (si, false, true));
-                if *origin == ORIGIN && !self.alive(Surf::Content(W1)) {
-                    return Err("start_drag from a destroyed surface".into());
-                }
-                // meta_wayland_seat_get_grab_info: the press still held,
-                // with the pointer's focus on the origin
-                // (pointer_can_grab_surface); else the request is ignored
-                if !self.button
-                    || self.pfocus != Some(Surf::Content(W1))
-                    || *origin != ORIGIN
-                    || *serial != self.press_serial
-                    || self.grab.is_some()
-                {
-                    return Ok(());
-                }
-                self.srcs[si].started = true;
-                self.srcs[si].user = self.modifier;
-                // the drag grab gives the pointer no focus
-                self.pfocus = None;
-                self.out.push_back(Ev::PointerLeave);
-                self.begin(si);
+                self.start_drag(si, *origin, *serial)?;
+                self.out.push_back(Ev::StartRead(*source));
             }
             Cmd::DestroySource { source } => {
                 let Some(&(si, destroyed, asked)) = self.ours.get(source) else {
@@ -950,6 +953,31 @@ impl Comp {
             }
             other => return Err(format!("not a Wayland request: {other:?}")),
         }
+        Ok(())
+    }
+
+    /// `data_device_start_drag` of the bridge's source `si`.
+    fn start_drag(&mut self, si: usize, origin: u32, serial: u32) -> Result<(), String> {
+        if origin == ORIGIN && !self.alive(Surf::Content(W1)) {
+            return Err("start_drag from a destroyed surface".into());
+        }
+        // meta_wayland_seat_get_grab_info: the press still held, with the
+        // pointer's focus on the origin (pointer_can_grab_surface); else the
+        // request is ignored
+        if !self.button
+            || self.pfocus != Some(Surf::Content(W1))
+            || origin != ORIGIN
+            || serial != self.press_serial
+            || self.grab.is_some()
+        {
+            return Ok(());
+        }
+        self.srcs[si].started = true;
+        self.srcs[si].user = self.modifier;
+        // the drag grab gives the pointer no focus
+        self.pfocus = None;
+        self.out.push_back(Ev::PointerLeave);
+        self.begin(si);
         Ok(())
     }
 
@@ -1006,6 +1034,8 @@ pub enum Step {
     /// A shell grab takes the pointer while the button is held.
     ModalGrab,
     ModalEnd,
+    /// With the button held on W1: onto a popup of W1's and back.
+    Popup,
     SelectionOffer,
     ForeignAccept(bool),
     ForeignActions(u32, u32),
@@ -1050,6 +1080,8 @@ pub struct Budget {
     pub drags: u8,
     /// The X app's drags (the user's presses on W1), one after the other.
     pub x_drags: u8,
+    /// The held button's pointer onto a popup of W1's and back.
+    pub popups: u8,
 }
 
 /// Which scenario the world plays.
@@ -1180,6 +1212,8 @@ pub struct World {
     x_time: u32,
     /// The Escape step's keyboard enter belongs to the batch being delivered.
     escape: bool,
+    /// A pointer enter was in the batch being delivered.
+    of_enter: bool,
 }
 
 const MIMES: [&str; 2] = ["text/uri-list", "text/plain;charset=utf-8"];
@@ -1204,6 +1238,8 @@ fn x_types(n: u8, enter: bool) -> Vec<String> {
 struct Batch {
     cmds: Vec<Cmd>,
     gone: Option<XWindow>,
+    /// The bridge made it of a pointer enter.
+    of_enter: bool,
 }
 
 impl World {
@@ -1237,6 +1273,7 @@ impl World {
             next_key: 1,
             x_time: 5000,
             escape: false,
+            of_enter: false,
         }
     }
 
@@ -1581,8 +1618,10 @@ impl World {
                     Surf::Content(w) | Surf::Header(w) if !self.x.gone.contains(&w) => Some(w),
                     _ => None,
                 };
+                self.of_enter = true;
                 self.dnd.pointer_entered()
             }
+            Ev::StartRead(s) => self.dnd.start_read(s).1,
             Ev::ButtonPress(serial) => {
                 // the bridge presses the X button on the window it knows
                 // the pointer is on
@@ -1744,6 +1783,13 @@ impl World {
             if self.comp.modal && !self.comp.button {
                 v.push(Step::ModalEnd);
             }
+            if b.popups > 0
+                && self.comp.button
+                && !dragging
+                && self.comp.pfocus == Some(Surf::Content(W1))
+            {
+                v.push(Step::Popup);
+            }
             if b.p_msgs > 0 {
                 if self.x.xs_active && self.x.mapped && !self.x.p_session {
                     v.push(Step::PEnter);
@@ -1809,8 +1855,10 @@ impl World {
             self.c2s.push_back(Batch {
                 cmds: std::mem::take(&mut self.pending),
                 gone: self.pending_gone.take(),
+                of_enter: std::mem::take(&mut self.of_enter),
             });
         }
+        self.of_enter = false;
         if !self.comp.out.is_empty() {
             self.s2c.push_back(self.comp.out.drain(..).collect());
         }
@@ -1867,6 +1915,18 @@ impl World {
             Step::Process => {
                 let b = self.c2s.pop_front().unwrap();
                 for c in &b.cmds {
+                    // a drag the compositor runs with the button held ends by
+                    // the user, a window or the X source, never because the
+                    // pointer entered a window before it began: the X source
+                    // would see its button let go, and its drag is lost
+                    if let Cmd::DestroySource { source } = c
+                        && b.of_enter
+                        && self.comp.runs(*source)
+                    {
+                        return Err(format!(
+                            "a pointer enter sent before start_drag was read ended the drag of {source:?}, which runs"
+                        ));
+                    }
                     self.comp.process(c)?;
                 }
                 if let Some(w) = b.gone {
@@ -1921,6 +1981,10 @@ impl World {
                 self.comp.modal_grab();
             }
             Step::ModalEnd => self.comp.modal_end(),
+            Step::Popup => {
+                self.budget.popups -= 1;
+                self.comp.over_a_popup();
+            }
             Step::Motion => {
                 self.budget.motion -= 1;
                 self.comp.motion();
@@ -2241,6 +2305,7 @@ impl World {
             | Step::Escape
             | Step::ModalGrab
             | Step::ModalEnd
+            | Step::Popup
             | Step::SelectionOffer
             | Step::ForeignAccept(_)
             | Step::ForeignActions(..)

@@ -30,8 +30,9 @@
 //!   mutter ignore the `start_drag`). Proof that no drag of the bridge's
 //!   runs ends it as if it never started: a button release still delivered
 //!   to the pointer (mutter's drag grab takes every button event while it
-//!   runs), a `wl_pointer.enter` (it sends none either), another drag's
-//!   enter (one drag at a time).
+//!   runs), a `wl_pointer.enter` (it sends none either; one that comes
+//!   before the compositor has read `start_drag` proves nothing,
+//!   [`Outbound::start_read`]), another drag's enter (one drag at a time).
 //! - **Over another client's surface** (or none): P stays mapped and the X
 //!   pointer parked on it. Each `XdndPosition` to P is answered with an
 //!   `XdndStatus` saying what the Wayland target says (accept: the source
@@ -221,6 +222,12 @@ struct Drag {
     /// The compositor showed the drag runs: an event of the source (the
     /// first comes as the drag starts), and so an enter of the own offer.
     confirmed: bool,
+    /// The compositor has not read `start_drag` yet ([`Outbound::start_read`]
+    /// says when it has): a pointer enter that comes now was sent before it.
+    asked: bool,
+    /// Such an enter came: once `start_drag` is read, no drag runs unless
+    /// the compositor said that one does.
+    entered: bool,
     own: Option<Own>,
     /// An own offer kept after its surface went away under the drag, until
     /// the source is destroyed (see the module's last paragraph).
@@ -497,8 +504,74 @@ impl Outbound {
     /// focus while it does), so an open drag of the bridge's never started
     /// or ended unseen; it ends and the X buttons its leave kept are
     /// released, at the enter as Xwayland releases held buttons.
+    ///
+    /// Not so an enter that comes before the compositor has read
+    /// `start_drag`: it was sent before that, and says nothing about the
+    /// drag. Releasing the buttons there ended the X source's drag under
+    /// the Wayland one that started a moment later. It counts once
+    /// `start_drag` is read ([`Outbound::start_read`]).
     pub fn pointer_entered(&mut self, offers: &mut Offers, out: &mut Vec<Cmd>) {
+        if self.start_asked() {
+            if let Phase::Drag(d) = &mut self.phase {
+                d.entered = true;
+            }
+            return;
+        }
         self.no_drag_runs(offers, true, out);
+    }
+
+    /// `start_drag` is on its way: neither an event of the source nor
+    /// [`Outbound::start_read`] has come.
+    pub fn start_asked(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d) if d.asked && !d.confirmed && Self::open(d))
+    }
+
+    /// The compositor has read the `start_drag` of `source` (a
+    /// `wl_display.sync` sent right after it came back). A drag it took has
+    /// told the source so by now; if it told nothing and the pointer has
+    /// entered a window meanwhile, none runs, as at any other enter: true
+    /// then.
+    pub fn start_read(
+        &mut self,
+        offers: &mut Offers,
+        source: SourceId,
+        out: &mut Vec<Cmd>,
+    ) -> bool {
+        let Some(d) = self.drag().filter(|d| d.source == source) else {
+            return false;
+        };
+        d.asked = false;
+        let refused = d.entered && !d.confirmed && Self::open(d);
+        if refused {
+            self.no_drag_runs(offers, true, out);
+        }
+        refused
+    }
+
+    /// An X client's drag that has not left the window it started in (or
+    /// cannot leave X).
+    pub fn in_window(&self) -> bool {
+        matches!(self.phase, Phase::Armed { .. } | Phase::Declined { .. })
+    }
+
+    /// The compositor runs the bridge's drag: it has said so, and the button
+    /// is held.
+    pub fn drag_runs(&self) -> bool {
+        matches!(&self.phase, Phase::Drag(d) if d.confirmed && Self::open(d))
+    }
+
+    /// The owner of `XdndSelection` whose drag goes on: an X client took it
+    /// with a button held on a shown window, and the button has not been
+    /// let go, whether the drag is still in its window, on its way out, or
+    /// a Wayland drag of the bridge's.
+    pub fn dragging(&self) -> Option<XWindow> {
+        match &self.phase {
+            Phase::Idle => None,
+            Phase::Armed { owner, .. }
+            | Phase::Probing { owner, .. }
+            | Phase::Declined { owner, .. } => Some(*owner),
+            Phase::Drag(d) => Self::open(d).then_some(d.owner),
+        }
     }
 
     /// `wl_pointer.leave`: whether it may release the X buttons. The leave
@@ -557,6 +630,8 @@ impl Outbound {
             names,
             xs,
             confirmed: false,
+            asked: true,
+            entered: false,
             own: None,
             parked: None,
             has_target: false,

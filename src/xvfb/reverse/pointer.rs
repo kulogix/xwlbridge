@@ -84,7 +84,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     .data::<Target>()
                     .copied()
                     .or_else(|| surface.data::<Window>().map(|w| Target::Content(*w)));
-                if at.is_none_or(|(w, _)| !state.only_surface_changed(w, target)) {
+                if at.is_none_or(|(w, _)| {
+                    !state.only_surface_changed(w, target) && !state.drag_stays_in(w)
+                }) {
                     state.leave_now();
                 }
                 let Some((w, (sx, sy))) = at else {
@@ -113,7 +115,9 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                     return;
                 }
                 if std::mem::take(&mut state.leave_due) {
-                    // from one surface of `w` to another: its motion follows
+                    // from one surface of `w` to another, or from its drag's
+                    // window to a popup of that: its motion follows
+                    state.pointer_on = Some(w);
                     state.pointer_s = Some((sx, sy));
                     state.pointer_target = target;
                     state.enter_serial = serial;
@@ -172,9 +176,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for State {
                 // meta-wayland-seat.c:202, meta-wayland-pointer.c:1658), so
                 // the leave is motion outside it, not a wl_pointer.leave
                 if !state.buttons_down.is_empty()
-                    && state
-                        .held_on
-                        .is_some_and(|origin| origin != w || state.outside_window(origin, (sx, sy)))
+                    && state.held_on.is_some_and(|origin| {
+                        if origin == w {
+                            state.outside_window(origin, (sx, sy))
+                        } else {
+                            !state.drag_stays_in(w)
+                        }
+                    })
                 {
                     state.dnd_origin_left();
                 }
@@ -398,7 +406,10 @@ impl State {
             &mut self.axis_discrete_seen,
         );
         self.axis_v120 = (0, 0);
-        if w != self.root {
+        // (`start_drag` on its way: P stays above every window, for the X
+        // source to go on with it until the compositor has said where the
+        // drag is)
+        if w != self.root && !self.dnd.start_asked() {
             // the reverse pointer must hit this window, not one stacked
             // above it on the X screen
             self.raise_for_pointer(w);
@@ -438,6 +449,22 @@ impl State {
     /// busy meanwhile reads both in one turn.
     fn only_surface_changed(&self, w: Window, target: Option<Target>) -> bool {
         self.pointer_on == Some(w) && self.pointer_target != target && !self.grab_asked
+    }
+
+    /// Whether an X app's drag that is still in the window it started in stays
+    /// inside X as the pointer goes to `w`: that window, or one on the same
+    /// toplevel (a popup of it, a menu the drag opened). Mutter gives a held
+    /// button's pointer to the surfaces of its toplevel, each with a leave and
+    /// an enter; on GNOME's own Xwayland nothing leaves the window then, and
+    /// the X source finds the popup by the X pointer.
+    fn drag_stays_in(&self, w: Window) -> bool {
+        !self.buttons_down.is_empty()
+            && !self.grab_asked
+            && self.dnd.in_window()
+            && self
+                .held_on
+                .and_then(|origin| self.toplevel_of(origin))
+                .is_some_and(|top| self.toplevel_of(w) == Some(top))
     }
 
     /// Carries out a `wl_pointer.leave` that came with a button down, unless

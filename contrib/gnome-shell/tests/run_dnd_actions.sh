@@ -13,6 +13,10 @@
 #
 #   dbus-run-session -- bash contrib/gnome-shell/tests/run_dnd_actions.sh /path/to/xwlbridge xvfb
 #
+# The rows x4-... drag out of a GTK 4 X app's window, whose icon is right under the pointer: a selected word and a row
+# that is its own icon, into the same window, into another X app's and into a native one, three times each and each time
+# faster.  Every drag must arrive, with the icon at the pointer over the target.
+#
 # OUT=dir keeps the logs (each side's peer logs, the bridge log's slice of each B run).  ONLY=a,b runs the
 # named rows.  REPEAT=n then runs x-x-escape n more times on B and counts, from the bridge's -verbose log,
 # the runs whose `wl_data_source cancelled` and drag-ending `wl_keyboard enter` carrying KEY_ESC (evdev 1)
@@ -55,7 +59,18 @@ export default class Probe extends Extension {
     enable() {
         this._id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 80, () => {
             const wins = global.get_window_actors().map(a => a.meta_window);
-            GLib.file_set_contents('$OUT/desk.jsonl', wins.map(row).join('\n') + '\n');
+            // a drag's icon: a small window without a title of the peers', or the compositor's own actor for it
+            const icons = global.get_window_actors().filter(a => a.mapped && !(a.meta_window.get_title() ?? '').startsWith('dnd-'))
+                .map(a => { const r = a.meta_window.get_buffer_rect(); return [r.x, r.y, r.width, r.height]; });
+            for (const a of global.compositor.get_feedback_group().get_children()) {
+                const c = a.mapped && a.get_first_child();
+                if (c) icons.push([...c.get_transformed_position(), c.width, c.height].map(Math.round));
+            }
+            const [px, py] = global.get_pointer();
+            const at = icons.some(([x, y, w, h]) => w > 8 && w < 500 && h < 200 &&
+                px >= x - 3 && px <= x + w + 3 && py >= y - 3 && py <= y + h + 3);
+            GLib.file_set_contents('$OUT/desk.jsonl', wins.map(row).join('\n') +
+                '\n' + JSON.stringify({pointer: [Math.round(px), Math.round(py)], icon: at}) + '\n');
             try {
                 const [ok, c] = GLib.file_get_contents('$OUT/cmd');
                 if (ok) {
@@ -361,6 +376,90 @@ run_case() { # name srole trole keys [prefer] [source args]
   row "$name" "$r" "$b"
 }
 
+# x4_side NAME SIDE PART TARGET: three drags of PART (word, row) out of a GTK 4 X window into TARGET: self (the same
+# window), x (another X app's), wl (a native one); the facts: how many arrived, and how many had the icon at the pointer
+# over the target
+x4_side() {
+  local name=$1 side=$2 part=$3 target=$4 disp auth="" p1 p2="" dst=dnd-x4 to=entry n o arrived='' icons='' yes log
+  if [ "$side" = B ]; then disp=:20; else
+    [ -n "$RX" ] || { echo "no-R"; return; }
+    disp=$RX; auth=$RXAUTH
+  fi
+  [ "$part" = row ] && to=label
+  local dir="$OUT/$name.$side"; rm -rf "$dir"; mkdir -p "$dir"
+  gone || { echo "stale-windows"; return; }
+  p1=$(DISPLAY=$disp XAUTHORITY=$auth GDK_BACKEND=x11 peer g4-window "$dir/source" --title dnd-x4); log="$dir/source"
+  case $target in
+    x) p2=$(DISPLAY=$disp XAUTHORITY=$auth GDK_BACKEND=x11 peer g4-window "$dir/target" --title dnd-to) ;;
+    wl) p2=$(GDK_BACKEND=wayland peer g4-window "$dir/target" --title dnd-to) ;;
+  esac
+  [ -z "$p2" ] || { dst=dnd-to; log="$dir/target"; }
+  if ! wait_ready "$dir/source" || ! wait_ready "$log"; then
+    kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null; echo "no-peer ($(tail -c 300 "$dir/source.log" | tr '\n' ' '))"; return
+  fi
+  cmd "move	dnd-x4	100	120"
+  [ -z "$p2" ] || cmd "move	dnd-to	700	160"
+  local start=0; [ "$side" = B ] && start=$(stat -c %s "$OUT/bridge.log")
+  local sx sy tx ty i step dx dy
+  read -r sx sy <<<"$(spot "$dir/source" dnd-x4 "$part")"
+  read -r tx ty <<<"$(spot "$log" $dst $to)"
+  echo "$sx $sy | $tx $ty" >"$dir/rects"
+  # the first 12 pixels towards the target, past GTK's drag threshold
+  dx=$(( tx - sx > 12 ? 12 : tx - sx < -12 ? -12 : tx - sx )) dy=$(( ty - sy > 12 ? 12 : ty - sy < -12 ? -12 : ty - sy ))
+  for step in 25 12 6; do
+    [ -z "$p2" ] || { n=$(count "$log" reset); kill -USR1 $p2; more "$log" reset "$n"; }
+    n=$(count "$dir/source" reset); kill -USR1 $p1; more "$dir/source" reset "$n"
+    if [ "$part" = word ]; then
+      # (the first clicks on a window that has just come can go astray)
+      o=$(count "$dir/source" selected)
+      for i in 1 2 3; do input "$name.$side.$step.select$i" move "$sx" "$sy" sleep 50 click sleep 60 click; more "$dir/source" selected "$o" 20 && break; done
+    fi
+    n=$(count "$log" got) o=$(count "$log" over)
+    # (no third click: later than GTK's double-click time)
+    input "$name.$side.$step.begin" sleep 450 press "$sx" "$sy" sleep 100 move $((sx + dx)) $((sy + dy)) sleep 30 move $((sx + dx)) $((sy + dy + 1))
+    icon_at $((sx + dx)) $((sy + dy + 1))
+    local c=()
+    for i in $(seq 1 14); do c+=(move $(( sx + dx + (tx - sx - dx) * i / 14 )) $(( sy + dy + (ty - sy - dy) * i / 14 )) sleep $step); done
+    input "$name.$side.$step.over" "${c[@]}"
+    # let go once the target has heard of the drag and then of one more motion (by which the source has its first answer),
+    # and the app has moved its icon there
+    if more "$log" over "$o"; then o=$(count "$log" over); input "$name.$side.$step.on" move $((tx + 1)) "$ty"; more "$log" over "$o"; fi
+    yes=0; icon_at $((tx + 1)) "$ty" && yes=1; icons+=$yes
+    input "$name.$side.$step" release
+    yes=0; more "$log" got "$n" && yes=1; arrived+=$yes
+  done
+  kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
+  [ "$side" = B ] && tail -c +$((start + 1)) "$OUT/bridge.log" >"$dir/bridge.slice"
+  echo "begin=yes arrived=$arrived icon-at-the-pointer=$icons down=$(left_down "$disp" "$auth" "$side") ## places=$(tr ' ' , <"$dir/rects")"
+}
+# icon_at X Y: until the desktop's pointer is at X Y with a drag's icon beside it, 2 s at most
+icon_at() { local i; for i in $(seq 40); do grep -q "\"pointer\":\[$1,$2\],\"icon\":true" "$OUT/desk.jsonl" && return 0; sleep 0.05; done; return 1; }
+# spot LOG TITLE PART: where a part of a g4-window peer is on the desktop
+spot() {
+  python3 - "$1" "$(rect "$2")" "$3" <<'P'
+import json, sys
+ready = [e for e in map(json.loads, open(sys.argv[1])) if e['event'] == 'ready'][-1]
+x, y, w, h = map(int, sys.argv[2].split())
+px, py = ready['parts'][sys.argv[3]]
+# (a title bar drawn by GNOME or the bridge is above the content)
+print(x + px, y + h - ready['size'][1] + py)
+P
+}
+count() { local n; n=$(grep -c "\"event\": \"$2\"" "$1" 2>/dev/null); echo "${n:-0}"; }
+# more LOG EVENT N [T]: until LOG has more than N of EVENT, T/20 s at most (5 s)
+more() { local i; for i in $(seq "${4:-100}"); do [ "$(count "$1" "$2")" -gt "$3" ] && return 0; sleep 0.05; done; return 1; }
+x4_case() { # name part target
+  [ -n "${ONLY:-}" ] && ! echo ",$ONLY," | grep -q ",$1," && return 0
+  local r b
+  r=$(x4_side "$1" R "$2" "$3"); b=$(x4_side "$1" B "$2" "$3")
+  row "$1" "$r" "$b"
+}
+
+x4_case x4-word-self word self
+x4_case x4-row-self row self
+x4_case x4-word-x word x
+x4_case x4-word-wl word wl
+x4_case x4-row-wl row wl
 for k in plain shift-before shift-before-letgo shift-mid shift-letgo ctrl-mid alt-mid escape ctrl-before-shift-tap; do
   run_case "x-x-$k" x-source x-target "$k"
 done

@@ -731,7 +731,7 @@ impl State {
     }
 
     /// `w`'s shown toplevel (itself, or a popup's parent chain).
-    fn toplevel_of(&self, mut w: Window) -> Option<Window> {
+    pub(super) fn toplevel_of(&self, mut w: Window) -> Option<Window> {
         for _ in 0..64 {
             match &self.windows.get(&w)?.role {
                 Role::Popup { parent, .. } => w = *parent,

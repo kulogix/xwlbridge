@@ -82,8 +82,21 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
                 }
                 on_keyboard_enter(&mut state.keyboard_left, &mut state.keyboard_on, w);
                 // keys and modifiers already held: latch the modifiers for the next key or button, as Xwayland
-                // marks the held keys down when the keyboard comes (XTest would deliver a KeyPress instead)
-                let held = held_latches(&state.modmap, &keys);
+                // marks the held keys down when the keyboard comes (XTest would deliver a KeyPress instead).
+                // Not those that are down in X already, kept or pressed for the drag that has just ended: a
+                // latch beside such a key outlasts its release until the desktop's next `modifiers`, and a
+                // client would hear of the modifier once more
+                let up: Vec<u8> = keys
+                    .chunks_exact(4)
+                    .filter(|b| {
+                        let key = u32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
+                        !u8::try_from(key.saturating_add(8))
+                            .is_ok_and(|kc| state.keys_held.contains(kc))
+                    })
+                    .flatten()
+                    .copied()
+                    .collect();
+                let held = held_latches(&state.modmap, &up);
                 // mutter's modifiers follow: set and report all of them again (latches, layout)
                 state.kbd_state.reset();
                 state.kbd_state.set_held(held);

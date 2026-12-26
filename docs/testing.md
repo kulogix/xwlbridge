@@ -448,8 +448,10 @@ The others:
   the default 40), one that ends after it copied, and one that copies while the one before it still hands over its text.
   It needs wl-clipboard, xclip, python3-xlib and python3-gi.
 - `run_dnd_actions.sh BRIDGE [xvfb|xvnc|xwayland]`: drags between X and Wayland apps with Shift, Ctrl, Alt and Escape,
-  each compared with the same drag on GNOME's own Xwayland. It needs python3-gi with GTK 3 and GTK 4, python3-xlib and
-  xinput.
+  each compared with the same drag on GNOME's own Xwayland. The rows `x4-...` drag a selected word and a list row out of
+  a GTK 4 X window, whose icon is right under the pointer: into the same window, another X app's and a native one, three
+  times each and each time faster. Every one must arrive, with the icon at the pointer (22 rows, of which one differs by
+  design). `ONLY=x4-word-self,...` runs single rows. It needs python3-gi with GTK 3 and GTK 4, python3-xlib and xinput.
 - `run_frame_sync.sh BRIDGE [xvnc|xvfb|xwayland]`: `_NET_WM_SYNC_REQUEST`, `_NET_WM_FRAME_DRAWN` and
   `_NET_WM_FRAME_TIMINGS`, on GNOME's own Xwayland and on the bridge: resize drags, maximising, first frames, dialogs
   and menus, and animations (see [no-split.md](./no-split.md#window-decorations)). It prints a table of the times. It

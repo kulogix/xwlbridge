@@ -182,7 +182,9 @@ pub enum Cmd {
         mimes: Vec<String>,
         actions: u32,
     },
-    /// `wl_data_device.start_drag(source, origin, no icon, serial)`.
+    /// `wl_data_device.start_drag(source, origin, icon, serial)`, the icon a
+    /// surface of the caller's, then a `wl_display.sync` whose answer goes to
+    /// [`Dnd::start_read`].
     StartDrag {
         source: SourceId,
         origin: u32,
@@ -512,6 +514,34 @@ impl Dnd {
         let mut out = Vec::new();
         self.outbound.pointer_entered(&mut self.offers, &mut out);
         out
+    }
+
+    /// The compositor has read the `start_drag` of `source`: whether an enter
+    /// that came before it now counts ([`outbound::Outbound::start_read`]).
+    pub fn start_read(&mut self, source: SourceId) -> (bool, Vec<Cmd>) {
+        let mut out = Vec::new();
+        let refused = self.outbound.start_read(&mut self.offers, source, &mut out);
+        (refused, out)
+    }
+
+    /// See [`outbound::Outbound::start_asked`].
+    pub fn start_asked(&self) -> bool {
+        self.outbound.start_asked()
+    }
+
+    /// See [`outbound::Outbound::in_window`].
+    pub fn in_window(&self) -> bool {
+        self.outbound.in_window()
+    }
+
+    /// See [`outbound::Outbound::drag_runs`].
+    pub fn drag_runs(&self) -> bool {
+        self.outbound.drag_runs()
+    }
+
+    /// See [`outbound::Outbound::dragging`].
+    pub fn dragging(&self) -> Option<XWindow> {
+        self.outbound.dragging()
     }
 
     /// `wl_pointer.leave`: whether it may release the X buttons.
