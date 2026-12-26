@@ -17,11 +17,13 @@ that opens over it while it is frozen; the click is beside the dialog), xs (one 
 and takes it off FREEZE ms later; not among the default cases), g3 (GTK 3 with its own title bar) or g4 (GTK 4).
 FREEZE: ms.
 HOW: still (the pointer does not move at all), small (3 pixels and back before the click), far (150 pixels inside the
-window and back), title (it rests on the title bar: a double click) or during (a click half way through the freeze, and
-one after it).
+window and back), title (it rests on the title bar: a double click), during (a click half way through the freeze, and
+one after it; for x and g3 no default case, see run_first_click.sh), late (the extension's first report of where the
+window is comes after the pointer is on it, and then the click) or held (it comes between the press and the release of
+a first click, and then a second one).
 
 Checked for each case: the new window misses no more clicks on B than on R, whether the window behind gets them or
-nobody does. SPDX-License-Identifier: MIT
+nobody does, and gets them at the same point as on R (x, xf, xd and g4 windows say where). SPDX-License-Identifier: MIT
 """
 import json
 import os
@@ -31,7 +33,8 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CASES = ('x:0:still x:40:still x:100:still x:400:still x:1000:still xf:400:still xd:1000:still g3:100:still g4:0:still '
-         'x:400:small g4:0:small x:400:far g4:0:far xf:400:title g3:100:title g4:0:title xf:1000:during')
+         'x:400:small g4:0:small x:400:far g4:0:far xf:400:title g3:100:title g4:0:title xf:1000:during '
+         'x:0:late xf:0:late g3:0:late g4:0:late x:0:held xf:0:held g3:0:held g4:0:held')
 
 
 def now():
@@ -216,6 +219,7 @@ class Bench:
 
     def trial(self, side, case):
         kind, freeze, how = case.split(':')
+        self.shell.call('Tell')
         rest = self.rest_at(side, kind, how)
         if not rest:
             return {'error': 'no window to learn the place from'}
@@ -224,6 +228,8 @@ class Bench:
         self.shell.pointer(['move', x + 40, y + 30], ['sleep', 40], ['move', x, y], ['sleep', 40], ['down'],
                            ['sleep', 40], ['up'], ['sleep', 700])
         n0 = len(self.behind())
+        if how in ('late', 'held'):
+            self.shell.call('Hold')
         w = self.open(side, kind, int(freeze))
         t = {}
         if how == 'during':
@@ -238,6 +244,10 @@ class Bench:
             n0 = len(self.behind())
         got = self.wait(lambda: (lambda s: s if s and s['painted'] else None)(self.shell.window(w[0])))
         time.sleep(0.6 + (int(freeze) / 1000 if kind == 'xs' else 0))
+        if how == 'late' and self.shell.call('Tell') == 0 and side == 'B':
+            self.close(*w)
+            return {'error': 'the first report did not wait'}
+        time.sleep(0.3 if how == 'late' else 0)
         got = self.shell.window(w[0])
         if not got or not got['painted']:
             self.close(*w)
@@ -255,13 +265,19 @@ class Bench:
             click = [s for m in path for s in (m, ['sleep', 12])] + [['sleep', 120], *click]
         elif how == 'title':
             click = [*click, ['sleep', 80], *click]
+        elif how == 'held':
+            click = [['down'], ['sleep', 150], ['tell'], ['sleep', 250], ['up'], ['sleep', 700], *click]
         started = now()
-        self.shell.pointer(*click)
+        told = self.shell.pointer(*click)
         time.sleep(0.4)
         t['max'] = bool((self.shell.window(w[0]) or {}).get('max'))
         t['behind'] = sum(e[1] == 'press' for e in self.behind()[n0:])
         events = self.close(*w)
+        if side == 'B' and '0' in told:
+            return {'error': 'the first report did not wait'}
         t['front'] = sum(e[1] == 'press' for e in events)
+        # where in the window (a GTK 3 one does not say), the releases too for the plain X windows
+        t['at'] = [[round(v) for v in e[-2:]] for e in events if e[1] in ('press', 'release') and len(e) > 3]
         t['painted'] = got['painted']
         t['entered'] = next((e[0] for e in events if e[1] == 'enter' and e[0] < started), None)
         t['even'] = next((e[0] for e in reversed(events) if e[1] in ('counter', 'draw', 'draw_end')), None)
@@ -273,6 +289,9 @@ def run():
     b.start()
     sides = os.environ.get('TARGETS', 'R B').split()
     cases = (os.environ.get('CASES') or CASES).split()
+    if os.environ.get('NO_EXTENSION'):
+        cases = [c for c in cases if not c.endswith((':late', ':held'))]
+        print('this GNOME Shell does not load the window extension: no case late or held')
     n = int(os.environ.get('N', 5))
     rows = {(c, s): [] for c in cases for s in sides}
     with open(os.path.join(b.out, 'trials.jsonl'), 'a', buffering=1) as f:
@@ -292,7 +311,9 @@ def run():
         text = []
         for s in sides:
             r = [t for t in rows[c, s] if 'error' not in t]
-            nobody = sum(not (t['behind'] or t['front'] or t['max']) for t in r)
+            # (the GTK 3 window notes each press twice)
+            presses = 1 if not c.endswith('held') else 4 if c.startswith('g3') else 2
+            nobody = sum(not t['behind'] and t['front'] < presses and not t['max'] for t in r)
             lost[s] = sum(t['behind'] > 0 for t in r) + nobody
             extra = f', {nobody} of them to nobody' if nobody else ''
             if c.endswith('title'):
@@ -303,7 +324,14 @@ def run():
             if len(r) < n:
                 print(f'FAIL {c} on {s}: {n - len(r)} without a result: {[t["error"] for t in rows[c, s] if "error" in t]}')
                 failed += 1
-        bad = 'B' in lost and lost['B'] > lost.get('R', 0)
+        # (a pixel apart is the same point: the title bars of the two can differ by 2 px, and the pointer rests in the
+        # middle of the window)
+        points = {s: {tuple(p) for t in rows[c, s] for p in t.get('at', [])} for s in sides}
+        moved = len(points) == 2 and [p for p in points['B'] if not any(abs(p[0] - q[0]) < 2 and abs(p[1] - q[1]) < 2
+                                                                        for q in points['R'])]
+        if moved:
+            text.append(f'on B at {sorted(points["B"])}, on R at {sorted(points["R"])}')
+        bad = bool(moved) or 'B' in lost and lost['B'] > lost.get('R', 0)
         failed += bad
         print(f'{"FAIL" if bad else "ok  "} {c:16} {"; ".join(text)}')
     print(f'run_first_click.sh: {failed} failed')

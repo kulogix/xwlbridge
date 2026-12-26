@@ -99,7 +99,11 @@ still be closing that one when the bridge's first calls for the new one arrive).
   client's own resize here, and GTK resizes itself at a scale change while the desktop moves it): one X round
   trip per desktop move, about 60 a second during a drag, and the grab is released at once.
 - **Placement at map.** A window with USPosition, or PPosition other than 0,0, in WM_NORMAL_HINTS opens at that
-  position (`SetInitialPosition`); other windows are placed by GNOME and the X window follows.
+  position (`SetInitialPosition`); other windows are placed by GNOME and the X window follows. If the pointer is on
+  the window before the bridge has heard of its place, which a busy machine can do, the X pointer goes along to the
+  same point of it. With a button down on the window, both wait until the button is up. Any other move under a
+  resting pointer, a change of the scale or the monitors included, leaves the X pointer where it is on the X screen,
+  as on GNOME's own Xwayland.
 - **Stacking.** GNOME is the only stacking authority: X's stacking order of the shown windows follows
   `Restacked`, which lists the windows that are not showing (minimised, on another workspace) at the bottom:
   they stay mapped in X, and must not take the pointer of a window above them on the desktop. `Stacking` carries

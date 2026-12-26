@@ -437,9 +437,14 @@ The others:
 - `run_first_click.sh BRIDGE [xvnc|xvfb|xwayland]`: a click where a window has just opened under the resting pointer, over
   a native window that fills the desktop. X windows whose sync counter freezes them for 0 to 1000 ms before their first
   frame, GTK 3 and GTK 4 windows and one with a dialog open there; then comes a click with the pointer at rest, after a
-  move of 3 or of 150 pixels inside the window, a double click on the title bar, and a click during the freeze. It fails
-  when the new window misses more of them than on GNOME's own Xwayland (`N` windows for each case, 5 by default). It
-  runs on GNOME 46 too, and needs python3-xlib and python3-gi with GTK 3 and GTK 4.
+  move of 3 or of 150 pixels inside the window, a double click on the title bar, and a click during the freeze. In the
+  cases `late` and `held` the extension's first report of where the window is waits until the pointer is on it, or until
+  the button is down on it. The suite fails when the new window misses more clicks than on GNOME's own Xwayland, or gets
+  them elsewhere (`N` windows for each case, 5 by default). `CASES="x:1000:during g3:1000:during"` are not default cases,
+  because they come out red: on the bridge a click half way through the freeze goes to the window behind, since the new
+  one is not there yet; on GNOME's own Xwayland it goes to the new one, which is a black box meanwhile. The suite runs on
+  GNOME 46 too, without the cases `late` and `held` (the window extension needs GNOME 49), and needs python3-xlib and
+  python3-gi with GTK 3 and GTK 4.
 - `run_recordmonitor_guard.sh BRIDGE [guard|force]`: `-recordmonitor` while a second monitor is disabled and enabled
   again, `CYCLES` (default 10) times. On mutter older than 51 the bridge must refuse RecordMonitor and the shell must
   survive; `force` overrides the refusal and only reports whether the shell survives (see

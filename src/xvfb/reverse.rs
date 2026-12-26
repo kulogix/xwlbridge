@@ -166,6 +166,8 @@ mod limits;
 // a shown surface across a live change of S,
 mod livescale;
 mod ping;
+// the desktop's first word on where a window is, with the pointer on it,
+mod placed;
 mod pointer;
 // the window manager's state written at a map, before the show (v_firstframe),
 mod manage;
@@ -4347,6 +4349,9 @@ struct State {
     enter_serial: u32,
     /// Where the reverse pointer was last put (root coordinates).
     last_pos: Option<(i16, i16)>,
+    /// The window it was put on by a guess: the desktop had not said where
+    /// that is, and has not since (`placed`).
+    guess: Option<Window>,
     /// The X screen's monitors: as one goes away the X server moves the
     /// pointer itself (`client_moved_pointer`).
     screens: ScreenMoves,
@@ -4453,6 +4458,9 @@ struct State {
     /// The shown window the first of the held buttons went down on: X is
     /// authoritative for its geometry until the last comes up.
     held_on: Option<Window>,
+    /// The desktop's first word on where `held_on` is, which came with the
+    /// button down and waits for its release (`placed`).
+    first_place: Option<Held>,
     /// While a button is held on a synced toplevel: a relative pointer, and
     /// once the client moves the window itself, the drag (`selfdrag`): the
     /// surface moves under the pointer while the desktop carries out the
@@ -5078,6 +5086,7 @@ fn new_state(
         keyboard_enter_serial: 0,
         enter_serial: 0,
         last_pos: None,
+        guess: None,
         screens,
         away: None,
         cover,
@@ -5121,6 +5130,7 @@ fn new_state(
         present_entering: None,
         title_changed_at: None,
         held_on: None,
+        first_place: None,
         drag_rel: None,
         drag: None,
         drag_parts: selfdrag::Parts::default(),
@@ -11429,6 +11439,8 @@ impl State {
             return;
         }
         self.last_pos = Some((x, y));
+        let sync = self.sync.as_ref();
+        self.guess = (sync.is_some_and(|s| s.geo.desk(w).is_none())).then_some(w);
         self.fake_motion(0, x, y);
         // the motion leaves at once: the loop's own flush is after
         // after_dispatch's repaints (headers, shadows), which would trail
@@ -11532,6 +11544,8 @@ impl State {
         }
         self.moving = Some(w);
         self.moving_pos = None;
+        // (the desktop follows only a window whose place it has said)
+        self.first_place();
         if self.synced_toplevel(w)
             && self.track.pos().is_some()
             && let Some(s) = self.windows.get(&w)
@@ -12520,6 +12534,9 @@ impl State {
         // the click leaves at once: its focus change (and the raise with it)
         // must not wait for the loop's repaints
         let _ = self.x.flush();
+        if self.buttons_down.is_empty() {
+            self.first_place();
+        }
     }
 
     /// The first button goes down in window `w`, or (None) the last came up:
@@ -12765,6 +12782,11 @@ impl State {
             self.tell_driver_pressed(None);
             let w = self.held_on.take();
             self.sync_held(w, false);
+            // (the window goes to its place without the pointer, which is
+            // leaving it)
+            let on = self.pointer_on.take();
+            self.first_place();
+            self.pointer_on = on;
         }
         // (as `button`: the releases leave at once)
         let _ = self.x.flush();
@@ -14300,7 +14322,7 @@ impl State {
             return;
         }
         crate::vlog!(
-            "-showwindows: {} desktop report(s) waited for the new layout: taken at S = {}",
+            "-showwindows: {} desktop report(s) that waited: taken at S = {}",
             held.len(),
             self.scale()
         );
@@ -14340,6 +14362,8 @@ impl State {
     /// surface at the old S until the client drew again: an idle window kept
     /// its old logical size, and the pointer mapped up to S times past it.)
     fn rescale_windows(&mut self, old: u32) {
+        // (the pointer's position on a window is in the old S)
+        self.guess = None;
         self.update_settings();
         let scale = self.scale();
         let shown: Vec<Window> = self
@@ -14653,6 +14677,7 @@ impl State {
                 }
                 for ws in list.iter().filter(|w| w.shown) {
                     let f = self.frame_of(ws.xid);
+                    let guessed = self.pointer_guessed(ws.xid);
                     let Some(sync) = self.sync.as_mut() else {
                         return;
                     };
@@ -14669,6 +14694,9 @@ impl State {
                     self.set_origin(ws.xid);
                     if let Some(r) = back {
                         self.apply_x(ws.xid, r);
+                        if guessed {
+                            self.pointer_placed(ws.xid);
+                        }
                     }
                 }
                 if let Some(sync) = self.sync.as_mut()
@@ -15233,7 +15261,11 @@ impl State {
     /// stamp; `flags`: whether the user has a grab on it), while the
     /// geometry sync is on: X follows the desktop's move or resize.
     fn desktop_geometry(&mut self, xid: Window, rect: Rect, flags: u32, wire: u32) {
+        if self.place_waits(xid, rect, flags, wire) {
+            return;
+        }
         let f = self.frame_of(xid);
+        let guessed = self.pointer_guessed(xid);
         let Some(sync) = self.sync.as_mut() else {
             return;
         };
@@ -15272,6 +15304,9 @@ impl State {
         self.set_origin(xid);
         if let Some(r) = back {
             self.apply_x(xid, r);
+            if guessed {
+                self.pointer_placed(xid);
+            }
         }
     }
 
@@ -15481,6 +15516,8 @@ impl State {
     /// back to 0.1.2). Window state is not its business (`state_turn`): it
     /// keeps syncing while the extension is there.
     fn sync_turn(&mut self, on: bool) {
+        // (it is in the layout before; the full resync has the place)
+        self.first_place = None;
         let Some(sync) = self.sync.as_mut() else {
             return;
         };

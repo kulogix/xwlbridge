@@ -32614,7 +32614,7 @@ pub(super) mod tests {
     /// The desktop is one monitor at `scale` over the whole X screen from now on, as the extension answers a
     /// `GetMonitors` (the way a live scale change comes).
     #[cfg(feature = "gnome")]
-    fn new_layout(bed: &mut Bed, scale: u32) {
+    pub(crate) fn new_layout(bed: &mut Bed, scale: u32) {
         use crate::xvfb::winsync::{Event, MonitorInfo, Rect};
         let (sw, sh) = bed.state.screen;
         let s = scale as i32;

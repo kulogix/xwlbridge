@@ -550,6 +550,11 @@ impl Geometry {
         self.wins.get(&xid).is_some_and(|w| w.pending.is_some())
     }
 
+    /// Whether the user moves or resizes `xid` on the desktop.
+    pub fn grabbed(&self, xid: Xid) -> bool {
+        self.wins.get(&xid).is_some_and(|w| w.grab)
+    }
+
     /// The desktop's rectangle of `xid` as last reported (None: not yet).
     pub fn desk(&self, xid: Xid) -> Option<Rect> {
         self.wins.get(&xid)?.desk

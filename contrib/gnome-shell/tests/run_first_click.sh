@@ -5,6 +5,10 @@
 # their sync counter for 0 to 1000 ms before their first frame, a GTK 3 and a GTK 4 one among them. Then a click: who gets
 # it? first_click.py has the cases and the checks.
 #
+# The cases "late" and "held" hold back the extension's first report of where the window is, as a busy host can: in the
+# copy of the extension that this script installs, until the pointer is on the window, or until the button is down on it.
+# GNOME 46 to 48 does not load that extension, so they are left out there.
+#
 # The pointer is a virtual device of the shell's own (Clutter.Seat.create_virtual_device, as mutter makes one for a
 # remote desktop session), which a small probe extension moves and clicks with. It rests: nothing is sent between the
 # window's start and the click. A virtual keyboard beside it gives the windows the keyboard focus.
@@ -15,7 +19,10 @@
 #   docker run --rm --network none -v "$PWD":/src:ro -v "$PWD/target/release/xwlbridge":/xwlbridge:ro IMAGE \
 #     dbus-run-session -- bash /src/contrib/gnome-shell/tests/run_first_click.sh /xwlbridge xvnc
 #
-# N=5 windows for each case and side; CASES="x:400:still ..." runs those cases; TARGETS="R", "B" or "R B" (default);
+# N=5 windows for each case and side; CASES="x:400:still ..." runs those cases; TARGETS="R", "B" or "R B" (default).
+# x:1000:during and g3:1000:during are not default cases, as they come out red: the click half way through the freeze goes
+# to the window behind on the bridge, whose new window is not there yet and takes no input, and to the new one on
+# GNOME's own Xwayland, where it is a black box meanwhile.
 # ANIM=1 turns the shell's animations on, which it leaves off without a GPU: a window that opens with one gets the pointer
 # at the animation's end at the latest. OUT=dir keeps the logs (trials.jsonl has every window). WLDEBUG=1 has the shell
 # log its Wayland protocol (shell.log). Exit status: 0 when no check failed. SPDX-License-Identifier: MIT
@@ -36,6 +43,14 @@ OUT=${OUT:-$(mktemp -d)}; mkdir -p "$OUT"; export OUT; unset WAYLAND_DISPLAY DIS
 PIDS=""; trap 'kill $PIDS 2>/dev/null; rm -rf "$HOME" "$XDG_RUNTIME_DIR"' EXIT
 EX=$HOME/.local/share/gnome-shell/extensions; mkdir -p "$EX/first-click@test"
 cp -r "$HERE/../xwlbridge-windows@xwlbridge" "$EX/"
+python3 - "$EX/xwlbridge-windows@xwlbridge/extension.js" <<'P' || { echo "run_first_click.sh: the extension's first report is not where it was" >&2; exit 2; }
+import sys
+s = open(sys.argv[1]).read()
+at = '            const s = this._state(win);\n            const l = tracked.last;\n'
+assert s.count(at) == 1
+hold = '            if (globalThis.firstReports && !tracked.last) {\n                globalThis.firstReports.push(() => this._markDirty(win));\n                continue;\n            }\n'
+open(sys.argv[1], 'w').write(s.replace(at, hold + at))
+P
 echo '{"uuid": "first-click@test", "name": "probe", "description": "probe", "shell-version": ["46", "47", "48", "49", "50"]}' \
   >"$EX/first-click@test/metadata.json"
 cat >"$EX/first-click@test/extension.js" <<J
@@ -46,6 +61,7 @@ import St from 'gi://St';
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 const IFACE = '<node><interface name="org.xwlbridge.FirstClick">' +
     '<method name="Windows"><arg type="s" direction="out"/></method>' +
+    '<method name="Hold"><arg type="s" direction="out"/></method><method name="Tell"><arg type="s" direction="out"/></method>' +
     '<method name="Pointer"><arg type="s" direction="in"/><arg type="s" direction="out"/></method></interface></node>';
 const now = () => GLib.get_monotonic_time() / 1000;
 export default class Probe extends Extension {
@@ -81,6 +97,19 @@ export default class Probe extends Extension {
         }));
     }
 
+    // The extension's first report of each window waits (Hold) until it is told (Tell: how many waited).
+    Hold() {
+        globalThis.firstReports = [];
+        return '0';
+    }
+
+    Tell() {
+        const held = globalThis.firstReports ?? [];
+        globalThis.firstReports = null;
+        held.forEach(tell => tell());
+        return String(held.length);
+    }
+
     async PointerAsync([steps], invocation) {
         const p = this._pointer, at = [];
         for (const [what, x, y] of JSON.parse(steps)) {
@@ -89,6 +118,7 @@ export default class Probe extends Extension {
             if (what === 'move') p.notify_absolute_motion(t, x, y);
             else if (what === 'down') p.notify_button(t, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.PRESSED);
             else if (what === 'up') p.notify_button(t, Clutter.BUTTON_PRIMARY, Clutter.ButtonState.RELEASED);
+            else if (what === 'tell') at.push(this.Tell());
             else await new Promise(done => GLib.timeout_add(GLib.PRIORITY_DEFAULT, x, () => { done(); return GLib.SOURCE_REMOVE; }));
         }
         invocation.return_value(new GLib.Variant('(s)', [JSON.stringify(at)]));
@@ -119,6 +149,7 @@ bridge_up 20 || exit 2
 sleep 2
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 echo "GNOME Shell $(gnome-shell --version 2>/dev/null | grep -oE '[0-9.]+$'); engine $ENGINE; R :$RX; B :20; animations ${ANIM:-0}"
+[ "$(gnome-shell --version 2>/dev/null | grep -oE '[0-9]+' | head -1)" -ge 49 ] || export NO_EXTENSION=1
 RDISPLAY=:$RX RXAUTH=$RXAUTH BDISPLAY=:20 python3 "$HERE/first_click.py" run; rc=$?
 grep -q panicked "$OUT/bridge.log" && { echo "FAIL the bridge panicked"; rc=1; }
 echo "placed with an invisible first commit: $(grep -c 'placed on the desktop with an invisible first commit' "$OUT/bridge.log") windows; logs: $OUT"

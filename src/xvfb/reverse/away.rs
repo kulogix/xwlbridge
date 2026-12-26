@@ -267,12 +267,12 @@ pub(super) mod tests {
 
     /// The engines' beds: Xvfb (the cover) and -engine xwayland (the seat).
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum On {
+    pub(in crate::xvfb::reverse) enum On {
         Stock,
         Seat,
     }
 
-    fn bed(on: On) -> Option<Bed> {
+    pub(in crate::xvfb::reverse) fn bed(on: On) -> Option<Bed> {
         let bed = match on {
             On::Stock => Bed::new(true, []),
             On::Seat => Bed::on_xwayland_as(true),
@@ -283,13 +283,17 @@ pub(super) mod tests {
         bed
     }
 
-    fn pointer(bed: &mut Bed, ev: wl_pointer::Event) {
+    pub(in crate::xvfb::reverse) fn pointer(bed: &mut Bed, ev: wl_pointer::Event) {
         let p = bed.state.pointer.clone().expect("the bridge has a pointer");
         Dispatch::<wl_pointer::WlPointer, ()>::event(&mut bed.state, &p, ev, &(), &bed.wl, &bed.qh);
     }
 
     /// mutter's enter: with the motion to the same place in its frame.
-    fn enter(bed: &mut Bed, w: Window, (surface_x, surface_y): (f64, f64)) {
+    pub(in crate::xvfb::reverse) fn enter(
+        bed: &mut Bed,
+        w: Window,
+        (surface_x, surface_y): (f64, f64),
+    ) {
         let surface = bed.state.windows[&w].surface.clone();
         pointer(
             bed,
@@ -303,7 +307,7 @@ pub(super) mod tests {
         motion(bed, (surface_x, surface_y));
     }
 
-    fn motion(bed: &mut Bed, (surface_x, surface_y): (f64, f64)) {
+    pub(in crate::xvfb::reverse) fn motion(bed: &mut Bed, (surface_x, surface_y): (f64, f64)) {
         pointer(
             bed,
             wl_pointer::Event::Motion {
@@ -315,7 +319,7 @@ pub(super) mod tests {
         pointer(bed, wl_pointer::Event::Frame);
     }
 
-    fn leave(bed: &mut Bed, w: Window) {
+    pub(in crate::xvfb::reverse) fn leave(bed: &mut Bed, w: Window) {
         let surface = bed.state.windows[&w].surface.clone();
         pointer(
             bed,
@@ -327,7 +331,7 @@ pub(super) mod tests {
         pointer(bed, wl_pointer::Event::Frame);
     }
 
-    fn press(bed: &mut Bed, pressed: bool) {
+    pub(in crate::xvfb::reverse) fn press(bed: &mut Bed, pressed: bool) {
         let state = if pressed {
             wl_pointer::ButtonState::Pressed
         } else {
@@ -346,7 +350,7 @@ pub(super) mod tests {
     }
 
     /// The bridge's cursor image, as `run` makes it, hidden or not.
-    fn cursor(bed: &mut Bed, blank: bool) {
+    pub(in crate::xvfb::reverse) fn cursor(bed: &mut Bed, blank: bool) {
         let compositor = bed.state.compositor.as_ref().expect("a compositor");
         let surface = bed.state.surfaces.create(compositor, &bed.qh, 0);
         bed.state.cursor = Some(CursorImage {
@@ -419,7 +423,7 @@ pub(super) mod tests {
 
     /// Everything sent so far is done, on the seat and in X, and the loop
     /// has worked what came of it.
-    fn done(bed: &mut Bed) {
+    pub(in crate::xvfb::reverse) fn done(bed: &mut Bed) {
         for _ in 0..3 {
             bed.state.seat_barrier();
             bed.state.x.sync().unwrap();
@@ -467,7 +471,7 @@ pub(super) mod tests {
     }
 
     /// `device`'s place on the root, and the root's child it is in.
-    fn place(bed: &Bed, device: u16) -> (i32, i32, Window) {
+    pub(in crate::xvfb::reverse) fn place(bed: &Bed, device: u16) -> (i32, i32, Window) {
         let r = bed
             .client
             .xinput_xi_query_pointer(bed.root, device)
