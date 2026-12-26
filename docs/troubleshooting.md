@@ -18,7 +18,7 @@ By default, the virtual input devices go on the first seat (or the one named by 
 
 If the local display is asleep (e.g., swayidle turned it off), the compositor can't capture it, and clients see a frozen screen. If the compositor supports `zwlr_output_power_manager_v1` (selected with `-pwrmgr`, default `auto`), xwlbridge turns an output back on when a client starts watching the screen, and again if it goes off while one is watching. It never turns outputs off.
 
-With `-backend gnome`, the same is done through mutter's `org.gnome.Mutter.DisplayConfig` `PowerSaveMode` (`-pwrmgr auto` or `gnome`, the default, so this is on unless `-pwrmgr none` is given): the screen is turned on when a remote desktop session starts and when it goes into power save while one runs. When the viewers have gone (and when xwlbridge exits or is stopped by a signal) and mutter saw no input at all since then (no local user, no remote input), the power save mode it was in is set again; otherwise it is left on for the idle policy (gsd-power) to handle. At a logout, a restart or a shutdown it is left on too: GNOME Shell 49 and later can crash when it ends while the screen is off ([limitations](limitations.md)), and the login screen turns the screen on anyway. Note that on a real gnome-shell an idle session also raises the screen shield, which blocks remote access until it is dismissed, so this mostly matters where the shield is not involved.
+With `-backend gnome`, the same is done through mutter's `org.gnome.Mutter.DisplayConfig` `PowerSaveMode` (`-pwrmgr auto` or `gnome`, the default, so this is on unless `-pwrmgr none` is given): the screen is turned on when a remote desktop session starts and when it goes into power save while one runs. When the viewers have gone (and when xwlbridge exits or is stopped by a signal) and mutter saw no input at all since then (no local user, no remote input), the power save mode it was in is set again; otherwise it is left on for the idle policy (gsd-power) to handle. At a logout, and when the computer restarts or shuts down, it is left on too: GNOME Shell 49 and later can crash when it ends while the screen is off ([limitations](limitations.md)), and the login screen turns the screen on anyway. Note that on a real gnome-shell an idle session also raises the screen shield, which blocks remote access until it is dismissed, so this mostly matters where the shield is not involved.
 
 GNOME is supported through mutter's own D-Bus APIs (`-backend gnome`), without the portal. KDE Plasma is not supported (there is no backend for it): it prefers [`org.freedesktop.portal.RemoteDesktop`](https://flatpak.github.io/xdg-desktop-portal/docs/doc-org.freedesktop.portal.RemoteDesktop.html) via [xdg-desktop-protocol](https://flatpak.github.io/xdg-desktop-portal/), which uses [PipeWire](https://pipewire.org/) for screen capture and [libei](https://libinput.pages.freedesktop.org/libei/) for virtual input.
 
@@ -421,9 +421,6 @@ that describes it but can't change it (`-noxkb` hides the extension; clients the
   characters through spare keycodes. Both type a German layout exactly.
 - `GetState` reports no modifiers or LEDs (the compositor's lock state is not followed), geometry is not served
   (`xkbcomp -xkb` warns about it), and key behaviours and radio groups are empty.
-- `WarpPointer` moves the desktop's pointer like an XTest motion. Every window of this server is at the root's
-  origin with the root's size, so window coordinates are screen coordinates; the source-rectangle condition is
-  checked against the pointer position the server reports (`QueryPointer`).
 
 ### Clipboard and window property limitations
 
@@ -442,9 +439,10 @@ The built-in server answers what screenshot, recording, automation and hotkey to
 - `SetScreenSaver` is kept so that `xset q` shows what was set, and `ForceScreenSaver` does nothing; the desktop blanks and locks the screen. There is no MIT-SCREEN-SAVER extension (no idle time for X clients).
 - `RRSetCrtcGamma` (redshift, xgamma) is kept and read back, and never applied: use the desktop's night light.
 - `RRGetMonitors` lists one monitor per enabled output, named after it, the desktop's primary one primary (OBS's XSHM source needs these); an output lists the modes the compositor offers for it (GNOME), but choosing another one is a resolution change, refused unless `-dynres`.
-
 - `WarpPointer` (xdotool mousemove, Java Robot, PyAutoGUI) moves the desktop's pointer, as XTest motion does; not
-  under `-viewonly`. Bells still ring under `-viewonly`.
+  under `-viewonly`. Every window of this server is at the root's origin with the root's size, so window coordinates
+  are screen coordinates; the source-rectangle condition is checked against the pointer position the server reports
+  (`QueryPointer`). Bells still ring under `-viewonly`.
 
 For everything else (windows, drawing, fonts, XInput, RECORD, MIT-SCREEN-SAVER), use a stock X server with `-engine xvnc` or `-engine xvfb`.
 

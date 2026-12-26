@@ -81,8 +81,9 @@ Upgrade the same way you installed. Your settings are kept. In order:
 
 1. Save your work in the X apps that run on the bridge's display. The bridge restarts: these apps end, and VNC viewers are disconnected for a moment.
 2. Install 0.4.0 over the old version, as described below for each kind of install.
-3. On GNOME 49 and 50, [log out and in once](#log-out-and-in-once-for-the-window-extension).
-4. Read the [changed defaults](#changed-defaults).
+3. If you use the lock-screen extension from `contrib/gnome-shell`, copy its new version over the old one, as [its page](../contrib/gnome-shell/README.md) says. `install.sh` and the packages do not do that. With the old version a screen lock can count as a "Stop sharing". It needs a new login too, on every GNOME version.
+4. On GNOME 49 and 50, [log out and in once](#log-out-and-in-once-for-the-window-extension).
+5. Read the [changed defaults](#changed-defaults).
 
 **Release bundle.** Unpack the new bundle and run its `install.sh`, as for a new install:
 
@@ -143,7 +144,7 @@ Up to 0.3.0 the extension always called itself 1.0. After the next login the lin
 [ OK ] window extension xwlbridge-windows@xwlbridge 0.4.0 is active (API v1) (...)
 ```
 
-On GNOME 46 to 48 and on GNOME 51 the extension is not used, so you need not log out.
+On GNOME 46 to 48 and on GNOME 51 the window extension is not used, so you need not log out for it.
 
 The bridge and the extension may have different versions meanwhile. The bridge asks the extension which features it has, and leaves out what it lacks:
 
