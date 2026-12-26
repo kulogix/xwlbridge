@@ -120,6 +120,14 @@ The others:
   X size with the new device pixel ratio, is printed as a `note` line with its logical size against a window opened at
   that scale. It needs xterm, xdotool, python3-xlib, python3-dbus, GTK 3 (gi), PyQt6 and PyQt5, and gsd-xsettings for
   the settings of GNOME's own Xwayland.
+- `run_session_resources.sh BRIDGE [xvnc|xvfb|xwayland]`: the X resources after the distribution's `00-xrdb` session
+  script, against GNOME's own Xwayland with `gsd-xsettings`, at `SCALE` (default 2) with a text scale and a cursor size
+  other than the default. A `cpp` of the test's holds the script's first `xrdb -merge` until the bridge has written its
+  values for another scale, so that `xrdb` always writes older ones back: once when the bridge starts (with a
+  `~/.Xresources` that also sets `Xft.dpi` and the cursor), once when the scale changes meanwhile. As soon as the script
+  has ended, `RESOURCE_MANAGER` must be line for line what GNOME's own Xwayland has and must agree with XSETTINGS. Values
+  a user sets later with `xrdb -merge` must stay as long as there: over a change of the event sounds, but not of the font
+  hinting or the scale (26 checks). It needs `00-xrdb`, xrdb, cpp, gsd-xsettings, python3-xlib and python3-dbus.
 - `run_screen_change.sh BRIDGE [xvnc|xwayland]`: the pointers while the X screen gets smaller, which makes the X server
   move its pointers itself. A monitor is unplugged on which a VNC viewer (an XTest client) left the X server's
   pointer, with `-showwindows` and without it, and the scale goes from 1.25 to 1 under an X window over the whole

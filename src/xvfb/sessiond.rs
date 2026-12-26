@@ -17,6 +17,7 @@
 //! children (`DISPLAY=:N`, no `WAYLAND_DISPLAY`, the engine's `XAUTHORITY`
 //! when one is needed). Each is given its own process group (so what it
 //! backgrounds, `ibus-x11`, can be supervised and stopped) and a 15 s limit.
+//! After each the settings manager writes its X resources again ([`take_ended`]).
 //! At exit every recorded group gets SIGTERM. If `10-ibus-x11` ran and its
 //! group later has no live member while the session's IBus address file is
 //! still mirrored for this display, it is run again, with backoff.
@@ -53,9 +54,15 @@ const MAX_GROUPS: usize = 64;
 static GROUPS: [AtomicI32; MAX_GROUPS] = [const { AtomicI32::new(0) }; MAX_GROUPS];
 static STOP: AtomicBool = AtomicBool::new(false);
 static STARTED: AtomicBool = AtomicBool::new(false);
-/// Whether `00-xrdb` ran: it then supplies the distribution's own
-/// `*customization` resource, so `settings.rs` must not add the hardcoded one.
+/// Whether `00-xrdb` was started: it then supplies the distribution's own
+/// `*customization` resource, so `settings.rs` must not add the hardcoded one
+/// (after the first publish, which had it).
 static XRDB_RAN: AtomicBool = AtomicBool::new(false);
+/// Held by the tests that set [`XRDB_RAN`] or need it to stay as it is.
+#[cfg(test)]
+pub static XRDB_TEST: Mutex<()> = Mutex::new(());
+/// A script has ended since [`take_ended`].
+static ENDED: AtomicBool = AtomicBool::new(false);
 /// The first XSETTINGS/RESOURCE_MANAGER publish on the engine display.
 static PUBLISHED: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 
@@ -410,7 +417,13 @@ pub fn published() {
     }
 }
 
-/// Whether `00-xrdb` ran (it supplies `*customization` itself).
+/// Whether a script has ended since the last call. What it asked of the X
+/// server is done by then (`xrdb` closes its display before it exits).
+pub fn take_ended() -> bool {
+    ENDED.swap(false, Ordering::AcqRel)
+}
+
+/// Whether `00-xrdb` was started (it supplies `*customization` itself).
 pub fn xrdb_ran() -> bool {
     XRDB_RAN.load(Ordering::Acquire)
 }
@@ -446,23 +459,12 @@ pub fn start(
                 return;
             }
             let mut runner = Runner::new(display, xauthority, verbose, SCRIPT_LIMIT);
-            let mut ibus = None;
-            let mut ibus_group = None;
-            for script in &scripts {
-                if STOP.load(Ordering::Acquire) {
-                    return;
-                }
-                let group = runner.run_one(script);
-                if script.name == XRDB_SCRIPT && group.is_some() {
-                    XRDB_RAN.store(true, Ordering::Release);
-                }
-                if script.name == IBUS_SCRIPT {
-                    ibus = Some(script.clone());
-                    ibus_group = group;
-                }
-            }
-            if let Some(script) = ibus {
-                supervise(&mut runner, &script, ibus_group);
+            let ibus = run_all(&mut runner, &scripts, || {
+                ENDED.store(true, Ordering::Release);
+                crate::xvfb::wmfacts::signal();
+            });
+            if let Some((script, group)) = ibus {
+                supervise(&mut runner, &script, group);
             } else {
                 while !STOP.load(Ordering::Acquire) {
                     thread::sleep(Duration::from_secs(1));
@@ -472,6 +474,30 @@ pub fn start(
     if let Err(e) = spawned {
         crate::warning!("-showwindows: can't start the Xwayland-session.d thread: {e}");
     }
+}
+
+/// Runs `scripts` one at a time and calls `ended` after each, before the next
+/// one starts. Returns `10-ibus-x11`, if it is one of them, and its group.
+fn run_all(
+    runner: &mut Runner,
+    scripts: &[Script],
+    ended: impl Fn(),
+) -> Option<(Script, Option<i32>)> {
+    let mut ibus = None;
+    for script in scripts {
+        if STOP.load(Ordering::Acquire) {
+            break;
+        }
+        if script.name == XRDB_SCRIPT {
+            XRDB_RAN.store(true, Ordering::Release);
+        }
+        let group = runner.run_one(script);
+        ended();
+        if script.name == IBUS_SCRIPT {
+            ibus = Some((script.clone(), group));
+        }
+    }
+    ibus
 }
 
 /// Restarts `10-ibus-x11` when its daemon (and so its process group) goes while
@@ -664,6 +690,51 @@ mod tests {
             "one\ntwo\n",
             "one at a time, in order"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn each_end_is_told_after_the_script_and_before_the_next_starts() {
+        let _one = XRDB_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp("run-all");
+        let out = root.join("out");
+        let scripts = [XRDB_SCRIPT, IBUS_SCRIPT].map(|name| {
+            let path = root.join(name);
+            // (it has begun; it ends once it is let go)
+            script(
+                &path,
+                &format!(
+                    "echo begins >> '{0}'\nwhile [ ! -e '{0}.go' ]; do sleep 0.02; done\n\
+                     sleep 0.1\necho ends >> '{0}'",
+                    out.display()
+                ),
+            );
+            Script {
+                path,
+                name: name.into(),
+            }
+        });
+        let text = || fs::read_to_string(&out).unwrap_or_default();
+        let told = Mutex::new(Vec::new());
+        let ibus = thread::scope(|s| {
+            s.spawn(|| {
+                while text().is_empty() {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                // a publish while 00-xrdb runs must not put the hardcoded
+                // *customization over the user's
+                let ran = xrdb_ran();
+                fs::write(root.join("out.go"), "").unwrap();
+                assert!(ran, "00-xrdb runs");
+            });
+            let mut runner = Runner::new(42, None, false, Duration::from_secs(20));
+            run_all(&mut runner, &scripts, || told.lock().unwrap().push(text()))
+        });
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["begins\nends\n", "begins\nends\nbegins\nends\n"]
+        );
+        assert_eq!(ibus.unwrap().0.name, IBUS_SCRIPT);
         fs::remove_dir_all(&root).unwrap();
     }
 

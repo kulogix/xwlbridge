@@ -89,7 +89,10 @@ the desktop's logical size again.
   `Xcursor.size`, `Xcursor.theme` and `*customization` (unless the
   distribution's `00-xrdb` session script ran, which sets it) in the root's
   `RESOURCE_MANAGER` are kept in step with that table (other resource lines are
-  preserved), exactly like gsd-xsettings' Xwayland root. Qt and Xft toolkits
+  preserved), exactly like gsd-xsettings' Xwayland root. The bridge writes them
+  again after each session script, so they win over the same names in your
+  `~/.Xresources`. A value you set later with `xrdb -merge` stays until one of
+  them changes. Both are as on GNOME's own Xwayland. Qt and Xft toolkits
   read them; Java reads `gnome.Xft/DPI`/`gnome.Gdk/WindowScalingFactor` from
   XSETTINGS.
 

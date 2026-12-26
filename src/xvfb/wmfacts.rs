@@ -1462,7 +1462,8 @@ fn wake_fd() -> Option<RawFd> {
     .map(AsRawFd::as_raw_fd)
 }
 
-fn signal() {
+/// Wakes the -showwindows thread (also for `sessiond`: a script has ended).
+pub fn signal() {
     if let Some(fd) = wake_fd() {
         let one: u64 = 1;
         unsafe { libc::write(fd, (&one as *const u64).cast(), 8) };

@@ -18,7 +18,8 @@
 //! taken when they come. The title bars of shown windows have the same source
 //! (`decor_settings.rs`). An S change re-derives the DPI and
 //! cursor-size keys; `Xft.dpi`/`Xft.*`/`Xcursor.*` in the root's
-//! `RESOURCE_MANAGER` are kept in step, preserving other resources.
+//! `RESOURCE_MANAGER` are kept in step, preserving other resources: written
+//! when one of them changes and after each session script (`sessiond`).
 //!
 //! On an Xwayland display gsd-xsettings is that daemon; this is the same table
 //! for the engine display. XSETTINGS wire format: freedesktop.org "XSETTINGS".
@@ -697,23 +698,24 @@ fn basic_resources(s: u32) -> BTreeMap<String, String> {
 }
 
 /// Merges our resource lines into the existing `RESOURCE_MANAGER` text,
-/// keeping every other line (gsd-xsettings updates in place and leaves the
-/// rest of XResourceManagerString alone).
-fn merge_resources(old: &str, ours: &BTreeMap<String, String>) -> String {
-    let mut out: Vec<String> = old
-        .lines()
-        .filter(|l| {
-            let key = l.split(':').next().unwrap_or("").trim();
-            !ours.contains_key(key)
-        })
-        .map(str::to_owned)
-        .collect();
-    for (k, v) in ours {
-        out.push(format!("{k}:\t{v}"));
+/// keeping every other line byte for byte (gsd-xsettings updates in place and
+/// leaves the rest of XResourceManagerString alone; a user's file may be
+/// Latin-1).
+fn merge_resources(old: &[u8], ours: &BTreeMap<String, String>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(old.len() + 256);
+    for line in old.split_inclusive(|&b| b == b'\n') {
+        let key = line.split(|&b| b == b':').next().unwrap_or_default();
+        if !ours.keys().any(|k| k.as_bytes() == key.trim_ascii()) {
+            out.extend_from_slice(line);
+        }
     }
-    let mut s = out.join("\n");
-    s.push('\n');
-    s
+    if out.last().is_some_and(|&b| b != b'\n') {
+        out.push(b'\n');
+    }
+    for (k, v) in ours {
+        out.extend_from_slice(format!("{k}:\t{v}\n").as_bytes());
+    }
+    out
 }
 
 /// The manager on one X connection. Dropping it leaves the selection and the
@@ -725,6 +727,8 @@ pub struct Settings {
     selection: u32,
     prop: u32,
     resource_manager: u32,
+    /// Our resource lines as last written.
+    resources: BTreeMap<String, String>,
     serial: u32,
     /// The scale currently published (0: not installed).
     pub scale: u32,
@@ -784,6 +788,7 @@ impl Settings {
             selection,
             prop,
             resource_manager,
+            resources: BTreeMap::new(),
             serial: 0,
             scale: 0,
             active: false,
@@ -888,12 +893,9 @@ impl Settings {
 
     fn publish(&mut self, conn: &RustConnection, scale: u32) -> Result<(), AnyError> {
         let scale = scale.max(1);
-        let (table, res) = match self.gnome.as_ref() {
-            Some(g) => (
-                derive(g, scale),
-                resources(g, scale, crate::xvfb::sessiond::xrdb_ran()),
-            ),
-            None => (basic_values(scale), basic_resources(scale)),
+        let table = match self.gnome.as_ref() {
+            Some(g) => derive(g, scale),
+            None => basic_values(scale),
         };
         self.serial = self.serial.wrapping_add(1);
         let serial = self.serial;
@@ -907,7 +909,7 @@ impl Settings {
         self.current = table;
         let data = encode(&self.current, serial, &self.last_change);
         conn.change_property8(PropMode::REPLACE, self.owner, self.prop, self.prop, &data)?;
-        self.set_resource_manager(conn, &res)?;
+        self.publish_resources(conn, scale)?;
         // (re-)announce on every change too: a client that connected after the manager
         // took the selection still learns that the settings it has are new
         self.announce(conn, self.selection)?;
@@ -920,7 +922,10 @@ impl Settings {
         if changed.is_empty() {
             crate::log!(
                 "settings: XSETTINGS serial {serial}: {keys} keys at S={scale} (Xft.dpi={}, Xft/DPI={})",
-                res.get("Xft.dpi").map(String::as_str).unwrap_or("?"),
+                self.resources
+                    .get("Xft.dpi")
+                    .map(String::as_str)
+                    .unwrap_or("?"),
                 self.current
                     .get("Xft/DPI")
                     .map(|v| match v {
@@ -938,8 +943,37 @@ impl Settings {
         Ok(())
     }
 
+    /// A session script has ended (`sessiond::take_ended`): our resource lines
+    /// are written again. `xrdb -merge` (`00-xrdb`) writes the whole text back
+    /// as it was when it started, so with our lines of that time, and the
+    /// user's file may have such lines too. gsd-xsettings waits for its scripts
+    /// and then does the same.
+    pub fn script_ended(&mut self, conn: &RustConnection) -> Result<(), AnyError> {
+        self.resources.clear();
+        if self.active {
+            self.publish_resources(conn, self.scale)?;
+        }
+        Ok(())
+    }
+
+    /// Our resource lines for `scale`, if they are others than last time: what
+    /// a program sets later (`xrdb -merge`) stays until then, as on GNOME's own
+    /// Xwayland.
+    fn publish_resources(&mut self, conn: &RustConnection, scale: u32) -> Result<(), AnyError> {
+        let res = match self.gnome.as_ref() {
+            Some(g) => resources(g, scale, crate::xvfb::sessiond::xrdb_ran()),
+            None => basic_resources(scale),
+        };
+        if res != self.resources {
+            self.set_resource_manager(conn, &res)?;
+            self.resources = res;
+        }
+        Ok(())
+    }
+
     /// Replaces the Xft/Xcursor resources in the root's RESOURCE_MANAGER,
-    /// keeping the other resource lines.
+    /// keeping the other resource lines. Read and written under one server
+    /// grab: a line that a script's `xrdb` wrote in between would be lost.
     fn set_resource_manager(
         &self,
         conn: &RustConnection,
@@ -947,6 +981,7 @@ impl Settings {
     ) -> Result<(), AnyError> {
         // RESOURCE_MANAGER lives on the root
         let root = conn.setup().roots[0].root;
+        conn.grab_server()?;
         let old = conn
             .get_property(
                 false,
@@ -960,15 +995,15 @@ impl Settings {
             .ok()
             .map(|r| r.value)
             .unwrap_or_default();
-        let text = String::from_utf8_lossy(&old);
-        let out = merge_resources(&text, ours);
         conn.change_property8(
             PropMode::REPLACE,
             root,
             self.resource_manager,
             AtomEnum::STRING,
-            out.as_bytes(),
+            &merge_resources(&old, ours),
         )?;
+        conn.ungrab_server()?;
+        conn.flush()?;
         Ok(())
     }
 }
@@ -1285,6 +1320,7 @@ fn spawn_gsettings_watch() -> GsettingsWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xvfb::tests::TestXvfb;
 
     fn int_at(bytes: &[u8], name: &str) -> Option<i32> {
         // minimal decoder for the test: walk the entries
@@ -1670,16 +1706,20 @@ mod tests {
         );
         // the merge leaves the line 00-xrdb put there alone
         let old = "*customization:\t-color\nXft.dpi:\t96\n";
-        let new = merge_resources(old, &resources(&g, 1, true));
+        let new = merged(old, &resources(&g, 1, true));
         assert!(new.contains("*customization:\t-color"));
         assert!(new.contains("Xft.dpi:\t96"));
+    }
+
+    fn merged(old: &str, ours: &BTreeMap<String, String>) -> String {
+        String::from_utf8(merge_resources(old.as_bytes(), ours)).unwrap()
     }
 
     #[test]
     fn resources_replace_only_the_keys_gsd_owns() {
         let ours = basic_resources(2);
         let old = "Xft.dpi:\t96\nXcursor.theme:\tAdwaita\n*font:\tSans\n";
-        let new = merge_resources(old, &ours);
+        let new = merged(old, &ours);
         assert!(new.contains("Xft.dpi:\t192"));
         assert!(new.contains("Xcursor.size:\t48"));
         assert!(!new.contains("Xft.dpi:\t96"));
@@ -1689,6 +1729,147 @@ mod tests {
             1,
             "old Xcursor.theme replaced"
         );
+        // a value that goes on in the next line ends at a blank one
+        let old = "*keys:\ta \\\n\n*font:\tSans\n";
+        assert!(merged(old, &ours).starts_with(old));
+    }
+
+    /// A manager with the selection on the display of `conn`, nothing published.
+    fn manager(conn: &RustConnection) -> Settings {
+        let atom = |name: &[u8]| conn.intern_atom(false, name).unwrap().reply().unwrap().atom;
+        let owner = conn.generate_id().unwrap();
+        let (root, input_only) = (conn.setup().roots[0].root, WindowClass::INPUT_ONLY);
+        let aux = CreateWindowAux::new();
+        conn.create_window(0, owner, root, 0, 0, 1, 1, 0, input_only, 0, &aux)
+            .unwrap();
+        Settings {
+            owner,
+            selection: atom(b"_XSETTINGS_S0"),
+            prop: atom(b"_XSETTINGS_SETTINGS"),
+            resource_manager: AtomEnum::RESOURCE_MANAGER.into(),
+            resources: BTreeMap::new(),
+            serial: 0,
+            scale: 0,
+            active: true,
+            gnome: Some(gnome50()),
+            current: BTreeMap::new(),
+            last_change: BTreeMap::new(),
+            title_bars: false,
+            bars: None,
+            bars_due: false,
+        }
+    }
+
+    /// What `xrdb -merge` does: it has the text from when it connected, and
+    /// writes that and its own lines (here after the others: the last counts).
+    struct Xrdb(RustConnection, Vec<u8>);
+
+    impl Xrdb {
+        fn start(x: &TestXvfb) -> Xrdb {
+            let mut xrdb = Xrdb(x.connect(), Vec::new());
+            xrdb.1 = xrdb.read();
+            xrdb
+        }
+
+        fn read(&self) -> Vec<u8> {
+            let (root, atom) = (self.0.setup().roots[0].root, AtomEnum::RESOURCE_MANAGER);
+            let text = self
+                .0
+                .get_property(false, root, atom, AtomEnum::STRING, 0, 1 << 20);
+            text.unwrap().reply().unwrap().value
+        }
+
+        fn write(&self, lines: &[u8]) {
+            let (root, atom) = (self.0.setup().roots[0].root, AtomEnum::RESOURCE_MANAGER);
+            let text = [&self.1, lines].concat();
+            self.0
+                .change_property8(PropMode::REPLACE, root, atom, AtomEnum::STRING, &text)
+                .unwrap();
+            self.0.sync().unwrap();
+        }
+
+        /// The resource's value now, Latin-1.
+        fn get(&self, name: &str) -> Option<String> {
+            let text: String = self.read().iter().map(|&b| char::from(b)).collect();
+            let line = text.lines().rfind(|l| l.starts_with(&format!("{name}:")));
+            line.map(|l| l[name.len() + 1..].trim().to_owned())
+        }
+    }
+
+    #[test]
+    fn a_scripts_older_resource_lines_go_when_it_ends_and_a_later_programs_stay() {
+        // (`*customization` is one of our lines or not as 00-xrdb ran)
+        let _one = crate::xvfb::sessiond::XRDB_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(x) = TestXvfb::start() else {
+            return;
+        };
+        let conn = x.connect();
+        let mut s = manager(&conn);
+        s.publish(&conn, 1).unwrap();
+        // 00-xrdb starts, then the desktop's scale comes, then it writes
+        let xrdb = Xrdb::start(&x);
+        s.update(&conn, 2).unwrap();
+        assert_eq!(xrdb.get("Xft.dpi").as_deref(), Some("192"));
+        xrdb.write(b"Xft.antialias:\t0\nXTerm.title:\t\xe9t\xe9\n");
+        assert_eq!(xrdb.get("Xft.dpi").as_deref(), Some("96"));
+        s.script_ended(&conn).unwrap();
+        for (name, want) in [
+            ("Xft.dpi", "192"),
+            ("Xcursor.size", "48"),
+            // ours, not the user's file's, as with gsd-xsettings
+            ("Xft.antialias", "1"),
+            // the user's, byte for byte
+            ("XTerm.title", "\u{e9}t\u{e9}"),
+        ] {
+            assert_eq!(xrdb.get(name).as_deref(), Some(want), "{name}");
+        }
+        // what a program sets later stays until one of our lines changes
+        Xrdb::start(&x).write(b"Xft.dpi:\t55\n");
+        let set = |s: &mut Settings, key: &str, value| {
+            let map = &mut s.gnome.as_mut().unwrap().map;
+            map.insert(format!("org.gnome.desktop.{key}"), value);
+            s.publish(&conn, 2).unwrap();
+            xrdb.get("Xft.dpi")
+        };
+        let dpi = set(&mut s, "sound:event-sounds", Setting::Bool(false));
+        assert_eq!(dpi.as_deref(), Some("55"), "another setting changed");
+        let dpi = set(
+            &mut s,
+            "interface:font-hinting",
+            Setting::Str("full".into()),
+        );
+        assert_eq!(dpi.as_deref(), Some("192"), "one of the resources changed");
+    }
+
+    #[test]
+    fn no_resource_line_is_lost_that_comes_while_ours_are_written() {
+        let Some(x) = TestXvfb::start() else {
+            return;
+        };
+        let conn = x.connect();
+        let mut s = manager(&conn);
+        s.publish(&conn, 1).unwrap();
+        let mut xrdb = Xrdb::start(&x);
+        let script = std::thread::spawn(move || {
+            for i in 0..300 {
+                xrdb.0.grab_server().unwrap();
+                xrdb.1 = xrdb.read();
+                xrdb.write(format!("line{i}:\t{i}\n").as_bytes());
+                xrdb.0.ungrab_server().unwrap();
+                xrdb.0.sync().unwrap();
+            }
+            xrdb
+        });
+        let mut scale = 1;
+        while !script.is_finished() {
+            scale = 3 - scale;
+            s.update(&conn, scale).unwrap();
+        }
+        let xrdb = script.join().unwrap();
+        let lost = (0..300).filter(|i| xrdb.get(&format!("line{i}")).is_none());
+        assert_eq!(lost.count(), 0, "lines lost");
     }
 
     #[test]

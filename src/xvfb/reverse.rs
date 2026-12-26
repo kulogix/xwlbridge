@@ -13011,7 +13011,11 @@ impl State {
         let Some(settings) = self.settings.as_mut() else {
             return;
         };
-        if let Err(e) = settings.update(&self.x, scale) {
+        let mut done = settings.update(&self.x, scale);
+        if done.is_ok() && super::sessiond::take_ended() {
+            done = settings.script_ended(&self.x);
+        }
+        if let Err(e) = done {
             crate::warning!("-showwindows: can't update the desktop settings: {e}");
         }
     }
