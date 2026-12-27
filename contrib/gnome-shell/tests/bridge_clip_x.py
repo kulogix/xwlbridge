@@ -2,7 +2,10 @@
 # X side of run_clipboard.sh: a selection owner on the bridge's display (DISPLAY) that serves a file as
 # UTF8_STRING, text/plain;charset=utf-8 and image/png (TARGETS and TIMESTAMP too), direct when it fits one
 # request and in INCR steps otherwise, as an X application does. --empty answers zero bytes; --vanish destroys
-# the window right after the first INCR chunk, to test a reader whose owner goes away mid-transfer.
+# the window right after the first INCR chunk, to test a reader whose owner goes away mid-transfer. --live reads
+# the file anew for each request (and FILE.targets, more names for TARGETS, if there is one): a program that
+# changes its value and keeps the selection, as x11vnc and Tk do. One INCR transfer at a time: a request during it
+# takes its place.
 # Needs python3-xlib. SPDX-License-Identifier: MIT
 import argparse
 import os
@@ -19,11 +22,12 @@ def atom(d, name):
 
 
 class Owner:
-    def __init__(self, value, mime, empty, vanish, selection):
+    def __init__(self, value, mime, empty, vanish, selection, live=None):
         self.d = display.Display()
         self.root = self.d.screen().root
         self.value = b"" if empty else value
         self.empty = empty
+        self.live = live
         self.vanish = vanish
         self.selection = atom(self.d, selection)
         self.targets = atom(self.d, "TARGETS")
@@ -75,9 +79,15 @@ class Owner:
         if e.owner != self.win:
             return
         prop = e.property if e.property != X.NONE else e.target
-        name = self.d.get_atom_name(e.target)
+        more = []
+        if self.live:
+            with open(self.live, "rb") as f:
+                self.value = f.read()
+            if os.path.exists(self.live + ".targets"):
+                with open(self.live + ".targets") as f:
+                    more = [atom(self.d, n) for n in f.read().split()]
         if e.target == self.targets:
-            vals = [self.targets, self.timestamp] + [a for _, a in self.offers]
+            vals = [self.targets, self.timestamp] + [a for _, a in self.offers] + more
             e.requestor.change_property(prop, self.atom_type, 32, vals)
             self.notify(e, prop)
         elif e.target == self.timestamp:
@@ -124,10 +134,12 @@ def main():
     p.add_argument("--type", default="text/plain;charset=utf-8")
     p.add_argument("--empty", action="store_true")
     p.add_argument("--vanish", action="store_true")
+    p.add_argument("--live", action="store_true")
     a = p.parse_args()
     with open(a.value, "rb") as f:
         value = f.read()
-    o = Owner(value, a.type, a.empty, a.vanish, "PRIMARY" if a.selection.lower() == "primary" else "CLIPBOARD")
+    o = Owner(value, a.type, a.empty, a.vanish, "PRIMARY" if a.selection.lower() == "primary" else "CLIPBOARD",
+              a.value if a.live else None)
     print("READY", flush=True)
     o.run()
 

@@ -10,16 +10,27 @@
 //!
 //! For each selection the relay is a proxy owner: when a client on one display
 //! takes it, the relay takes it on the other, and answers each conversion
-//! there by converting from the real owner on demand. The first conversion of
-//! a target fetches the whole value from the owner and keeps it (up to
-//! [`MAX_SELECTION_BYTES`], the cache as a whole within [`INFLIGHT_CAP`]), so
-//! every later reader is served from that copy while the owner is the same: a
-//! reader that stops early cannot cut the next one short. Atoms are per
-//! display, so target names, property types and atom-valued data (TARGETS) are
-//! translated by name. Values larger than one request go out incrementally
-//! (INCR), and INCR answers are read the same way; one that ends with no bytes
-//! is a 0-byte value, answered as a 0-length property at once, and an owner
-//! that goes away mid-transfer is refused at once, not when a timeout expires.
+//! there by converting from the real owner on demand. No value is kept once it
+//! has been handed over: an owner may change what it answers (its text, its
+//! TARGETS) without taking the selection again, as x11vnc and Tk do, and
+//! nothing tells us. So a reader gets what the owner has after it asked, as on
+//! one X server.
+//!
+//! The whole value is fetched before a reader gets any of it (up to
+//! [`MAX_SELECTION_BYTES`]), and the fetch runs to its end whatever becomes of
+//! the reader: one that stops early cannot cut the next one short. A reader
+//! that comes while the owner is busy with a fetch waits for the end of it, and
+//! the owner is asked for it then ([`Relay::busy`]): some owners serve one
+//! request at a time and drop the others meanwhile (xclip during INCR), or lose
+//! their place in the first. Readers that wait for the same target share the
+//! next fetch: the owner is asked after the last of them came.
+//!
+//! Atoms are per display, so target names, property types and atom-valued data
+//! (TARGETS) are translated by name; only these names are remembered. Values
+//! larger than one request go out incrementally (INCR), and INCR answers are
+//! read the same way; one that ends with no bytes is a 0-byte value, answered
+//! as a 0-length property at once, and an owner that goes away mid-transfer is
+//! refused at once, not when a timeout expires.
 //! An INCR answer over [`MAX_SELECTION_BYTES`] is not collected: it is streamed
 //! straight through to the requestor, one chunk at a time, each asked from the
 //! owner only once the requestor has taken the previous one. The owner's
@@ -45,13 +56,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use x11rb::connection::{Connection, RequestConnection, SequenceNumber};
-use x11rb::protocol::Event;
 use x11rb::protocol::xfixes::{ConnectionExt as _, SelectionEvent, SelectionEventMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
     PropMode, Property, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
     Window, WindowClass,
 };
+use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::{DefaultStream, RustConnection};
 use x11rb::wrapper::ConnectionExt as _;
 use x11rb::{CURRENT_TIME, NONE};
@@ -86,6 +97,8 @@ const CHUNK: usize = 256 * 1024;
 /// Transfer properties on our window per display: how many conversions can
 /// be in flight at once.
 const RING: usize = 16;
+/// How many readers per display may be waiting for a value at once.
+const MAX_READERS: usize = 64;
 /// Reconnect delays for the desktop side (Xwayland restarted, not up yet).
 const RETRY_MIN: Duration = Duration::from_secs(1);
 const RETRY_MAX: Duration = Duration::from_secs(10);
@@ -306,26 +319,33 @@ fn translate(sides: &mut [Side; 2], from: usize, atom: Atom) -> Result<Atom, Any
     sides[other(from)].atom(&name)
 }
 
-/// A conversion asked of the real owner on `src`, for a requestor on the
-/// other display.
+/// A conversion of the real owner on `src`, for one or more requestors on the
+/// other display: asked, or waiting to be (see [`Forward::waiting`]).
 struct Forward {
     sel: usize,
     src: usize,
     /// [`SelState::owners`] when it was asked first: once another client has
-    /// taken the selection, the answer is the previous owner's.
+    /// taken the selection, the answer is the previous owner's, and nobody
+    /// else has to wait for it.
     owner: u64,
     /// The property of the latest ask (and of the attempt that answered).
     prop: Atom,
     /// Every property this conversion has been asked on: a retry uses a
     /// fresh one, so the other attempts must not be reused while their
-    /// answers may still arrive.
+    /// answers may still arrive. None yet while it waits.
     props: Vec<Atom>,
     /// The target asked of the owner (an atom of `src`).
     target: Atom,
-    req: SelectionRequestEvent,
+    /// Who gets the value: all of them came before the owner was asked. (A
+    /// stream has one.)
+    reqs: Vec<SelectionRequestEvent>,
+    /// When the first of them came, or the owner last did something for it.
     since: Instant,
     /// When it was (last) asked, and how often it was asked again.
     asked: Instant,
+    /// It was asked while the owner answered another one in INCR steps, which
+    /// is over: ask again at once, the owner may have dropped it.
+    dropped: bool,
     retries: u32,
     /// The value so far, once the owner answered with INCR: (type, format, bytes).
     incr: Option<(Atom, u8, Vec<u8>)>,
@@ -334,6 +354,43 @@ struct Forward {
     /// transfers are paced by each other, so `incr` stays unused and at most
     /// one chunk waits here.
     stream: Option<StreamIn>,
+}
+
+impl Forward {
+    /// A conversion for `reqs`, not asked yet.
+    fn new(src: usize, sel: usize, target: Atom, reqs: Vec<SelectionRequestEvent>) -> Forward {
+        let now = Instant::now();
+        Forward {
+            sel,
+            src,
+            owner: 0,
+            prop: NONE,
+            props: Vec::new(),
+            target,
+            reqs,
+            since: now,
+            asked: now,
+            dropped: false,
+            retries: 0,
+            incr: None,
+            stream: None,
+        }
+    }
+
+    /// Not asked yet: the owner is at work on another one.
+    fn waiting(&self) -> bool {
+        self.props.is_empty()
+    }
+
+    /// Whether `o` is what this one, a stream, is passed on through.
+    fn streams_to(&self, o: &Outgoing) -> bool {
+        o.stream.is_some()
+            && o.side == other(self.src)
+            && self
+                .reqs
+                .iter()
+                .any(|r| r.requestor == o.requestor && r.property == o.property)
+    }
 }
 
 struct StreamIn {
@@ -407,11 +464,6 @@ struct Relay {
     /// again for a while, and what arrives on them is thrown away (an INCR
     /// answer step by step, so the owner isn't left waiting).
     cooling: Vec<(usize, Atom, Instant)>,
-    /// Values already fetched from an owner, per selection and target, so
-    /// every requestor is served from one copy: a reader that closes early
-    /// cannot cut the value short for the next one. Cleared when the owner
-    /// changes.
-    cache: Vec<CacheEntry>,
     /// Conversions refused for [`INFLIGHT_CAP`] since the last log line, and
     /// when that was.
     capped: (u64, Option<Instant>),
@@ -422,17 +474,6 @@ struct Relay {
     /// Test seam: why a conversion was last refused, for diagnosing a flake.
     #[cfg(test)]
     refusal: std::cell::Cell<Option<&'static str>>,
-}
-
-#[derive(Clone)]
-struct CacheEntry {
-    src: usize,
-    sel: usize,
-    /// The target atom of `src`.
-    target: Atom,
-    type_: Atom,
-    format: u8,
-    data: Arc<[u8]>,
 }
 
 /// Starts the relay on its own thread. `engine` is a connection to the
@@ -478,7 +519,6 @@ pub fn spawn(server: Arc<Server>, engine: (RustConnection, usize), desk: UiDispl
                         forwards: Vec::new(),
                         outgoing: Vec::new(),
                         cooling: Vec::new(),
-                        cache: Vec::new(),
                         capped: (0, None),
                         #[cfg(test)]
                         test_value_cap: MAX_SELECTION_BYTES,
@@ -769,8 +809,12 @@ impl Relay {
                     self.incr_next(side, e.window, e.atom)?;
                 }
             }
+            Event::DestroyNotify(e) => self.reader_gone(side, e.window, None)?,
             Event::Error(e) => {
-                crate::cliplog!("relay: {} X error {:?}", SIDE_NAMES[side], e.error_kind)
+                crate::cliplog!("relay: {} X error {:?}", SIDE_NAMES[side], e.error_kind);
+                if e.error_kind == ErrorKind::Window {
+                    self.reader_gone(side, e.bad_value, None)?;
+                }
             }
             _ => {}
         }
@@ -782,8 +826,108 @@ impl Relay {
     fn took(&mut self, side: usize, i: usize, time: Option<u32>) -> Result<(), AnyError> {
         self.sels[i].source = Some(side);
         self.sels[i].owners += 1;
-        self.cache.retain(|c| c.sel != i);
         self.own(other(side), i, time)
+    }
+
+    /// Refuses everybody who waits for `f`.
+    fn refuse_all(&self, f: &Forward, why: &'static str) {
+        #[cfg(test)]
+        self.note_refusal(why);
+        #[cfg(not(test))]
+        let _ = why;
+        let side = other(f.src);
+        for r in &f.reqs {
+            // (a lost connection shows when it is next read)
+            let _ = refuse(&self.sides[side].conn, r);
+            let _ = self.watch(side, r.requestor);
+        }
+    }
+
+    /// Asks to hear of a requestor's window what we have to: that it goes
+    /// away, as long as it waits for a value, and that it took a step of one.
+    fn watch(&self, side: usize, w: Window) -> Result<(), AnyError> {
+        let waits = |f: &Forward| other(f.src) == side && f.reqs.iter().any(|r| r.requestor == w);
+        let mask = if self.sides[side].is_ours(w) {
+            return Ok(());
+        } else if self
+            .outgoing
+            .iter()
+            .any(|o| o.side == side && o.requestor == w)
+        {
+            EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE
+        } else if self.forwards.iter().any(waits) {
+            EventMask::STRUCTURE_NOTIFY
+        } else {
+            EventMask::NO_EVENT
+        };
+        let aux = ChangeWindowAttributesAux::new().event_mask(mask);
+        self.sides[side].conn.change_window_attributes(w, &aux)?;
+        Ok(())
+    }
+
+    /// The requestor `w` on `side` is gone, or (`again`) it asks once more for
+    /// something it has not got yet: the older answer is not for it any more.
+    /// The next client may have the same window by its number, and would take
+    /// that answer for its own. What the owner has begun goes on to its end.
+    fn reader_gone(
+        &mut self,
+        side: usize,
+        w: Window,
+        again: Option<&SelectionRequestEvent>,
+    ) -> Result<(), AnyError> {
+        let mut k = 0;
+        while k < self.forwards.len() {
+            let f = &mut self.forwards[k];
+            let streaming = f.stream.is_some();
+            let before = f.reqs.len();
+            if other(f.src) == side {
+                f.reqs.retain(|r| {
+                    r.requestor != w
+                        || again.is_some_and(|e| {
+                            r.property != e.property
+                                || !streaming && (r.selection, r.target) != (e.selection, e.target)
+                        })
+                });
+            }
+            if f.reqs.is_empty() && before > 0 {
+                if f.waiting() {
+                    self.forwards.remove(k);
+                    continue;
+                }
+                if streaming && self.drain(k, w)? {
+                    continue;
+                }
+            }
+            k += 1;
+        }
+        self.outgoing.retain(|o| {
+            o.side != side || o.requestor != w || again.is_some_and(|e| o.property != e.property)
+        });
+        Ok(())
+    }
+
+    /// The reader `w` of stream `k` is gone: the owner is asked for the rest
+    /// all the same, which is thrown away, so that it gets to the end and can
+    /// serve the next one. Returns whether it was there already.
+    fn drain(&mut self, k: usize, w: Window) -> Result<bool, AnyError> {
+        let f = &mut self.forwards[k];
+        let (src, prop) = (f.src, f.prop);
+        let pending = f.stream.take().map_or_else(Vec::new, |s| s.pending);
+        f.reqs.clear();
+        f.since = Instant::now();
+        f.incr = Some((NONE, 8, Vec::new()));
+        // the owner waits for the last chunk to be taken, unless it was
+        let to = |o: &&Outgoing| (o.side, o.requestor, o.stream) == (other(src), w, Some(prop));
+        let passed_on = self.outgoing.iter().find(to);
+        if !pending.is_empty() || passed_on.is_some_and(|o| !o.waiting && !o.data.is_empty()) {
+            let s = &self.sides[src];
+            s.conn.delete_property(s.win, prop)?;
+        }
+        let ended = pending.last().is_some_and(|(_, _, d)| d.is_empty());
+        if ended {
+            self.forwards.remove(k);
+        }
+        Ok(ended)
     }
 
     /// Asks to own selection `i` on `side` as of `time`, when the real owner
@@ -835,7 +979,6 @@ impl Relay {
     /// requestor (and through it a Wayland reader) sees the failure at once
     /// instead of an empty success after the proxy ownership is dropped.
     fn owner_gone(&mut self, side: usize, i: usize) {
-        self.cache.retain(|c| c.sel != i);
         let mut k = 0;
         while k < self.forwards.len() {
             let f = &self.forwards[k];
@@ -847,15 +990,7 @@ impl Relay {
             if f.stream.is_some() {
                 // never finish a truncated stream: the requestor's own
                 // timeout ends its side
-                let dst = other(f.src);
-                if let Some(op) = self.outgoing.iter().position(|o| {
-                    o.side == dst
-                        && o.requestor == f.req.requestor
-                        && o.property == f.req.property
-                        && o.stream.is_some()
-                }) {
-                    self.outgoing.remove(op);
-                }
+                self.outgoing.retain(|o| !f.streams_to(o));
                 crate::cliplog!(
                     "relay: {} {}: owner went away mid-stream; stream abandoned (no end)",
                     SIDE_NAMES[side],
@@ -872,9 +1007,7 @@ impl Relay {
                         self.cooling.push((f.src, *p, Instant::now()));
                     }
                 }
-                #[cfg(test)]
-                self.note_refusal("owner went away");
-                let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
+                self.refuse_all(&f, "owner went away");
             }
         }
     }
@@ -937,6 +1070,51 @@ impl Relay {
             )?;
             return notify(&s.conn, &e, e.property);
         }
+        let readers = self.forwards.iter().filter(|f| f.src == src);
+        if readers.map(|f| f.reqs.len()).sum::<usize>() >= MAX_READERS {
+            crate::cliplog!("relay: too many conversions in flight; refusing one");
+            #[cfg(test)]
+            self.note_refusal("too many readers");
+            return refuse(&self.sides[side].conn, &e);
+        }
+        let target = translate(&mut self.sides, side, e.target)?;
+        self.reader_gone(side, e.requestor, Some(&e))?;
+        let same = |f: &&mut Forward| f.waiting() && (f.src, f.sel, f.target) == (src, i, target);
+        if let Some(f) = self.forwards.iter_mut().find(same) {
+            f.reqs.push(e);
+            return self.watch(side, e.requestor);
+        }
+        let f = Forward::new(src, i, target, vec![e]);
+        if self.busy(&f).is_some() {
+            crate::cliplog!(
+                "relay: {} is busy; {} waits",
+                SIDE_NAMES[src],
+                SIDE_NAMES[side]
+            );
+            self.forwards.push(f);
+        } else {
+            self.ask(f)?;
+        }
+        self.watch(side, e.requestor)
+    }
+
+    /// The conversion that the owner has to be done with before it is asked
+    /// for `f`: one that it answers in INCR steps, whatever the target, or
+    /// one for the same target that it has not answered yet (which may turn
+    /// out to be such a one). A stream is not waited for: its reader sets the
+    /// pace, and may have stopped.
+    fn busy(&self, f: &Forward) -> Option<&Forward> {
+        let owner = self.sels[f.sel].owners;
+        self.forwards.iter().find(|g| {
+            !g.waiting()
+                && g.stream.is_none()
+                && (g.src, g.sel, g.owner) == (f.src, f.sel, owner)
+                && (g.incr.is_some() || g.target == f.target)
+        })
+    }
+
+    /// A transfer property on `src` that no conversion uses.
+    fn free_prop(&self, src: usize) -> Option<Atom> {
         let in_use: Vec<Atom> = self
             .forwards
             .iter()
@@ -944,69 +1122,54 @@ impl Relay {
             .flat_map(|f| f.props.iter().copied())
             .chain(self.cooling.iter().filter(|c| c.0 == src).map(|c| c.1))
             .collect();
-        let Some(&prop) = self.sides[src].ring.iter().find(|p| !in_use.contains(p)) else {
+        let ring = &self.sides[src].ring;
+        ring.iter().copied().find(|p| !in_use.contains(p))
+    }
+
+    /// Asks the real owner for `f`.
+    fn ask(&mut self, mut f: Forward) -> Result<(), AnyError> {
+        let src = f.src;
+        let Some(prop) = self.free_prop(src) else {
             crate::cliplog!("relay: too many conversions in flight; refusing one");
-            #[cfg(test)]
-            self.note_refusal("no free ring property");
-            return refuse(&self.sides[side].conn, &e);
+            self.refuse_all(&f, "no free ring property");
+            return Ok(());
         };
-        let target = translate(&mut self.sides, side, e.target)?;
-        if let Some(hit) = self
-            .cache
-            .iter()
-            .rev()
-            .find(|c| c.src == src && c.sel == i && c.target == target)
-            .cloned()
-        {
-            let now = Instant::now();
-            let f = Forward {
-                sel: i,
-                src,
-                owner: self.sels[i].owners,
-                prop: 0,
-                props: Vec::new(),
-                target,
-                req: e,
-                since: now,
-                asked: now,
-                retries: 0,
-                incr: None,
-                stream: None,
-            };
-            return self.deliver_shared(f, hit.type_, hit.format, hit.data);
-        }
         let s = &self.sides[src];
         s.conn.delete_property(s.win, prop)?;
         s.conn
-            .convert_selection(s.win, s.sel_atoms[i], target, prop, CURRENT_TIME)?;
+            .convert_selection(s.win, s.sel_atoms[f.sel], f.target, prop, CURRENT_TIME)?;
         crate::cliplog!(
             "relay: {} asks {} for {:?}",
-            SIDE_NAMES[side],
+            SIDE_NAMES[other(src)],
             SIDE_NAMES[src],
-            String::from_utf8_lossy(
-                &self.sides[src]
-                    .names
-                    .get(&target)
-                    .cloned()
-                    .unwrap_or_default()
-            )
+            String::from_utf8_lossy(s.names.get(&f.target).map_or(&[], |n| &n[..]))
         );
-        let now = Instant::now();
-        self.forwards.push(Forward {
-            sel: i,
-            src,
-            owner: self.sels[i].owners,
-            prop,
-            props: vec![prop],
-            target,
-            req: e,
-            since: now,
-            asked: now,
-            retries: 0,
-            incr: None,
-            stream: None,
-        });
+        f.owner = self.sels[f.sel].owners;
+        f.prop = prop;
+        f.props = vec![prop];
+        f.asked = Instant::now();
+        self.forwards.push(f);
         Ok(())
+    }
+
+    /// Asks for those that waited for an owner that is free now.
+    fn ask_waiting(&mut self) {
+        let mut k = 0;
+        while k < self.forwards.len() {
+            let f = &self.forwards[k];
+            if !f.waiting() || self.busy(f).is_some() {
+                k += 1;
+                continue;
+            }
+            let f = self.forwards.remove(k);
+            if self.sels[f.sel].source == Some(f.src) {
+                // (a lost connection shows when it is next read)
+                let _ = self.ask(f);
+            } else {
+                // a client of the readers' own display has it by now
+                self.refuse_all(&f, "source changed");
+            }
+        }
     }
 
     /// The real owner on `side` answered one of our conversions.
@@ -1022,20 +1185,17 @@ impl Relay {
             })
         } else {
             // a refusal names no property: the oldest matching conversion
-            let target_name = self.sides[side].name(n.target)?;
             let mut found = None;
             for (k, f) in self.forwards.iter().enumerate() {
-                if f.src == side && Some(f.sel) == i && f.incr.is_none() && f.stream.is_none() {
-                    let dst = other(side);
-                    if self.sides[dst]
-                        .names
-                        .get(&f.req.target)
-                        .is_some_and(|t| *t == target_name)
-                        || f.req.target <= LAST_PREDEFINED && f.req.target == n.target
-                    {
-                        found = Some(k);
-                        break;
-                    }
+                if f.src == side
+                    && Some(f.sel) == i
+                    && !f.waiting()
+                    && f.incr.is_none()
+                    && f.stream.is_none()
+                    && f.target == n.target
+                {
+                    found = Some(k);
+                    break;
                 }
             }
             found
@@ -1077,14 +1237,13 @@ impl Relay {
             let f = self.forwards.remove(pos);
             if f.retries > 0 {
                 // every ask of this conversion may still be answered late
-                for p in f.props {
-                    self.cooling.push((side, p, Instant::now()));
+                for p in &f.props {
+                    self.cooling.push((side, *p, Instant::now()));
                 }
             }
             crate::cliplog!("relay: {} refused", SIDE_NAMES[side]);
-            #[cfg(test)]
-            self.note_refusal("owner refused");
-            return refuse(&self.sides[other(side)].conn, &f.req);
+            self.refuse_all(&f, "owner refused");
+            return Ok(());
         }
         // the first attempt to answer wins; the others are stale and their
         // late answers are drained instead of being used
@@ -1121,7 +1280,7 @@ impl Relay {
                 .value
                 .get(..4)
                 .map_or(0, |b| u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize);
-            if hint > self.value_cap() {
+            if hint > self.value_cap() && !self.forwards[pos].reqs.is_empty() {
                 // too big to fetch whole: stream it straight through
                 let f = self.forwards.remove(pos);
                 return self.start_stream(f, hint, None);
@@ -1134,15 +1293,11 @@ impl Relay {
             crate::warning!(
                 "xvfb: clipboard relay: a value over {MAX_SELECTION_BYTES} bytes; refused"
             );
-            #[cfg(test)]
-            self.note_refusal("bytes after");
-            return refuse(&self.sides[other(side)].conn, &f.req);
+            self.refuse_all(&f, "bytes after");
+            return Ok(());
         }
         let f = self.forwards.remove(pos);
-        let type_ = r.type_;
-        let format = r.format;
-        let data = self.remember(&f, type_, format, r.value);
-        self.deliver_shared(f, type_, format, data)
+        self.deliver_all(f, r.type_, r.format, r.value)
     }
 
     /// One INCR step of an answer arrived on our window on `side`.
@@ -1191,6 +1346,16 @@ impl Relay {
             st.pending.push((r.type_, r.format, r.value));
             return self.stream_advance(side, prop);
         }
+        if self.forwards[pos].reqs.is_empty() {
+            // nobody waits for it any more: only its end matters (a step
+            // that went with its property was asked for by `drain`)
+            let f = &mut self.forwards[pos];
+            f.since = Instant::now();
+            f.incr = Some((NONE, 8, Vec::new()));
+            if r.type_ == NONE || !r.value.is_empty() {
+                return Ok(());
+            }
+        }
         let held = self.held_bytes();
         let over_cap = {
             let f = &self.forwards[pos];
@@ -1210,16 +1375,17 @@ impl Relay {
         if r.value.is_empty() {
             let mut f = self.forwards.remove(pos);
             let (type_, format, data) = f.incr.take().expect("checked above");
-            let data = self.remember(&f, type_, format, data);
-            return self.deliver_shared(f, type_, format, data);
+            for g in &mut self.forwards {
+                g.dropped |= (g.src, g.sel) == (f.src, f.sel) && !g.waiting();
+            }
+            return self.deliver_all(f, type_, format, data);
         }
         if held + r.value.len() > INFLIGHT_CAP {
             let f = self.forwards.remove(pos);
             self.over_cap();
             self.cooling.push((side, prop, Instant::now()));
-            #[cfg(test)]
-            self.note_refusal("inflight cap (incr)");
-            return refuse(&self.sides[other(side)].conn, &f.req);
+            self.refuse_all(&f, "inflight cap (incr)");
+            return Ok(());
         }
         let f = &mut self.forwards[pos];
         let (type_, format, buf) = f.incr.as_mut().expect("checked above");
@@ -1230,75 +1396,63 @@ impl Relay {
         Ok(())
     }
 
-    /// Records a fetched value so later requestors are served from it, and
-    /// returns it for the requestor that fetched it (`f`). Not when another
-    /// client took the selection while it was fetched: it is the previous
-    /// owner's, and later requestors want the new one's.
-    fn remember(&mut self, f: &Forward, type_: Atom, format: u8, data: Vec<u8>) -> Arc<[u8]> {
-        let (src, sel, target) = (f.src, f.sel, f.target);
-        let data: Arc<[u8]> = Arc::from(data);
-        if data.len() > self.value_cap() || f.owner != self.sels[sel].owners {
-            return data;
-        }
-        self.cache
-            .retain(|c| !(c.src == src && c.sel == sel && c.target == target));
-        let mut held: usize = self.cache.iter().map(|c| c.data.len()).sum();
-        while held + data.len() > INFLIGHT_CAP {
-            let Some(old) = self.cache.first() else {
-                break;
-            };
-            held = held.saturating_sub(old.data.len());
-            self.cache.remove(0);
-        }
-        self.cache.push(CacheEntry {
-            src,
-            sel,
-            target,
-            type_,
-            format,
-            data: data.clone(),
-        });
-        data
-    }
-
-    /// Hands a value from the owner on `f.src` to the requestor on the other
-    /// display, translated to that display's atoms.
-    fn deliver_shared(
+    /// Hands a value to everybody who waited for it.
+    fn deliver_all(
         &mut self,
         f: Forward,
         type_: Atom,
         format: u8,
+        data: Vec<u8>,
+    ) -> Result<(), AnyError> {
+        let data: Arc<[u8]> = Arc::from(data);
+        let mut done = Ok(());
+        for req in &f.reqs {
+            done = done
+                .and(self.deliver(f.src, req, type_, format, data.clone()))
+                .and(self.watch(other(f.src), req.requestor));
+        }
+        done
+    }
+
+    /// Hands a value from the owner on `src` to a requestor on the other
+    /// display, translated to that display's atoms.
+    fn deliver(
+        &mut self,
+        src: usize,
+        req: &SelectionRequestEvent,
+        type_: Atom,
+        format: u8,
         mut data: Arc<[u8]>,
     ) -> Result<(), AnyError> {
-        let (src, dst) = (f.src, other(f.src));
+        let dst = other(src);
         if type_ == NONE {
             if !data.is_empty() {
                 #[cfg(test)]
                 self.note_refusal("type NONE with data");
-                return refuse(&self.sides[dst].conn, &f.req);
+                return refuse(&self.sides[dst].conn, req);
             }
             // An INCR answer that ends with no byte at all carries no type in
             // its first and only step. That is a 0-byte value, not a refusal:
             // answer it as a 0-length property of the requested type at once.
-            let type_d = f.req.target;
+            let type_d = req.target;
             let d = &self.sides[dst];
             d.conn.change_property(
                 PropMode::REPLACE,
-                f.req.requestor,
-                f.req.property,
+                req.requestor,
+                req.property,
                 type_d,
                 format,
                 0,
                 &[],
             )?;
-            return notify(&d.conn, &f.req, f.req.property);
+            return notify(&d.conn, req, req.property);
         }
         let atom_valued = format == 32
             && (type_ == Atom::from(AtomEnum::ATOM)
                 || self.sides[src].name(type_)? == b"ATOM_PAIR");
         if atom_valued {
             let mut out = Vec::with_capacity(data.len());
-            let drop_multiple = f.req.target == self.sides[dst].targets;
+            let drop_multiple = req.target == self.sides[dst].targets;
             for w in data.chunks_exact(4) {
                 let a = u32::from_ne_bytes([w[0], w[1], w[2], w[3]]);
                 if a == NONE {
@@ -1326,33 +1480,34 @@ impl Relay {
             // a new conversion into a property we are still filling: the
             // requestor gave up on the old one
             self.outgoing.retain(|o| {
-                !(o.side == dst && o.requestor == f.req.requestor && o.property == f.req.property)
+                !(o.side == dst && o.requestor == req.requestor && o.property == req.property)
             });
             if self.held_bytes() + data.len() > INFLIGHT_CAP {
                 self.over_cap();
                 #[cfg(test)]
                 self.note_refusal("inflight cap (deliver)");
-                return refuse(&self.sides[dst].conn, &f.req);
+                return refuse(&self.sides[dst].conn, req);
             }
             let d = &self.sides[dst];
             // too big for one request: INCR, one step per deletion of the
-            // property
-            d.conn.change_window_attributes(
-                f.req.requestor,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-            )?;
+            // property, which we have to hear of from the first one on
+            let aux = ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE);
+            if !d.is_ours(req.requestor) {
+                d.conn.change_window_attributes(req.requestor, &aux)?;
+            }
             d.conn.change_property32(
                 PropMode::REPLACE,
-                f.req.requestor,
-                f.req.property,
+                req.requestor,
+                req.property,
                 d.incr,
                 &[data.len() as u32],
             )?;
-            notify(&d.conn, &f.req, f.req.property)?;
+            notify(&d.conn, req, req.property)?;
             self.outgoing.push(Outgoing {
                 side: dst,
-                requestor: f.req.requestor,
-                property: f.req.property,
+                requestor: req.requestor,
+                property: req.property,
                 type_: type_d,
                 format,
                 data,
@@ -1367,14 +1522,14 @@ impl Relay {
         }
         d.conn.change_property(
             PropMode::REPLACE,
-            f.req.requestor,
-            f.req.property,
+            req.requestor,
+            req.property,
             type_d,
             format,
             (data.len() / unit) as u32,
             data.as_ref(),
         )?;
-        notify(&d.conn, &f.req, f.req.property)
+        notify(&d.conn, req, req.property)
     }
 
     /// Starts an outgoing INCR to the requestor and keeps the answer's
@@ -1385,17 +1540,24 @@ impl Relay {
         hint: usize,
         first: Option<(Atom, u8, Vec<u8>)>,
     ) -> Result<(), AnyError> {
+        // a stream goes at the pace of one requestor: the others get their own
+        let rest = f.reqs.split_off(1);
+        if !rest.is_empty() {
+            self.forwards
+                .push(Forward::new(f.src, f.sel, f.target, rest));
+        }
         f.stream = Some(StreamIn {
             pending: first.into_iter().collect(),
         });
         let dst = other(f.src);
-        let (requestor, property) = (f.req.requestor, f.req.property);
+        let (requestor, property) = (f.reqs[0].requestor, f.reqs[0].property);
         {
             let d = &self.sides[dst];
-            d.conn.change_window_attributes(
-                requestor,
-                &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-            )?;
+            let aux = ChangeWindowAttributesAux::new()
+                .event_mask(EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE);
+            if !d.is_ours(requestor) {
+                d.conn.change_window_attributes(requestor, &aux)?;
+            }
             d.conn.change_property32(
                 PropMode::REPLACE,
                 requestor,
@@ -1403,7 +1565,7 @@ impl Relay {
                 d.incr,
                 &[hint.min(u32::MAX as usize) as u32],
             )?;
-            notify(&d.conn, &f.req, property)?;
+            notify(&d.conn, &f.reqs[0], property)?;
         }
         self.outgoing.push(Outgoing {
             side: dst,
@@ -1436,7 +1598,8 @@ impl Relay {
         };
         let (dst, requestor, property, target) = {
             let f = &self.forwards[fpos];
-            (other(f.src), f.req.requestor, f.req.property, f.req.target)
+            let r = &f.reqs[0];
+            (other(f.src), r.requestor, r.property, r.target)
         };
         let Some(opos) = self.outgoing.iter().position(|o| {
             o.side == dst
@@ -1599,17 +1762,7 @@ impl Relay {
         let conn = &self.sides[side].conn;
         if o.finished {
             let o = self.outgoing.remove(pos);
-            if !self
-                .outgoing
-                .iter()
-                .any(|x| x.side == side && x.requestor == o.requestor)
-            {
-                let _ = conn.change_window_attributes(
-                    o.requestor,
-                    &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
-                );
-            }
-            return Ok(());
+            return self.watch(side, o.requestor);
         }
         let unit = usize::from(o.format.max(8) / 8);
         let end = (o.offset + CHUNK).min(o.data.len());
@@ -1667,25 +1820,23 @@ impl Relay {
     }
 
     /// Refuses conversions whose owner went quiet, asks again those it hasn't
-    /// answered at all yet, and drops stalled INCR transfers.
+    /// answered at all yet, drops stalled INCR transfers, and asks for those
+    /// that waited for the owner.
     fn expire(&mut self) {
         let mut k = 0;
         while k < self.forwards.len() {
-            let f = &mut self.forwards[k];
+            let f = &self.forwards[k];
+            if f.waiting() && self.busy(f).is_some_and(|g| g.incr.is_some()) {
+                // the owner is at work, only not on this one yet
+                self.forwards[k].since = Instant::now();
+            }
+            let f = &self.forwards[k];
             if f.since.elapsed() > TRANSFER_TIMEOUT {
                 let f = self.forwards.remove(k);
                 if f.stream.is_some() {
                     // a stalled stream is abandoned, never terminated: a
                     // truncated value must not look complete
-                    let dst = other(f.src);
-                    if let Some(op) = self.outgoing.iter().position(|o| {
-                        o.side == dst
-                            && o.requestor == f.req.requestor
-                            && o.property == f.req.property
-                            && o.stream.is_some()
-                    }) {
-                        self.outgoing.remove(op);
-                    }
+                    self.outgoing.retain(|o| !f.streams_to(o));
                     for p in &f.props {
                         self.cooling.push((f.src, *p, Instant::now()));
                     }
@@ -1701,26 +1852,18 @@ impl Relay {
                             self.cooling.push((f.src, *p, Instant::now()));
                         }
                     }
-                    #[cfg(test)]
-                    self.note_refusal("transfer timeout");
-                    let _ = refuse(&self.sides[other(f.src)].conn, &f.req);
+                    self.refuse_all(&f, "transfer timeout");
                 }
                 continue;
             }
-            let retry = f.incr.is_none()
+            let retry = !f.waiting()
+                && f.incr.is_none()
                 && f.stream.is_none()
                 && f.retries < MAX_RETRIES
-                && f.asked.elapsed() >= RETRY_AFTER;
+                && (f.dropped || f.asked.elapsed() >= RETRY_AFTER);
             if retry {
                 let src = f.src;
-                let in_use: Vec<Atom> = self
-                    .forwards
-                    .iter()
-                    .filter(|g| g.src == src)
-                    .flat_map(|g| g.props.iter().copied())
-                    .chain(self.cooling.iter().filter(|c| c.0 == src).map(|c| c.1))
-                    .collect();
-                let Some(&prop) = self.sides[src].ring.iter().find(|p| !in_use.contains(p)) else {
+                let Some(prop) = self.free_prop(src) else {
                     crate::cliplog!("relay: no free property to ask again; waiting");
                     k += 1;
                     continue;
@@ -1729,6 +1872,7 @@ impl Relay {
                 let _ = s.conn.delete_property(s.win, prop);
                 let f = &mut self.forwards[k];
                 f.asked = Instant::now();
+                f.dropped = false;
                 f.retries += 1;
                 f.prop = prop;
                 f.props.push(prop);
@@ -1764,26 +1908,24 @@ impl Relay {
             }
             let o = self.outgoing.remove(k);
             if o.stream.is_some() {
-                // the requestor stopped reading: stop pulling chunks from the
-                // owner too, and leave the stream without an end
-                let src = other(o.side);
-                if let Some(fp) = self.forwards.iter().position(|f| {
-                    f.stream.is_some()
-                        && f.src == src
-                        && f.req.requestor == o.requestor
-                        && f.req.property == o.property
-                }) {
-                    let f = self.forwards.remove(fp);
-                    self.cooling.push((f.src, f.prop, Instant::now()));
+                // the requestor stopped reading: leave the stream without an
+                // end, and have the owner get to the end of its own
+                let fed = |f: &Forward| f.stream.is_some() && f.streams_to(&o);
+                if let Some(k) = self.forwards.iter().position(fed) {
                     crate::cliplog!(
                         "relay: {} {}: requestor stopped reading the stream; abandoned (no end)",
-                        SIDE_NAMES[src],
-                        self.sel_names[f.sel]
+                        SIDE_NAMES[other(o.side)],
+                        self.sel_names[self.forwards[k].sel]
                     );
+                    let w = o.requestor;
+                    self.outgoing.push(o);
+                    let _ = self.drain(k, w);
+                    self.outgoing.pop();
                 }
             }
         }
         self.cooling.retain(|c| c.2.elapsed() <= TRANSFER_TIMEOUT);
+        self.ask_waiting();
     }
 }
 
@@ -1961,7 +2103,7 @@ mod tests {
         win
     }
 
-    #[derive(Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     enum Mode {
         Idle,
         IncrHeader,
@@ -1981,13 +2123,20 @@ mod tests {
         win: Window,
         incr: Atom,
         value: Vec<u8>,
+        /// What it had when it began the INCR answer under way.
+        sending: Vec<u8>,
         empty_incr: bool,
         force_incr: bool,
         /// The INCR size hint, lower than the value unless set.
         hint: Option<usize>,
         destroy_after_first_chunk: bool,
-        answer_once: bool,
-        answered: bool,
+        /// How much of the value goes into an INCR step.
+        chunk: usize,
+        /// How often it was asked.
+        asked: usize,
+        /// A request during an INCR answer takes its place (it is dropped
+        /// otherwise, as xclip does).
+        forgets: bool,
         requestor: Window,
         property: Atom,
         target: Atom,
@@ -2017,12 +2166,14 @@ mod tests {
                 win,
                 incr,
                 value,
+                sending: Vec::new(),
                 empty_incr,
                 force_incr: false,
                 hint: None,
                 destroy_after_first_chunk: false,
-                answer_once: false,
-                answered: false,
+                chunk: 256 * 1024,
+                asked: 0,
+                forgets: false,
                 requestor: NONE,
                 property: 0,
                 target: 0,
@@ -2176,33 +2327,11 @@ mod tests {
                     self.conn.flush().unwrap();
                 }
                 Event::SelectionRequest(e) if e.owner == self.win => {
-                    // a RETRY_AFTER re-ask while the first transfer is under
-                    // way: the in-flight transfer goes on being answered; a
-                    // request is refused only once it has ended (answer_once)
-                    if self.answered && !matches!(self.mode, Mode::Idle) {
+                    self.asked += 1;
+                    if self.mode != Mode::Idle && !self.forgets {
                         return;
                     }
-                    if self.answer_once && self.answered {
-                        self.conn
-                            .send_event(
-                                false,
-                                e.requestor,
-                                EventMask::NO_EVENT,
-                                SelectionNotifyEvent {
-                                    response_type: SELECTION_NOTIFY_EVENT,
-                                    sequence: 0,
-                                    time: e.time,
-                                    requestor: e.requestor,
-                                    selection: e.selection,
-                                    target: e.target,
-                                    property: NONE,
-                                },
-                            )
-                            .unwrap();
-                        self.conn.flush().unwrap();
-                        return;
-                    }
-                    self.answered = true;
+                    self.sending = self.value.clone();
                     self.requestor = e.requestor;
                     self.target = e.target;
                     self.property = if e.property == NONE {
@@ -2285,8 +2414,8 @@ mod tests {
                             self.mode = Mode::Idle;
                         }
                         Mode::IncrHeader | Mode::IncrChunk => {
-                            let end = (self.offset + 256 * 1024).min(self.value.len());
-                            let chunk = &self.value[self.offset..end];
+                            let end = (self.offset + self.chunk).min(self.sending.len());
+                            let chunk = &self.sending[self.offset..end];
                             self.conn
                                 .change_property(
                                     PropMode::REPLACE,
@@ -2414,7 +2543,6 @@ mod tests {
             forwards: Vec::new(),
             outgoing: Vec::new(),
             cooling: Vec::new(),
-            cache: Vec::new(),
             capped: (0, None),
             test_value_cap: MAX_SELECTION_BYTES,
             refusal: std::cell::Cell::new(None),
@@ -2475,6 +2603,36 @@ mod tests {
         }
     }
 
+    /// [`settle`] for tests whose readers come later.
+    fn settle_owner(relay: &mut Relay, owner: &mut Owner, readers: &TestXvfb, owner_side: usize) {
+        let conn = readers.connect();
+        let win = window(&conn);
+        settle(relay, owner, &mut Requester::new(conn, win, 0), owner_side);
+    }
+
+    /// Pumps, with any number of readers, until `end` holds.
+    fn pump_until(
+        relay: &mut Relay,
+        owner: &mut Owner,
+        readers: &mut [&mut Requester],
+        case: &str,
+        end: impl Fn(&Relay, &[&mut Requester]) -> bool,
+    ) {
+        let start = Instant::now();
+        while !end(relay, readers) {
+            for r in readers.iter_mut() {
+                pump(relay, owner, r);
+            }
+            assert!(start.elapsed() < Duration::from_secs(30), "{case}: no end");
+            std::thread::yield_now();
+        }
+    }
+
+    /// Whether `f` is an INCR answer of which something has come.
+    fn some_fetched(f: &Forward) -> bool {
+        f.incr.as_ref().is_some_and(|(_, _, b)| !b.is_empty())
+    }
+
     #[test]
     fn a_zero_byte_incr_answer_is_served_as_an_empty_property() {
         let Some((a, b, mut relay)) = relay_pair() else {
@@ -2524,88 +2682,97 @@ mod tests {
         );
     }
 
+    /// A reader that goes away while its value is fetched, or after the first
+    /// step of it, does not cut the next one short: that one gets all of what
+    /// the owner has by then, also from an owner that drops what it is asked
+    /// during an INCR answer, or that forgets that answer over it.
     #[test]
     fn a_reader_that_closes_early_does_not_cut_the_next_one_short() {
-        let Some((a, b, mut relay)) = relay_pair() else {
-            return;
-        };
-        let (owner_side, requester_side) = (ENGINE, DESK);
-        // larger than one X request on the requestor's display (lowered to
-        // 32 KiB here), so the relay serves it in INCR steps and the first
-        // reader can stop after one; small enough to stay far under
-        // TRANSFER_TIMEOUT on a loaded run
-        relay.sides[requester_side].max_req = 32 << 10;
-        let value = vec![b'z'; 128 << 10];
-        let sel_owner = relay.sides[owner_side].sel_atoms[0];
-        let mut owner = Owner::new(a.connect(), sel_owner, value.clone(), false);
-        owner.force_incr = true;
-        owner.answer_once = true;
-        let incr = relay.sides[requester_side].incr;
-        let first_conn = b.connect();
-        let first_win = window(&first_conn);
-        let mut first = Requester::new(first_conn, first_win, incr);
-        let property = intern(&first.conn, "_XWLBRIDGE_TEST");
-        let target = intern(&first.conn, "UTF8_STRING");
-        settle(&mut relay, &mut owner, &mut first, owner_side);
-        first
-            .conn
-            .convert_selection(
-                first.win,
-                relay.sides[requester_side].sel_atoms[0],
-                target,
-                property,
-                CURRENT_TIME,
-            )
-            .unwrap();
-        first.conn.flush().unwrap();
-        // generous deadlines: the relay fetches the whole value from the owner in
-        // INCR steps before the first chunk goes out, and the parallel test
-        // run can make that take seconds (measured: over 5 s under load)
-        let start = Instant::now();
-        while first.got.is_empty() || !first.saw_incr {
-            pump(&mut relay, &mut owner, &mut first);
-            assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "the first reader got no chunk"
+        for (owner_side, forgets, fetching, changed, over_cap) in [
+            (ENGINE, false, false, false, false),
+            (DESK, false, false, true, false),
+            (ENGINE, false, true, true, false),
+            (ENGINE, true, true, false, false),
+            (DESK, true, true, true, false),
+            (ENGINE, false, false, false, true),
+            (DESK, false, false, true, true),
+        ] {
+            let case = format!(
+                "copied on {}, forgets {forgets}, gone while fetched {fetching}, changed {changed}, \
+                 over the cap {over_cap}",
+                SIDE_NAMES[owner_side]
             );
-            std::thread::yield_now();
-        }
-        // the first reader stops after one chunk and goes away
-        assert_eq!(relay.cache.len(), 1, "the value was fetched once");
-        first.conn.destroy_window(first.win).unwrap();
-        first.conn.flush().unwrap();
-        drop(first);
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let (mine, theirs) = if owner_side == ENGINE {
+                (&a, &b)
+            } else {
+                (&b, &a)
+            };
+            // larger than one X request on the requestor's display (lowered to
+            // 32 KiB here), so the relay serves it in INCR steps and the first
+            // reader can stop after one; small enough to stay far under
+            // TRANSFER_TIMEOUT on a loaded run
+            relay.sides[other(owner_side)].max_req = 32 << 10;
+            if over_cap {
+                relay.test_value_cap = 64 << 10;
+            }
+            let value = vec![b'z'; 128 << 10];
+            let sel_owner = relay.sides[owner_side].sel_atoms[0];
+            let mut owner = Owner::new(mine.connect(), sel_owner, value.clone(), false);
+            owner.force_incr = true;
+            owner.chunk = 16 << 10;
+            owner.forgets = forgets;
+            settle_owner(&mut relay, &mut owner, theirs, owner_side);
+            let mut first = ask(theirs);
+            // (generous deadlines: the parallel test run can make this take
+            // seconds, measured over 5 s under load)
+            pump_until(
+                &mut relay,
+                &mut owner,
+                &mut [&mut first],
+                &case,
+                |relay, r| {
+                    if fetching {
+                        relay.forwards.iter().any(some_fetched)
+                    } else {
+                        !r[0].got.is_empty()
+                    }
+                },
+            );
+            assert_eq!(
+                relay.forwards.is_empty(),
+                !fetching && !over_cap,
+                "{case}: the whole value was fetched before the first step"
+            );
+            first.conn.destroy_window(first.win).unwrap();
+            first.conn.sync().unwrap();
+            drop(first);
 
-        let second_conn = b.connect();
-        let second_win = window(&second_conn);
-        let mut second = Requester::new(second_conn, second_win, incr);
-        let property = intern(&second.conn, "_XWLBRIDGE_TEST2");
-        second
-            .conn
-            .convert_selection(
-                second.win,
-                relay.sides[requester_side].sel_atoms[0],
-                target,
-                property,
-                CURRENT_TIME,
-            )
-            .unwrap();
-        second.conn.flush().unwrap();
-        let start = Instant::now();
-        while !second.done {
-            pump(&mut relay, &mut owner, &mut second);
+            if changed {
+                owner.value = vec![b'y'; 100 << 10];
+            }
+            // (for something else, in the same property: the server gives it
+            // the number of the window that is gone, whose answer must not
+            // reach it)
+            let mut second = ask_for(theirs, if fetching { "image/png" } else { "UTF8_STRING" });
+            pump_until(&mut relay, &mut owner, &mut [&mut second], &case, |_, r| {
+                r[0].done
+            });
             assert!(
-                start.elapsed() < Duration::from_secs(30),
-                "the second reader was not served"
+                !second.refused,
+                "{case}: the second reader must not be refused (refusal: {:?})",
+                relay.refusal.get()
             );
-            std::thread::yield_now();
+            assert!(
+                second.got == owner.value,
+                "{case}: the second reader gets all of the value: {} bytes of {}",
+                second.got.len(),
+                owner.value.len()
+            );
+            assert_eq!(owner.mode, Mode::Idle, "{case}: no answer is left halfway");
         }
-        assert!(
-            !second.refused,
-            "the second reader must not be refused (refusal: {:?})",
-            relay.refusal.get()
-        );
-        assert_eq!(second.got, value, "the second reader gets the whole value");
     }
 
     #[test]
@@ -2730,7 +2897,6 @@ mod tests {
             streamed,
             "the over-cap value went through the streaming path"
         );
-        assert!(relay.cache.is_empty(), "a streamed value is not cached");
         assert!(relay.forwards.is_empty(), "the stream's forward is gone");
     }
 
@@ -2795,7 +2961,6 @@ mod tests {
             streamed,
             "the value that grew past the cap switched to streaming"
         );
-        assert!(relay.cache.is_empty(), "a streamed value is not cached");
         assert!(relay.forwards.is_empty(), "the stream's forward is gone");
     }
 
@@ -3075,7 +3240,7 @@ mod tests {
     }
 
     #[test]
-    fn a_value_at_the_cap_still_goes_the_cached_path() {
+    fn a_value_at_the_cap_still_goes_the_buffered_path() {
         let Some((a, b, mut relay)) = relay_pair() else {
             return;
         };
@@ -3131,11 +3296,325 @@ mod tests {
             relay.sels[0].source
         );
         assert_eq!(requester.got, owner.value);
-        assert_eq!(relay.cache.len(), 1, "a value at the cap is still cached");
         assert!(
             relay.forwards.iter().all(|f| f.stream.is_none()),
             "a value at the cap uses the buffered path"
         );
+    }
+
+    /// Readers that come at the same moment, and later while the owner still
+    /// hands over its first answer, each get all of what the owner has once it
+    /// is asked for them: the old value for the first, the new one for those
+    /// that came after it changed. Also from an owner that drops what it is
+    /// asked meanwhile, or that forgets its answer over it.
+    #[test]
+    fn readers_that_come_while_the_owner_answers_get_all_of_its_value() {
+        for owner_side in [ENGINE, DESK] {
+            for forgets in [false, true] {
+                let case = format!("copied on {}, forgets {forgets}", SIDE_NAMES[owner_side]);
+                let Some((a, b, mut relay)) = relay_pair() else {
+                    return;
+                };
+                let (mine, theirs) = if owner_side == ENGINE {
+                    (&a, &b)
+                } else {
+                    (&b, &a)
+                };
+                let (old, new) = (vec![b'o'; 128 << 10], vec![b'n'; 100 << 10]);
+                let sel = relay.sides[owner_side].sel_atoms[0];
+                let mut owner = Owner::new(mine.connect(), sel, old.clone(), false);
+                owner.force_incr = true;
+                owner.chunk = 16 << 10;
+                owner.forgets = forgets;
+                settle_owner(&mut relay, &mut owner, theirs, owner_side);
+                let mut r = [ask(theirs), ask(theirs)];
+                {
+                    let [r0, r1] = &mut r;
+                    let coming = |relay: &Relay, _: &[&mut Requester]| {
+                        relay.forwards.iter().any(some_fetched)
+                    };
+                    pump_until(&mut relay, &mut owner, &mut [r0, r1], &case, coming);
+                }
+                owner.value = new.clone();
+                let mut late = [ask(theirs), ask(theirs)];
+                let ([r0, r1], [r2, r3]) = (&mut r, &mut late);
+                let all = &mut [r0, r1, r2, r3];
+                pump_until(&mut relay, &mut owner, all, &case, |_, r| {
+                    r.iter().all(|r| r.done)
+                });
+                for (n, want) in [&old, &new, &new, &new].into_iter().enumerate() {
+                    assert!(
+                        !all[n].refused && all[n].got == *want,
+                        "{case}: reader {n} got {} bytes of {:?} (refused {}), not {} of {:?}",
+                        all[n].got.len(),
+                        all[n].got.first().map(|&c| char::from(c)),
+                        all[n].refused,
+                        want.len(),
+                        char::from(want[0])
+                    );
+                }
+                assert_eq!(owner.asked, 2, "{case}: those that wait share one answer");
+            }
+        }
+    }
+
+    /// Another target asked at the same moment as one that is then answered in
+    /// INCR steps: an owner that dropped it is asked again as soon as these
+    /// are over.
+    #[test]
+    fn what_was_dropped_during_an_incr_answer_is_asked_for_again_at_its_end() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let sel = relay.sides[ENGINE].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel, vec![b'v'; 64 << 10], false);
+        owner.force_incr = true;
+        owner.chunk = 16 << 10;
+        settle_owner(&mut relay, &mut owner, &b, ENGINE);
+        let (mut text, mut image) = (ask(&b), ask_for(&b, "image/png"));
+        let r = &mut [&mut text, &mut image];
+        pump_until(&mut relay, &mut owner, r, "at once", |relay, _| {
+            relay.forwards.len() == 2
+        });
+        pump_until(&mut relay, &mut owner, r, "the first", |relay, _| {
+            relay.forwards.len() < 2
+        });
+        // (no less than once, however long that took)
+        assert!(relay.forwards.iter().all(|f| f.retries > 0), "asked again");
+        pump_until(&mut relay, &mut owner, r, "both", |_, r| {
+            r.iter().all(|r| r.done)
+        });
+        for r in r {
+            assert!(!r.refused && r.got == owner.value);
+        }
+    }
+
+    /// Readers at the same moment of a value over the cap: each gets a stream
+    /// of its own, and all of it.
+    #[test]
+    fn readers_of_a_value_over_the_cap_all_get_all_of_it() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        relay.test_value_cap = 64 << 10;
+        relay.sides[DESK].max_req = 16 << 10;
+        let value: Vec<u8> = (0..200u32 << 10).map(|i| (i % 251) as u8).collect();
+        let sel = relay.sides[ENGINE].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel, value.clone(), false);
+        owner.force_incr = true;
+        owner.chunk = 32 << 10;
+        settle_owner(&mut relay, &mut owner, &b, ENGINE);
+        let (mut one, mut two, mut three) = (ask(&b), ask(&b), ask(&b));
+        let r = &mut [&mut one, &mut two, &mut three];
+        pump_until(&mut relay, &mut owner, r, "over the cap", |_, r| {
+            r.iter().all(|r| r.done)
+        });
+        for r in r {
+            assert!(!r.refused && r.got == value, "{} bytes", r.got.len());
+        }
+    }
+
+    /// A reader of a value over the cap that stops reading holds up nobody
+    /// else, if the owner serves more than one at a time.
+    #[test]
+    fn a_reader_that_stops_in_a_stream_is_not_waited_for() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        relay.test_value_cap = 64 << 10;
+        let sel = relay.sides[ENGINE].sel_atoms[0];
+        let mut owner = Owner::new(a.connect(), sel, vec![b's'; 200 << 10], false);
+        owner.force_incr = true;
+        settle_owner(&mut relay, &mut owner, &b, ENGINE);
+        owner.delay = Some(Duration::ZERO);
+        let (_stopped, mut other) = (ask(&b), ask(&b));
+        pump_until(&mut relay, &mut owner, &mut [&mut other], "two", |_, r| {
+            r[0].done
+        });
+        assert!(!other.refused && other.got == owner.value);
+        assert_eq!(relay.forwards.len(), 1, "the stopped one is still there");
+        // it is given up in the end, and the owner comes to its own end
+        let Some(long_ago) = Instant::now().checked_sub(TRANSFER_TIMEOUT * 2) else {
+            return;
+        };
+        relay.outgoing[0].since = long_ago;
+        pump_until(&mut relay, &mut owner, &mut [&mut other], "rest", |r, _| {
+            r.forwards.is_empty()
+        });
+        assert!(owner.transfers.is_empty(), "no answer is left halfway");
+    }
+
+    /// A reader that waits for a busy owner is refused when that owner does
+    /// nothing for so long, but not while it is at work on another answer.
+    #[test]
+    fn a_reader_that_waits_is_refused_only_when_the_owner_does_nothing() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let mut p = Program::new(&a, "text");
+        p.busy = true;
+        p.copy();
+        quiet(&mut relay, &mut [&mut p]);
+        let _readers = [ask(&b), ask(&b)];
+        quiet(&mut relay, &mut [&mut p]);
+        assert_eq!(p.asked.len(), 1, "the second one waits");
+        assert!(relay.forwards[1].waiting());
+        let Some(long_ago) = Instant::now().checked_sub(TRANSFER_TIMEOUT * 2) else {
+            return;
+        };
+        relay.forwards[1].since = long_ago;
+        relay.forwards[0].incr = Some((NONE, 8, Vec::new()));
+        relay.expire();
+        assert_eq!(relay.forwards.len(), 2, "the owner is at work");
+        relay.forwards[1].since = long_ago;
+        relay.forwards[0].incr = None;
+        relay.expire();
+        assert_eq!(relay.forwards.len(), 1, "the owner does nothing");
+        assert_eq!(relay.refusal.get(), Some("transfer timeout"));
+    }
+
+    /// A reader that gave up asks once more, for the same thing in the same
+    /// property (as does the next client with the window number of one that
+    /// went away): only the answer to that is for it.
+    #[test]
+    fn a_reader_that_asks_again_gets_only_the_second_answer() {
+        let Some((a, b, mut relay)) = relay_pair() else {
+            return;
+        };
+        let mut p = Program::new(&a, "old");
+        p.busy = true;
+        p.copy();
+        quiet(&mut relay, &mut [&mut p]);
+        let mut r = ask(&b);
+        quiet(&mut relay, &mut [&mut p]);
+        let x = |n| intern(&r.conn, n);
+        let (sel, text, prop) = (x("CLIPBOARD"), x("UTF8_STRING"), x("_XWLBRIDGE_TEST"));
+        r.conn
+            .convert_selection(r.win, sel, text, prop, CURRENT_TIME)
+            .unwrap()
+            .check()
+            .unwrap();
+        quiet(&mut relay, &mut [&mut p]);
+        p.answer();
+        p.text = b"new".to_vec();
+        for want in ["", "new"] {
+            quiet(&mut relay, &mut [&mut p]);
+            r.conn.sync().unwrap();
+            while let Some(ev) = r.conn.poll_for_event().unwrap() {
+                r.on_event(&ev);
+            }
+            assert_eq!(r.got, want.as_bytes());
+            p.busy = false;
+            relay.expire();
+            quiet(&mut relay, &mut [&mut p]);
+        }
+    }
+
+    /// A program changes what it has, text or image, and keeps the selection
+    /// (x11vnc, Tk): every paste gets what it has by then.
+    #[test]
+    fn a_program_that_keeps_the_selection_and_changes_its_value_is_asked_each_time() {
+        for side in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let x = [&a, &b];
+            let mut p = Program::new(x[side], "");
+            p.copy();
+            quiet(&mut relay, &mut [&mut p]);
+            for target in ["UTF8_STRING", "image/png"] {
+                for value in ["first", "second", "third"] {
+                    p.text = value.into();
+                    let r = ask_for(x[other(side)], target);
+                    assert_eq!(
+                        read(&mut relay, &mut [&mut p], r).as_deref(),
+                        Some(value.as_bytes()),
+                        "{target}, copied on {}",
+                        SIDE_NAMES[side]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The same for the list of what it offers.
+    #[test]
+    fn a_program_that_keeps_the_selection_and_changes_its_targets_is_asked_each_time() {
+        for side in [ENGINE, DESK] {
+            let Some((a, b, mut relay)) = relay_pair() else {
+                return;
+            };
+            let x = [&a, &b];
+            let mut p = Program::new(x[side], "");
+            p.copy();
+            quiet(&mut relay, &mut [&mut p]);
+            for offers in [
+                &["UTF8_STRING"][..],
+                &["image/png", "_XWLBRIDGE_A"],
+                &["text/html"],
+            ] {
+                p.offers = offers.iter().map(|n| intern(&p.conn, n)).collect();
+                let r = ask_for(x[other(side)], "TARGETS");
+                let got = read(&mut relay, &mut [&mut p], r).expect("an answer");
+                let there = x[other(side)].connect();
+                let want = offers.iter().map(|n| intern(&there, n).to_ne_bytes());
+                assert_eq!(
+                    got,
+                    want.collect::<Vec<_>>().concat(),
+                    "{offers:?}, copied on {}",
+                    SIDE_NAMES[side]
+                );
+            }
+        }
+    }
+
+    /// While a reader waits for a busy program, one on the reader's own
+    /// display copies, or the busy one ends: the reader is refused at once
+    /// (the relay does not ask itself), and the next one gets the new text.
+    #[test]
+    fn a_reader_that_waits_is_refused_when_the_program_loses_the_selection() {
+        for side in [ENGINE, DESK] {
+            for ends in [false, true] {
+                let Some((a, b, mut relay)) = relay_pair() else {
+                    return;
+                };
+                let x = [&a, &b];
+                let mut old = Program::new(x[side], "old");
+                let mut new = Program::new(x[other(side)], "new");
+                old.busy = true;
+                old.copy();
+                quiet(&mut relay, &mut [&mut old]);
+                let mut readers = [(); 3].map(|()| ask(x[other(side)]));
+                quiet(&mut relay, &mut [&mut old]);
+                assert_eq!(old.asked.len(), 1, "the others wait");
+                if ends {
+                    old.conn.destroy_window(old.win).unwrap().check().unwrap();
+                } else {
+                    new.copy();
+                    quiet(&mut relay, &mut [&mut old, &mut new]);
+                    old.answer();
+                }
+                quiet(&mut relay, &mut [&mut old, &mut new]);
+                relay.expire();
+                quiet(&mut relay, &mut [&mut old, &mut new]);
+                for r in &mut readers {
+                    r.conn.sync().unwrap();
+                    while let Some(ev) = r.conn.poll_for_event().unwrap() {
+                        r.on_event(&ev);
+                    }
+                }
+                let case = format!("{}, ends {ends}", SIDE_NAMES[side]);
+                let [first, rest @ ..] = &readers;
+                assert!(first.done && first.refused == ends, "{case}");
+                assert!(rest.iter().all(|r| r.done && r.refused), "{case}");
+                assert!(relay.forwards.is_empty(), "{case}");
+                if !ends {
+                    assert_eq!(first.got, b"old", "{case}");
+                    let text = paste(&mut relay, &mut [&mut new], x[side]);
+                    assert_eq!(text.as_deref(), Some("new"), "{case}");
+                }
+            }
+        }
     }
 
     /// A program that copies: it takes a selection, answers with its text and
@@ -3144,6 +3623,8 @@ mod tests {
         conn: RustConnection,
         win: Window,
         text: Vec<u8>,
+        /// Its TARGETS.
+        offers: Vec<Atom>,
         /// Answers only once told to (`answer`).
         busy: bool,
         asked: Vec<SelectionRequestEvent>,
@@ -3166,6 +3647,7 @@ mod tests {
                 conn,
                 win,
                 text: text.into(),
+                offers: Vec::new(),
                 busy: false,
                 asked: Vec::new(),
                 heard: None,
@@ -3211,16 +3693,16 @@ mod tests {
         }
 
         fn answer(&mut self) {
+            let targets = intern(&self.conn, "TARGETS");
             for e in std::mem::take(&mut self.asked) {
-                self.conn
-                    .change_property8(
-                        PropMode::REPLACE,
-                        e.requestor,
-                        e.property,
-                        e.target,
-                        &self.text,
-                    )
-                    .unwrap();
+                let (to, prop) = (e.requestor, e.property);
+                let (c, new) = (&self.conn, PropMode::REPLACE);
+                if e.target == targets {
+                    c.change_property32(new, to, prop, AtomEnum::ATOM, &self.offers)
+                } else {
+                    c.change_property8(new, to, prop, e.target, &self.text)
+                }
+                .unwrap();
                 notify(&self.conn, &e, e.property).unwrap();
             }
             self.conn.sync().unwrap();
@@ -3270,29 +3752,33 @@ mod tests {
 
     /// What a paste on `x` gets, `None` if it is refused.
     fn paste(relay: &mut Relay, programs: &mut [&mut Program], x: &TestXvfb) -> Option<String> {
-        let mut r = ask(x);
+        read(relay, programs, ask(x)).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// What `r` gets, `None` if it is refused.
+    fn read(relay: &mut Relay, programs: &mut [&mut Program], mut r: Requester) -> Option<Vec<u8>> {
         let start = Instant::now();
         while !r.done {
             quiet(relay, programs);
+            relay.expire();
             while let Some(ev) = r.conn.poll_for_event().unwrap() {
                 r.on_event(&ev);
             }
             assert!(start.elapsed() < Duration::from_secs(30), "no answer");
         }
-        (!r.refused).then(|| String::from_utf8(r.got).unwrap())
+        (!r.refused).then_some(r.got)
     }
 
     /// Asks for the text of CLIPBOARD on `x`.
     fn ask(x: &TestXvfb) -> Requester {
+        ask_for(x, "UTF8_STRING")
+    }
+
+    fn ask_for(x: &TestXvfb, target: &str) -> Requester {
         let conn = x.connect();
         let win = window(&conn);
         let a = |n| intern(&conn, n);
-        let (sel, text, prop, incr) = (
-            a("CLIPBOARD"),
-            a("UTF8_STRING"),
-            a("_XWLBRIDGE_TEST"),
-            a("INCR"),
-        );
+        let (sel, text, prop, incr) = (a("CLIPBOARD"), a(target), a("_XWLBRIDGE_TEST"), a("INCR"));
         conn.convert_selection(win, sel, text, prop, CURRENT_TIME)
             .unwrap()
             .check()

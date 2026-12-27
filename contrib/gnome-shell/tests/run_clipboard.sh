@@ -5,14 +5,17 @@
 # bridge_clip_x.py, an Xlib owner on the bridge's display (X). Cell 1: Wayland -> X for CLIPBOARD and PRIMARY,
 # 0 B to 64 MiB + 1 (text and image/png), read with xclip (TARGETS too), sha256 compared. Cell 2: X -> Wayland,
 # the same sizes and types, read with wl-paste. Cell 3: a Wayland reader stops after 64 KiB of a 16 MiB X value
-# and goes away; the next reader must still get the whole value (the relay fetches it once). Cell 4: the X owner
+# and goes away; the next reader must still get the whole value, also when the owner has changed it since; and two
+# readers at once each get all of it. Cell 4: the X owner
 # destroys its window after the first INCR chunk; wl-paste must fail, not end cleanly with no data. Cell 5: a
 # 0-byte Wayland value must be answered to X at once (under 2 s), not time out. Cell 6: p50/p95 of a 1 KiB copy
 # each way over 20 copies. Cell 7: an 80 MiB value over the relay's cap each way, CLIPBOARD and PRIMARY,
 # byte-exact within 60 s each (streamed, not refused). Cell 8: a program on the bridge's display and one on the
 # desktop's Xwayland copy right after each other: the later one's text is pasted on both. Cell 9: a program that
 # copied and ended: the desktop still has its text, as with one on its own Xwayland. Cell 10: a program copies while the
-# one before it still hands over its text: the desktop gets the new one. (8 to 10: copy_race.py.)
+# one before it still hands over its text: the desktop gets the new one. (8 to 10: copy_race.py.) Cell 11: a program
+# that keeps the selection and changes its text and its TARGETS (x11vnc, Tk): each of three copies is pasted, both
+# ways, CLIPBOARD and PRIMARY.
 # Run it in a container or VM with gnome-shell 50.1, wl-clipboard, xclip, python3-xlib, Xvfb and (for the
 # keyboard a headless seat lacks) python3-gi, never inside your own desktop session:
 #
@@ -160,10 +163,10 @@ wlread() { # OUT clipboard|primary TYPE [MAX]
   cat "$rcfile" 2>/dev/null || echo 124
 }
 
-xowner() { # FILE clipboard|primary TYPE [FLAGS...]
+xowner() { # FILE clipboard|primary TYPE [FLAGS...] (on the display XOWNER_ON, the bridge's if unset)
   local file=$1 sel=$2 type=$3; shift 3
   xowner_stop
-  env -u WAYLAND_DISPLAY DISPLAY=:20 python3 -B "$HERE/bridge_clip_x.py" --value "$file" --selection "$sel" --type "$type" "$@" \
+  env -u WAYLAND_DISPLAY DISPLAY="${XOWNER_ON:-:20}" python3 -B "$HERE/bridge_clip_x.py" --value "$file" --selection "$sel" --type "$type" "$@" \
     >"$OUT/owner.log" 2>&1 & OWNER_PID=$!
   for i in $(seq 100); do grep -q READY "$OUT/owner.log" && return 0; kill -0 "$OWNER_PID" 2>/dev/null || break; sleep 0.05; done
   report "the X owner did not start: $(tail -3 "$OUT/owner.log")"; return 1
@@ -235,6 +238,27 @@ report "  first reader rc=$rc, $(wc -c <"$OUT/x2-first") B read"
 rc=$(wlread "$OUT/x2-second" clipboard "$TXT"); xowner_stop
 check "full reader after an early-closing one exit" "$rc" 0
 same "full reader after an early-closing one" "$OUT/data-16777216" "$OUT/x2-second"
+head -c 12582912 /dev/urandom >"$OUT/data-12m"; cp "$OUT/data-16777216" "$OUT/live"
+xowner "$OUT/live" clipboard "$TXT" --live
+wlread "$OUT/x2-first" clipboard "$TXT" 65536 >/dev/null
+cp "$OUT/data-12m" "$OUT/live.new"; mv "$OUT/live.new" "$OUT/live"
+rc=$(wlread "$OUT/x2-second" clipboard "$TXT"); xowner_stop
+check "the same with a value that changed in between, exit" "$rc" 0
+same "the same with a value that changed in between" "$OUT/data-12m" "$OUT/x2-second"
+RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
+deskclip() { env -u WAYLAND_DISPLAY DISPLAY="$DESK" XAUTHORITY="$RAUTH" timeout "$timeout_s" xclip -o "$@"; }
+for owner in "one that forgets its first answer" xclip; do
+  if [ "$owner" = xclip ]; then
+    # (once mutter is done with keeping the text of the owner before, which would count as the later copy)
+    sleep 1; xclip -selection clipboard -i "$OUT/data-16777216" >/dev/null 2>&1; sleep 0.5
+  else xowner "$OUT/data-16777216" clipboard "$TXT"; fi
+  deskclip -selection clipboard -t UTF8_STRING >"$OUT/two-1" 2>/dev/null & R1=$!
+  deskclip -selection clipboard -t UTF8_STRING >"$OUT/two-2" 2>/dev/null & R2=$!
+  wait $R1 $R2
+  same "two readers at once, owner: $owner, the first" "$OUT/data-16777216" "$OUT/two-1"
+  same "two readers at once, owner: $owner, the second" "$OUT/data-16777216" "$OUT/two-2"
+  xowner_stop
+done
 
 echo "== 4. X3: the X owner goes away after the first INCR chunk"
 xowner "$OUT/data-16777216" clipboard "$TXT" --vanish
@@ -303,7 +327,6 @@ done
 
 xowner_stop
 for sel in clipboard primary; do kill "${WLOWNER[$sel]:-}" 2>/dev/null; done
-RAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 racer() { env -u WAYLAND_DISPLAY XAUTHORITY="$RAUTH" python3 -B "$HERE/copy_race.py" "$@"; }
 echo "== 8. a program on the bridge's display and one on the desktop's Xwayland copy at once"
 for sel in CLIPBOARD PRIMARY; do
@@ -325,6 +348,28 @@ racer slow :20 >"$OUT/slow" 2>&1 & PIDS="$PIDS $!"
 for i in $(seq 200); do grep -q READY "$OUT/slow" && break; sleep 0.1; done
 wlread "$OUT/slow-read" clipboard "$TXT" >/dev/null
 check "the desktop pastes the text that was copied last" "$(cat "$OUT/slow-read")" "new text"
+
+echo "== 11. a program that keeps the selection and changes what it has"
+for sel in clipboard primary; do
+  for on in :20 "$DESK"; do
+    got="" offers="" want="" wanted=""
+    for n in 1 2 3; do
+      echo "text/x-copy-$n" >"$OUT/again.targets"; printf 'copy %s' "$n" >"$OUT/again.new"; mv "$OUT/again.new" "$OUT/again"
+      [ $n = 1 ] && { XAUTHORITY="$RAUTH" XOWNER_ON=$on xowner "$OUT/again" "$sel" "$TXT" --live; sleep 0.5; }
+      if [ "$on" = :20 ]; then
+        wlread "$OUT/again-read" "$sel" "$TXT" >/dev/null; t=$(deskclip -selection "$sel" -t TARGETS 2>/dev/null)
+      else
+        timeout 5 xclip -selection "$sel" -o -t UTF8_STRING >"$OUT/again-read" 2>/dev/null
+        t=$(timeout 5 xclip -selection "$sel" -o -t TARGETS 2>/dev/null)
+      fi
+      got="$got[$(cat "$OUT/again-read")]"; offers="$offers[$(echo "$t" | grep -x 'text/x-copy-.')]"
+      want="$want[copy $n]"; wanted="$wanted[text/x-copy-$n]"
+    done
+    xowner_stop
+    check "$sel, copied three times on $on: each text pasted on the other display" "$got" "$want"
+    check "$sel, copied three times on $on: each list of targets there" "$offers" "$wanted"
+  done
+done
 
 ELAPSED=$(( $(date +%s) - START ))
 echo

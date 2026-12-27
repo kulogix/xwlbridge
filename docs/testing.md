@@ -443,7 +443,8 @@ The others:
   window, into a window that has just appeared. Each must arrive once, at its pixel, as on GNOME's own Xwayland; `N=200`
   presses more often than the default 20. `SECTIONS=mouse`, `header` or `entry` runs one part.
 - `run_clipboard.sh BRIDGE [xvfb|xvnc|xwayland]`: CLIPBOARD and PRIMARY relayed with the desktop's Xwayland: values of 0 bytes to
-  80 MiB both ways, a reader that stops early, an owner that goes away during a transfer, and the time of a copy. Then
+  80 MiB both ways, a reader that stops early, two readers at once, an owner that goes away during a transfer, a program
+  that keeps the selection and changes its text (as x11vnc and Tk do), and the time of a copy. Then
   programs that copy at awkward moments (`copy_race.py`): one on each display at once (`RACES=200` tries more often than
   the default 40), one that ends after it copied, and one that copies while the one before it still hands over its text.
   It needs wl-clipboard, xclip, python3-xlib and python3-gi.
