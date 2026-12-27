@@ -287,7 +287,7 @@ impl State {
         }
     }
 
-    fn apply_grab_rules(&mut self, r: Rules) {
+    pub(super) fn apply_grab_rules(&mut self, r: Rules) {
         let list = |v: Vec<&str>| format!("{v:?}");
         if self.grab_rules.is_none() {
             crate::log!(

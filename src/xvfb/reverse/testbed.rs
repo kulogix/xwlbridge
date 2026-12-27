@@ -8140,6 +8140,364 @@ pub(super) mod tests {
         }
     }
 
+    /// One of each request, about `xid`. No `_` in the match: a new request
+    /// has its place here before this compiles.
+    #[cfg(feature = "gnome")]
+    fn one_of_each(xid: Window) -> Vec<crate::xvfb::winsync::Request> {
+        use crate::xvfb::winsync::{Rect, Request as R};
+        let rect = Rect::new(0, 0, 1, 1);
+        let mut all = vec![R::GetState];
+        loop {
+            let next = match all.last().unwrap() {
+                R::GetState => R::GetMonitors,
+                R::GetMonitors => R::GetWorkArea,
+                R::GetWorkArea => R::GetWorkspaces,
+                R::GetWorkspaces => R::MoveResize {
+                    xid,
+                    rect,
+                    flags: 0,
+                },
+                R::MoveResize { .. } => R::SetInitialPosition { xid, x: 0, y: 0 },
+                R::SetInitialPosition { .. } => {
+                    R::SetInitialPositionUnconstrained { xid, x: 0, y: 0 }
+                }
+                R::SetInitialPositionUnconstrained { .. } => R::SetInitialState {
+                    xid,
+                    above: false,
+                    attention: false,
+                    type_: 0,
+                    skip_taskbar: None,
+                    user_time: None,
+                    no_input: None,
+                    restore_rect: None,
+                    minimized: None,
+                    workspace: None,
+                    maximize_axes: None,
+                },
+                R::SetInitialState { .. } => R::SetMaximized {
+                    xid,
+                    axes: 1,
+                    on: true,
+                },
+                R::SetMaximized { .. } => R::SetOpacity { xid, opacity: 1 },
+                R::SetOpacity { .. } => R::SetNoFocus { xid, on: true },
+                R::SetNoFocus { .. } => R::SetShortcutsInhibitGrant { xid, granted: true },
+                R::SetShortcutsInhibitGrant { .. } => R::SetShowDesktopHides { xid, hides: true },
+                R::SetShowDesktopHides { .. } => R::Activate { xid, timestamp: 0 },
+                R::Activate { .. } => R::Focus { xid, timestamp: 0 },
+                R::Focus { .. } => R::Raise { xid },
+                R::Raise { .. } => R::RaiseIf { xid, timestamp: 0 },
+                R::RaiseIf { .. } => R::Lower { xid },
+                R::Lower { .. } => R::SetAbove { xid, on: true },
+                R::SetAbove { .. } => R::SetBelow { xid, on: true },
+                R::SetBelow { .. } => R::SetSkipTaskbar { xid, on: true },
+                R::SetSkipTaskbar { .. } => R::SetDemandsAttention { xid, on: true },
+                R::SetDemandsAttention { .. } => R::Stick { xid, on: true },
+                R::Stick { .. } => R::SetWorkspace { xid, index: 0 },
+                R::SetWorkspace { .. } => R::ActivateWorkspace {
+                    index: 0,
+                    timestamp: 0,
+                },
+                R::ActivateWorkspace { .. } => R::SetNumWorkspaces { count: 1 },
+                R::SetNumWorkspaces { .. } => R::SetWorkspaceNames { names: Vec::new() },
+                R::SetWorkspaceNames { .. } => R::ShowDesktop { on: true },
+                R::ShowDesktop { .. } => R::Minimize { xid, on: true },
+                R::Minimize { .. } => R::SetAlive { xid, alive: false },
+                R::SetAlive { .. } => return all,
+            };
+            all.push(next);
+        }
+    }
+
+    /// The window extension goes (at a lock of the screen), and comes back
+    /// with `features`: what it is told then.
+    #[cfg(feature = "gnome")]
+    fn extension_back(bed: &mut Bed, features: &[&str]) -> Vec<crate::xvfb::winsync::Request> {
+        bed.state.sync.as_mut().unwrap().sent.clear();
+        bed.state
+            .sync_event_from(crate::xvfb::winsync::Event::Available {
+                version: 1,
+                features: features.iter().map(|f| (*f).to_owned()).collect(),
+            });
+        bed.settle();
+        bed.state.sync.as_ref().unwrap().sent.clone()
+    }
+
+    #[cfg(feature = "gnome")]
+    fn extension_gone(bed: &mut Bed) {
+        bed.state
+            .sync_event_from(crate::xvfb::winsync::Event::Unavailable);
+        bed.settle();
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn everything_the_extension_forgets_is_told_again() {
+        use crate::xvfb::grabpolicy::{Rules, UPSTREAM_SYSTEM_RULES};
+        use crate::xvfb::winsync::{AfterReturn, Request};
+        use std::collections::BTreeSet;
+
+        // at each lock of the screen GNOME turns the extension off, and what
+        // it kept of the windows is gone. That a window never takes the
+        // keyboard was not told again: after the first lock a click on an
+        // on-screen keyboard took it
+        const FEATURES: &[&str] = &[
+            "move-resize",
+            "initial-position",
+            "initial-state",
+            "above",
+            "below",
+            "demands-attention",
+            "opacity",
+            "skip-taskbar",
+            "show-desktop-hides",
+            "no-focus",
+            "not-responding",
+            "shortcuts-inhibit",
+        ];
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, FEATURES);
+        bed.state.announce_wm().unwrap();
+        bed.state.apply_grab_rules(Rules::new(
+            UPSTREAM_SYSTEM_RULES,
+            "test",
+            Vec::new(),
+            "test",
+        ));
+        let state = |name: &[u8]| bed.atom(name);
+        let (above, below, attention, skip) = (
+            state(b"_NET_WM_STATE_ABOVE"),
+            state(b"_NET_WM_STATE_BELOW"),
+            state(b"_NET_WM_STATE_DEMANDS_ATTENTION"),
+            state(b"_NET_WM_STATE_SKIP_TASKBAR"),
+        );
+        let top = bed.window((20, 20, 100, 80), false, &[above, skip]);
+        let low = bed.window((140, 20, 100, 80), false, &[below, attention]);
+        let osk = unmapped_window(&bed, (260, 20, 100, 80));
+        set_wm_hints_input(&bed, osk, false);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                osk,
+                bed.atom(b"_NET_WM_WINDOW_OPACITY"),
+                AtomEnum::CARDINAL,
+                &[0x7fff_ffff],
+            )
+            .unwrap();
+        bed.client.map_window(osk).unwrap();
+        let osd = bed.window((380, 20, 100, 80), true, &[]);
+        bed.settle();
+        assert!(bed.state.windows[&osd].or_toplevel);
+        bed.state.set_may_grab(top, true);
+        bed.state.windows.get_mut(&low).unwrap().ping.dialog = true;
+
+        let want: BTreeSet<&str> = one_of_each(top)
+            .iter()
+            .filter(|r| r.after_return() == AfterReturn::ToldAgain)
+            .map(Request::method)
+            .collect();
+        // twice: the second lock is like the first
+        for lock in 1..3 {
+            extension_gone(&mut bed);
+            let told = extension_back(&mut bed, FEATURES);
+            let again: BTreeSet<&str> = told
+                .iter()
+                .filter(|r| r.after_return() == AfterReturn::ToldAgain)
+                .map(Request::method)
+                .collect();
+            assert_eq!(again, want, "lock {lock}");
+            for r in [
+                Request::SetAbove { xid: top, on: true },
+                Request::SetBelow { xid: low, on: true },
+                Request::SetNoFocus { xid: osk, on: true },
+                Request::SetNoFocus { xid: osd, on: true },
+                Request::SetOpacity {
+                    xid: osk,
+                    opacity: 127,
+                },
+            ] {
+                assert!(told.contains(&r), "lock {lock}: {r:?} in {told:?}");
+            }
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_window_that_came_up_without_the_extension_never_takes_the_keyboard_once_it_comes() {
+        use crate::xvfb::winsync::Request;
+
+        // behind the lock screen (the bridge knows the extension's features),
+        // and before the extension is there for the first time
+        for known in [true, false] {
+            let mut bed = bed!(true, []);
+            set_sync_scale(&mut bed, 1);
+            bed.state.announce_wm().unwrap();
+            if known {
+                sync_features(&mut bed, &["no-focus"]);
+                extension_gone(&mut bed);
+            }
+            let osk = unmapped_window(&bed, (20, 20, 100, 80));
+            set_wm_hints_input(&bed, osk, false);
+            bed.client.map_window(osk).unwrap();
+            let plain = bed.window((140, 20, 100, 80), false, &[]);
+            bed.settle();
+            let told: Vec<Request> = extension_back(&mut bed, &["no-focus"])
+                .into_iter()
+                .filter(|r| matches!(r, Request::SetNoFocus { .. }))
+                .collect();
+            assert_eq!(
+                told,
+                [Request::SetNoFocus { xid: osk, on: true }],
+                "known: {known}, not {plain:#x}"
+            );
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn an_override_redirect_window_that_came_up_without_the_extension_is_shown_once_it_comes() {
+        use crate::xvfb::winsync::{Event, Request};
+
+        // an OSD or conky that starts behind the lock screen: only with the
+        // extension can it be shown, and nobody looked at it again
+        const FEATURES: &[&str] = &["move-resize", "initial-position", "no-focus"];
+        let places = |bed: &mut Bed| -> Vec<(Window, i32, i32)> {
+            std::mem::take(&mut bed.state.sync.as_mut().unwrap().sent)
+                .into_iter()
+                .filter_map(|r| match r {
+                    Request::SetInitialPosition { xid, x, y } => Some((xid, x, y)),
+                    _ => None,
+                })
+                .collect()
+        };
+        // whether the desktop's monitors fit the X screen (then positions
+        // sync, after a resync) or not
+        for fits in [true, false] {
+            let mut bed = bed!(true, []);
+            one_monitor_screen(&mut bed);
+            sync_features(&mut bed, FEATURES);
+            extension_gone(&mut bed);
+            let first = bed.window((20, 20, 100, 80), true, &[]);
+            let second = bed.window((60, 40, 100, 80), true, &[]);
+            let gone = bed.window((300, 40, 100, 80), true, &[]);
+            bed.settle();
+            // the second one goes below the first
+            bed.client
+                .configure_window(
+                    second,
+                    &ConfigureWindowAux::new().stack_mode(StackMode::BELOW),
+                )
+                .unwrap();
+            bed.client.unmap_window(gone).unwrap();
+            bed.settle();
+            for w in [first, second, gone] {
+                assert!(!bed.state.windows.contains_key(&w), "without the extension");
+            }
+            assert_eq!(bed.state.want_extension, [first, second].into());
+            // it answers what it was asked at its return, in that order
+            extension_back(&mut bed, FEATURES);
+            bed.state.sync_event_from(Event::State(Vec::new(), 1));
+            assert_eq!(places(&mut bed), [], "it still has much to work off");
+            let (_, monitors) = desktop_of(if fits { 1 } else { 2 }, 1);
+            bed.state.sync_event_from(Event::Monitors(monitors));
+            assert_eq!(bed.state.synced(), fits);
+            let asked = &bed.state.sync.as_ref().unwrap().sent;
+            assert!(asked.contains(&Request::GetState), "{asked:?}");
+            assert_eq!(places(&mut bed), []);
+            bed.state.sync_event_from(Event::State(Vec::new(), 2));
+            bed.settle();
+            assert_eq!(
+                places(&mut bed),
+                [(second, 60, 40), (first, 20, 20)],
+                "the lowest first; the one that is gone is not shown"
+            );
+            for w in [first, second] {
+                assert!(bed.state.windows.get(&w).is_some_and(|s| s.or_toplevel));
+            }
+            // they are shown: the next answer has nothing to make up for
+            bed.state.sync_event_from(Event::State(Vec::new(), 3));
+            assert_eq!(places(&mut bed), []);
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_workspace_asked_while_the_extension_is_away_is_told_once_it_comes() {
+        use crate::xvfb::winsync::Request;
+        use crate::xvfb::wmstate::ADD;
+
+        // GNOME's own Xwayland carries it out at once, locked or not
+        const FEATURES: &[&str] = &["move-resize", "workspace-requests", "sticky"];
+        let mut bed = bed!(true, []);
+        set_sync_scale(&mut bed, 1);
+        sync_features(&mut bed, FEATURES);
+        bed.state.announce_wm().unwrap();
+        let sticky = bed.atom(b"_NET_WM_STATE_STICKY");
+        let up: Vec<Window> = (0..4)
+            .map(|i| bed.window((20 + 110 * i, 20, 100, 80), false, &[]))
+            .collect();
+        bed.settle();
+        extension_gone(&mut bed);
+        // all workspaces, by either message; a workspace, the last one asked
+        bed.ask_state(up[0], ADD, sticky, 0);
+        send_client_message(&bed, up[1], b"_NET_WM_DESKTOP", [u32::MAX, 1, 0, 0, 0]);
+        for index in [2, 1] {
+            send_client_message(&bed, up[2], b"_NET_WM_DESKTOP", [index, 1, 0, 0, 0]);
+        }
+        // asked and taken back; and a window that is hidden and shown again,
+        // which asks nothing then
+        bed.ask_state(up[1], 0, sticky, 0);
+        bed.ask_state(up[3], ADD, sticky, 0);
+        bed.settle();
+        bed.client.unmap_window(up[3]).unwrap();
+        bed.settle();
+        bed.client.map_window(up[3]).unwrap();
+        bed.settle();
+        // two that open meanwhile
+        let all = bed.window((20, 120, 100, 80), false, &[sticky]);
+        let one = unmapped_window(&bed, (140, 120, 100, 80));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                one,
+                bed.atom(b"_NET_WM_DESKTOP"),
+                AtomEnum::CARDINAL,
+                &[1],
+            )
+            .unwrap();
+        bed.client.map_window(one).unwrap();
+        bed.settle();
+        let asked = |told: Vec<Request>| -> Vec<Request> {
+            told.into_iter()
+                .filter(|r| matches!(r, Request::Stick { .. } | Request::SetWorkspace { .. }))
+                .collect()
+        };
+        assert_eq!(
+            asked(extension_back(&mut bed, FEATURES)),
+            [
+                Request::Stick {
+                    xid: up[0],
+                    on: true
+                },
+                Request::SetWorkspace {
+                    xid: up[2],
+                    index: 1
+                },
+                Request::Stick {
+                    xid: up[1],
+                    on: false
+                },
+                Request::Stick { xid: all, on: true },
+                Request::SetWorkspace { xid: one, index: 1 },
+            ]
+        );
+        // mutter keeps it with the window: it is not told at the next return,
+        // when the user may have taken it back
+        extension_gone(&mut bed);
+        assert_eq!(asked(extension_back(&mut bed, FEATURES)), []);
+    }
+
     /// E9b: an override-redirect toplevel is never hidden by showing the
     /// desktop (mutter recalculates managed windows only), and it is on every
     /// workspace from its map: with the extension's workspace key it is asked
@@ -14530,6 +14888,7 @@ pub(super) mod tests {
             opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
+            waiting: Vec::new(),
             shows,
         });
         if let Some(p) = bed.state.decor.as_mut() {

@@ -27,8 +27,8 @@
 # last check), and what GTK 3 and Qt windows make of it (gtk3_state_probe.py: maximised before show, its restore button, and
 # :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
 # again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
-# covered), and keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
-# on a window that opened while the extension was away); primary starts the shell with two virtual monitors and
+# covered), keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
+# on a window that opened while the extension was away) and what else windows asked for or needed meanwhile; primary starts the shell with two virtual monitors and
 # flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 -> Meta-1 through org.gnome.Mutter.DisplayConfig
 # (primary_flip.py), then checks within 3 s after each flip - and prints how long it took - that X's RandR primary
 # (GetOutputPrimary on Xvnc; the primary RandR 1.5 monitor where the engine has a single output, as Xvfb does) is
@@ -858,7 +858,24 @@ elif [ "$MODE" = state ]; then
   X state $L 0 _NET_WM_STATE_ABOVE; X state $A1 0 _NET_WM_STATE_ABOVE
   X place away 600 440 200 100 >"$OUT/away.id" 2>&1 & PIDS="$PIDS $!"
   sleep 2; AW=$(head -1 "$OUT/away.id")
+  # what else a window asks or needs meanwhile: all workspaces; an override-redirect window, shown only with the
+  # extension; one that never takes the keyboard, which mutter gives it, knowing nothing of that
+  X state $A1 1 _NET_WM_STATE_STICKY
+  X or-window --type SPLASH 900 120 160 90 >"$OUT/oraway.id" 2>&1 & ORAW=$!; PIDS="$PIDS $ORAW"
+  cmd raise away
+  X noinput osk-away >"$OUT/oskaway.id" 2>&1 & OSKAW=$!; PIDS="$PIDS $OSKAW"
+  sleep 2
   ext EnableExtension; sleep 3
+  check "extension back: att1, which asked for all workspaces while it was away, is on all" "$(desk att1 sticky)" True
+  check "extension back: an override-redirect window that came up while it was away is shown at its place" \
+    "$(dpos 'or-window SPLASH')" "900,120"
+  check "extension back: a window that never takes the keyboard and came up while it was away gives it back" \
+    "$(desk01 osk-away focus) $(desk01 away focus)" "0 1"
+  cmd raise xlogo; cmd raise osk-away
+  check "... and a click on it leaves the keyboard on xlogo" "$(desk01 xlogo focus) $(desk01 osk-away focus)" "1 0"
+  cmd raise noinput-click
+  check "... as a click on one that was there before does" "$(desk01 xlogo focus) $(desk01 noinput-click focus)" "1 0"
+  X state $A1 0 _NET_WM_STATE_STICKY; kill $ORAW $OSKAW 2>/dev/null; cmd raise away
   check "extension back: the ABOVE xlogo and att1 removed while it was away is gone on the desktop too" \
     "$(desk xlogo above) $(has_state $L _NET_WM_STATE_ABOVE) $(desk att1 above) $(has_state $A1 _NET_WM_STATE_ABOVE)" \
     "False 0 False 0"

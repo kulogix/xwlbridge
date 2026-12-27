@@ -125,6 +125,7 @@ impl State {
     /// alarm on its counter goes (a shown window reads its counter again,
     /// `framesync_read`).
     pub(super) fn unshown_drop(&mut self, w: Window) {
+        self.want_extension.remove(&w);
         if let Some(u) = self.unshown.remove(&w)
             && let Some(alarm) = u.frame_sync.alarm()
         {

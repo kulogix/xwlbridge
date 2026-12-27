@@ -1489,6 +1489,32 @@ def main():
     ok = pump(wl, 3, lambda: (c := last_changed(ext, tag_a)) is not None and tuple(c[1][:2]) == (300, 300))
     check('  ...signals flow again after the resync', ok, ext.signals[-3:])
 
+    # -- E14: a no-focus window that opens while the extension is off (behind the lock screen) gets the keyboard, as
+    # mutter knows nothing of that. Told so after the enable, it gives it back to the window used last before it; a
+    # window that merely has the keyboard at the enable keeps it
+    ext.call('Activate', '(su)', tag_a, now_ms())
+    pump(wl, 3, lambda: state_of(ext, tag_a)['focused'])
+    shell_ext.call_sync('DisableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0, 5000, None)
+    tag_l, tag_l0 = 'xwlbridge:99:0x400061', 'xwlbridge:99:0x400064'
+    fl0 = Toplevel(wl, tag_l0, size=(220, 160))
+    pump(wl, 2)
+    fl = Toplevel(wl, tag_l, size=(220, 160))
+    pump(wl, 2)
+    shell_ext.call_sync('EnableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0, 5000, None)
+    pump(wl, 5, lambda: ext.error('Version') is None and state_of(ext, tag_l) is not None)
+    pump(wl, 1)
+    check('a window that opened while the extension was off has the keyboard', state_of(ext, tag_l)['focused'],
+          (state_of(ext, tag_a), state_of(ext, tag_l)))
+    ext.call('SetNoFocus', '(sb)', tag_l, True)
+    ext.call('SetNoFocus', '(sb)', tag_l0, True)
+    ok = pump(wl, 4, lambda: state_of(ext, tag_a)['focused'])
+    check('  ...told that it never takes it, and then that the one before it does not: back to the one before both', ok,
+          (state_of(ext, tag_a), state_of(ext, tag_e), state_of(ext, tag_l0), state_of(ext, tag_l)))
+    fl.destroy()
+    fl0.destroy()
+    pump(wl, 2, lambda: state_of(ext, tag_l) is None and state_of(ext, tag_l0) is None)
+    pump(wl, 1)
+
     # -- a scale change: MonitorsChanged comes before the Changed of the windows it moved, so a caller that converts
     # with the layout's scale (the bridge: X = logical x S) knows which reports are in the new layout. Only the
     # scale-up row tells the orders apart: there mutter moves A in the turn of the change, while at the scale-down

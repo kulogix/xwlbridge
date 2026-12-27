@@ -2141,8 +2141,63 @@ pub enum Request {
     GetWorkspaces,
 }
 
+/// What is to be done about a request once the extension went and came back,
+/// as at every lock of the screen ([`Request::after_return`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AfterReturn {
+    /// The extension keeps it, and forgets it when it goes: told again as it
+    /// is then (`State::state_turn`; the grants where the extension comes).
+    ToldAgain,
+    /// mutter keeps it with the window: told once is enough. Asked while the
+    /// extension is away, it waits (`Sync::tell`).
+    Waits,
+    /// Only for a window that opens: one that opened while the extension was
+    /// away stays as mutter made it (docs/extension.md).
+    AtMap,
+    /// A question, an act of its moment, or geometry, which follows the
+    /// desktop's answer to `GetState`.
+    Nothing,
+}
+
 #[cfg_attr(not(feature = "gnome"), allow(dead_code))] // the D-Bus client's
 impl Request {
+    /// No `_` here: whoever adds a request says what a return makes of it, and
+    /// `everything_the_extension_forgets_is_told_again` checks that it is so.
+    pub fn after_return(&self) -> AfterReturn {
+        match self {
+            Request::SetOpacity { .. }
+            | Request::SetNoFocus { .. }
+            | Request::SetShortcutsInhibitGrant { .. }
+            | Request::SetShowDesktopHides { .. }
+            | Request::SetAbove { .. }
+            | Request::SetBelow { .. }
+            | Request::SetSkipTaskbar { .. }
+            | Request::SetDemandsAttention { .. }
+            | Request::SetAlive { .. } => AfterReturn::ToldAgain,
+            Request::Stick { .. } | Request::SetWorkspace { .. } => AfterReturn::Waits,
+            Request::SetInitialPosition { .. }
+            | Request::SetInitialPositionUnconstrained { .. }
+            | Request::SetInitialState { .. } => AfterReturn::AtMap,
+            // (while the extension is away xdg-shell maximises)
+            Request::SetMaximized { .. }
+            | Request::MoveResize { .. }
+            | Request::Activate { .. }
+            | Request::Focus { .. }
+            | Request::Raise { .. }
+            | Request::RaiseIf { .. }
+            | Request::Lower { .. }
+            | Request::ActivateWorkspace { .. }
+            | Request::SetNumWorkspaces { .. }
+            | Request::SetWorkspaceNames { .. }
+            | Request::ShowDesktop { .. }
+            | Request::Minimize { .. }
+            | Request::GetState
+            | Request::GetMonitors
+            | Request::GetWorkArea
+            | Request::GetWorkspaces => AfterReturn::Nothing,
+        }
+    }
+
     pub fn method(&self) -> &'static str {
         match self {
             Request::MoveResize { .. } => "MoveResize",

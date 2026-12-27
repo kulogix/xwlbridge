@@ -303,12 +303,9 @@ impl State {
                 self.ask_attention(e.window);
             }
             if let Some(on) = asks.sticky
-                && self.state_synced()
-                && self.sync.as_ref().is_some_and(|s| s.has("sticky"))
+                && let Some(sync) = self.sync.as_mut().filter(|s| s.has("sticky"))
             {
-                if let Some(sync) = self.sync.as_mut() {
-                    sync.tell(Request::Stick { xid: e.window, on });
-                }
+                sync.tell(Request::Stick { xid: e.window, on });
                 crate::log!(
                     "-showwindows: {:#x} asks to {} on all workspaces",
                     e.window,
@@ -559,9 +556,6 @@ impl State {
         let Some(sync) = self.sync.as_ref() else {
             return true;
         };
-        if !self.state_synced() {
-            return true;
-        }
         if d[0] == u32::MAX {
             if !sync.has("sticky") {
                 return true;

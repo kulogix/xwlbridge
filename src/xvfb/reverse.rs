@@ -3461,6 +3461,9 @@ struct Sync {
     /// a second failure before the desktop's next word does not retell
     /// them again.
     retried: HashSet<Window>,
+    /// What waits for the extension while it is away (`AfterReturn::Waits`),
+    /// in the order it is told then.
+    waiting: Vec<winsync::Request>,
     /// v_tagreuse: the show number in each shown toplevel's tag
     /// (`State::tag`, `winsync::tag`; removed when the window is hidden,
     /// `State::sync_forget`): every request names its window's current show,
@@ -3494,8 +3497,17 @@ impl Sync {
     /// window, and nobody waits for its answer (a MoveResize's or
     /// SetMaximized's waiter goes with the window, `sync_forget`). Without
     /// this an earlier show's closing desktop window, or a pending entry that
-    /// a later show of the XID would claim, could take it.
+    /// a later show of the XID would claim, could take it. What only has to be
+    /// told once waits while the extension is away, a window's newest of each
+    /// kind (`AfterReturn::Waits`).
     fn tell(&mut self, r: winsync::Request) {
+        if !self.available && r.after_return() == winsync::AfterReturn::Waits {
+            let kind = std::mem::discriminant(&r);
+            self.waiting
+                .retain(|o| o.xid() != r.xid() || std::mem::discriminant(o) != kind);
+            self.waiting.push(r);
+            return;
+        }
         let show = match r.xid() {
             None => 0,
             Some(x) => match self.shows.get(&x) {
@@ -3993,6 +4005,7 @@ fn start_sync(display: u32, tags: bool) -> Option<Sync> {
             opacity_due: HashMap::new(),
             layout: winsync::LayoutGate::new(),
             retried: HashSet::new(),
+            waiting: Vec::new(),
             shows: HashMap::new(),
         }),
         Err(e) => {
@@ -4338,6 +4351,10 @@ struct State {
     /// Override-redirect windows the compositor dismissed: not shown again
     /// until they are mapped again.
     dismissed: Vec<Window>,
+    /// Mapped override-redirect windows that are not shown because that takes
+    /// the window extension, which is away: looked at again when it comes
+    /// (`show_waiting`).
+    want_extension: HashSet<Window>,
     /// The mapped windows on the root, as far as the X server's events have
     /// been worked: those whose MapNotify has, and those that were up when
     /// the bridge began. The server's own answer is ahead of the events that
@@ -5104,6 +5121,7 @@ fn new_state(
         tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
         dismissed: Vec::new(),
+        want_extension: HashSet::new(),
         mapped: HashSet::new(),
         rehome: surfaces::Rehome::default(),
         canvas: None,
@@ -7032,9 +7050,7 @@ impl State {
             .sync
             .as_ref()
             .is_some_and(|s| s.has("workspace-requests") || s.has("sticky"));
-        let initial_workspace = (self.state_synced() && workspace_requests)
-            .then_some(initial_workspace)
-            .flatten();
+        let initial_workspace = initial_workspace.filter(|_| workspace_requests);
         let has_initial_restore =
             synced_initial_state && self.sync.as_ref().is_some_and(|s| s.has("initial-restore"));
         let has_initial_minimized = synced_initial_state
@@ -7326,6 +7342,17 @@ impl State {
                 // SetAbove/SetDemandsAttention for it
                 sync.layers.mark_told(w, pre_map.above);
                 sync.attention.mark_told(w, attention);
+            }
+        } else if let Some(index) = initial_workspace
+            && !self.state_synced()
+        {
+            // the extension is away (the lock screen): when it comes
+            if let Some(sync) = self.sync.as_mut() {
+                sync.tell(if index < 0 {
+                    Request::Stick { xid: w, on: true }
+                } else {
+                    Request::SetWorkspace { xid: w, index }
+                });
             }
         } else if let Some(workspace) = initial_workspace {
             // an extension without `initial-state` but with the workspace
@@ -8157,6 +8184,29 @@ impl State {
             .is_some_and(|s| s.available && s.has("initial-position") && s.has("move-resize"))
     }
 
+    /// The extension is back: the override-redirect windows that came up
+    /// without it (an OSD or a splash behind the lock screen) are shown now,
+    /// the lowest on the X screen first. Now is the first answer to `GetState`
+    /// once the monitors are known: the extension has worked off all it was
+    /// told at its return, so what it is told of these windows reaches it
+    /// before their first frames reach mutter. Shown at once, a window came up
+    /// at mutter's place and with the keyboard.
+    fn show_waiting(&mut self) {
+        if self.want_extension.is_empty() {
+            return;
+        }
+        let mut waiting = std::mem::take(&mut self.want_extension);
+        let Ok(Ok(tree)) = self.x.query_tree(self.root).map(|c| c.reply()) else {
+            return;
+        };
+        let qh = self.qh.clone();
+        for w in tree.children {
+            if waiting.remove(&w) {
+                self.consider(w, &qh);
+            }
+        }
+    }
+
     /// Says why an override-redirect toplevel cannot be shown as one (the
     /// extension is missing, or lacks a required feature).
     fn log_or_toplevel_unsupported(&self, w: Window) {
@@ -8321,6 +8371,7 @@ impl State {
             crate::vlog!(
                 "-showwindows: {w:#x} is override-redirect with no shown window of its client: not shown"
             );
+            self.want_extension.insert(w);
             return Ok(());
         }
         // mutter dismisses a popup that touches no part of its parent, and
@@ -8352,6 +8403,7 @@ impl State {
                 g.x,
                 g.y
             );
+            self.want_extension.insert(w);
             return Ok(());
         };
         let (x, y, width, height, depth, dmg, border, drawn) = self.watch(w)?;
@@ -14403,6 +14455,12 @@ impl State {
                 match turn {
                     Some(Turn::On) => self.sync_turn(true),
                     Some(Turn::Off) => self.sync_turn(false),
+                    // (no resync, whose answer they wait for: `show_waiting`)
+                    _ if !self.want_extension.is_empty() => {
+                        if let Some(sync) = self.sync.as_mut() {
+                            sync.tell(Request::GetState);
+                        }
+                    }
                     _ => {}
                 }
                 self.publish_work_area();
@@ -14776,6 +14834,9 @@ impl State {
             E::State(list, wire) => {
                 if parts.state {
                     self.desktop_snapshot(&list, wire);
+                }
+                if self.sync.as_ref().is_some_and(|s| !s.monitors_asked) {
+                    self.show_waiting();
                 }
                 if !parts.geometry {
                     return;
@@ -15455,10 +15516,11 @@ impl State {
     /// comes, keep-above and attention are told again (the desktop side may
     /// be new; keep-above also to a window no longer above whose client
     /// asked while the extension was away) and every shown toplevel's hints
-    /// are read, and then the desktop's snapshot is asked for (the first
-    /// report of a window shown while the extension was away:
-    /// `desktop_snapshot`); `_NET_SUPPORTED` and `_NET_ACTIVE_WINDOW` follow
-    /// both ways.
+    /// are read, all else the extension forgets is told again
+    /// (`winsync::AfterReturn`) and what was asked meanwhile is told, and then
+    /// the desktop's snapshot is asked for (the first report of a window shown
+    /// while the extension was away: `desktop_snapshot`); `_NET_SUPPORTED` and
+    /// `_NET_ACTIVE_WINDOW` follow both ways.
     fn state_turn(&mut self, on: bool) {
         if on {
             self.ping_available();
@@ -15525,6 +15587,18 @@ impl State {
             }
         }
         self.sync_desktop_hides_all();
+        // E14: nor which windows never take the keyboard
+        for &w in &tops {
+            if let Some(s) = self.windows.get_mut(&w) {
+                s.no_focus_told = false;
+            }
+            self.sync_no_focus(w);
+        }
+        if let Some(sync) = self.sync.as_mut() {
+            for r in std::mem::take(&mut sync.waiting) {
+                sync.tell(r);
+            }
+        }
         // the desktop's report of every window it has (`desktop_snapshot`),
         // after the tellings (one thread sends them in order, so it says
         // what they did): the extension reported each window when it was
@@ -16610,6 +16684,7 @@ impl State {
         sync.stack_echo.remove(&w);
         sync.sent_at.remove(&w);
         sync.retried.remove(&w);
+        sync.waiting.retain(|r| r.xid() != Some(w));
         sync.shows.remove(&w);
         sync.due.remove(&w);
         sync.opacity_sent.remove(&w);

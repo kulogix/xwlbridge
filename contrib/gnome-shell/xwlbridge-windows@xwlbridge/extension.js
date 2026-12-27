@@ -408,6 +408,7 @@ export default class XwlbridgeWindows extends Extension {
         this._grabActive = false;
         this._prevFocus = null;
         this._prevFocusId = 0;
+        this._foundFocus = null;        // the window that had the focus as we came, or got it back from it (below)
         this._restoreId = 0;
         this._serial = 0;
         this._flushId = 0;
@@ -513,6 +514,7 @@ export default class XwlbridgeWindows extends Extension {
         // before a disable are hidden again before the next frame
         this._syncShowDesktop();
         this._setPrevFocus(display.focus_window);
+        this._foundFocus = display.focus_window;
     }
 
     disable() {
@@ -561,6 +563,7 @@ export default class XwlbridgeWindows extends Extension {
         this._grabWindow = null;
         this._grabActive = false;
         this._setPrevFocus(null);
+        this._foundFocus = null;
         // The session mode that is turning us off (GNOME pushes
         // 'unlock-dialog' before it disables extensions): emitted before the
         // name goes, so the bridge can tell a lock from the user's Stop.
@@ -798,6 +801,7 @@ export default class XwlbridgeWindows extends Extension {
 
     _focusChanged() {
         const win = global.display.focus_window;
+        this._foundFocus = null;
         if (!win)
             return;
         const tracked = this._windows.get(win)?.tracked;
@@ -839,10 +843,20 @@ export default class XwlbridgeWindows extends Extension {
     _restoreNoFocus(win = global.display.focus_window) {
         if (!win || !this._isNoFocus(win) || this._grabWindow)
             return;
-        const prev = this._prevFocus;
+        let prev = this._prevFocus;
+        // it opened while the extension was off (behind the lock screen) and mutter gave it the focus: back to the
+        // window used last before it, which may turn out to be such a one too
+        const found = win === this._foundFocus;
+        if (found) {
+            const ws = global.workspace_manager.get_active_workspace();
+            prev = global.display.get_tab_list(Meta.TabList.NORMAL_ALL, ws)
+                .find(w => !this._isNoFocus(w) && w.located_on_workspace(ws));
+        }
         if (!prev || prev === win || this._isNoFocus(prev) || prev.minimized)
             return;
         prev.focus(global.display.get_current_time_roundtrip());
+        if (found)
+            this._foundFocus = prev;
     }
 
     _state(win) {
