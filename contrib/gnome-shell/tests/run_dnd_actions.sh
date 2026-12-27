@@ -18,6 +18,9 @@
 # faster.  Every drag must arrive, with the icon at the pointer over the target and in every frame painted on the way.
 # x4-row-x-behind: the same with the bridge stopped from the start of the drag until the app's icon is up on the X server,
 # as a bridge that is some milliseconds behind on a busy machine.
+# wl-x-own-window: a native drag over an X window that asks for the data with that window itself, as Chrome does (GTK and
+# Qt ask with a hidden one), and back, then one dropped on it: after each the desktop has the title and the smallest size
+# that the window then sets.
 # x4-word-wl-escape: Escape over the native window: the drag is cancelled and its icon goes, nothing is dropped or stays
 # down.  (GTK 4 itself hears no Escape on GNOME's own Xwayland and drops: B is held against what is wanted.)
 #
@@ -77,6 +80,10 @@ export default class Probe extends Extension {
                     const [verb, title, a, b] = new TextDecoder().decode(c).trim().split('\t');
                     const w = wins.find(w => w.get_title() === title);
                     if (w && verb === 'move') w.move_frame(true, +a, +b);
+                    if (w && verb === 'size') {
+                        const r = w.get_frame_rect();
+                        w.move_resize_frame(true, r.x, r.y, +a, +b);
+                    }
                 }
             } catch (e) {}
             return GLib.SOURCE_CONTINUE;
@@ -486,6 +493,54 @@ x4_case() { # name part target
   row "$1" "$r" "$b"
 }
 
+# own_side NAME SIDE: a native text dragged over a dnd_peer.py x-own-window and back, and then dropped on it; after each the
+# window has another title and another smallest size: whether the desktop has that title, and keeps that size when the
+# window is made smaller
+own_side() {
+  local name=$1 side=$2 disp auth="" p1 p2 sr tr sX sY sW sH tX tY tW tH sx sy tx ty i c what title least n w h facts=''
+  if [ "$side" = B ]; then disp=:20; else
+    [ -n "$RX" ] || { echo "no-R"; return; }
+    disp=$RX; auth=$RXAUTH
+  fi
+  local dir="$OUT/$name.$side"; rm -rf "$dir"; mkdir -p "$dir"
+  gone || { echo "stale-windows"; return; }
+  p2=$(DISPLAY=$disp XAUTHORITY=$auth peer x-own-window "$dir/target"); wait_ready "$dir/target"; sleep 0.3
+  p1=$(GDK_BACKEND=wayland peer wl-source "$dir/source")
+  if ! wait_ready "$dir/source" || ! wait_ready "$dir/target"; then
+    kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null; echo "no-peer ($(tail -c 300 "$dir/target.log" | tr '\n' ' '))"; return
+  fi
+  place dnd-wl-source 100 140; place dnd-x-own 700 140
+  local start=0; [ "$side" = B ] && start=$(stat -c %s "$OUT/bridge.log")
+  title=dnd-x-own
+  for what in left dropped; do
+    sr=$(rect dnd-wl-source) tr=$(rect "$title")
+    # (the desktop did not follow the last title: its window is there all the same)
+    [ -n "$tr" ] || tr=$(rect dnd-x-own)
+    read -r sX sY sW sH <<<"$sr"; read -r tX tY tW tH <<<"$tr"; echo "$sr | $tr" >>"$dir/rects"
+    sx=$((sX + sW / 2)) sy=$((sY + sH * 3 / 4)) tx=$((tX + tW / 2)) ty=$((tY + tH * 3 / 4))
+    c=(move "$sx" "$sy" sleep 400 press "$sx" "$sy" sleep 200)
+    for i in $(seq 1 12); do c+=(move $((sx + (tx - sx) * i / 12)) $((sy + (ty - sy) * i / 12)) sleep 25); done
+    n=$(count "$dir/target" over)
+    input "$name.$side.$what.over" "${c[@]}"
+    more "$dir/target" over "$n" || facts+="$what-over=NO "
+    c=(sleep 200)
+    [ $what = dropped ] || for i in $(seq 11 -1 0); do c+=(move $((sx + (tx - sx) * i / 12)) $((sy + (ty - sy) * i / 12)) sleep 25); done
+    n=$(count "$dir/target" said)
+    input "$name.$side.$what" "${c[@]}" release
+    more "$dir/target" said "$n" || facts+="$what=NO "
+    title="dnd-x-own $what"
+    for i in $(seq 20); do [ -n "$(rect "$title")" ] && break; sleep 0.1; done
+    if [ -n "$(rect "$title")" ]; then facts+="$what-title=yes "; else facts+="$what-title=NO "; title=dnd-x-own; [ -n "$(rect "$title")" ] || title='dnd-x-own left'; fi
+    cmd "size	$title	200	150"; sleep 0.7
+    least=380; [ $what = dropped ] && least=420
+    read -r _ _ w h <<<"$(rect "$title")"
+    if [ "${w:-0}" -ge $least ]; then facts+="$what-least-size=yes "; else facts+="$what-least-size=NO(${w:-}x${h:-}) "; fi
+  done
+  kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
+  [ "$side" = B ] && tail -c +$((start + 1)) "$OUT/bridge.log" >"$dir/bridge.slice"
+  echo "begin=$(grep -q '"drag-begin"' "$dir/source" && echo yes || echo NO) ${facts}text=$(grep '"got"' "$dir/target" | grep -o '"text": "[^"]*"' | cut -d'"' -f4 | tr ' ' _) down=$(left_down "$disp" "$auth" "$side") ## places=$(tr '\n ' ';,' <"$dir/rects")"
+}
+
 x4_case x4-word-self word self
 x4_case x4-row-self row self
 x4_case x4-word-x word x
@@ -496,6 +551,10 @@ if [ -z "${ONLY:-}" ] || echo ",$ONLY," | grep -q ",x4-word-wl-escape,"; then
   r=$(x4_side x4-word-wl-escape R word wl Escape)
   row x4-word-wl-escape "begin=yes arrived=000 icon-at-the-pointer=111 gone-at-Escape=111 frames-without-it=0 down=none ## wanted; GNOME's own Xwayland: $r" \
     "$(x4_side x4-word-wl-escape B word wl Escape)"
+fi
+if [ -z "${ONLY:-}" ] || echo ",$ONLY," | grep -q ",wl-x-own-window,"; then
+  r=$(own_side wl-x-own-window R)
+  row wl-x-own-window "$r" "$(own_side wl-x-own-window B)"
 fi
 for k in plain shift-before shift-before-letgo shift-mid shift-letgo ctrl-mid alt-mid escape ctrl-before-shift-tap; do
   run_case "x-x-$k" x-source x-target "$k"

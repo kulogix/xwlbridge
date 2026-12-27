@@ -25890,6 +25890,347 @@ pub(super) mod tests {
         assert!(books.errors.is_empty(), "{:?}", books.errors);
     }
 
+    /// What the bridge's connection hears of `w`, as the X server has it.
+    fn heard_of(bed: &Bed, w: Window) -> EventMask {
+        let c = bed.state.x.get_window_attributes(w).unwrap();
+        c.reply().unwrap().your_event_mask
+    }
+
+    /// A drag with a text too large for one request over the aware `w`, which
+    /// accepts it: a conversion of it goes by INCR.
+    fn large_text_over(bed: &mut Bed, w: Window) {
+        let device = data_device(bed);
+        let mime = "text/plain;charset=utf-8";
+        let len = bed.client.maximum_request_bytes() + crate::xvfb::xsel::CHUNK;
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, mime);
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert(mime.into(), vec![b'x'; len]);
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .enter(device, 500, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+        x_status(bed, w, true, b"XdndActionCopy");
+        bed.settle();
+    }
+
+    /// The client asks for that text into `property` of its window `r`; back
+    /// once the INCR transfer to `r` has begun.
+    fn begin_incr(bed: &mut Bed, r: Window, property: &[u8]) {
+        let (selection, target) = (bed.atom(b"XdndSelection"), bed.atom(b"UTF8_STRING"));
+        let (property, incr) = (bed.atom(property), bed.atom(b"INCR"));
+        bed.client
+            .convert_selection(r, selection, target, property, x11rb::CURRENT_TIME)
+            .unwrap();
+        let start = Instant::now();
+        loop {
+            bed.settle();
+            let c = bed
+                .client
+                .get_property(false, r, property, AtomEnum::ANY, 0, 1);
+            if c.unwrap().reply().unwrap().type_ == incr {
+                return;
+            }
+            assert!(start.elapsed().as_secs() < 60, "no INCR transfer began");
+        }
+    }
+
+    /// The client takes that transfer to its end.
+    fn end_incr(bed: &mut Bed, r: Window, property: &[u8]) {
+        let (property, incr) = (bed.atom(property), bed.atom(b"INCR"));
+        let words = (bed.client.maximum_request_bytes() / 4) as u32;
+        let start = Instant::now();
+        let mut len = 0;
+        loop {
+            let c = bed
+                .client
+                .get_property(true, r, property, AtomEnum::ANY, 0, words);
+            let p = c.unwrap().reply().unwrap();
+            if p.type_ != x11rb::NONE && p.type_ != incr {
+                len += p.value.len();
+                if p.value.is_empty() {
+                    break;
+                }
+            }
+            bed.settle();
+            assert!(start.elapsed().as_secs() < 60, "the transfer did not end");
+        }
+        assert!(len > bed.client.maximum_request_bytes(), "{len} bytes");
+        bed.settle();
+    }
+
+    /// The desktop has the title and the smallest size `w`'s client now sets.
+    fn says_and_is_heard(bed: &mut Bed, w: Window, title: &str, min: u32) {
+        bed.set_property(w, b"_NET_WM_NAME", title.as_bytes());
+        let mut hints = [0; 18];
+        (hints[0], hints[5], hints[6]) = (1 << 4, min, min);
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                AtomEnum::WM_NORMAL_HINTS,
+                AtomEnum::WM_SIZE_HINTS,
+                &hints,
+            )
+            .unwrap();
+        bed.settle();
+        // (the limits go with the next frame)
+        painted(bed, w);
+        let toplevel = toplevel_of(bed, w);
+        let books = bed.mutter.books();
+        let titled = books.titles.iter().rfind(|t| t.0 == toplevel);
+        assert_eq!(titled.map(|t| t.1.as_str()), Some(title));
+        let limited = books.min_sizes.iter().rfind(|m| m.0 == toplevel);
+        assert_eq!(limited.map(|m| (m.1, m.2)), Some((min as i32, min as i32)));
+        assert_eq!(books.errors, Vec::<String>::new());
+    }
+
+    /// Chrome asks for a drag's data with its shown window, already while the
+    /// drag is over it: the bridge still hears that window's title and limits
+    /// afterwards (0 of 5 with Chrome 159 before this).
+    #[test]
+    fn a_window_that_asks_for_a_drag_s_data_itself_is_still_heard() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        redirect(&bed, w);
+        bed.settle();
+        let before = heard_of(&bed, w);
+        assert!(before.contains(EventMask::PROPERTY_CHANGE), "{before:?}");
+        let device = data_device(&bed);
+        let mime = "text/uri-list";
+        let offer = bed.mutter.data_offer(device);
+        bed.mutter.offer_mime(offer, mime);
+        bed.mutter.offer_source_actions(offer, 1);
+        bed.mutter.offer_action(offer, 1);
+        bed.mutter
+            .books()
+            .receive_payloads
+            .insert(mime.into(), b"file:///tmp/a\r\n".to_vec());
+        let surface = bed.state.windows[&w].surface.id().protocol_id();
+        bed.mutter
+            .enter(device, 500, surface, 4.0, 5.0, Some(offer));
+        bed.settle();
+        let (got, incr) = dnd_convert(&mut bed, w, mime.as_bytes(), b"_XWLBRIDGE_TEST_H", 0);
+        assert_eq!((got.as_slice(), incr), (&b"file:///tmp/a\r\n"[..], false));
+        bed.mutter.leave(device);
+        bed.settle();
+        assert_eq!(heard_of(&bed, w), before, "after a small value");
+        says_and_is_heard(&mut bed, w, "dragged over", 111);
+
+        large_text_over(&mut bed, w);
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        says_and_is_heard(&mut bed, w, "in the transfer", 122);
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, w), before, "after a large value");
+        says_and_is_heard(&mut bed, w, "after the transfer", 133);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    /// Of two transfers to one window the first that ends takes nothing from
+    /// the second, and the second gives back what was there before both.
+    #[test]
+    fn overlapping_transfers_to_a_shown_window_give_back_what_was_heard() {
+        let mut bed = bed!(true, []);
+        let w = aware_window(&bed, (20, 20, 300, 200), 5);
+        redirect(&bed, w);
+        bed.settle();
+        let before = heard_of(&bed, w);
+        let transfer = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        large_text_over(&mut bed, w);
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H1");
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H2");
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H1");
+        assert!(heard_of(&bed, w).contains(transfer), "one still runs");
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H2");
+        assert_eq!(heard_of(&bed, w), before);
+        says_and_is_heard(&mut bed, w, "after both", 111);
+    }
+
+    /// A window that is created, shown and hidden around transfers to it is
+    /// heard as if there had been none, and one that closes in the middle of
+    /// one leaves no X error.
+    #[test]
+    fn a_window_shown_hidden_or_closed_during_a_transfer_to_it_is_heard() {
+        let mut bed = bed!(true, []);
+        let apps = std::env::temp_dir().join(format!("xwlb-heard-{}", std::process::id()));
+        bed.state.desktop_files = true;
+        bed.state.desktop_files_dir = Some(apps.clone());
+        let over = aware_window(&bed, (20, 20, 300, 200), 5);
+        let w = unmapped_window(&bed, (60, 60, 200, 150));
+        redirect(&bed, w);
+        bed.settle();
+        let before = heard_of(&bed, w);
+        assert!(
+            before.contains(EventMask::PROPERTY_CHANGE),
+            "from its create"
+        );
+        large_text_over(&mut bed, over);
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, w), before, "not shown yet");
+
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        let during = heard_of(&bed, w);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "shown");
+        assert_eq!(heard_of(&bed, w), during, "the transfer still listens");
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, w), before);
+        says_and_is_heard(&mut bed, w, "shown in a transfer", 111);
+
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "hidden");
+        end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, w), before);
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        says_and_is_heard(&mut bed, w, "shown again", 122);
+
+        begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        bed.state.x_errors.clear();
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        assert!(bed.state.xsel.next_deadline().is_none(), "it ended");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(apps);
+    }
+
+    /// The windows the bridge listens to without showing them keep that too:
+    /// a client leader, a confining grab's window and one that is only
+    /// followed for its counter, each first heard of during a transfer.
+    #[test]
+    fn a_transfer_takes_nothing_from_windows_that_are_not_shown() {
+        let mut bed = bed!(true, []);
+        let over = aware_window(&bed, (20, 20, 300, 200), 5);
+        let leader = unmapped_window(&bed, (0, 0, 10, 10));
+        let confine = unmapped_window(&bed, (0, 0, 10, 10));
+        let (counted, counter) = unmapped_or_sync_window(&bed, (-99, -99, 1, 1), 0);
+        bed.settle();
+        large_text_over(&mut bed, over);
+        for w in [leader, confine, counted] {
+            begin_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        }
+        let w = unmapped_window(&bed, (60, 60, 200, 150));
+        bed.client
+            .change_property32(
+                PropMode::REPLACE,
+                w,
+                bed.atom(b"WM_CLIENT_LEADER"),
+                AtomEnum::WINDOW,
+                &[leader],
+            )
+            .unwrap();
+        bed.client.map_window(w).unwrap();
+        bed.client.map_window(counted).unwrap();
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "its leader is heard");
+        let followed = bed.state.unshown[&counted].frame_sync.counter();
+        assert_eq!(followed, Some(counter));
+        let client = bed.state.client_of(confine);
+        bed.state.confine_grab_fact(&crate::xvfb::wmfacts::Fact {
+            client,
+            time: 1,
+            what: crate::xvfb::wmfacts::What::GrabPointer {
+                window: confine,
+                owner_events: false,
+                event_mask: 0,
+                pointer_mode: 1,
+                keyboard_mode: 1,
+                confine_to: confine,
+                cursor: 0,
+                grab_time: 1,
+                status: 0,
+            },
+        });
+        bed.settle();
+        let transfer = EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY;
+        for w in [leader, confine, counted] {
+            assert!(heard_of(&bed, w).contains(transfer), "{w:#x}: it runs");
+            end_incr(&mut bed, w, b"_XWLBRIDGE_TEST_H");
+        }
+        assert_eq!(heard_of(&bed, leader), EventMask::PROPERTY_CHANGE);
+        assert_eq!(heard_of(&bed, confine), EventMask::STRUCTURE_NOTIFY);
+        assert_eq!(heard_of(&bed, counted), EventMask::PROPERTY_CHANGE);
+        let counter = new_counters(&bed, counted);
+        bed.settle();
+        let followed = bed.state.unshown[&counted].frame_sync.counter();
+        assert_eq!(followed, Some(counter), "its new counter is followed");
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    /// The bridge hears of a new window: it is shown, and hidden again.
+    fn a_new_window_is_heard(bed: &mut Bed) {
+        let w = unmapped_window(bed, (90, 90, 120, 80));
+        bed.client.map_window(w).unwrap();
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&w), "mapped, not shown");
+        bed.client.unmap_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.windows.contains_key(&w), "unmapped, still shown");
+    }
+
+    /// A window that names the root as its leader takes nothing from what the
+    /// bridge hears of the root, which is where it hears of all windows. Nor
+    /// does it after a client has sent a DestroyNotify that names the root.
+    #[test]
+    fn a_window_whose_leader_is_the_root_leaves_all_windows_heard() {
+        let mut bed = bed!(true, []);
+        let root = bed.root;
+        let before = heard_of(&bed, root);
+        assert!(before.contains(EventMask::SUBSTRUCTURE_NOTIFY));
+        for sent in [false, true] {
+            if sent {
+                let gone = x11rb::protocol::xproto::DestroyNotifyEvent {
+                    response_type: x11rb::protocol::xproto::DESTROY_NOTIFY_EVENT,
+                    sequence: 0,
+                    event: root,
+                    window: root,
+                };
+                bed.client
+                    .send_event(false, root, EventMask::SUBSTRUCTURE_NOTIFY, gone)
+                    .unwrap();
+                bed.settle();
+            }
+            let w = unmapped_window(&bed, (20, 20, 200, 150));
+            let leader = bed.atom(b"WM_CLIENT_LEADER");
+            bed.client
+                .change_property32(PropMode::REPLACE, w, leader, AtomEnum::WINDOW, &[root])
+                .unwrap();
+            bed.client.map_window(w).unwrap();
+            bed.settle();
+            assert!(bed.state.windows.contains_key(&w), "shown");
+            assert_eq!(heard_of(&bed, root), before, "sent: {sent}");
+            a_new_window_is_heard(&mut bed);
+        }
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
+    /// Nor does a large value that a client asks for with the root.
+    #[test]
+    fn a_large_transfer_to_the_root_leaves_all_windows_heard() {
+        let mut bed = bed!(true, []);
+        let root = bed.root;
+        let before = heard_of(&bed, root);
+        assert!(before.contains(EventMask::SUBSTRUCTURE_NOTIFY));
+        let over = aware_window(&bed, (20, 20, 300, 200), 5);
+        bed.settle();
+        large_text_over(&mut bed, over);
+        begin_incr(&mut bed, root, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, root), before, "while it runs");
+        a_new_window_is_heard(&mut bed);
+        end_incr(&mut bed, root, b"_XWLBRIDGE_TEST_H");
+        assert_eq!(heard_of(&bed, root), before, "after it");
+        a_new_window_is_heard(&mut bed);
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+    }
+
     /// DND-1: a Wayland drag over a shown X window speaks XDND to it, and
     /// the X target's accept reaches the offer.
     #[test]

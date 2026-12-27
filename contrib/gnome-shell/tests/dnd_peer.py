@@ -6,6 +6,7 @@
   dnd_peer.py wl-target --out FILE --prefer copy|move
   dnd_peer.py wl-source --out FILE
   dnd_peer.py g4-window --out FILE --title TITLE [--behind PID]
+  dnd_peer.py x-own-window --out FILE
 
 Each signal that decides a row is one JSON line in FILE (and on stdout), with
 `t`, the CLOCK_MONOTONIC time (`time.monotonic()`, the clock ct_input.py's
@@ -40,6 +41,12 @@ marks use):
   process PID (the bridge) is stopped from the start of the row's drag until
   its icon is up on the X server, as a bridge that is some milliseconds
   behind: behind.
+- x-own-window (python3-xlib): a drop target that asks for the data with its
+  own top-level window, already while the drag is over it, as Chrome does
+  (GTK and Qt ask with a hidden window): over, with the text; left; got, with
+  the text of a drop.  After left and after got it takes another title
+  (`dnd-x-own left`, `dnd-x-own dropped`) and another smallest size (MIN):
+  said.
 
 Action and modifier names come from the toolkit's own Gdk.DragAction and
 Gdk.ModifierType flags (introspected: GTK3 has DEFAULT 1, COPY 2, MOVE 4,
@@ -469,8 +476,75 @@ def g4_window():
     loop.run()
 
 
+def x_own_window():
+    from Xlib import X, Xatom, Xutil, display
+    from Xlib.protocol import event
+
+    MIN = {'left': (380, 280), 'dropped': (420, 320)}
+    d = display.Display()
+    screen = d.screen()
+    atom = d.intern_atom
+    win = screen.root.create_window(0, 0, 340, 240, 0, screen.root_depth, X.InputOutput, X.CopyFromParent,
+                                    background_pixel=screen.white_pixel,
+                                    event_mask=X.StructureNotifyMask | X.PropertyChangeMask)
+    win.change_property(atom('XdndAware'), Xatom.ATOM, 32, [5])
+    win.set_wm_class('dnd-x-own', 'dnd-x-own')
+
+    def say(title, size):
+        win.change_property(atom('_NET_WM_NAME'), atom('UTF8_STRING'), 8, title.encode())
+        win.set_wm_normal_hints(flags=Xutil.PMinSize, min_width=size[0], min_height=size[1])
+        d.sync()
+
+    def tell(source, name, *data):
+        data = [win.id, *data] + [0] * (4 - len(data))
+        d.create_resource_object('window', source).send_event(
+            event.ClientMessage(window=source, client_type=atom(name), data=(32, data)))
+        d.flush()
+
+    say('dnd-x-own', (100, 100))
+    win.map()
+    text, asked, source = None, None, None
+    wanted = [atom('text/plain;charset=utf-8'), atom('UTF8_STRING')]
+    copy = atom('XdndActionCopy')
+
+    def ask(why, when):
+        win.convert_selection(atom('XdndSelection'), text, atom('DND_PEER'), when)
+        d.flush()
+        return why
+
+    while True:
+        e = d.next_event()
+        if e.type == X.MapNotify:
+            log(peer='x-own', event='ready')
+        elif e.type == X.ClientMessage and e.client_type == atom('XdndEnter'):
+            source, asked = e.data[1][0], None
+            types = list(e.data[1][2:])
+            if e.data[1][1] & 1:
+                p = d.create_resource_object('window', source).get_full_property(atom('XdndTypeList'), Xatom.ATOM)
+                types = list(p.value) if p else []
+            text = next((t for t in wanted if t in types), None)
+        elif e.type == X.ClientMessage and e.client_type == atom('XdndPosition'):
+            tell(source, 'XdndStatus', int(text is not None), 0, 0, copy)
+            if text and asked is None:
+                asked = ask('over', e.data[1][3])
+        elif e.type == X.ClientMessage and e.client_type == atom('XdndLeave'):
+            log(peer='x-own', event='left')
+            say('dnd-x-own left', MIN['left'])
+            log(peer='x-own', event='said', min=MIN['left'])
+        elif e.type == X.ClientMessage and e.client_type == atom('XdndDrop'):
+            asked = ask('got', e.data[1][2])
+        elif e.type == X.SelectionNotify:
+            p = win.get_full_property(e.property, X.AnyPropertyType) if e.property else None
+            log(peer='x-own', event=asked, text=p.value.decode() if p else None)
+            if asked == 'got':
+                tell(source, 'XdndFinished', 1, copy)
+                say('dnd-x-own dropped', MIN['dropped'])
+                log(peer='x-own', event='said', min=MIN['dropped'])
+
+
 ROLES = {'x-source': x_source, 'x-target': x_target,
-         'wl-target': wl_target, 'wl-source': wl_source, 'g4-window': g4_window}
+         'wl-target': wl_target, 'wl-source': wl_source, 'g4-window': g4_window,
+         'x-own-window': x_own_window}
 if ROLE not in ROLES:
     sys.exit(f'dnd_peer.py: unknown role {ROLE!r}')
 ROLES[ROLE]()

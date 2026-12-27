@@ -28,7 +28,7 @@
 
 use std::time::Instant;
 
-use x11rb::protocol::xproto::{ChangeWindowAttributesAux, ConnectionExt as _, EventMask, Window};
+use x11rb::protocol::xproto::{ConnectionExt as _, EventMask, Window};
 
 use super::State;
 use super::framesync::{self, FrameSync};
@@ -62,10 +62,9 @@ impl State {
     /// `w` is mapped, viewable and InputOutput, a child of the root and not
     /// the bridge's, and the bridge does not show it (`consider` did not):
     /// mutter manages it, so its counter is read and answered as mutter
-    /// does (`unshown`). `mask` is what the bridge selects on it now
-    /// (PropertyChange is added for the counter property). Nothing when it
-    /// is followed already or shown.
-    pub(super) fn unshown_track(&mut self, w: Window, override_redirect: bool, mask: EventMask) {
+    /// does (`unshown`; PropertyChange for the counter property). Nothing
+    /// when it is followed already or shown.
+    pub(super) fn unshown_track(&mut self, w: Window, override_redirect: bool) {
         if self.sync_ext.is_none() || self.windows.contains_key(&w) || self.unshown.contains_key(&w)
         {
             return;
@@ -76,12 +75,7 @@ impl State {
         if mutters_own(override_redirect, g.x, g.y, g.width, g.height) {
             return;
         }
-        if !mask.contains(EventMask::PROPERTY_CHANGE) {
-            let _ = self.x.change_window_attributes(
-                w,
-                &ChangeWindowAttributesAux::new().event_mask(mask | EventMask::PROPERTY_CHANGE),
-            );
-        }
+        let _ = self.heard.keep(&self.x, w, EventMask::PROPERTY_CHANGE);
         let rect = (
             g.x,
             g.y,
@@ -123,7 +117,7 @@ impl State {
             && a.class == x11rb::protocol::xproto::WindowClass::INPUT_OUTPUT
             && child_of_root
         {
-            self.unshown_track(w, a.override_redirect, a.your_event_mask);
+            self.unshown_track(w, a.override_redirect);
         }
     }
 

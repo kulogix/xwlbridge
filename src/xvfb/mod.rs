@@ -103,6 +103,8 @@ mod decor_settings;
 mod grabpolicy;
 // GSettings keys outside the settings portal (the gsettings tool, dconf's Notify)
 mod gsettings;
+// what one X connection hears of other clients' windows, for all who listen there
+mod heard;
 // XScreenSaverSuspend as GNOME's idle inhibitor (wmfacts, reverse.rs)
 mod idle;
 // shown windows' app identity, as GNOME Shell matches WM_CLASS (reverse.rs)

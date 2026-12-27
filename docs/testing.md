@@ -457,8 +457,10 @@ The others:
   times each and each time faster. Every one must arrive, with the icon at the pointer over the target and in every
   frame painted on the way. `x4-row-x-behind` stops the bridge at the start of the drag until the app's icon is up, as a
   busy machine holds it up. `x4-word-wl-escape` presses Escape over the native window: nothing is dropped, the icon goes
-  and no button stays down (24 rows, of which one or two differ by design). `ONLY=x4-word-self,...` runs single rows. It
-  needs python3-gi with GTK 3 and GTK 4, python3-xlib and xinput.
+  and no button stays down. `wl-x-own-window` drags over an X window that asks for the data with that window itself, as
+  Chrome does, and drops on it: the desktop must have the title and the smallest size that the window sets afterwards (25
+  rows, of which one or two differ by design). `ONLY=x4-word-self,...` runs single rows. It needs python3-gi with GTK 3
+  and GTK 4, python3-xlib and xinput.
 - `run_frame_sync.sh BRIDGE [xvnc|xvfb|xwayland]`: `_NET_WM_SYNC_REQUEST`, `_NET_WM_FRAME_DRAWN` and
   `_NET_WM_FRAME_TIMINGS`, on GNOME's own Xwayland and on the bridge: resize drags, maximising, first frames, dialogs
   and menus, and animations (see [no-split.md](./no-split.md#window-decorations)). It prints a table of the times. It

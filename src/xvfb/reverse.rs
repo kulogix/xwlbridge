@@ -46,6 +46,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime};
@@ -4557,6 +4558,8 @@ struct State {
     /// An enter came with `start_drag` on its way and raised nothing: made up
     /// at the answer, if no drag runs.
     raise_due: bool,
+    /// What `x` hears of the root and of the other clients' windows.
+    heard: Rc<super::heard::Heard>,
     /// Conversions of `XdndSelection` streaming out of a Wayland offer.
     xsel: super::xsel::Engine,
     /// The SelectionRequests waiting for their `Cmd::Receive`, by request key.
@@ -4712,7 +4715,8 @@ fn new_state(
 ) -> Result<State, AnyError> {
     let resource_mask = x.setup().resource_id_mask;
     let wl_display = wl.display();
-    let xsel = super::xsel::Engine::new(super::xsel::Atoms::intern(&x)?);
+    let heard = Rc::new(super::heard::Heard::default());
+    let xsel = super::xsel::Engine::new(super::xsel::Atoms::intern(&x)?, heard.clone());
     let s = &x.setup().roots[screen];
     let (root, sw, sh) = (s.root, s.width_in_pixels, s.height_in_pixels);
     x.xinput_xi_query_version(2, 2)?.reply()?;
@@ -4799,13 +4803,12 @@ fn new_state(
             },
         ],
     )?;
-    x.change_window_attributes(
+    // (a client can name the root as its leader, or ask with it for a drag's
+    // data: `heard` must know of this)
+    heard.keep(
+        &x,
         root,
-        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(
-            EventMask::SUBSTRUCTURE_NOTIFY
-                | EventMask::STRUCTURE_NOTIFY
-                | EventMask::PROPERTY_CHANGE,
-        ),
+        EventMask::SUBSTRUCTURE_NOTIFY | EventMask::STRUCTURE_NOTIFY | EventMask::PROPERTY_CHANGE,
     )?;
     x.xfixes_select_cursor_input(root, xfixes::CursorNotifyMask::DISPLAY_CURSOR)?;
     let screens = ScreenMoves::follow(&x, root);
@@ -5180,6 +5183,7 @@ fn new_state(
         drag_icon: None,
         desk_icon: None,
         raise_due: false,
+        heard,
         xsel,
         dnd_requests: HashMap::new(),
         dnd_transfers: HashMap::new(),
@@ -6661,7 +6665,7 @@ impl State {
         // mutter manages it all the same: its sync counter gets frame
         // messages (`unshown`)
         if !self.windows.contains_key(&w) {
-            self.unshown_track(w, attrs.override_redirect, attrs.your_event_mask);
+            self.unshown_track(w, attrs.override_redirect);
         }
     }
 
@@ -6715,11 +6719,7 @@ impl State {
             Some(a) => (a.object, a.drawn),
             None => (watch_damage(&self.x, w)?, false),
         };
-        self.x.change_window_attributes(
-            w,
-            &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::PROPERTY_CHANGE),
-        )?;
+        self.heard.keep(&self.x, w, EventMask::PROPERTY_CHANGE)?;
         if self.shape
             && let Err(e) = shape::select_input(&self.x, w)
         {
@@ -7427,24 +7427,11 @@ impl State {
         let commit_now = (self.commit_clock)();
         let client = self.client_of(w);
         let client_leader = self.client_leader(w);
-        // the leader's _NET_STARTUP_ID changes: add PropertyChange to what
-        // the bridge already selects on it (ChangeWindowAttributes replaces
-        // this client's whole mask); a shown window has it already
+        // the leader's _NET_STARTUP_ID changes; a shown window has it already
         if let Some(leader) = client_leader
             && !self.windows.contains_key(&leader)
-            && let Some(mask) = self
-                .x
-                .get_window_attributes(leader)
-                .ok()
-                .and_then(|c| c.reply().ok())
-                .map(|a| a.your_event_mask)
-            && !mask.contains(EventMask::PROPERTY_CHANGE)
         {
-            let _ = self.x.change_window_attributes(
-                leader,
-                &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                    .event_mask(mask | EventMask::PROPERTY_CHANGE),
-            );
+            let _ = self.heard.keep(&self.x, leader, EventMask::PROPERTY_CHANGE);
         }
         let csd = if frame.is_framed() { None } else { gtk_extents };
         let scales = self.next_scales();
@@ -9077,6 +9064,7 @@ impl State {
         if self.crossing.event(&self.x, &ev, seq) {
             return;
         }
+        self.heard.event(&ev);
         self.xsel_event(&ev);
         match ev {
             // A press the bridge injected for the desktop's input: pair the
@@ -9134,11 +9122,9 @@ impl State {
                     // V36: its identity and management properties may be set
                     // after the create and before the map: hear them, and
                     // decide its early entry once they have settled (`early`)
-                    let _ = self.x.change_window_attributes(
-                        e.window,
-                        &x11rb::protocol::xproto::ChangeWindowAttributesAux::new()
-                            .event_mask(EventMask::PROPERTY_CHANGE),
-                    );
+                    let _ = self
+                        .heard
+                        .keep(&self.x, e.window, EventMask::PROPERTY_CHANGE);
                     self.early_arm(e.window);
                 }
             }

@@ -14,6 +14,7 @@
 
 use std::io;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use x11rb::NONE;
@@ -21,13 +22,14 @@ use x11rb::connection::Connection as _;
 use x11rb::connection::RequestConnection as _;
 use x11rb::protocol::Event;
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ChangeWindowAttributesAux, ConnectionExt as _, EventMask, PropMode, Property,
-    SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent, Window,
+    Atom, AtomEnum, ConnectionExt as _, EventMask, PropMode, Property, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, SelectionRequestEvent, Window,
 };
 use x11rb::rust_connection::RustConnection;
 use x11rb::wrapper::ConnectionExt as _;
 
 use super::AnyError;
+use super::heard::Heard;
 
 /// How much of a large value goes per INCR step.
 pub const CHUNK: usize = 256 * 1024;
@@ -136,6 +138,9 @@ struct Write {
 /// Selection transfer engine on a caller-owned connection.
 pub struct Engine {
     atoms: Atoms,
+    /// What the caller's connection hears of the windows: a requestor can be
+    /// a window that others listen to.
+    heard: Rc<Heard>,
     reads: Vec<Read>,
     writes: Vec<Write>,
     next_id: u64,
@@ -143,9 +148,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub fn new(atoms: Atoms) -> Engine {
+    pub fn new(atoms: Atoms, heard: Rc<Heard>) -> Engine {
         Engine {
             atoms,
+            heard,
             reads: Vec::new(),
             writes: Vec::new(),
             next_id: 1,
@@ -177,10 +183,8 @@ impl Engine {
         fd: OwnedFd,
     ) -> Result<ReadId, AnyError> {
         nonblocking(fd.as_raw_fd())?;
-        conn.change_window_attributes(
-            requestor,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-        )?;
+        self.heard
+            .keep(conn, requestor, EventMask::PROPERTY_CHANGE)?;
         conn.convert_selection(requestor, selection, target, property, time)?;
         conn.flush()?;
         let id = ReadId(self.id());
@@ -581,10 +585,10 @@ impl Engine {
             std::mem::take(out)
         };
         let w = &self.writes[idx];
-        conn.change_window_attributes(
+        self.heard.transfer(
+            conn,
             w.requestor,
-            &ChangeWindowAttributesAux::new()
-                .event_mask(EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY),
+            EventMask::PROPERTY_CHANGE | EventMask::STRUCTURE_NOTIFY,
         )?;
         conn.change_property32(
             PropMode::REPLACE,
@@ -689,18 +693,15 @@ impl Engine {
         Done::Write(w.id, result)
     }
 
-    /// Leaves the requestor's window's event mask as we found it, unless
-    /// another transfer still watches that window.
+    /// Ends what the transfers hear of the requestor's window, unless
+    /// another one still watches it.
     fn release(&self, conn: &RustConnection, window: Window) {
         if self.reads.iter().any(|r| r.requestor == window)
             || self.writes.iter().any(|w| w.requestor == window)
         {
             return;
         }
-        let _ = conn.change_window_attributes(
-            window,
-            &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT),
-        );
+        let _ = self.heard.transfer_over(conn, window);
         let _ = conn.flush();
     }
 }
@@ -788,7 +789,8 @@ mod tests {
 
     use x11rb::CURRENT_TIME;
     use x11rb::protocol::xproto::{
-        ConnectionExt as _, CreateWindowAux, EventMask, SelectionRequestEvent, Window, WindowClass,
+        ChangeWindowAttributesAux, ConnectionExt as _, CreateWindowAux, EventMask,
+        SelectionRequestEvent, Window, WindowClass,
     };
 
     use super::*;
@@ -1046,7 +1048,7 @@ mod tests {
         let requestor = window(&engine_conn);
         let (rd, wr) = pipe();
         set_nonblocking(rd.as_raw_fd());
-        let mut engine = Engine::new(atoms);
+        let mut engine = Engine::new(atoms, Rc::default());
         let id = engine
             .start_read(
                 &engine_conn,
@@ -1180,7 +1182,7 @@ mod tests {
         let requestor = window(&peer);
         let (rd, wr) = pipe();
         set_nonblocking(wr.as_raw_fd());
-        let mut engine = Engine::new(atoms);
+        let mut engine = Engine::new(atoms, Rc::default());
         let mut requester = Requester {
             window: requestor,
             property,
@@ -1326,8 +1328,8 @@ mod tests {
         let (rd, wr) = pipe();
         set_nonblocking(wr.as_raw_fd());
         let raw_write = wr.as_raw_fd();
-        let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
-        let mut engine = Engine::new(atoms);
+        let now = Rc::new(std::cell::Cell::new(Instant::now()));
+        let mut engine = Engine::new(atoms, Rc::default());
         let clock = now.clone();
         engine.clock = Box::new(move || clock.get());
         let mut requester = Requester {
@@ -1407,6 +1409,79 @@ mod tests {
         drop(write_end);
     }
 
+    /// A transfer adds to what others hear of its requestor's window on the
+    /// same connection, and gives that back: a read, a write by INCR, and a
+    /// write that never needed to hear of it.
+    #[test]
+    fn transfers_leave_what_others_hear_of_a_window() {
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let conn = xvfb.connect();
+        let peer = xvfb.connect();
+        let atoms = Atoms::intern(&conn).unwrap();
+        let heard = Rc::<Heard>::default();
+        let mut engine = Engine::new(atoms, heard.clone());
+        let mask = |w: Window| {
+            let c = conn.get_window_attributes(w).unwrap();
+            c.reply().unwrap().your_event_mask
+        };
+        let (focus, property) = (EventMask::FOCUS_CHANGE, EventMask::PROPERTY_CHANGE);
+        let own = window(&conn);
+        heard.keep(&conn, own, focus).unwrap();
+        let (_rd, wr) = pipe();
+        let [selection, target] = [intern(&peer, "XWL_XSEL_TEST"), atoms.incr];
+        // (an owner that never answers: the read goes on)
+        peer.set_selection_owner(window(&peer), selection, CURRENT_TIME)
+            .unwrap();
+        peer.sync().unwrap();
+        engine
+            .start_read(&conn, selection, target, target, own, CURRENT_TIME, wr)
+            .unwrap();
+        assert_eq!(mask(own), focus | property, "a read");
+
+        let requestor = window(&peer);
+        peer.sync().unwrap();
+        heard.keep(&conn, requestor, focus).unwrap();
+        for large in [false, true] {
+            let request = SelectionRequestEvent {
+                response_type: 0,
+                sequence: 0,
+                time: CURRENT_TIME,
+                owner: own,
+                requestor,
+                selection,
+                target,
+                property: target,
+            };
+            let (rd, wr) = pipe();
+            engine.answer(&conn, &request, rd).unwrap();
+            let start = Instant::now();
+            if large {
+                set_nonblocking(wr.as_raw_fd());
+                let value = data(conn.maximum_request_bytes() + CHUNK, 1);
+                let mut fed = 0;
+                while engine.fds().len() == 1 {
+                    feed(wr.as_raw_fd(), &value, &mut fed);
+                    engine_step(&mut engine, &conn);
+                    assert!(start.elapsed() < Duration::from_secs(30), "no INCR");
+                }
+                let transfer = property | EventMask::STRUCTURE_NOTIFY;
+                assert_eq!(mask(requestor), focus | transfer, "by INCR");
+                let late = Instant::now() + 2 * TIMEOUT;
+                assert_eq!(engine.on_deadline(&conn, late).len(), 2);
+            } else {
+                drop(wr);
+                while engine.fds().len() == 1 {
+                    engine_step(&mut engine, &conn);
+                    assert!(start.elapsed() < Duration::from_secs(30), "not sent");
+                }
+            }
+            assert_eq!(mask(requestor), focus, "after it (large: {large})");
+        }
+        assert_eq!(mask(own), focus | property, "the reads' window");
+    }
+
     #[test]
     fn a_silent_owner_times_a_read_out() {
         let Some(xvfb) = TestXvfb::start() else {
@@ -1425,8 +1500,8 @@ mod tests {
         let requestor = window(&engine_conn);
         let (rd, wr) = pipe();
         let raw_read = rd.as_raw_fd();
-        let now = std::rc::Rc::new(std::cell::Cell::new(Instant::now()));
-        let mut engine = Engine::new(atoms);
+        let now = Rc::new(std::cell::Cell::new(Instant::now()));
+        let mut engine = Engine::new(atoms, Rc::default());
         let clock = now.clone();
         engine.clock = Box::new(move || clock.get());
         engine
@@ -1489,7 +1564,7 @@ mod tests {
         let (rd_b, wr_b) = pipe();
         set_nonblocking(rd_a.as_raw_fd());
         set_nonblocking(rd_b.as_raw_fd());
-        let mut engine = Engine::new(atoms);
+        let mut engine = Engine::new(atoms, Rc::default());
         let id_a = engine
             .start_read(
                 &engine_conn,
