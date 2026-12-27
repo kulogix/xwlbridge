@@ -436,7 +436,7 @@ back, a refused activation and a client's
 again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
 extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
 user's next Always on Top change, also on a window that opened while it was away, and a drag from 3 px outside a
-framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (208 checks on
+framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (210 checks on
 Xvnc); `primary` starts the shell with two virtual monitors
 (`--virtual-monitor 1280x800 --virtual-monitor 1024x768`), flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 ->
 Meta-1 through `org.gnome.Mutter.DisplayConfig` (`primary_flip.py`: `GetCurrentState`, then `ApplyMonitorsConfig`

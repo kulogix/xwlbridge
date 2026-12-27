@@ -3441,8 +3441,9 @@ struct Sync {
     stacking: Vec<Window>,
     /// The order stamp of the stacking order in `stacking`.
     stacking_stamp: Option<u32>,
-    /// Our restacks of X windows not seen back yet: (window -> the request's
-    /// sequence number). The window's first restack at or after it is ours.
+    /// Our last restack of each X window, until it is seen back or a later
+    /// restack is (window -> the request's sequence number;
+    /// `State::own_restack`).
     stack_echo: HashMap<Window, u64>,
     /// When each window's last MoveResize went, and the windows whose next
     /// one waits for its pacing time (`winsync::send_due`).
@@ -12488,10 +12489,8 @@ impl State {
             return;
         };
         let mut last = first;
-        if self.synced_toplevel(w)
-            && let Some(sync) = self.sync.as_mut()
-        {
-            sync.stack_echo.insert(w, first);
+        if self.synced_toplevel(w) {
+            self.own_restack(w, first);
         }
         for p in self.popups.clone() {
             if p != w
@@ -13340,14 +13339,15 @@ impl State {
             sync.geo.track(e.window, rect);
             return;
         }
-        // our own restack (or one from before it, which it overrides)
+        // our own restack (or one from before it, which it overrides); a later
+        // one is the client's, and ours changed nothing (`own_restack`)
         let ours = restacked
             && match sync.stack_echo.get(&e.window) {
                 Some(&sent) => {
                     if seq >= sent {
                         sync.stack_echo.remove(&e.window);
                     }
-                    true
+                    seq <= sent
                 }
                 None => false,
             };
@@ -16143,11 +16143,9 @@ impl State {
                     .sibling(s)
                     .stack_mode(StackMode::BELOW),
             };
-            if let Ok(c) = self.x.configure_window(*w, &aux) {
-                let seq = c.sequence_number();
-                if let Some(sync) = self.sync.as_mut() {
-                    sync.stack_echo.insert(*w, seq);
-                }
+            let asked = self.x.configure_window(*w, &aux);
+            if let Some(seq) = asked.ok().map(|c| c.sequence_number()) {
+                self.own_restack(*w, seq);
             }
         }
         for p in self.popups.clone() {
@@ -16157,6 +16155,20 @@ impl State {
             "-showwindows: X's stacking follows the desktop's ({} restack(s))",
             ops.len()
         );
+    }
+
+    /// The restack of toplevel `w` just asked of X, request `seq`, is the
+    /// bridge's, not the client's (`sync_x_configured`). X stamps an event
+    /// with the number of our request that it works on, or worked on last
+    /// (`WriteEventsToClient`, dix/events.c), so the restack's event carries
+    /// `seq` whatever is in flight behind it, and there is none when `w` is
+    /// where it is to go already (`ConfigureWindow`, dix/window.c). The no-op
+    /// gives whatever a client does later a later number.
+    fn own_restack(&mut self, w: Window, seq: u64) {
+        if let Some(sync) = self.sync.as_mut() {
+            sync.stack_echo.insert(w, seq);
+        }
+        let _ = self.x.no_operation();
     }
 
     /// The client restacked its own toplevel `w`. A raise over what the
@@ -18666,9 +18678,8 @@ impl State {
         }
         if let Some(seq) = self.raise_x(w)
             && self.synced_toplevel(w)
-            && let Some(sync) = self.sync.as_mut()
         {
-            sync.stack_echo.insert(w, seq);
+            self.own_restack(w, seq);
         }
         for p in self.popups.clone() {
             if p != w {

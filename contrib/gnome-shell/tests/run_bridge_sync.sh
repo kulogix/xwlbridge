@@ -28,7 +28,8 @@
 # :backdrop while unfocused; qt_state_probe.py: showMaximized(), where PyQt6 is installed), a refused activation told
 # again at each refusal and a client's DEMANDS_ATTENTION request at each request (GNOME flags them once the window is
 # covered), keep-above when the extension comes back (a client's change meanwhile, the user's next change, also
-# on a window that opened while the extension was away) and what else windows asked for or needed meanwhile; primary starts the shell with two virtual monitors and
+# on a window that opened while the extension was away) and what else windows asked for or needed meanwhile, and a
+# program's raise and lower of the window under the pointer; primary starts the shell with two virtual monitors and
 # flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 -> Meta-1 through org.gnome.Mutter.DisplayConfig
 # (primary_flip.py), then checks within 3 s after each flip - and prints how long it took - that X's RandR primary
 # (GetOutputPrimary on Xvnc; the primary RandR 1.5 monitor where the engine has a single output, as Xvfb does) is
@@ -1153,6 +1154,18 @@ print(icon.to_string() if icon else "")
     }
     check "a drag from 3 px outside the bridge window's visible frame starts a resize (V5m)" "$(margin xlogo)" "-40,40"
     check "... as a drag from 3 px outside a native GTK 4 window does at the same distance" "$(margin ctgtk)" "-40,40"
+    # a program's raise and lower of its window that the pointer came into while it was in front: the bridge's own
+    # raise of it changed nothing in X, and the program's next one was taken for it (two windows of one client)
+    read -r TA TB <<<"$(head -1 "$OUT/xftwo.id")"
+    into() { local x y w h; cmd raise xftwoa; IFS=, read -r x y w h <<<"$(desk xftwoa x y w h)"
+      python3 "$HERE/ct_input.py" move 1270 710 sleep 200 move $((x + w / 2)) $((y + h / 2)) sleep 200 >>"$OUT/ctinput.log" 2>&1; }
+    twos() { X order "$OUT/desk.jsonl" xftwoa xftwob; }
+    into; cmd raise xftwob; X raise $TA; sleep 1
+    check "a program raises its window after the pointer came into it in front: the desktop raises it" "$(twos)" "xftwob xftwoa"
+    into; X lower $TA; sleep 1
+    check "... and lowers it: the desktop lowers it" "$(twos)" "xftwoa xftwob"
+    # (the pointer and the focus off the place where the next windows open)
+    python3 "$HERE/ct_input.py" move 1270 710 sleep 200 >>"$OUT/ctinput.log" 2>&1; cmd raise ctgtk
   fi
   # E10 (maximize-axes): a pre-map one-axis maximise, runtime ADD/REMOVE/TOGGLE per axis, and GNOME's half
   # tile, each compared with GNOME's own Xwayland (R) on the same headless desktop

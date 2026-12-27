@@ -12956,6 +12956,145 @@ pub(super) mod tests {
         );
     }
 
+    /// Two overlapping windows of one client, which has the keyboard on the
+    /// first and may raise it (`a_client_raise_of_its_shown_window_...`), in
+    /// X and on the desktop with the first on top.
+    #[cfg(feature = "gnome")]
+    fn two_to_restack(bed: &mut Bed) -> [Window; 2] {
+        set_sync_scale(bed, 1);
+        bed.state.announce_wm().unwrap();
+        let b = bed.window((40, 40, 200, 150), false, &[]);
+        bed.settle();
+        let a = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        sync_features(bed, &["restack"]);
+        let client = bed.state.windows[&a].client;
+        set_user_time(bed, a, 5_000);
+        focus_keyboard(bed, a, 700);
+        bed.state.last_input = Some(crate::xvfb::activation::Input {
+            app: client,
+            c_ms: 10_000,
+            x_ms: 5_000,
+        });
+        desktop_restacks(bed, [b, a]);
+        [a, b]
+    }
+
+    /// The desktop has `order` now, bottom to top, and X follows.
+    #[cfg(feature = "gnome")]
+    fn desktop_restacks(bed: &mut Bed, order: [Window; 2]) {
+        bed.state.sync.as_mut().unwrap().order = order.to_vec();
+        bed.state.restack_x();
+        bed.settle();
+        assert_eq!(x_order(bed, order), order, "X follows");
+        bed.state.sync.as_mut().unwrap().sent.clear();
+    }
+
+    /// `of` as they lie on the X screen, bottom to top.
+    #[cfg(feature = "gnome")]
+    fn x_order(bed: &Bed, of: [Window; 2]) -> Vec<Window> {
+        let tree = bed.client.query_tree(bed.root).unwrap().reply().unwrap();
+        tree.children
+            .into_iter()
+            .filter(|w| of.contains(w))
+            .collect()
+    }
+
+    /// The client restacks its window: what the desktop is asked.
+    #[cfg(feature = "gnome")]
+    fn client_restacks(
+        bed: &mut Bed,
+        w: Window,
+        mode: StackMode,
+    ) -> Vec<crate::xvfb::winsync::Request> {
+        bed.client
+            .configure_window(w, &ConfigureWindowAux::new().stack_mode(mode))
+            .unwrap();
+        bed.settle();
+        std::mem::take(&mut bed.state.sync.as_mut().unwrap().sent)
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_raise_goes_to_the_desktop_after_the_pointer_came_into_its_window_on_top() {
+        use crate::xvfb::winsync::Request;
+
+        // the bridge raises the window under the pointer in X. One that is on
+        // top already is not restacked, X says nothing, and the bridge took
+        // the client's next raise for its own: it was lost, and so was every
+        // later one, since X had the window on top from then on
+        for drag in [false, true] {
+            let mut bed = bed!(true, []);
+            let [a, b] = two_to_restack(&mut bed);
+            if drag {
+                bed.state.dnd_raise(a);
+            } else {
+                bed.state.raise_for_pointer(a);
+            }
+            bed.settle();
+            desktop_restacks(&mut bed, [a, b]);
+            assert_eq!(
+                client_restacks(&mut bed, a, StackMode::ABOVE),
+                [Request::RaiseIf {
+                    xid: a,
+                    timestamp: 10_000
+                }],
+                "drag: {drag}"
+            );
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_clients_lower_goes_to_the_desktop_right_after_the_bridges_raise_that_changed_nothing() {
+        use crate::xvfb::winsync::Request;
+
+        // as above, for a lower that X works on with no request of the
+        // bridge's in between: its event has the number of the last one
+        for drag in [false, true] {
+            let mut bed = bed!(true, []);
+            let [a, _] = two_to_restack(&mut bed);
+            if drag {
+                bed.state.dnd_raise(a);
+            } else {
+                bed.state.raise_for_pointer(a);
+            }
+            bed.state.x.flush().unwrap();
+            // (X has read it; the bridge itself must ask nothing here)
+            std::thread::sleep(Duration::from_millis(50));
+            bed.client.sync().unwrap();
+            assert_eq!(
+                client_restacks(&mut bed, a, StackMode::BELOW),
+                [Request::Lower { xid: a }],
+                "drag: {drag}"
+            );
+        }
+    }
+
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_bridges_own_restacks_are_no_request_to_the_desktop() {
+        // the pointer over a window that the desktop has below another: it is
+        // on top in X only
+        for drag in [false, true] {
+            let mut bed = bed!(true, []);
+            let [a, b] = two_to_restack(&mut bed);
+            if drag {
+                bed.state.dnd_raise(b);
+            } else {
+                bed.state.raise_for_pointer(b);
+            }
+            bed.settle();
+            assert_eq!(x_order(&bed, [a, b]), [a, b], "drag: {drag}");
+            assert_eq!(bed.state.sync.as_ref().unwrap().sent, [], "drag: {drag}");
+            // and X going after the desktop is none either
+            bed.state.restack_x();
+            bed.settle();
+            assert_eq!(x_order(&bed, [a, b]), [b, a], "drag: {drag}");
+            assert_eq!(bed.state.sync.as_ref().unwrap().sent, [], "drag: {drag}");
+        }
+    }
+
     #[cfg(feature = "gnome")]
     #[test]
     fn a_client_raise_without_the_restack_feature_keeps_todays_request() {
