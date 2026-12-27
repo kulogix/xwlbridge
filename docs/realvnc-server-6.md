@@ -41,8 +41,11 @@ RealVNC is licensed.
   `Encryption=AlwaysOn` and one with `uidisplay=none`. Shorter rounds on the engines xwayland, xvfb and builtin (on
   builtin the check that no key stays pressed could not run). One thing failed, and it fails with 0.3.0 too: without
   `-showwindows`, a file dragged from an X app into GNOME's Files ([limitations.md](limitations.md)). Audio, printing
-  and RealVNC's own file transfer were not tried again. The release has three repairs on top of that commit, of the
-  clipboard, of the sharing and of drags out of GTK 4 apps; they were not in this run.
+  and RealVNC's own file transfer were not tried again. A second run of most of these steps, on commit 9dbaa82 with
+  three repairs more (of the clipboard, of the sharing and of drags out of GTK 4 apps), had the same result, and on
+  builtin no key stayed pressed at the desktop. What was repaired after that commit was in neither run: who gets the
+  keyboard after a launcher was used, other keyboard and pointer grabs, drags over Chrome, the window extension after
+  a screen lock, an app's raise of its window, and clicks on tray icons.
 - **Not tested**: RealVNC installed from its own .deb or .rpm (the tests used a copy of a licensed install), and with
   it RealVNC's system service on port 5900 and install.sh's automatic choice of port 5901.
 - **RealVNC Server 7.17 (unlicensed)**: starts and shows its UI on GNOME the same way, but it accepts no viewers

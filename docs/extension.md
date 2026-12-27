@@ -345,8 +345,9 @@ virtual monitors, in a scratch session (container or VM; it refuses to run insid
 Wayland client that tags its toplevels and calls the API from the same process: every method, the clamp, the
 initial position (the first painted frame is at the asked position: checked with a paint probe), the process
 and tag checks from other processes, unicast signals, stacking, window removal, disable/enable as on the
-lock screen, including a window minimized across it, and a monitor's scale going up and back, after which
-`MonitorsChanged` must come before the `Changed` of the window it moved (213 checks; only the scale-up row tells
+lock screen, including a window minimized across it, one that opened meanwhile and never takes the keyboard, and the
+place a maximised one is restored to, a window that goes under its "not responding" dialog, and a monitor's scale going
+up and back, after which `MonitorsChanged` must come before the `Changed` of the window it moved (215 checks; only the scale-up row tells
 the orders apart, since at the scale-down the window's `Changed` comes in a later main-loop turn anyway). A
 part of it (alone: `run_windows_ext.sh showdesktop`) turns the extension off and on around Super+D (real key input) on a
 workspace with no ordinary window: the bridge's windows must be hidden exactly while mutter hides a window of the
@@ -435,7 +436,9 @@ back, a refused activation and a client's
 `_NET_WM_STATE_DEMANDS_ATTENTION` request that GNOME flags once the window is covered (first in full view, then
 again), a keep-below window staying under a normal one while focused and its lower loop guard, and after the
 extension went away and came back a keep-above two clients removed meanwhile (told once, with no flap) and the
-user's next Always on Top change, also on a window that opened while it was away, and a drag from 3 px outside a
+user's next Always on Top change, also on a window that opened while it was away, what else windows asked for or needed
+meanwhile (all workspaces, an override-redirect window that came up, one that never takes the keyboard), a program's raise
+and lower of its window under the pointer, and a drag from 3 px outside a
 framed bridge window's visible frame starting a resize, as it does next to a native GTK 4 window (210 checks on
 Xvnc); `primary` starts the shell with two virtual monitors
 (`--virtual-monitor 1280x800 --virtual-monitor 1024x768`), flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 ->
