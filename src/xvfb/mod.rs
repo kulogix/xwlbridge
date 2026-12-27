@@ -340,9 +340,18 @@ enum PrimaryStep {
     Reported,
 }
 
+/// How long after the desktop's monitors changed X's primary is read back, in
+/// case Xvnc still writes the layout it was given then.
+const PRIMARY_SETTLE: Duration = Duration::from_secs(1);
+
 /// The retry state of [`Agent::follow_primary`].
 #[derive(Debug, Default)]
 struct PrimaryFollow {
+    /// When the desktop's monitors last changed (its primary is part of them,
+    /// and Xvnc is given its layout then), until X's primary has settled on
+    /// the desktop's. After that another primary in X is a client's own choice
+    /// (`xrandr --primary`), and stays until the desktop's next change.
+    since: Option<Instant>,
     /// The (desktop primary, X primary) pair the tries are for.
     target: Option<(usize, u32)>,
     tries: u8,
@@ -350,9 +359,27 @@ struct PrimaryFollow {
 }
 
 impl PrimaryFollow {
-    fn step(&mut self, model: Option<usize>, x_primary: u32, needed: bool) -> PrimaryStep {
+    /// The desktop's monitors changed, and Xvnc has its new layout.
+    fn changed(&mut self, now: Instant) {
+        *self = PrimaryFollow {
+            since: Some(now),
+            ..Default::default()
+        };
+    }
+
+    fn step(
+        &mut self,
+        model: Option<usize>,
+        x_primary: u32,
+        needed: bool,
+        now: Instant,
+    ) -> PrimaryStep {
+        let needed = needed && self.since.is_some();
         let Some(model) = model.filter(|_| needed && x_primary != 0) else {
-            *self = PrimaryFollow::default();
+            *self = PrimaryFollow {
+                since: self.since.filter(|&t| now - t < PRIMARY_SETTLE),
+                ..Default::default()
+            };
             return PrimaryStep::Idle;
         };
         let target = (model, x_primary);
@@ -3620,13 +3647,15 @@ impl Agent {
             }
             self.monitors = monitors;
             self.refresh_crtc_state();
+            self.primary_follow.changed(Instant::now());
         }
         // The desktop's primary follows the model's answer even when only the
         // primary changed: Xvnc keeps its own RandR state and writes the old
-        // primary back on its next update (V22). Read X's primary back and
-        // move it when it differs, without rebuilding the RandR 1.5 monitors;
-        // one retry covers Xvnc still writing the layout, then it is said once
-        // rather than retried in a loop.
+        // primary back on its next update (V22). For a moment after a change,
+        // read X's primary back and move it when it differs, without
+        // rebuilding the RandR 1.5 monitors; one retry covers Xvnc still
+        // writing the layout, then it is said once rather than retried in a
+        // loop. Later a client's own choice of another primary stays.
         if self.rfb_layout {
             match self.monitors.iter().position(|m| m.primary) {
                 Some(i) => {
@@ -3635,7 +3664,8 @@ impl Agent {
                         Some(target) => {
                             let needed = self.primary_pending
                                 || primary_moved(Some(i), Some(target), x_primary);
-                            match self.primary_follow.step(Some(i), x_primary, needed) {
+                            let now = Instant::now();
+                            match self.primary_follow.step(Some(i), x_primary, needed, now) {
                                 PrimaryStep::Try | PrimaryStep::Retry => {
                                     self.primary_pending = false;
                                     if let Err(e) = self.follow_primary(i, target) {
@@ -3661,7 +3691,7 @@ impl Agent {
                         }
                         // Xvnc's outputs are not there yet (its layout is
                         // being written): follow once they are.
-                        None => self.primary_pending = true,
+                        None => self.primary_pending = self.primary_follow.since.is_some(),
                     }
                 }
                 None => {
@@ -4422,7 +4452,8 @@ impl Agent {
     /// monitor's RFB screen, at the monitor's rectangle, not the primary now.
     /// The RandR 1.5 monitors are not rebuilt, so a client's `>`/`=`
     /// arrangements (and any other data) stay. Reading X's primary back says
-    /// whether Xvnc wrote over it; [`PrimaryFollow`] bounds the tries.
+    /// whether Xvnc wrote over it; [`PrimaryFollow`] bounds the tries, and
+    /// ends them once the change has settled.
     fn follow_primary(&mut self, i: usize, output: u32) -> Result<(), AnyError> {
         let x_primary = self.x_primary()?;
         if x_primary == output {
@@ -5454,18 +5485,48 @@ mod tests {
     #[test]
     fn a_primary_follow_retries_once_then_reports_once() {
         let mut f = PrimaryFollow::default();
-        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Try);
-        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Retry);
-        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::GiveUp);
-        assert_eq!(f.step(Some(1), 9, true), PrimaryStep::Reported);
+        let t = Instant::now();
+        f.changed(t);
+        assert_eq!(f.step(Some(1), 9, true, t), PrimaryStep::Try);
+        assert_eq!(f.step(Some(1), 9, true, t), PrimaryStep::Retry);
+        assert_eq!(f.step(Some(1), 9, true, t), PrimaryStep::GiveUp);
+        assert_eq!(f.step(Some(1), 9, true, t), PrimaryStep::Reported);
         // X follows the desktop: the tries end
-        assert_eq!(f.step(Some(1), 7, false), PrimaryStep::Idle);
+        assert_eq!(f.step(Some(1), 7, false, t), PrimaryStep::Idle);
         // a new primary change gets a first try and one retry of its own
-        assert_eq!(f.step(Some(0), 9, true), PrimaryStep::Try);
-        assert_eq!(f.step(Some(0), 9, true), PrimaryStep::Retry);
+        f.changed(t);
+        assert_eq!(f.step(Some(0), 9, true, t), PrimaryStep::Try);
+        assert_eq!(f.step(Some(0), 9, true, t), PrimaryStep::Retry);
         // no model or no X primary: never a guess
-        assert_eq!(f.step(None, 9, true), PrimaryStep::Idle);
-        assert_eq!(f.step(Some(0), 0, true), PrimaryStep::Idle);
+        assert_eq!(f.step(None, 9, true, t), PrimaryStep::Idle);
+        assert_eq!(f.step(Some(0), 0, true, t), PrimaryStep::Idle);
+    }
+
+    /// The primary that a client chose itself (`xrandr --primary`) stays, as in
+    /// 0.3.0, until the desktop's monitors change. The passes are half a second
+    /// apart ([`super::HOUSEKEEPING`]).
+    #[test]
+    fn a_clients_own_primary_stays_until_the_desktop_changes() {
+        let (mut f, t) = (PrimaryFollow::default(), Instant::now());
+        let ms = |ms: u64| t + Duration::from_millis(ms);
+        // the desktop's monitors changed; X has its primary (output 7), and
+        // Xvnc writes the old one (9) back a moment later: moved again
+        f.changed(t);
+        assert_eq!(f.step(Some(0), 7, false, t), PrimaryStep::Idle);
+        assert_eq!(f.step(Some(0), 9, true, ms(500)), PrimaryStep::Try);
+        assert_eq!(f.step(Some(0), 7, false, ms(1000)), PrimaryStep::Idle);
+        // from here on it is a client's choice, whichever output it takes
+        for (pass, output) in [(1500, 9), (2000, 9), (9000, 11), (9500, 9)] {
+            let step = f.step(Some(0), output, true, ms(pass));
+            assert_eq!(step, PrimaryStep::Idle, "after {pass} ms");
+        }
+        // the desktop's next change moves it
+        f.changed(ms(10_000));
+        assert_eq!(f.step(Some(1), 9, true, ms(10_000)), PrimaryStep::Try);
+        // a pass that comes late (the server was busy) still has its retry
+        assert_eq!(f.step(Some(1), 9, true, ms(14_000)), PrimaryStep::Retry);
+        assert_eq!(f.step(Some(1), 12, false, ms(14_500)), PrimaryStep::Idle);
+        assert_eq!(f.step(Some(1), 9, true, ms(15_000)), PrimaryStep::Idle);
     }
 
     /// A BellNotify from keyboard `device_id`.

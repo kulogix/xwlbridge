@@ -9,8 +9,12 @@
 # VNC server, which is said), and on every engine a root GetImage every 50 ms (coldconnect.py viewer-x11) as a screen
 # reader on the engine display does. Each must get a picture that is not black; how long that took is printed.
 # SKIP_VIEWER=1 leaves both out.
+# Then the bridge runs twice more, with -showwindows (where a connection starts nothing) and without (where it starts the
+# session), and a program that only connects does so every second (coldconnect.py loop): after one key press the session
+# must end all the same, and a monitor that GNOME has turned off must stay off. SKIP_LOOP=1 leaves this out.
 # OUT=dir keeps the logs and the result (result.json: sessions by sender and phase, the viewer's and the reader's
-# numbers). Exit status: 0 when the cold phase started no session and the viewer and the reader each got their picture.
+# numbers; loop-*.txt). Exit status: 0 when the cold phase started no session, the viewer and the reader each got their
+# picture, and nothing of the loops failed.
 # KEEP_APPS=1 keeps what each X app printed.
 # SPDX-License-Identifier: MIT
 set -u
@@ -114,10 +118,22 @@ if [ "${SKIP_VIEWER:-0}" != 1 ]; then
   READER=$(cat "$OUT/reader.json")
   echo "viewer end $(date +%s.%N)" >>"$OUT/apps.log"
 fi
-kill -TERM $P 2>/dev/null; for _ in $(seq 100); do kill -0 $P 2>/dev/null || break; sleep 0.1; done; kill -KILL $P 2>/dev/null
-sleep 1
+stop() { kill -TERM $P 2>/dev/null; for _ in $(seq 100); do kill -0 $P 2>/dev/null || break; sleep 0.1; done; kill -KILL $P 2>/dev/null; sleep 1; }
+stop
 
 python3 "$HERE/coldconnect.py" count --out="$OUT" --apps "$APPS" --viewer "$VIEWER" --reader "$READER" | tee "$OUT/summary.txt"
 rc=${PIPESTATUS[0]}
+if [ "${SKIP_LOOP:-0}" != 1 ]; then
+  for mode in windows plain; do
+    BLOG="$OUT/bridge-loop-$mode.log"; W=(); [ $mode = windows ] && W=(-showwindows)
+    "$BRIDGE" -verbose -engine "$ENGINE" -display "$D" -backend gnome "${W[@]}" -nowrap -warm 2 -linger 2 "${EXTRA[@]}" >"$BLOG" 2>&1 &
+    P=$!; PIDS="$PIDS $P"
+    for _ in $(seq 600); do timeout 5 xdpyinfo >/dev/null 2>&1 && break; kill -0 $P 2>/dev/null || break; sleep 0.1; done
+    sleep 3
+    python3 "$HERE/coldconnect.py" loop --display ":$D" --mode $mode 2>"$OUT/loop-$mode.err" | tee "$OUT/loop-$mode.txt"
+    [ "${PIPESTATUS[0]}" = 0 ] || { rc=1; tail -n 3 "$OUT/loop-$mode.err"; }
+    stop
+  done
+fi
 echo "run_coldconnect.sh: logs in $OUT"
 exit $rc

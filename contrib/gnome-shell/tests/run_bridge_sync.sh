@@ -32,7 +32,8 @@
 # flips the desktop primary Meta-0 -> Meta-1 -> Meta-0 -> Meta-1 through org.gnome.Mutter.DisplayConfig
 # (primary_flip.py), then checks within 3 s after each flip - and prints how long it took - that X's RandR primary
 # (GetOutputPrimary on Xvnc; the primary RandR 1.5 monitor where the engine has a single output, as Xvfb does) is
-# the output at the desktop's primary monitor's rectangle (primary_x.py). ENGINE picks the engine (xvnc, or xvfb;
+# the output at the desktop's primary monitor's rectangle (primary_x.py), and on Xvnc that a primary a client chose itself
+# (xrandr --primary) stays until the desktop's next change. ENGINE picks the engine (xvnc, or xvfb;
 # nofit always uses xvfb, or ENGINE_NOFIT); BRIDGE_ARGS are appended to the bridge's arguments (for example
 # -nodecorations for state, off or nofit).
 # Run it in a container or VM with gnome-shell, Xvnc or Xvfb, xlogo, xeyes, xdotool, python3-xlib and (state,
@@ -1307,6 +1308,15 @@ elif [ "$MODE" = primary ]; then
   flip 1
   flip 0
   flip 1
+  if [ "$XPRIMARY" = output ]; then
+    # a user's own choice stays (xrandr --primary), as it is no change of the desktop's; the next one moves it again
+    sleep 2
+    own=$(env -u WAYLAND_DISPLAY xrandr | awk '/ connected/ && !/ primary/ {print $1; exit}')
+    env -u WAYLAND_DISPLAY xrandr --output "$own" --primary; sleep 0.2; chosen=$(xprimary); sleep 4
+    check "a client makes $own X's primary: it stays for 4 s" "$chosen $(xprimary)" "$R0 $R0"
+    flip 0
+    flip 1
+  fi
 else
   check "extension=off: no sync" "$(grep -c 'window sync with the desktop is off' "$OUT/bridge.log")" 1
   check "extension=off: USPosition is not applied (0.1.2)" "$([ "$(dpos xlogo)" != "$(fr 50 100)" ] && echo yes)" yes

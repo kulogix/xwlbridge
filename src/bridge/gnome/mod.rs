@@ -77,22 +77,15 @@ const READ_GATE_MS: u64 = 1000;
 /// (`-coldconnect start`) is kept for it to read the screen; past that, only
 /// its reads and input keep it.
 const PREFETCH_MS: u64 = 2000;
-/// A session that a connection (`-coldconnect none`) did not start is kept
-/// for [`CONNECT_KEEP_MAX_MS`] once one connects while it is live or
-/// starting: a reader reads some tens of milliseconds after connecting (xwd,
-/// import), and a stock engine's clients are served by their reads alone, so
-/// a capture taken away between a client's connect and its first read gives
-/// it black. Past it, an app that only starts (and never reads) costs
-/// nothing: a session is never started for an app's connections (V16, UX-08).
-/// How often a kept session is renewed: a later connection within this of
-/// the mark starts the window again, so an app's launch (two or three
-/// connections: the app, xkbcomp, a helper) is kept from its first to its
-/// last.
-const CONNECT_RENEW_MS: u64 = 500;
-/// How long such a kept session lasts at most: past it only reads and input
-/// keep the capture, so an app that starts and never reads costs this long
-/// and no more.
-const CONNECT_KEEP_MAX_MS: u64 = 1500;
+/// `-coldconnect none`: how long a session that is live or starting outlasts
+/// its last other reason, for a client that has just connected. A reader reads
+/// some tens of milliseconds after connecting (xwd, import), and a capture
+/// taken away between the two gives it black. The time counts from the
+/// connection and also from the end of the other reason
+/// ([`kept_for_connection`]), so a program that connects again and again
+/// (xclip in a loop) adds it once, not each time; and a session is never
+/// started for a connection (V16, UX-08).
+const CONNECT_KEEP: Duration = Duration::from_millis(1500);
 /// Retry delay while the session can't be created (locked screen: mutter
 /// refuses until unlock).
 const RETRY_LOCKED: Duration = Duration::from_secs(1);
@@ -478,16 +471,17 @@ struct Active {
     /// A capture stream or the input connection died at this time; see
     /// [`BROKEN_GRACE`].
     broken: Option<(Instant, &'static str)>,
+    /// The session is there only for a client that connected, so a screen in
+    /// power save was left as it is (mutter goes on painting it, ten times a
+    /// second); the first read, watcher or input turns it on.
+    left_dark: bool,
 }
 
-/// [`Backend::cold_connect_keeps`]: capture is kept `now` for a connection marked at `at` (`CONNECT_KEEP_MAX_MS`
-/// after it) unless a real watcher (`last_watched`) was seen after it (that one keeps the capture by itself, and the
-/// connection's window has nothing left to add).
-fn cold_connect_keeps(at: Option<Instant>, last_watched: Option<Instant>, now: Instant) -> bool {
-    at.is_some_and(|at| {
-        now - at <= Duration::from_millis(CONNECT_KEEP_MAX_MS)
-            && last_watched.is_none_or(|w| w <= at)
-    })
+/// Whether a session that nothing else needs any more is kept `now` for a client that has just connected
+/// (`-coldconnect none`). `connected`: one did within [`CONNECT_KEEP`]; `needed_at`: when something else last needed
+/// the session.
+fn kept_for_connection(connected: bool, needed_at: Option<Instant>, now: Instant) -> bool {
+    connected && needed_at.is_some_and(|t| now - t <= CONNECT_KEEP)
 }
 
 struct Backend {
@@ -514,11 +508,11 @@ struct Backend {
     keymap_text: Option<String>,
     active: Option<Active>,
     last_watched: Option<Instant>,
-    /// When capture was kept for a connection that did not start it (see
-    /// [`CONNECT_KEEP_MAX_MS`]), while that lasts.
-    cold_connect_at: Option<Instant>,
-    /// Whether it is kept right now (for the log above).
-    cold_kept: bool,
+    /// When something other than a client's connecting last needed the
+    /// session (see [`CONNECT_KEEP`]).
+    needed_at: Option<Instant>,
+    /// Whether the session is there for a connection alone (said once).
+    connect_kept: bool,
     retry_at: Instant,
     locked_logged: bool,
     /// Sessions in a row whose capture never started.
@@ -876,8 +870,8 @@ impl Backend {
             keymap_text: None,
             active: None,
             last_watched: None,
-            cold_connect_at: None,
-            cold_kept: false,
+            needed_at: None,
+            connect_kept: false,
             retry_at: Instant::now(),
             locked_logged: false,
             failed_starts: 0,
@@ -1071,14 +1065,6 @@ impl Backend {
         }
     }
 
-    /// A client connected (`-coldconnect none`) while capture was live or
-    /// starting: watches for a while, so the capture is kept for the read
-    /// that may follow, unless a real watcher has been seen more recently
-    /// than the connection ([`CONNECT_KEEP_MAX_MS`]).
-    fn cold_connect_keeps(&self, now: Instant) -> bool {
-        cold_connect_keeps(self.cold_connect_at, self.last_watched, now)
-    }
-
     /// Whether an X client is using the desktop: holding a DAMAGE object (on a
     /// stock engine, also reading the root's pixels), polling pixels recently,
     /// or injecting input.
@@ -1088,32 +1074,26 @@ impl Backend {
             || self.server.input.demanded_within(READ_GATE_MS)
     }
 
+    /// Whether something other than a client's connecting needs the session:
+    /// a watcher, read or input within `-warm`, or a one-shot reader within
+    /// `-linger`. Only this turns a dark screen on.
+    fn needed(&self, now: Instant) -> bool {
+        let config = &self.server.config;
+        (match config.warm() {
+            // `<=`: with -warm 0, needed exactly while watched
+            crate::config::Warm::Secs(s) => self
+                .last_watched
+                .is_some_and(|t| now - t <= Duration::from_secs(s.into())),
+            crate::config::Warm::Always => true,
+        }) || self
+            .server
+            .framebuffer
+            .oneshot_within(config.linger().as_millis() as u64)
+    }
+
     fn tick_session(&mut self) {
         let now = Instant::now();
-        let fresh = &self.server.framebuffer.fresh;
-        // only a session that exists (live or starting) is kept for a
-        // connection: the mark never starts one (`wanted` follows
-        // `last_watched`), else every app launch would cost a session again
-        if fresh.take_connected(
-            crate::bridge::capture::now_ms(),
-            Duration::from_millis(CONNECT_RENEW_MS),
-        ) && self.active.is_some()
-        {
-            self.cold_connect_at = Some(now);
-        }
-        // a client connected (`-coldconnect none`) while capture was live or
-        // starting: kept for the read that may follow a moment later
-        let kept = self.cold_connect_keeps(now);
-        match (kept, self.cold_kept) {
-            (true, false) => crate::vlog!(
-                "gnome: a client connected while capture ran; keeping it {} ms for its screen read",
-                CONNECT_KEEP_MAX_MS
-            ),
-            (false, true) => crate::vlog!("gnome: no connection left to keep capture for"),
-            _ => {}
-        }
-        self.cold_kept = kept;
-        if self.watched() || kept {
+        if self.watched() {
             self.last_watched = Some(now);
         }
         if let Some(at) = self.bus_lost
@@ -1130,14 +1110,35 @@ impl Backend {
             crate::shutdown(crate::EXIT_DESKTOP_LOST);
         }
         let fb = &self.server.framebuffer;
-        let wanted = match self.server.config.warm() {
-            // `<=`: with -warm 0, wanted exactly while watched
-            crate::config::Warm::Secs(s) => self
-                .last_watched
-                .is_some_and(|t| now - t <= Duration::from_secs(s.into())),
-            crate::config::Warm::Always => true,
-        } || fb.oneshot_within(self.server.config.linger().as_millis() as u64)
-            || fb.prefetch_within(PREFETCH_MS);
+        let needed = self.needed(now);
+        if needed {
+            self.needed_at = Some(now);
+        }
+        // only a session that exists (live or starting) is kept for a
+        // connection: the mark never starts one, else every app launch would
+        // cost a session again
+        let kept = !needed
+            && self.active.is_some()
+            && kept_for_connection(
+                fb.fresh
+                    .connected_within(crate::bridge::capture::now_ms(), CONNECT_KEEP),
+                self.needed_at,
+                now,
+            );
+        if kept && !self.connect_kept {
+            crate::vlog!(
+                "gnome: a client connected while capture ran; keeping it {} ms at most for its screen read",
+                CONNECT_KEEP.as_millis()
+            );
+        }
+        self.connect_kept = kept;
+        let wanted = needed || kept || fb.prefetch_within(PREFETCH_MS);
+        if needed && self.active.as_ref().is_some_and(|a| a.left_dark) {
+            self.wake_outputs("a viewer started watching");
+            if let Some(a) = self.active.as_mut() {
+                a.left_dark = false;
+            }
+        }
         self.classify_close();
         if self.closed_pending.is_some() {
             return;
@@ -1479,8 +1480,12 @@ impl Backend {
                     session.streams.len(),
                     if session.streams.len() == 1 { "" } else { "s" }
                 );
-                self.wake_outputs("a viewer started watching");
+                let left_dark = !self.needed(Instant::now());
+                if !left_dark {
+                    self.wake_outputs("a viewer started watching");
+                }
                 self.active = Some(Active {
+                    left_dark,
                     session,
                     pending,
                     captures: Vec::new(),
@@ -1657,7 +1662,11 @@ impl Backend {
                 // went to sleep under a watching client (the idle policy does
                 // not count remote viewing as activity): wake it straight back
                 if (1..=3).contains(&mode) && self.active.is_some() {
-                    self.wake_outputs("it went into power save while a viewer is watching");
+                    if self.needed(Instant::now()) {
+                        self.wake_outputs("it went into power save while a viewer is watching");
+                    } else if let Some(a) = self.active.as_mut() {
+                        a.left_dark = true;
+                    }
                 }
             }
         }
@@ -4070,37 +4079,57 @@ mod record_tests {
 
 #[cfg(test)]
 mod cold_connect_tests {
-    use super::{CONNECT_KEEP_MAX_MS, cold_connect_keeps};
+    use super::{CONNECT_KEEP, kept_for_connection};
+    use crate::bridge::fresh::Freshness;
     use std::time::{Duration, Instant};
 
-    /// V16 (UX-08): a session that a connection did not start is kept for a moment (`CONNECT_KEEP_MAX_MS`) for the
-    /// read that may follow it, and no longer: that is what keeps an app launch from costing a session while a reader
-    /// that connects while capture runs (or starts) still gets the desktop; and once a real watcher (a DAMAGE object,
-    /// a read that keeps capture) has been seen, the real reason is what keeps it.
+    /// How long (ms) a session lasts that something needs until `needed_until`, with clients that connect at `connects`
+    /// (ms, `-coldconnect none`) and never read; the backend looks every 100 ms.
+    fn session_end(needed_until: u64, connects: &[u64]) -> u64 {
+        let (fresh, t0, mut needed_at) = (Freshness::default(), Instant::now(), None);
+        let mut connects = connects.iter().peekable();
+        for ms in (0..60_000).step_by(100) {
+            while let Some(&at) = connects.next_if(|&&at| at <= ms) {
+                fresh.set_connected(|| at);
+            }
+            let now = t0 + Duration::from_millis(ms);
+            if ms <= needed_until {
+                needed_at = Some(now);
+            } else if !kept_for_connection(fresh.connected_within(ms, CONNECT_KEEP), needed_at, now)
+            {
+                return ms;
+            }
+        }
+        60_000
+    }
+
+    /// V16 (UX-08): a client that connects just before the session ends gets a moment for its first read (xwd reads some
+    /// 30 ms after connecting), and an app that only starts costs no more than that.
     #[test]
     fn a_connection_keeps_capture_for_a_bounded_moment() {
-        let t = Instant::now();
-        let ms = |m: u64| t + Duration::from_millis(m);
-        let keep = Duration::from_millis(CONNECT_KEEP_MAX_MS);
-        // no connection: nothing kept
-        assert!(!cold_connect_keeps(None, None, t));
-        // from the connection until the window ends (boundary included)
-        assert!(cold_connect_keeps(Some(t), None, t));
-        assert!(cold_connect_keeps(Some(t), None, t + keep));
-        assert!(!cold_connect_keeps(
-            Some(t),
-            None,
-            t + keep + Duration::from_millis(1)
-        ));
-        // an app that starts and never reads costs the window once, not more
-        assert!(!cold_connect_keeps(
-            Some(ms(100)),
-            None,
-            ms(100 + CONNECT_KEEP_MAX_MS + 1)
-        ));
-        // a real watcher after the connection keeps it (whatever this window says); before it, the window is what is
-        // left (the watcher's own -warm has run out)
-        assert!(cold_connect_keeps(Some(ms(500)), Some(ms(400)), ms(600)));
-        assert!(!cold_connect_keeps(Some(ms(500)), Some(ms(600)), ms(800)));
+        let keep = CONNECT_KEEP.as_millis() as u64;
+        // no connection, or one that is long over: the session ends as it would
+        assert_eq!(session_end(10_000, &[]), 10_100);
+        assert_eq!(session_end(10_000, &[8_000]), 10_100);
+        // from the connection until its time is over (the boundary is in it)
+        assert_eq!(session_end(10_000, &[9_500]), 9_500 + keep + 100);
+        assert_eq!(session_end(10_000, &[10_000]), 10_000 + keep + 100);
+        // nothing ever needed the session: a connection does not
+        assert!(!kept_for_connection(true, None, Instant::now()));
+    }
+
+    /// A program that connects again and again (`xclip -o` in a loop) keeps the session no longer than one connection
+    /// can, however often it comes, and with several of them.
+    #[test]
+    fn a_loop_of_connections_does_not_hold_the_session() {
+        let keep = CONNECT_KEEP.as_millis() as u64;
+        for period in [100, 500, 1_000, 1_400, 2_000, 5_000] {
+            let connects: Vec<u64> = (0..60_000).step_by(period).collect();
+            let end = session_end(10_000, &connects);
+            assert!(
+                (10_100..=10_000 + keep + 100).contains(&end),
+                "every {period} ms: the session ended after {end} ms"
+            );
+        }
     }
 }

@@ -11,6 +11,10 @@
 #       the first with a pixel that is not black (first_paint_s; -1: none), and the number of updates.
 #   coldconnect.py viewer-x11 --display :N --seconds S   what a screen reader on the engine display does (a
 #       full-screen GetImage of the root every 50 ms, Xlib): prints JSON with the first non-black read and its time.
+#   coldconnect.py loop --display :N --mode windows|plain   what a program that only connects does to the desktop
+#       (xdpyinfo every second, as xclip in a script's loop), for a bridge started with -warm 2 -linger 2: with
+#       -showwindows (windows: a connection starts nothing) or without (plain: it starts the session, until the bridge
+#       knows the program as one that never reads). Prints a line for each check; exit 1 when one failed.
 #
 # A session is counted as the CreateSession method call each of mutter's session services gets on the bus it lives on:
 # org.gnome.Mutter.ScreenCast's session is also linked to a RemoteDesktop one, which is what gnome-shell shows its
@@ -337,6 +341,109 @@ def readers(bridge_log):
             'kept_connections': log.count('while capture ran; keeping it')}
 
 
+class Desktop:
+    """What the desktop shows of the bridge: a running capture session (GNOME's sharing indicator) and its monitors'
+    power save mode (0 on, 3 off)."""
+
+    def __init__(self):
+        from gi.repository import Gio, GLib
+        self.bus, self.glib = Gio.bus_get_sync(Gio.BusType.SESSION, None), GLib
+
+    def _call(self, name, path, iface, method, args):
+        return self.bus.call_sync(name, path, iface, method, args, None, 0, 5000, None)
+
+    def shared(self):
+        try:
+            xml = self._call('org.gnome.Mutter.ScreenCast', '/org/gnome/Mutter/ScreenCast/Session',
+                             'org.freedesktop.DBus.Introspectable', 'Introspect', None).unpack()[0]
+        except self.glib.Error:  # no such object while there is no session
+            return False
+        return '<node name=' in xml
+
+    def power(self, mode=None):
+        name, path = 'org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig'
+        props, v = 'org.freedesktop.DBus.Properties', self.glib.Variant
+        if mode is None:
+            return self._call(name, path, props, 'Get', v('(ss)', (name, 'PowerSaveMode'))).unpack()[0]
+        self._call(name, path, props, 'Set', v('(ssv)', (name, 'PowerSaveMode', v('i', mode))))
+
+
+def loop(args):
+    """See the head of this file. The bounds: -warm 2 counts from a second after the key; a connection adds 1.5 s once
+    (windows), or starts the session anew three times, each for 2 s (plain); the rest is for a busy host."""
+    import subprocess
+    from Xlib import X, display
+    from Xlib.ext import xtest
+    windows, desk, failed = args['mode'] == 'windows', Desktop(), []
+
+    def check(what, ok, got):
+        print(f'loop ({args["mode"]}): {"ok  " if ok else "FAIL"} {what}: {got}', flush=True)
+        if not ok:
+            failed.append(what)
+
+    def connect():
+        subprocess.run(['xdpyinfo', '-display', args['display']], stdout=subprocess.DEVNULL, timeout=20)
+
+    def poll(seconds):
+        """Connects every second for so long; when the session was last seen."""
+        t0, turn, last = time.monotonic(), 0, 0.0
+        while (now := time.monotonic() - t0) < seconds:
+            if now >= turn:
+                turn += 1
+                connect()
+            if desk.shared():
+                last = time.monotonic() - t0
+            time.sleep(0.05)
+        return last
+
+    def wait(what, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end and not what():
+            time.sleep(0.05)
+        return what()
+
+    # the monitor is off and nothing is shared: one client connects, and later one that reads after a second
+    wait(lambda: not desk.shared(), 15)
+    desk.power(3)
+    time.sleep(0.5)
+    connect()
+    time.sleep(2)
+    check('one connection leaves the monitor off', desk.power() == 3, f'power save mode {desk.power()}')
+    # (once that one's session is over: a connection does nothing to a session that runs)
+    wait(lambda: not desk.shared(), 15)
+    desk.power(3)
+    time.sleep(0.5)
+    d = display.Display(args['display'])
+    root = d.screen().root
+    time.sleep(1)
+    geo = root.get_geometry()
+
+    def read():
+        return lit(root.get_image(0, 0, geo.width, geo.height, X.ZPixmap, 0xffffffff).data)
+    first = read()
+    if not windows:  # (there the first read is what starts the session: black)
+        check('a client that reads 1 s after it connected gets the desktop', first, 'lit' if first else 'black')
+    check('a read turns the monitor on', wait(lambda: desk.power() == 0, 5), f'power save mode {desk.power()}')
+    d.close()
+    desk.power(0)
+    wait(lambda: not desk.shared(), 15)
+
+    d = display.Display(args['display'])
+    for kind in (X.KeyPress, X.KeyRelease):
+        xtest.fake_input(d, kind, 50)  # Shift
+    d.sync()
+    check('a key starts a session', wait(desk.shared, 15), 'shared' if desk.shared() else 'not shared')
+    d.close()
+    bound = 6.5 if windows else 14
+    last = poll(22)
+    check(f'connections every second do not keep it past {bound} s', last <= bound, f'last there after {last:.1f} s of 22')
+    desk.power(3)
+    poll(5)
+    check('nor turn the monitor on', desk.power() == 3, f'power save mode {desk.power()}')
+    desk.power(0)
+    return 1 if failed else 0
+
+
 def _recording_class():
     from Xlib import display
     base = display.Display
@@ -379,6 +486,8 @@ def main(argv):
         return viewer(args)
     if mode == 'viewer-x11':
         return viewer_x11(args)
+    if mode == 'loop':
+        return loop(args)
     print(__doc__)
     return 2
 

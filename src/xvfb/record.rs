@@ -670,29 +670,25 @@ pub fn run(
                 // look it up while it is surely still there: `xdotool click 1`
                 // is gone a few milliseconds after it connects
                 let who = classifier.who(r.xid_base);
-                let cold = || {
-                    reads.prefetch
-                        && !reads.ours_running.load(Ordering::Acquire)
-                        && reads.framebuffer.fresh.would_wait()
+                // while a client of our own (xkbcomp) runs, it may be that one
+                let class = if reads.ours_running.load(Ordering::Acquire) {
+                    Class::Agent
+                } else {
+                    who.class
                 };
-                // with -coldconnect none: nothing to start, but the backend
-                // may be starting a session no client here asked for; one that
-                // connects (and so may read a moment later, xwd: black) is
-                // served by keeping it, so it is known now
-                if who.class != Class::Agent && !reads.ours_running.load(Ordering::Acquire) {
-                    if !reads.prefetch {
+                let cold = || reads.framebuffer.fresh.would_wait();
+                match on_connect(class, reads.prefetch, cold, || {
+                    idle.idle(&who.program, std::time::Instant::now())
+                }) {
+                    OnConnect::Nothing => {}
+                    OnConnect::Keep => {
                         crate::vlog!(
                             "xvfb: client {:#x} ({}) connected; -coldconnect none starts nothing for it",
                             r.xid_base,
                             who.name
                         );
+                        reads.framebuffer.fresh.set_connected(super::now_ms);
                     }
-                    reads.framebuffer.fresh.set_connected(super::now_ms);
-                }
-                match on_connect(who.class, cold, || {
-                    idle.idle(&who.program, std::time::Instant::now())
-                }) {
-                    OnConnect::Nothing => {}
                     OnConnect::Helper => crate::vlog!(
                         "xvfb: engine helper {:#x} ({}) connected; not starting capture for it",
                         r.xid_base,
@@ -756,12 +752,18 @@ pub fn run(
     Ok(())
 }
 
-/// What a client's connecting (RECORD's CLIENT_STARTED) does to a stopped
-/// capture session.
+/// What a client's connecting (RECORD's CLIENT_STARTED) does to the capture
+/// session.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OnConnect {
-    /// Nothing: no connection starts it now, or this one is the bridge's own.
+    /// Nothing: the session runs already, or this connection is the bridge's
+    /// own.
     Nothing,
+    /// `-coldconnect none`: it starts nothing, but a session that runs or is
+    /// starting for something else is not taken away just before the client's
+    /// first read (see `Freshness::set_connected`). Never with `start`, where
+    /// a connection does nothing to a session that runs.
+    Keep,
     /// An engine helper: its input never reaches the desktop, and it is not
     /// reading yet, so there is nothing to start the session for.
     Helper,
@@ -771,15 +773,24 @@ enum OnConnect {
     Start,
 }
 
-/// What a client of `class` connecting does to the capture session. `cold`:
-/// whether a connection starts it now (`-coldconnect start`, the bridge's own
-/// session not running, the frame not fresh). The bridge's own connections
-/// (the agent's, the tray's, the reverse path's: [`Class::Agent`]) start
-/// nothing, as none reads the screen. `idle` asks [`IdlePrograms`], which
-/// counts the connection as one more idle run when it says so: it is asked
-/// only for a connection that would otherwise start the session.
-fn on_connect(class: Class, cold: impl FnOnce() -> bool, idle: impl FnOnce() -> bool) -> OnConnect {
-    if class == Class::Agent || !cold() {
+/// What a client of `class` connecting does to the capture session. `start`:
+/// `-coldconnect start`. `cold`: whether the session is not there yet (the
+/// frame not fresh). The bridge's own connections (the agent's, the tray's,
+/// the reverse path's, xkbcomp's: [`Class::Agent`]) do nothing, as none reads
+/// the screen. `idle` asks [`IdlePrograms`], which counts the connection as
+/// one more idle run when it says so: it is asked only for a connection that
+/// would otherwise start the session.
+fn on_connect(
+    class: Class,
+    start: bool,
+    cold: impl FnOnce() -> bool,
+    idle: impl FnOnce() -> bool,
+) -> OnConnect {
+    if class == Class::Agent {
+        OnConnect::Nothing
+    } else if !start {
+        OnConnect::Keep
+    } else if !cold() {
         OnConnect::Nothing
     } else if class == Class::Helper {
         OnConnect::Helper
@@ -1860,7 +1871,7 @@ mod tests {
     /// connections start (`-coldconnect start`), for a program that is not
     /// idle.
     fn on_cold_connect(class: Class) -> OnConnect {
-        on_connect(class, || true, || false)
+        on_connect(class, true, || true, || false)
     }
 
     /// CLIENT_STARTED while capture is stopped: the bridge's own connections
@@ -1882,28 +1893,62 @@ mod tests {
         };
         for class in [Class::Agent, Class::Helper, Class::Driver, Class::Other] {
             // no connection starts it now: nothing, and nothing counted
-            assert_eq!(on_connect(class, || false, idle(true)), OnConnect::Nothing);
+            assert_eq!(
+                on_connect(class, true, || false, idle(true)),
+                OnConnect::Nothing
+            );
             assert_eq!(asked.get(), 0, "{class:?}");
         }
         // the bridge's own: not even whether a connection would start it
         assert_eq!(
-            on_connect(Class::Agent, || panic!("asked"), idle(false)),
+            on_connect(Class::Agent, true, || panic!("asked"), idle(false)),
             OnConnect::Nothing
         );
         assert_eq!(
-            on_connect(Class::Agent, || true, idle(false)),
+            on_connect(Class::Agent, true, || true, idle(false)),
             OnConnect::Nothing
         );
         assert_eq!(
-            on_connect(Class::Helper, || true, idle(false)),
+            on_connect(Class::Helper, true, || true, idle(false)),
             OnConnect::Helper
         );
         assert_eq!(asked.get(), 0);
         for class in [Class::Driver, Class::Other] {
-            assert_eq!(on_connect(class, || true, idle(false)), OnConnect::Start);
-            assert_eq!(on_connect(class, || true, idle(true)), OnConnect::Idle);
+            assert_eq!(
+                on_connect(class, true, || true, idle(false)),
+                OnConnect::Start
+            );
+            assert_eq!(
+                on_connect(class, true, || true, idle(true)),
+                OnConnect::Idle
+            );
         }
         assert_eq!(asked.get(), 4);
+    }
+
+    /// With `-coldconnect start` (the default without -showwindows) a
+    /// connection leaves no mark, whether the session runs or not: `xclip` in
+    /// a loop kept the desktop shared for good. With `none` every client's
+    /// does, except the bridge's own, and starts nothing.
+    #[test]
+    fn only_with_coldconnect_none_does_a_connection_keep_the_session() {
+        for class in [Class::Agent, Class::Helper, Class::Driver, Class::Other] {
+            for cold in [false, true] {
+                for idle in [false, true] {
+                    assert_ne!(
+                        on_connect(class, true, || cold, || idle),
+                        OnConnect::Keep,
+                        "{class:?}, cold {cold}, idle {idle}"
+                    );
+                }
+            }
+            let none = on_connect(class, false, || panic!("asked"), || panic!("asked"));
+            if class == Class::Agent {
+                assert_eq!(none, OnConnect::Nothing);
+            } else {
+                assert_eq!(none, OnConnect::Keep, "{class:?}");
+            }
+        }
     }
 
     /// The bridge's own connections (the tray's, the reverse path's) are

@@ -437,7 +437,8 @@ Xvnc); `primary` starts the shell with two virtual monitors
 Meta-1 through `org.gnome.Mutter.DisplayConfig` (`primary_flip.py`: `GetCurrentState`, then `ApplyMonitorsConfig`
 method 1 with only the primary flag moved, checked against the extension's `GetMonitors`), and after each flip
 checks within 3 s - printing how long it took - that X's RandR primary (`GetOutputPrimary` on Xvnc; the primary
-RandR 1.5 monitor on Xvfb) is the output at the desktop primary monitor's rectangle (`primary_x.py`); `ENGINE=xvnc`
+RandR 1.5 monitor on Xvfb) is the output at the desktop primary monitor's rectangle (`primary_x.py`), then on Xvnc that
+a client's own `xrandr --primary` stays until the desktop's next change; `ENGINE=xvnc`
 (default) or `ENGINE=xvfb` picks the engine. `contrib/gnome-shell/tests/run_ct_input.sh` proves real input in the
 headless shell through RemoteDesktop's `ConnectToEIS` (libei driven through ctypes): a click at a known desktop
 position arrives at the native GTK 4 and Xwayland windows' local position, a title-bar drag moves each window,
