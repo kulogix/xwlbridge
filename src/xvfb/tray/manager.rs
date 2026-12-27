@@ -268,6 +268,8 @@ struct Manager {
     senders: HashMap<u32, Option<u32>>,
     /// The container the last click has moved, where it belongs, and when it goes back there ([`STAY`]).
     parking: Option<(u32, i16, i16, Instant)>,
+    /// Where the desktop's pointer is, in its logical pixels (`pointer::point`; a test may say).
+    desktop_pointer: fn() -> (i32, i32),
     events: Option<Sender<Event>>,
     /// What the desktop has been told of each icon's look, by container.
     told: HashMap<u32, Look>,
@@ -359,6 +361,7 @@ impl Manager {
             balloons: Balloons::new(),
             senders: HashMap::new(),
             parking: None,
+            desktop_pointer: crate::xvfb::tray::pointer::point,
             events: None,
             told: HashMap::new(),
             last_poll: Instant::now(),
@@ -1117,6 +1120,8 @@ impl Manager {
                 (oy + i32::from(target.1)).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16,
             )
         };
+        // where the container goes for a click at the root point `(x, y)`
+        let under = |(x, y): (i32, i32)| (x - i32::from(target.0), y - i32::from(target.1));
         let parked = clicks::Restore::Window(container, PARK.0, PARK.1);
         #[allow(clippy::type_complexity)]
         let (steps, at, restore): (Vec<Step>, (i32, i32), Option<clicks::Restore>) = match command {
@@ -1159,20 +1164,21 @@ impl Manager {
                     Some(clicks::Restore::Pointer(x, y, w)),
                 ),
             },
-            // no position in the call: the icon is in front of the pointer, where the desktop's pointer is
+            // no position in the call: the middle of the icon goes under the desktop's pointer, so the click
+            // leaves the X pointer where the desktop's is
             Command::Click { .. } | Command::Open { .. } => {
                 let button = match command {
                     Command::Click { button, .. } => button,
                     _ => 1,
                 };
-                let at = self.pointer();
+                let at = under(self.pointer());
                 let (px, py) = inside(at.0, at.1);
                 (clicks::click(px, py, button), at, Some(parked))
             }
             Command::Scroll {
                 steps, horizontal, ..
             } => {
-                let at = self.pointer();
+                let at = under(self.pointer());
                 let (px, py) = inside(at.0, at.1);
                 (clicks::scroll(px, py, steps, horizontal), at, Some(parked))
             }
@@ -1322,7 +1328,7 @@ impl Manager {
     fn pointer(&self) -> (i32, i32) {
         // the extension (and the fallback) answer in the desktop's logical
         // pixels; the XTest click is X pixels
-        let (x, y) = crate::xvfb::tray::pointer::point();
+        let (x, y) = (self.desktop_pointer)();
         let s = super::scale() as i32;
         (x.saturating_mul(s), y.saturating_mul(s))
     }
@@ -2323,6 +2329,83 @@ pub(super) mod tests {
         m.pending = vec![1, 2];
         assert_eq!(m.sleep(now), ms(30));
         assert_eq!(m.sleep(now + ms(200)), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_click_without_a_position_leaves_the_x_pointer_where_the_desktops_is() {
+        use x11rb::protocol::Event as XEvent;
+        // the menu's Open, Menu and Middle click, a notification's click and a wheel without a position: the
+        // icon's middle goes under the desktop's pointer. With its corner there, the X pointer stayed half an
+        // icon beside the desktop's, and the next click without a motion landed there
+        // (the scale is process-wide)
+        let _one = crate::xvfb::tray::TEST_BASE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(xvfb) = TestXvfb::start() else {
+            return;
+        };
+        let mut tray = connect(xvfb.display.trim_start_matches(':').parse().unwrap());
+        tray.desktop_pointer = || (200, 150);
+        tray.take_selection().unwrap();
+        let icon = TestIcon::dock(&xvfb);
+        let mask = EventMask::BUTTON_PRESS;
+        let aux = x11rb::protocol::xproto::ChangeWindowAttributesAux::new().event_mask(mask);
+        icon.conn
+            .change_window_attributes(icon.window, &aux)
+            .unwrap();
+        icon.conn.sync().unwrap();
+        let (_tx, commands) = channel();
+        let end = Instant::now() + PATIENCE;
+        while tray.icons.is_empty() && Instant::now() < end {
+            tray.pump(&commands).unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let container = tray.icons[&icon.window].container;
+        let (mx, my) = clicks::target(tray.icons[&icon.window].size);
+        assert!(mx > 0 && my > 0, "the click is inside the icon");
+        // (no client of this test is one of the desktop's: Open is a click)
+        let client = icon.client();
+        let click = |button| Command::Click {
+            container,
+            button,
+            x: None,
+            y: None,
+        };
+        let wheel = Command::Scroll {
+            container,
+            steps: 1,
+            horizontal: false,
+            x: None,
+            y: None,
+        };
+        for (command, button) in [
+            (click(1), 1),
+            (click(3), 3),
+            (wheel, 5),
+            (Command::Open { container, client }, 1),
+        ] {
+            let (x, y) = tray.pointer();
+            tray.command(command).unwrap();
+            tray.conn.sync().unwrap();
+            let pointer = tray.conn.query_pointer(tray.root).unwrap().reply().unwrap();
+            assert_eq!(
+                (i32::from(pointer.root_x), i32::from(pointer.root_y)),
+                (x, y),
+                "{command:?}: the X pointer is the desktop's"
+            );
+            icon.conn.sync().unwrap();
+            let mut presses = Vec::new();
+            while let Some(event) = icon.conn.poll_for_event().unwrap() {
+                if let XEvent::ButtonPress(e) = event {
+                    presses.push((e.detail, e.event_x, e.event_y));
+                }
+            }
+            assert_eq!(
+                presses,
+                [(button, mx, my)],
+                "{command:?}: in the icon's middle"
+            );
+        }
     }
 
     #[test]
