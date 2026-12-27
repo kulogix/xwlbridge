@@ -990,6 +990,7 @@ mod tests {
         use super::super::super::testbed::Bed;
         use super::super::{CORE_KEYBOARD, Device};
         use crate::bridge::input::{KEY_PRESS, KEY_RELEASE};
+        use crate::xvfb::wmfacts::{Fact, What};
 
         /// evdev keys (X keycode - 8) and their X keycodes.
         const A: u32 = 30;
@@ -1202,6 +1203,75 @@ mod tests {
             assert_eq!(codes(&got), vec![(true, KC_B), (false, KC_B)]);
             assert_eq!(got[0].2 & 0xff, 0, "{got:?}");
             assert!(keys(&t.a).is_empty());
+        }
+
+        /// rofi grabs the keyboard and asks for its keyboard's state within a few milliseconds, and the bridge gives
+        /// it the reverse master for that (`latekbd`): by the time the grab's fact is read its ClientPointer is the
+        /// reverse one, but the grab it made before that is the core keyboard's.
+        #[test]
+        fn a_grab_made_before_the_client_got_the_reverse_master_stays_the_core_keyboards() {
+            let Some(mut t) = Grabs::new() else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            t.attach();
+            let w = t.a.generate_id().unwrap();
+            let aux = CreateWindowAux::new().override_redirect(1);
+            let class = WindowClass::INPUT_OUTPUT;
+            t.a.create_window(0, w, t.bed.root, 300, 0, 200, 20, 0, class, 0, &aux)
+                .unwrap();
+            t.a.map_window(w).unwrap();
+            let client = w & !t.a.setup().resource_id_mask;
+            let grabbed = |t: &mut Grabs| {
+                let mode = GrabMode::ASYNC;
+                let r = t.a.grab_keyboard(false, w, x11rb::CURRENT_TIME, mode, mode);
+                assert_eq!(r.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
+            };
+            let fact = |t: &mut Grabs| {
+                t.bed.state.keyboard_grab_fact(&Fact {
+                    client,
+                    time: 1,
+                    what: What::GrabKeyboard {
+                        window: w,
+                        owner_events: false,
+                        pointer_mode: 1,
+                        keyboard_mode: 1,
+                        grab_time: 0,
+                        status: 0,
+                    },
+                });
+            };
+            let both = vec![(true, KC_A), (false, KC_A)];
+            // the grab, then the reverse master, then the grab's fact
+            grabbed(&mut t);
+            let pointer = t.bed.state.devs.pointer;
+            let set = t.bed.state.x.xinput_xi_set_client_pointer(w, pointer);
+            set.unwrap().check().unwrap();
+            fact(&mut t);
+            for round in 0..2 {
+                t.type_key(A);
+                assert_eq!(
+                    codes(&wait_keys(&t.a, 2)),
+                    both,
+                    "key {round} is the grab's"
+                );
+                assert!(keys(&t.bed.client).is_empty(), "the shown window gets none");
+            }
+            assert_eq!(t.bed.state.core_route.route(), Device::Core);
+            // the same client's next grab is of the reverse keyboard: its keys come from there
+            t.ungrab();
+            t.bed.state.keyboard_grab_fact(&Fact {
+                client,
+                time: 2,
+                what: What::UngrabKeyboard { grab_time: 0 },
+            });
+            grabbed(&mut t);
+            fact(&mut t);
+            t.type_key(A);
+            assert_eq!(codes(&wait_keys(&t.a, 2)), both);
+            assert_eq!(t.bed.state.core_route.route(), Device::Reverse);
+            assert!(keys(&t.bed.client).is_empty());
+            t.ungrab();
         }
 
         #[test]

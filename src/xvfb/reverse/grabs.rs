@@ -557,17 +557,19 @@ impl State {
     }
 
     /// The master keyboard `client`'s core GrabKeyboard on `window` took: the
-    /// one paired with its ClientPointer (`PickKeyboard`).
+    /// one paired with its ClientPointer (`PickKeyboard`). What can be asked
+    /// is the ClientPointer of now, not of the grab: see
+    /// [`State::only_the_core_keyboard_is_held`].
     fn core_grab_keyboard(&self, client: u32, window: Window) -> u16 {
-        if self.core_grab_reverse(client, window) {
+        if self.core_grab_reverse(client, window) && !self.only_the_core_keyboard_is_held() {
             self.devs.keyboard
         } else {
             super::coreroute::CORE_KEYBOARD
         }
     }
 
-    /// Whether `client`'s ClientPointer, which its core grab on `window` was
-    /// made with, is the reverse one. The X server says it for any resource of
+    /// Whether `client`, whose core grab on `window` it is, has the reverse
+    /// pointer as its ClientPointer. The X server says it for any resource of
     /// the client (XIGetClientPointer): the grab window if it is the client's,
     /// else a window of the client's this thread knows. A client with none of
     /// those created no top-level that is not override-redirect, so it has the
@@ -584,6 +586,16 @@ impl State {
             }
         }
         false
+    }
+
+    /// Whether the X server has the core keyboard grabbed and the reverse one
+    /// not. A client may be given the reverse master just after its grab and
+    /// before the grab's fact is read here (rofi asks for its keyboard's
+    /// state, `latekbd`, within milliseconds of its grab): its ClientPointer
+    /// is the reverse one then, but the grab stays on the core keyboard.
+    fn only_the_core_keyboard_is_held(&self) -> bool {
+        self.master_grabbed(super::coreroute::CORE_KEYBOARD) == Some(true)
+            && self.master_grabbed(self.devs.keyboard) == Some(false)
     }
 
     fn keyboard_grab_started(&mut self, client: u32, device: u16, window: Window, time: u32) {
