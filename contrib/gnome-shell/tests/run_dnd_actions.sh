@@ -16,6 +16,8 @@
 # The rows x4-... drag out of a GTK 4 X app's window, whose icon is right under the pointer: a selected word and a row
 # that is its own icon, into the same window, into another X app's and into a native one, three times each and each time
 # faster.  Every drag must arrive, with the icon at the pointer over the target and in every frame painted on the way.
+# x4-row-x-behind: the same with the bridge stopped from the start of the drag until the app's icon is up on the X server,
+# as a bridge that is some milliseconds behind on a busy machine.
 # x4-word-wl-escape: Escape over the native window: the drag is cancelled and its icon goes, nothing is dropped or stays
 # down.  (GTK 4 itself hears no Escape on GNOME's own Xwayland and drops: B is held against what is wanted.)
 #
@@ -119,7 +121,7 @@ done
 RXAUTH=$(ls "$XDG_RUNTIME_DIR"/.mutter-Xwaylandauth.* 2>/dev/null | head -1)
 for i in $(seq 100); do gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
   -m org.freedesktop.DBus.GetNameOwner org.xwlbridge.Windows >/dev/null 2>&1 && break; sleep 0.1; done
-"$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & PIDS="$PIDS $!"
+"$BRIDGE" -verbose -engine "$ENGINE" -display 20 -backend gnome -showwindows -nowrap >"$OUT/bridge.log" 2>&1 & BPID=$! PIDS="$PIDS $!"
 bridge_up 20; sleep 2
 # the suite's one input session; commands go to fd 7, marks come back in input.out
 mkfifo "$OUT/input.fifo"
@@ -393,9 +395,9 @@ run_case() { # name srole trole keys [prefer] [source args]
 # x4_side NAME SIDE PART TARGET [KEY]: three drags of PART (word, row) out of a GTK 4 X window into TARGET: self (the same
 # window), x (another X app's), wl (a native one); the facts: how many arrived, how many had the icon at the pointer
 # over the target, and how many painted frames on the way had no icon.  With KEY that key is pressed over the target,
-# and the facts say how many icons went before the button was let go
+# and the facts say how many icons went before the button was let go.  BEHIND=1: the bridge is held up at each start
 x4_side() {
-  local name=$1 side=$2 part=$3 target=$4 key=${5:-} went='' lost disp auth="" p1 p2="" dst=dnd-x4 to=entry n o arrived='' icons='' yes log
+  local name=$1 side=$2 part=$3 target=$4 key=${5:-} went='' lost disp auth="" p1 p2="" dst=dnd-x4 to=entry n o arrived='' icons='' yes log behind=''
   if [ "$side" = B ]; then disp=:20; else
     [ -n "$RX" ] || { echo "no-R"; return; }
     disp=$RX; auth=$RXAUTH
@@ -403,7 +405,9 @@ x4_side() {
   [ "$part" = row ] && to=label
   local dir="$OUT/$name.$side"; rm -rf "$dir"; mkdir -p "$dir"
   gone || { echo "stale-windows"; return; }
-  p1=$(DISPLAY=$disp XAUTHORITY=$auth GDK_BACKEND=x11 peer g4-window "$dir/source" --title dnd-x4); log="$dir/source"
+  [ "$side" = B ] && [ -n "${BEHIND:-}" ] && behind="--behind $BPID"
+  # shellcheck disable=SC2086
+  p1=$(DISPLAY=$disp XAUTHORITY=$auth GDK_BACKEND=x11 peer g4-window "$dir/source" --title dnd-x4 $behind); log="$dir/source"
   case $target in
     x) p2=$(DISPLAY=$disp XAUTHORITY=$auth GDK_BACKEND=x11 peer g4-window "$dir/target" --title dnd-to) ;;
     wl) p2=$(GDK_BACKEND=wayland peer g4-window "$dir/target" --title dnd-to) ;;
@@ -428,6 +432,10 @@ x4_side() {
       # (the first clicks on a window that has just come can go astray)
       o=$(count "$dir/source" selected)
       for i in 1 2 3; do input "$name.$side.$step.select$i" move "$sx" "$sy" sleep 50 click sleep 60 click; more "$dir/source" selected "$o" 20 && break; done
+    elif [ -n "${BEHIND:-}" ]; then
+      # (the same: until the window hears one; a click does nothing to the row)
+      o=$(count "$dir/source" pressed)
+      for i in 1 2 3; do input "$name.$side.$step.click$i" move "$sx" "$sy" sleep 50 click; more "$dir/source" pressed "$o" 20 && break; done
     fi
     n=$(count "$log" got) o=$(count "$log" over)
     # (no third click: later than GTK's double-click time)
@@ -447,6 +455,8 @@ x4_side() {
   sleep 0.2; lost=$(( $(missing) - lost ))
   kill $p1 $p2 2>/dev/null; wait $p1 $p2 2>/dev/null
   [ "$side" = B ] && tail -c +$((start + 1)) "$OUT/bridge.log" >"$dir/bridge.slice"
+  # (an app that ended in between leaves no bridge stopped; and it was held up, in each of the three)
+  [ -z "$behind" ] || { kill -CONT "$BPID"; n=$(count "$dir/source" behind); [ "$n" = 3 ] || arrived+="(held up $n times)"; }
   echo "begin=yes arrived=$arrived icon-at-the-pointer=$icons ${key:+gone-at-$key=$went }frames-without-it=$lost down=$(left_down "$disp" "$auth" "$side") ## places=$(tr ' ' , <"$dir/rects")"
 }
 # place TITLE X Y: moves a window there and sees it there (a move right after the map can be lost, and take a while)
@@ -481,6 +491,7 @@ x4_case x4-row-self row self
 x4_case x4-word-x word x
 x4_case x4-word-wl word wl
 x4_case x4-row-wl row wl
+BEHIND=1 x4_case x4-row-x-behind row x
 if [ -z "${ONLY:-}" ] || echo ",$ONLY," | grep -q ",x4-word-wl-escape,"; then
   r=$(x4_side x4-word-wl-escape R word wl Escape)
   row x4-word-wl-escape "begin=yes arrived=000 icon-at-the-pointer=111 gone-at-Escape=111 frames-without-it=0 down=none ## wanted; GNOME's own Xwayland: $r" \

@@ -4322,6 +4322,12 @@ struct State {
     /// Override-redirect windows the compositor dismissed: not shown again
     /// until they are mapped again.
     dismissed: Vec<Window>,
+    /// The mapped windows on the root, as far as the X server's events have
+    /// been worked: those whose MapNotify has, and those that were up when
+    /// the bridge began. The server's own answer is ahead of the events that
+    /// still wait. Each goes with its UnmapNotify, which comes before the
+    /// DestroyNotify or ReparentNotify of a mapped window too.
+    mapped: HashSet<Window>,
     /// The popups that `hide`s under way took (a window's popups go with
     /// it), whose X windows may still be up: shown again, on another parent,
     /// once the outermost one is done.
@@ -5078,6 +5084,7 @@ fn new_state(
         tray_tokens: tray_tokens::Store::global(),
         popups: Vec::new(),
         dismissed: Vec::new(),
+        mapped: HashSet::new(),
         rehome: surfaces::Rehome::default(),
         canvas: None,
         pointer_on: None,
@@ -5497,11 +5504,7 @@ fn run(
         let scale = state.scale();
         state.decor_scale(scale);
     }
-    // what is already up
-    let tree = state.x.query_tree(root)?.reply()?;
-    for w in tree.children {
-        state.consider(w, &qh);
-    }
+    state.already_up(&qh)?;
 
     let xfd = state.x.stream().as_raw_fd();
     let sync_fd = state.sync.as_ref().map(|s| s.client.fd());
@@ -6597,6 +6600,28 @@ impl State {
     /// WM_TAKE_FOCUS (ICCCM's "No Input" model), as on-screen keyboards ask.
     fn takes_no_input(&self, w: Window) -> bool {
         !self.hints(w).0 && !self.protocols(w).contains(&self.atoms.wm_take_focus)
+    }
+
+    /// The windows that are up as the bridge begins: no MapNotify comes for
+    /// them.
+    fn already_up(&mut self, qh: &QueueHandle<State>) -> Result<(), AnyError> {
+        let tree = self.x.query_tree(self.root)?.reply()?;
+        let mut asked = Vec::with_capacity(tree.children.len());
+        for w in &tree.children {
+            asked.push(self.x.get_window_attributes(*w)?);
+        }
+        for (w, attrs) in tree.children.iter().zip(asked) {
+            if attrs
+                .reply()
+                .is_ok_and(|a| a.map_state != MapState::UNMAPPED)
+            {
+                self.mapped.insert(*w);
+            }
+        }
+        for w in tree.children {
+            self.consider(w, qh);
+        }
+        Ok(())
     }
 
     /// Shows `w` if it is a mapped top-level InputOutput window.
@@ -9121,12 +9146,14 @@ impl State {
                 // the window manager's state first, before GTK's first
                 // layout, as mutter writes it at manage (`manage`)
                 self.manage_at_map(e.window, e.override_redirect);
+                self.mapped.insert(e.window);
                 self.dismissed.retain(|d| *d != e.window);
                 self.early_mapped(e.window);
                 self.consider(e.window, qh);
                 self.manage_at_map_done(e.window);
             }
             Event::UnmapNotify(e) if e.event == self.root => {
+                self.mapped.remove(&e.window);
                 // the client withdrew its window: the window manager's state
                 // goes with it, so the next map starts from what the client
                 // writes then, and WM_STATE says Withdrawn, as mutter does at
@@ -9227,8 +9254,14 @@ impl State {
                     && e.override_redirect
                     && !self.screen_mode()
                 {
-                    // a popup mapped off the screen and moved onto it
-                    self.consider(e.window, qh);
+                    // a popup mapped off the screen and moved onto it. (One
+                    // whose MapNotify still waits is shown there: `consider`
+                    // asks for the state of now, and found a drag's icon
+                    // mapped before the bridge had read that the drag began,
+                    // so that the pointer did not go through it.)
+                    if self.mapped.contains(&e.window) {
+                        self.consider(e.window, qh);
+                    }
                     return;
                 }
                 // A queued notification can predate a compositor popup slide.

@@ -26104,21 +26104,28 @@ pub(super) mod tests {
     /// Takes XdndSelection on `w` with button `serial` held on it (the
     /// pointer path's state), as the start of an X app's drag.
     fn arm_x_source(bed: &mut Bed, w: Window, serial: u32) {
-        let selection = bed.atom(b"XdndSelection");
-        bed.client
-            .set_selection_owner(x11rb::NONE, selection, x11rb::CURRENT_TIME)
-            .unwrap();
-        bed.client.flush().unwrap();
+        hold_on(bed, w, serial);
+        take_xdnd_selection(bed, w);
+        bed.settle();
+    }
+
+    /// Button `serial` is held on `w`, and nobody has XdndSelection.
+    fn hold_on(bed: &mut Bed, w: Window, serial: u32) {
+        take_xdnd_selection(bed, x11rb::NONE);
         bed.settle();
         bed.state.windows.get_mut(&w).unwrap().press_serial = serial;
         bed.state.press_serial = serial;
         bed.state.buttons_down.push(1);
         bed.state.held_on = Some(w);
+    }
+
+    /// The client makes `w` the owner of XdndSelection.
+    fn take_xdnd_selection(bed: &Bed, w: Window) {
+        let selection = bed.atom(b"XdndSelection");
         bed.client
             .set_selection_owner(w, selection, x11rb::CURRENT_TIME)
             .unwrap();
         bed.client.flush().unwrap();
-        bed.settle();
     }
 
     /// `XdndEnter` to `to` from the X source `source`, with up to three
@@ -27499,6 +27506,135 @@ pub(super) mod tests {
         let later = bed.window((100, 100, 45, 17), true, &[]);
         bed.settle();
         assert_eq!(committed_input(&bed, later), None);
+        assert!(bed.mutter.books().errors.is_empty());
+    }
+
+    /// The X events that wait are worked one by one: at which of them `w`
+    /// came to be shown.
+    fn shown_at(bed: &mut Bed, w: Window) -> Vec<&'static str> {
+        use x11rb::protocol::Event;
+
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        let (mut at, qh) = (Vec::new(), bed.qh.clone());
+        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+            let what = match &ev {
+                Event::ConfigureNotify(e) if e.window == w => "its move",
+                Event::MapNotify(e) if e.window == w => "its map",
+                _ => "another event",
+            };
+            let before = bed.state.windows.contains_key(&w);
+            bed.state.x_event(ev, seq, &qh);
+            if !before && bed.state.windows.contains_key(&w) {
+                at.push(what);
+            }
+        }
+        at
+    }
+
+    /// The bridge is some milliseconds behind: the app has made its icon,
+    /// moved it, taken `XdndSelection` and mapped the icon (GTK 4's order)
+    /// before the bridge reads the first of these. The icon is shown at its
+    /// map, where the bridge knows of the drag, so the pointer goes through
+    /// it, over its app's window and beside it. (Shown at the move, it was a
+    /// popup under the pointer, and the drag was lost at the window's edge.)
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn the_icon_of_an_x_drag_is_known_to_a_bridge_that_is_behind() {
+        for (to, parent) in [((120, 120), true), ((500, 400), false)] {
+            let mut bed = bed!(true, []);
+            set_sync_scale(&mut bed, 1);
+            sync_features(&mut bed, &["move-resize", "initial-position"]);
+            let w = aware_window(&bed, (20, 20, 300, 200), 5);
+            bed.settle();
+            bed.painted(w);
+            hold_on(&mut bed, w, 79);
+            let icon = unmapped_or_window(&bed, (0, 0, 45, 17));
+            let aux = ConfigureWindowAux::new().x(to.0).y(to.1);
+            bed.client.configure_window(icon, &aux).unwrap();
+            take_xdnd_selection(&bed, w);
+            bed.client.configure_window(icon, &aux.width(46)).unwrap();
+            bed.client.map_window(icon).unwrap();
+            assert_eq!(shown_at(&mut bed, icon), ["its map"], "{to:?}");
+            bed.settle();
+            assert_eq!(bed.parent_of(icon), parent.then_some(w), "{to:?}");
+            assert!(bed.state.drag_icon(icon), "{to:?}");
+            assert_eq!(committed_input(&bed, icon), Some(Vec::new()), "{to:?}");
+            assert!(bed.state.dnd.armed(), "nothing left the window");
+            assert!(bed.mutter.books().errors.is_empty());
+        }
+    }
+
+    /// Any popup is shown at its map and not at a move from before it, however
+    /// far behind the bridge is: the first time, mapped again, and when its id
+    /// is a new window's. Nothing is kept of it once it is gone.
+    #[test]
+    fn a_popup_moved_before_its_map_is_shown_at_its_map() {
+        let mut bed = bed!(true, []);
+        let parent = bed.window((20, 20, 200, 150), false, &[]);
+        bed.settle();
+        bed.painted(parent);
+        let w = unmapped_or_window(&bed, (0, 0, 60, 40));
+        let to = |bed: &Bed, x| {
+            let aux = ConfigureWindowAux::new().x(x).y(60);
+            bed.client.configure_window(w, &aux).unwrap();
+        };
+        to(&bed, 60);
+        bed.client.map_window(w).unwrap();
+        assert_eq!(shown_at(&mut bed, w), ["its map"]);
+        bed.settle();
+        assert_eq!(bed.parent_of(w), Some(parent));
+        bed.client.unmap_window(w).unwrap();
+        to(&bed, 70);
+        bed.client.map_window(w).unwrap();
+        assert_eq!(shown_at(&mut bed, w), ["its map"], "mapped again");
+        bed.settle();
+        bed.client.destroy_window(w).unwrap();
+        let aux = CreateWindowAux::new().override_redirect(1);
+        let (class, root) = (WindowClass::INPUT_OUTPUT, bed.root);
+        bed.client
+            .create_window(0, w, root, 0, 0, 60, 40, 0, class, 0, &aux)
+            .unwrap();
+        to(&bed, 80);
+        bed.client.map_window(w).unwrap();
+        assert_eq!(shown_at(&mut bed, w), ["its map"], "another window");
+        bed.settle();
+        assert_eq!(bed.parent_of(w), Some(parent));
+        assert!(bed.state.mapped.contains(&w));
+        bed.client.destroy_window(w).unwrap();
+        bed.settle();
+        assert!(!bed.state.mapped.contains(&w));
+        assert_eq!(bed.state.x_errors, Vec::<String>::new());
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+    }
+
+    /// Of a popup that was up off the screen when the bridge began, no
+    /// MapNotify comes: it is shown when it moves onto its app's window. One
+    /// that was not up is shown at its map.
+    #[test]
+    fn a_popup_up_before_the_bridge_is_shown_when_it_comes_onto_the_screen() {
+        let mut bed = bed!(true, []);
+        let parent = bed.window((20, 20, 200, 150), false, &[]);
+        let up = bed.window((700, 60, 60, 40), true, &[]);
+        let down = unmapped_or_window(&bed, (700, 60, 60, 40));
+        // (what came before the bridge)
+        bed.client.sync().unwrap();
+        bed.state.x.sync().unwrap();
+        while bed.state.x.poll_for_event().unwrap().is_some() {}
+        let qh = bed.qh.clone();
+        bed.state.already_up(&qh).unwrap();
+        bed.settle();
+        assert!(bed.state.windows.contains_key(&parent));
+        bed.painted(parent);
+        assert!(!bed.state.windows.contains_key(&up));
+        let aux = ConfigureWindowAux::new().x(60);
+        bed.client.configure_window(down, &aux).unwrap();
+        bed.client.map_window(down).unwrap();
+        assert_eq!(shown_at(&mut bed, down), ["its map"]);
+        bed.client.configure_window(up, &aux).unwrap();
+        assert_eq!(shown_at(&mut bed, up), ["its move"]);
+        bed.settle();
+        assert_eq!(bed.parent_of(up), Some(parent));
         assert!(bed.mutter.books().errors.is_empty());
     }
 

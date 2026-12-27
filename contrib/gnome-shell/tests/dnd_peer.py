@@ -5,7 +5,7 @@
   dnd_peer.py x-target  --out FILE
   dnd_peer.py wl-target --out FILE --prefer copy|move
   dnd_peer.py wl-source --out FILE
-  dnd_peer.py g4-window --out FILE --title TITLE
+  dnd_peer.py g4-window --out FILE --title TITLE [--behind PID]
 
 Each signal that decides a row is one JSON line in FILE (and on stdout), with
 `t`, the CLOCK_MONOTONIC time (`time.monotonic()`, the clock ct_input.py's
@@ -35,8 +35,11 @@ marks use):
   takes texts, and a text with the word `bravo`.  ready has `parts`: the middle
   of each (entry, row, label, word) from the window's corner, and the window's
   size.  selected: the word is; over: a drag moves over the entry or the label;
-  got: a text was dropped there.  SIGUSR1 empties the entry and
-  takes the selection away: reset.
+  got: a text was dropped there; pressed: the window heard a button.
+  SIGUSR1 empties the entry and takes the selection away: reset.  --behind:
+  process PID (the bridge) is stopped from the start of the row's drag until
+  its icon is up on the X server, as a bridge that is some milliseconds
+  behind: behind.
 
 Action and modifier names come from the toolkit's own Gdk.DragAction and
 Gdk.ModifierType flags (introspected: GTK3 has DEFAULT 1, COPY 2, MOVE 4,
@@ -374,13 +377,31 @@ def g4_window():
     grabbed = {'at': (0, 0)}
     source = Gtk.DragSource(actions=Gdk.DragAction.COPY)
 
+    behind = int(opt('--behind', 0))
+
     def prepare(source, x, y):
         grabbed['at'] = (int(x), int(y))
+        if behind:
+            os.kill(behind, signal.SIGSTOP)
         return Gdk.ContentProvider.new_for_value('bravo')
 
+    def go_on(*_):
+        # (the X server has the icon's map when it answers)
+        Gdk.Display.get_default().sync()
+        os.kill(behind, signal.SIGCONT)
+        log(peer=title, event='behind')
+
+    def begin(source, drag):
+        source.set_icon(Gtk.WidgetPaintable.new(row), *grabbed['at'])
+        if behind:
+            icon = Gtk.DragIcon.get_for_drag(drag)
+            if icon.get_mapped():
+                go_on()
+            else:
+                icon.connect_after('map', go_on)
+
     source.connect('prepare', prepare)
-    source.connect('drag-begin', lambda source, drag: source.set_icon(
-        Gtk.WidgetPaintable.new(row), *grabbed['at']))
+    source.connect('drag-begin', begin)
     row.add_controller(source)
     target = Gtk.DropTarget.new(GObject.TYPE_STRING, Gdk.DragAction.COPY)
     target.connect('drop', lambda t, value, x, y:
@@ -390,6 +411,9 @@ def g4_window():
         over = Gtk.DropControllerMotion()
         over.connect('motion', lambda c, x, y, part=part: log(peer=title, event='over', part=part))
         widget.add_controller(over)
+    press = Gtk.GestureClick(button=0, propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    press.connect('pressed', lambda *_: log(peer=title, event='pressed'))
+    win.add_controller(press)
 
     def changed(entry):
         if entry.get_text():

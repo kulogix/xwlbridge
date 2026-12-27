@@ -31,7 +31,10 @@
 //! input shape. What tells is when it comes: it is what the client that has
 //! `XdndSelection` puts up once its drag has begun. A menu that opens later,
 //! with the icon up, is none. (The icons with the type DND, GTK 3's and
-//! Chrome's, are not shown at all: `show_popup`.)
+//! Chrome's, are not shown at all: `show_popup`. Those come before the
+//! selection is taken; GTK 4's and Qt's after it.) So a window is shown at
+//! its MapNotify and not before, even if the X server has it mapped already
+//! (`State::mapped`): the selection's event may still wait in front of it.
 
 use std::os::fd::AsFd as _;
 
