@@ -91,9 +91,9 @@ use x11rb::protocol::xfixes::{self, ConnectionExt as _};
 use x11rb::protocol::xinput::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     AtomEnum, ButtonPressEvent, CONFIGURE_NOTIFY_EVENT, ClientMessageEvent, ConfigureNotifyEvent,
-    ConfigureWindowAux, ConnectionExt as _, EventMask, GetPropertyReply, MapState, PropMode,
-    QueryPointerReply, SELECTION_NOTIFY_EVENT, SelectionNotifyEvent, SelectionRequestEvent,
-    StackMode, Window, WindowClass,
+    ConfigureWindowAux, ConnectionExt as _, DestroyNotifyEvent, EventMask, GetPropertyReply,
+    MapState, PropMode, QueryPointerReply, ReparentNotifyEvent, SELECTION_NOTIFY_EVENT,
+    SelectionNotifyEvent, SelectionRequestEvent, StackMode, UnmapNotifyEvent, Window, WindowClass,
 };
 use x11rb::protocol::{Event, composite, damage, shape as xshape, shm, xtest};
 use x11rb::rust_connection::RustConnection;
@@ -155,6 +155,8 @@ mod frame;
 mod headerpress;
 // keyboard grabs by mutter's policy (the rules, _XWAYLAND_MAY_GRAB_KEYBOARD),
 mod grabs;
+// a client's grab that the X server ends by itself,
+mod grabend;
 // the desktop's keyboard and pointer on shown windows, the desktop's keymap and
 // keyboard state (layout group, locks) on the reverse keyboards (the keymap
 // also the agent's, under -reverseinput),
@@ -9068,6 +9070,13 @@ impl State {
         }
         self.heard.event(&ev);
         self.xsel_event(&ev);
+        // a window went out of sight, and in X a grab maybe with it
+        if let Event::UnmapNotify(UnmapNotifyEvent { window, .. })
+        | Event::DestroyNotify(DestroyNotifyEvent { window, .. })
+        | Event::ReparentNotify(ReparentNotifyEvent { window, .. }) = ev
+        {
+            self.grab_window_changed(window);
+        }
         match ev {
             // A press the bridge injected for the desktop's input: pair the
             // compositor time it came with to the X server's (activation
@@ -9162,13 +9171,10 @@ impl State {
                 self.hide(e.window, qh);
                 self.drag_icon_gone(e.window);
                 self.unshown_drop(e.window);
-                self.confine_window_gone(e.window);
                 if withdrawn {
                     withdraw(&self.x, e.window, &self.atoms);
                 }
             }
-            // a confine window we watch ourselves (not a child of the root)
-            Event::UnmapNotify(e) => self.confine_window_gone(e.window),
             Event::DestroyNotify(e) => {
                 self.drivers.remove(&e.window);
                 self.dismissed.retain(|d| *d != e.window);
@@ -9178,7 +9184,6 @@ impl State {
                 self.hide(e.window, qh);
                 self.drag_icon_gone(e.window);
                 self.unshown_drop(e.window);
-                self.confine_window_gone(e.window);
                 self.early_gone(e.window);
                 self.late_keyboard_window_gone(e.window, seq);
             }
@@ -9374,7 +9379,7 @@ impl State {
                 }
                 self.confine_configured(e.window);
             }
-            // a configure of a confine window we watch ourselves
+            // a configure of a grab's window we watch ourselves
             Event::ConfigureNotify(e) => self.confine_configured(e.window),
             Event::CirculateNotify(_) => {
                 if let Some(c) = self.canvas.as_mut() {

@@ -134,7 +134,7 @@ impl State {
 mod tests {
     use super::super::CursorImage;
     use super::super::away::tests::{set_cursor, x_cursor};
-    use super::super::confine::tests::grab_fact;
+    use super::super::confine::tests::held;
     use super::super::testbed::Bed;
     use crate::xvfb::record::with_confining_grab;
     use crate::xvfb::wmfacts::{Fact, What};
@@ -403,7 +403,7 @@ mod tests {
                 };
                 if grab {
                     let client = bed.state.client_of(w);
-                    bed.state.confine_grab_fact(&grab_fact(client, w, w, 0));
+                    held(&mut bed, client, w, w);
                 }
                 warp_with_cursor(&bed, w, Some(58));
                 let lines = moves(&mut bed, w, (210.0, 140.0));

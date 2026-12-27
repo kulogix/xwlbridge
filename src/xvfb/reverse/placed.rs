@@ -19,8 +19,7 @@
 //! While a button is down on the window the first word waits for the release: the click ends at the point of the
 //! window where it began, and no motion that comes with a button down looks like a drag.
 
-use x11rb::protocol::xinput::{ConnectionExt as _, GrabOwner};
-use x11rb::protocol::xproto::{GrabMode, GrabStatus, Window};
+use x11rb::protocol::xproto::Window;
 
 use super::{Held, State, selfdrag};
 use crate::xvfb::winsync::Rect;
@@ -66,23 +65,9 @@ impl State {
         self.seat_forget_motion();
     }
 
-    /// Whether an X client holds the reverse pointer grabbed. The X server says so to who asks for a grab on a window
-    /// that is not viewable (`GrabDevice`, dix/events.c), and nothing is grabbed either way.
+    /// Whether an X client holds the reverse pointer grabbed, asked of the X server.
     fn pointer_grabbed(&self) -> bool {
-        self.x
-            .xinput_xi_grab_device(
-                self.cover,
-                x11rb::CURRENT_TIME,
-                x11rb::NONE,
-                self.devs.pointer,
-                GrabMode::ASYNC,
-                GrabMode::ASYNC,
-                GrabOwner::NO_OWNER,
-                &[],
-            )
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .is_none_or(|r| r.status != GrabStatus::NOT_VIEWABLE)
+        self.master_grabbed(self.devs.pointer) != Some(false)
     }
 
     /// Whether the desktop's `Changed` for `xid` waits for the release of the button that is down on it, as the word

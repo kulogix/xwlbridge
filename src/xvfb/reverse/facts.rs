@@ -46,9 +46,12 @@ impl State {
                 self.keyboard_grabs_clear("RECORD stopped following the clients");
                 self.confine_grabs_clear("RECORD stopped following the clients");
             }
-            Notice::Lost(n) => crate::warning!(
-                "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
-            ),
+            Notice::Lost(n) => {
+                crate::warning!(
+                    "-showwindows: {n} record fact(s) lost: the window thread fell behind the X clients' requests"
+                );
+                self.grab_facts_lost();
+            }
             Notice::Fact(f) => {
                 crate::vlog!("-showwindows: record fact: {f}");
                 match f.what {

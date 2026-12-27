@@ -17,12 +17,18 @@ use super::super::wmfacts::{Fact, What};
 use super::{Role, State};
 
 /// An X client's active pointer grab that confines the pointer to a window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ConfineGrab {
     /// The grab window the request named.
     pub window: Window,
     /// The window the pointer is confined to (`confine_to`).
     pub confine_to: Window,
+    /// The master pointer it holds: the client's ClientPointer.
+    pub device: u16,
+    /// The X request time (RECORD's FromClientTime).
+    pub time: u32,
+    /// The windows it hangs on, those of both (`State::grab_windows`).
+    pub on: Vec<Window>,
 }
 
 /// The active confining pointer grabs, one per client (a later grab by the
@@ -41,11 +47,21 @@ impl Confines {
         self.grabs.remove(&client)
     }
 
-    /// Removes every grab whose confine window is `w`; how many went.
-    fn confine_gone(&mut self, w: Window) -> usize {
-        let before = self.grabs.len();
-        self.grabs.retain(|_, g| g.confine_to != w);
-        before - self.grabs.len()
+    /// The clients whose grab hangs on `w`.
+    fn at(&self, w: Window) -> impl Iterator<Item = u32> + '_ {
+        self.grabs
+            .iter()
+            .filter(move |(_, g)| g.on.contains(&w))
+            .map(|(c, _)| *c)
+    }
+
+    /// The clients other than `client` whose grab is on master `device`.
+    fn others_on(&self, client: u32, device: u16) -> Vec<u32> {
+        self.grabs
+            .iter()
+            .filter(|(c, g)| **c != client && g.device == device)
+            .map(|(c, _)| *c)
+            .collect()
     }
 
     fn clear(&mut self) -> Vec<ConfineGrab> {
@@ -108,20 +124,40 @@ impl State {
                 status,
                 ..
             } => {
-                if *status != 0 {
+                if *status != 0 || (*confine_to == 0 && self.confines.grabs.is_empty()) {
                     return;
                 }
+                let device = if self.core_grab_reverse(f.client, *window) {
+                    self.devs.pointer
+                } else {
+                    super::coreroute::CORE_POINTER
+                };
+                self.confines_taken(f.client, device);
                 if *confine_to != 0 {
+                    let mut on = self.grab_windows(*window);
+                    if confine_to != window {
+                        on.extend(self.grab_windows(*confine_to));
+                    }
                     let grab = ConfineGrab {
                         window: *window,
                         confine_to: *confine_to,
+                        device,
+                        time: f.time,
+                        on,
                     };
                     self.confines.set(f.client, grab);
-                    self.watch_confine(*confine_to);
+                    // (over already?)
+                    self.confine_asked(f.client);
                 } else {
                     self.confines.remove(f.client);
                 }
             }
+            // (a client's own core grab would have refused it)
+            What::XiGrabDevice {
+                deviceid,
+                status: 0,
+                ..
+            } => self.confines_taken(x11rb::NONE, *deviceid),
             What::UngrabPointer { .. } | What::ClientGone => {
                 self.confines.remove(f.client);
             }
@@ -139,54 +175,69 @@ impl State {
         self.destroy_confined();
     }
 
-    /// The confine window `w` became unviewable (unmapped or destroyed): X
-    /// ends its grab, so the confinement it drove goes.
-    pub(super) fn confine_window_gone(&mut self, w: Window) {
-        if self.confines.confine_gone(w) > 0 {
-            crate::vlog!(
-                "-showwindows: the confining grab's window {w:#x} went away: pointer confinement ended"
-            );
+    /// Asks the X server for the grabs that hang on `w` (None: for all of
+    /// them), and ends those that are over there (`grabend`); whether any was.
+    pub(super) fn confines_asked(&mut self, w: Option<Window>) -> bool {
+        let asked: Vec<u32> = match w {
+            Some(w) => self.confines.at(w).collect(),
+            None => self.confines.grabs.keys().copied().collect(),
+        };
+        let mut any = false;
+        for client in asked {
+            any |= self.confine_asked(client);
         }
-        if self.confined.as_ref().is_some_and(|c| c.window == w) {
-            self.destroy_confined();
-        }
-        self.update_confine();
+        any
     }
 
-    /// The shown window `w` is about to go: end a grab it confines or a
-    /// confinement on its surface before the surface is destroyed.
+    fn confine_asked(&mut self, client: u32) -> bool {
+        let over = self
+            .confines
+            .grabs
+            .get(&client)
+            .is_some_and(|g| self.grab_over(g.device, &[g.window, g.confine_to]));
+        if over {
+            self.confine_over(client);
+        }
+        over
+    }
+
+    /// `client` got master `device`, which one client at a time can have: the
+    /// others' grabs there are over.
+    fn confines_taken(&mut self, client: u32, device: u16) {
+        for c in self.confines.others_on(client, device) {
+            self.confine_over(c);
+        }
+    }
+
+    fn confine_over(&mut self, client: u32) {
+        let Some(g) = self.confines.remove(client) else {
+            return;
+        };
+        crate::xvfb::record::confining_grab_over(client, g.time);
+        crate::vlog!(
+            "-showwindows: the X server ended {client:#x}'s confining grab on {:#x}",
+            g.confine_to
+        );
+    }
+
+    /// The shown window `w` is about to go: end the grabs X ended with it,
+    /// and a confinement on its surface before the surface is destroyed.
     pub(super) fn confine_window_hiding(&mut self, w: Window) {
-        if self.confines.confine_gone(w) > 0 {
-            crate::vlog!(
-                "-showwindows: the confining grab's window {w:#x} went away: pointer confinement ended"
-            );
-        }
+        self.confines_asked(Some(w));
         if self.confined.as_ref().is_some_and(|c| c.window == w) {
             self.destroy_confined();
         }
     }
 
-    /// A configure of `w` (the confine window or the target): the region may
+    /// A configure of `w` (the target, or a window a grab hangs on): X ends a
+    /// grab whose confine window has no part left to see, and the region may
     /// have changed, so the confinement is worked out again.
     pub(super) fn confine_configured(&mut self, w: Window) {
         if self.confined.as_ref().is_some_and(|c| c.window == w)
-            || self.confines.values().any(|g| g.confine_to == w)
+            || self.confines.at(w).next().is_some()
         {
+            self.confines_asked(Some(w));
             self.update_confine();
-        }
-    }
-
-    /// Watches a confine window that is not shown itself for its unmap and
-    /// destroy (a shown window's own events already come through the root's
-    /// substructure selection).
-    fn watch_confine(&self, w: Window) {
-        use x11rb::protocol::xproto::EventMask;
-
-        if w == self.root || self.windows.contains_key(&w) {
-            return;
-        }
-        if let Err(e) = self.heard.keep(&self.x, w, EventMask::STRUCTURE_NOTIFY) {
-            crate::vlog!("-showwindows: can't watch confine window {w:#x}: {e}");
         }
     }
 
@@ -380,7 +431,12 @@ impl Dispatch<zwp_confined_pointer_v1::ZwpConfinedPointerV1, ()> for State {
 pub(super) mod tests {
     use wayland_client::Proxy as _;
     use x11rb::connection::Connection as _;
-    use x11rb::protocol::xproto::{ConnectionExt as _, CreateWindowAux, WindowClass};
+    use x11rb::protocol::xproto::{
+        ConfigureWindowAux, ConnectionExt as _, CreateWindowAux, EventMask, GrabMode, GrabStatus,
+        WindowClass,
+    };
+    use x11rb::rust_connection::RustConnection;
+    use x11rb::wrapper::ConnectionExt as _;
 
     use super::super::CursorImage;
     use super::super::testbed::Bed;
@@ -422,10 +478,23 @@ pub(super) mod tests {
         });
     }
 
+    /// The client's confining grab, made in X too, as the bridge asks the X
+    /// server for it.
     fn confine_to(bed: &mut Bed, client: u32, window: Window, confine_to: Window) {
-        bed.state
-            .confine_grab_fact(&grab_fact(client, window, confine_to, 0));
+        held(bed, client, window, confine_to);
         bed.settle();
+    }
+
+    pub(in crate::xvfb::reverse) fn held(bed: &mut Bed, client: u32, window: Window, to: Window) {
+        grab_in_x(&bed.client, window, to);
+        bed.state
+            .confine_grab_fact(&grab_fact(client, window, to, 0));
+    }
+
+    fn grab_in_x(c: &RustConnection, window: Window, to: Window) {
+        let (none, how) = (EventMask::NO_EVENT, GrabMode::ASYNC);
+        let r = c.grab_pointer(false, window, none, how, how, to, x11rb::NONE, 0u32);
+        assert_eq!(r.unwrap().reply().unwrap().status, GrabStatus::SUCCESS);
     }
 
     #[test]
@@ -675,5 +744,192 @@ pub(super) mod tests {
         bed.settle();
         assert!(bed.state.confined.is_none());
         assert!(bed.mutter.books().confined.is_empty());
+    }
+
+    fn child_of(bed: &Bed, parent: Window, (x, y, w, h): (i16, i16, u16, u16)) -> Window {
+        let c = &bed.client;
+        let id = c.generate_id().unwrap();
+        let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+        c.create_window(0, id, parent, x, y, w, h, 0, class, 0, &aux)
+            .unwrap();
+        c.map_window(id).unwrap();
+        id
+    }
+
+    /// The desktop's pointer, visible, on a shown window with two windows in
+    /// it: one in another, and one beside them.
+    fn pointer_on_nested(bed: &mut Bed) -> (Window, Window, Window, Window) {
+        let w = bed.window((20, 20, 300, 200), false, &[]);
+        let middle = child_of(bed, w, (10, 10, 200, 150));
+        let inner = child_of(bed, middle, (10, 10, 100, 80));
+        let beside = child_of(bed, w, (220, 10, 40, 40));
+        bed.settle();
+        bed.state.pointer_on = Some(w);
+        visible_cursor(bed, w);
+        (w, middle, inner, beside)
+    }
+
+    /// The X server ends a confining grab by itself: with any window that the
+    /// grab window or the confine window is in, with the grab window alone
+    /// while the confine window stays, and when no part of the confine window
+    /// is left to see. The desktop's pointer is free then, and stays so when
+    /// the window comes back.
+    #[test]
+    fn a_confining_grab_ends_as_x_ends_it() {
+        #[derive(Clone, Copy, Debug)]
+        enum How {
+            Parent,
+            Toplevel,
+            GrabWindow,
+            GrabWindowGone,
+            OutOfSight,
+        }
+        for how in [
+            How::Parent,
+            How::Toplevel,
+            How::GrabWindow,
+            How::GrabWindowGone,
+            How::OutOfSight,
+        ] {
+            let Some(mut bed) = Bed::new(true, []) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            let what = format!("{how:?}");
+            let (w, middle, inner, beside) = pointer_on_nested(&mut bed);
+            let client = bed.state.client_of(w);
+            confine_to(&mut bed, client, beside, inner);
+            assert_eq!(bed.mutter.books().confined.len(), 1, "{what}");
+            let again = |bed: &Bed, w| {
+                bed.client.unmap_window(w).unwrap();
+                bed.client.map_window(w).unwrap();
+            };
+            match how {
+                How::Parent => again(&bed, middle),
+                How::Toplevel => again(&bed, w),
+                How::GrabWindow => again(&bed, beside),
+                How::GrabWindowGone => drop(bed.client.destroy_window(beside).unwrap()),
+                How::OutOfSight => {
+                    let out = ConfigureWindowAux::new().x(500);
+                    bed.client.configure_window(inner, &out).unwrap();
+                    bed.settle();
+                    let back = ConfigureWindowAux::new().x(10);
+                    bed.client.configure_window(inner, &back).unwrap();
+                }
+            }
+            bed.settle();
+            bed.state.pointer_on = Some(w);
+            visible_cursor(&mut bed, w);
+            bed.state.update_confine();
+            bed.settle();
+            assert!(bed.state.confined.is_none(), "{what}");
+            assert!(bed.mutter.books().confined.is_empty(), "{what}");
+            assert!(bed.state.confines.grabs.is_empty(), "{what}");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new(), "{what}");
+        }
+    }
+
+    /// The confine window moves with a window it is in, and is still there:
+    /// the grab goes on, at the new place. And an unmap that is older than the
+    /// grab ends none.
+    #[test]
+    fn a_confining_grab_that_x_still_has_goes_on() {
+        let Some(mut bed) = Bed::new(true, []) else {
+            eprintln!("skipped: no Xvfb here");
+            return;
+        };
+        let (w, middle, inner, _) = pointer_on_nested(&mut bed);
+        let client = bed.state.client_of(w);
+        confine_to(&mut bed, client, inner, inner);
+        assert_eq!(
+            bed.state.confined.as_ref().map(|c| c.region),
+            Some((20, 20, 100, 80))
+        );
+        let aux = ConfigureWindowAux::new().x(30);
+        bed.client.configure_window(middle, &aux).unwrap();
+        bed.settle();
+        assert_eq!(
+            bed.state.confined.as_ref().map(|c| c.region),
+            Some((40, 20, 100, 80))
+        );
+        bed.client.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+        bed.client.unmap_window(inner).unwrap();
+        bed.client.map_window(inner).unwrap();
+        held(&mut bed, client, inner, inner);
+        bed.settle();
+        assert!(bed.state.confined.is_some(), "the newer grab");
+        // and one that X ended before the bridge read of it starts nothing
+        bed.client.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+        bed.state.confine_grab_fact(&Fact {
+            client,
+            time: 2,
+            what: What::UngrabPointer { grab_time: 2 },
+        });
+        let before = bed.mutter.books().confines.len();
+        grab_in_x(&bed.client, inner, inner);
+        bed.client.unmap_window(inner).unwrap();
+        bed.client.map_window(inner).unwrap();
+        bed.settle();
+        bed.state
+            .confine_grab_fact(&grab_fact(client, inner, inner, 0));
+        bed.settle();
+        assert!(bed.state.confined.is_none(), "over before its fact");
+        assert_eq!(bed.mutter.books().confines.len(), before);
+    }
+
+    /// One client at a time has a master pointer: another client's grab of it,
+    /// core or XI2, says that the first one's is over, and so does the RECORD
+    /// thread's list of the grabs that confine a hidden pointer.
+    #[test]
+    fn another_clients_grab_ends_the_first_ones_confinement() {
+        for xi in [false, true] {
+            let Some(mut bed) = Bed::new(true, []) else {
+                eprintln!("skipped: no Xvfb here");
+                return;
+            };
+            let (w, _, inner, _) = pointer_on_nested(&mut bed);
+            let client = bed.state.client_of(w);
+            let _shared = crate::xvfb::record::shared_grabs_test();
+            crate::xvfb::record::grab_seen_for_test(client, inner, 1);
+            confine_to(&mut bed, client, inner, inner);
+            assert!(bed.state.confined.is_some());
+            // (the first one's ungrab is on its way: RECORD tells it late)
+            bed.client.ungrab_pointer(x11rb::CURRENT_TIME).unwrap();
+            bed.client.sync().unwrap();
+            let other = bed.connect();
+            let o = other.generate_id().unwrap();
+            let (class, aux) = (WindowClass::INPUT_OUTPUT, CreateWindowAux::new());
+            other
+                .create_window(0, o, bed.root, 400, 20, 50, 50, 0, class, 0, &aux)
+                .unwrap();
+            other.map_window(o).unwrap();
+            other.sync().unwrap();
+            bed.settle();
+            let owner = bed.state.client_of(o);
+            let fact = if xi {
+                Fact {
+                    client: owner,
+                    time: 2,
+                    what: What::XiGrabDevice {
+                        deviceid: bed.state.devs.pointer,
+                        window: o,
+                        cursor: 0,
+                        grab_time: 2,
+                        grab_mode: 1,
+                        paired_device_mode: 1,
+                        owner_events: false,
+                        status: 0,
+                    },
+                }
+            } else {
+                grab_in_x(&other, o, x11rb::NONE);
+                grab_fact(owner, o, 0, 0)
+            };
+            bed.state.confine_grab_fact(&fact);
+            bed.settle();
+            assert!(bed.state.confined.is_none(), "XI2 {xi}");
+            assert!(bed.mutter.books().confined.is_empty(), "XI2 {xi}");
+            assert!(!crate::xvfb::record::grab_seen_of(client), "XI2 {xi}");
+        }
     }
 }

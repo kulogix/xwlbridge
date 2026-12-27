@@ -262,8 +262,10 @@ pub fn lock(holds: &Mutex<Holds>) -> std::sync::MutexGuard<'_, Holds> {
 }
 
 /// Which clients hold a core pointer grab that confines the pointer to a
-/// window (its confine-to window), from the clients' `GrabPointer` and
-/// `UngrabPointer` requests, one entry per client. Shared with the
+/// window (its confine-to window, and the request's time), from the clients'
+/// `GrabPointer` and `UngrabPointer` requests, one entry per client. A grab
+/// the X server ended by itself goes when the -showwindows thread finds that
+/// out ([`confining_grab_over`]). Shared with the
 /// -showwindows thread, which locks the desktop's pointer for relative motion
 /// while the cursor is hidden and one is held (SDL2's relative mouse mode): a
 /// grab without confine-to (GTK 4's XI2 grabs, a pop-up grab) does not count,
@@ -271,9 +273,13 @@ pub fn lock(holds: &Mutex<Holds>) -> std::sync::MutexGuard<'_, Holds> {
 /// One RECORD thread at a time runs, and one starts and ends with the map
 /// cleared (grabs seen before it started, or after it stopped, are none of
 /// its business).
-static CONFINES: LazyLock<Mutex<HashMap<u32, u32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static CONFINES: LazyLock<Mutex<HashMap<u32, Confine>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn confines() -> std::sync::MutexGuard<'static, HashMap<u32, u32>> {
+/// A confining grab's confine-to window and the X server's time of its request.
+type Confine = (u32, u32);
+
+fn confines() -> std::sync::MutexGuard<'static, HashMap<u32, Confine>> {
     CONFINES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -328,9 +334,9 @@ pub fn clear_grabs() {
 /// pointer to `confine` — or holds none, when `confine` is 0 (None): a grab
 /// without confine-to (a pop-up grab), or a grab that failed (RECORD sees
 /// the request, not its reply), replaces a held one either way.
-fn grab_seen(confines: &mut HashMap<u32, u32>, client: u32, confine: u32) {
+fn grab_seen(confines: &mut HashMap<u32, Confine>, client: u32, confine: u32, time: u32) {
     if confine != 0 {
-        confines.insert(client, confine);
+        confines.insert(client, (confine, time));
     } else {
         confines.remove(&client);
     }
@@ -338,8 +344,35 @@ fn grab_seen(confines: &mut HashMap<u32, u32>, client: u32, confine: u32) {
 
 /// The client's `UngrabPointer` request, or the client itself (a grab ends
 /// when its client does): it holds no confining grab.
-fn grab_gone(confines: &mut HashMap<u32, u32>, client: u32) {
+fn grab_gone(confines: &mut HashMap<u32, Confine>, client: u32) {
     confines.remove(&client);
+}
+
+/// The X server ended the confining grab `client` asked for at `time`: it
+/// holds none, unless it has asked for another since.
+pub fn confining_grab_over(client: u32, time: u32) {
+    let mut confines = confines();
+    if confines.get(&client).is_some_and(|c| c.1 == time) {
+        grab_gone(&mut confines, client);
+    }
+}
+
+/// Tests only: held while a test puts a grab into the process-wide state or
+/// looks at the whole of it.
+#[cfg(test)]
+pub fn shared_grabs_test() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: Mutex<()> = Mutex::new(());
+    ONE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub fn grab_seen_for_test(client: u32, confine: u32, time: u32) {
+    grab_seen(&mut confines(), client, confine, time);
+}
+
+#[cfg(test)]
+pub fn grab_seen_of(client: u32) -> bool {
+    confines().contains_key(&client)
 }
 
 /// Where root reads are reported: milliseconds on [`super::now_ms`]'s clock
@@ -641,7 +674,7 @@ pub fn run(
                         } else if op == UNGRAB_POINTER {
                             grab_gone(&mut confines(), r.xid_base);
                         } else if let Some(confine) = grab_confine(op, body, little) {
-                            grab_seen(&mut confines(), r.xid_base, confine);
+                            grab_seen(&mut confines(), r.xid_base, confine, time);
                         } else if r.xid_base != reads.agent_base
                             && reads_pixels(op, minor, shm)
                             && body.len() >= 4
@@ -1736,22 +1769,22 @@ mod tests {
     fn clients_confining_grabs_come_and_go_per_client() {
         let mut g = HashMap::new();
         // SDL2's grab: its confine-to window
-        grab_seen(&mut g, 1, 0x4000_0001);
-        assert_eq!(g.get(&1), Some(&0x4000_0001));
+        grab_seen(&mut g, 1, 0x4000_0001, 7);
+        assert_eq!(g.get(&1), Some(&(0x4000_0001, 7)));
         // another client's grab without confine-to adds nothing
-        grab_seen(&mut g, 2, 0);
+        grab_seen(&mut g, 2, 0, 7);
         assert!(!g.contains_key(&2));
         // a re-grab without confine-to, and an UngrabPointer, end a held one
-        grab_seen(&mut g, 1, 0);
+        grab_seen(&mut g, 1, 0, 7);
         assert!(!g.contains_key(&1));
-        grab_seen(&mut g, 1, 0x4000_0001);
+        grab_seen(&mut g, 1, 0x4000_0001, 7);
         grab_gone(&mut g, 1);
         assert!(!g.contains_key(&1));
         // a client dying ends its grab, not another client's
-        grab_seen(&mut g, 1, 0x4000_0001);
-        grab_seen(&mut g, 2, 0x4000_0002);
+        grab_seen(&mut g, 1, 0x4000_0001, 7);
+        grab_seen(&mut g, 2, 0x4000_0002, 7);
         grab_gone(&mut g, 2);
-        assert_eq!(g.get(&1), Some(&0x4000_0001));
+        assert_eq!(g.get(&1), Some(&(0x4000_0001, 7)));
         grab_gone(&mut g, 1);
         assert!(g.is_empty());
     }
@@ -1760,10 +1793,18 @@ mod tests {
     /// thread's start and end forget it.
     #[test]
     fn the_grab_state_is_shared_and_forgotten() {
+        let _shared = shared_grabs_test();
         read_shared_grabs();
         clear_grabs();
         assert!(!confining_grab());
-        grab_seen(&mut confines(), 3, 0x4000_0003);
+        grab_seen(&mut confines(), 3, 0x4000_0003, 7);
+        assert!(confining_grab());
+        // the X server ended a grab: not the one asked for since
+        confining_grab_over(3, 6);
+        assert!(confining_grab());
+        confining_grab_over(3, 7);
+        assert!(!confining_grab());
+        grab_seen(&mut confines(), 3, 0x4000_0003, 8);
         assert!(confining_grab());
         clear_grabs();
         assert!(!confining_grab());
