@@ -324,7 +324,12 @@ The others:
   the stock engines. The button is pressed in a window and in a child of one, by a client that takes its presses; while
   it is held off the windows the details differ on every engine (Ancestor for GNOME's Nonlinear, `docs/no-split.md`),
   which is asserted as such. The windows have a cursor of their own and the X root's is hidden: the bridge's log must
-  not show the root's when the pointer comes back. A second session holds a pointer on the seat for the whole run: without one Xwayland's pointer
+  not show the root's when the pointer comes back. `after_grab.py` uses a keyboard grab (a launcher's that ends at
+  Return, at Escape, three times in a row, one whose client is killed, a screen locker's, an `XGrabKey` hot key's),
+  then types on in an X window: a window with the last key's `_NET_WM_USER_TIME`, another program's
+  `_NET_ACTIVE_WINDOW` with its time and a window without a time must get the keyboard, a window and a request with an
+  older key's time must not, as before any grab and as on Xwayland. A second session holds a pointer on the seat for
+  the whole run: without one Xwayland's pointer
   comes and goes with each input session and keeps the X pointer in the window left. Both displays' outputs are
   printed. The known differences are asserted as such: on the bridge an X client's `XIGrabDevice` of device 2 and the
   unadopted clients' `GrabPointer` get `AlreadyGrabbed` (1) where Xwayland grants them (0); toolkit grabs from a

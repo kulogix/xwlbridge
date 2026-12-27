@@ -391,6 +391,12 @@ impl CoreRoute {
         self.route
     }
 
+    /// The route's X connection, for the tests to wait for what went on it.
+    #[cfg(all(test, feature = "gnome"))]
+    pub fn connection(&self) -> Option<&RustConnection> {
+        self.x.as_ref()
+    }
+
     /// The tests' agent focus window, instead of the published one.
     #[cfg(test)]
     pub fn set_agent_focus(&mut self, f: Box<dyn Fn() -> Option<Window> + Send>) {
@@ -808,20 +814,59 @@ impl State {
                     self.desktop_modifiers(m);
                 }
                 self.core_route.switch_to_core(self.repeat);
+                self.follow_core_presses(true);
             }
-            Device::Reverse => self.core_route.switch_to_reverse(),
+            Device::Reverse => {
+                self.core_route.switch_to_reverse();
+                self.follow_core_presses(false);
+            }
         }
     }
 
-    /// Types `kc` on keyboard `to` (the core keyboard's route falls back to the reverse keyboard if it is gone).
-    pub(super) fn type_key(&mut self, kc: u8, pressed: bool, to: Device) {
+    /// Types `kc` on keyboard `to` (the core keyboard's route falls back to the reverse keyboard if it is gone); the
+    /// keyboard it went to.
+    pub(super) fn type_key(&mut self, kc: u8, pressed: bool, to: Device) -> Device {
         if to == Device::Core && self.core_route.key(kc, pressed) {
-            return;
+            return Device::Core;
         }
         let ty = if pressed { KEY_PRESS } else { KEY_RELEASE };
         let _ = xtest::fake_input(&self.x, ty, kc, 0, self.root, 0, 0, 0);
         // the key leaves at once, not with the loop's flush after the repaints
         let _ = self.x.flush();
+        Device::Reverse
+    }
+
+    /// Selects the core keyboard's raw presses on this thread's own connection, only while it is the route: they
+    /// bring the X server's time of the desktop's keys that went to the grab, as the reverse keyboard's do
+    /// (`presses`), before anything a client asks because of them. Checked when on: the keys go on
+    /// another connection, so the selection must be in place before the first.
+    fn follow_core_presses(&self, on: bool) {
+        let mask = if on {
+            vec![xinput::XIEventMask::RAW_KEY_PRESS]
+        } else {
+            Vec::new()
+        };
+        let selected = self
+            .x
+            .xinput_xi_select_events(
+                self.root,
+                &[xinput::EventMask {
+                    deviceid: CORE_KEYBOARD,
+                    mask,
+                }],
+            )
+            .map_err(AnyError::from)
+            .and_then(|c| {
+                if on {
+                    c.check().map_err(AnyError::from)
+                } else {
+                    c.ignore_error();
+                    Ok(())
+                }
+            });
+        if let Err(e) = selected {
+            crate::vlog!("-showwindows: can't follow the core keyboard's presses: {e}");
+        }
     }
 }
 

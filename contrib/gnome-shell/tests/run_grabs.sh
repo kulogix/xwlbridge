@@ -21,7 +21,9 @@
 # window to the desktop, to a Wayland window and to another X window and back, with child windows, a button held, a
 # client's grab and a client's warp meanwhile: what the client is told of each step must be R's, on the stock engines
 # with detail Nonlinear for Ancestor (its header says why), and the bridge must not show the X root's cursor when the
-# pointer comes back to a window that has its own. Both displays' outputs are printed; the
+# pointer comes back to a window that has its own. after_grab.py uses a keyboard grab (a launcher's, a locker's, one
+# whose client is killed, a hot key's) and then opens windows and asks for the keyboard with the times of keys typed
+# after it: who has the keyboard then must be R's. Both displays' outputs are printed; the
 # statuses they have in common must be the same. The known differences are asserted as such: B holds the virtual
 # core pointer (device 2), so an X client's XIGrabDevice of device 2 and an unadopted client's GrabPointer get
 # AlreadyGrabbed (1) on B where R grants them (0); toolkit grabs from a client with a shown window go to its
@@ -245,7 +247,9 @@ crossing B "$OUT/crossing.B"; crossing R "$OUT/crossing.R"
 env -u XAUTHORITY DISPLAY=:20 LEAVE_BRIDGE_LOG="$OUT/bridge.log" \
   python3 "$HERE/leave_crossing.py" run "$OUT/leave.dir.B" rel >"$OUT/leave.B" 2>>"$OUT/ct.err"
 DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/leave_crossing.py" run "$OUT/leave.dir.R" rel >"$OUT/leave.R" 2>>"$OUT/ct.err"
-for f in grabs unadopted menu crossing; do
+env -u XAUTHORITY DISPLAY=:20 python3 "$HERE/after_grab.py" >"$OUT/after.B" 2>>"$OUT/ct.err"
+DISPLAY="$RX" XAUTHORITY="$RXAUTH" python3 "$HERE/after_grab.py" >"$OUT/after.R" 2>>"$OUT/ct.err"
+for f in grabs unadopted menu crossing after; do
   echo "==== $f on B ($ENGINE)"; cat "$OUT/$f.B"
   echo "==== $f on R (GNOME's Xwayland)"; cat "$OUT/$f.R"
 done
@@ -364,6 +368,17 @@ check "the client's core crossings on B are R's, in R's order (window, kind, det
   "$(ordered "$OUT/crossing.B")" "$(ordered "$OUT/crossing.R" | as_b)"
 check "R's pointer passes the root between two windows (every core crossing has detail Ancestor)" \
   "$(grep '^crossing ' "$OUT/crossing.R" | grep -vc 'detail=Ancestor')" 0
+# after a keyboard grab was used and is over: a window or a request with the time of the last key gets the keyboard, one
+# with an older key's time does not (the user typed on), as before any grab
+after() { grep "^row $2 " "$1" | awk '{print $3, $4}' | paste -sd ';'; }
+for g in none launcher escape three killed locker hotkey; do
+  check "after a grab ($g): a window for the last key, another program's request, a window without a time get the keyboard on R, older ones do not" \
+    "$(after "$OUT/after.R" $g)" "same New;other Other;untimed New;held H;refused H"
+  check "after a grab ($g): the same windows have the keyboard on B as on R" "$(after "$OUT/after.B" $g)" "$(after "$OUT/after.R" $g)"
+done
+check "the launchers' and the killed client's grabs got their keys on B as on R" \
+  "$(grep -E '^keys (launcher|escape|three|killed|locker) ' "$OUT/after.B" | paste -sd ';')" \
+  "$(grep -E '^keys (launcher|escape|three|killed|locker) ' "$OUT/after.R" | paste -sd ';')"
 python3 "$HERE/leave_crossing.py" compare "$OUT/leave.R" "$OUT/leave.B" "$ENGINE" | tee "$OUT/leave.txt"
 read -r p f <<<"$(sed -n 's/^leave_crossing.py: \([0-9]*\) passed, \([0-9]*\) failed$/\1 \2/p' "$OUT/leave.txt")"
 [ -n "${p:-}" ] || { p=0; f=1; echo "FAIL leave: the comparison did not finish (see $OUT/ct.err)"; }

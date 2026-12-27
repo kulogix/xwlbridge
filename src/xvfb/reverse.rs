@@ -173,6 +173,8 @@ mod placed;
 mod pointer;
 // the window manager's state written at a map, before the show (v_firstframe),
 mod manage;
+// the X server's time of each of the desktop's presses,
+mod presses;
 // the shown windows' X properties (PropertyNotify),
 mod propnotify;
 // GNOME's key repeat rate and delay on the reverse keyboards,
@@ -4610,9 +4612,9 @@ struct State {
     /// Demands-attention told through xdg_activation when the window
     /// extension is not there (it cannot be withdrawn once shown).
     xdg_attention: winsync::Attention,
-    /// Compositor times of injected key/button presses whose X server time
-    /// has not come back as a raw event yet.
-    pending_x: VecDeque<u32>,
+    /// The presses sent to X whose X server time has not come back as a raw
+    /// event yet (`presses`).
+    pending_x: VecDeque<presses::SentPress>,
     /// Compositor time minus X server time at the last raw press (wrapping).
     x_offset: Option<u32>,
     /// Draw frames (`-nodecorations` turns this off, restoring 0.2.0).
@@ -9070,11 +9072,15 @@ impl State {
             // A press the bridge injected for the desktop's input: pair the
             // compositor time it came with to the X server's (activation
             // compares the request's X timestamp with this clock).
-            Event::XinputRawKeyPress(e) if self.devs.owns(e.deviceid) => {
-                self.note_x_press(e.time);
+            // (the core keyboard's come only while the desktop's keys go to
+            // it: `coreroute`)
+            Event::XinputRawKeyPress(e)
+                if self.devs.owns(e.deviceid) || e.deviceid == coreroute::CORE_KEYBOARD =>
+            {
+                self.note_x_press(e.deviceid, e.detail, e.time);
             }
             Event::XinputRawButtonPress(e) if self.devs.owns(e.deviceid) => {
-                self.note_x_press(e.time);
+                self.note_x_press(e.deviceid, e.detail, e.time);
             }
             // a device came, went, was re-enabled or moved: the seat's
             // devices go (back) on the reverse master
@@ -12519,8 +12525,14 @@ impl State {
             // XTest button count to stop at (BTN_BACK and BTN_TASK are real
             // 11 and 12, for XI2 clients too)
             self.seat_button(button, pressed);
+            if pressed {
+                self.press_sent(self.devs.pointer, b);
+            }
         } else if by_xtest {
             let _ = xtest::fake_input(&self.x, ty, b, 0, self.root, 0, 0, 0);
+            if pressed {
+                self.press_sent(self.devs.pointer, b);
+            }
         } else {
             // X's implicit grab: the release of a synthetic button goes back
             // to the window that got its press, even when the pointer moved
@@ -12539,14 +12551,17 @@ impl State {
                     .or_else(|| button_event_target(&self.x, self.root, event_mask))
             };
             if let Some(t) = target {
+                let time = server_time_ms(self.event_clock);
                 if pressed {
                     self.synthetic_press.insert(b, t.window);
+                    // (it makes no raw event: this is its X time)
+                    self.press_time(self.input_time, time);
                 }
                 let ev = ButtonPressEvent {
                     response_type: ty,
                     detail: b,
                     sequence: 0,
-                    time: server_time_ms(self.event_clock),
+                    time,
                     root: self.root,
                     event: t.window,
                     child: t.child,
@@ -12621,7 +12636,16 @@ impl State {
                 .release(kc)
                 .unwrap_or(coreroute::Device::Reverse)
         };
-        self.type_key(kc, pressed, to);
+        let on = self.type_key(kc, pressed, to);
+        if pressed {
+            self.press_sent(
+                match on {
+                    coreroute::Device::Core => coreroute::CORE_KEYBOARD,
+                    coreroute::Device::Reverse => self.devs.keyboard,
+                },
+                kc,
+            );
+        }
         self.dnd_sync_modifiers();
     }
 
@@ -13147,8 +13171,8 @@ impl State {
 
     /// The user pressed a key or button on shown window `w`: remember the
     /// input with its application and compositor time (mutter's
-    /// `last_user_time`); the paired X server time follows from the raw
-    /// event of the injection (`note_x_press`).
+    /// `last_user_time`); the paired X server time follows once the press is
+    /// sent and its raw event is back (`presses`).
     fn input_on(&mut self, w: Option<Window>) {
         let Some(w) = w else {
             return;
@@ -13159,24 +13183,6 @@ impl State {
         let c_ms = self.input_time;
         let x_ms = c_ms.wrapping_sub(self.x_offset.unwrap_or(0));
         self.last_input = Some(activation::Input { app, c_ms, x_ms });
-        self.pending_x.push_back(c_ms);
-        if self.pending_x.len() > 8 {
-            self.pending_x.pop_front();
-        }
-    }
-
-    /// A raw press of the reverse master came back: it is the X server's
-    /// stamp of one of the presses queued by `input_on`.
-    fn note_x_press(&mut self, x_ms: u32) {
-        let Some(c_ms) = self.pending_x.pop_front() else {
-            return;
-        };
-        self.x_offset = Some(c_ms.wrapping_sub(x_ms));
-        if let Some(i) = self.last_input.as_mut()
-            && i.c_ms == c_ms
-        {
-            i.x_ms = x_ms;
-        }
     }
 
     /// The first button went down on, or the last came up from, shown
