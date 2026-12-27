@@ -1461,6 +1461,24 @@ def main():
     ok = pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_d for n, a_ in ext.signals))
     check('WindowGone(D) after the toplevel is destroyed', ok, ext.signals[-3:])
 
+    # -- P2: a window that goes while its "not responding" dialog is up (its app was killed): the dialog hides while
+    # the window's actor is still there. At 'unmanaged' GNOME's closeDialog.js threw, a JS ERROR in the shell's log,
+    # which run_windows_ext.sh counts as a failure
+    tag_n = 'xwlbridge:99:0x40000c'
+    fn = Toplevel(wl, tag_n, size=(260, 180))
+    pump(wl, 5, lambda: (s := state_of(ext, tag_n)) is not None and s['shown'])
+    dialogs = ("global.get_window_actors().flatMap(a => a.get_children())"
+               ".filter(c => c.get_first_child()?.has_style_class_name?.('close-dialog')).length")
+    ext.call('SetAlive', '(sb)', tag_n, False)
+    ok = pump(wl, 3, lambda: shell_eval(dialogs)[1] == '1')
+    check('SetAlive(false): the "not responding" dialog is up', ok, shell_eval(dialogs))
+    ext.signals.clear()
+    fn.destroy()
+    ok = pump(wl, 3, lambda: any(n == 'WindowGone' and a_[0] == tag_n for n, a_ in ext.signals)
+              and shell_eval(dialogs)[1] == '0')
+    check('  ...its window goes: so does the dialog (and the shell logs no error: see the end)', ok,
+          (shell_eval(dialogs), ext.signals[-3:]))
+
     # -- disable / enable the extension (as the lock screen does)
     shell_ext = Gio.DBusProxy.new_sync(ext.bus, Gio.DBusProxyFlags.NONE, None, 'org.gnome.Shell.Extensions',
                                        '/org/gnome/Shell/Extensions', 'org.gnome.Shell.Extensions', None)

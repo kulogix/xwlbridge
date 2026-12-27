@@ -675,6 +675,9 @@ export default class XwlbridgeWindows extends Extension {
         // E8/W4: the requested-sticky flag as it was when the window was
         // first tracked (an already-sticky window keeps its request).
         this._syncSticky(win, tracked);
+        // its "not responding" dialog takes its effect off the window's actor as it hides, and at 'unmanaged' that
+        // is gone (closeDialog.js then threw, though its timer and its unredirect hold were given back before)
+        tracked.ids.push(win.connect('unmanaging', () => this._dropDialog(win, tracked)));
         // showing or not moves it in the order Restacked reports
         for (const signal of ['workspace-changed', 'notify::minimized', 'notify::on-all-workspaces'])
             tracked.ids.push(win.connect(signal, () => this._queueRestack()));
@@ -2521,7 +2524,7 @@ export default class XwlbridgeWindows extends Extension {
         return null;
     }
 
-    // The dialog goes with its window (untrack, unmanaged, disable).
+    // The dialog goes with its window (unmanaging, untrack, disable).
     _dropDialog(win, tracked) {
         if (!tracked.dialog)
             return;
