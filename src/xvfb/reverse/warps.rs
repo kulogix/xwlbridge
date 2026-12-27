@@ -10,8 +10,6 @@
 //! changes (a live scale change, a monitor unplugged, a client's mode): that
 //! is no warp (`screenmove`).
 
-use x11rb::connection::Connection as _;
-
 use super::State;
 use crate::xvfb::wmfacts::{Fact, What};
 
@@ -119,7 +117,7 @@ impl State {
         // the X server's word on a change of its screen came before that
         // answer, and may not be worked yet
         let qh = self.qh.clone();
-        while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
+        while let Ok(Some((ev, seq))) = self.next_x_event() {
             self.x_event(ev, seq, &qh);
         }
         // (`last_pos` has changed: it was that, `screen_changed`)

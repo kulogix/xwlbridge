@@ -2441,13 +2441,23 @@ fn set_wm_state<'c, C: Connection>(
     )
 }
 
+/// Where a framed toplevel's X window goes when its client withdraws it
+/// ([`State::unframed`]), root coordinates.
+struct Unframed {
+    /// Where the bridge last had it.
+    known: (i32, i32),
+    to: (i32, i32),
+}
+
 /// What the window manager does when a client withdraws a window it shows,
 /// as mutter's unmanage does (x11/window-x11.c:605-621): cleans the state it
 /// keeps off the window (`_NET_WM_DESKTOP`, `_NET_WM_STATE`,
 /// `_NET_WM_FULLSCREEN_MONITORS`), so that the next map starts from what the
 /// client writes then, and sets `WM_STATE` to Withdrawn, which tells the
 /// client the withdraw is done (ICCCM 4.1.4). The window may be gone already
-/// (a destroy unmaps too): its BadWindow errors mean nothing.
+/// (a destroy unmaps too): its BadWindow errors mean nothing. Its id may be
+/// another window's by then, so this goes out under a server grab
+/// ([`State::withdrawn`]).
 fn withdraw<C: Connection>(x: &C, w: Window, a: &Atoms) {
     for p in [
         a.net_wm_desktop,
@@ -4373,6 +4383,8 @@ struct State {
     /// (`away`); the window it stands under then on the stock engines.
     away: Option<away::Away>,
     cover: Window,
+    /// X events read ahead of their turn ([`State::destroyed_meanwhile`]).
+    x_ahead: VecDeque<(Event, u64)>,
     /// The X cursor is to be read again after the dispatch: the pointer came
     /// back to a window in it.
     cursor_due: bool,
@@ -5108,6 +5120,7 @@ fn new_state(
         screens,
         away: None,
         cover,
+        x_ahead: VecDeque::new(),
         cursor_due: false,
         lock: None,
         cursor: None,
@@ -5533,7 +5546,7 @@ fn run(
         state.crossing.refresh(&state.x);
         // (with their full sequence numbers: the window sync tells our own
         // configures' notifications from the clients' by them)
-        while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
+        while let Some((ev, seq)) = state.next_x_event()? {
             state.x_event(ev, seq, &qh);
         }
         state.late_keyboards_turn(Instant::now());
@@ -5560,7 +5573,7 @@ fn run(
         state.after_dispatch(&qh);
         // anything the dispatch did may have queued X events (replies we
         // waited for read them in)
-        while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
+        while let Some((ev, seq)) = state.next_x_event()? {
             state.x_event(ev, seq, &qh);
         }
         state.crossing.flush(&state.x);
@@ -5576,7 +5589,7 @@ fn run(
         // around them, and in the queue such an event waits for the next
         // wakeup, up to the second the poll sleeps without the sync's own
         // traffic
-        while let Some((ev, seq)) = state.x.poll_for_event_with_sequence()? {
+        while let Some((ev, seq)) = state.next_x_event()? {
             state.x_event(ev, seq, &qh);
         }
         state.late_keyboards_turn(Instant::now());
@@ -8835,9 +8848,9 @@ impl State {
         self.show_again(again, qh);
     }
 
-    /// v_withdrawpos: the client withdrew framed toplevel `w` (its
-    /// UnmapNotify, before `hide`): its X window goes to the visible frame's
-    /// top-left, with the synthetic ConfigureNotify, as mutter's unframe puts
+    /// v_withdrawpos: where the X window of framed toplevel `w` goes when its
+    /// client withdraws it, and where the bridge last had it (asked before
+    /// `hide`): the visible frame's top-left, as mutter's unframe puts
     /// a withdrawn window (`meta_window_destroy_frame` reparents it to the
     /// root at the visible frame's position, meta-x11-frame.c:248-268, after
     /// `send_configure_notify` said so, window-x11.c:682-688 and 340-358).
@@ -8845,21 +8858,15 @@ impl State {
     /// NorthWest gravity) then opens where it was, not one header lower
     /// every time (`show` takes the position as the frame's). The frame's
     /// top-left is the content's minus the header in X pixels (the visible
-    /// frame has no side border). Only while the X window is where the
-    /// bridge last knew it: a client that moved its withdrawn window (before
-    /// its map, as GTK's gtk_window_move does) keeps its own position, as
-    /// mutter applies that ConfigureRequest after the unframe. The check and
-    /// the move are under a server grab, so no client move comes between.
-    fn withdraw_to_frame(&mut self, w: Window) {
-        let Some(s) = self.windows.get(&w) else {
-            return;
-        };
+    /// frame has no side border).
+    fn unframed(&self, w: Window) -> Option<Unframed> {
+        let s = self.windows.get(&w)?;
         if !matches!(s.role, Role::Toplevel(_)) {
-            return;
+            return None;
         }
         let hh = frame_x(s.frame, self.scale()).header;
         if hh <= 0 {
-            return; // not framed, or fullscreen (a maximised window keeps its header)
+            return None; // not framed, or fullscreen (a maximised window keeps its header)
         }
         // where the bridge last had the X window: its own last configure
         // (the sync's) or the last ConfigureNotify
@@ -8868,37 +8875,84 @@ impl State {
             .as_ref()
             .and_then(|sync| sync.geo.x_rect(w))
             .map_or((i32::from(s.at.0), i32::from(s.at.1)), |r| (r.x, r.y));
+        Some(Unframed {
+            known,
+            to: (known.0, known.1.saturating_sub(hh)),
+        })
+    }
+
+    /// The client withdrew toplevel `w` (its UnmapNotify, after `hide`): its X
+    /// window goes where mutter's unframe puts it, with the synthetic
+    /// ConfigureNotify ([`unframed`](Self::unframed)), and the window
+    /// manager's state goes off it ([`withdraw`]). The move only while the X
+    /// window is where the bridge last knew it: a client that moved its
+    /// withdrawn window (before its map, as GTK's gtk_window_move does) keeps
+    /// its own position, as mutter applies that ConfigureRequest after the
+    /// unframe.
+    ///
+    /// The window may be gone by now, and its id another window's, which the
+    /// client has given its own state before its map (a program ended and
+    /// another one started: the X server gives the next client the same ids).
+    /// So the X server is held for the look and the requests, and they are
+    /// sent only if no DestroyNotify of `w` has come by then. (mutter has no
+    /// such care: its XDeleteProperty takes the next window's state,
+    /// window-x11.c:595-621.)
+    fn withdrawn(&mut self, w: Window, unframed: Option<Unframed>) {
         let grabbed = self.x.grab_server().is_ok();
-        let at = self
-            .x
-            .get_geometry(w)
-            .ok()
-            .and_then(|c| c.reply().ok())
-            .filter(|g| (i32::from(g.x), i32::from(g.y)) == known);
-        if let Some(g) = at {
-            let (x, y) = (known.0, known.1.saturating_sub(hh));
-            if self
-                .x
-                .configure_window(w, &ConfigureWindowAux::new().x(x).y(y))
-                .is_ok()
-            {
-                let ev = synthetic_configure(
-                    w,
-                    x,
-                    y,
-                    u32::from(g.width),
-                    u32::from(g.height),
-                    g.border_width,
-                );
-                let _ = self.x.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev);
-                crate::vlog!(
-                    "-showwindows: {w:#x} withdrawn: its X window goes to its frame's top-left {x},{y}"
-                );
+        let at = self.x.get_geometry(w).ok().and_then(|c| c.reply().ok());
+        match at {
+            Some(g) if !self.destroyed_meanwhile(w) => {
+                if let Some(Unframed { known, to: (x, y) }) = unframed
+                    && (i32::from(g.x), i32::from(g.y)) == known
+                    && self
+                        .x
+                        .configure_window(w, &ConfigureWindowAux::new().x(x).y(y))
+                        .is_ok()
+                {
+                    let ev = synthetic_configure(
+                        w,
+                        x,
+                        y,
+                        u32::from(g.width),
+                        u32::from(g.height),
+                        g.border_width,
+                    );
+                    let _ = self.x.send_event(false, w, EventMask::STRUCTURE_NOTIFY, ev);
+                    crate::vlog!(
+                        "-showwindows: {w:#x} withdrawn: its X window goes to its frame's top-left {x},{y}"
+                    );
+                }
+                withdraw(&self.x, w, &self.atoms);
             }
+            _ => crate::vlog!(
+                "-showwindows: {w:#x} withdrawn and destroyed: no state to clean off it"
+            ),
         }
         if grabbed {
             let _ = self.x.ungrab_server();
             let _ = self.x.flush();
+        }
+    }
+
+    /// Whether window `w`, whose event is being worked, has been destroyed
+    /// since: its DestroyNotify is among the events the X server sent before
+    /// its last answer. They are read here and keep their turn
+    /// ([`next_x_event`](Self::next_x_event)).
+    fn destroyed_meanwhile(&mut self, w: Window) -> bool {
+        // (an error comes again at the loop's own read)
+        while let Ok(Some(e)) = self.x.poll_for_event_with_sequence() {
+            self.x_ahead.push_back(e);
+        }
+        self.x_ahead
+            .iter()
+            .any(|(e, _)| matches!(e, Event::DestroyNotify(d) if d.window == w))
+    }
+
+    /// The next X event, with its full sequence number.
+    fn next_x_event(&mut self) -> Result<Option<(Event, u64)>, x11rb::errors::ConnectionError> {
+        match self.x_ahead.pop_front() {
+            Some(e) => Ok(Some(e)),
+            None => self.x.poll_for_event_with_sequence(),
         }
     }
 
@@ -8943,7 +8997,10 @@ impl State {
         if let Some(alarm) = s.frame_sync.alarm() {
             self.sync_destroy_alarm(alarm);
         }
+        // (a window that was unmapped has it cleaned off with the rest,
+        // `withdrawn`: its id may be another window's by now)
         if matches!(s.role, Role::Toplevel(_))
+            && self.mapped.contains(&w)
             && self.wm_announced
             && self.sync.as_ref().is_some_and(|x| x.has("workspaces"))
         {
@@ -9164,15 +9221,13 @@ impl State {
                         .windows
                         .get(&e.window)
                         .is_some_and(|s| matches!(s.role, Role::Toplevel(_)));
-                if withdrawn {
-                    // before `hide`: it needs the frame the window had
-                    self.withdraw_to_frame(e.window);
-                }
+                // (before `hide`: it needs the frame the window had)
+                let unframed = self.unframed(e.window).filter(|_| withdrawn);
                 self.hide(e.window, qh);
                 self.drag_icon_gone(e.window);
                 self.unshown_drop(e.window);
                 if withdrawn {
-                    withdraw(&self.x, e.window, &self.atoms);
+                    self.withdrawn(e.window, unframed);
                 }
             }
             Event::DestroyNotify(e) => {
@@ -9657,7 +9712,7 @@ impl State {
             if let Err(e) = answer {
                 crate::vlog!("-showwindows: no X answer to the resize: {e}");
             }
-            while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
+            while let Ok(Some((ev, seq))) = self.next_x_event() {
                 self.x_event(ev, seq, qh);
             }
             for s in self.windows.values_mut() {
@@ -12426,7 +12481,7 @@ impl State {
         // them; what the fixer sends below marks again
         self.seat_x_done();
         let qh = self.qh.clone();
-        while let Ok(Some((ev, seq))) = self.x.poll_for_event_with_sequence() {
+        while let Ok(Some((ev, seq))) = self.next_x_event() {
             self.x_event(ev, seq, &qh);
         }
         self.crossing.flush(&self.x);

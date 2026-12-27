@@ -2268,7 +2268,7 @@ impl Bed {
         self.state.entry_writes_land_for_test();
         // (the core crossings' fixer as the loop runs it: off unless a test puts one on)
         self.state.crossing.refresh(&self.state.x);
-        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = self.state.next_x_event().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
         self.state.late_keyboards_turn(std::time::Instant::now());
@@ -2277,7 +2277,7 @@ impl Bed {
         self.state.axes_due();
         self.queue.dispatch_pending(&mut self.state).unwrap();
         self.state.after_dispatch(&self.qh);
-        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = self.state.next_x_event().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
         self.state.crossing.flush(&self.state.x);
@@ -2290,7 +2290,7 @@ impl Bed {
         self.state.early_entries_due();
         // (as the loop: what its reads pulled in is worked before the flush,
         // which is where the poll would wait)
-        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = self.state.next_x_event().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
         self.state.late_keyboards_turn(std::time::Instant::now());
@@ -2306,7 +2306,7 @@ impl Bed {
     /// The X events the bridge has read, worked as `turn` works them, and nothing else (no Wayland dispatch, no
     /// flush): what a map's own handling sends by itself.
     pub(super) fn x_events_only(&mut self) {
-        while let Some((ev, seq)) = self.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = self.state.next_x_event().unwrap() {
             self.state.x_event(ev, seq, &self.qh);
         }
     }
@@ -24684,7 +24684,7 @@ pub(super) mod tests {
             let _ = tx.send(resume);
         }));
         let sent = bed.state.crossing.sent();
-        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = bed.state.next_x_event().unwrap() {
             bed.state.x_event(ev, seq, &bed.qh);
         }
         bed.state.crossing.flush(&bed.state.x);
@@ -27398,7 +27398,7 @@ pub(super) mod tests {
         bed.client.sync().unwrap();
         bed.state.x.sync().unwrap();
         // one X pass only: no Wayland dispatch, no after_dispatch
-        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = bed.state.next_x_event().unwrap() {
             bed.state.x_event(ev, seq, &bed.qh);
         }
         bed.state.x.flush().unwrap();
@@ -27858,7 +27858,7 @@ pub(super) mod tests {
         bed.client.sync().unwrap();
         bed.state.x.sync().unwrap();
         let (mut at, qh) = (Vec::new(), bed.qh.clone());
-        while let Some((ev, seq)) = bed.state.x.poll_for_event_with_sequence().unwrap() {
+        while let Some((ev, seq)) = bed.state.next_x_event().unwrap() {
             let what = match &ev {
                 Event::ConfigureNotify(e) if e.window == w => "its move",
                 Event::MapNotify(e) if e.window == w => "its map",
@@ -33024,6 +33024,87 @@ pub(super) mod tests {
         bed.client.unmap_window(w).unwrap();
         bed.settle();
         assert_eq!(x_at(&bed, w), (50, 100), "not moved");
+    }
+
+    /// A program ends and another one starts: the X server gives the new client the ids of the old one, so its
+    /// window can have the old window's id before the bridge has worked the old one's unmap. What the bridge does at
+    /// a withdraw (the state cleaned off, WM_STATE, a framed window's move) is for the old window: the new one keeps
+    /// the state its client wrote before the map, and its place. (Here one client does it, which X allows: the order
+    /// in which the X server and the bridge see it is the same.) `quick`: the old window was mapped in that same
+    /// moment, too.
+    #[test]
+    fn a_withdraw_takes_nothing_from_the_next_window_with_the_same_id() {
+        for (framed, quick) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = format!("framed {framed}, quick {quick}");
+            let mut bed = if framed {
+                let Some(bed) = framed_bed(true) else {
+                    return;
+                };
+                bed
+            } else {
+                bed!(true, [])
+            };
+            if !bed.state.wm_announced {
+                bed.state.announce_wm().unwrap();
+            }
+            // (with this the bridge writes _NET_WM_DESKTOP)
+            #[cfg(feature = "gnome")]
+            {
+                set_sync_scale(&mut bed, 1);
+                let sync = bed.state.sync.as_mut().unwrap();
+                sync.features.push("workspaces".into());
+            }
+            let place = (50, 100, 220, 140);
+            let old = unmapped_window(&bed, place);
+            set_us_position(&bed, old, (50, 100), (220, 140));
+            bed.client.map_window(old).unwrap();
+            if !quick {
+                bed.settle();
+                assert!(bed.state.windows.contains_key(&old), "{what}: shown");
+            }
+            let at = if quick { (50, 100) } else { x_at(&bed, old) };
+            let above = bed.atom(b"_NET_WM_STATE_ABOVE");
+            let put = |name: &[u8], ty: AtomEnum, value: u32| {
+                let atom = bed.atom(name);
+                bed.client
+                    .change_property32(PropMode::REPLACE, old, atom, ty, &[value])
+                    .unwrap();
+                atom
+            };
+            bed.client.destroy_window(old).unwrap();
+            bed.client
+                .create_window(
+                    0,
+                    old,
+                    bed.root,
+                    at.0,
+                    at.1,
+                    220,
+                    140,
+                    0,
+                    WindowClass::INPUT_OUTPUT,
+                    0,
+                    &CreateWindowAux::new(),
+                )
+                .unwrap();
+            let state = put(b"_NET_WM_STATE", AtomEnum::ATOM, above);
+            let desktop = put(b"_NET_WM_DESKTOP", AtomEnum::CARDINAL, 1);
+            bed.settle();
+            assert!(!bed.state.windows.contains_key(&old), "{what}");
+            assert_eq!(ff_prop(&bed, old, state), Some(vec![above]), "{what}");
+            assert_eq!(ff_prop(&bed, old, desktop), Some(vec![1]), "{what}");
+            assert_eq!(x_at(&bed, old), at, "{what}: not moved");
+            let wm_state = bed.atom(b"WM_STATE");
+            assert_eq!(ff_prop(&bed, old, wm_state), None, "{what}: not managed");
+            // and the withdraw of a window that is still there cleans it
+            bed.client.map_window(old).unwrap();
+            bed.settle();
+            bed.client.unmap_window(old).unwrap();
+            bed.settle();
+            assert_eq!(ff_prop(&bed, old, state), None, "{what}: withdrawn");
+            assert_eq!(ff_prop(&bed, old, desktop), None, "{what}: withdrawn");
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new(), "{what}");
+        }
     }
 
     // --- v_tiledcsd: a client-side-decorated window's frame and edges (`csd`)
