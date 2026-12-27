@@ -65,8 +65,6 @@
 //! property only when its value changes, as it does for `_NET_WM_STATE`
 //! (`wmstate::Property`): such a write makes GTK read it back and do nothing.
 
-use std::time::Instant;
-
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     AtomEnum, ConfigureWindowAux, ConnectionExt as _, EventMask, PropMode, Window,
@@ -683,8 +681,9 @@ impl State {
             // (but for the place it had before a restore, which GTK 4 asks for
             // again with its size: that moves nothing)
             let moved = pos != at
-                && !(self.sync.as_ref())
-                    .is_some_and(|sync| synced && sync.geo.left_place(w, pos, Instant::now()));
+                && !(self.sync.as_ref()).is_some_and(|sync| {
+                    synced && sync.geo.left_place(w, pos, (self.commit_clock)())
+                });
             let to = if stays || moved {
                 pos
             } else {
@@ -764,12 +763,12 @@ impl State {
             let r = winsync::Rect::new(to.0, to.1, i32::from(size.0), i32::from(size.1));
             sync.geo.x_sent(w, r, seq);
             if why == Reframe::Shadow {
-                sync.geo.shadow_moved(w, at, Instant::now());
+                sync.geo.shadow_moved(w, at, (self.commit_clock)());
             }
             // but the size it has may be: the desktop hears of it, and keeps
             // the window on its screen
             if clients || why == Reframe::Size {
-                sync.geo.resized_by_client(w, Instant::now());
+                sync.geo.resized_by_client(w, (self.commit_clock)());
                 self.sync_kick(w);
             }
         }

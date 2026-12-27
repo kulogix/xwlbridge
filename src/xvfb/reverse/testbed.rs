@@ -2129,6 +2129,7 @@ impl Bed {
             [0; 16],
         )
         .expect("the reverse thread's state");
+        state.commit_clock = tests::fake_clock;
         // its own tokens: the tests run in parallel and none may hand a token
         // to another test's client slot
         state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(
@@ -2190,6 +2191,7 @@ impl Bed {
             [0; 16],
         )
         .expect("the reverse thread's state");
+        state.commit_clock = tests::fake_clock;
         state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(
             std::time::Instant::now,
         ));
@@ -2523,8 +2525,10 @@ pub(super) mod tests {
         static FAKE_MS: Cell<u64> = const { Cell::new(0) };
     }
 
-    /// A clock the commit holds read, advanced by [`advance`].
-    fn fake_clock() -> Instant {
+    /// The clock the commit holds (`commithold`), a pending pointer lock and
+    /// the first axes' wait read in every bed: it stands still until a test
+    /// moves it ([`advance`]), so a busy host ends none of them.
+    pub(super) fn fake_clock() -> Instant {
         static BASE: OnceLock<Instant> = OnceLock::new();
         *BASE.get_or_init(Instant::now) + Duration::from_millis(FAKE_MS.with(Cell::get))
     }
@@ -2533,8 +2537,8 @@ pub(super) mod tests {
         FAKE_MS.with(|c| c.set(c.get() + ms));
     }
 
+    /// The same for the pings and the tray's tokens.
     fn use_fake_clock(bed: &mut Bed) {
-        bed.state.commit_clock = fake_clock;
         bed.state.ping_clock = fake_clock;
         bed.state.tray_tokens = Arc::new(crate::xvfb::tray::tokens::Store::new(fake_clock));
     }

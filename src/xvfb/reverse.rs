@@ -4305,7 +4305,8 @@ struct State {
     /// X errors the event loop read, checked by the testbed.
     #[cfg(test)]
     x_errors: Vec<String>,
-    /// The clock the commit holds read: real time, or a fake in tests.
+    /// The clock the commit holds and the windows' geometry (`winsync`) read:
+    /// real time, or a fake in tests.
     commit_clock: fn() -> Instant,
     /// When the last pass over the dirty windows started (`after_dispatch`,
     /// by `commit_clock`): what was due by then had its try
@@ -10354,7 +10355,8 @@ impl State {
             let expected = self.sync.as_ref().and_then(|s| s.geo.x_rect(w));
             if let (Some(expected), Some(sync)) = (expected, self.sync.as_mut()) {
                 let restored = !maximized && !fullscreen;
-                sync.geo.settle(w, expected, restored, Instant::now());
+                sync.geo
+                    .settle(w, expected, restored, (self.commit_clock)());
             }
         }
         // the window manager's state follows the compositor's; each request
@@ -13297,7 +13299,9 @@ impl State {
                 }
                 None => false,
             };
-        let back = sync.geo.x_configured(e.window, rect, seq, Instant::now());
+        let back = sync
+            .geo
+            .x_configured(e.window, rect, seq, (self.commit_clock)());
         let pending = sync.geo.pending(e.window);
         if let Some(r) = back {
             self.apply_x(e.window, r);
@@ -15401,7 +15405,9 @@ impl State {
             x.y
         );
         let rect = winsync::desktop_position(Rect::new(cx, cy, cw, ch), x, sync.geo.space());
-        let back = sync.geo.changed(xid, rect, flags, wire, Instant::now());
+        let back = sync
+            .geo
+            .changed(xid, rect, flags, wire, (self.commit_clock)());
         self.set_origin(xid);
         if let Some(r) = back {
             self.apply_x(xid, r);
