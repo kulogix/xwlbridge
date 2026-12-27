@@ -4101,7 +4101,9 @@ struct ActivationTarget {
 }
 
 /// How long a generated entry's icon is trusted before `_NET_WM_ICON` is
-/// read again (Electron and Chromium rewrite it for badge counts).
+/// read again (Electron and Chromium rewrite it for badge counts, and each
+/// new icon is a file, an entry and a rescan of GNOME's). The last change
+/// within that time is read when it is over (`icon_rechecks`).
 const GENERATED_ICON_RECHECK: Duration = Duration::from_secs(60);
 
 /// What [`State::ensure_generated_desktop`] did: the outcome, the entry's
@@ -4121,6 +4123,14 @@ struct DesktopIcon {
     path: Option<PathBuf>,
     /// When the icon was last read (a minute passes before the next read).
     checked: Instant,
+}
+
+impl DesktopIcon {
+    /// Until when it stays, whatever the window's icon is by then (None: there
+    /// is none yet, so the first one is taken at once).
+    fn kept_until(&self) -> Option<Instant> {
+        self.hash.map(|_| self.checked + GENERATED_ICON_RECHECK)
+    }
 }
 
 struct State {
@@ -4250,6 +4260,11 @@ struct State {
     /// written, with the window it changed on: refreshed once the entry
     /// landed (`refresh_generated_icon`).
     entry_refresh: HashMap<String, Window>,
+    /// The apps whose `_NET_WM_ICON` changed again within the minute their
+    /// entry's icon stays (`GENERATED_ICON_RECHECK`), with the window it
+    /// changed on last and when the minute ends: read then
+    /// (`icon_rechecks_due`).
+    icon_rechecks: HashMap<String, (Window, Instant)>,
     /// When a generated entry was last handed to the writer thread as in use,
     /// by app id (`entry_used`), and when the shown windows' were last gone
     /// over (`shown_entries_used`). Wall-clock times, as the record's file has:
@@ -5082,6 +5097,7 @@ fn new_state(
         pending_entry_bound: early::PENDING_ENTRY_BOUND,
         entry_io: entryio::Writer::new(),
         entry_refresh: HashMap::new(),
+        icon_rechecks: HashMap::new(),
         entry_uses: HashMap::new(),
         entry_uses_checked: SystemTime::now(),
         initial_commits_queued: Vec::new(),
@@ -5693,6 +5709,7 @@ fn run(
             .chain(state.desktop_resend_timeout_ms())
             .chain(state.pending_entry_timeout_ms())
             .chain(state.early_entry_timeout_ms())
+            .chain(state.icon_recheck_timeout_ms())
             .chain(state.pending_lock_timeout_ms())
             .chain(state.ping_timeout_ms())
             .chain(state.axes_timeout_ms())
@@ -11041,8 +11058,7 @@ impl State {
     fn generated_icon_plan(&mut self, w: Window, name: &str) -> entryio::IconPlan {
         let now = Instant::now();
         if let Some(state) = self.desktop_icons.get(name)
-            && state.hash.is_some()
-            && now.saturating_duration_since(state.checked) < GENERATED_ICON_RECHECK
+            && state.kept_until().is_some_and(|until| now < until)
         {
             return entryio::IconPlan::Keep(state.path.clone());
         }
@@ -11099,7 +11115,47 @@ impl State {
         if !generated {
             return;
         }
+        // the icon it has stays for its minute: this one is read after that
+        if let Some(until) = identity::generated_file_name(&app_id)
+            .and_then(|name| self.desktop_icons.get(&name)?.kept_until())
+            && Instant::now() < until
+        {
+            self.icon_rechecks.insert(app_id, (w, until));
+            return;
+        }
+        self.icon_rechecks.remove(&app_id);
         self.queue_generated_desktop(w, &app_id, &class);
+    }
+
+    /// Reads the icons that changed within the last one's minute, now that it
+    /// is over: each app's once, as it is now.
+    fn icon_rechecks_due(&mut self) {
+        if self.icon_rechecks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let due: Vec<Window> = self
+            .icon_rechecks
+            .extract_if(|_, (_, until)| *until <= now)
+            .map(|(_, (w, _))| w)
+            .collect();
+        for w in due {
+            // (a window that went meanwhile has no icon to read)
+            if self.is_toplevel(w) {
+                self.refresh_generated_icon(w);
+            }
+        }
+    }
+
+    /// How long the main loop may sleep before one of them is due.
+    fn icon_recheck_timeout_ms(&self) -> Option<i32> {
+        let next = self.icon_rechecks.values().map(|(_, until)| *until).min()?;
+        Some(
+            next.saturating_duration_since(Instant::now())
+                .as_micros()
+                .div_ceil(1000)
+                .min(1000) as i32,
+        )
     }
 
     /// The first `/proc/<pid>/cmdline` field of `w`'s X client, through

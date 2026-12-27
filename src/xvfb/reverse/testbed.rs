@@ -23824,6 +23824,144 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn an_icon_that_changes_within_the_minute_is_read_when_the_minute_is_over() {
+        let mut bed = bed!(true, []);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "xwlbridge-reverse-icon2-{}-{nanos}",
+            std::process::id()
+        ));
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        bed.state.desktop_files = true;
+        // it never draws: its entry is due at the turn after the show (v_firstframe A3)
+        bed.state.pending_entry_bound = Duration::ZERO;
+        bed.state.desktop_files_dir = Some(apps.clone());
+        bed.state.desktop_index = Some(crate::xvfb::identity::DesktopIndex::new(
+            vec![apps.clone()],
+            vec!["GNOME".to_owned()],
+            Vec::new(),
+        ));
+        bed.state.desktop_index_checked = Some(Instant::now());
+
+        let id = bed.client.generate_id().unwrap();
+        bed.client
+            .create_window(
+                0,
+                id,
+                bed.root,
+                20,
+                20,
+                200,
+                150,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .unwrap();
+        bed.client
+            .change_property8(
+                PropMode::REPLACE,
+                id,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"unmatched\0Unmatched\0",
+            )
+            .unwrap();
+        let icon_atom = bed
+            .client
+            .intern_atom(false, b"_NET_WM_ICON")
+            .unwrap()
+            .reply()
+            .unwrap()
+            .atom;
+        let set_icon = |bed: &Bed, argb: u32| {
+            let mut words = vec![64, 64];
+            words.extend(std::iter::repeat_n(argb, 64 * 64));
+            bed.client
+                .change_property32(PropMode::REPLACE, id, icon_atom, AtomEnum::CARDINAL, &words)
+                .unwrap();
+        };
+        bed.client.map_window(id).unwrap();
+        bed.settle();
+        // the entry is written at map; the icon arrives after (a Chromium or
+        // Electron window sets _NET_WM_ICON once it has drawn)
+        set_icon(&bed, 0xffff_0000);
+        bed.settle();
+
+        let path = apps.join("xwlbridge-Unmatched.desktop");
+        let icon_of = || {
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .lines()
+                .find_map(|l| l.strip_prefix("Icon=").map(PathBuf::from))
+                .expect("Icon= in the generated entry")
+        };
+        let first = icon_of();
+        assert!(first.is_file(), "{}", first.display());
+        assert!(bed.state.icon_rechecks.is_empty(), "nothing waits");
+        assert_eq!(bed.state.icon_recheck_timeout_ms(), None);
+
+        // two more within the minute: the entry keeps its icon, and the loop wakes for the last one
+        for argb in [0xffff_00ff, 0xff00_ffff] {
+            set_icon(&bed, argb);
+            bed.settle();
+            assert_eq!(icon_of(), first, "{argb:x}: within the minute");
+        }
+        let waits = bed.state.icon_rechecks.get("Unmatched").copied();
+        let (window, until) = waits.expect("the change waits for the minute's end");
+        assert_eq!(window, id);
+        let left = until.saturating_duration_since(Instant::now());
+        assert!(
+            left > Duration::from_secs(30) && left <= crate::xvfb::reverse::GENERATED_ICON_RECHECK
+        );
+        assert!(bed.state.icon_recheck_timeout_ms().is_some());
+
+        // the minute is over: read without another change of the property, once
+        let name = crate::xvfb::identity::generated_file_name("Unmatched").unwrap();
+        let end_minute = |bed: &mut Bed| {
+            let past = Instant::now() - Duration::from_secs(1);
+            let state = bed.state.desktop_icons.get_mut(&name).unwrap();
+            state.checked = past - crate::xvfb::reverse::GENERATED_ICON_RECHECK;
+            for (_, until) in bed.state.icon_rechecks.values_mut() {
+                *until = past;
+            }
+        };
+        end_minute(&mut bed);
+        assert_eq!(bed.state.icon_recheck_timeout_ms(), Some(0));
+        bed.settle();
+        let second = icon_of();
+        assert_ne!(second, first, "the icon set last");
+        let picture = std::fs::read(&second).unwrap();
+        assert!(!first.exists(), "the old PNG goes: {}", first.display());
+        assert!(bed.state.icon_rechecks.is_empty(), "nothing waits any more");
+        assert_eq!(bed.state.icon_recheck_timeout_ms(), None);
+        // (it is the last of the two, not the first: the same pixels set again name the same file)
+        end_minute(&mut bed);
+        set_icon(&bed, 0xff00_ffff);
+        bed.settle();
+        assert_eq!(icon_of(), second);
+        assert_eq!(std::fs::read(&second).unwrap(), picture);
+
+        // a window that goes before the minute is over: its change goes with it
+        set_icon(&bed, 0xffff_ff00);
+        bed.settle();
+        assert_eq!(bed.state.icon_rechecks.len(), 1);
+        bed.client.destroy_window(id).unwrap();
+        bed.settle();
+        end_minute(&mut bed);
+        bed.settle();
+        assert!(bed.state.icon_rechecks.is_empty());
+        assert_eq!(icon_of(), second);
+        assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn nodesktopfiles_writes_no_entry() {
         let mut bed = bed!(true, []);
         let nanos = std::time::SystemTime::now()

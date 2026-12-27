@@ -604,6 +604,7 @@ impl State {
     pub(super) fn generated_entries_turn(&mut self) {
         self.entry_writes_done();
         self.pending_entries_due();
+        self.icon_rechecks_due();
         self.shown_entries_used();
     }
 
