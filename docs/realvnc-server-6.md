@@ -33,6 +33,16 @@ RealVNC is licensed.
   21/21 checks on the builtin, xvnc and xvfb engines; the picture/typing/scrolling/cursor/monitor-change checks
   11 or 12 of 12 per engine and run (the miss: a click-latency bound of 60 ms at the 95th percentile, about 70 ms
   measured on a heavily loaded host; the final binary made 11/12 on all three engines).
+- **0.4.0**, built from commit 4dce457: RealVNC Server 6.11 (licensed), user mode, in an Ubuntu 26.04 VM with a real
+  GNOME login (GNOME Shell 50.1), upgraded from 0.3.0, with RealVNC Viewer 6.22 and a small test viewer. With
+  `-showwindows` and without it, on the xvnc engine: typing with US and German layouts, mouse, clipboard both ways,
+  title bars, drags of words and files, RealVNC's dialogs, Firefox, Files, a terminal and Writer, connecting while the
+  screen is locked, "Stop sharing", and the lock-screen extension. With `-showwindows` also a session with
+  `Encryption=AlwaysOn` and one with `uidisplay=none`. Shorter rounds on the engines xwayland, xvfb and builtin (on
+  builtin the check that no key stays pressed could not run). One thing failed, and it fails with 0.3.0 too: without
+  `-showwindows`, a file dragged from an X app into GNOME's Files ([limitations.md](limitations.md)). Audio, printing
+  and RealVNC's own file transfer were not tried again. The release has three repairs on top of that commit, of the
+  clipboard, of the sharing and of drags out of GTK 4 apps; they were not in this run.
 - **Not tested**: RealVNC installed from its own .deb or .rpm (the tests used a copy of a licensed install), and with
   it RealVNC's system service on port 5900 and install.sh's automatic choice of port 5901.
 - **RealVNC Server 7.17 (unlicensed)**: starts and shows its UI on GNOME the same way, but it accepts no viewers
