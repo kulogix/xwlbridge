@@ -6051,14 +6051,16 @@ impl State {
         );
     }
 
-    /// Answers `_NET_REQUEST_FRAME_EXTENTS` for `w` before it maps (Java, Qt
-    /// and GTK read the extents to size their own saved geometry) as mutter
-    /// 50.1 does: 0,0,0,0 for any window, framed or not
-    /// (x11/events.c:991-1006, measured on GNOME 50.1's own Xwayland); the
-    /// real extents are written once the window is framed
-    /// (`publish_frame_extents`).
+    /// Answers `_NET_REQUEST_FRAME_EXTENTS` for a window that is not shown
+    /// yet (Java, Qt and GTK read the extents to size their own saved
+    /// geometry) as mutter 50.1 does for one it does not manage: 0,0,0,0,
+    /// framed later or not (x11/events.c, `process_request_frame_extents`,
+    /// called only without a window; measured on GNOME 50.1's own Xwayland).
+    /// The real extents are written once the window is framed
+    /// (`publish_frame_extents`), and a shown window that asks (mpv, at every
+    /// start) keeps what it has: mutter answers nothing then.
     fn answer_frame_extents(&self, w: Window) {
-        if !self.decorations || self.subcompositor.is_none() {
+        if !self.decorations || self.subcompositor.is_none() || self.windows.contains_key(&w) {
             return;
         }
         let _ = self.x.change_property32(

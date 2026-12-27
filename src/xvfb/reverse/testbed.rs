@@ -17153,6 +17153,51 @@ pub(super) mod tests {
         assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
     }
 
+    /// A window that is shown keeps its extents when it asks for them (mpv
+    /// asks right after its map): mutter answers the request only for a window
+    /// it does not manage (x11/events.c, `process_request_frame_extents`;
+    /// measured on GNOME 50.1's own Xwayland). At S = 1 and 2, and fullscreen.
+    /// Mutation: zeros for any window.
+    #[cfg(feature = "gnome")]
+    #[test]
+    fn a_shown_window_that_asks_for_its_frame_extents_keeps_them() {
+        use crate::xvfb::decor::HEADER_HEIGHT;
+        for scale in [1u32, 2] {
+            let Some(mut bed) = framed_bed(true) else {
+                return;
+            };
+            set_sync_scale(&mut bed, scale);
+            let full = bed.atom(b"_NET_WM_STATE_FULLSCREEN");
+            let w = shown_framed(&mut bed);
+            let framed = vec![0, 0, HEADER_HEIGHT as u32 * scale, 0];
+            for (fullscreen, want) in [
+                (None, &framed),
+                (Some(1), &vec![0, 0, 0, 0]),
+                (Some(0), &framed),
+            ] {
+                if let Some(action) = fullscreen {
+                    bed.ask_state(w, action, full, 0);
+                    bed.settle();
+                    bed.damaged(w);
+                    bed.settle();
+                }
+                assert_eq!(
+                    frame_extents_of(&bed, w).as_ref(),
+                    Some(want),
+                    "S {scale}, fullscreen {fullscreen:?}: before it asks"
+                );
+                send_client_message(&bed, w, b"_NET_REQUEST_FRAME_EXTENTS", [0; 5]);
+                bed.settle();
+                assert_eq!(
+                    frame_extents_of(&bed, w).as_ref(),
+                    Some(want),
+                    "S {scale}, fullscreen {fullscreen:?}: after it asked"
+                );
+            }
+            assert_eq!(bed.mutter.books().errors, Vec::<String>::new());
+        }
+    }
+
     #[test]
     fn a_configure_of_a_window_whose_state_says_maximised_or_fullscreen_attaches_no_header() {
         // U3, the guard itself: paint_header must not paint while the window is fullscreen even when its frame is
