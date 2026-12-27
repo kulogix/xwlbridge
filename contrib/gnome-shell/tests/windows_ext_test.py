@@ -1515,6 +1515,37 @@ def main():
     pump(wl, 2, lambda: state_of(ext, tag_l) is None and state_of(ext, tag_l0) is None)
     pump(wl, 1)
 
+    # -- V26: a window that opened maximised goes back to its own rectangle also when the extension was off in between
+    # (told once, at the map), but not if it was unmaximised meanwhile
+    def off_and_on(meanwhile=lambda: None):
+        shell_ext.call_sync('DisableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0, 5000, None)
+        pump(wl, 0.5)
+        meanwhile()
+        pump(wl, 0.5)
+        shell_ext.call_sync('EnableExtension', GLib.Variant('(s)', ('xwlbridge-windows@xwlbridge',)), 0, 5000, None)
+        pump(wl, 5, lambda: ext.error('Version') is None and ext.call('GetState')[0])
+        pump(wl, 0.5)
+
+    for tag_k, back in ('xwlbridge:99:0x400062', True), ('xwlbridge:99:0x400063', False):
+        ext.call('SetInitialState', '(sa{sv})', tag_k, {'restore_rect': GLib.Variant('(iiii)', restore)})
+        k = Toplevel(wl, tag_k, size=restore[2:], maximized=True)
+        pump(wl, 5, lambda: (s := state_of(ext, tag_k)) is not None and s['shown'] and s['maximized'])
+        full = tuple(state_of(ext, tag_k)['rect'])
+        if back:
+            off_and_on()
+            off_and_on()
+            k.unmaximize()
+        else:
+            off_and_on(k.unmaximize)
+        pump(wl, 5, lambda: not state_of(ext, tag_k)['maximized'] and tuple(state_of(ext, tag_k)['rect']) != full)
+        pump(wl, 0.5)
+        rect = tuple(state_of(ext, tag_k)['rect'])
+        check('restore_rect: the extension off and on twice, then unmaximised: restored to it' if back else
+              'restore_rect: unmaximised while the extension is off: left where mutter put it', (rect == restore) == back, rect)
+        k.destroy()
+        pump(wl, 3, lambda: state_of(ext, tag_k) is None)
+    pump(wl, 1)  # (the signals about it, before the next check counts its own)
+
     # -- a scale change: MonitorsChanged comes before the Changed of the windows it moved, so a caller that converts
     # with the layout's scale (the bridge: X = logical x S) knows which reports are in the new layout. Only the
     # scale-up row tells the orders apart: there mutter moves A in the turn of the change, while at the scale-down

@@ -114,6 +114,9 @@ const KEPT_SHOW_DESKTOP = '_xwlbridgeShowDesktop1';
 // E9b: on a Meta.Workspace, its show-desktop flag as it was at a disable: what an enable starts from where no
 // window tells the flag
 const KEPT_WORKSPACE_FLAG = '_xwlbridgeShowsDesktop1';
+// V26: on a Meta.Window that opened maximised and still is at a disable, the place it goes back to ({tag, rect}):
+// the bridge tells it once, at the map
+const KEPT_RESTORE = '_xwlbridgeRestore1';
 
 const FEATURES = [
     'move-resize', 'clamp-work-area', 'initial-position', 'or-unconstrained', 'initial-state',
@@ -633,6 +636,12 @@ export default class XwlbridgeWindows extends Extension {
             tracked.skipListed = kept.skipListed === true;
             tracked.desktopHides = kept.desktopHides;
         }
+        const place = win[KEPT_RESTORE];
+        delete win[KEPT_RESTORE];
+        if (place?.tag === tag && isMaximized(win)) {
+            tracked.restoreRect = place.rect;
+            tracked.restorePending = tracked.wasMaximized = true;
+        }
         entry.tracked = tracked;
         const dirty = () => this._markDirty(win);
         for (const signal of ['position-changed', 'size-changed', 'workspace-changed',
@@ -729,6 +738,8 @@ export default class XwlbridgeWindows extends Extension {
         if (!tracked)
             return;
         entry.tracked = null;
+        if (!notify && tracked.restorePending && tracked.wasMaximized)
+            win[KEPT_RESTORE] = {tag: tracked.tag, rect: tracked.restoreRect};
         // back to opaque before the window leaves our hands
         this._applyOpacity(win, tracked, 255);
         // and shown again if this extension kept it hidden with the desktop (E9b)
