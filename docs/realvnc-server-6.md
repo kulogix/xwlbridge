@@ -43,9 +43,15 @@ RealVNC is licensed.
   `-showwindows`, a file dragged from an X app into GNOME's Files ([limitations.md](limitations.md)). Audio, printing
   and RealVNC's own file transfer were not tried again. A second run of most of these steps, on commit 9dbaa82 with
   three repairs more (of the clipboard, of the sharing and of drags out of GTK 4 apps), had the same result, and on
-  builtin no key stayed pressed at the desktop. What was repaired after that commit was in neither run: who gets the
-  keyboard after a launcher was used, other keyboard and pointer grabs, drags over Chrome, the window extension after
-  a screen lock, an app's raise of its window, and clicks on tray icons.
+  builtin no key stayed pressed at the desktop. A third, shorter run on the release's own build, on the xvnc engine,
+  with `-showwindows` and without it: typing with both layouts, the clipboard both ways with texts up to 240 KB,
+  connecting again, connecting while the screen is locked, "Stop sharing", and new windows after a launcher and after
+  a lock, all right. So was the lock-screen extension, tried with `-showwindows` only. RealVNC carried no picture, and
+  a text of 1 MB not whole, the same as with 0.3.0: a viewer got at most the first 262144 bytes of it, and one that
+  was copied on the computer of RealVNC Viewer arrived empty. With `-showwindows` a launcher that takes the keyboard
+  (dmenu) got some letters twice ([limitations.md](limitations.md)). Drags, RealVNC's dialogs, Files, Writer,
+  `Encryption=AlwaysOn` and the other engines were not in that run. What was repaired after commit 9dbaa82 in other
+  keyboard and pointer grabs, an app's raise of its window and clicks on tray icons was not tried with RealVNC.
 - **Not tested**: RealVNC installed from its own .deb or .rpm (the tests used a copy of a licensed install), and with
   it RealVNC's system service on port 5900 and install.sh's automatic choice of port 5901.
 - **RealVNC Server 7.17 (unlicensed)**: starts and shows its UI on GNOME the same way, but it accepts no viewers

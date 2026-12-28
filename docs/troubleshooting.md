@@ -123,7 +123,9 @@ desktop's rate, so nothing changes; see [limitations](./limitations.md).
 `released N key(s)/button(s) a disconnected X client was holding` (every engine): an X client disconnected or
 crashed with keys or mouse buttons down, and the bridge let them go, so that nothing stays stuck on the desktop
 (the compositor counts a key as down while any device holds it, so a stuck remote Ctrl would also turn the local
-user's typing into shortcuts). A client connected longer than 1 s has them released at once. A *one-shot* client,
+user's typing into shortcuts). A viewer is not an X client: when one vanishes with a key or button down, x11vnc does
+not let it go, and it can stay down on the desktop until x11vnc ends (0.3.0 too; x0vncserver lets go).
+A client connected longer than 1 s has them released at once. A *one-shot* client,
 one that disconnects within 1 s of connecting, is treated as on Xorg instead: what it leaves held stays down
 for the next client to use and release, as `xdotool keydown Shift_L; xdotool key 8; xdotool keyup Shift_L`
 (three processes) and RustDesk, which injects every key event through an X connection of its own, rely on. It goes
@@ -164,7 +166,9 @@ With `-backend gnome` and the stock engines (`-engine xvnc`, `xvfb` or `xwayland
   resumes once every viewer has been gone for 10 s (`-warm`) and, if an X client that read the screen disconnected,
   30 s have passed since then (`-linger`), whichever is later; the bridge then logs `viewers gone; sharing will
   resume for the next one` (`-reclaim` takes it back at once; with `-warm always` it resumes only when the bridge
-  restarts). It stays off when the screen is locked and unlocked meanwhile. When gnome-shell closes the session
+  restarts). TigerVNC's x0vncserver goes on watching the screen after its viewer has left: after a Stop its next
+  viewers get no picture until you start x0vncserver again (0.3.0 too). Sharing stays off when the screen is locked
+  and unlocked meanwhile. When gnome-shell closes the session
   (`closed by gnome-shell`), the bridge asks mutter what it was: on the lock screen mutter refuses new sessions
   (`the screen locked and GNOME closed remote access ...`; sharing resumes after unlock, and viewers see a padlock
   meanwhile), after the user's Stop it doesn't. Version 1.0 of the lock-screen extension (from xwlbridge 0.3.0 or
@@ -505,7 +509,7 @@ point only their capture here (docs/no-split.md).
   - the session stops 10 s (`-warm SECS`) after the last watcher, read or input, and 30 s (`-linger SECS`) after a client that read the screen went away, so a burst of one-shot screenshots finds it running;
   - `-alwayson` (= `-warm always`) keeps it up from start to stop, for hosts that need every first screenshot current (the indicator stays);
   - with `-showwindows` (on a stock engine), a client that connects starts nothing (`-coldconnect none`, the default there): an X app that just starts costs no session, and GNOME's indicator does not flash for it. A client that reads the screen starts the session with its first read, and that first read can be black (next item). A session that is about to end when a client connects stays up to 1.5 s longer, for that client's read; a program that connects again and again adds that once;
-  - without `-showwindows`, on a stock engine, a client that connects while the session is stopped starts it at once (`-coldconnect start`, the default), so a slow reader (Java's `Robot`, ffmpeg) gets the current desktop; a fast one-shot tool (scrot, xwd, maim, import) reads within a few milliseconds of connecting and gets a **black** screen on its first shot after the session stopped (black, never an old picture: an idle stop paints the screen black; the person's Stop shows a pause picture), and current pictures from then on. A program whose connection started the session but neither read the screen nor injected input (xprop or xclip in a loop) no longer starts it by connecting. `-coldconnect none` starts the session only for reads and input;
+  - without `-showwindows`, on a stock engine, a client that connects while the session is stopped starts it at once (`-coldconnect start`, the default), so a slow reader (Java's `Robot`, ffmpeg) gets the current desktop; a fast one-shot tool (scrot, xwd, maim, import) reads within a few milliseconds of connecting and gets a **black** screen on its first shot after the session stopped (black, never an old picture: an idle stop paints the screen black; the person's Stop shows a pause picture), and current pictures from then on. A program whose connections started the session three times within a minute, but neither read the screen nor injected input (xprop or xclip in a loop), no longer starts it by connecting; in our tests it still did so now and then, for about 2 seconds. `-coldconnect none` starts the session only for reads and input;
   - on the built-in engine a screen read waits for the first frame (up to `-coldwait` ms, default 2000), so even the first shot is current;
   - input that arrives while no session runs waits for it (sessions come up in a fraction of a second; a client's input is dropped whole once any of it has waited 5 s, never typed without its beginning).
 

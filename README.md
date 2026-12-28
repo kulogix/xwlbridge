@@ -28,7 +28,7 @@ Version 0.1.0 is the first release under this name. Licence: MIT.
 - The title bar is the one GNOME gives X11 windows, and it stays while a window is maximised.
 - An X app that hangs gets GNOME's "not responding" dialog, and *Force Quit* ends only that app (1).
 - Each X app is its own app in the dash and in Alt+Tab, with its own icon if it has one.
-- X apps see GNOME's workspaces, minimising and *Show Desktop*, and can stay below other windows or be translucent. Splash screens, on-screen displays, rofi and dmenu are shown (1).
+- X apps see GNOME's workspaces, minimising and *Show Desktop*, and can stay below other windows or be translucent. Splash screens, on-screen displays and rofi are shown (1). dmenu is too, but half of it is behind GNOME's top bar, and what you type can be behind the dock ([docs/limitations.md](docs/limitations.md)).
 - An X app that starts no longer makes GNOME's screen-sharing indicator flash.
 
 (1) Needs the GNOME Shell extension that xwlbridge brings (GNOME 49 and 50). All changes: [CHANGELOG.md](CHANGELOG.md). Coming from 0.3.0: [the upgrade steps](docs/install.md#upgrading-from-030).
@@ -260,7 +260,7 @@ TeamViewer 15.82 and newer works on GNOME 50 by itself. TeamViewer 15.20.6 (2021
 - **Hung apps.** With the GNOME Shell extension, an X app that answers window managers' pings (`_NET_WM_PING`) and stops doing so gets GNOME's own "not responding" dialog, and *Force Quit* ends that app only.
 - **HiDPI and mixed DPI.** Xwayland's native-scaling model: the X screen is the desktop's logical layout times S (the largest monitor scale, rounded up), surfaces are committed at S times their logical size, input is converted back, and the engine display mirrors GNOME's full 53-key XSETTINGS table and `RESOURCE_MANAGER` live. GTK 3/4, Qt 6 and Xft apps then get the same physical size as on GNOME's Xwayland at 1x and 2x. This needs the GNOME Shell extension, which tells the bridge the scale. `-nohidpi`, `hidpi=off` or `XWLBRIDGE_HIDPI=off` restores the 0.2.0 scaling; with a scaled monitor, window positions and sizes are then not synced.
 - **Input methods.** The bridge runs the distribution's `Xwayland-session.d` scripts on the engine display as GNOME does for its Xwayland, so XIM apps (xterm, Tk, Motif, Java, Wine) reach the session's IBus through `ibus-x11`, and `00-xrdb` merges `~/.Xresources`. GTK, Qt and SDL apps reach IBus without a script. `-sessionscripts default|all|off` (or `sessionscripts=` in the service settings) chooses: `default` skips `00-pulseaudio-x11`, `all` runs it too, `off` runs none.
-- **Games.** On Xvnc, one RandR output per monitor; a game's mode change on its own output is kept and the game is shown letterboxed on that monitor with clicks mapped through the letterbox. The mode is restored on unfullscreen, minimise, focus loss, exit or monitor change. The CPU composition is the default; `XWLBRIDGE_GAME_PRESENT=gpu` selects the opt-in GPU presentation path.
+- **Games.** On Xvnc, one RandR output per monitor; a game's mode change on its own output is kept and the game is shown letterboxed on that monitor with clicks mapped through the letterbox. The mode is restored on unfullscreen, minimise, focus loss, exit or monitor change. A window that does not set its own size again can keep the size of that mode when it leaves fullscreen. The CPU composition is the default; `XWLBRIDGE_GAME_PRESENT=gpu` selects the opt-in GPU presentation path.
 - **Window sync.** With the GNOME Shell extension (GNOME 49 and 50; `extension=off` opts out), an X window and its desktop window keep one position: a window that moves or resizes itself moves on the desktop too, X windows open where the app asks, and GNOME's moves, maximising, stacking and focus reach the X app. Without it, X windows open where GNOME puts them, and a window that moves itself moves only inside X.
 
 `-windowbuttons LAYOUT` overrides the decoration button layout, `-sessionscripts default|all|off` chooses the session scripts, and `-nodecorations`, `-nodesktopfiles`, `-notray` and `-nohidpi` each turn one feature off. `extension=off` turns off the window sync, everything else that needs the GNOME Shell extension, and the HiDPI scaling. See [docs/no-split.md](docs/no-split.md), [docs/tray.md](docs/tray.md), [docs/hidpi.md](docs/hidpi.md) and [docs/extension.md](docs/extension.md).
@@ -308,7 +308,7 @@ Report vulnerabilities privately through GitHub's private vulnerability reportin
 - GNOME 45 and older: no input. KDE: no backend.
 - Not tested: aarch64 GNOME.
 
-Full list: [docs/limitations.md](docs/limitations.md).
+More: [docs/limitations.md](docs/limitations.md).
 
 ## Troubleshooting
 
